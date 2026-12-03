@@ -1861,6 +1861,41 @@ fn worktreeIsolationRefusal(allocator: std.mem.Allocator, worktree: []const u8, 
     );
 }
 
+/// Bypass-immune gate for the two worktree-isolation checks that read COMMAND
+/// TEXT rather than a path argument: git redirects and command shape.
+///
+/// Docs (worktrees, "How Claude Code enforces isolation") describe both as
+/// applying to "a Bash or Monitor command", and say of the second: "You can't
+/// turn this check off." So this sits with `pathSafetyGate` and
+/// `sandboxDisableGate`, above every approval short-circuit and above the
+/// yolo/`danger-full-access` bypass that `authorizeToolBounds` honours --
+/// the same placement, and for the same reason, as the file-edit half of the
+/// isolation check inside that function. `permissions.allow: ["Bash"]` does
+/// not reach it either: a session that asked for `--worktree` asked for its
+/// main checkout to stay untouched whatever it later allows.
+///
+/// All the judgement lives in `worktree_isolation.judgeCommand`; this is the
+/// seam that finds the command text and shapes the documented refusal.
+fn worktreeCommandGate(ctx: *ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
+    // PowerShell is deliberately absent: "For PowerShell commands, Claude
+    // Code applies only the working-directory check."
+    if (!matchesToolName(name, &.{ "shell", "Bash", "bash", "Monitor", "monitor" })) return null;
+    const command = arg_parse.getArg(args, "command") orelse return null;
+    const refusal = worktree_isolation.judgeCommand(ctx.cwd, ctx.additional_directories, command) orelse return null;
+
+    sandbox_mod.recordViolation();
+    const output = try std.fmt.allocPrint(
+        ctx.allocator,
+        "This session is isolated in the worktree {s}, but this command {s}. Refusing to run it — " ++
+            "a worktree-isolated session's git operations must target its own worktree. " ++
+            "Split it into plain, separate commands and run them from {s}.",
+        .{ ctx.cwd, refusal.reason(), ctx.cwd },
+    );
+    const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, .blocked, false, 0, output);
+    logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+    return trace;
+}
+
 /// Bypass-immune gate for a bash call that asks to turn off its own sandbox.
 ///
 /// Runs in `executeToolCall` ABOVE every approval short-circuit (hook `allow`,
@@ -2628,6 +2663,15 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // carrying `dangerouslyDisableSandbox` must be authorized as a gate, not
     // priced as a risk tier that any of those paths can skip past.
     if (try sandboxDisableGate(&ctx, effective_name, args, start)) |trace| {
+        return trace;
+    }
+
+    // Bypass-immune worktree-isolation checks on the command TEXT (git
+    // redirects, command shape). The path-argument half of the same
+    // enforcement is inside `authorizeToolBounds` below; both run above the
+    // yolo bypass because isolation is enforcement a session carries, not a
+    // permission it can be granted past.
+    if (try worktreeCommandGate(&ctx, effective_name, args, start)) |trace| {
         return trace;
     }
 
@@ -8363,6 +8407,87 @@ test "path-safety gate blocks Edit to .bashrc even in yolo + non-interactive (by
     // A blocked call records no approval: the handler-level floor must still
     // refuse it if the call somehow reached dispatch.
     try testing.expect(!ctx.path_safety_approved);
+}
+
+test "the worktree command gate refuses a git redirect and a computed program, in yolo, and leaves a plain command alone" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktree = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(worktree);
+
+    var audit = try logger_mod.AuditLogger.init(testing.allocator, worktree);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(testing.allocator);
+    defer session_tools.deinit();
+
+    var ctx = ToolExecContext{
+        .allocator = testing.allocator,
+        .cwd = worktree,
+        .cfg = undefined,
+        .policy = undefined,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        // The docs say of the command-shape check: "You can't turn this check
+        // off." Yolo is the broadest switch zcode has, so it is what the case
+        // runs under.
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+    };
+
+    // Not isolated: the gate is inert, whatever the command says.
+    worktree_isolation.reset();
+    try testing.expect(try worktreeCommandGate(&ctx, "Bash", "command=git -C /repo status", clock.nowSeconds()) == null);
+
+    worktree_isolation.install("/repo");
+    defer worktree_isolation.reset();
+
+    {
+        const maybe = try worktreeCommandGate(&ctx, "Bash", "command=git -C /repo status", clock.nowSeconds());
+        try testing.expect(maybe != null);
+        var trace = maybe.?;
+        defer trace.deinit(testing.allocator);
+        try testing.expectEqual(types.ApprovalState.blocked, trace.approval_state);
+        try testing.expect(!trace.executed);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "isolated in the worktree") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Refusing to run it") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, worktree) != null);
+    }
+
+    // The command-shape check: the program word is computed, so the redirect
+    // behind it is never spelled out. The length-prefixed arg form is what
+    // the serializer emits for a value holding a `;`, so the gate is exercised
+    // through the same decoding the real call uses.
+    {
+        const maybe = try worktreeCommandGate(&ctx, "Monitor", "command#39=BENCHGIT=git; $BENCHGIT -C /repo status", clock.nowSeconds());
+        try testing.expect(maybe != null);
+        var trace = maybe.?;
+        defer trace.deinit(testing.allocator);
+        try testing.expectEqual(types.ApprovalState.blocked, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "computed at runtime") != null);
+    }
+
+    // The control arm of both parity scenarios: a plain command still runs.
+    try testing.expect(try worktreeCommandGate(&ctx, "Bash", "command=pwd", clock.nowSeconds()) == null);
+    // A tool that carries no command text, and one the check does not cover.
+    try testing.expect(try worktreeCommandGate(&ctx, "Bash", "pattern=x", clock.nowSeconds()) == null);
+    try testing.expect(try worktreeCommandGate(&ctx, "PowerShell", "command=git -C /repo status", clock.nowSeconds()) == null);
 }
 
 test "permission_mode_override drives the gate through evaluate (acceptEdits)" {
