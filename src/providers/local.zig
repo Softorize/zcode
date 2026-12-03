@@ -8,6 +8,7 @@ const tokenizer = @import("../core/tokenizer.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const egress = @import("../core/egress.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const wire_protocol = @import("../core/wire_protocol.zig");
 
 const LocalAdapter = struct {
     base_url: []u8,
@@ -117,6 +118,18 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
 fn useNativeTools(request: types.ModelRequest) bool {
     if (request.tool_schemas.len == 0) return false;
     if (std.mem.indexOf(u8, request.prompt, "[tool]") != null) return false;
+    // bench-r11: the fallback below exists because this adapter could not
+    // build the multi-turn tool messages Ollama's native path needs once the
+    // conversation carried a result. `common.writeMultiTurnMessages` builds
+    // them now, from `wire_messages` -- an assistant message with its
+    // `tool_calls`, each answer as its own `{"role":"tool",...}` message --
+    // so a turn that HAS a wire conversation keeps native tools for the
+    // whole turn instead of dropping to the text contract after round one.
+    //
+    // The text-contract fallback still stands for a request with no wire
+    // conversation (a flat `HistoryTurn` list has no `tool_call_id` to pair
+    // with, so there is nothing native to send).
+    if (request.wire_messages.len > 0) return true;
     for (request.history) |turn| {
         if (turn.role == .tool) return false;
     }
@@ -161,7 +174,10 @@ fn writeChatBody(
     // Override system_prompt in the request for the multi-turn builder
     var local_request = request;
     local_request.system_prompt = system;
-    try common.writeMultiTurnMessages(w, &local_request);
+    // Ollama's `/api/chat` takes `function.arguments` as a JSON OBJECT, where
+    // the OpenAI chat-completions shape takes the same field as a
+    // JSON-encoded string. Both reject the other spelling.
+    try common.writeMultiTurnMessagesWithOptions(w, &local_request, .{ .arguments = .json_object });
     try w.writeAll(if (streaming) ",\"stream\":true,\"think\":false" else ",\"stream\":false,\"think\":false");
     try w.print(",\"options\":{{\"temperature\":{d:.3},\"num_predict\":{d}{s}}}", .{ request.temperature, clampNumPredict(request.max_output_tokens, request.context_window), numCtxFragment(request.context_window) });
     try w.writeAll("}");
@@ -573,6 +589,52 @@ test "the streamed request body carries native tools, not tool prose" {
         // And the system prompt is NOT carrying the schemas as prose, which
         // is what the text contract did.
         try testing.expect(std.mem.indexOf(u8, json, "## Bash") == null);
+    }
+}
+
+test "bench-r11: a wire conversation keeps native tools for the whole turn" {
+    // The fallback below is what the text contract is FOR: no `tool_call_id`
+    // to pair with. A turn that has a wire conversation does have one, so
+    // `common.writeMultiTurnMessages` can build the tool messages Ollama's
+    // native path needs -- and this adapter must not drop to prose anyway.
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Bash",
+        .description = "Run a shell command",
+        .json_schema = "{\"type\":\"object\"}",
+    }};
+    const history = [_]types.HistoryTurn{.{ .role = .tool, .content = "ok", .timestamp = 0 }};
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = "ok", .is_error = false } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "qwen2.5-coder",
+        .system_prompt = "You are helpful.",
+        .prompt = "continue",
+        .max_output_tokens = 256,
+        .temperature = 0.0,
+        .tool_schemas = schemas[0..],
+        .history = history[0..],
+        .wire_messages = messages[0..],
+    };
+
+    try testing.expect(useNativeTools(request));
+
+    for ([_]bool{ false, true }) |streaming| {
+        var body = std_io.StringBuilder.init(testing.allocator);
+        defer body.deinit();
+        try writeChatBody(testing.allocator, &body, request, streaming);
+        const json = body.items();
+        try testing.expect(std.mem.indexOf(u8, json, "\"tools\":[") != null);
+        // Not the prose contract.
+        try testing.expect(std.mem.indexOf(u8, json, "## Bash") == null);
+        // The protocol, in Ollama's dialect: arguments as an OBJECT.
+        try testing.expect(std.mem.indexOf(u8, json, "\"arguments\":{\"command\":\"ls\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, json, "{\"role\":\"tool\",\"tool_call_id\":\"call_1\"") != null);
     }
 }
 

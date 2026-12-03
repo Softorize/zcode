@@ -3086,6 +3086,16 @@ pub const AgentRuntime = struct {
                     const mcp_options = tool_registry.McpAdvertiseOptions{
                         .context_window_tokens = self.cfg.model_context_window,
                         .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+                        // bench-r11 (fault B): which of the conditionally
+                        // always-loaded builtins this round can actually
+                        // reach. Recomputed per round because the mode is:
+                        // a session that switches into planning gets
+                        // `ExitPlanMode` back on the next round's request.
+                        .session = .{
+                            .interactive = self.interactive,
+                            .plan_mode = effective_mode == .planning,
+                            .review_mode = effective_mode == .review,
+                        },
                     };
                     const tool_set = try tool_registry.collectToolSet(
                         self.allocator,
@@ -9696,6 +9706,13 @@ pub const AgentRuntime = struct {
         const mcp_options = tool_registry.McpAdvertiseOptions{
             .context_window_tokens = self.cfg.model_context_window,
             .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+            // `prompt inspect` is the oracle for what a real turn advertises,
+            // so it resolves the same session shape a real turn would.
+            .session = .{
+                .interactive = self.interactive,
+                .plan_mode = effective_mode == .planning,
+                .review_mode = effective_mode == .review,
+            },
         };
         var tool_schemas: []types.ToolSchema = blk: {
             const tool_set = try tool_registry.collectToolSet(

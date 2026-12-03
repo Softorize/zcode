@@ -355,3 +355,37 @@ test "buildGeminiBody emits inline_data when prompt has zcode-image" {
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"mime_type\":\"image/jpeg\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"data\":\"/9j/4AAQSkZJRg==\"") != null);
 }
+
+test "buildGeminiBody puts no type key on any part" {
+    // A Gemini `Part` has no `type` field: the only shapes the API knows are
+    // `{"text":...}` and `{"inline_data":{"mime_type":...,"data":...}}`.
+    // Google's protobuf-JSON parser rejects an unknown field outright
+    // (`Unknown name "type" at 'contents[0].parts[1]'`), so one part written
+    // in the OpenAI spelling 400s the whole request. The test above only
+    // looks at the `inline_data` part, so it passed while the TRAILING text
+    // part -- the one a message whose text comes after its last image ends
+    // with -- was invalid.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "gemini-2.0-flash",
+        .prompt = "look at:\n<zcode-image media_type=\"image/png\" ref=\"a.png\">\naGk=\n</zcode-image>\nTAIL-TEXT-MARKER",
+        .max_output_tokens = 128,
+    };
+
+    try buildGeminiBody(&buf, testing.allocator, req);
+    const body = buf.items();
+
+    // The image really is there and the text after it really is its own
+    // part, so the assertion below cannot pass for the wrong reason.
+    try testing.expect(std.mem.indexOf(u8, body, "\"inline_data\"") != null);
+    // The segmenter keeps the newline that separated the tag from the text,
+    // so the trailing part is `{"text":"\nTAIL-TEXT-MARKER"}` -- the shape the
+    // `pre_text` branch above it has always used, with no `type` key.
+    try testing.expect(std.mem.indexOf(u8, body, "{\"text\":\"\\nTAIL-TEXT-MARKER\"}") != null);
+
+    const contents_at = std.mem.indexOf(u8, body, "\"contents\":[").?;
+    const contents_end = std.mem.indexOf(u8, body, ",\"generationConfig\"").?;
+    try testing.expect(std.mem.indexOf(u8, body[contents_at..contents_end], "\"type\"") == null);
+}

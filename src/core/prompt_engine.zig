@@ -1452,6 +1452,24 @@ pub fn newInstructionEntries(
     return out.toOwnedSlice();
 }
 
+/// Index of the one history turn that this packet's `[USER]` block is about to
+/// re-render, or null when there is none.
+///
+/// The LAST matching `.user` turn, so a user who asks the same thing twice in a
+/// session still keeps both turns in the record the model reads: only the copy
+/// `[USER]` repeats is dropped.
+fn indexOfUserTurnEchoedByPacket(history: []const types.HistoryTurn, user_turn: []const u8) ?usize {
+    const body = std.mem.trim(u8, user_turn, " \t\r\n");
+    if (body.len == 0) return null;
+    var i = history.len;
+    while (i > 0) {
+        i -= 1;
+        if (history[i].role != .user) continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, history[i].content, " \t\r\n"), body)) return i;
+    }
+    return null;
+}
+
 fn renderUserPromptPacket(allocator: std.mem.Allocator, env: *const types.PromptEnvelope) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
@@ -1505,11 +1523,30 @@ fn renderUserPromptPacket(allocator: std.mem.Allocator, env: *const types.Prompt
     }
 
     if (env.history.len > 0) {
-        try buf.writer().writeAll("[HISTORY]\n");
-        for (env.history) |turn| {
-            try buf.writer().print("{s}: {s}\n", .{ types.roleToString(turn.role), turn.content });
+        // The agent loop appends the current prompt as a `.user` history turn
+        // BEFORE the model call (so the turn survives a call that fails), and
+        // the `[USER]` block at the bottom of this packet prints the same text
+        // again. Rendering both put the current user message in the packet
+        // TWICE -- and since the packet is message 0 of the wire conversation,
+        // every later round of the turn re-sent both copies, on every provider.
+        // `[USER]` is the copy that stays: `[PROMPT_GUIDE]` points the model at
+        // it as the active request.
+        const echoed = indexOfUserTurnEchoedByPacket(env.history, env.user_turn);
+        var kept: usize = 0;
+        for (0..env.history.len) |i| {
+            if (echoed != i) kept += 1;
         }
-        try buf.writer().writeAll("\n");
+        // On the first turn of a session the only entry IS the one `[USER]`
+        // renders, so there is nothing left to list -- and a `[HISTORY]` header
+        // over an empty list is just more for the model to read.
+        if (kept > 0) {
+            try buf.writer().writeAll("[HISTORY]\n");
+            for (env.history, 0..) |turn, i| {
+                if (echoed == i) continue;
+                try buf.writer().print("{s}: {s}\n", .{ types.roleToString(turn.role), turn.content });
+            }
+            try buf.writer().writeAll("\n");
+        }
     }
 
     // Everything above this marker is stable across the rounds of a turn:
@@ -1709,6 +1746,116 @@ test "instructionsRegion ignores planted markers in a really rendered packet" {
     try testing.expect(std.mem.indexOf(u8, packet, "PWNED-HISTORY") != null);
     try testing.expect(std.mem.indexOf(u8, packet, "PWNED-CONTEXT") != null);
     try testing.expectEqualStrings("", instructionsRegion(packet));
+}
+
+test "bench-r11 r2: the packet does not print the current user turn twice" {
+    // `agent_runtime` appends the prompt as a `.user` history turn BEFORE the
+    // model call (so the turn survives a failed call), and this packet prints
+    // every history turn under `[HISTORY]` and then prints the same text again
+    // under `[USER]`. The packet is message 0 of the wire conversation, so the
+    // duplicate went out on every provider -- Anthropic included -- and every
+    // later round of the turn re-sent both copies.
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "earlier question", .timestamp = 0 },
+        .{ .role = .assistant, .content = "earlier answer", .timestamp = 0 },
+        .{ .role = .user, .content = "DUP-MARKER-9C21", .timestamp = 0 },
+    };
+    const env = types.PromptEnvelope{
+        .system_policy = "system",
+        .instruction_stack = &.{},
+        .user_turn = "DUP-MARKER-9C21",
+        .tool_schemas = &.{},
+        .history = &history,
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(200_000, 4096, 0),
+        .cache_hints = &.{},
+    };
+
+    const packet = try renderUserPromptPacket(a, &env);
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, packet, from, "DUP-MARKER-9C21")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), hits);
+    // The surviving copy is the `[USER]` block's -- the one `[PROMPT_GUIDE]`
+    // points the model at as the active request.
+    try testing.expect(std.mem.indexOf(u8, packet, "[USER]\nDUP-MARKER-9C21") != null);
+    // Every earlier turn is untouched.
+    try testing.expect(std.mem.indexOf(u8, packet, "earlier question") != null);
+    try testing.expect(std.mem.indexOf(u8, packet, "earlier answer") != null);
+}
+
+test "bench-r11 r2: a message the user repeats keeps both history turns" {
+    // Only the one turn `[USER]` is about to re-render is dropped. A user who
+    // asks the same thing twice in a session still has both turns in the
+    // record the model reads.
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "REPEAT-MARKER-4B70", .timestamp = 0 },
+        .{ .role = .assistant, .content = "earlier answer", .timestamp = 0 },
+        .{ .role = .user, .content = "REPEAT-MARKER-4B70", .timestamp = 0 },
+    };
+    const env = types.PromptEnvelope{
+        .system_policy = "system",
+        .instruction_stack = &.{},
+        .user_turn = "REPEAT-MARKER-4B70",
+        .tool_schemas = &.{},
+        .history = &history,
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(200_000, 4096, 0),
+        .cache_hints = &.{},
+    };
+
+    const packet = try renderUserPromptPacket(a, &env);
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, packet, from, "REPEAT-MARKER-4B70")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    // One surviving history turn plus the `[USER]` block.
+    try testing.expectEqual(@as(usize, 2), hits);
+}
+
+test "bench-r11 r2: a one-turn session renders no empty HISTORY block" {
+    // On the first turn the only history entry IS the turn `[USER]` renders,
+    // so dropping it leaves nothing to list -- and a `[HISTORY]` header over
+    // an empty list is noise the model has to read.
+    const allocator = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "ONLY-TURN-MARKER", .timestamp = 0 },
+    };
+    const env = types.PromptEnvelope{
+        .system_policy = "system",
+        .instruction_stack = &.{},
+        .user_turn = "ONLY-TURN-MARKER",
+        .tool_schemas = &.{},
+        .history = &history,
+        .context_blocks = &.{},
+        .budget_plan = types.BudgetPlan.init(200_000, 4096, 0),
+        .cache_hints = &.{},
+    };
+
+    const packet = try renderUserPromptPacket(a, &env);
+    try testing.expect(std.mem.indexOf(u8, packet, "\n[HISTORY]\n") == null);
+    try testing.expect(std.mem.indexOf(u8, packet, "[USER]\nONLY-TURN-MARKER") != null);
 }
 
 test "instructionsRegion still finds a stack that is the last block above the boundary" {

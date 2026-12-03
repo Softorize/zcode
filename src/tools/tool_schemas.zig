@@ -705,6 +705,14 @@ pub fn builtinSchemas() []const types.ToolSchema {
 /// `prompt_helpers.zig`'s "a prompt zcode always sends may not tell the model
 /// to call a deferred tool" test for the invariant that now holds the two
 /// halves together. The budget is paid by trimming instead.
+///
+/// bench-r11 (fault B): this list is the set an INTERACTIVE session
+/// advertises. Four of the names can only fire when something about the
+/// session is true, and `SessionShape` below is what asks -- see
+/// `isAlwaysLoadedToolNameFor`. A plain array cannot express that, which is
+/// why a `--print` run used to pay for a plan-approval signal with no plan
+/// overlay, a wake scheduler with no second invocation, and a peer list with
+/// no peers.
 pub const ALWAYS_LOADED_TOOL_NAMES = [_][]const u8{
     // File + shell primaries. Bash/Read/Write/Edit are the floor: a session
     // that advertises less than this cannot do work at all.
@@ -767,15 +775,77 @@ pub fn taskToolsEnabled() bool {
     return !env_mod.isDefinedFalsy(env_mod.getenv(ENABLE_TASKS_ENV));
 }
 
+/// bench-r11 (fault B): the facts about THIS session that decide whether a
+/// conditionally-always-loaded tool can fire at all.
+///
+/// Every name in `ALWAYS_LOADED_TOOL_NAMES` costs its whole `{name,
+/// description, input_schema}` object in the `tools` array of every request,
+/// on every round, for the life of the session. Four of them are reachable
+/// only under a condition the session either meets or does not:
+///
+///   ExitPlanMode    1.0 KB  needs a plan overlay to exit
+///   ScheduleWakeup  1.0 KB  needs a later invocation to wake
+///   ReportFindings  1.3 KB  needs code-review instructions to report under
+///   ListAgents      0.3 KB  needs an addressable peer to list
+///
+/// In a `--print` run none of those hold -- there is no user to approve a
+/// plan, the process exits with the turn, nothing asked for a review, and
+/// there is no team -- so the four are deferred there and `ToolSearch` backs
+/// their names as it backs every other deferred one. Measured on a kept bench
+/// capture of a default `-p` turn: 3,279 B of the 23,896 B `tools` array,
+/// re-sent on every round.
+///
+/// The defaults describe an interactive session, so a caller that does not
+/// know the shape gets exactly the set this file advertised before.
+///
+/// `AskUserQuestion` is NOT here even though a `--print` run cannot ask
+/// anybody anything: the static system prefix zcode sends on every turn names
+/// it three times, and `prompt_helpers.zig`'s "a prompt zcode always sends
+/// may not tell the model to call a deferred tool" invariant forbids moving
+/// one half without the other. Trimming that prompt text is the other half,
+/// and it is not this seam.
+pub const SessionShape = struct {
+    /// A human is at the other end and the process outlives this turn (the
+    /// REPL). False for `-p` / `--print` and the SDK's one-shot query, where
+    /// no answer can come back and nothing resumes the loop.
+    interactive: bool = true,
+    /// This round can present a plan for approval (`--permission-mode plan`,
+    /// an agent whose mode is planning). Keeps `ExitPlanMode` loaded in a
+    /// non-interactive plan run, where it really is reachable.
+    plan_mode: bool = false,
+    /// This round is a code review. Keeps `ReportFindings` loaded in a
+    /// non-interactive review run, which is the one place its schema's own
+    /// "only when the active code-review instructions tell you to" applies.
+    review_mode: bool = false,
+};
+
 pub fn isAlwaysLoadedToolName(name: []const u8) bool {
+    return isAlwaysLoadedToolNameFor(name, .{});
+}
+
+pub fn isAlwaysLoadedToolNameFor(name: []const u8, shape: SessionShape) bool {
     // The task-tracking arms, decided at runtime and mutually exclusive: one
     // of the five names is always loaded and the other four are deferred.
     if (isTaskTrackingToolName(name)) return taskToolsEnabled();
     if (std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME)) return !taskToolsEnabled();
     for (ALWAYS_LOADED_TOOL_NAMES) |n| {
-        if (std.mem.eql(u8, n, name)) return true;
+        if (!std.mem.eql(u8, n, name)) continue;
+        return canFireInSession(name, shape);
     }
     return false;
+}
+
+/// False only for a name in `ALWAYS_LOADED_TOOL_NAMES` that this session
+/// shape cannot reach. Everything else answers true, including every name
+/// that is not in the list at all -- this decides whether an always-loaded
+/// tool stays always-loaded, not whether a tool exists.
+fn canFireInSession(name: []const u8, shape: SessionShape) bool {
+    if (shape.interactive) return true;
+    if (std.mem.eql(u8, name, "ExitPlanMode")) return shape.plan_mode;
+    if (std.mem.eql(u8, name, "ReportFindings")) return shape.review_mode;
+    if (std.mem.eql(u8, name, "ScheduleWakeup")) return false;
+    if (std.mem.eql(u8, name, "ListAgents")) return false;
+    return true;
 }
 
 /// The two tools Claude Code adds for a server that supports resources:
@@ -794,8 +864,16 @@ pub fn isMcpResourceToolName(name: []const u8) bool {
 /// tools (MCP, chrome bridge) can opt in by setting the
 /// `should_defer` field on their ToolSchema.
 pub fn isDeferredTool(schema: types.ToolSchema) bool {
+    return isDeferredToolFor(schema, .{});
+}
+
+/// `isDeferredTool` for a known session shape. One predicate, one answer:
+/// every surface that has to agree with the request's `tools` array -- the
+/// `system:init` tool line, the deferred-tool advisory, `prompt inspect` --
+/// asks this with the same shape the request was built with.
+pub fn isDeferredToolFor(schema: types.ToolSchema, shape: SessionShape) bool {
     if (schema.should_defer) return true;
-    return !isAlwaysLoadedToolName(schema.name);
+    return !isAlwaysLoadedToolNameFor(schema.name, shape);
 }
 
 /// Does `text` point the model at the tool `name` -- i.e. name it as a whole
@@ -874,11 +952,28 @@ pub fn renderDeferredToolNamesListFor(
     hide_brief_gated_tools: bool,
     advertised: []const types.ToolSchema,
 ) ![]u8 {
+    return renderDeferredToolNamesListForShape(allocator, non_interactive, hide_brief_gated_tools, advertised, .{});
+}
+
+/// bench-r11: `renderDeferredToolNamesListFor` for a known session shape.
+/// This is the discovery route for the four builtins a one-shot run defers,
+/// so it has to ask with the SAME shape the request was built with -- asked
+/// with the interactive default, those four are neither in the request's
+/// `tools` array (the shape dropped them) nor in this advisory (the default
+/// predicate says they are always loaded), and a tool in neither place is a
+/// tool the model cannot reach at all.
+pub fn renderDeferredToolNamesListForShape(
+    allocator: std.mem.Allocator,
+    non_interactive: bool,
+    hide_brief_gated_tools: bool,
+    advertised: []const types.ToolSchema,
+    shape: SessionShape,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     var first = true;
     for (builtin_schemas) |schema| {
-        if (!isDeferredTool(schema)) continue;
+        if (!isDeferredToolFor(schema, shape)) continue;
         if (!shouldAdvertiseDeferredTool(schema, non_interactive)) continue;
         if (isAdvertisedToolName(advertised, schema.name)) continue;
         // cli-flags-missed-113/117: SendUserMessage is `--brief`-gated (off
@@ -914,11 +1009,24 @@ pub fn advertisedBuiltinToolNames(
     allocator: std.mem.Allocator,
     mcp: ?*mcp_client.Client,
 ) ![][]const u8 {
+    return advertisedBuiltinToolNamesFor(allocator, mcp, .{});
+}
+
+/// bench-r11: `advertisedBuiltinToolNames` for a known session shape. The
+/// `system:init` line is emitted by a `-p` run, which is exactly the shape
+/// that defers the four conditional builtins -- so it has to ask with the
+/// same shape or it goes back to the bench-r10 (d) defect above, disagreeing
+/// with the request it is describing.
+pub fn advertisedBuiltinToolNamesFor(
+    allocator: std.mem.Allocator,
+    mcp: ?*mcp_client.Client,
+    shape: SessionShape,
+) ![][]const u8 {
     const resource_tools_live = if (mcp) |client| client.anyConnectedServerSupportsResources() else false;
     var out = std.array_list.Managed([]const u8).init(allocator);
     errdefer out.deinit();
     for (builtin_schemas) |schema| {
-        if (isDeferredTool(schema) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
+        if (isDeferredToolFor(schema, shape) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
         try out.append(schema.name);
     }
     return out.toOwnedSlice();
@@ -975,6 +1083,11 @@ pub const McpAdvertiseOptions = struct {
     /// threshold. 0 is "unknown", which keeps the documented default
     /// (deferred) rather than guessing the definitions fit.
     context_window_tokens: usize = 0,
+    /// bench-r11: which of the conditionally-always-loaded builtins this
+    /// session can actually reach (see `SessionShape`). The default describes
+    /// an interactive session, which is the set this file advertised before
+    /// the shape existed.
+    session: SessionShape = .{},
 };
 
 /// One tool round's two halves: the schemas this request carries, and the
@@ -1076,7 +1189,7 @@ fn collectAdvertisedSchemas(
         // Skip deferred tools: their name is surfaced separately via
         // the deferred-tool-names system reminder. The model fetches
         // the full schema via ToolSearch on demand.
-        if (isDeferredTool(schema) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
+        if (isDeferredToolFor(schema, options.session) and !(resource_tools_live and isMcpResourceToolName(schema.name))) continue;
         try out.ensureUnusedCapacity(1);
         const dup_name = try allocator.dupe(u8, schema.name);
         errdefer allocator.free(dup_name);
@@ -2069,6 +2182,73 @@ test "bench-r8: the advertised tool set stays inside its prefill budget" {
         );
         return error.TestUnexpectedResult;
     }
+}
+
+test "bench-r11: a one-shot run does not advertise a tool it cannot reach" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // An interactive session keeps the whole observed set -- the gate only
+    // ever subtracts, and only from a shape that cannot use the tool.
+    for ([_][]const u8{ "ExitPlanMode", "ReportFindings", "ScheduleWakeup", "ListAgents" }) |name| {
+        try testing.expect(isAlwaysLoadedToolNameFor(name, .{}));
+        try testing.expect(isAlwaysLoadedToolNameFor(name, .{ .interactive = true }));
+    }
+
+    const one_shot = SessionShape{ .interactive = false };
+    // No user to approve a plan, nothing to report a review under, no second
+    // invocation to wake, no peer to list.
+    try testing.expect(!isAlwaysLoadedToolNameFor("ExitPlanMode", one_shot));
+    try testing.expect(!isAlwaysLoadedToolNameFor("ReportFindings", one_shot));
+    try testing.expect(!isAlwaysLoadedToolNameFor("ScheduleWakeup", one_shot));
+    try testing.expect(!isAlwaysLoadedToolNameFor("ListAgents", one_shot));
+
+    // ...but the two with a reachable arm come straight back when it is on.
+    try testing.expect(isAlwaysLoadedToolNameFor("ExitPlanMode", .{ .interactive = false, .plan_mode = true }));
+    try testing.expect(isAlwaysLoadedToolNameFor("ReportFindings", .{ .interactive = false, .review_mode = true }));
+    // And a plan run does NOT get the review tool back by accident.
+    try testing.expect(!isAlwaysLoadedToolNameFor("ReportFindings", .{ .interactive = false, .plan_mode = true }));
+
+    // The floor is untouched: nothing a session needs to do work is gated.
+    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "Glob", "Grep", "ToolSearch", "Agent", "Skill", "AskUserQuestion" }) |name| {
+        try testing.expect(isAlwaysLoadedToolNameFor(name, one_shot));
+    }
+}
+
+test "bench-r11: the init line and the request agree on the one-shot set" {
+    // bench-r10 (d)'s defect, which the session shape could reintroduce: the
+    // `system:init` tool list and the request's `tools` array are two readers
+    // of one predicate, so they have to ask with the same shape.
+    const allocator = testing.allocator;
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const one_shot = SessionShape{ .interactive = false };
+
+    const names = try advertisedBuiltinToolNamesFor(allocator, null, one_shot);
+    defer allocator.free(names);
+
+    const schemas = try collectSchemasWithOptions(allocator, null, null, .{
+        .mode = .upfront,
+        .session = one_shot,
+    });
+    defer freeSchemas(allocator, schemas);
+
+    try testing.expectEqual(names.len, schemas.len);
+    for (names, schemas) |name, schema| {
+        try testing.expectEqualStrings(name, schema.name);
+    }
+    for ([_][]const u8{ "ExitPlanMode", "ReportFindings", "ScheduleWakeup", "ListAgents" }) |gated| {
+        for (names) |name| {
+            try testing.expect(!std.mem.eql(u8, name, gated));
+        }
+    }
+    // Not vacuous: the floor is still advertised.
+    var saw_bash = false;
+    for (names) |name| {
+        if (std.mem.eql(u8, name, "Bash")) saw_bash = true;
+    }
+    try testing.expect(saw_bash);
 }
 
 test "bench-r8: Bash points at the background output FILE, not at a deferred tool" {

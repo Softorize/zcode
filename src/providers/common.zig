@@ -13,6 +13,7 @@ const retry_policy = @import("../core/retry_policy.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
+const wire_protocol = @import("../core/wire_protocol.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
 /// effect on `std.log.scoped` call sites -- this file's HTTP retry trace is
 /// the shared client used by every provider, so tagging it `.api` gives the
@@ -3006,17 +3007,43 @@ pub fn writeSystemPromptJsonString(writer: anytype, text: []const u8) !void {
     try writer.writeAll("\"");
 }
 
-/// Build a multi-turn messages JSON array from ModelRequest history.
+/// How the chat-completions dialect in front of us spells a tool call's
+/// arguments. OpenAI (and everything that copied it -- azure, groq, deepseek,
+/// openrouter, vLLM, llama.cpp) takes `function.arguments` as a JSON-ENCODED
+/// STRING; Ollama's `/api/chat` takes the same field as a JSON OBJECT. Both
+/// reject the other spelling, so the one bit has to be told, not guessed.
+pub const ToolArgumentsShape = enum { json_string, json_object };
+
+pub const MultiTurnOptions = struct {
+    arguments: ToolArgumentsShape = .json_string,
+};
+
+/// Build a multi-turn messages JSON array from a ModelRequest.
 /// Used by OpenAI-compatible providers (openai, local, groq, deepseek,
 /// azure, openrouter) to construct proper role-alternating message arrays.
 ///
-/// When history is non-empty:
-///   [system, ...history_turns..., user(current_turn)]
-/// When history is empty (backwards compat):
-///   [system, user(full_prompt)]
-///
 /// Writes the complete `"messages":[...]` JSON fragment (without the key).
 pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelRequest) !void {
+    return writeMultiTurnMessagesWithOptions(writer, request, .{});
+}
+
+/// `writeMultiTurnMessages` with the dialect bit for `function.arguments`.
+///
+/// Three shapes, in priority order:
+///
+///   1. `wire_messages` set (every real agent turn): [system, ...the turn's
+///      own message array...], rendered natively -- an assistant message
+///      carries its `tool_calls`, and each tool result comes back as its own
+///      `{"role":"tool","tool_call_id":...}` message. See
+///      `writeWireMessagesAsOpenAi`.
+///   2. `history` non-empty, no wire messages (the `/btw` side question, the
+///      session titler): [system, instructions, ...history..., user(turn)].
+///   3. Neither: [system, user(full_prompt)].
+pub fn writeMultiTurnMessagesWithOptions(
+    writer: anytype,
+    request: *const types.ModelRequest,
+    options: MultiTurnOptions,
+) !void {
     try writer.writeAll("[");
 
     var msg_count: usize = 0;
@@ -3029,7 +3056,9 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
         msg_count += 1;
     }
 
-    if (request.history.len > 0) {
+    if (request.wire_messages.len > 0) {
+        try writeWireMessagesAsOpenAi(writer, request.wire_messages, options, &msg_count);
+    } else if (request.history.len > 0) {
         // The project instruction stack (`CLAUDE.md`, `ZCODE.md`, the
         // `.claude/rules/` entries) is rendered into the user packet ABOVE
         // `[HISTORY]`, and the final user message below is sliced from
@@ -3063,17 +3092,32 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
             msg_count += 1;
         }
 
+        // Defensive: if a caller ever reaches this legacy branch WITH a
+        // rendered packet, the final message below is sliced out of that
+        // packet and carries `[CONTEXT]` + `[USER]`, so a history that also
+        // holds the current user turn would send it twice. No current caller
+        // does -- see `indexOfDuplicateUserTurn`, and `prompt_engine` for
+        // where the real duplicate was fixed.
+        const duplicate_user_turn = indexOfDuplicateUserTurn(request.history, request.prompt);
+
         // Multi-turn: emit each history turn as a separate message.
-        // Tool turns are folded into user messages since OpenAI doesn't
-        // have a "tool" role in the basic chat API (function calling uses
-        // a different mechanism).
-        for (request.history) |turn| {
+        //
+        // A `.tool` turn goes out as a `user` message here. That is not a
+        // claim about the API -- the chat-completions API does have a `tool`
+        // role, and the `wire_messages` branch above uses it -- it is what is
+        // left when there is no `tool_call_id` to pair with: a flat
+        // `HistoryTurn` carries only text. Nothing that reaches THIS branch
+        // sends a `tools` array (the side question and the session titler),
+        // so no `tool_calls` reply is outstanding and a plain user message is
+        // the honest shape for it.
+        for (request.history, 0..) |turn, turn_index| {
+            if (duplicate_user_turn == turn_index) continue;
             if (msg_count > 0) try writer.writeAll(",");
             const role = switch (turn.role) {
                 .user => "user",
                 .assistant => "assistant",
                 .system => "system",
-                .tool => "user", // tool results go as user messages
+                .tool => "user",
             };
             // Check for image content blocks (from Read tool on image files)
             if (std.mem.indexOf(u8, turn.content, "<zcode-image ") != null) {
@@ -3107,6 +3151,302 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
     }
 
     try writer.writeAll("]");
+}
+
+/// The body of the packet's `[USER]` block: everything after `[USER]\n` up to
+/// the closing `</prompt-context>` tag (or the end), trimmed. "" when the text
+/// is not a rendered packet.
+fn packetUserTurnBody(prompt: []const u8) []const u8 {
+    const marker = "[USER]\n";
+    const at = std.mem.lastIndexOf(u8, prompt, marker) orelse return "";
+    var body = prompt[at + marker.len ..];
+    if (std.mem.lastIndexOf(u8, body, "</prompt-context>")) |close| {
+        body = body[0..close];
+    }
+    return std.mem.trim(u8, body, " \t\r\n");
+}
+
+/// Index of the one history turn that the packet's `[USER]` block re-renders,
+/// or null when none does. The LAST matching `.user` turn, so a user who sends
+/// the same message twice in a session still gets both turns -- only the one
+/// the packet is about to repeat is dropped.
+///
+/// DEFENSIVE, and legacy-only. The duplicate this guards against is fixed where
+/// it is made: `prompt_engine.renderUserPromptPacket` no longer prints the
+/// trailing `.user` turn that its own `[USER]` block is about to re-render. And
+/// the branch that calls this one is reached only by callers that do not build a
+/// packet at all (`core/side_question.zig`'s `/btw` prompt, the session titler),
+/// for which `packetUserTurnBody` returns "" and the skip never fires. It stays
+/// because the branch still accepts a packet from anywhere, and a packet paired
+/// with a history that already holds its user turn must not send it twice.
+fn indexOfDuplicateUserTurn(history: []const types.HistoryTurn, prompt: []const u8) ?usize {
+    const body = packetUserTurnBody(prompt);
+    if (body.len == 0) return null;
+    var i = history.len;
+    while (i > 0) {
+        i -= 1;
+        const turn = history[i];
+        if (turn.role != .user) continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, turn.content, " \t\r\n"), body)) return i;
+    }
+    return null;
+}
+
+/// Left where an image was in a tool result's text. The base64 bytes are NOT
+/// repeated here: they follow as a real `image_url` part on the next message,
+/// and sending them as prose as well would pay full text-token cost for a copy
+/// the model cannot see as an image.
+const TOOL_RESULT_IMAGE_PLACEHOLDER = "[image content follows in the next message]";
+
+/// Lead-in text for the `user` message that carries a tool result's images.
+const TOOL_RESULT_IMAGE_LEAD_IN = "Image content from the tool result above:";
+
+/// The `content` of a `tool` message whose result text carried
+/// `<zcode-image>` segments: the text around the images, with
+/// `TOOL_RESULT_IMAGE_PLACEHOLDER` standing in for each one. Written as one
+/// JSON string, escaped in place, so no intermediate allocation is needed.
+fn writeToolResultTextWithoutImages(writer: anytype, content: []const u8) !void {
+    try writer.writeAll("\"");
+    var remaining = content;
+    var wrote_any = false;
+    while (nextImageSegment(remaining)) |seg| {
+        if (seg.pre_text.len > 0) {
+            if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
+            try std.json.Stringify.encodeJsonStringChars(seg.pre_text, .{}, writer);
+            wrote_any = true;
+        }
+        if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
+        try std.json.Stringify.encodeJsonStringChars(TOOL_RESULT_IMAGE_PLACEHOLDER, .{}, writer);
+        wrote_any = true;
+        remaining = remaining[seg.consumed..];
+    }
+    if (remaining.len > 0) {
+        if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
+        try std.json.Stringify.encodeJsonStringChars(remaining, .{}, writer);
+    }
+    try writer.writeAll("\"");
+}
+
+/// The `image_url` parts of one tool result, each preceded by a comma so they
+/// append to a content array that already holds the lead-in text part.
+fn writeImagePartsOnly(writer: anytype, content: []const u8) !void {
+    var remaining = content;
+    while (nextImageSegment(remaining)) |seg| {
+        try writer.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+        try writer.writeAll(seg.media_type);
+        try writer.writeAll(";base64,");
+        try writer.writeAll(seg.base64_data);
+        try writer.writeAll("\"}}");
+        remaining = remaining[seg.consumed..];
+    }
+}
+
+/// Render a Messages-API message array (`core/wire_turn.zig`'s output) into
+/// the chat-completions shape.
+///
+/// This is the seam where the native tool-call protocol was being thrown away.
+/// zcode sends `tools:[...]`, the server answers with `tool_calls`, and
+/// `extractors.PendingToolCall` already parses the `tool_call_id` -- but the
+/// request built from the flat `HistoryTurn` list had no field to put it in, so
+/// every reply went back as prose in a `user` message with `tool_calls:[]` and
+/// no `tool_call_id` anywhere. A tool-call-only assistant turn (empty text)
+/// vanished from the request entirely, which is the same root: a content-only
+/// renderer has nothing to emit for a turn whose only payload is a call.
+///
+/// The mapping, per block:
+///   * assistant `text`      -> that message's `content`
+///   * assistant `tool_use`  -> an entry in that message's `tool_calls`
+///   * user `tool_result`    -> its OWN `{"role":"tool","tool_call_id":...}`
+///                              message, emitted ahead of the user text, which
+///                              is where the API requires the answers to a
+///                              `tool_calls` message to sit
+///   * a `tool_result` whose text carries a `<zcode-image>` segment (a Read of
+///                              a PNG or JPEG is the normal way this happens)
+///                              -> the text, with a placeholder where the
+///                              image was, in the `tool` message, and the
+///                              image itself as a real `image_url` part on a
+///                              follow-up `user` message. A `tool` message may
+///                              not carry an image part, so the picture has to
+///                              follow the answer; and it has to follow ALL of
+///                              them, because nothing may sit between a
+///                              `tool_calls` message and its answers.
+///   * assistant `thinking`  -> dropped. There is no chat-completions field
+///                              for an echoed reasoning block, and inventing
+///                              one is how a request gets rejected.
+///
+/// `msg_count` is the caller's running comma state, so the system message
+/// already written stays accounted for.
+fn writeWireMessagesAsOpenAi(
+    writer: anytype,
+    messages: []const wire_protocol.Message,
+    options: MultiTurnOptions,
+    msg_count: *usize,
+) !void {
+    for (messages) |message| {
+        const is_assistant = std.mem.eql(u8, message.role, "assistant");
+
+        // Tool results first: they answer the `tool_calls` of the message
+        // before them, so nothing may come between.
+        if (!is_assistant) {
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_result => |tr| {
+                        if (msg_count.* > 0) try writer.writeAll(",");
+                        try writer.print(
+                            "{{\"role\":\"tool\",\"tool_call_id\":{f},\"content\":",
+                            .{std.json.fmt(tr.tool_use_id, .{})},
+                        );
+                        if (hasImageSegment(tr.content)) {
+                            try writeToolResultTextWithoutImages(writer, tr.content);
+                        } else {
+                            try writer.print("{f}", .{std.json.fmt(tr.content, .{})});
+                        }
+                        try writer.writeAll("}");
+                        msg_count.* += 1;
+                    },
+                    else => {},
+                }
+            }
+
+            // Then the images those results carried, each as its own `user`
+            // message. The base64 blob is useless as prose: the model sees no
+            // image and the request pays full text-token cost for the bytes,
+            // which is what happened while this renderer serialised every
+            // result as a flat JSON string.
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_result => |tr| {
+                        if (!hasImageSegment(tr.content)) continue;
+                        if (msg_count.* > 0) try writer.writeAll(",");
+                        try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" ++
+                            TOOL_RESULT_IMAGE_LEAD_IN ++ "\"}");
+                        try writeImagePartsOnly(writer, tr.content);
+                        try writer.writeAll("]}");
+                        msg_count.* += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        var text_blocks: usize = 0;
+        var tool_use_blocks: usize = 0;
+        for (message.content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    text_blocks += 1;
+                },
+                .tool_use => tool_use_blocks += 1,
+                else => {},
+            }
+        }
+        if (text_blocks == 0 and tool_use_blocks == 0) continue;
+
+        if (msg_count.* > 0) try writer.writeAll(",");
+        try writer.print("{{\"role\":\"{s}\",\"content\":", .{if (is_assistant) "assistant" else "user"});
+
+        if (text_blocks == 0) {
+            // A tool-call-only assistant turn. `null` rather than `""` is the
+            // documented shape for "this message is only tool calls".
+            try writer.writeAll("null");
+        } else {
+            try writeWireTextContent(writer, message.content, text_blocks);
+        }
+
+        if (tool_use_blocks > 0) {
+            try writer.writeAll(",\"tool_calls\":[");
+            var written: usize = 0;
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_use => |tu| {
+                        if (written > 0) try writer.writeAll(",");
+                        try writer.print(
+                            "{{\"id\":{f},\"type\":\"function\",\"function\":{{\"name\":{f},\"arguments\":",
+                            .{ std.json.fmt(tu.id, .{}), std.json.fmt(tu.name, .{}) },
+                        );
+                        switch (options.arguments) {
+                            .json_string => try writer.print("{f}", .{std.json.fmt(tu.input, .{})}),
+                            .json_object => try writer.writeAll(tu.input),
+                        }
+                        try writer.writeAll("}}");
+                        written += 1;
+                    },
+                    else => {},
+                }
+            }
+            try writer.writeAll("]");
+        }
+
+        try writer.writeAll("}");
+        msg_count.* += 1;
+    }
+}
+
+/// Write the `content` value for one wire message's text blocks. Several text
+/// blocks in one message (the round delta appended after the opening packet,
+/// say) concatenate with a blank line between them, which is how the same
+/// message reads on the Anthropic path. A `<zcode-image>` tag anywhere in the
+/// text switches the whole value to the multi-part array form.
+fn writeWireTextContent(
+    writer: anytype,
+    content: []const wire_protocol.ContentBlock,
+    text_blocks: usize,
+) !void {
+    var has_image = false;
+    for (content) |block| {
+        switch (block) {
+            .text => |t| if (t.text.len > 0 and hasImageSegment(t.text)) {
+                has_image = true;
+            },
+            else => {},
+        }
+    }
+
+    if (has_image) {
+        try writer.writeAll("[");
+        var written: usize = 0;
+        for (content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    if (written > 0) try writer.writeAll(",");
+                    try writeContentWithImages(writer, t.text);
+                    written += 1;
+                },
+                else => {},
+            }
+        }
+        try writer.writeAll("]");
+        return;
+    }
+
+    if (text_blocks == 1) {
+        for (content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    try writer.print("{f}", .{std.json.fmt(t.text, .{})});
+                    return;
+                },
+                else => {},
+            }
+        }
+        return;
+    }
+
+    // Several text blocks: one JSON string, blank line between them, escaped
+    // in place so no intermediate allocation is needed.
+    try writer.writeAll("\"");
+    var written: usize = 0;
+    for (content) |block| {
+        switch (block) {
+            .text => |t| if (t.text.len > 0) {
+                if (written > 0) try std.json.Stringify.encodeJsonStringChars("\n\n", .{}, writer);
+                try std.json.Stringify.encodeJsonStringChars(t.text, .{}, writer);
+                written += 1;
+            },
+            else => {},
+        }
+    }
+    try writer.writeAll("\"");
 }
 
 /// Parsed <zcode-image ...> tag contents. `pre_text` is the content
@@ -3246,6 +3586,10 @@ pub fn writeContentWithImagesGemini(writer: anytype, content: []const u8) !void 
 
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
+        // No `"type"` key: that is the OpenAI spelling. A Gemini `Part` has no
+        // such field, and Google's protobuf-JSON parser rejects an unknown one
+        // outright (`Unknown name "type" at 'contents[N].parts[M]'`), so the
+        // whole request 400s. Same shape as the `pre_text` branch above.
         try writer.writeAll("{\"text\":");
         try writer.print("{f}", .{std.json.fmt(remaining, .{})});
         try writer.writeAll("}");
@@ -3300,6 +3644,278 @@ const instruction_packet =
     "[HISTORY]\nuser: earlier question\n\n" ++
     "[CONTEXT]\ngit status clean\n\n" ++
     "[USER]\nwhat is the codename\n</prompt-context>\n";
+
+// bench-r11 fixtures: one turn's wire conversation, in the shape
+// `core/wire_turn.zig` hands to an adapter -- the opening user packet, an
+// assistant message that answered with text plus a tool call, and the user
+// message carrying that call's result.
+const wire_tool_round = [_]wire_protocol.Message{
+    .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nlist the files" } }} },
+    .{ .role = "assistant", .content = &.{
+        .{ .text = .{ .text = "Listing them." } },
+        .{ .tool_use = .{ .id = "call_abc", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+    } },
+    .{ .role = "user", .content = &.{
+        .{ .tool_result = .{ .tool_use_id = "call_abc", .content = "a.txt\nb.txt", .is_error = false } },
+        .{ .text = .{ .text = "[BUDGET]\nctx_window=200000" } },
+    } },
+};
+
+test "bench-r11: a tool round goes out in the native chat-completions shape" {
+    // The fault this pins: zcode sends `tools:[...]`, the server answers with
+    // `tool_calls`, and the reply used to go back as prose in a `user`
+    // message -- `tool_calls:[]` on every message and no `tool_call_id`
+    // anywhere, so the model's own call ids were discarded every round.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &wire_tool_round,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // The assistant's call, with the id the MODEL minted and OpenAI's
+    // JSON-string `arguments`.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "\"tool_calls\":[{\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]",
+    ) != null);
+    // The answer, as a tool-role message keyed to the same id.
+    const tool_msg = std.mem.indexOf(
+        u8,
+        body,
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_abc\",\"content\":\"a.txt\\nb.txt\"}",
+    );
+    try testing.expect(tool_msg != null);
+    // The tool message answers the assistant's `tool_calls`, so it comes
+    // after that message and before the user text that followed it.
+    const assistant_at = std.mem.indexOf(u8, body, "{\"role\":\"assistant\"").?;
+    const budget_at = std.mem.indexOf(u8, body, "[BUDGET]").?;
+    try testing.expect(assistant_at < tool_msg.?);
+    try testing.expect(tool_msg.? < budget_at);
+    // And nothing claims an empty tool-call list.
+    try testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\":[]") == null);
+}
+
+test "bench-r11: a tool-call-only assistant turn still reaches the wire" {
+    // The "assistant message omitted entirely" half of the same fault: a
+    // turn whose only payload is a tool call has empty text, and a
+    // content-only renderer had nothing to emit for it.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nrun it" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_only", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    try testing.expect(std.mem.indexOf(u8, body, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"id\":\"call_only\"") != null);
+}
+
+test "bench-r11 r2: an image in a tool result still reaches an OpenAI-shaped provider" {
+    // Reading a PNG or JPEG puts a `<zcode-image>` block in the tool result
+    // (`tools/file.zig`), and the agent loop puts that text into the wire
+    // conversation verbatim. Serialising the result as a plain JSON string
+    // ships the base64 blob as literal text in a `{"role":"tool"}` message:
+    // the model sees no image at all, and the request pays full text-token
+    // cost for the bytes. The Anthropic path already special-cases this
+    // (`writeContentWithImagesAnthropic` inside the `tool_result` block), so
+    // the gap was specific to the chat-completions renderer.
+    //
+    // chat-completions does not allow an image part in a `tool` message, so
+    // the picture has to FOLLOW the answer as its own `user` message.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const result_text = "read image shot.png\n" ++
+        "<zcode-image media_type=\"image/png\" path=\"shot.png\" bytes=\"2\">\naGk=\n</zcode-image>";
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nread shot.png" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_img", .name = "Read", .input = "{\"file_path\":\"shot.png\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_img", .content = result_text, .is_error = false } },
+            .{ .text = .{ .text = "[BUDGET]\nctx_window=200000" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // A real vision part, with the data URI the API wants.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGk=\"}}",
+    ) != null);
+    // The answer still pairs with the call it answered, and the image comes
+    // after it -- nothing may sit between a `tool_calls` message and its
+    // answers.
+    const tool_at = std.mem.indexOf(u8, body, "\"tool_call_id\":\"call_img\"").?;
+    const image_at = std.mem.indexOf(u8, body, "\"image_url\"").?;
+    try testing.expect(tool_at < image_at);
+    // The image rides a `user` message, because a `tool` message may not
+    // carry an image part.
+    const follow_up = std.mem.indexOf(u8, body, "{\"role\":\"user\",\"content\":[{\"type\":\"text\"").?;
+    try testing.expect(tool_at < follow_up);
+    try testing.expect(follow_up < image_at);
+    // The blob goes out ONCE, as image data -- not also as prose.
+    var blob_hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "aGk=")) |at| {
+        blob_hits += 1;
+        from = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), blob_hits);
+    // And the internal tag never reaches the wire.
+    try testing.expect(std.mem.indexOf(u8, body, "<zcode-image") == null);
+    // The result's own text is still answered under the call's id.
+    try testing.expect(std.mem.indexOf(u8, body, "read image shot.png") != null);
+}
+
+test "bench-r11: an unsigned thinking block is not echoed into a chat request" {
+    // There is no chat-completions field for an echoed reasoning block, so
+    // the renderer drops it rather than inventing a key the server rejects.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "assistant", .content = &.{
+            .{ .thinking = .{ .thinking = "REASONING-MARKER", .signature = "sig" } },
+            .{ .text = .{ .text = "done" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+    try testing.expect(std.mem.indexOf(u8, body, "REASONING-MARKER") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"content\":\"done\"") != null);
+}
+
+test "bench-r11: Ollama's dialect takes function arguments as an object" {
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const request = types.ModelRequest{
+        .model = "qwen2.5-coder",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &wire_tool_round,
+    };
+    try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = .json_object });
+    const body = buf.items();
+
+    try testing.expect(std.mem.indexOf(u8, body, "\"arguments\":{\"command\":\"ls\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"arguments\":\"{") == null);
+}
+
+test "bench-r11: the legacy branch does not send a packet's user turn twice" {
+    // The defensive half of the duplicate-user-turn guard: a packet paired
+    // with a history that already holds its `[USER]` text. No production
+    // caller reaches this branch with a packet (the real duplicate lives
+    // inside the packet, and `prompt_engine.renderUserPromptPacket` is where
+    // it is removed), but the branch accepts one, so the shape is pinned.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "earlier question", .timestamp = 0 },
+        .{ .role = .assistant, .content = "earlier answer", .timestamp = 0 },
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &history,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "what is the codename")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), hits);
+    // The one copy is the packet's, so the per-turn context came with it.
+    try testing.expect(std.mem.indexOf(u8, body, "git status clean") != null);
+    // The earlier turns are untouched.
+    try testing.expect(std.mem.indexOf(u8, body, "earlier question") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "earlier answer") != null);
+}
+
+test "bench-r11: a repeated user message is not mistaken for the duplicate" {
+    // Only the turn the packet is about to re-render is dropped. A user who
+    // sends the same message twice keeps both turns.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+        .{ .role = .assistant, .content = "BENCH-MARKER-7F3A", .timestamp = 0 },
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &history,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "what is the codename")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    // One surviving history turn plus the packet's own `[USER]` block.
+    try testing.expectEqual(@as(usize, 2), hits);
+}
 
 test "writeMultiTurnMessages carries CLAUDE.md into a multi-turn request" {
     // The regression this pins: the final user message is sliced from

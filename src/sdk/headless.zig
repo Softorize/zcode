@@ -54,6 +54,7 @@ const mcp_client = @import("../mcp/client.zig");
 const browser_bridge_mod = @import("../mcp/browser_bridge.zig");
 const prompt_sections = @import("../core/prompt_sections.zig");
 const tool_schemas = @import("../tools/tool_schemas.zig");
+const agents_mod = @import("../core/agents.zig");
 const uuid_mod = @import("../core/uuid.zig");
 const plugins_mod = @import("../core/plugins.zig");
 const http_common = @import("../providers/common.zig");
@@ -1614,6 +1615,32 @@ fn loadInitPermissionRules(
     store.loadFromCliToolFlags(cfg.allowed_tools, cfg.disallowed_tools) catch {};
 }
 
+/// bench-r11: the session shape the `system:init` tool list has to describe,
+/// which is by definition the one the turn's own request is built with. This
+/// path is always non-interactive; the plan and review arms come from the
+/// resolved permission mode and the `--agent` spec, the same two inputs the
+/// turn loop reads (`agent_tools.effectiveMode`).
+///
+/// A `--agent` name that no longer resolves falls back to the execution arm
+/// rather than failing the init line -- which is the same thing the turn loop
+/// would do with an agent it could not activate.
+fn initSessionShape(rc: RunContext, permission_mode: []const u8) tool_schemas.SessionShape {
+    var shape = tool_schemas.SessionShape{ .interactive = false };
+    if (std.mem.eql(u8, permission_mode, "plan")) shape.plan_mode = true;
+    if (rc.initial_agent) |name| {
+        if (agents_mod.findByName(rc.allocator, rc.cwd, name) catch null) |found| {
+            var spec = found;
+            defer spec.deinit(rc.allocator);
+            switch (spec.mode) {
+                .planning => shape.plan_mode = true,
+                .review => shape.review_mode = true,
+                else => {},
+            }
+        }
+    }
+    return shape;
+}
+
 pub fn buildInitInfo(
     rc: RunContext,
     buf: *InitBuf,
@@ -1629,7 +1656,16 @@ pub fn buildInitInfo(
     // constant, which cannot express the `CLAUDE_CODE_ENABLE_TASKS` arm or the
     // MCP resource-tool promotion and so made the init line disagree with the
     // request on four names in every default run.
-    const advertised = try tool_schemas.advertisedBuiltinToolNames(allocator, rc.mcp);
+    //
+    // bench-r11: and with the same session shape, which is the other thing
+    // the constant cannot express -- this is a non-interactive run, so the
+    // four conditionally-always-loaded builtins are deferred here unless the
+    // plan/review arm that makes one of them reachable is on.
+    const advertised = try tool_schemas.advertisedBuiltinToolNamesFor(
+        allocator,
+        rc.mcp,
+        initSessionShape(rc, permission_mode),
+    );
     defer allocator.free(advertised);
 
     // ...minus whatever this invocation removed by name. `ToolVisibility` is
