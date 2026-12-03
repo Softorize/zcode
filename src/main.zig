@@ -1679,7 +1679,8 @@ pub fn main(init: std.process.Init) !void {
     //
     // And AFTER `installRunKind`, for the reason that call's own comment
     // gives: the GRANTING half of this family (`excludedCommands`,
-    // `filesystem.allowRead`/`allowWrite`, `autoAllowBashIfSandboxed`) is
+    // `filesystem.allowRead`/`allowWrite`, `filesystem.disabled`,
+    // `autoAllowBashIfSandboxed`) is
     // gated on `workspace_trust.verdict` for the two repo-supplied scopes, and
     // the verdict depends on the run kind. Loading first would have read
     // `<cwd>/.claude/settings.json` with the run kind still `.unknown`.

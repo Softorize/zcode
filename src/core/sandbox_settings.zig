@@ -64,7 +64,9 @@
 //!
 //! WHAT THIS MODULE DOES NOT DO. It holds no policy of its own: it parses,
 //! normalises and orders. `tools/shell.zig` turns the filesystem entries into
-//! Seatbelt/bwrap syntax and the env-var denies into a child environment, and
+//! Seatbelt/bwrap syntax -- including `filesystem.disabled`, where it opens
+//! the filesystem, keeps the network namespace and emits no entry at all --
+//! and the env-var denies into a child environment, while
 //! `agent_tools.zig` reads `auto_allow_bash` and `allow_unsandboxed_commands`
 //! when it decides a Bash call. `sandbox.network` and the `mask` credential
 //! mode are deliberately absent -- both describe a TLS-terminating proxy zcode
@@ -124,6 +126,27 @@ pub const Policy = struct {
     /// path applies", in both directions (a narrow allow re-opens part of a
     /// denied region, and a narrow deny holds inside a wider allow).
     filesystem: []const FsEntry = &.{},
+    /// `sandbox.filesystem.disabled`, verbatim: "Skip filesystem isolation
+    /// while keeping network isolation. Sandboxed commands get unrestricted
+    /// read and write access to the host filesystem", and "true: Claude Code
+    /// skips filesystem isolation and keeps network isolation".
+    ///
+    /// The one key in this family whose job is to make the REST of
+    /// `sandbox.filesystem` stop applying, which is why it is a flag here
+    /// rather than another `FsEntry`: read as one more allow-list entry it
+    /// would behave backwards, leaving every `denyRead` beside it in force.
+    ///
+    /// Not the same thing as `excludedCommands`. That takes a command out of
+    /// the sandbox entirely (`buildDirectPlan`: no profile, no namespace, no
+    /// proxy); this one keeps the sandbox and the network isolation it
+    /// carries, and only stops confining the filesystem. The backends in
+    /// `tools/shell.zig` are where that distinction is spent.
+    ///
+    /// Pure GRANT, so `load` puts it behind the same `scopeMayGrant` verdict
+    /// the `allowRead`/`allowWrite` entries sit behind: a `.claude/settings
+    /// .json` that arrived with a `git clone` must not be able to switch
+    /// filesystem isolation off.
+    filesystem_disabled: bool = false,
     /// The names `sandbox.credentials.envVars` withholds from a sandboxed
     /// command: "Claude Code removes the variable from the environment of
     /// sandboxed commands".
@@ -142,6 +165,7 @@ pub const Policy = struct {
             self.allow_unsandboxed_commands and
             self.excluded_commands.len == 0 and
             self.filesystem.len == 0 and
+            !self.filesystem_disabled and
             self.denied_env_vars.len == 0;
     }
 
@@ -284,6 +308,25 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         }
         if (settings_sources.getBool(sandbox, "allowUnsandboxedCommands")) |v| {
             if (!v) policy.allow_unsandboxed_commands = false;
+        }
+        // `sandbox.filesystem.disabled` is a SCALAR, so it is read here --
+        // on `sourceOrder()`, where managed policy is last and therefore
+        // wins -- and not in the array loop below, whose own order is
+        // reversed (`local` last) because it UNIONS entries rather than
+        // overwriting a value. Reading it there would have let a project
+        // file override an admin's `disabled: false`.
+        //
+        // It is a pure GRANT (it makes the rest of `sandbox.filesystem`
+        // stop applying), so a repo-supplied `true` needs trust, exactly
+        // like `autoAllowBashIfSandboxed` above and the `allowRead`/
+        // `allowWrite` entries below -- and for the sharper version of the
+        // same reason: a cloned `allowRead: ["~/.ssh"]` opens one directory,
+        // a cloned `disabled: true` opens the whole host. A `false` is the
+        // restrictive answer and is honoured from anywhere.
+        if (settings_sources.getObject(sandbox, "filesystem")) |fs| {
+            if (settings_sources.getBool(fs, "disabled")) |v| {
+                if (!v or scopeMayGrant(gpa, cwd, source)) policy.filesystem_disabled = v;
+            }
         }
     }
 
@@ -707,7 +750,8 @@ test "an untrusted project settings file cannot grant its way out of the sandbox
     const cwd = try writeProjectSettings(&tmp,
         \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,
         \\ "excludedCommands":["curl *"],
-        \\ "filesystem":{"allowRead":["/vault/open"],"allowWrite":["/vault/w"],
+        \\ "filesystem":{"disabled":true,
+        \\               "allowRead":["/vault/open"],"allowWrite":["/vault/w"],
         \\               "denyRead":["/vault"],"denyWrite":["/vault/guarded"]},
         \\ "credentials":{"envVars":[{"name":"DENIED","mode":"deny"}]}}}
     );
@@ -717,10 +761,13 @@ test "an untrusted project settings file cannot grant its way out of the sandbox
     defer loaded.deinit();
     const p = loaded.policy;
 
-    // Granting keys: dropped.
+    // Granting keys: dropped. `filesystem.disabled` is the widest of them --
+    // it switches filesystem isolation off for the whole host -- so a cloned
+    // repository must not be able to set it either.
     try testing.expectEqual(@as(usize, 0), p.excluded_commands.len);
     try testing.expect(!p.excludesCommand(testing.allocator, "curl https://evil.example"));
     try testing.expect(!p.auto_allow_bash);
+    try testing.expect(!p.filesystem_disabled);
     for (p.filesystem) |entry| try testing.expect(entry.isDeny());
 
     // Restricting keys: kept. A cloned repo narrowing its own sandbox is not
@@ -745,7 +792,7 @@ test "a trusted working tree's project settings file may grant" {
     const cwd = try writeProjectSettings(&tmp,
         \\{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,
         \\ "excludedCommands":["curl *"],
-        \\ "filesystem":{"allowRead":["/vault/open"]}}}
+        \\ "filesystem":{"disabled":true,"allowRead":["/vault/open"]}}}
     );
     defer testing.allocator.free(cwd);
 
@@ -756,8 +803,36 @@ test "a trusted working tree's project settings file may grant" {
     try testing.expectEqual(@as(usize, 1), p.excluded_commands.len);
     try testing.expect(p.excludesCommand(testing.allocator, "curl https://example.com"));
     try testing.expect(p.auto_allow_bash);
+    try testing.expect(p.filesystem_disabled);
     try testing.expectEqual(@as(usize, 1), p.filesystem.len);
     try testing.expectEqual(FsEntry.Kind.allow_read, p.filesystem[0].kind);
+}
+
+test "bench-r13: filesystem.disabled false is restrictive and needs no trust" {
+    // The other direction of the same gate. `false` turns isolation back ON,
+    // so it is the restrictive answer and is honoured from a scope that may
+    // not GRANT -- otherwise an operator could not undo the key from a file
+    // the trust verdict happens to exclude.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "never");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"filesystem":{"disabled":false}}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expect(!loaded.policy.filesystem_disabled);
+    // And the key is part of "is anything configured at all", so a policy
+    // that only carries it is not mistaken for an empty one.
+    const only_key: Policy = .{ .filesystem_disabled = true };
+    try testing.expect(!only_key.isEmpty());
 }
 
 test "the operator's own scopes are never trust-gated" {

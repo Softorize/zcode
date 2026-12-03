@@ -2034,9 +2034,22 @@ fn appendLinuxBwrapArgv(
     // then unshares, then builds the new root. Mount operations are not.
     try appendOwnedArg(argv, allocator, "--unshare-net");
 
-    // (1) the read-only host tree. MUST precede --proc/--dev and the
-    // writable binds -- see the contract above.
-    try appendOwnedArg(argv, allocator, "--ro-bind");
+    // (1) the host tree. MUST precede --proc/--dev and the writable binds --
+    // see the contract above.
+    //
+    // `sandbox.filesystem.disabled` ("Skip filesystem isolation while keeping
+    // network isolation. Sandboxed commands get unrestricted read and write
+    // access to the host filesystem") binds it READ-WRITE instead, which is
+    // the whole of what it takes here: `--unshare-net` above is unconditional,
+    // so network isolation survives, and the operator's own
+    // `sandbox.filesystem` entries are skipped below. Not the same thing as
+    // `excludedCommands`, which skips bwrap entirely and takes the network
+    // namespace with it. `--sandbox read-only` still wins, for the same
+    // reason it outranks an `allowWrite` entry: it is the user's own
+    // command-line choice, not a settings file's.
+    const open_filesystem = policy.filesystem_disabled and
+        !std.mem.eql(u8, sandbox_profile, "read-only");
+    try appendOwnedArg(argv, allocator, if (open_filesystem) "--bind" else "--ro-bind");
     try appendOwnedArg(argv, allocator, "/");
     try appendOwnedArg(argv, allocator, "/");
 
@@ -2065,7 +2078,13 @@ fn appendLinuxBwrapArgv(
     // (4) the operator's `sandbox.filesystem` policy, last of all, so it
     // covers every bind above it -- including the workspace, which is what a
     // `denyWrite` "inside a directory that is otherwise writable" needs.
-    try appendLinuxFilesystemPolicy(argv, allocator, sandbox_profile, policy);
+    //
+    // Skipped entirely under `filesystem.disabled`: the key's job is to make
+    // these entries stop applying, and a `--tmpfs` for a `denyRead` emitted
+    // after the binds above would cover the path whatever (1) did.
+    if (!policy.filesystem_disabled) {
+        try appendLinuxFilesystemPolicy(argv, allocator, sandbox_profile, policy);
+    }
 
     try appendOwnedArg(argv, allocator, "--chdir");
     try appendOwnedArg(argv, allocator, resolved_cwd);
@@ -2343,6 +2362,30 @@ fn buildMacosProfile(
         if (temp_dir) |dir| {
             try appendWriteAccess(&out, allocator, dir);
         }
+    }
+
+    // `sandbox.filesystem.disabled`: "Skip filesystem isolation while keeping
+    // network isolation. Sandboxed commands get unrestricted read and write
+    // access to the host filesystem."
+    //
+    // So: open the filesystem and emit NO operator entries -- the key's whole
+    // job is to make the rest of `sandbox.filesystem` stop applying, and an
+    // emitted `denyRead` would outrank the grant below it and do the
+    // opposite. The network stays shut because `(deny default)` above never
+    // allowed it and nothing here does either, which is the half of the
+    // sentence that distinguishes this from `excludedCommands` -- that one
+    // leaves the sandbox altogether (`buildDirectPlan`), network included.
+    //
+    // `read-only` is the exception, and it is the same bargain `allowWrite`
+    // strikes four lines down in `appendFilesystemPolicy`: `--sandbox
+    // read-only` is the user's own command-line "nothing may be written", and
+    // a settings file does not undo it. Reads are unrestricted either way.
+    if (policy.filesystem_disabled) {
+        try out.writer().writeAll("(allow file-read*)\n");
+        if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
+            try out.writer().writeAll("(allow file-write*)\n");
+        }
+        return out.toOwnedSlice();
     }
 
     // LAST, so every operator deny outranks the grants above it and a narrower
@@ -4269,6 +4312,112 @@ test "allowWrite cannot re-open writes under the read-only profile" {
     );
     try testing.expect(argvIndexOfBind(argv.items, "--bind-try", "/tmp/build") == null);
     try testing.expect(argvIndexOf(argv.items, "--tmpfs") != null);
+}
+
+test "bench-r13: filesystem.disabled opens the filesystem and keeps the network shut" {
+    // Documented (settings-reference, `sandbox.filesystem.disabled`): "Skip
+    // filesystem isolation while keeping network isolation. Sandboxed
+    // commands get unrestricted read and write access to the host
+    // filesystem", with "true: Claude Code skips filesystem isolation and
+    // keeps network isolation".
+    //
+    // Both halves are the test. The `denyRead` entry beside the key is the
+    // one that must stop applying -- this key's job is to make the rest of
+    // `sandbox.filesystem` stop applying, so an emitted deny would outrank
+    // the grant and do the exact opposite of the sentence.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .filesystem_disabled = true,
+        .filesystem = &entries,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-read*)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write*)\n") != null);
+    // The operator's own entries are gone, not merely outranked.
+    try testing.expect(std.mem.indexOf(u8, profile, "/vault") == null);
+    // Network isolation survives: `(deny default)` stands and nothing here
+    // allows a socket. This is what separates the key from
+    // `excludedCommands`, which leaves the sandbox altogether.
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny default)") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "network") == null);
+
+    // `--sandbox read-only` is the user's own command-line choice and a
+    // settings file does not undo it -- the same bargain `allowWrite` strikes.
+    const read_only = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "read-only",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(read_only);
+    try testing.expect(std.mem.indexOf(u8, read_only, "(allow file-read*)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, read_only, "(allow file-write*)\n") == null);
+
+    // The bwrap argv says the same thing: the host root is bound read-WRITE,
+    // the network namespace is still unshared, and no entry is emitted.
+    // (Linux-only behaviour; this asserts the argv, which is what CI's
+    // ubuntu-latest job then runs for real.)
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    try testing.expect(argvIndexOfBind(argv.items, "--bind", "/") != null);
+    try testing.expect(argvIndexOfBind(argv.items, "--ro-bind", "/") == null);
+    try testing.expect(argvIndexOf(argv.items, "--unshare-net") != null);
+    try testing.expect(argvIndexOf(argv.items, "--tmpfs") == null);
+    for (argv.items) |arg| try testing.expect(!std.mem.eql(u8, arg, "/vault"));
+}
+
+test "bench-r13: without filesystem.disabled a denyRead still fails closed" {
+    // The sibling of the scenario above: same entry, same command, key
+    // absent. Neither may pass by always allowing or always refusing.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_read, .path = "/vault", .is_pattern = false },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny file-read* (subpath \"/vault\")") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-read*)\n") == null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow file-write*)\n") == null);
 }
 
 test "a wildcard filesystem entry becomes an anchored Seatbelt regex, deny only" {
