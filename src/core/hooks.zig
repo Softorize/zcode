@@ -118,9 +118,13 @@ pub const HookContext = struct {
     /// Claude Code ignores `continue: false`" (hooks#taskcompleted-decision-
     /// control). That is a property of the CALL the hook fired on, not of the
     /// event -- the same TaskCompleted hook firing at the end of a teammate's
-    /// turn does honour `continue: false` ("the teammate goes idle with the
-    /// task still in progress") -- so the opt-out lives on the context the
-    /// firing site builds and defaults to off for everything else.
+    /// turn, or on a `TaskOutput` call, does honour `continue: false` ("the
+    /// teammate goes idle with the task still in progress") -- so the opt-out
+    /// lives on the context the firing site builds and defaults to off for
+    /// everything else. `runTaskCompletedHook` therefore takes it as an
+    /// argument rather than asserting a value: TaskCompleted has three firing
+    /// sites and only one of them is a `TaskUpdate` call (see
+    /// `task.TaskCompletedGate`).
     ignore_continue_false: bool = false,
     // hooks-permissions-10: Notification's required, separate category field
     // (distinct from `message`, the free-text body). See hook_io.LifecycleFields'
@@ -1188,22 +1192,29 @@ pub const TaskCompletedResult = struct {
 /// The message is `result.output`, which is where both documented spellings
 /// land (a blocking hook's stderr when it wrote nothing on stdout; the JSON
 /// `reason` when it did). Deliberately NOT `stop_reason`: that carries
-/// `continue: false`'s `stopReason`, which this call ignores -- see
+/// `continue: false`'s `stopReason`, which only a caller passing
+/// `ignore_continue_false = true` discards -- see
 /// `HookContext.ignore_continue_false`.
+///
+/// `ignore_continue_false` is the CALLER's to decide, not this helper's,
+/// because the documented opt-out is "on a `TaskUpdate` call" and this event
+/// has more than one firing site: `TaskOutput` with an `output` argument and a
+/// background agent recording its own finish both reach the same gate, and
+/// neither is a `TaskUpdate` call. See `task.TaskCompletedGate`, which is
+/// where each site's answer is written down.
 pub fn runTaskCompletedHook(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     task_id: []const u8,
     task_subject: []const u8,
+    ignore_continue_false: bool,
 ) !TaskCompletedResult {
     var result = try run(allocator, .{
         .event = .task_completed,
         .cwd = cwd,
         .task_id = task_id,
         .task_subject = task_subject,
-        // The only firing site is a `TaskUpdate` call, where the docs say
-        // `continue: false` is ignored.
-        .ignore_continue_false = true,
+        .ignore_continue_false = ignore_continue_false,
     });
     defer result.deinit(allocator);
 
