@@ -676,6 +676,275 @@ fn literalPath(allocator: Allocator, raw: []const u8) !LiteralPath {
     return .{ .path = try out.toOwnedSlice(allocator) };
 }
 
+// --- "did this command VIEW one file?" -------------------------------------
+//
+// A sibling question to `collect`'s. `collect` asks which files a command
+// NAMES, for the permission layer. This asks the narrower question the
+// read-before-edit gate needs: did this command put one file's text in front
+// of the model, so that an Edit or Write on that file is no longer blind?
+//
+// Documented (tools reference, Edit tool behavior): "Claude can also edit a
+// file without a separate Read after viewing it with a Bash command such as
+// `cat` or `grep`. Those commands are `cat`, `nl`, `bat`, `batcat`, `head`,
+// `tail`, `sed -n 'X,Yp'`, `grep`, `egrep`, `fgrep`, and `rg`, each run on one
+// file with no pipes or redirects. If the command printed none of the file's
+// text, as when a search matches nothing, the read-before-edit check still
+// applies." And under Write: "Viewing the file with Bash also satisfies this
+// requirement under the same rules."
+//
+// FAIL CLOSED, in the opposite direction from `collect`. Here a wrong YES
+// lets a blind Write through, so anything this pass cannot read with
+// certainty -- a second operand, a separator, a redirect, an expansion, a
+// flag whose value it cannot tell from a path, an unbalanced quote -- answers
+// null. A wrong NO only costs the model one extra Read.
+//
+// That is also why "printed none of the file's text" has to be settled HERE,
+// structurally, and not left to the caller's look at the command's output. A
+// `grep -c`, `grep -l`, `grep -L`, `rg -c`, `rg -l` or `sed -n '$='` exits 0
+// and prints something -- a count, a filename -- while showing the model zero
+// bytes of the file, so neither "did it succeed" nor "did it print anything"
+// can tell it from a real view. The flags that summarise instead of printing
+// are listed per command in `reject_letters`, and `requires_printing_script`
+// makes `sed -n` prove its script prints.
+
+/// The eleven command spellings the docs list, and nothing else. A command
+/// that also prints a file's text (`awk '{print}' f`, `python -c ...`) is
+/// deliberately absent: the documented set is the contract, and widening it
+/// here would credit a read the reference does not.
+const VIEW_COMMANDS = [_][]const u8{
+    "cat", "nl", "bat", "batcat", "head", "tail", "sed", "grep", "egrep", "fgrep", "rg",
+};
+
+/// Per-command short-option letters that take a SEPARATE value, so
+/// `head -n 20 f` is one file and not two. A letter missing from a command's
+/// set is read as a value-less flag; a command whose flag table cannot be
+/// pinned down this way (`nl`, whose every short option takes a value) is
+/// refused the moment it carries any flag at all, which `viewFlagPolicy`
+/// spells as `reject_any_flag`.
+const ViewFlags = struct {
+    /// Short letters whose value is the NEXT word.
+    takes_value: []const u8 = "",
+    /// Any flag at all defeats the analysis for this command.
+    reject_any_flag: bool = false,
+    /// The first non-flag operand is a script or pattern, not a file, unless
+    /// `-e`/`-f` already supplied one.
+    first_operand_is_script: bool = false,
+    /// `sed`: the docs' spelling is `sed -n 'X,Yp'`, and without `-n` sed
+    /// prints the whole stream whatever the script says, so the `-n` form is
+    /// the one that is a VIEW of a range.
+    requires_quiet: bool = false,
+    /// Short letters that take this command out of the "views one file"
+    /// shape entirely: `sed -i` WRITES the file, `grep -r` names roots it
+    /// walks rather than one file, `grep -c` prints a count and `grep -l` a
+    /// filename instead of any of the file's text. Per command, because the
+    /// same letter means something harmless elsewhere (`bat -r` is a line
+    /// range, `rg -r` is a replacement string, `tail -c` a byte count,
+    /// `bat -l` a language, `rg -L` follows symlinks).
+    reject_letters: []const u8 = "",
+    /// `sed`: with `-n` nothing reaches the screen unless the script asks for
+    /// it, so the script -- not the exit code and not "did anything print" --
+    /// is what says whether the file was viewed. `sed -n '$=' f` prints a
+    /// line count, `sed -n 'q' f` prints nothing, and both exit 0.
+    requires_printing_script: bool = false,
+};
+
+fn viewFlagPolicy(name: []const u8) ?ViewFlags {
+    if (std.mem.eql(u8, name, "cat")) return .{};
+    if (std.mem.eql(u8, name, "nl")) return .{ .reject_any_flag = true };
+    if (std.mem.eql(u8, name, "bat") or std.mem.eql(u8, name, "batcat")) {
+        return .{ .takes_value = "rlH" };
+    }
+    if (std.mem.eql(u8, name, "head") or std.mem.eql(u8, name, "tail")) {
+        return .{ .takes_value = "nc" };
+    }
+    if (std.mem.eql(u8, name, "sed")) {
+        return .{
+            .takes_value = "ef",
+            .first_operand_is_script = true,
+            .requires_quiet = true,
+            .reject_letters = "i",
+            .requires_printing_script = true,
+        };
+    }
+    if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "egrep") or
+        std.mem.eql(u8, name, "fgrep"))
+    {
+        // `-c` counts, `-l`/`-L` print the file's own name, `-q` prints
+        // nothing: a summary of the file, never a line of it.
+        return .{ .takes_value = "efmABCd", .first_operand_is_script = true, .reject_letters = "rRclLq" };
+    }
+    if (std.mem.eql(u8, name, "rg")) {
+        // Same three, minus `-L`, which in rg follows symlinks and still
+        // prints matching lines.
+        return .{ .takes_value = "efmABCgtr", .first_operand_is_script = true, .reject_letters = "clq" };
+    }
+    return null;
+}
+
+/// The one file `command` views, or null when it views no file this pass can
+/// name with certainty. The path is returned exactly as the command spells it,
+/// still relative when it was written relative, because only the caller knows
+/// the working directory it resolves against. Caller owns it.
+pub fn viewedFile(allocator: Allocator, command: []const u8) !?[]u8 {
+    var file: ?[]u8 = null;
+    errdefer if (file) |f| allocator.free(f);
+    // `scanView` says only yes or no and hands any path it resolved back
+    // through `file`, so every refusal -- and there are a dozen, several of
+    // them reachable only after a path has been allocated -- frees it in ONE
+    // place rather than each remembering to.
+    if (!try scanView(allocator, command, &file)) {
+        if (file) |f| allocator.free(f);
+        return null;
+    }
+    return file;
+}
+
+/// The scan behind `viewedFile`. Returns false for "this command is not one
+/// file, viewed"; on true, `out_file` holds the path (and is null only when
+/// the command named no operand at all, which is also a no -- `viewedFile`
+/// returns it as null either way).
+fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
+    var policy: ?ViewFlags = null;
+    var at_command_start = true;
+    var end_of_flags = false;
+    var script_supplied = false;
+    var pending_flag_value = false;
+    // Which letter is waiting for the next word, so that a `sed -e` script
+    // handed over separately can still be read.
+    var pending_flag_letter: u8 = 0;
+    var saw_quiet = false;
+    var script_prints = false;
+    var operand_count: usize = 0;
+
+    var it = bash_ast.pieces(command);
+    while (it.next()) |piece| {
+        switch (piece.kind) {
+            // "no pipes or redirects", and a `;`/`&&`/`&`/newline means more
+            // than one simple command ran, so which of them printed what is
+            // no longer a question this pass answers.
+            .separator, .redirect => return false,
+            .word => {},
+        }
+        const raw = piece.text;
+
+        if (at_command_start) {
+            at_command_start = false;
+            // `if cat f; then ...` and friends: step over the keyword and
+            // read the next word as the command. A `VAR=value` prefix or an
+            // `env`/`sudo` wrapper is NOT stepped over -- it changes what
+            // runs, and the docs' set is bare command spellings.
+            if (inList(&LEADING_KEYWORDS, raw)) {
+                at_command_start = true;
+                continue;
+            }
+            const name = std.fs.path.basename(raw);
+            if (!inList(&VIEW_COMMANDS, name)) return false;
+            policy = viewFlagPolicy(name) orelse return false;
+            continue;
+        }
+        const flags = policy orelse return false;
+
+        if (pending_flag_value) {
+            pending_flag_value = false;
+            const letter = pending_flag_letter;
+            pending_flag_letter = 0;
+            // `sed -n -e '1,20p' f`: the script came through `-e`, and it is
+            // the script that decides whether anything printed. A script from
+            // `-f` is a FILE this pass will not open, so it leaves
+            // `script_prints` false and the command is refused.
+            if (flags.requires_printing_script and letter == 'e' and
+                try scriptPrints(allocator, raw)) script_prints = true;
+            continue;
+        }
+
+        if (!end_of_flags and raw.len >= 2 and raw[0] == '-') {
+            if (std.mem.eql(u8, raw, "--")) {
+                end_of_flags = true;
+                continue;
+            }
+            if (flags.reject_any_flag) return false;
+            // A long option may take a separate value and this pass keeps no
+            // long-option table, so any `--name` ends the analysis: the next
+            // word might be that value rather than a path, and `-i`/`-r`-style
+            // behaviour hides behind long spellings too (`--in-place`,
+            // `--recursive`).
+            if (raw[1] == '-') return false;
+            // `sed -i` writes; `grep -r` walks roots. Either way the command
+            // is no longer "one file, viewed".
+            for (flags.reject_letters) |letter| {
+                if (flagCarries(raw, &[_]u8{letter})) return false;
+            }
+            if (flagCarries(raw, "n")) saw_quiet = true;
+            if (flagCarries(raw, "e") or flagCarries(raw, "f")) script_supplied = true;
+            // A short flag whose letter takes a value consumes the NEXT word
+            // when it is written alone; `-n5` carries its value inline.
+            const last = raw[raw.len - 1];
+            if (std.mem.indexOfScalar(u8, flags.takes_value, last) != null and raw.len == 2) {
+                pending_flag_value = true;
+                pending_flag_letter = last;
+            }
+            continue;
+        }
+
+        // A non-flag word: either the script/pattern or the file.
+        operand_count += 1;
+        if (flags.first_operand_is_script and operand_count == 1 and !script_supplied) {
+            if (flags.requires_printing_script and try scriptPrints(allocator, raw)) {
+                script_prints = true;
+            }
+            continue;
+        }
+        // More than one file operand: "each run on one file".
+        if (out_file.* != null) return false;
+        switch (try literalPath(allocator, raw)) {
+            .path => |p| out_file.* = p,
+            // An expansion, a glob, a `~` or an unbalanced quote: the shell
+            // decides this path at run time and so cannot be credited.
+            .unresolved => return false,
+        }
+    }
+
+    // The tokenizer ended mid-quote or mid-bracket, so the words it handed
+    // over are not the words the shell will see.
+    if (it.aborted()) return false;
+    // A trailing flag still waiting for its value, or a `sed` without `-n`:
+    // in both cases the command this pass read is not the command that ran.
+    if (pending_flag_value) return false;
+    if (policy) |flags| {
+        if (flags.requires_quiet and !saw_quiet) return false;
+        // A `sed -n` whose script never prints showed the model nothing of
+        // the file, however the command exited and however much it wrote.
+        if (flags.requires_printing_script and !script_prints) return false;
+    } else return false;
+    return out_file.* != null;
+}
+
+/// Does a `sed` script put the input's own text on the screen?
+///
+/// Under `-n` only `p` and `P` print a line, so a script without one is not a
+/// view however well the command exits: `sed -n '$=' f` prints a line count,
+/// `sed -n '/TODO/=' f` line numbers, `sed -n '1,20d' f` nothing at all.
+///
+/// Read the way the rest of this pass reads -- literally, and failing closed.
+/// The word has to come out of quoting as a literal (a `$VAR` inside it is a
+/// script the shell has not written yet) and has to END in `p`/`P`, which is
+/// the documented `sed -n 'X,Yp'` shape and every other print form (`'p'`,
+/// `'$p'`, `'/TODO/p'`, `'1,20p;30p'`). Looking for a `p` ANYWHERE would be a
+/// wrong YES on `sed -n '/pat/='`, whose `p` is inside the regex, and a wrong
+/// YES here is what lets a blind Write through.
+fn scriptPrints(allocator: Allocator, raw: []const u8) !bool {
+    switch (try literalPath(allocator, raw)) {
+        .unresolved => return false,
+        .path => |script| {
+            defer allocator.free(script);
+            const trimmed = std.mem.trim(u8, script, " \t\r\n;");
+            if (trimmed.len == 0) return false;
+            const last = trimmed[trimmed.len - 1];
+            return last == 'p' or last == 'P';
+        },
+    }
+}
+
 // --- tests -----------------------------------------------------------------
 
 const testing = std.testing;
@@ -902,5 +1171,201 @@ test "no-leak fuzz over a command table" {
     for (samples) |cmd| {
         var result = try collect(testing.allocator, cmd);
         result.deinit(testing.allocator);
+    }
+}
+
+// --- viewedFile tests ------------------------------------------------------
+
+/// `viewedFile` as a comparable string: the path, or `-` for "no file this
+/// pass will vouch for".
+fn viewed(allocator: Allocator, command: []const u8) ![]u8 {
+    const file = try viewedFile(allocator, command) orelse
+        return allocator.dupe(u8, "-");
+    return file;
+}
+
+fn expectViewed(expected: []const u8, command: []const u8) !void {
+    const got = try viewed(testing.allocator, command);
+    defer testing.allocator.free(got);
+    testing.expectEqualStrings(expected, got) catch |err| {
+        std.debug.print("command: {s}\n", .{command});
+        return err;
+    };
+}
+
+test "every documented view command on one file is credited" {
+    // Documented: "Those commands are `cat`, `nl`, `bat`, `batcat`, `head`,
+    // `tail`, `sed -n 'X,Yp'`, `grep`, `egrep`, `fgrep`, and `rg`, each run
+    // on one file with no pipes or redirects."
+    try expectViewed("notes.txt", "cat notes.txt");
+    try expectViewed("notes.txt", "nl notes.txt");
+    try expectViewed("notes.txt", "bat notes.txt");
+    try expectViewed("notes.txt", "batcat notes.txt");
+    try expectViewed("notes.txt", "head notes.txt");
+    try expectViewed("notes.txt", "head -n 20 notes.txt");
+    try expectViewed("notes.txt", "head -20 notes.txt");
+    try expectViewed("notes.txt", "tail -c 400 notes.txt");
+    try expectViewed("notes.txt", "sed -n '1,20p' notes.txt");
+    try expectViewed("notes.txt", "grep TODO notes.txt");
+    try expectViewed("notes.txt", "egrep 'a|b' notes.txt");
+    try expectViewed("notes.txt", "fgrep literal notes.txt");
+    try expectViewed("notes.txt", "rg TODO notes.txt");
+    try expectViewed("notes.txt", "grep -e TODO notes.txt");
+    // An absolute path, a quoted path, a keyword in front, and a path
+    // reached through its directory.
+    try expectViewed("/tmp/notes.txt", "cat /tmp/notes.txt");
+    try expectViewed("a file.txt", "cat 'a file.txt'");
+    try expectViewed("notes.txt", "/bin/cat notes.txt");
+}
+
+test "a command outside the documented set is never credited" {
+    // These all print a file's text. The documented set is the contract, and
+    // crediting a read the reference does not credit would let a blind Write
+    // through on a file the model has only seen through, say, awk.
+    try expectViewed("-", "awk '{print}' notes.txt");
+    try expectViewed("-", "less notes.txt");
+    try expectViewed("-", "more notes.txt");
+    try expectViewed("-", "strings notes.txt");
+    try expectViewed("-", "od -c notes.txt");
+    try expectViewed("-", "env cat notes.txt");
+    try expectViewed("-", "sudo cat notes.txt");
+}
+
+test "a pipe, a redirect or a second command defeats the credit" {
+    // "each run on one file with no pipes or redirects".
+    try expectViewed("-", "cat notes.txt | head -5");
+    try expectViewed("-", "head -5 < notes.txt");
+    try expectViewed("-", "cat notes.txt > copy.txt");
+    try expectViewed("-", "cat notes.txt 2>/dev/null");
+    try expectViewed("-", "cd /tmp && cat notes.txt");
+    try expectViewed("-", "cat notes.txt; cat other.txt");
+    try expectViewed("-", "cat notes.txt &");
+}
+
+test "more than one file, or none, is not one file viewed" {
+    try expectViewed("-", "cat a.txt b.txt");
+    try expectViewed("-", "head -n 5 a.txt b.txt");
+    try expectViewed("-", "cat");
+    try expectViewed("-", "grep TODO");
+}
+
+test "a path the shell decides at run time is not credited" {
+    try expectViewed("-", "cat $FILE");
+    try expectViewed("-", "cat \"$FILE\"");
+    try expectViewed("-", "cat ~/notes.txt");
+    try expectViewed("-", "cat *.txt");
+    try expectViewed("-", "cat $(ls)");
+    try expectViewed("-", "cat 'unbalanced");
+    // A quoted glob is one oddly-named file, so it IS a literal path.
+    try expectViewed("*.txt", "cat '*.txt'");
+}
+
+test "a view command in a writing or recursive shape is not a view" {
+    // `sed -i` rewrites the file rather than printing it, and the whole
+    // point of this gate is that the model has SEEN the current bytes.
+    try expectViewed("-", "sed -i 's/a/b/' notes.txt");
+    try expectViewed("-", "sed -i.bak 's/a/b/' notes.txt");
+    // Without -n, `sed 'script' f` prints the whole stream whatever the
+    // script says; the documented spelling is `sed -n 'X,Yp'`.
+    try expectViewed("-", "sed '1,20p' notes.txt");
+    // `grep -r pattern dir` names a root it walks, not one file -- the case
+    // the docs single out as NOT covered by file analysis.
+    try expectViewed("-", "grep -r TODO src");
+    try expectViewed("-", "grep -R TODO src");
+}
+
+test "bench-r14-r2: a summarising view flag prints no file text, so no credit" {
+    // The documented rule: "If the command printed none of the file's text,
+    // as when a search matches nothing, the read-before-edit check still
+    // applies." These flags are exactly that case while still EXITING 0 and
+    // still PRINTING something, so neither of the caller's two gates (exit
+    // code, "did it print anything") can see them -- a count or a filename is
+    // not one byte of the file.
+    //
+    // `-c` prints a match count, `-l`/`-L` print only the file's own name,
+    // `-q` prints nothing at all and reports through the exit status.
+    try expectViewed("-", "grep -c TODO notes.txt");
+    try expectViewed("-", "grep -l TODO notes.txt");
+    try expectViewed("-", "grep -L TODO notes.txt");
+    try expectViewed("-", "grep -q TODO notes.txt");
+    try expectViewed("-", "egrep -c 'a|b' notes.txt");
+    try expectViewed("-", "fgrep -l literal notes.txt");
+    try expectViewed("-", "rg -c TODO notes.txt");
+    try expectViewed("-", "rg -l TODO notes.txt");
+    try expectViewed("-", "rg -q TODO notes.txt");
+    // Bundled with another letter, and written after the file operand.
+    try expectViewed("-", "grep -ic TODO notes.txt");
+    try expectViewed("-", "grep TODO notes.txt -c");
+    // The long spellings are already refused by the "any long option ends the
+    // analysis" rule, but they are the same defect, so state them here too.
+    try expectViewed("-", "grep --count TODO notes.txt");
+    try expectViewed("-", "rg --files-without-match TODO notes.txt");
+    // The same letters elsewhere keep their own meanings and stay credited:
+    // `tail -c` is a byte count, `bat -l` is a language, `rg -C` is context.
+    try expectViewed("notes.txt", "tail -c 400 notes.txt");
+    try expectViewed("notes.txt", "bat -l zig notes.txt");
+    try expectViewed("notes.txt", "rg -C 3 TODO notes.txt");
+    try expectViewed("notes.txt", "grep -C 3 TODO notes.txt");
+}
+
+test "bench-r14-r2: sed -n only views the file when its script prints" {
+    // With `-n` sed prints nothing unless the script says to, so the script
+    // decides whether the model saw the file. `$=` prints the line count and
+    // `q` prints nothing -- both exit 0, and `$=` even prints a number.
+    try expectViewed("-", "sed -n '$=' notes.txt");
+    try expectViewed("-", "sed -n '/TODO/=' notes.txt");
+    try expectViewed("-", "sed -n 'q' notes.txt");
+    try expectViewed("-", "sed -n '1,20d' notes.txt");
+    // The documented spelling, and the other print forms, still count.
+    try expectViewed("notes.txt", "sed -n '1,20p' notes.txt");
+    try expectViewed("notes.txt", "sed -n '/TODO/p' notes.txt");
+    try expectViewed("notes.txt", "sed -n '$p' notes.txt");
+    try expectViewed("notes.txt", "sed -n 'p' notes.txt");
+    try expectViewed("notes.txt", "sed -n -e '1,20p' notes.txt");
+    // A script this pass cannot read -- from a script FILE, or glued to its
+    // flag -- is refused rather than assumed to print.
+    try expectViewed("-", "sed -n -f script.sed notes.txt");
+}
+
+test "an unknown long option ends the analysis rather than guessing" {
+    // A long option may take a separate value, and this pass keeps no
+    // long-option table, so the next word might be that value instead of a
+    // path. Refusing beats crediting the wrong file.
+    try expectViewed("-", "grep --include notes.txt TODO src");
+    try expectViewed("-", "head --lines 5 notes.txt");
+    try expectViewed("-", "sed -n --expression '1,2p' notes.txt");
+    // `nl`'s every short option takes a value, so any flag refuses.
+    try expectViewed("-", "nl -b a notes.txt");
+    try expectViewed("notes.txt", "nl notes.txt");
+}
+
+test "viewedFile frees the path it had found when a later piece refuses" {
+    // The refusals that fire AFTER a path has been allocated -- a second
+    // operand, a pipe, a redirect, an unbalanced quote -- have to free it, or
+    // the testing allocator reports the leak here.
+    const samples = [_][]const u8{
+        "cat a.txt b.txt",
+        "cat a.txt | wc -l",
+        "cat a.txt > b.txt",
+        "cat a.txt 'unbalanced",
+        "head -n a.txt",
+        "sed 'p' a.txt",
+        "cat a.txt; true",
+        // The refusals that fire on a FLAG seen after the file operand.
+        "cat a.txt --show-all",
+        "grep TODO a.txt --color",
+        "nl a.txt -b a",
+        "grep TODO a.txt -r",
+        "head a.txt -n",
+        // The refusals that fire at the very END of the scan, after the path
+        // is in hand: a summarising flag, and a `sed -n` script that prints
+        // nothing.
+        "grep TODO a.txt -c",
+        "sed -n '$=' a.txt",
+        "sed -n -f s.sed a.txt",
+    };
+    for (samples) |cmd| {
+        const got = try viewedFile(testing.allocator, cmd);
+        if (got) |f| testing.allocator.free(f);
     }
 }
