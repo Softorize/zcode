@@ -4,6 +4,214 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 12 (0.12.88)
+
+Round 12 of the parity loop, five lanes. An eleventh completeness pass had taken
+the scripted suite to 465 scenarios and the score to 455/465; this round closes
+all 10 remaining gaps -- MCP tool-set admission to the wire, MCP elicitation in
+a headless run, two documented operator environment variables with no reader
+anywhere in the tree, `--exclude-dynamic-system-prompt-sections` not parsing,
+and headless `--output-format json` reporting a zero duration -- and adds 2
+scenarios of its own, reaching **467/467 = 100%**. The ratchet in
+`bench/baseline.json` went from 455 to 467 ids and nothing was removed. Every
+item below is a zcode behaviour change unless its bullet names a benchmark, CI
+or documentation file.
+
+#### Request weight and system-prompt composition
+
+- Stopped sending the tool schemas twice on every request. When the provider
+  gets a native `tools` array (anthropic/openai/openrouter/groq and the other
+  OpenAI-shaped providers), the prose `[TOOLS]` registry in the prompt packet
+  now lists tool names only instead of repeating every description, usage hint
+  and JSON schema verbatim. On a one-line headless prompt the request body drops
+  from 80.6 kB to 55.7 kB (-31%), roughly halving input tokens per turn.
+  Providers without native tool-calling (local/ollama) keep the full prose
+  registry, which is the only schema they ever see.
+- Added `--exclude-dynamic-system-prompt-sections`: moves per-user context (the
+  auto-memory location, which names a directory under the running user's home)
+  out of the system prompt and into the first user message, so a scripted
+  multi-user `--print` workload sends a system prefix the provider's prompt
+  cache can share across users and machines. The flag previously did not parse
+  at all and exited 2.
+- Fixed the Anthropic prompt-cache gate measuring the wrong prefix. It looked
+  only at the stable head of the message packet, so a request with a small
+  message head got no `cache_control` at all - system and tools breakpoints
+  included - even with a system prompt tens of kilobytes long. Caching covers
+  the cumulative tools + system + messages prefix, and the gate now measures
+  that.
+- src/core/prompt_engine.zig: the `native_tools_advertised` [TOOLS] branch keeps
+  each tool's `  hint:` line and drops only `description` and `schema=`; header
+  reworded to "names plus usage notes only here".
+- src/core/prompt_engine.zig: new `pub fn relocatedUserContextRegion` + `pub
+  const user_context_header` / `user_context_authority_line` so an adapter that
+  does not consume `wire_messages` can read the relocated block back out; new
+  `findBlockHeaderFrom` helper and `findBlockHeader` now delegates to it.
+- src/core/prompt_engine.zig: `build` calls
+  `prompt_helpers.renderRelocatedPerUserContext` instead of
+  `renderPerUserMemoryContext`, so `per_user_context` carries the per-machine
+  environment lines as well as the memory region.
+- src/core/prompt_helpers.zig: new `pub fn renderPerMachineEnvironment` (date,
+  cwd, platform, os_version, shell — no header) and `pub fn
+  renderRelocatedPerUserContext` (environment block + memory region).
+- src/core/prompt_helpers.zig: `renderDynamicSystemPolicy` omits the per-machine
+  `# Environment` lines when the flag is set and prints `model=` plus the policy
+  lines regardless.
+- src/providers/gemini.zig: imports `prompt_engine` and emits the relocated
+  `[USER_CONTEXT]` region as the leading text part of the current user content,
+  so the flag relocates rather than deletes the region on gemini.
+- src/cli/args.zig, docs/man/zcode.1, docs/reference/cli.md: flag help now reads
+  "auto-memory location, cwd, platform, date ... across users and machines".
+- src/core/config.zig: field doc comment records that both regions move and why
+  "machines" in the documented sentence forces the environment lines to move
+  too.
+- build.zig.zon: version 0.12.87 -> 0.12.88.
+
+#### MCP tool admission to the wire
+
+- fix(mcp): an MCP tool whose full `mcp__<server>__<tool>` name is over 128
+  characters, or whose top-level input-schema property name is not 1 to 64
+  characters of ASCII letters, digits, `_`, `.` or `-`, is left out of the tools
+  sent to the API. The Claude API enforces those rules on the whole tool array,
+  so one such tool used to 400 every turn against that server; the server's
+  other tools now keep working, and the excluded tool still appears in `/mcp` so
+  its name can be shortened.
+- fix(mcp): a tool input schema that declares `anyOf`, `oneOf` or `allOf` at its
+  root is flattened into a single object before the tool reaches the API —
+  properties from every branch merged, `allOf` branch `required` lists kept,
+  `anyOf`/`oneOf` groups named in a sentence prepended to the tool's
+  description. Combinators nested inside `properties` are still sent unchanged.
+- fix(mcp): a `tools/call` on a tool with a root-level combinator no longer
+  loses its arguments. The `arguments` object is rebuilt from the schema's root
+  `properties` map, which a root-level `anyOf` leaves empty, so every argument
+  the model supplied was dropped and the server received an empty object; the
+  schema is now flattened where the tool list is parsed, so the wire shape and
+  the argument marshalling are fixed by the same rewrite.
+- fix(mcp): a configured server that takes a built-in server's reserved name
+  (`workspace`, `claude-in-chrome`, `computer-use`, `Claude Preview`, `Claude
+  Browser`) is skipped at load time under the documented `reserved_name` skip
+  category and reported in `system:init`'s `mcp_server_errors`, instead of
+  loading and answering for that server's `mcp__<server>__<tool>` prefix. The
+  check compares normalized names case-insensitively, so `Claude_Preview` and
+  `claude preview` are refused too, and `zcode mcp add` rejects a reserved name
+  outright.
+
+#### MCP elicitation in a headless run
+
+- An MCP server that asks for input mid-task no longer deadlocks a headless run.
+  `Elicitation` hooks now *answer* the request instead of observing it:
+  `hookSpecificOutput.action` is the reply the server receives (`accept` with
+  `content`, `decline`, `cancel`), exit code 2 and a top-level `"decision":
+  "block"` both decline and override an `action` printed by the same hook,
+  `onFailure: "block"` on a broken hook declines too, and across several
+  matching hooks a decline overrides an accept or cancel. `reason`,
+  `systemMessage` and `continue` are discarded on the event.
+- A non-interactive run with no `Elicitation` hook configured now declines the
+  request immediately instead of leaving it unanswered.
+  `handleMcpElicitationRequest` used to raise `AccessDenied` for every `-p` run,
+  which put no reply on the wire at all -- the server waited out its own 30s
+  timeout while zcode wrote unrelated requests down the same pipe, and the
+  session was then cleared and respawned.
+- `Elicitation` and `ElicitationResult` matchers now select on the MCP server
+  name, their documented target, so a `{"matcher": "<server>"}` hook actually
+  runs; previously both events fell to an empty discriminator and such a hook
+  silently never fired. Both events also now receive their documented input --
+  `mcp_server_name`, `message`, `mode`, `url`, `elicitation_id`,
+  `requested_schema` for `Elicitation`, and `mcp_server_name`, `action`, `mode`,
+  `elicitation_id`, `content` for `ElicitationResult` -- instead of the raw
+  `elicitation/create` params blob under `message`.
+- `ElicitationResult` hooks no longer run when an `Elicitation` hook answered
+  the request, and an `ElicitationResult` hook can now rewrite or block a
+  response it does see.
+- An MCP tool call that fails on a server declared in `--mcp-config` or
+  `.mcp.json` now reports the real error. The legacy-HTTP fallback check
+  consulted the flat `servers.json` registry with `try`, so
+  `error.ServerNotFound` escaped the handler and became the reported cause of
+  *every* failure of *every* non-registry server, whatever had actually gone
+  wrong; `listTools` -- the call every prompt build makes -- had the identical
+  bug.
+
+#### Operator environment knobs with no reader
+
+- `DISABLE_PROMPT_CACHING_SONNET`, `DISABLE_PROMPT_CACHING_OPUS`,
+  `DISABLE_PROMPT_CACHING_HAIKU` and `DISABLE_PROMPT_CACHING_FABLE` are now
+  read. A turn on that model family ships no `cache_control` breakpoint in
+  `system`, `messages` or `tools`, while every other family keeps caching;
+  previously the four names were documented but nothing in the tree looked at
+  them, so an operator whose gateway rejects `cache_control` on one deployment
+  had to turn caching off for every model or keep paying for the failing writes.
+- A model counts as belonging to a family when the family token is a whole
+  `-`-delimited segment of its id (`claude-sonnet-4-6`, `gateway-sonnet`, the
+  bare alias `sonnet`, but not `sonnetto-1`), or when the id is exactly what
+  `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` / `ZCODE_DEFAULT_<FAMILY>_MODEL` pinned the
+  alias to -- so a pinned deployment id with no family token in its name is
+  still covered. The blanket `DISABLE_PROMPT_CACHING` still takes precedence,
+  and none of the five switches has an enabling direction: a falsy value never
+  turns caching back on.
+- `MAX_MCP_OUTPUT_TOKENS` is now read (default 25,000 tokens). A successful MCP
+  text result with no image content, from a tool that declares no
+  `anthropic/maxResultSizeChars`, is written to a file and replaced by a message
+  naming the path once it passes the ceiling. The ceiling can only lower the
+  persist threshold -- the 50,000-character rule holds whatever it is set to --
+  and a tool that declares the annotation is exempt for text content. A zero or
+  non-plain-digit value is ignored, so a typo cannot spill every MCP result to
+  disk; at the default ceiling nothing changes, because 25,000 tokens is about
+  100,000 characters.
+- `zcode --list-env` now lists all five of these variables, so the registry
+  stays authoritative.
+- src/core/prompt_helpers.zig: buildCacheHints takes a `wire_model` parameter —
+  the model id the turn's request is actually sent with — and judges the blanket
+  switch plus the per-model DISABLE_PROMPT_CACHING_* arms against it instead of
+  cfg.default_model; the prefix hint key is keyed by the same string so a cached
+  prefix is not claimed across two models.
+- src/core/prompt_engine.zig: build() takes `wire_model` and forwards it to
+  buildCacheHints, with a doc comment stating that nothing in a session writes a
+  model switch back to cfg.
+- src/agent_runtime.zig: both prompt_engine.build call sites pass
+  self.active_model, the same value the request below is built with.
+- src/agent_runtime.zig: the fallback-chain swap in callModel re-decides the
+  request's cache hints via prompt_cache_env.hintsForModel next to the
+  `attempt_request.model = self.active_model` reassignment, so a swap into a
+  family whose arm is set cannot carry cache_control after all.
+- src/core/prompt_cache_env.zig: new hintsForModel(hints, model) owns the
+  after-the-fact re-decision; module doc corrected to name the live model
+  (AgentRuntime.active_model) rather than cfg.default_model, to list the five
+  routes that move it, and to say where the fallback seam fits.
+- src/core/benchmark.zig, src/main.zig: the two session-less build() callers
+  pass cfg.default_model, which for them is the model the packet describes.
+- Tests: 4 new regression tests (prompt_helpers x2, prompt_engine x1,
+  prompt_cache_env x1); existing buildCacheHints tests updated to the new
+  signature and still exercise the same behaviour.
+
+#### Headless stream-json observability
+
+- headless: `--output-format json` and `stream-json` reported `duration_ms: 0`
+  and `duration_api_ms: 0` on every run — the fields were declared and
+  serialized but no result builder filled them, so a 31-second run claimed it
+  took no time. All four builders now report a measured span: wall time across
+  the turn on the monotonic clock, and the provider-HTTP share of it. The span
+  is per turn, so a long-lived stream-json session reports each turn's own
+  duration rather than its age.
+- providers: the API-duration counter behind `duration_api_ms` was fed only by a
+  resilience wrapper that sits on no provider's code path, so `/cost`'s "Total
+  duration (API)" line read 0 for every session as well. Both transports
+  providers actually use now feed it — the non-streaming chokepoint only for a
+  `.generation` transfer (it is shared with audit POSTs, JWKS fetches, WebFetch
+  and MCP round-trips, which are not model time), the streaming one always. The
+  counter is denominated in nanoseconds so a sub-millisecond call is no longer
+  floored to nothing.
+- headless stream-json: token usage was attached to the final `assistant` event
+  alone, and the figure it carried was the run's cumulative total — so a host
+  could neither attribute spend to a step nor sum the steps. Every assistant
+  event now carries its own step's usage, taken from the model response that
+  produced it, alongside a `message.id` shared by all events from one response
+  so parallel tool calls can be de-duplicated. The cumulative figure stays on
+  the `result` envelope, where it belongs.
+- bench: two scenarios for the above (`json-result-durations-are-measured`,
+  `stream-json-assistant-events-carry-per-step-usage`), both of which the
+  reference passes. The assertion vocabulary gains numeric `min`/`max`, because
+  `json_path_type: number` is satisfied by 0 and so could not tell a measured
+  duration from an unimplemented one.
+
 ### Parity benchmark, round 11 (0.12.87)
 
 Round 11 of the parity loop, six lanes. A tenth completeness pass had taken the

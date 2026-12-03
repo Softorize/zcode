@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 441 / 441 = 100%** (zcode 0.12.87, reference `claude` 2.1.333).
+**Current score: 467 / 467 = 100%** (zcode 0.12.88, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -368,6 +368,29 @@ zcode sent `tools:[...]`, the server answered with `tool_calls`, and the reply
 went back as prose in a `user` message with no `tool_call_id` anywhere — and
 removed two duplications that took a default `-p` request down about 8%. See
 the 0.12.87 section of `CHANGELOG.md`.
+
+An eleventh completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 465 and the score to 455/465. The 10
+failures clustered in five places: MCP tool-set admission (a tool whose
+`mcp__<server>__<tool>` name is over 128 characters or whose top-level property
+name breaks the 1-to-64 ASCII rule has to be left out while the server's other
+tools keep working, a root-level `anyOf` schema has to be flattened so the tool
+stays callable, and a server that takes a built-in server's reserved name has
+to be skipped), MCP elicitation in a headless run (an `Elicitation` hook has to
+*answer* the server, and a run with no such hook has to decline rather than
+stall), two operator environment variables that were documented with no reader
+anywhere in the tree (`DISABLE_PROMPT_CACHING_SONNET` and friends,
+`MAX_MCP_OUTPUT_TOKENS`), `--exclude-dynamic-system-prompt-sections` not
+parsing at all, and headless `--output-format json` reporting `duration_ms: 0`
+on every run. Round 12 closed all 10 across five lanes and added 2 scenarios of
+its own for the duration and per-step-usage behaviour the existing
+`json_path_type: number` assertions could not see, taking the suite to 467 and
+the score to **467/467 = 100%**. The ratchet went from 455 to 467 ids and
+nothing was removed. One finding outlived its lane: the Anthropic prompt-cache
+gate had been measuring only the stable head of the message packet rather than
+the cumulative tools + system + messages prefix the API caches, so a request
+with a small message head got no `cache_control` at all. See the 0.12.88
+section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
