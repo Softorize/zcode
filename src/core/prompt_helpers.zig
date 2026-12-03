@@ -305,7 +305,17 @@ pub fn renderDynamicSystemPolicy(
         // name from the deferred-tools advisory too (not just the direct
         // schema list) unless the flag was passed, so a model cannot even
         // ToolSearch its way to a tool it was never granted.
-        const deferred_names = tool_schemas.renderDeferredToolNamesListFor(allocator, false, !cfg.brief, advertised_tool_schemas) catch try allocator.dupe(u8, "");
+        // bench-r11: the advisory is the discovery route for a tool this
+        // session shape defers, so it is resolved with the same shape the
+        // request's `tools` array was built with -- otherwise the four
+        // conditionally-always-loaded builtins fall between the two surfaces
+        // in a `--print` run and the model never learns they exist.
+        const session_shape = tool_schemas.SessionShape{
+            .interactive = !is_headless,
+            .plan_mode = prompt_mode == .planning,
+            .review_mode = prompt_mode == .review,
+        };
+        const deferred_names = tool_schemas.renderDeferredToolNamesListForShape(allocator, false, !cfg.brief, advertised_tool_schemas, session_shape) catch try allocator.dupe(u8, "");
         defer allocator.free(deferred_names);
         if (deferred_names.len > 0) {
             try out.writer().print(
@@ -1533,6 +1543,72 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "AskUserQuestion"));
     try testing.expect(tool_schemas.namesToolIdentifier(planning, "AskUserQuestion"));
     try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "Bash"));
+
+    // bench-r11: the same invariant for the one-shot (`-p`) shape, which
+    // defers four tools an interactive session advertises. The gate and the
+    // prompt text have to move together in THAT shape too -- which is
+    // exactly why `AskUserQuestion` is not among the four: the static prefix
+    // names it on every turn, in every shape.
+    //
+    // A `-p` run renders its own dynamic policy (the autonomy paragraph is
+    // headless-only), so the surfaces are rebuilt with `is_headless = true`
+    // rather than reusing the interactive ones.
+    const headless_planning = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .planning,
+        true,
+        &.{},
+    );
+    defer allocator.free(headless_planning);
+    const headless_execution = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(headless_execution);
+    const one_shot_surfaces = alwaysSentPromptSurfaces(
+        static_prefix,
+        aroundDeferredAdvisory(headless_planning),
+        aroundDeferredAdvisory(headless_execution),
+    );
+
+    const one_shot = tool_schemas.SessionShape{ .interactive = false };
+    var one_shot_offenders: usize = 0;
+    for (one_shot_surfaces) |text| {
+        for (tool_schemas.builtin_schemas) |schema| {
+            if (!tool_schemas.isDeferredToolFor(schema, one_shot)) continue;
+            if (!tool_schemas.namesToolIdentifier(text, schema.name)) continue;
+            std.debug.print(
+                "always-sent prompt names `{s}`, which a one-shot run defers\n",
+                .{schema.name},
+            );
+            one_shot_offenders += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), one_shot_offenders);
+    // Live, not vacuous: the four really are deferred in that shape.
+    for ([_][]const u8{ "ExitPlanMode", "ReportFindings", "ScheduleWakeup", "ListAgents" }) |name| {
+        const schema = for (tool_schemas.builtin_schemas) |s| {
+            if (std.mem.eql(u8, s.name, name)) break s;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(tool_schemas.isDeferredToolFor(schema, one_shot));
+        try testing.expect(!tool_schemas.isDeferredTool(schema));
+    }
 }
 
 test "renderDynamicSystemPolicy loads MEMORY.md index under its header" {
