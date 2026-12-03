@@ -497,7 +497,50 @@ pub const Store = struct {
 
         // MCP rule: keep the whole name as the tool, no args split. An MCP
         // tool id has no `Tool(content)` shape, so it bypasses the grammar.
+        //
+        // ONE exception, and the docs draw the line in exactly this place:
+        // "To match a parameter on an MCP tool, pass a deny rule with
+        // `--disallowedTools`. When Claude Code loads a settings file, it
+        // skips any `mcp__` rule that has parentheses." (permissions,
+        // "Tool-specific permission rules".) The flag is therefore the only
+        // route the parameter form has, and the skip is a property of the
+        // SETTINGS FILE, not of the grammar -- so the `mcp__` bypass is
+        // conditioned on provenance.
+        //
+        // Unconditional, it made the flag inert rather than unsupported:
+        // `--disallowedTools "mcp__bench__echo(text:SECRET)"` was stored as a
+        // tool literally named `mcp__bench__echo(text:SECRET)`, a name no
+        // invoked tool can ever equal, so an operator's deny rule matched
+        // nothing and said nothing. Routing it through the grammar needs no
+        // new matcher: `contentMatches` asks `paramRuleMatches` before any
+        // per-tool specifier branch, and that form only wants a colon, an
+        // identifier and a value -- it is already tool-agnostic.
+        //
+        // Fail-closed in both directions. It can only make a DENY rule match
+        // more (`paramRuleMatches` returns false for `.allow` outright), and
+        // a rule whose content is not the parameter form keeps the
+        // whole-name behaviour below, so nothing that used to be stored as a
+        // literal name silently becomes a narrower rule.
         if (std.mem.startsWith(u8, trimmed, "mcp__")) {
+            if (origin == .cli_flag) {
+                if (try mcpParamRule(self.allocator, trimmed)) |parsed_param| {
+                    var value = parsed_param;
+                    defer value.deinit(self.allocator);
+                    const content = value.rule_content.?;
+                    noteDeadRule(action, value.tool_name, content, trimmed, source_label);
+                    try self.addRuleFlagged(
+                        action,
+                        scope,
+                        value.tool_name,
+                        content,
+                        source_path,
+                        0,
+                        source_label,
+                        .{},
+                    );
+                    return;
+                }
+            }
             noteDeadRule(action, trimmed, "", trimmed, source_label);
             try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, .{
                 .ephemeral = origin == .per_turn_frontmatter,
@@ -2128,6 +2171,60 @@ fn isParamName(name: []const u8) bool {
     return true;
 }
 
+/// The two halves of a `Tool(param:value)` rule's content.
+const ParamRuleContent = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Split a rule's content into `param` and `value`, or return null when the
+/// content is not the parameter form at all.
+///
+/// The ONE reader of the form's shape. `paramRuleMatches` asks it when it
+/// decides a call, and `addSettingsRule` asks it when it decides whether an
+/// `mcp__` rule from `--disallowedTools` is the parameter form the flag is
+/// documented to be the route for. Two readers would be two definitions of
+/// "is this a parameter rule", and the store would then hold rules the
+/// matcher does not recognise.
+///
+/// "Whitespace around the colon is ignored." An empty value is not the form
+/// (`Tool(name:)` names no value to compare), and the name must be an
+/// identifier -- see `isParamName` for why that is what tells
+/// `Bash(run_in_background:true)` from `Bash(npm run test:*)`.
+fn splitParamRuleContent(content: []const u8) ?ParamRuleContent {
+    const colon = std.mem.indexOfScalar(u8, content, ':') orelse return null;
+    const name = std.mem.trim(u8, content[0..colon], " \t");
+    const value = std.mem.trim(u8, content[colon + 1 ..], " \t");
+    if (value.len == 0) return null;
+    if (!isParamName(name)) return null;
+    return .{ .name = name, .value = value };
+}
+
+/// An `mcp__server__tool(param:value)` rule parsed through the rule-string
+/// grammar, or null when `rule_str` is not that form and should keep the
+/// whole-name `mcp__` handling instead.
+///
+/// Only `addSettingsRule`'s `.cli_flag` arm calls this; see the contract
+/// there for why provenance decides it.
+fn mcpParamRule(
+    allocator: std.mem.Allocator,
+    rule_str: []const u8,
+) !?permission_rule_string.RuleValue {
+    var value = try permission_rule_string.parse(allocator, rule_str);
+    errdefer value.deinit(allocator);
+    // No parentheses, or a shape the grammar collapsed to a tool-wide rule
+    // (`mcp__s__t()`, `mcp__s__t(*)`, an unbalanced paren): not this form.
+    const content = value.rule_content orelse {
+        value.deinit(allocator);
+        return null;
+    };
+    if (splitParamRuleContent(content) == null) {
+        value.deinit(allocator);
+        return null;
+    }
+    return value;
+}
+
 /// `Tool(param:value)` -- the documented input-parameter rule form.
 ///
 /// Returns true only when `content` really IS a parameter rule for THIS call
@@ -2178,11 +2275,9 @@ fn paramRuleMatches(
     form: ArgsForm,
 ) bool {
     if (action == .allow) return false;
-    const colon = std.mem.indexOfScalar(u8, content, ':') orelse return false;
-    const name = std.mem.trim(u8, content[0..colon], " \t");
-    const value = std.mem.trim(u8, content[colon + 1 ..], " \t");
-    if (value.len == 0) return false;
-    if (!isParamName(name)) return false;
+    const split = splitParamRuleContent(content) orelse return false;
+    const name = split.name;
+    const value = split.value;
     if (isPrimaryContentParam(tool, name)) return false;
     // Every NAME the dispatcher would resolve this field from, not just the
     // one the rule spells. A single-key lookup here was a hole wide enough to
@@ -5757,5 +5852,67 @@ test "bench-r11: the deny-side strip keeps its wider list" {
             std.debug.print("expected deny for: {s}\n", .{args});
             return err;
         };
+    }
+}
+
+test "bench-r13: --disallowedTools is the one route for an MCP parameter rule" {
+    // Documented (permissions, "Tool-specific permission rules"): "To match a
+    // parameter on an MCP tool, pass a deny rule with `--disallowedTools`.
+    // When Claude Code loads a settings file, it skips any `mcp__` rule that
+    // has parentheses." Two provenances, two behaviours, one grammar.
+    const alloc = testing.allocator;
+
+    var flag = Store.init(alloc);
+    defer flag.deinit();
+    try flag.loadFromCliToolFlags("mcp__bench__echo", "mcp__bench__echo(text:BENCH-DENIED)");
+
+    // The rule is stored SPLIT, as the parameter form -- not as a tool whose
+    // name is the whole rule string, which is what made it inert.
+    var found_param_rule = false;
+    for (flag.rules.items) |*rule| {
+        if (rule.action != .deny) continue;
+        try testing.expectEqualStrings("mcp__bench__echo", rule.tool);
+        try testing.expectEqualStrings("text:BENCH-DENIED", rule.args_contains);
+        found_param_rule = true;
+    }
+    try testing.expect(found_param_rule);
+
+    // "A parameter rule matches when Claude calls the tool with that
+    // parameter set to that exact value", and "without `*` the match is
+    // exact" -- so the named value is denied and another value is not.
+    const blocked = flag.decide("/ws", "mcp__bench__echo", "{\"text\":\"BENCH-DENIED\"}") orelse
+        return error.TestExpectedDeny;
+    try testing.expectEqual(Action.deny, blocked.action);
+
+    const allowed = flag.decide("/ws", "mcp__bench__echo", "{\"text\":\"BENCH-OTHER\"}") orelse
+        return error.TestExpectedAllow;
+    try testing.expectEqual(Action.allow, allowed.action);
+
+    // A settings FILE keeps the documented skip: the same string is stored as
+    // a whole tool name, which no invoked tool equals, so the parenthesised
+    // rule governs nothing and the plain rule beside it still does.
+    var settings = Store.init(alloc);
+    defer settings.deinit();
+    try settings.addSettingsFileRuleString(.allow, .global, "mcp__bench__echo", "settings.json", "user");
+    try settings.addSettingsFileRuleString(.deny, .global, "mcp__bench__echo(text:BENCH-DENIED)", "settings.json", "project");
+    try settings.addSettingsFileRuleString(.deny, .global, "mcp__bench__write_probe", "settings.json", "project");
+
+    const not_skipped = settings.decide("/ws", "mcp__bench__echo", "{\"text\":\"BENCH-DENIED\"}") orelse
+        return error.TestExpectedAllow;
+    try testing.expectEqual(Action.allow, not_skipped.action);
+    const plain = settings.decide("/ws", "mcp__bench__write_probe", "{\"path\":\"/ws/p.txt\"}") orelse
+        return error.TestExpectedDeny;
+    try testing.expectEqual(Action.deny, plain.action);
+
+    // An `mcp__` rule from the flag that is NOT the parameter form keeps the
+    // whole-name handling byte for byte, so nothing that used to be stored as
+    // a literal name quietly becomes a narrower rule.
+    for ([_][]const u8{ "mcp__bench__echo(*)", "mcp__bench__echo(no colon here)", "mcp__bench__*" }) |rule_str| {
+        var other = Store.init(alloc);
+        defer other.deinit();
+        try other.loadFromCliToolFlags("", rule_str);
+        try testing.expectEqual(@as(usize, 1), other.rules.items.len);
+        try testing.expectEqualStrings(rule_str, other.rules.items[0].tool);
+        try testing.expectEqual(@as(usize, 0), other.rules.items[0].args_contains.len);
     }
 }
