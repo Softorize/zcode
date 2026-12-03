@@ -292,11 +292,15 @@ pub fn defaultModelFromEnv() ?[]const u8 {
 /// it is a half-finished configuration, and the unforced precedence still
 /// applies so an agent definition's own `model` keeps working.
 ///
-/// Callers read this BEFORE the two sources it inverts, not after: "Claude
-/// can't pass a model when it starts a subagent" means the Agent call's
-/// `model` field is ignored outright, so the spawn site must not apply it and
-/// then overwrite it -- a `provider/model` spelling would have switched the
-/// child's provider on the way past.
+/// Callers read this BEFORE the two sources it inverts, not after. "Claude
+/// Code ignores the `model` field in subagent definitions, and Claude can't
+/// pass a model when it starts a subagent" -- ignored outright, so the spawn
+/// site must not apply either one and then overwrite it. Both accept a
+/// `provider/model` token, and overwriting only the model half leaves the
+/// child on the provider the skipped source named, asking it for a model id
+/// that does not live there. Hence `activateSpawnedAgentByName` for the
+/// definition's field and the `forcedModelFromEnv() == null` guard on the
+/// Agent call's.
 pub fn forcedModelFromEnv() ?[]const u8 {
     if (!env.isEnvTruthy(MODEL_FORCE_ENV)) return null;
     return defaultModelFromEnv();

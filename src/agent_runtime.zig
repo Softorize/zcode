@@ -2022,7 +2022,30 @@ pub const AgentRuntime = struct {
     }
 
     pub fn activateAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
-        const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules);
+        return self.activateAgentByNameApplyingModel(raw_name, true);
+    }
+
+    /// Activation for a SPAWNED subagent, as opposed to `/agent` or `--agent`
+    /// on the main session.
+    ///
+    /// The one difference is the definition's `model:` field: "While
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, Claude Code ignores the
+    /// `model` field in subagent definitions." The force is scoped to spawned
+    /// children, so the decision belongs here and not inside
+    /// `activateAgentByName` -- a main-session `--agent` keeps its own model
+    /// under the force, which is what "subagent definitions" says.
+    ///
+    /// It is the same reasoning the spawn site already applies to the model
+    /// Claude passes with an `Agent` call, and for the same reason: both
+    /// sources accept a `provider/model` token, so applying one and
+    /// overwriting the model half afterwards moves the child's PROVIDER and
+    /// leaves it there.
+    pub fn activateSpawnedAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
+        return self.activateAgentByNameApplyingModel(raw_name, subagent_scope.forcedModelFromEnv() == null);
+    }
+
+    fn activateAgentByNameApplyingModel(self: *AgentRuntime, raw_name: []const u8, apply_frontmatter_model: bool) ![]u8 {
+        const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules, apply_frontmatter_model);
         // Apply the agent's frontmatter effort / maxTurns overrides
         // (swarm-tasks-12). Best-effort: an empty/unparseable value leaves the
         // session default untouched.
@@ -6711,7 +6734,11 @@ pub const AgentRuntime = struct {
             child.max_tool_rounds_override = override;
         }
         if (config.agent) |agent_name| {
-            _ = try child.activateAgentByName(agent_name);
+            // `activateSpawnedAgentByName`, not `activateAgentByName`: under
+            // the force the definition's own `model:` is ignored too, by the
+            // same rule and for the same provider-token reason as the Agent
+            // call's field just below.
+            _ = try child.activateSpawnedAgentByName(agent_name);
         }
         // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, ... Claude can't pass
         // a model when it starts a subagent": the field is ignored outright,
@@ -9406,6 +9433,15 @@ pub const AgentRuntime = struct {
     /// turn on one approved model, and the two sources that would outrank it
     /// unforced are written by the repository and by the model.
     ///
+    /// Skipping the tests is not the whole of "ignores", though, and this
+    /// function cannot finish the job on its own: both sources are APPLIED to
+    /// the child before it runs, by `activateSpawnedAgentByName` and by
+    /// `applyModelOverride` at the spawn site, and both accept a
+    /// `provider/model` token. Overwriting the model half here would leave the
+    /// child on the provider the ignored source named. So each spawn site skips
+    /// its source outright under the force, and this function only has to put
+    /// the forced model on a child nothing else has moved.
+    ///
     /// `model_pinned` is the one spawn mode that is exempt: a `/subtask` fork
     /// "always runs on your model -- a `model` override is ignored", and its
     /// `explicit_model` IS the conversation's own model rather than a choice
@@ -9776,7 +9812,10 @@ pub const AgentRuntime = struct {
                 child.bg_summary_cfg = summary_cadence_mod.Config.fromEnv();
                 if (ctx.max_rounds) |mr| child.max_tool_rounds_override = mr;
                 if (ctx.agent) |agent_name_inner| {
-                    _ = child.activateAgentByName(agent_name_inner) catch |err| {
+                    // Same force rule as the foreground spawn: the
+                    // definition's `model:` is ignored while
+                    // CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on.
+                    _ = child.activateSpawnedAgentByName(agent_name_inner) catch |err| {
                         const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed to activate agent: {s}", .{@errorName(err)}) catch return;
                         defer ctx.allocator.free(msg);
                         finishBackgroundAgentTask(ctx.allocator, ctx.task_cwd, ctx.task_id, "failed", msg);
@@ -10814,6 +10853,85 @@ test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE inverts the subagent model precedence" {
     try unforced.runtime.applyModelOverride("mock/caller-model");
     AgentRuntime.applySubagentScope(&unforced.runtime, "", "mock/caller-model", false);
     try testing.expectEqualStrings("caller-model", unforced.runtime.active_model);
+}
+
+test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE ignores an agent definition's provider, not only its model" {
+    // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, Claude Code ignores the
+    // `model` field in subagent definitions."
+    //
+    // The regression: the field was applied on activation and only the MODEL
+    // half overwritten afterwards. `model:` takes a `provider/model` token, so
+    // `model: openai/gpt-5` moved the child onto the `openai` provider and the
+    // forced model was then written over the model half alone -- leaving the
+    // child asking an OpenAI endpoint for an Anthropic model id, which is the
+    // exact failure the Agent call's field is skipped outright to avoid. A
+    // definition naming a bare alias (`haiku`) hides it, because there is no
+    // provider half to survive.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    defer env_mod.clearOverrides();
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/agents/forced-provider.json",
+        \\{
+        \\  "name": "forced-provider",
+        \\  "prompt": "You are the forced-provider subagent.",
+        \\  "model": "openai/gpt-5"
+        \\}
+    );
+
+    env_mod.clearOverrides();
+
+    // Unforced, the field is one of the two sources that outrank the
+    // environment default, and it moves the provider with it.
+    {
+        var h = try SkillGuardHarness.init(alloc, root, root);
+        defer h.deinit();
+        const msg = try h.runtime.activateSpawnedAgentByName("forced-provider");
+        defer alloc.free(msg);
+        try testing.expect(h.runtime.active_agent != null);
+        try testing.expectEqualStrings("openai", h.runtime.active_provider);
+        try testing.expectEqualStrings("gpt-5", h.runtime.active_model);
+    }
+
+    // Forced, it is never applied: both halves stay where the child inherited
+    // them, and the activation line says the field was ignored rather than
+    // naming a model the child is not on.
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "opus");
+    try env_mod.setOverride(subagent_scope.MODEL_FORCE_ENV, "1");
+
+    var forced = try SkillGuardHarness.init(alloc, root, root);
+    defer forced.deinit();
+    const inherited_provider = try alloc.dupe(u8, forced.runtime.active_provider);
+    defer alloc.free(inherited_provider);
+
+    const forced_msg = try forced.runtime.activateSpawnedAgentByName("forced-provider");
+    defer alloc.free(forced_msg);
+    try testing.expect(forced.runtime.active_agent != null);
+    try testing.expectEqualStrings(inherited_provider, forced.runtime.active_provider);
+    try testing.expect(std.mem.indexOf(u8, forced_msg, "model=<ignored>") != null);
+
+    // ...so the forced model lands on the provider it actually lives on.
+    AgentRuntime.applySubagentScope(&forced.runtime, "", null, false);
+    try testing.expectEqualStrings(inherited_provider, forced.runtime.active_provider);
+    try testing.expectEqualStrings(model_alias_mod.getDefaultOpusModel(), forced.runtime.active_model);
+
+    // The main session is not a subagent definition: `--agent` keeps applying
+    // its own `model:` under the force.
+    var main_session = try SkillGuardHarness.init(alloc, root, root);
+    defer main_session.deinit();
+    const main_msg = try main_session.runtime.activateAgentByName("forced-provider");
+    defer alloc.free(main_msg);
+    try testing.expectEqualStrings("openai", main_session.runtime.active_provider);
+    try testing.expectEqualStrings("gpt-5", main_session.runtime.active_model);
 }
 
 test "a model Claude passes with an Agent call is alias-resolved and allowlist-constrained" {

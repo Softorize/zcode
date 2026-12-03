@@ -637,8 +637,16 @@ pub fn callModel(
     //     never listed as constrained would be a guess with a bill attached.
     //   - `enforceAvailableModels`: "pair it with enforceAvailableModels for
     //     that". With the gap closed, the answer is no longer in doubt: narrow
-    //     the request to a listed model so nothing outside the list can reach a
-    //     provider by any route, and keep the session running.
+    //     the request to a listed model and keep the session running.
+    //
+    // What this gate decides is the model the request is BUILT with. One more
+    // transform runs after it -- `modelOverrides`, attached below and applied
+    // by the provider adapter's body writer -- and it is NOT covered here,
+    // because a per-request re-check could not cover the several builders that
+    // never pass through this funnel. Under `enforceAvailableModels` the map
+    // is narrowed once at config load instead
+    // (`config_parse.constrainModelOverridesToAllowlist`), which is what makes
+    // "nothing outside the list is put on a request" true for the process.
     //
     // The substitution lives until this function returns, which is exactly as
     // long as the request it is written onto.
@@ -2629,6 +2637,15 @@ pub fn activateAgentByNameImpl(
     agent_previous_provider: *?[]u8,
     agent_previous_model: *?[]u8,
     permission_rules: ?*const permission_rules_mod.Store,
+    /// Whether the definition's `model:` field may move this runtime's
+    /// provider/model. False for a spawned subagent under
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, where "Claude Code ignores the
+    /// `model` field in subagent definitions" -- and ignoring it has to mean
+    /// never applying it, not applying it and overwriting it afterwards: the
+    /// field takes a `provider/model` token, so the provider half would
+    /// survive the overwrite and leave the child pointed at a provider the
+    /// operator's forced model does not live on.
+    apply_frontmatter_model: bool,
 ) ![]u8 {
     const requested = std.mem.trim(u8, raw_name, " \t\r\n");
     if (requested.len == 0) return allocator.dupe(u8, "usage: /agent <name>|none|current");
@@ -2650,7 +2667,8 @@ pub fn activateAgentByNameImpl(
     errdefer agent.deinit(allocator);
 
     clearActiveAgentInternalImpl(allocator, active_agent, active_provider, active_model, agent_previous_provider, agent_previous_model);
-    if (agent.model.len > 0) {
+    const model_applied = agent.model.len > 0 and apply_frontmatter_model;
+    if (model_applied) {
         captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model) catch |err| {
             agent.deinit(allocator);
             return err;
@@ -2661,7 +2679,15 @@ pub fn activateAgentByNameImpl(
         };
     }
 
-    const model_display = if (agent.model.len > 0) agent.model else "<inherit>";
+    const model_display = if (model_applied)
+        agent.model
+    else if (agent.model.len > 0)
+        // The field is present and was deliberately not applied, so the
+        // activation line says so rather than naming a model the run is not
+        // on.
+        "<ignored>"
+    else
+        "<inherit>";
     const mode_display = agents_mod.modeName(agent.mode);
     active_agent.* = agent;
     return std.fmt.allocPrint(allocator, "activated agent {s} mode={s} model={s}", .{ active_agent.*.?.name, mode_display, model_display });
@@ -2883,6 +2909,7 @@ test "activateAgentByNameImpl: a denied agent type is refused without activation
         &prev_provider,
         &prev_model,
         &store,
+        true,
     );
     defer alloc.free(msg);
 

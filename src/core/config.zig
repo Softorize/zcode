@@ -41,10 +41,14 @@ pub const Config = struct {
     /// constrains every model SELECTION either way (see
     /// `core/model_allowlist.zig`); with this on, the pre-call gate in
     /// `agent_history.callModel` also narrows a model that reached it anyway
-    /// rather than refusing the call -- so nothing outside the list can be put
-    /// on a request, by any route, and a session cannot escape the policy by
-    /// resolving a default to something unlisted. Off by default, because a
-    /// bare `availableModels` is documented not to touch that path.
+    /// rather than refusing the call -- so a session cannot escape the policy
+    /// by resolving a default to something unlisted. It also closes the one
+    /// route no selection gate can see, `modelOverrides`: the map is applied
+    /// by the provider adapter AFTER the pre-call gate, so with this key on
+    /// `config_parse.constrainModelOverridesToAllowlist` drops an entry whose
+    /// mapped id the list does not permit. Between the three, nothing outside
+    /// the list is put on a request. Off by default, because a bare
+    /// `availableModels` is documented not to touch those paths.
     enforce_available_models: bool,
     fallback_provider: []u8,
     /// The fallback model *chain*, comma-separated and already resolved to

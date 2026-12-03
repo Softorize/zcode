@@ -409,9 +409,18 @@ pub const WireDecision = union(enum) {
 ///     leaves open, and substituting a model on a guess is not a decision to
 ///     make on the operator's behalf.
 ///   - `enforceAvailableModels` -> `.narrow`, because "pair it with
-///     enforceAvailableModels for that" closes exactly that opening: with the
-///     key on, no model outside the list may reach a provider by any route,
-///     and narrowing keeps the session working instead of ending it.
+///     enforceAvailableModels for that" closes exactly that opening, and
+///     narrowing keeps the session working instead of ending it.
+///
+/// This gate decides the model the request is BUILT with. One transform still
+/// runs after it -- `modelOverrides`, applied by the provider adapter's body
+/// writer -- so "nothing outside the list reaches a provider" needs that map
+/// covered too, and it is covered where the map is merged rather than here:
+/// `config_parse.constrainModelOverridesToAllowlist` drops an entry whose
+/// target an enforced allowlist does not permit. Re-checking after the map
+/// here instead was rejected: this function would then have to decide whether
+/// to also suppress the map for the one request it narrowed, and a policy that
+/// holds for the whole process is the one an administrator can verify.
 ///
 /// `.refuse` is also the answer when the key is on but the list names no model
 /// that could be substituted (see `firstPermittedWith`): enforcement that
@@ -437,6 +446,19 @@ pub fn warnConstrained(requested: []const u8, picked: []const u8) void {
     @import("std_io.zig").stderrWriter().print(
         "zcode: model '{s}' is not in availableModels; using '{s}' instead\n",
         .{ requested, picked },
+    ) catch {};
+}
+
+/// Say on stderr that a `modelOverrides` entry was dropped because its TARGET
+/// is outside an enforced allowlist (see
+/// `config_parse.constrainModelOverridesToAllowlist`). The administrator who
+/// turned enforcement on and the administrator who wrote the map are not
+/// always the same person, and a map entry that silently stopped applying has
+/// no other symptom than a model id they did not expect on the wire.
+pub fn warnDroppedOverride(model_id: []const u8, target: []const u8) void {
+    @import("std_io.zig").stderrWriter().print(
+        "zcode: ignoring modelOverrides '{s}' -> '{s}': enforceAvailableModels is on and the mapped id is not in availableModels; add it to the list to keep the mapping\n",
+        .{ model_id, target },
     ) catch {};
 }
 

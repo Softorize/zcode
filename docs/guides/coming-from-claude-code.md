@@ -61,8 +61,10 @@ The `settings.json` layer carries the things that are not zcode-native config:
   list constrains every model selection (`--model`, a `model` key in any
   settings scope, an agent definition's `model:`, the model Claude passes with
   an `Agent` call): one outside the list does not take effect and the listed
-  model is used instead. `enforceAvailableModels` extends that to any model
-  that reaches the pre-call gate by another route.
+  model is used instead. `enforceAvailableModels` extends that to a model that
+  reaches the pre-call gate by another route, and to a `modelOverrides` entry
+  whose mapped id is not in the list. The pair selects the model the session
+  runs on, so a project/local `settings.json` sets it only in a trusted tree.
 - The policy-scope guards `disableAllHooks`, `allowManagedHooksOnly` and
   `strictPluginOnlyCustomization`.
 
