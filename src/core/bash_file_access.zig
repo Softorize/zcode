@@ -697,6 +697,15 @@ fn literalPath(allocator: Allocator, raw: []const u8) !LiteralPath {
 // certainty -- a second operand, a separator, a redirect, an expansion, a
 // flag whose value it cannot tell from a path, an unbalanced quote -- answers
 // null. A wrong NO only costs the model one extra Read.
+//
+// That is also why "printed none of the file's text" has to be settled HERE,
+// structurally, and not left to the caller's look at the command's output. A
+// `grep -c`, `grep -l`, `grep -L`, `rg -c`, `rg -l` or `sed -n '$='` exits 0
+// and prints something -- a count, a filename -- while showing the model zero
+// bytes of the file, so neither "did it succeed" nor "did it print anything"
+// can tell it from a real view. The flags that summarise instead of printing
+// are listed per command in `reject_letters`, and `requires_printing_script`
+// makes `sed -n` prove its script prints.
 
 /// The eleven command spellings the docs list, and nothing else. A command
 /// that also prints a file's text (`awk '{print}' f`, `python -c ...`) is
@@ -726,10 +735,17 @@ const ViewFlags = struct {
     requires_quiet: bool = false,
     /// Short letters that take this command out of the "views one file"
     /// shape entirely: `sed -i` WRITES the file, `grep -r` names roots it
-    /// walks rather than one file. Per command, because the same letter
-    /// means something harmless elsewhere (`bat -r` is a line range, `rg -r`
-    /// is a replacement string).
+    /// walks rather than one file, `grep -c` prints a count and `grep -l` a
+    /// filename instead of any of the file's text. Per command, because the
+    /// same letter means something harmless elsewhere (`bat -r` is a line
+    /// range, `rg -r` is a replacement string, `tail -c` a byte count,
+    /// `bat -l` a language, `rg -L` follows symlinks).
     reject_letters: []const u8 = "",
+    /// `sed`: with `-n` nothing reaches the screen unless the script asks for
+    /// it, so the script -- not the exit code and not "did anything print" --
+    /// is what says whether the file was viewed. `sed -n '$=' f` prints a
+    /// line count, `sed -n 'q' f` prints nothing, and both exit 0.
+    requires_printing_script: bool = false,
 };
 
 fn viewFlagPolicy(name: []const u8) ?ViewFlags {
@@ -747,15 +763,20 @@ fn viewFlagPolicy(name: []const u8) ?ViewFlags {
             .first_operand_is_script = true,
             .requires_quiet = true,
             .reject_letters = "i",
+            .requires_printing_script = true,
         };
     }
     if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "egrep") or
         std.mem.eql(u8, name, "fgrep"))
     {
-        return .{ .takes_value = "efmABCd", .first_operand_is_script = true, .reject_letters = "rR" };
+        // `-c` counts, `-l`/`-L` print the file's own name, `-q` prints
+        // nothing: a summary of the file, never a line of it.
+        return .{ .takes_value = "efmABCd", .first_operand_is_script = true, .reject_letters = "rRclLq" };
     }
     if (std.mem.eql(u8, name, "rg")) {
-        return .{ .takes_value = "efmABCgtr", .first_operand_is_script = true };
+        // Same three, minus `-L`, which in rg follows symlinks and still
+        // prints matching lines.
+        return .{ .takes_value = "efmABCgtr", .first_operand_is_script = true, .reject_letters = "clq" };
     }
     return null;
 }
@@ -788,7 +809,11 @@ fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
     var end_of_flags = false;
     var script_supplied = false;
     var pending_flag_value = false;
+    // Which letter is waiting for the next word, so that a `sed -e` script
+    // handed over separately can still be read.
+    var pending_flag_letter: u8 = 0;
     var saw_quiet = false;
+    var script_prints = false;
     var operand_count: usize = 0;
 
     var it = bash_ast.pieces(command);
@@ -821,6 +846,14 @@ fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
 
         if (pending_flag_value) {
             pending_flag_value = false;
+            const letter = pending_flag_letter;
+            pending_flag_letter = 0;
+            // `sed -n -e '1,20p' f`: the script came through `-e`, and it is
+            // the script that decides whether anything printed. A script from
+            // `-f` is a FILE this pass will not open, so it leaves
+            // `script_prints` false and the command is refused.
+            if (flags.requires_printing_script and letter == 'e' and
+                try scriptPrints(allocator, raw)) script_prints = true;
             continue;
         }
 
@@ -848,6 +881,7 @@ fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
             const last = raw[raw.len - 1];
             if (std.mem.indexOfScalar(u8, flags.takes_value, last) != null and raw.len == 2) {
                 pending_flag_value = true;
+                pending_flag_letter = last;
             }
             continue;
         }
@@ -855,6 +889,9 @@ fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
         // A non-flag word: either the script/pattern or the file.
         operand_count += 1;
         if (flags.first_operand_is_script and operand_count == 1 and !script_supplied) {
+            if (flags.requires_printing_script and try scriptPrints(allocator, raw)) {
+                script_prints = true;
+            }
             continue;
         }
         // More than one file operand: "each run on one file".
@@ -875,8 +912,37 @@ fn scanView(allocator: Allocator, command: []const u8, out_file: *?[]u8) !bool {
     if (pending_flag_value) return false;
     if (policy) |flags| {
         if (flags.requires_quiet and !saw_quiet) return false;
+        // A `sed -n` whose script never prints showed the model nothing of
+        // the file, however the command exited and however much it wrote.
+        if (flags.requires_printing_script and !script_prints) return false;
     } else return false;
     return out_file.* != null;
+}
+
+/// Does a `sed` script put the input's own text on the screen?
+///
+/// Under `-n` only `p` and `P` print a line, so a script without one is not a
+/// view however well the command exits: `sed -n '$=' f` prints a line count,
+/// `sed -n '/TODO/=' f` line numbers, `sed -n '1,20d' f` nothing at all.
+///
+/// Read the way the rest of this pass reads -- literally, and failing closed.
+/// The word has to come out of quoting as a literal (a `$VAR` inside it is a
+/// script the shell has not written yet) and has to END in `p`/`P`, which is
+/// the documented `sed -n 'X,Yp'` shape and every other print form (`'p'`,
+/// `'$p'`, `'/TODO/p'`, `'1,20p;30p'`). Looking for a `p` ANYWHERE would be a
+/// wrong YES on `sed -n '/pat/='`, whose `p` is inside the regex, and a wrong
+/// YES here is what lets a blind Write through.
+fn scriptPrints(allocator: Allocator, raw: []const u8) !bool {
+    switch (try literalPath(allocator, raw)) {
+        .unresolved => return false,
+        .path => |script| {
+            defer allocator.free(script);
+            const trimmed = std.mem.trim(u8, script, " \t\r\n;");
+            if (trimmed.len == 0) return false;
+            const last = trimmed[trimmed.len - 1];
+            return last == 'p' or last == 'P';
+        },
+    }
 }
 
 // --- tests -----------------------------------------------------------------
@@ -1208,6 +1274,59 @@ test "a view command in a writing or recursive shape is not a view" {
     try expectViewed("-", "grep -R TODO src");
 }
 
+test "bench-r14-r2: a summarising view flag prints no file text, so no credit" {
+    // The documented rule: "If the command printed none of the file's text,
+    // as when a search matches nothing, the read-before-edit check still
+    // applies." These flags are exactly that case while still EXITING 0 and
+    // still PRINTING something, so neither of the caller's two gates (exit
+    // code, "did it print anything") can see them -- a count or a filename is
+    // not one byte of the file.
+    //
+    // `-c` prints a match count, `-l`/`-L` print only the file's own name,
+    // `-q` prints nothing at all and reports through the exit status.
+    try expectViewed("-", "grep -c TODO notes.txt");
+    try expectViewed("-", "grep -l TODO notes.txt");
+    try expectViewed("-", "grep -L TODO notes.txt");
+    try expectViewed("-", "grep -q TODO notes.txt");
+    try expectViewed("-", "egrep -c 'a|b' notes.txt");
+    try expectViewed("-", "fgrep -l literal notes.txt");
+    try expectViewed("-", "rg -c TODO notes.txt");
+    try expectViewed("-", "rg -l TODO notes.txt");
+    try expectViewed("-", "rg -q TODO notes.txt");
+    // Bundled with another letter, and written after the file operand.
+    try expectViewed("-", "grep -ic TODO notes.txt");
+    try expectViewed("-", "grep TODO notes.txt -c");
+    // The long spellings are already refused by the "any long option ends the
+    // analysis" rule, but they are the same defect, so state them here too.
+    try expectViewed("-", "grep --count TODO notes.txt");
+    try expectViewed("-", "rg --files-without-match TODO notes.txt");
+    // The same letters elsewhere keep their own meanings and stay credited:
+    // `tail -c` is a byte count, `bat -l` is a language, `rg -C` is context.
+    try expectViewed("notes.txt", "tail -c 400 notes.txt");
+    try expectViewed("notes.txt", "bat -l zig notes.txt");
+    try expectViewed("notes.txt", "rg -C 3 TODO notes.txt");
+    try expectViewed("notes.txt", "grep -C 3 TODO notes.txt");
+}
+
+test "bench-r14-r2: sed -n only views the file when its script prints" {
+    // With `-n` sed prints nothing unless the script says to, so the script
+    // decides whether the model saw the file. `$=` prints the line count and
+    // `q` prints nothing -- both exit 0, and `$=` even prints a number.
+    try expectViewed("-", "sed -n '$=' notes.txt");
+    try expectViewed("-", "sed -n '/TODO/=' notes.txt");
+    try expectViewed("-", "sed -n 'q' notes.txt");
+    try expectViewed("-", "sed -n '1,20d' notes.txt");
+    // The documented spelling, and the other print forms, still count.
+    try expectViewed("notes.txt", "sed -n '1,20p' notes.txt");
+    try expectViewed("notes.txt", "sed -n '/TODO/p' notes.txt");
+    try expectViewed("notes.txt", "sed -n '$p' notes.txt");
+    try expectViewed("notes.txt", "sed -n 'p' notes.txt");
+    try expectViewed("notes.txt", "sed -n -e '1,20p' notes.txt");
+    // A script this pass cannot read -- from a script FILE, or glued to its
+    // flag -- is refused rather than assumed to print.
+    try expectViewed("-", "sed -n -f script.sed notes.txt");
+}
+
 test "an unknown long option ends the analysis rather than guessing" {
     // A long option may take a separate value, and this pass keeps no
     // long-option table, so the next word might be that value instead of a
@@ -1238,6 +1357,12 @@ test "viewedFile frees the path it had found when a later piece refuses" {
         "nl a.txt -b a",
         "grep TODO a.txt -r",
         "head a.txt -n",
+        // The refusals that fire at the very END of the scan, after the path
+        // is in hand: a summarising flag, and a `sed -n` script that prints
+        // nothing.
+        "grep TODO a.txt -c",
+        "sed -n '$=' a.txt",
+        "sed -n -f s.sed a.txt",
     };
     for (samples) |cmd| {
         const got = try viewedFile(testing.allocator, cmd);
