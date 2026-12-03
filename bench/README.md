@@ -84,7 +84,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 417 / 417 = 100%** (zcode 0.12.86, reference `claude` 2.1.333).
+**Current score: 441 / 441 = 100%** (zcode 0.12.87, reference `claude` 2.1.333).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -348,6 +348,26 @@ registry for both kinds and the one end-of-run wait, and whose
 `every one-shot entry point waits` test is the guard against a third entry
 point appearing without one. The scenarios were right and the gap was zcode's.
 See the round-10 entry in `CHANGELOG.md`.
+
+A tenth completeness pass then added 24 more scenarios, all of which the
+reference passes, taking the suite to 441 and the score to 430/441. The 11
+failures clustered in six places: the documented Bash pre-approval wrappers
+(`timeout`, `nice`, `command`, a known-safe environment assignment) were not
+stripped before an **allow** rule was matched and the built-in read-only
+command set did not exist at all, the two worktree-isolation command checks
+(git redirects, command shape) were documented with no implementation,
+`--fallback-model a,b` was narrowed to its first entry in three places and
+retired Opus ids reached the API verbatim, an `@path` import with escaped
+spaces was dropped silently, a `.claude/rules/` file whose frontmatter does not
+parse vanished instead of loading unscoped, and a `TaskCompleted` hook's exit-2
+veto was discarded after the record had already been written. Round 11 closed
+all 11 across six lanes, reaching **441/441 = 100%**. The ratchet went from 430
+to 441 ids and nothing was removed. A sixth lane carried no scripted scenario:
+it restored the native tool-call protocol on every OpenAI-shaped provider —
+zcode sent `tools:[...]`, the server answered with `tool_calls`, and the reply
+went back as prose in a `user` message with no `tool_call_id` anywhere — and
+removed two duplications that took a default `-p` request down about 8%. See
+the 0.12.87 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

@@ -4,6 +4,343 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 11 (0.12.87)
+
+Round 11 of the parity loop, six lanes. A tenth completeness pass had taken the
+scripted suite to 441 scenarios and the score to 430/441; this round closes all
+11 remaining gaps -- the documented Bash pre-approval wrappers and read-only
+command set, the two worktree-isolation command checks, a real
+`--fallback-model` chain with the retired-Opus remap, `@path` imports with
+escaped spaces, a rule whose frontmatter does not parse, and a `TaskCompleted`
+hook's veto -- reaching **441/441 = 100%**. The ratchet in `bench/baseline.json`
+went from 430 to 441 ids and nothing was removed. Every item below is a zcode
+behaviour change unless its bullet names a benchmark, CI or documentation file.
+
+One lane carried no scripted scenario of its own: it restores the native
+tool-call protocol on every OpenAI-shaped provider and takes a default `-p`
+request down about 8%.
+
+#### The documented Bash pre-approval wrappers and read-only command set
+
+- Bash permission rules: the documented pre-approval wrappers (`timeout`,
+  `time`, `nice`, `nohup`, `stdbuf`, `command`, `builtin`, `noglob`) and a
+  leading assignment of a known-safe environment variable such as `NODE_ENV`
+  are now stripped before an **allow** rule is matched, so `Bash(mkdir:*)`
+  covers `nice mkdir x`, `timeout 30 mkdir x`, `NODE_ENV=test mkdir x` and
+  `command mkdir x`. The allow-side strip list is its own, narrower constant:
+  `sudo`, `env`, the `command -v` query form, `nocorrect`, an unrecognised
+  wrapper flag, a command named by path, and an assignment of any other
+  variable are all still refused.
+- Bash permissions: added the built-in read-only command set (`ls`, `cat`,
+  `echo`, `pwd`, `head`, `tail`, `grep`, `find`, `wc`, `which`, `diff`, `stat`,
+  `du`, `cd`, and read-only `git` subcommands), so those commands run in every
+  permission mode without needing an allow rule -- including each part of a
+  compound command. It fails closed on a redirect, a pipe or separator reaching
+  a non-read-only part, a substitution or expansion, a leading environment
+  assignment, a program named by path, a `find` action such as `-delete` or
+  `-exec`, an unquoted glob for `find`/`git`, a non-read-only `git` subcommand
+  or a `git` option before the subcommand, a `which` flag beyond lookup, and a
+  command over 10,000 characters. An `ask` or `deny` rule, the sandbox-disable
+  gate and the destructive-command check all still outrank it.
+- fix(permissions): `git grep -O<pager>` no longer classifies as read-only.
+  Short `git` options after the subcommand are now an allowlist
+  (`acceptGitShortOption` in `src/core/bash_read_only.zig`): the leading letter
+  must not be one that names a program or an output file (`-O`, `-o`, `-c`),
+  and an attachment is only analyzable when it is all digits. `git log -n5`,
+  `git diff -U3`, `git log -5`, `git grep -n needle` still run without a
+  prompt; `git log -Sneedle` now prompts.
+- fix(permissions): `git reflog expire` / `delete` / `drop` no longer classify
+  as read-only. `GIT_READ_ONLY_SUBCOMMANDS` is now a table of `GitSubcommand`,
+  and a two-level subcommand carries the sub-subcommands that only read
+  (`reflog` -> `show`, `exists`); anything else after it fails closed, so
+  `git reflog HEAD` costs a prompt.
+- fix(permissions): `git cat-file --filters` is denied like `--textconv` -- it
+  runs the repository's configured clean/smudge program.
+
+#### The native tool-call protocol survives the trip back to the model
+
+- Every OpenAI-shaped provider (openai, azure, groq, deepseek, openrouter,
+  local) now sends the tool-call protocol it asked for. zcode sends
+  `tools:[...]` and the server answers with `tool_calls`, but the request was
+  built from the flat history list, so the reply went back as prose in a `user`
+  message -- `tool_calls:[]` on every message, no `tool_call_id` anywhere, and
+  an assistant turn whose only payload was a tool call dropped out of the
+  request entirely. `providers/common.writeMultiTurnMessages` now renders
+  `core/wire_turn.zig`'s real message array (the one the Anthropic path has
+  always used) into the chat-completions shape: an assistant message with its
+  `tool_calls`, and each answer as its own
+  `{"role":"tool","tool_call_id":...}` message ahead of the user text, where
+  the API requires it.
+- A thinking block is dropped rather than echoed into a chat-completions
+  request: there is no field for one, and inventing a key is how a request gets
+  rejected. The reasoning text still reaches the transcript.
+- The local/Ollama adapter keeps native function calling for the whole turn
+  instead of falling back to the prose tool contract after the first tool
+  result -- that fallback existed only because the adapter could not build
+  multi-turn tool messages, and now it can. It also sends
+  `function.arguments` as a JSON object, which is Ollama's spelling, where
+  every OpenAI-shaped endpoint takes the same field as a JSON-encoded string.
+- The `[CONTEXT] id=recent-tools` block is gone. The packet's
+  `[WORKING_CONTEXT]` writer already renders `recent_tool_outcomes` with its
+  documented caps (6 entries, 1200 bytes each); this second emitter appended
+  the same list verbatim and uncapped, so every round after the first sent each
+  tool outcome to the model twice -- once trimmed, once in full.
+- The current user turn is no longer sent twice on the OpenAI-shaped path. The
+  agent loop appends the prompt as a history turn before the model call and the
+  final message is sliced out of the rendered packet, so the same turn went out
+  once as its own message and again inside `[CONTEXT]`+`[USER]`. The packet's
+  rendering is the one that stays, since it is the one carrying that round's
+  context.
+
+#### A one-shot run stops paying for tools it cannot call
+
+- `ExitPlanMode`, `ReportFindings`, `ScheduleWakeup` and `ListAgents` are
+  deferred in a `--print` / one-shot run, where there is no user to approve a
+  plan, nothing asking for a review, no later invocation to wake and no peer to
+  list. A new `SessionShape` carries the three facts that decide it, so a
+  non-interactive plan run keeps `ExitPlanMode` and a non-interactive review run
+  keeps `ReportFindings`. An interactive session advertises exactly the set it
+  did before, and `ToolSearch` backs all four names as it backs every other
+  deferred tool.
+- The request's `tools` array, `system:init`'s tool line and the deferred-tool
+  advisory all resolve the same session shape, so the three agree. Asked with
+  the interactive default, those four names would have been in neither the
+  request nor the advisory -- a tool the model could not reach at all.
+- `AskUserQuestion` stays loaded even in a one-shot run: the static system
+  prefix tells the model to call it by name on every turn, and the "a prompt
+  zcode always sends may not tell the model to call a deferred tool"
+  invariant -- now checked in the one-shot shape too, against the headless
+  prompts -- forbids moving one half without the other.
+- Measured on kept bench captures of a default `-p` turn (zcode's own request):
+  the first request falls 87,898 -> 80,747 bytes (-8.1%) and the second 92,538
+  -> 84,749 (-8.4%), with the `tools` array going 23,896 -> 20,654 bytes over
+  20 -> 16 tools. The `recent-tools` duplicate was a further 638 bytes on a
+  single `echo` round and grows with tool output.
+- A multi-part message's trailing text segment carries `"type":"text"`. It was
+  omitted, so a vision message whose text came after its last image sent one
+  untyped content part.
+- `src/providers/common.zig`: `writeContentWithImagesGemini`'s trailing text
+  segment emits `{"text":...}` again, not the OpenAI `{"type":"text",...}`
+  spelling a Gemini Part cannot carry.
+- `src/providers/common.zig`: `writeWireMessagesAsOpenAi` now detects a
+  `<zcode-image>` in a `tool_result` -- the tool message carries the
+  surrounding text with a placeholder, and the image follows as a separate
+  `{"role":"user"}` message with a real `image_url` part, emitted after every
+  tool message so no answer is separated from its call.
+- `src/providers/common.zig`: new `writeToolResultTextWithoutImages` /
+  `writeImagePartsOnly` helpers plus `TOOL_RESULT_IMAGE_PLACEHOLDER` and
+  `TOOL_RESULT_IMAGE_LEAD_IN`.
+- `src/providers/common.zig`: `indexOfDuplicateUserTurn` and its call site
+  re-documented as a defensive guard on a legacy branch no production caller
+  reaches with a packet; the over-claiming comment removed, and the test
+  renamed to say what it pins.
+- `src/core/prompt_engine.zig`: new `indexOfUserTurnEchoedByPacket`;
+  `renderUserPromptPacket` drops the one trailing `.user` history turn its own
+  `[USER]` block re-renders, and omits the `[HISTORY]` header when nothing is
+  left to list.
+- `src/core/reactive_compaction.zig`: new `reduceWireMessages` -- keeps message
+  0 (the rendered packet) plus the last N messages, pulling the cut forward
+  past any message carrying a `tool_result` so no tool answer outlives its
+  `tool_use`.
+- `src/agent_history.zig`: the `RequestTooLarge` branch reduces the wire
+  conversation (what the body is actually built from) as well as the history
+  view, retries only if one of them shrank, and returns the original error when
+  neither can.
+- `src/agent_history.zig`: `emitReactiveCompactionProgress` takes a `unit`
+  label so the progress line names what really shrank (messages vs turns).
+- `src/providers/gemini.zig`: regression test asserting no part inside
+  `"contents"` carries a `"type"` key.
+- `src/providers/common.zig`: regression test for an image in a tool result
+  reaching an OpenAI-shaped provider as an `image_url` part, exactly once, with
+  the tag never on the wire.
+- `src/core/prompt_engine.zig`: three regression tests -- no duplicate current
+  user turn, a repeated user message keeps both turns, and a one-turn session
+  renders no empty `[HISTORY]`.
+- `src/agent_history.zig`: `ReactiveTestAdapter` records `wire_messages.len`
+  per send; two tests -- a 413 shrinks the wire conversation, and a 413 that
+  can shrink nothing surfaces instead of retrying.
+- `src/core/reactive_compaction.zig`: four tests for `reduceWireMessages`
+  (window, tool-pair safety, cannot-shrink, single message).
+
+#### Worktree isolation enforces its two command checks
+
+- Worktree isolation now enforces the git-redirect check: a Bash or Monitor
+  command that points git at the main checkout -- through `git -C`,
+  `--git-dir`, `--work-tree`, a `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`
+  variable, or a `cd` into the main checkout before running git -- is refused in
+  an isolated session.
+- Worktree isolation now enforces the command-shape check: a Bash or Monitor
+  command is refused whenever its text cannot be proven to keep git inside the
+  worktree -- a program name computed at runtime, syntax that cannot be parsed,
+  an expansion such as `${!name}` or `${ command; }`, a shell or `eval` handed a
+  computed command string, or a git directory option whose value is computed.
+  This check cannot be switched off, and neither bypass/yolo mode nor a bare
+  `Bash` allow rule skips it.
+- Both new checks keep the documented limit: they read command text only, so a
+  command that writes into the main checkout without running git there -- `cp`,
+  a shell redirect, or `cd <main checkout> && touch x` -- is still judged by
+  permissions and sandboxing alone.
+- fix(worktrees): a git argument the command text does not spell out is now
+  refused while git is still reading global options, so `git $OPTS status` can
+  no longer smuggle `-C <main checkout>` past the isolation checks.
+- fix(worktrees): an unrecognised wrapper command (`timeout`, `find -exec`, or
+  a prefix flag's value as in `nice -n 10`) no longer hides the git it runs from
+  the git-redirect and command-shape checks.
+- fix(worktrees): a shell's command-string flag is recognised in every
+  short-flag spelling (`sh -ec`, `bash -lc`, `sh -xc`, `zsh -ic`, glued
+  `sh -c'...'`), so the payload is examined instead of discarded.
+
+#### `--fallback-model` is a chain, and retired Opus ids are remapped
+
+- fix(model): `--fallback-model a,b` is now an actual chain. zcode narrowed
+  every chain to its first entry in three places, so a chain whose first
+  fallback was also overloaded died with the later entries never tried.
+  `Config.fallback_model` carries the whole comma-separated chain,
+  `core/fallback_model.pick` is redefined as "the entry after the active
+  model", the `fallbackModel` settings array is joined instead of truncated,
+  and the turn loop's hard one-swap cap is now bounded by the chain's length.
+- fix(model): a bare alias anywhere in a fallback chain resolves to a model id.
+  `core/model_alias.resolveChain` resolves every entry, so
+  `--fallback-model opus,haiku` reaches the wire as two concrete ids rather
+  than the literal `haiku`.
+- fix(providers): an overload no longer counts against the provider circuit
+  breaker. The Anthropic adapter hands an overload straight up for the
+  turn-level loop to pace, budget and swap away from, but the breaker counted
+  it anyway -- a second, stricter authority on the same question. At its
+  threshold a turn died on `CircuitBreakerOpen`, which no fallback chain can
+  act on, so the documented overload budget (8 by default) was unspent and a
+  chain's later entries unreachable. `providers/common.breakerCountsFailure`
+  now names the rule: a layer's breaker counts only the errors that layer
+  decides about.
+- feat(model): retired Opus 4 and Opus 4.1 ids passed to `--model`, the `model`
+  setting or a fallback chain are remapped to the current Opus release, as
+  `CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP` documents. Previously a retired id
+  reached the Anthropic API verbatim and came back model-not-found.
+- feat(model): `CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP=1` turns that remap off,
+  for a gateway or an archived evaluation pinned to the id it was recorded
+  against. The remap is also skipped on the three routes the docs exclude
+  (`CLAUDE_CODE_USE_BEDROCK` / `_VERTEX` / `_FOUNDRY`), and never rewrites an
+  explicit `ANTHROPIC_DEFAULT_OPUS_MODEL` pin -- that pin answers what the
+  `opus` alias means, it is not a spelling to correct.
+- `src/core/model_alias.zig`: added
+  `pub const Route = enum { anthropic_api, not_anthropic_api }` with
+  `Route.forProvider(provider)`; only the literal provider name `anthropic`
+  classifies as the Anthropic API, and an unset or unrecognised name is treated
+  as not-Anthropic so "we do not know the route" cannot license a rewrite.
+- `src/core/model_alias.zig`: `legacyRemapEnabled(route)` bails immediately when
+  the route is not `.anthropic_api`, in addition to the existing
+  `CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP` and BEDROCK/VERTEX/FOUNDRY checks.
+- `src/core/model_alias.zig`: `legacyRemap` now takes the route, and matches
+  with `std.mem.eql` instead of `std.ascii.eqlIgnoreCase` so a differently
+  cased spelling passes through with its case intact, as the module header's
+  contract requires.
+- `src/core/model_alias.zig`: the old `resolve(allocator, input)` body became
+  `resolveOnRoute(allocator, input, route)`; `resolve` is now a thin wrapper
+  that passes `.not_anthropic_api`, i.e. alias + `[1m]` resolution with no
+  remap. `resolveChain` gained a `route` parameter it forwards to every entry.
+- `src/core/config_parse.zig`: `resolveModelAliases` derives `route` from
+  `cfg.default_provider` (final by the time this end-of-load pass runs) and uses
+  `resolveOnRoute` for `default_model`/`small_fast_model` and the routed
+  `resolveChain` for `fallback_model`.
+- `src/core/config_parse.zig`: the settings.json `model` bridge keeps the
+  route-free `resolve`, documented: it runs mid-merge where no provider is
+  settled, and the end-of-load pass remaps the same field with the final
+  provider in hand.
+- `src/main.zig`: the `--fallback-model` seam resolves its chain with
+  `Route.forProvider(loaded_cfg.config.default_provider)`.
+- `src/repl_commands.zig`: `switchReplModel` resolves with
+  `Route.forProvider(target_provider)`, which is the active provider or the one
+  a `provider/model` prefix just selected, so
+  `/model openrouter/claude-opus-4-1` reaches openrouter verbatim.
+- `src/core/model_allowlist.zig`: `resolveLower` documented as deliberately
+  route-free -- the allowlist matches names, not wires; with the remap running
+  inside it an entry naming `claude-opus-4-1-20250805` resolved to the current
+  Opus and began permitting a model the operator never listed.
+- Tests: 9 new regressions across `model_alias.zig`, `config_parse.zig`,
+  `model_allowlist.zig` and `repl_commands.zig`; the "retired-Opus remap is
+  case-insensitive" test is replaced by "matches exactly, so a cased spelling
+  passes through", and the surviving remap tests now pass `.anthropic_api`
+  explicitly.
+
+#### Two silent drops in the instruction loader
+
+- fix(instructions): an `@path` import whose path contains escaped spaces now
+  loads. The `@`-token scanner had no escape handling, so the documented
+  `@Design\ Docs/api.md` was cut at the backslash and the resulting token was
+  discarded before path resolution -- silently, with no warning. A backslash now
+  keeps the space that follows it, and the escape is resolved before the path is
+  used. Nothing else is escapable, so an unescaped space still ends the token
+  (`@Other Docs/misc.md` still imports nothing) and a quoted path is still not
+  imported at all. `@include` honours the same escape.
+- fix(instructions): a `.claude/rules/` file whose YAML frontmatter does not
+  parse now loads as if it had no `paths`, instead of vanishing. Nothing checked
+  the block's well-formedness: `frontmatter.extract` only looks for the two
+  `---` fences and the list reader is a lenient per-line scanner, so it salvaged
+  `src/**` out of the unterminated flow sequence `paths: ["src/**"` and gated
+  the rule out of every session. `frontmatter.isWellFormed` now reports a block
+  broken for an unterminated flow collection or quoted scalar, tab indentation,
+  a mapping entry at an indentation no parser accepts, or a duplicated key, and
+  the rule gate degrades to unconditional load when it does. A `paths` list that
+  parses still gates; only rule gating consults the predicate, so the skill,
+  agent and output-style frontmatter readers are unchanged.
+
+#### A `TaskCompleted` veto that holds, and background results that name their log
+
+- hooks: a `TaskCompleted` hook that exits 2 (or prints
+  `{"decision":"block"}`) now keeps the task open. The hook runs on the
+  transition and before the resolved status is written, a block reverts the
+  status and the `done` progress bump only, and the hook's stderr (or its
+  `reason`) comes back as the `TaskUpdate` tool's ordinary result so the turn
+  continues. It used to fire after the record had already been written and
+  announced, and its verdict was discarded.
+- hooks: `continue: false` from a `TaskCompleted` hook is ignored on a
+  `TaskUpdate` call, as documented; the universal stop latch is unchanged for
+  every other event and firing site.
+- bash: a `run_in_background` result no longer says `[noOutputExpected=true]`
+  one line after naming the log that holds the command's output, and no longer
+  re-dumps the raw task field block underneath. It reports the task id, pid and
+  `[background_output=<path>]` once, with one line on reading the path and not
+  polling.
+- bash: a command moved to the background at its timeout now keeps its output.
+  The reaper that drains the detached child's pipes streams them to a capped log
+  (seeded with what was captured before the deadline) and the result names it
+  with the same `[background_output=<path>]` key, so both ways a command gets
+  backgrounded answer "where is the output" the same way. Previously those bytes
+  were read and dropped and the result named no file at all.
+- bash: a background start that failed (`task command is empty`,
+  `task already running`) is reported as `[background_task_started=false]`
+  instead of being dressed up as a started task with an empty id and log.
+- `src/core/hooks.zig`: `runTaskCompletedHook` takes `ignore_continue_false` as
+  a parameter instead of hard-coding true; the `HookContext.ignore_continue_false`
+  doc comment and the removed "the only firing site is a TaskUpdate call"
+  comment are corrected to name all three firing sites.
+- `src/tools/task.zig`: new `pub TaskCompletedGate` enum (`task_update_tool` /
+  `task_output_tool` / `internal`) with `mayVeto()` and
+  `ignoresContinueFalse()`; `taskUpdate` and the new `pub taskUpdateInternal`
+  are thin wrappers over the private `taskUpdateGated`; a blocked verdict on the
+  internal path is `std.log.warn`'d with its reason and the transition forced
+  through.
+- `src/tools/task.zig`: `taskOutput`'s write path routes through
+  `taskUpdateGated` with `.task_output_tool`, so a block still keeps that task
+  open but `continue: false` is honoured there.
+- `src/agent_runtime.zig`: the three internal task bookkeeping calls (background
+  summary line, "background agent started", `finishBackgroundAgentTask`) use
+  `taskUpdateInternal`; `finishBackgroundAgentTask` gains a doc comment saying
+  why.
+- `src/core/hooks_runtime_wire_test.zig`: two new regression tests, one per
+  defect.
+- `docs/guides/hooks.md`: the `TaskCompleted` section now states that
+  `TaskOutput` passes the same gate, that `continue: false` is ignored on a
+  `TaskUpdate` call *and only there*, and that zcode's own background-agent
+  completion fires the hook but cannot be vetoed by it.
+
+#### Release
+
+- `build.zig.zon`: version 0.12.86 -> 0.12.87.
+- `bench/baseline.json`: the ratchet goes from 430 to 441 ids; nothing removed.
+- Installed the ReleaseFast build to `~/.local/bin/zcode` (fresh inode via
+  `rm -f` first), which reports `zcode 0.12.87` plus this commit's short hash.
+
 ### Parity benchmark, round 10 (0.12.86)
 
 Round 10 of the parity loop, seven lanes. A ninth completeness pass had taken
