@@ -2996,7 +2996,12 @@ fn dispatch(
             else => return err,
         },
         .commands_run => session_mgmt.cmdCommandsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
-            error.CommandNotFound => std.process.exit(1),
+            // Both of these have already printed the line the user needs
+            // (`session_cmds` owns the wording); the status is all that is
+            // left to carry out. Letting `InjectedCommandFailed` return
+            // instead would reach `main`'s own error path, which prints the
+            // error NAME and a stack trace over the documented abort.
+            error.CommandNotFound, error.InjectedCommandFailed => std.process.exit(1),
             else => return err,
         },
         .commands_marketplace => try session_mgmt.cmdCommandsMarketplace(allocator, cwd, opts.subject, stdout),
@@ -3011,7 +3016,12 @@ fn dispatch(
         },
         .skills_list => try session_mgmt.cmdSkillsList(allocator, cwd, stdout),
         .skills_show => try session_mgmt.cmdSkillsShow(allocator, cwd, opts.subject, stdout),
-        .skills_run => try session_mgmt.cmdSkillsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent),
+        .skills_run => session_mgmt.cmdSkillsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
+            // Same as `commands_run` above: the documented abort line is
+            // already on stderr, so this only carries the status out.
+            error.InjectedCommandFailed => std.process.exit(1),
+            else => return err,
+        },
         .trust_status => session_mgmt.cmdTrustStatus(allocator, cwd, opts.subject, stdout) catch |err| switch (err) {
             error.InvalidTrustStore => std.process.exit(1),
             else => return err,

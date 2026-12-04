@@ -424,6 +424,22 @@ fn abort(allocator: std.mem.Allocator, opts: Options, cmd: []const u8, detail: [
     return error.InjectedCommandFailed;
 }
 
+/// The line a caller shows when it caught `error.InjectedCommandFailed` but its
+/// `Options.failure` slot came back empty -- and the single place that wording
+/// lives, so eight call sites cannot drift into eight spellings of the same
+/// abort.
+///
+/// `expand` fills a supplied slot on every abort, so in practice this arm is
+/// belt-and-braces. It exists because the one thing no front end may do is let
+/// the abort surface as the error NAME: `InjectedCommandFailed` says nothing
+/// about which invocation died, and reaching `main(init) !void` with it would
+/// print a stack trace and look like a zcode crash rather than the documented
+/// refusal. `kind` is the noun for the thing that aborted ("skill",
+/// "command"), `name` its name.
+pub fn abortFallbackMessage(allocator: std.mem.Allocator, kind: []const u8, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "Shell command failed in {s} '{s}'.", .{ kind, name });
+}
+
 /// Null when `cmd` is authorised by `allowed_tools`; otherwise a borrowed
 /// reason string. Fails closed: anything not positively matched is refused.
 fn authorize(allocator: std.mem.Allocator, cmd: []const u8, allowed_tools: []const []const u8) !?[]const u8 {

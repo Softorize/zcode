@@ -20,6 +20,7 @@ const commands_mod = @import("commands.zig");
 const skills_mod = @import("skills.zig");
 const skill_types = @import("skill_types.zig");
 const skill_usage_mod = @import("skill_usage.zig");
+const shell_refs = @import("command_shell_refs.zig");
 
 /// A resolved `/name` invocation: the prompt to send, plus the frontmatter the
 /// invoking turn has to act on.
@@ -113,7 +114,7 @@ pub fn resolve(
             // "A failed command aborts the entire skill invocation ... Claude
             // never sees the skill content for that invocation."
             error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
-                try std.fmt.allocPrint(allocator, "Shell command failed in /{s}.", .{inv.name}) },
+                try shell_refs.abortFallbackMessage(allocator, "command", inv.name) },
             else => return err,
         };
         errdefer allocator.free(prompt);
@@ -186,7 +187,7 @@ pub fn resolveSkill(
         // invocation." Nothing below this line runs: no tool grant, no
         // restriction, no usage record, and above all no prompt.
         error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
-            try std.fmt.allocPrint(allocator, "Shell command failed in skill '{s}'.", .{skill.name}) },
+            try shell_refs.abortFallbackMessage(allocator, "skill", skill.name) },
         else => return err,
     };
     errdefer allocator.free(prompt);

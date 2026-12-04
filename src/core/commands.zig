@@ -327,9 +327,29 @@ pub fn renderDetail(allocator: std.mem.Allocator, cwd: []const u8, name: []const
 }
 
 pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8, args: []const u8) ![]u8 {
+    return renderRunFailable(allocator, cwd, name, args, null);
+}
+
+/// `renderRun`, plus a slot for the abort message when an injected
+/// `` !`cmd` `` in the body fails.
+///
+/// The by-NAME spelling needs its own overload because not every front end
+/// resolves the `CommandSpec` first: `zcode commands run`, the `Command` tool's
+/// `run` action and the REPL's `/command <name> <args>` all name a command and
+/// nothing else. Without this they could only reach `renderRun`, whose slot is
+/// null, and the documented abort -- "A failed command aborts the entire skill
+/// invocation" -- came out as a bare `error.InjectedCommandFailed` with no
+/// indication of which command failed or why.
+pub fn renderRunFailable(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    shell_failure: ?*?[]u8,
+) ![]u8 {
     var command = try findByName(allocator, cwd, name);
     defer command.deinit(allocator);
-    return renderSpec(allocator, cwd, &command, args);
+    return renderSpecFailable(allocator, cwd, &command, args, shell_failure);
 }
 
 /// Resolve one command by name, exactly as `renderRun` does. Public so a caller
@@ -715,6 +735,60 @@ test "renderRun expands !`cmd` only with an allowed-tools grant" {
         try testing.expect(std.mem.indexOf(u8, rendered, "untrusted workspace file") != null);
         try testing.expect(std.mem.indexOf(u8, rendered, "trust hook-allow") != null);
     }
+}
+
+test "renderRunFailable: a named command whose injected command fails aborts, with a reason" {
+    // The by-name spelling is what `zcode commands run`, the Command tool's
+    // `run` action and `/command <name> <args>` all use. Each of them has
+    // somewhere to SHOW the abort reason, so each has to be able to ASK for
+    // it -- `renderRun` alone could only hand back the error name.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data =
+        \\---
+        \\description: injects a command that fails
+        \\allowed-tools: Bash
+        \\---
+        \\BODY-MARKER status: !`exit 7`
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The file is workspace-scope, so trust it first -- otherwise the refusal
+    // gate fires and nothing runs, which is a different outcome entirely.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, ".zcode/commands/doomed.md" });
+        defer allocator.free(abs);
+        const msg = try @import("security.zig").allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
+
+    var failure: ?[]u8 = null;
+    defer if (failure) |m| allocator.free(m);
+    try testing.expectError(
+        error.InjectedCommandFailed,
+        renderRunFailable(allocator, cwd, "doomed", "", &failure),
+    );
+    try testing.expect(failure != null);
+    try testing.expect(std.mem.indexOf(u8, failure.?, "Shell command failed for pattern \"exit 7\"") != null);
+    try testing.expect(std.mem.indexOf(u8, failure.?, "exited 7") != null);
+    // "Claude never sees the skill content for that invocation" -- so no body,
+    // not even the part around the failing reference.
+    try testing.expect(std.mem.indexOf(u8, failure.?, "BODY-MARKER") == null);
 }
 
 test "renderRun substitutes reference $ARGUMENTS placeholders" {
