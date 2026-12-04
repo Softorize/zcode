@@ -2077,7 +2077,11 @@ pub fn main(init: std.process.Init) !void {
         // cli-flags-05: reuse the "spawner sets env, reader reads it"
         // pattern -- core/agents.zig's list()/findByName() pick this up
         // via ENV_CLI_AGENTS_JSON with no signature changes at any call
-        // site. Already validated as well-formed JSON at parse time.
+        // site. Already validated as well-formed JSON at parse time, and
+        // already JSON TEXT whichever form the flag took -- `args.zig`
+        // reads the documented `--print`-only file form to its contents
+        // before this point, so nothing downstream has to know a path was
+        // ever involved.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
     try applyPluginDirSources(allocator, &opts);

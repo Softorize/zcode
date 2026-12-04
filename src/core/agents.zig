@@ -976,12 +976,12 @@ fn loadMarkdownFile(
         .system_prompt = try allocator.dupe(u8, body),
         .model = try allocator.dupe(u8, frontmatter.getValue(fm, "model") orelse ""),
         .mode = .inherit,
-        .tools = try skill_types.parseCommaList(allocator, frontmatter.getValue(fm, "tools") orelse ""),
+        .tools = try parseFmList(allocator, fm, "tools"),
         .scope = scope,
         .source_path = try allocator.dupe(u8, path),
         .mcp_servers = try parseAgentMcpServersFrontmatter(allocator, fm),
-        .disallowed_tools = try skill_types.parseCommaList(allocator, getEitherFm(fm, "disallowedTools", "disallowed-tools") orelse ""),
-        .skills = try skill_types.parseCommaList(allocator, frontmatter.getValue(fm, "skills") orelse ""),
+        .disallowed_tools = try parseFmListEither(allocator, fm, "disallowedTools", "disallowed-tools"),
+        .skills = try parseFmList(allocator, fm, "skills"),
         .initial_prompt = try allocator.dupe(u8, getEitherFm(fm, "initialPrompt", "initial-prompt") orelse ""),
         .effort = try allocator.dupe(u8, frontmatter.getValue(fm, "effort") orelse ""),
         .permission_mode = try allocator.dupe(u8, getEitherFm(fm, "permissionMode", "permission-mode") orelse ""),
@@ -997,6 +997,64 @@ fn loadMarkdownFile(
 /// privately as `getEither`.
 fn getEitherFm(fm: []const u8, key_a: []const u8, key_b: []const u8) ?[]const u8 {
     return frontmatter.getValue(fm, key_a) orelse frontmatter.getValue(fm, key_b);
+}
+
+/// bench-r15: one LIST-valued frontmatter field of an agent file (`tools`,
+/// `disallowedTools`, `skills`), in any of the spellings YAML allows.
+///
+/// `tools` is documented as "a comma-separated string such as `Read, Grep,
+/// Bash` **or a YAML list**", and `disallowedTools` is "Same format as
+/// `tools`" -- so all three of
+///
+///     tools: Read, Grep
+///     tools: [Read, Grep]
+///     tools:
+///       - Read
+///       - Grep
+///
+/// name the same two tools. `skill_types.parseCommaList` over
+/// `frontmatter.getValue` handles only the first: it splits the raw value on
+/// commas and trims whitespace, so the flow sequence parsed to the entries
+/// `[Read` and `Grep]` (and a quoted `"Grep"` kept its quotes, since
+/// `getValue` only strips quotes wrapping the whole value), while the block
+/// sequence parsed to NOTHING at all -- `getValue` returns the empty string
+/// for it, which reads as "no `tools` declared" and therefore as "inherits
+/// every tool", failing open on an agent its author restricted.
+///
+/// `frontmatter.getListValue` is the reader that already knows all three
+/// spellings, item quoting included, so these fields go through it. Its
+/// result is `[]const []const u8`; `AgentSpec` owns `[][]u8`, hence the copy.
+fn parseFmList(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) ![][]u8 {
+    const items = try frontmatter.getListValue(allocator, fm, key);
+    defer frontmatter.freeList(allocator, items);
+
+    const out = try allocator.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |item, i| {
+        out[i] = try allocator.dupe(u8, item);
+        filled = i + 1;
+    }
+    return out;
+}
+
+/// `parseFmList` over the first of two spellings of the same key that is
+/// present. `getValue` is the presence test on purpose: it answers non-null
+/// for every spelling of the value, including the block sequence (whose key
+/// line has nothing after the colon and so reads as the empty string), so a
+/// `disallowed-tools:` block is not skipped in favour of an absent
+/// `disallowedTools`.
+fn parseFmListEither(
+    allocator: std.mem.Allocator,
+    fm: []const u8,
+    key_a: []const u8,
+    key_b: []const u8,
+) ![][]u8 {
+    const key = if (frontmatter.getValue(fm, key_a) != null) key_a else key_b;
+    return parseFmList(allocator, fm, key);
 }
 
 /// String-valued `maxTurns`/`max-turns` frontmatter parse (the JSON loader's
@@ -1659,6 +1717,118 @@ test "loadMarkdownFile falls back to the file stem when frontmatter has no name"
     defer agent.deinit(testing.allocator);
 
     try testing.expectEqualStrings("helper", agent.name);
+}
+
+test "bench-r15: a YAML flow sequence is a tools list, not two bracketed names" {
+    // "`tools` ... as a comma-separated string such as `Read, Grep, Bash` or
+    // a YAML list", and `disallowedTools` is "Same format as `tools`".
+    // Splitting the raw value on commas alone parsed `[Read, Grep]` into the
+    // entries `[Read` and `Grep]`, neither of which is a tool name: as a pure
+    // filter that quietly narrowed the agent to nothing, and under the
+    // zero-tools spawn gate it refuses the agent outright and blames the
+    // author's spelling of `Read`.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "flow.md",
+        .data =
+        \\---
+        \\name: flow
+        \\description: Flow-sequence lists
+        \\tools: [Read, Grep]
+        \\disallowedTools: ["Bash(git push *)", Write]
+        \\skills: [pdf]
+        \\---
+        \\You review code.
+        ,
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "flow.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "flow.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), agent.tools.len);
+    try testing.expectEqualStrings("Read", agent.tools[0]);
+    try testing.expectEqualStrings("Grep", agent.tools[1]);
+    // Per-entry quotes go too, so a quoted specifier entry still names Bash.
+    try testing.expectEqual(@as(usize, 2), agent.disallowed_tools.len);
+    try testing.expectEqualStrings("Bash(git push *)", agent.disallowed_tools[0]);
+    try testing.expectEqualStrings("Write", agent.disallowed_tools[1]);
+    try testing.expectEqual(@as(usize, 1), agent.skills.len);
+    try testing.expectEqualStrings("pdf", agent.skills[0]);
+
+    // ...and the entries are what `allowsTool` compares against, which is the
+    // whole point: a flow-sequence list must filter like the inline one.
+    try testing.expect(allowsTool(&agent, "Read"));
+    try testing.expect(!allowsTool(&agent, "Write"));
+}
+
+test "bench-r15: a YAML block sequence is a tools list too" {
+    // The third spelling YAML allows. `getValue` returns the EMPTY STRING for
+    // it (there is nothing after the colon), so this used to read as "no
+    // tools declared" -- an agent the author restricted to two tools ran with
+    // every tool instead, which fails open.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "block.md",
+        .data =
+        \\---
+        \\name: block
+        \\description: Block-sequence list
+        \\tools:
+        \\  - Read
+        \\  - Grep
+        \\color: blue
+        \\---
+        \\You review code.
+        ,
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "block.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "block.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), agent.tools.len);
+    try testing.expectEqualStrings("Read", agent.tools[0]);
+    try testing.expectEqualStrings("Grep", agent.tools[1]);
+    try testing.expectEqualStrings("blue", agent.color);
+    try testing.expect(!allowsTool(&agent, "Write"));
+}
+
+test "bench-r15: the inline comma spelling still splits on commas, blanks and all" {
+    // The spelling every other agent test uses has to keep coming out the
+    // same: trimmed, non-empty entries, in order. The one difference is that
+    // a per-entry quote is now stripped (`"Grep"` was previously kept with
+    // its quotes and so matched no tool either) -- `getValue` only ever
+    // stripped quotes wrapping the WHOLE value.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "inline.md",
+        .data = "---\nname: inline\ntools: Read ,, \"Grep\" , Bash(git log:*)\ndisallowedTools:\nskills:\n---\nBody.\n",
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "inline.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "inline.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 3), agent.tools.len);
+    try testing.expectEqualStrings("Read", agent.tools[0]);
+    try testing.expectEqualStrings("Grep", agent.tools[1]);
+    try testing.expectEqualStrings("Bash(git log:*)", agent.tools[2]);
+    // A key with nothing after it is an empty list, not a one-item list.
+    try testing.expectEqual(@as(usize, 0), agent.disallowed_tools.len);
+    try testing.expectEqual(@as(usize, 0), agent.skills.len);
 }
 
 // config-layout-03: `.claude/agents` (project) and `~/.claude/agents` (user)

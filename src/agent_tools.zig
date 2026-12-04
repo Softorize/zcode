@@ -1229,6 +1229,300 @@ pub fn filterToolNames(
     return out.toOwnedSlice();
 }
 
+/// bench-r15: the admission half of an agent spec's `tools:` list, as opposed
+/// to `ToolVisibility`/`filterAgentSchemas`, which are the FILTER half.
+///
+/// "Every entry in the subagent's `tools` list failed to match a usable tool,
+/// so Claude Code refused to launch the subagent: with no tools, it couldn't
+/// act" (errors, "Agent would be spawned with zero tools"). Without this a
+/// typo -- the documented example is `Grpe` for `Grep` -- matched nothing,
+/// the filter removed every schema, and the subagent was launched with an
+/// empty tool set and came back with "an empty or confusing result", which is
+/// precisely what the refusal exists to stop.
+///
+/// The gate is "DECLARED a non-empty list AND nothing in it resolved", never
+/// "ended up with no tools", because the documented boundary is explicit in
+/// both directions: "Omitting the `tools` field never triggers this refusal.
+/// If you leave the `tools` list empty, or `disallowedTools` removes every
+/// entry in it, Claude Code also skips the refusal and launches the subagent
+/// without tools." So this reads `agent.tools` and nothing else -- not
+/// `disallowed_tools`, not `--disallowedTools`, not a `permissions.deny`
+/// entry, not `--restricted`. Every one of those can empty the effective set
+/// of a list that resolved perfectly well, and none of them may turn into a
+/// refusal to launch.
+///
+/// It is deliberately the CONSERVATIVE side of `agents.allowsTool`: an entry
+/// is matched here as a name glob (`permission_rules.globMatch`), so
+/// `mcp__github__*` with that server connected counts as resolved, while
+/// `allowsTool` still compares entries by exact name. The two can therefore
+/// disagree in one direction only -- a glob entry that resolves here but
+/// filters nothing through -- which lands on "launch with no tools", the
+/// pre-existing behaviour and the same arm the documented empty-list boundary
+/// chooses. The reverse, refusing something `allowsTool` would have passed,
+/// is the direction that must not happen, and cannot.
+pub const AgentToolsAdmission = struct {
+    /// Entries that named no tool at all: the documented "Unrecognized"
+    /// group ("the entry matches no tool name, usually a typo such as `Grpe`
+    /// for `Grep`"). Borrowed from the spec.
+    unrecognized: []const []const u8,
+    /// Pattern entries that are well formed but matched nothing in this
+    /// session: the documented "Matched no tools in this session" group
+    /// (`mcp__github__*` with no GitHub MCP server connected). A server this
+    /// session has CONFIGURED but not listed yet does not land here -- see
+    /// `agentMcpEntryAwaitsConfiguredServer`, which is where zcode's lazy
+    /// connection is reconciled with the documented group. Borrowed from the
+    /// spec.
+    unmatched: []const []const u8,
+
+    /// Must this spawn be refused? True only when the spec declared a
+    /// non-empty `tools:` list and not one entry in it resolved.
+    pub fn refuses(self: AgentToolsAdmission) bool {
+        return self.unrecognized.len + self.unmatched.len > 0;
+    }
+};
+
+/// Does one `tools:` entry have to be checked against the session's dynamic
+/// tool set, rather than against the static builtin list alone? Only an MCP
+/// name or a wildcard can, which is what keeps the common case (a list of
+/// plain builtin names) from paying for a tool collection per spawn.
+fn agentToolEntryNeedsSessionLookup(entry: []const u8) bool {
+    if (std.mem.indexOfAny(u8, entry, "*?") != null) return true;
+    return agentToolEntryIsMcp(entry);
+}
+
+fn agentToolEntryIsMcp(entry: []const u8) bool {
+    return entry.len >= 5 and std.ascii.eqlIgnoreCase(entry[0..5], "mcp__");
+}
+
+/// Is this `mcp__…` entry about `server`?
+///
+/// `mcp__<server>` on its own names the whole server -- that is how an MCP
+/// permission rule spells "every tool on this server", and the error's own
+/// advice contrasts it with the longer form: "With the shorter
+/// `mcp__reports`, which names a server called `reports`, the subagent gets
+/// none of the `reports__v2` tools". Anything under `mcp__<server>__` is one
+/// of that server's tools, or a glob over them.
+///
+/// A server name may itself contain `__` -- the documented example is
+/// `reports__v2` in `mcp__reports__v2__get_totals` -- so the server is
+/// matched whole rather than read off as the segment before the first `__`.
+fn agentMcpEntryTargetsServer(entry: []const u8, server: []const u8) bool {
+    if (!agentToolEntryIsMcp(entry)) return false;
+    const rest = entry[5..];
+    // `mcp__<server>`, including a glob that covers it (`mcp__*`, `mcp__git*`).
+    if (permission_rules_mod.globMatchCase(rest, server, true)) return true;
+    // `mcp__<server>__<anything>`.
+    if (rest.len <= server.len + 2) return false;
+    if (!std.ascii.eqlIgnoreCase(rest[0..server.len], server)) return false;
+    return std.mem.eql(u8, rest[server.len .. server.len + 2], "__");
+}
+
+/// bench-r15 fix-up: is this entry about an MCP server this session has
+/// CONFIGURED but whose tool names it does not know yet?
+///
+/// zcode connects MCP servers lazily. A server in `.mcp.json` or
+/// `~/.claude.json` has no session and no cached `tools/list` until something
+/// calls one of its tools: `mcp/client.loadsToolsUpfront` connects only an
+/// `alwaysLoad` server and one this invocation passed with `--mcp-config`,
+/// and even that startup phase "leaves the remaining servers for on-demand
+/// connection" once its budget runs out. `tool_schemas` then drops such a
+/// server from the collected set entirely (`cachedToolList(…) orelse
+/// continue`), so on a cold session it contributes NO `mcp__<server>__…`
+/// names -- and an agent whose `tools:` list names only its tools would be
+/// refused outright, for being early rather than for being wrong.
+///
+/// The reference has no such state: it connects every configured server at
+/// session start, so the documented "Matched no tools in this session ...
+/// such as `mcp__github__*` with no GitHub MCP server connected" is about a
+/// server that is not there, not one that is merely idle. Hence the line
+/// drawn here: a configured server whose tools are still unknown RESOLVES,
+/// and only an entry naming a server this session has never heard of is
+/// reported as matching nothing. That is also the side of the ambiguity this
+/// gate promises to land on (see `AgentToolsAdmission`) -- it may never
+/// refuse something that would have worked.
+///
+/// A server whose tools this session DOES know (a live session, or a cached
+/// `tools/list`) is skipped: its real names are already in the collected set,
+/// so a miss against them is a real miss and reports as documented.
+fn agentMcpEntryAwaitsConfiguredServer(entry: []const u8, mcp: ?*mcp_client.Client) bool {
+    const client = mcp orelse return false;
+    if (!agentToolEntryIsMcp(entry)) return false;
+    const servers = client.list() catch return false;
+    defer mcp_client.freeServers(client.allocator, servers);
+    for (servers) |server| {
+        if (client.isConnected(server.name)) continue;
+        if (client.cachedToolList(server.name) != null) continue;
+        if (agentMcpEntryTargetsServer(entry, server.name)) return true;
+    }
+    return false;
+}
+
+/// The tool NAME one `tools:`/`disallowedTools:` entry is about, with any
+/// call-shape specifier dropped.
+///
+/// `disallowedTools` is documented as "Same format as `tools`", and an entry
+/// there with a specifier "such as `Bash(git push *)`, still removes the
+/// whole tool" -- so a specifier in either list names its tool, and
+/// `tools: Bash(git log:*)` must resolve to `Bash` rather than be reported as
+/// a misspelling of nothing.
+fn agentToolEntryName(entry: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ')') {
+        if (std.mem.indexOfScalar(u8, trimmed, '(')) |open| {
+            if (open > 0) return std.mem.trim(u8, trimmed[0..open], " \t");
+        }
+    }
+    return trimmed;
+}
+
+/// Does one entry resolve against any of `names`?
+///
+/// A name glob, plus the one MCP shorthand the error's own advice relies on:
+/// `mcp__<server>` with no wildcard "names a server called `reports`", whose
+/// tools are spelled `mcp__reports__…`, so a bare server entry resolves
+/// against that server's tools even though it globs none of them. Widening
+/// here can only ever ADMIT, which is the only direction this gate is allowed
+/// to be wrong in.
+fn agentToolEntryMatchesAny(entry: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| {
+        if (permission_rules_mod.globMatchCase(entry, candidate, true)) return true;
+        if (agentToolEntryIsMcp(entry) and
+            candidate.len > entry.len + 2 and
+            std.ascii.eqlIgnoreCase(candidate[0..entry.len], entry) and
+            std.mem.eql(u8, candidate[entry.len .. entry.len + 2], "__")) return true;
+    }
+    return false;
+}
+
+/// Classify an agent spec's `tools:` list against the tools this session can
+/// actually serve. See `AgentToolsAdmission` for what the verdict means and
+/// what it deliberately ignores.
+///
+/// `mcp`/`browser` are the session's dynamic tool sources, consulted only
+/// when an entry needs them (see `agentToolEntryNeedsSessionLookup`), and a
+/// null pair simply means this session has none. The returned slices borrow
+/// from `agent`, so they live exactly as long as it does; the scratch list
+/// each one is built in belongs to `arena`.
+pub fn admitAgentTools(
+    arena: std.mem.Allocator,
+    agent: *const agents_mod.AgentSpec,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+) !AgentToolsAdmission {
+    const none: AgentToolsAdmission = .{ .unrecognized = &.{}, .unmatched = &.{} };
+    // The field was omitted, or the list is empty: never a refusal.
+    if (agent.tools.len == 0) return none;
+    // `*`/`all` is "every tool", which resolves by definition.
+    if (agents_mod.allowsAllTools(agent)) return none;
+
+    // The STATIC builtin list, not this round's advertised set: a tool whose
+    // schema is deferred behind `ToolSearch`, or one the session shape leaves
+    // out of the default set (`Glob`/`Grep`), is still a real tool name that
+    // dispatch accepts, so measuring an entry against the advertised set
+    // would refuse `tools: Grep` outright.
+    const builtins = tool_registry.builtinSchemas();
+
+    var unresolved = std.array_list.Managed([]const u8).init(arena);
+    var needs_session = false;
+    for (agent.tools) |raw_entry| {
+        const entry = agentToolEntryName(raw_entry);
+        if (entry.len == 0) continue;
+        var resolved = false;
+        for (builtins) |schema| {
+            if (permission_rules_mod.globMatchCase(entry, schema.name, true)) {
+                resolved = true;
+                break;
+            }
+        }
+        if (resolved) return none;
+        if (agentToolEntryNeedsSessionLookup(entry)) needs_session = true;
+        try unresolved.append(entry);
+    }
+    // Every entry was blank -- an empty list by another spelling, so the
+    // documented empty-list boundary applies rather than the refusal.
+    if (unresolved.items.len == 0) return none;
+
+    var session_names: []const []const u8 = &.{};
+    if (needs_session) {
+        const schemas = tool_registry.collectSchemasWithOptions(arena, mcp, browser, .{
+            // Every MCP tool advertised, so a name is never missed just
+            // because this session would have deferred its schema.
+            .mode = .upfront,
+        }) catch &[_]types.ToolSchema{};
+        const names = try arena.alloc([]const u8, schemas.len);
+        for (schemas, 0..) |schema, idx| names[idx] = schema.name;
+        session_names = names;
+    }
+
+    var unrecognized = std.array_list.Managed([]const u8).init(arena);
+    var unmatched = std.array_list.Managed([]const u8).init(arena);
+    for (unresolved.items) |entry| {
+        if (agentToolEntryNeedsSessionLookup(entry)) {
+            if (agentToolEntryMatchesAny(entry, session_names)) return none;
+            // ...and a configured server this session has not listed yet
+            // counts as resolved: see `agentMcpEntryAwaitsConfiguredServer`.
+            if (agentMcpEntryAwaitsConfiguredServer(entry, mcp)) return none;
+            try unmatched.append(entry);
+        } else {
+            try unrecognized.append(entry);
+        }
+    }
+    return .{
+        .unrecognized = unrecognized.items,
+        .unmatched = unmatched.items,
+    };
+}
+
+/// The documented refusal text for `admitAgentTools`, or null when the spec
+/// is admissible. Caller owns the result.
+///
+/// The message groups the entries by what went wrong, as documented. zcode
+/// has no "not available to subagents" tool set -- a subagent reaches the
+/// same builtin registry the conversation does -- so that third documented
+/// group has nothing to report here and is left out rather than guessed at.
+pub fn zeroToolsRefusal(
+    allocator: std.mem.Allocator,
+    agent: *const agents_mod.AgentSpec,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+) !?[]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const admission = try admitAgentTools(scratch.allocator(), agent, mcp, browser);
+    if (!admission.refuses()) return null;
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    try w.print(
+        "Agent '{s}' would be spawned with zero tools \u{2014} refusing. Its tools list resolved to nothing: ",
+        .{agent.name},
+    );
+    var groups: usize = 0;
+    if (admission.unrecognized.len > 0) {
+        try w.writeAll("unrecognized [");
+        for (admission.unrecognized, 0..) |entry, idx| {
+            if (idx > 0) try w.writeAll(", ");
+            try w.writeAll(entry);
+        }
+        try w.writeAll("]");
+        groups += 1;
+    }
+    if (admission.unmatched.len > 0) {
+        if (groups > 0) try w.writeAll("; ");
+        try w.writeAll("matched no tools in this session [");
+        for (admission.unmatched, 0..) |entry, idx| {
+            if (idx > 0) try w.writeAll(", ");
+            try w.writeAll(entry);
+        }
+        try w.writeAll("]");
+    }
+    try w.writeAll(
+        ". Fix the agent's tools frontmatter or pass a different subagent_type.",
+    );
+    return try out.toOwnedSlice();
+}
+
 /// mcp-ide-02: the deny-shaped half of `isToolBlockedByCliFlags` --
 /// `--disallowedTools` only. A second name for the same call (the canonical
 /// `mcp__server__tool` behind an `mcp_invoke` wrapper) must be able to be
@@ -13481,4 +13775,318 @@ test "a plain Bash call without the flag is never asked about the sandbox" {
 
     try testing.expectEqual(@as(usize, 0), approver.asked);
     try testing.expect(std.mem.indexOf(u8, trace.output, override_dropped_note) == null);
+}
+
+/// An `AgentSpec` with the given `tools:`/`disallowedTools:` lists, allocated
+/// from `testing.allocator`. Caller `deinit`s it. See the `admitAgentTools`
+/// tests below.
+fn zeroToolsTestAgent(
+    tools: []const []const u8,
+    disallowed: []const []const u8,
+) !agents_mod.AgentSpec {
+    const list = try testing.allocator.alloc([]u8, tools.len);
+    for (tools, 0..) |name, i| list[i] = try testing.allocator.dupe(u8, name);
+    const deny = try testing.allocator.alloc([]u8, disallowed.len);
+    for (disallowed, 0..) |name, i| deny[i] = try testing.allocator.dupe(u8, name);
+    return agents_mod.AgentSpec{
+        .name = try testing.allocator.dupe(u8, "bench-zerotools"),
+        .description = try testing.allocator.dupe(u8, ""),
+        .system_prompt = try testing.allocator.dupe(u8, "p"),
+        .model = try testing.allocator.dupe(u8, ""),
+        .mode = .execution,
+        .tools = list,
+        .scope = .workspace,
+        .source_path = try testing.allocator.dupe(u8, "x"),
+        .mcp_servers = &.{},
+        .disallowed_tools = deny,
+        .skills = &.{},
+        .effort = try testing.allocator.dupe(u8, ""),
+        .permission_mode = try testing.allocator.dupe(u8, ""),
+        .max_turns = null,
+        .memory = try testing.allocator.dupe(u8, ""),
+        .hooks_json = try testing.allocator.dupe(u8, ""),
+        .color = try testing.allocator.dupe(u8, ""),
+    };
+}
+
+/// The zero-tools verdict for one declared pair of lists: null when the spawn
+/// is admitted, the refusal text (caller-owned) when it is refused. No MCP
+/// client and no browser bridge, i.e. a session whose only tools are the
+/// builtins.
+fn zeroToolsVerdict(tools: []const []const u8, disallowed: []const []const u8) !?[]u8 {
+    var agent = try zeroToolsTestAgent(tools, disallowed);
+    defer agent.deinit(testing.allocator);
+    return zeroToolsRefusal(testing.allocator, &agent, null, null);
+}
+
+test "bench-r15: an agent whose tools list resolves to nothing is refused" {
+    // "Every entry in the subagent's tools list failed to match a usable
+    // tool, so Claude Code refused to launch the subagent" -- the
+    // documented example is the typo `Grpe` for `Grep`. Before this, the
+    // list simply filtered every schema away and the subagent launched with
+    // an empty tool set.
+    const msg = (try zeroToolsVerdict(&.{"Grpe"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    defer testing.allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "zero tools") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "bench-zerotools") != null);
+    // Grouped by what went wrong: a typo is "Unrecognized".
+    try testing.expect(std.mem.indexOf(u8, msg, "unrecognized [Grpe]") != null);
+}
+
+test "bench-r15: the zero-tools gate keys off the DECLARED list, not the effective one" {
+    // The documented boundary, and the whole reason the gate is written as
+    // "declared a non-empty list AND nothing in it resolved":
+    // "Omitting the tools field never triggers this refusal. If you leave
+    // the tools list empty, or disallowedTools removes every entry in it,
+    // Claude Code also skips the refusal and launches the subagent without
+    // tools."
+    {
+        // Field omitted / list empty -- the same shape either way.
+        const none = try zeroToolsVerdict(&.{}, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        // Every entry subtracted by disallowedTools: the list still
+        // RESOLVED, so this launches with no tools rather than refusing.
+        const none = try zeroToolsVerdict(&.{ "Read", "Grep" }, &.{ "Read", "Grep" });
+        try testing.expect(none == null);
+    }
+    {
+        // A list of nothing but whitespace is an empty list by another
+        // spelling, not a list of unrecognized names.
+        const none = try zeroToolsVerdict(&.{ "", "   " }, &.{});
+        try testing.expect(none == null);
+    }
+}
+
+test "bench-r15: one entry that resolves is enough to admit the spawn" {
+    // The healthy arm `agent-tools-allowlist-narrows-nested` pins, plus the
+    // mixed list: a typo next to a real tool narrows the set, it does not
+    // refuse the agent.
+    {
+        const none = try zeroToolsVerdict(&.{ "Read", "Grep" }, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        const none = try zeroToolsVerdict(&.{ "Grpe", "Grep" }, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        // `*`/`all` is "every tool", which resolves by definition.
+        const star = try zeroToolsVerdict(&.{"*"}, &.{});
+        try testing.expect(star == null);
+        const all = try zeroToolsVerdict(&.{"all"}, &.{});
+        try testing.expect(all == null);
+    }
+    {
+        // Case does not distinguish a tool name here any more than it does
+        // in `agents.allowsTool`.
+        const none = try zeroToolsVerdict(&.{"read"}, &.{});
+        try testing.expect(none == null);
+    }
+}
+
+test "bench-r15: a tool the session defers or leaves out of the default set still resolves" {
+    // Measured against the STATIC builtin list, not this round's advertised
+    // set: `Grep` is out of the documented default tool set on macOS/Linux
+    // and `MultiEdit` is deferred behind ToolSearch, yet both are real tool
+    // names dispatch accepts -- so `tools: Grep` must not be read as a typo.
+    for ([_][]const u8{ "Grep", "Glob", "MultiEdit", "GitLog" }) |name| {
+        const none = try zeroToolsVerdict(&.{name}, &.{});
+        if (none) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ name, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+}
+
+test "bench-r15: an MCP pattern that matches nothing in this session is its own group" {
+    // "Matched no tools in this session: the entry is valid but no tool in
+    // the current session matches it right now, such as mcp__github__* with
+    // no GitHub MCP server connected." This session has no MCP client at
+    // all, so that is exactly the state under test.
+    const msg = (try zeroToolsVerdict(&.{"mcp__github__*"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    defer testing.allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "mcp__github__*") != null);
+    // ...and it is NOT reported as a typo, which would send the user looking
+    // for a misspelling in a perfectly well-formed entry.
+    try testing.expect(std.mem.indexOf(u8, msg, "unrecognized") == null);
+}
+
+test "bench-r15: a wildcard entry over builtin names resolves" {
+    // A name glob is matched as a glob, so an entry that covers real tools
+    // is never refused -- the conservative side of `agents.allowsTool`,
+    // which compares by exact name. See `admitAgentTools`.
+    const none = try zeroToolsVerdict(&.{"Gre*"}, &.{});
+    try testing.expect(none == null);
+}
+
+test "bench-r15: an entry with a call-shape specifier resolves to its tool" {
+    // "Same format as `tools`", and an entry with a specifier "such as
+    // `Bash(git push *)`, still removes the whole tool" -- so a specifier
+    // names its tool here too, and must not read as a misspelling.
+    for ([_][]const u8{ "Bash(git log:*)", "Bash(git push *)", "WebFetch(domain:*)" }) |entry| {
+        const none = try zeroToolsVerdict(&.{entry}, &.{});
+        if (none) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ entry, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+    // A specifier on a name that is still nothing stays a refusal: the
+    // stripping resolves the NAME, it does not excuse the entry.
+    const msg = (try zeroToolsVerdict(&.{"Grpe(x:*)"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    testing.allocator.free(msg);
+}
+
+test "bench-r15: the gate reads an agent FILE's tools list, in every YAML spelling" {
+    // The gate is only as good as the entries the frontmatter parser hands
+    // it, and nothing above exercises that path: these specs are built
+    // in-memory with already-clean names. `tools` is documented as "a
+    // comma-separated string such as `Read, Grep, Bash` or a YAML list", so
+    // an agent FILE written either way has to be admitted -- a parse that
+    // yields `[Read` / `Grep]` turns a legitimate definition into an agent
+    // that can never be launched, and names the author's own `Read` as the
+    // misspelling.
+    const cases = [_][]const u8{
+        "tools: Read, Grep\n",
+        "tools: [Read, Grep]\n",
+        "tools: [\"Read\", \"Grep\"]\n",
+        "tools:\n  - Read\n  - Grep\n",
+        // The comma-separated form is a plain YAML string, so it may be
+        // written as a quoted one.
+        "tools: \"Read, Grep\"\n",
+    };
+    const rt = @import("zcode_runtime");
+    for (cases) |tools_line| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, ".claude/agents");
+        const body = try std.fmt.allocPrint(
+            testing.allocator,
+            "---\nname: bench-r15-flow\ndescription: d\n{s}---\nBody.\n",
+            .{tools_line},
+        );
+        defer testing.allocator.free(body);
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = ".claude/agents/bench-r15-flow.md",
+            .data = body,
+        });
+
+        const cwd = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+        defer testing.allocator.free(cwd);
+
+        var agent = (try agents_mod.findByName(testing.allocator, cwd, "bench-r15-flow")) orelse
+            return error.TestAgentNotFound;
+        defer agent.deinit(testing.allocator);
+
+        try testing.expectEqual(@as(usize, 2), agent.tools.len);
+        if (try zeroToolsRefusal(testing.allocator, &agent, null, null)) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ tools_line, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+}
+
+test "bench-r15: an MCP server configured but not yet connected resolves its entries" {
+    // zcode connects MCP servers lazily, so on a cold session a server from
+    // `.mcp.json` has no session and no cached `tools/list` and contributes
+    // no names at all. Refusing the agent for that would be refusing it for
+    // being early: the tool is reachable the moment the first call connects
+    // the server. The reference has no such state -- it connects every
+    // configured server at session start -- so the documented "no GitHub MCP
+    // server connected" is a server that is not configured, which is the
+    // line `agentMcpEntryAwaitsConfiguredServer` draws.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const registry_path = try std.fs.path.join(testing.allocator, &.{ root, "registry.json" });
+    defer testing.allocator.free(registry_path);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry_path);
+    defer client.deinit();
+    // Configured, never connected: no session, no cached tool list.
+    try client.add("github", "node gh.js");
+    try client.add("reports__v2", "node reports.js");
+    try testing.expect(!client.isConnected("github"));
+
+    const admitted = [_][]const u8{
+        // The documented wildcard spelling, and the one the error text's own
+        // advice tells the user to write.
+        "mcp__github__*",
+        // A named tool on it: unknowable until the server is listed.
+        "mcp__github__create_issue",
+        // "For that server, write `mcp__reports__v2__*`" -- a server name
+        // that itself contains `__`, so the server cannot be read off as the
+        // segment before the first `__`.
+        "mcp__reports__v2__get_totals",
+        "mcp__reports__v2__*",
+    };
+    for (admitted) |entry| {
+        var agent = try zeroToolsTestAgent(&.{entry}, &.{});
+        defer agent.deinit(testing.allocator);
+        if (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ entry, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+
+    // A server this session has never heard of is still the documented
+    // "matched no tools in this session": fail-closed is not the question
+    // here, but a gate that admits every `mcp__…` entry would report nothing
+    // at all, and the user would never learn the server is missing.
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__gitlab__*"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const msg = (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) orelse
+            return error.TestExpectedRefusal;
+        defer testing.allocator.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "mcp__gitlab__*") != null);
+    }
+}
+
+test "bench-r15: once a server's tools ARE known, a miss against them is still a miss" {
+    // The admit-while-unknown arm above must not become "any mcp__ entry
+    // passes". A server whose `tools/list` this session has seen contributes
+    // its real names, so an entry that misses them misses for real and is
+    // reported as documented.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const registry_path = try std.fs.path.join(testing.allocator, &.{ root, "registry.json" });
+    defer testing.allocator.free(registry_path);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry_path);
+    defer client.deinit();
+    try client.add("github", "node gh.js");
+    const tools = try mcp_client.parseToolsResponse(testing.allocator,
+        \\{"result":{"tools":[{"name":"create_issue","inputSchema":{"type":"object"}}]}}
+    );
+    defer mcp_client.freeToolInfos(testing.allocator, tools);
+    client.cacheToolList("github", tools);
+
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__github__create_issue"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const none = try zeroToolsRefusal(testing.allocator, &agent, &client, null);
+        try testing.expect(none == null);
+    }
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__github__create_isue"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const msg = (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) orelse
+            return error.TestExpectedRefusal;
+        defer testing.allocator.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+    }
 }

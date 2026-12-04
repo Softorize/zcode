@@ -177,9 +177,15 @@ fn appendListItem(
     try out.append(allocator, try allocator.dupe(u8, value));
 }
 
-/// Split an inline value into items. A flow sequence's `[` / `]` brackets are
-/// stripped first, then the remainder is split on commas -- which also covers
-/// the bare comma-separated spelling.
+/// Split an inline value into items. A flow sequence's `[` / `]` brackets, or
+/// a quoted scalar's wrapping quotes, are stripped first, then the remainder
+/// is split on commas -- which also covers the bare comma-separated spelling.
+///
+/// The quoted-scalar arm matters because the comma-separated spelling is a
+/// plain YAML string and may be written as one: `tools: "Read, Grep"` is the
+/// same two tools as `tools: Read, Grep`, and splitting before unquoting
+/// would yield the items `"Read` and `Grep"` instead. A value cannot be both
+/// a flow sequence and a quoted scalar, so the two arms are exclusive.
 fn appendInlineItems(
     allocator: std.mem.Allocator,
     out: *std.ArrayList([]const u8),
@@ -187,6 +193,8 @@ fn appendInlineItems(
 ) !void {
     var inner = rest;
     if (inner.len >= 2 and inner[0] == '[' and inner[inner.len - 1] == ']') {
+        inner = std.mem.trim(u8, inner[1 .. inner.len - 1], " \t");
+    } else if (wholeQuotedScalar(inner)) {
         inner = std.mem.trim(u8, inner[1 .. inner.len - 1], " \t");
     }
     var it = std.mem.splitScalar(u8, inner, ',');
@@ -480,6 +488,21 @@ fn closingQuote(text: []const u8, start: usize, quote: u8) ?usize {
     return null;
 }
 
+/// Is `value` ONE quoted scalar -- a quote at each end and none in between?
+///
+/// The "none in between" is what separates `"Read, Grep"` (one quoted string
+/// that happens to list two tools) from `'Read', 'Grep'` (two quoted items
+/// whose first and last bytes are also quotes). Stripping the outer pair off
+/// the latter would hand the splitter `Read', 'Grep` and leave a stray quote
+/// on each item.
+fn wholeQuotedScalar(value: []const u8) bool {
+    if (value.len < 2) return false;
+    const quote = value[0];
+    if (quote != '"' and quote != '\'') return false;
+    if (value[value.len - 1] != quote) return false;
+    return std.mem.indexOfScalar(u8, value[1 .. value.len - 1], quote) == null;
+}
+
 fn stripWrappingQuotes(value: []const u8) []const u8 {
     if (value.len < 2) return value;
     const first = value[0];
@@ -596,6 +619,34 @@ test "getListValue parses an inline flow sequence and a bare comma list" {
     try testing.expectEqual(@as(usize, 2), bare.len);
     try testing.expectEqualStrings("a/**", bare[0]);
     try testing.expectEqualStrings("b/**", bare[1]);
+}
+
+test "bench-r15: getListValue reads a comma list written as one quoted scalar" {
+    const allocator = testing.allocator;
+
+    // A comma-separated value is a plain YAML string and may be written as a
+    // quoted one. `getValue` unquoted the whole value before any splitting,
+    // so this spelling has to keep working for the callers moving off it.
+    const quoted = try getListValue(allocator, "tools: \"Read, Grep\"\n", "tools");
+    defer freeList(allocator, quoted);
+    try testing.expectEqual(@as(usize, 2), quoted.len);
+    try testing.expectEqualStrings("Read", quoted[0]);
+    try testing.expectEqualStrings("Grep", quoted[1]);
+
+    // ...but a value that merely BEGINS and ENDS with a quote is two quoted
+    // items, not one quoted scalar: stripping the outer pair would leave a
+    // stray quote on each.
+    const pair = try getListValue(allocator, "tools: 'Read', 'Grep'\n", "tools");
+    defer freeList(allocator, pair);
+    try testing.expectEqual(@as(usize, 2), pair.len);
+    try testing.expectEqualStrings("Read", pair[0]);
+    try testing.expectEqualStrings("Grep", pair[1]);
+
+    // A single quoted item stays one item, with its quotes gone either way.
+    const one = try getListValue(allocator, "tools: 'Read'\n", "tools");
+    defer freeList(allocator, one);
+    try testing.expectEqual(@as(usize, 1), one.len);
+    try testing.expectEqualStrings("Read", one[0]);
 }
 
 test "getListValue stops at the next key and ignores comments" {
