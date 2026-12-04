@@ -1,0 +1,77 @@
+{
+  "id": "subagent-prompt-cache-ttl-setting-asks-for-the-one-hour-cache",
+  "category": "settings-config",
+  "title": "The subagentPromptCacheTtl setting puts the one-hour lifetime on the subagent's request only",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#subagentpromptcachettl",
+  "notes": "settings-reference, subagentPromptCacheTtl: 'Choose how long the prompt cache holds the requests Claude Code makes outside the main conversation. This key applies to subagents, workflows, and Claude Code's own background and helper requests ... Type: string, one of 5m, 1h.' subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache covers the environment variable that outranks it; the settings.json key an administrator actually commits had no reader in this suite. The paired assertions are the point: the higher cache-write price must not land on every main-conversation turn.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "subagentPromptCacheTtl": "1h"
+    },
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-ttlset.md": "---\nname: bench-ttlset\ndescription: A subagent used to check the cache lifetime.\nbackground: false\n---\n\nYou are the bench subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench ttlset agent."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_ttlset_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-ttlset",
+              "description": "Run the bench subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-TTLSET-REPLY-7B31",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegation finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "equals": "1h",
+      "request_index": 1
+    },
+    {
+      "type": "request_cache_ttl",
+      "where": "system",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

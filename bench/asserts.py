@@ -809,21 +809,34 @@ def check_tool_result_error_count(outcome, spec):
     ``min`` / ``max`` / ``equals`` bound the count; the default is at least
     one.  Every named id must have a tool_result in that request, because a
     count taken over a half-answered batch would not mean anything.
+
+    ``"request_index": "any"`` looks for the ids across *every* request of the
+    kind instead of one.  That is the right setting when the batch under test
+    runs concurrently -- two background subagents, say -- because then which
+    request carries a given result is decided by the scheduler and not by
+    anything the docs say.  Pinning an absolute index there asserts more than
+    the documentation does, and turns machine load into a benchmark failure.
     """
-    request, failure = _pick_request(outcome, spec)
-    if failure:
-        return failure
-    results = _tool_results(request)
+    if spec.get("request_index") == "any":
+        requests = outcome.requests(spec.get("kind", "main"))
+        where = "any %s request" % spec.get("kind", "main")
+    else:
+        request, failure = _pick_request(outcome, spec)
+        if failure:
+            return failure
+        requests = [request]
+        where = "request"
     by_id = {}
-    for block in results:
-        by_id.setdefault(block.get("tool_use_id"), block)
+    for request in requests:
+        for block in _tool_results(request):
+            by_id.setdefault(block.get("tool_use_id"), block)
     wanted = list(spec.get("tool_use_ids") or [])
     missing = [i for i in wanted if i not in by_id]
     if missing:
         return Failure(
             _label(spec),
             "a tool_result for every id in %r" % (wanted,),
-            "no tool_result for %r; request has ids %r" % (missing, sorted(by_id)),
+            "no tool_result for %r; %s has ids %r" % (missing, where, sorted(by_id)),
         )
     errors = [i for i in wanted if bool(by_id[i].get("is_error", False))]
     bounds = dict(spec)

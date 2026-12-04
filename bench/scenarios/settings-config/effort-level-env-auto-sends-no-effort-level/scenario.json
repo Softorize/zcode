@@ -1,0 +1,51 @@
+{
+  "id": "effort-level-env-auto-sends-no-effort-level",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_EFFORT_LEVEL=auto removes the effort parameter from the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_EFFORT_LEVEL: 'Set it to auto or unset to have Claude Code send no effort level, so that the API applies its own default for the model.' The flag asks for xhigh in the same run, so a CLI that treated auto as an unknown value and fell through to --effort would put xhigh on the wire; the documented outcome is that the parameter is not there at all. This is the one arm of the effort family where the correct request is the one with less in it.",
+  "model": "claude-opus-5",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--effort",
+      "xhigh"
+    ],
+    "env": {
+      "CLAUDE_CODE_EFFORT_LEVEL": "auto"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Effort checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

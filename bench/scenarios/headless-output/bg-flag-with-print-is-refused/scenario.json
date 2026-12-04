@@ -1,0 +1,42 @@
+{
+  "id": "bg-flag-with-print-is-refused",
+  "category": "headless-output",
+  "title": "--bg combined with --print is refused before any model request",
+  "doc_url": "https://code.claude.com/docs/en/errors#conflict-between-bg-and-print",
+  "notes": "errors, 'Conflict between --bg and --print': 'You combined --bg with -p or --print in the same claude invocation. --bg starts a background session that you later attach to with claude agents, while --print runs non-interactively and never starts the interactive session that claude agents attaches to ... Before v2.1.198 this combination silently created a background job that could never be attached to.' The documented outcome is a refusal rather than a silent job, so the observable contract is a non-zero exit with no request on the wire -- a CLI that quietly ran the prompt, or quietly started something unattachable, fails.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--bg"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Should never be reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

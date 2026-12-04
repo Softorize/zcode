@@ -58,6 +58,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "agent-frontmatter-hook-fires-for-the-main-session-agent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-initial-prompt-is-prepended-to-the-user-prompt": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -76,6 +80,10 @@
     },
     "agent-omit-claude-md-starts-the-subagent-without-the-project-instructions": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-setting-runs-the-named-agent-as-the-main-session": {
+      "category": "settings-config",
       "status": "pass"
     },
     "agent-skills-field-does-not-preload-a-skill-hidden-from-the-model": {
@@ -212,6 +220,10 @@
     },
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "async-posttooluse-hook-additional-context-reaches-a-later-turn": {
+      "category": "hooks",
       "status": "pass"
     },
     "async-posttooluse-hook-does-not-feed-its-exit-2-stderr-to-the-model": {
@@ -396,6 +408,10 @@
     },
     "betas-flag-adds-the-beta-header": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "bg-flag-with-print-is-refused": {
+      "category": "headless-output",
       "status": "pass"
     },
     "block-reads-outside-working-directories-refuses-the-read": {
@@ -730,7 +746,23 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "effort-above-high-is-lowered-when-thinking-is-off": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "effort-flag-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-env-auto-sends-no-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-env-outranks-the-effort-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-setting-sets-the-request-effort-level": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -950,6 +982,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "hook-system-message-reaches-the-stream-json-output": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "http-hook-allowed-env-vars-setting-blocks-an-unlisted-variable": {
       "category": "hooks",
       "status": "pass"
@@ -976,6 +1012,10 @@
     },
     "include-hook-events-emits-hook-lifecycle-events": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "include-hook-events-emits-no-hook-started-for-sessionend": {
+      "category": "hooks",
       "status": "pass"
     },
     "include-partial-messages-stream-events": {
@@ -1118,6 +1158,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "max-subagents-per-session-env-is-a-no-op": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "max-thinking-tokens-env-sets-the-thinking-budget": {
       "category": "settings-config",
       "status": "pass"
@@ -1135,6 +1179,10 @@
       "status": "pass"
     },
     "mcp-allow-wildcard-permits-tool": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-env-keeps-the-shell-environment-out-of-a-stdio-server": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1175,6 +1223,10 @@
       "status": "pass"
     },
     "mcp-env-expansion-default-and-unset-forms": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-env-expansion-empty-value-is-not-the-default": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1311,6 +1363,10 @@
       "status": "pass"
     },
     "mcp-url-without-a-type-is-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-websocket-server-that-never-connects-does-not-stop-the-run": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1546,6 +1602,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "posttooluse-updated-tool-output-replaces-the-bash-result": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "precompact-auto-hook-fires-when-the-auto-compact-window-is-reached": {
       "category": "hooks",
       "status": "pass"
@@ -1575,6 +1635,10 @@
       "status": "pass"
     },
     "pretooluse-exit2-outranks-its-own-allow-decision": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-hook-does-not-fire-for-a-skill-injected-command": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1886,6 +1950,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "sessionstart-initial-user-message-becomes-the-first-turn": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-reload-skills-loads-a-skill-the-hook-installed": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "sessionstart-resume-matcher-stays-quiet-at-startup": {
       "category": "hooks",
       "status": "pass"
@@ -1967,6 +2039,14 @@
       "status": "pass"
     },
     "skill-disallowed-tools-refuses-the-call": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-injected-command-exit-1-from-a-search-is-injected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-injected-command-failure-aborts-the-invocation": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -2054,6 +2134,10 @@
       "category": "sandbox",
       "status": "pass"
     },
+    "subagent-effort-env-sets-the-subagent-effort-only": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "subagent-model-env-sets-the-subagent-model": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -2063,6 +2147,10 @@
       "status": "pass"
     },
     "subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "subagent-prompt-cache-ttl-setting-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -2103,6 +2191,10 @@
       "status": "pass"
     },
     "task-tracking-tools-advertised-by-default": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "task-tracking-tools-left-out-on-an-unrecognised-model": {
       "category": "tools",
       "status": "pass"
     },
@@ -2202,6 +2294,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "userpromptsubmit-suppress-original-prompt-leaves-the-prompt-out": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "version-flag-exits-zero-without-an-api-call": {
       "category": "settings-config",
       "status": "pass"
@@ -2271,5 +2367,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-04"
+  "updated_at": "2026-12-04T16:06:19Z"
 }
