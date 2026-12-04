@@ -810,9 +810,21 @@ pub fn isRestrictedModeRemovedCall(tool_name: []const u8, args: []const u8) bool
 /// `isToolBlockedByCliFlags`'s identical `toolListHasBareName` reasoning for
 /// `--disallowedTools`.
 ///
-/// The tool position is a glob (`permission_rules.globMatch`), so `mcp__*`
-/// removes every MCP tool across every server -- including servers the admin
-/// who wrote the rule has never heard of -- and `*` removes everything.
+/// WHICH tools a bare deny rule covers is decided by
+/// `permission_rules.toolMatches(.deny, …)` -- the same function the CALL gate
+/// uses -- and not by a second matcher here. So the tool position is a glob
+/// (`mcp__*` removes every MCP tool across every server, including servers the
+/// admin who wrote the rule has never heard of; `*` removes everything), AND
+/// the documented MCP server-level form is honoured (permissions, MCP, on a
+/// server whose name contains `__`: "As a deny or ask rule, though, each of
+/// those two names also covers every tool of the `reports__v2` server").
+///
+/// This seam used to apply `globMatchCase` alone, which is not the whole deny
+/// grammar: `deny: ["mcp__reports"]` refused every call to the `reports__v2`
+/// server's tools while leaving every one of them advertised in the request --
+/// the exact removal/refusal asymmetry that `deny: ["mcp__*"]` had in the
+/// opposite direction one round earlier. One matcher, so it cannot happen a
+/// third time.
 pub fn denyRulesRemoveTool(
     rules: *const permission_rules_mod.Store,
     cwd: []const u8,
@@ -825,10 +837,12 @@ pub fn denyRulesRemoveTool(
             .global => {},
             .workspace => |root| if (!permission_rules_mod.pathWithin(cwd, root)) continue,
         }
-        // Case-insensitive to match `toolListHasBareName`, the sibling
-        // bare-name test the flag path uses, so one spelling of a tool name
-        // does not mean two different things in two rule sources.
-        if (permission_rules_mod.globMatchCase(rule.tool, tool_name, true)) return true;
+        // The call gate's own matcher, with the rule's own action: a bare deny
+        // rule removes exactly the tools it refuses. Case-insensitive inside,
+        // matching `toolListHasBareName`, the sibling bare-name test the flag
+        // path uses, so one spelling of a tool name does not mean two
+        // different things in two rule sources.
+        if (permission_rules_mod.toolMatches(.deny, rule.tool, tool_name)) return true;
     }
     return false;
 }
@@ -1552,14 +1566,24 @@ pub fn mcpInvokeTargetName(allocator: std.mem.Allocator, name: []const u8, args:
 /// `allow: ["mcp_invoke"]` working.
 fn decideWithMcpTarget(
     rules: *const permission_rules_mod.Store,
+    mcp: ?*mcp_client.Client,
     cwd: []const u8,
     effective_name: []const u8,
     mcp_target: ?[]const u8,
     args: []const u8,
 ) ?permission_rules_mod.DecideResult {
-    var winner = rules.decide(cwd, effective_name, args);
-    const target = mcp_target orelse return winner;
-    if (rules.decide(cwd, target, args)) |decided| {
+    const target = mcp_target orelse effective_name;
+    // Which configured server really provides `target`. The allow grammar's
+    // server-level form is a question about the registry, and the canonical
+    // name cannot answer it -- see `permission_rules.CallContext.mcp_server`.
+    // Null when there is no client, the name is not an MCP name, or nothing
+    // claims it; the gate then reads the name the way it always has.
+    const call: permission_rules_mod.CallContext = .{
+        .mcp_server = if (mcp) |client| client.canonicalServerSegment(target) else null,
+    };
+    var winner = rules.decideCall(cwd, effective_name, args, call);
+    if (mcp_target == null) return winner;
+    if (rules.decideCall(cwd, target, args, call)) |decided| {
         const current = if (winner) |w| actionRestrictiveness(w.action) else -1;
         if (actionRestrictiveness(decided.action) > current) winner = decided;
     }
@@ -3719,7 +3743,7 @@ fn requiresUserInteractionGate(
     // `blocked_tools` list already bit higher up; this is the gap between them.
     if (ctx.permission_rules) |rules| {
         // `decided.match` borrows into rules.items.
-        if (decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args)) |decided| {
+        if (decideWithMcpTarget(rules, ctx.mcp, ctx.cwd, effective_name, mcp_target, args)) |decided| {
             if (decided.action == .deny) {
                 return try permissionRuleDenyTrace(ctx, effective_name, args, risk, start, decided.match);
             }
@@ -3848,7 +3872,7 @@ fn permissionRuleGate(
 ) !RuleGateVerdict {
     const rules = ctx.permission_rules orelse return .no_rule;
     // `decided.match` borrows into rules.items.
-    const decided = decideWithMcpTarget(rules, ctx.cwd, effective_name, mcp_target, args) orelse return .no_rule;
+    const decided = decideWithMcpTarget(rules, ctx.mcp, ctx.cwd, effective_name, mcp_target, args) orelse return .no_rule;
     const matched_rule = decided.match;
     switch (decided.action) {
         .deny => return .{ .refused = try permissionRuleDenyTrace(ctx, effective_name, args, risk, start, matched_rule) },
@@ -4219,7 +4243,7 @@ fn rewrittenArgsRefusal(
         }
     }
 
-    if (decideWithMcpTarget(rules, ctx.cwd, tool_name, mcp_target, rewritten)) |decided| {
+    if (decideWithMcpTarget(rules, ctx.mcp, ctx.cwd, tool_name, mcp_target, rewritten)) |decided| {
         if (decided.action == .deny) {
             return "the approved updatedInput is refused by a deny permission rule";
         }
@@ -8863,7 +8887,7 @@ test "mcp-ide-02: an mcp_invoke wrapper is judged as the MCP tool it reaches" {
     // The regression: under the wrapper's own name nothing matches...
     try testing.expect(store.decide("/repo", "mcp_invoke", args) == null);
     // ...while the gate's decision honors the deny rule.
-    const decided = decideWithMcpTarget(&store, "/repo", "mcp_invoke", target, args) orelse
+    const decided = decideWithMcpTarget(&store, null, "/repo", "mcp_invoke", target, args) orelse
         return error.TestExpectedDeny;
     try testing.expectEqual(permission_rules_mod.Action.deny, decided.action);
 
@@ -8872,7 +8896,7 @@ test "mcp-ide-02: an mcp_invoke wrapper is judged as the MCP tool it reaches" {
     try store.addRule(.allow, .global, "mcp_invoke", "", "settings.json", 0, "project");
     try testing.expectEqual(
         permission_rules_mod.Action.deny,
-        decideWithMcpTarget(&store, "/repo", "mcp_invoke", target, args).?.action,
+        decideWithMcpTarget(&store, null, "/repo", "mcp_invoke", target, args).?.action,
     );
     // ...but it still applies to a call the deny rule does not name.
     const other_args = "server=github;tool=list_issues";
@@ -8880,7 +8904,7 @@ test "mcp-ide-02: an mcp_invoke wrapper is judged as the MCP tool it reaches" {
     defer testing.allocator.free(other);
     try testing.expectEqual(
         permission_rules_mod.Action.allow,
-        decideWithMcpTarget(&store, "/repo", "mcp_invoke", other, other_args).?.action,
+        decideWithMcpTarget(&store, null, "/repo", "mcp_invoke", other, other_args).?.action,
     );
 
     // A non-mcp_invoke call has no second name.
@@ -12079,6 +12103,38 @@ test "bench-r3 tool-set-visibility: a tool-name glob in the deny position remove
     try rules.addRuleString(.deny, .global, "*", "settings.json", "project");
     try testing.expect(denyRulesRemoveTool(&rules, "/repo", "Read"));
     try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__bench__echo"));
+}
+
+test "bench-r16: an mcp__<server> deny rule removes the tools it refuses" {
+    // permissions, MCP, on a server whose name contains `__`: "As a deny or
+    // ask rule, though, each of those two names also covers every tool of the
+    // `reports__v2` server." The removal seam used to be a full-name glob
+    // only, which `mcp__reports` is not -- so the rule denied every CALL while
+    // leaving every one of those tools advertised in the request. One matcher
+    // for both halves, so the refusal and the removal cannot disagree.
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try rules.addRuleString(.deny, .global, "mcp__reports", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__reports__v2__write_probe"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "mcp__reports__list"));
+    // Another server's tools, and the built-ins, stay.
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "mcp__other__write_probe"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Read"));
+
+    // Whatever the removal pass drops, the call gate also refuses -- the same
+    // function, so this holds by construction rather than by agreement.
+    for ([_][]const u8{
+        "mcp__reports__v2__write_probe",
+        "mcp__reports__list",
+        "mcp__other__write_probe",
+        "Read",
+    }) |tool| {
+        try testing.expectEqual(
+            denyRulesRemoveTool(&rules, "/repo", tool),
+            permission_rules_mod.toolMatches(.deny, "mcp__reports", tool),
+        );
+    }
 }
 
 test "bench-r3 tool-set-visibility: a workspace-scoped deny rule removes only inside its root" {

@@ -2973,6 +2973,126 @@ pub const Client = struct {
         return tool.max_result_size_chars;
     }
 
+    /// A canonical `mcp__<server>__<tool>` name resolved back to the RAW
+    /// configured server name and the RAW advertised tool name -- the two
+    /// strings every keyed lookup in this file (`tool_list_cache`,
+    /// `rpcRequestForServer`, `transportForServer`) actually speaks.
+    pub const ResolvedMcpTool = struct {
+        server: []const u8,
+        tool: []const u8,
+    };
+
+    /// Resolve a canonical tool name against the tool lists this process has
+    /// already seen. Borrowed from the cache; valid until the next list of
+    /// that server. No allocation, no connection, no config load -- safe on
+    /// the permission gate's path.
+    ///
+    /// `buildMcpToolName` is one-way: it rewrites `.`, ` ` and every other
+    /// disallowed byte to `_`, and both halves may already contain `__`. So
+    /// splitting a canonical name at its first `__` does not recover the
+    /// server -- `reports__v2` comes back as `reports`, `my.server` as
+    /// `my_server` -- and neither is a key anything here is stored under. The
+    /// resolution has to run the transform FORWARD instead: normalize the
+    /// names we hold and ask which of them built this one.
+    ///
+    /// Both halves are resolved, because both are ambiguous. The longest
+    /// matching server segment wins, which is what makes a `reports` server
+    /// and a `reports__v2` server able to coexist: `mcp__reports__v2__x`
+    /// belongs to whichever of them advertises the matching tool, and when
+    /// both do, to the one that claims more of the name.
+    pub fn resolveCachedMcpToolName(self: *Client, name: []const u8) ?ResolvedMcpTool {
+        var best: ?ResolvedMcpTool = null;
+        // The shortest remaining tool segment is the longest server claim:
+        // both halves are slices of the one canonical name.
+        var best_segment_len: usize = std.math.maxInt(usize);
+        var it = self.tool_list_cache.iterator();
+        while (it.next()) |entry| {
+            const server = entry.key_ptr.*;
+            const segment = mcp_name.toolSegmentForServer(name, server) orelse continue;
+            if (segment.len >= best_segment_len) continue;
+            for (entry.value_ptr.*) |tool| {
+                if (!mcp_name.normalizedEquals(tool.name, segment)) continue;
+                best = .{ .server = server, .tool = tool.name };
+                best_segment_len = segment.len;
+                break;
+            }
+        }
+        return best;
+    }
+
+    /// Resolve a canonical tool name for DISPATCH: the cached tool lists
+    /// first, then the configured server set for a server nothing has listed
+    /// yet (whose tool names are unknown, so the name's tool segment is
+    /// passed through -- exact for every tool name the canonical scheme
+    /// leaves unchanged).
+    ///
+    /// Returns strings owned by the caller; free with
+    /// `freeResolvedMcpTool(client.allocator, resolved)`. Null means no
+    /// configured server claims this name, and the caller keeps whatever it
+    /// had -- a resolver may not make a call that used to dispatch stop
+    /// dispatching.
+    pub fn resolveMcpToolName(self: *Client, name: []const u8) ?ResolvedMcpTool {
+        if (self.resolveCachedMcpToolName(name)) |hit| {
+            const server = self.allocator.dupe(u8, hit.server) catch return null;
+            const tool = self.allocator.dupe(u8, hit.tool) catch {
+                self.allocator.free(server);
+                return null;
+            };
+            return .{ .server = server, .tool = tool };
+        }
+
+        const servers = self.list() catch return null;
+        defer freeServers(self.allocator, servers);
+        var best_server: ?[]const u8 = null;
+        var best_tool: []const u8 = "";
+        for (servers) |server| {
+            const segment = mcp_name.toolSegmentForServer(name, server.name) orelse continue;
+            if (best_server != null and segment.len >= best_tool.len) continue;
+            best_server = server.name;
+            best_tool = segment;
+        }
+        const raw_server = best_server orelse return null;
+        const server = self.allocator.dupe(u8, raw_server) catch return null;
+        const tool = self.allocator.dupe(u8, best_tool) catch {
+            self.allocator.free(server);
+            return null;
+        };
+        return .{ .server = server, .tool = tool };
+    }
+
+    /// The SERVER segment of the canonical name `name`, spelled the way the
+    /// canonical scheme spells it, for the configured server that actually
+    /// provides the tool. A slice of `name`; null when no configured server
+    /// claims it.
+    ///
+    /// This is the one fact the permission gate cannot work out for itself:
+    /// `mcp__<server>` as an allow rule means "any tool provided by the
+    /// `<server>` server", and the one-way canonical name does not say which
+    /// server that was -- `mcp__reports__v2__write_probe` reads as `reports`
+    /// by splitting while its server is configured as `reports__v2`. See
+    /// `core/permission_rules.CallContext.mcp_server`.
+    pub fn canonicalServerSegment(self: *Client, name: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, name, "mcp__")) return null;
+        const rest = name["mcp__".len..];
+        if (self.resolveCachedMcpToolName(name)) |hit| {
+            const seg = mcp_name.normalizedPrefixLen(hit.server, rest) orelse return null;
+            return rest[0..seg];
+        }
+        const servers = self.list() catch return null;
+        defer freeServers(self.allocator, servers);
+        var best: ?usize = null;
+        for (servers) |server| {
+            const segment = mcp_name.toolSegmentForServer(name, server.name) orelse continue;
+            // `segment` is a tail of `rest` past the server's own `__`.
+            const seg_len = rest.len - segment.len - "__".len;
+            if (best) |b| {
+                if (seg_len <= b) continue;
+            }
+            best = seg_len;
+        }
+        return rest[0 .. best orelse return null];
+    }
+
     /// Whether the canonical tool name `name` (`mcp__<server>__<tool>`) refers
     /// to a tool that declared `_meta["anthropic/requiresUserInteraction"]`.
     ///
@@ -2982,10 +3102,14 @@ pub const Client = struct {
     /// server, or an unknown tool all answer false: the annotation is an
     /// opt-in a server has to make, and a tool nobody has listed cannot have
     /// made it.
+    ///
+    /// Resolved through `resolveCachedMcpToolName`, not by splitting the name:
+    /// the annotation is a documented TIGHTENING, so a server whose name
+    /// contains `__` or a rewritten character must not be able to lose it just
+    /// because its canonical names cannot be inverted.
     pub fn toolRequiresUserInteraction(self: *Client, name: []const u8) bool {
-        const info = mcp_name.mcpInfoFromString(name) orelse return false;
-        const tool_name = info.tool orelse return false;
-        const tool = self.cachedTool(info.server, tool_name) orelse return false;
+        const resolved = self.resolveCachedMcpToolName(name) orelse return false;
+        const tool = self.cachedTool(resolved.server, resolved.tool) orelse return false;
         return tool.requires_user_interaction;
     }
 
@@ -4531,6 +4655,15 @@ fn writeAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8, entries
 
 const getString = parsers.getString;
 const getInteger = parsers.getInteger;
+
+/// Free a `Client.resolveMcpToolName` result. Both halves are owned copies, so
+/// the resolution survives a `tools/list` that replaces the cache underneath
+/// it -- which the dispatch path can provoke, since `rebuildMcpArguments` may
+/// list the server before the call goes out.
+pub fn freeResolvedMcpTool(allocator: std.mem.Allocator, resolved: Client.ResolvedMcpTool) void {
+    allocator.free(resolved.server);
+    allocator.free(resolved.tool);
+}
 
 pub fn freeServers(allocator: std.mem.Allocator, servers: []Server) void {
     for (servers) |server| {
@@ -6335,6 +6468,120 @@ test "mcp: the cached tool list carries the _meta annotations, keyed by canonica
     try testing.expect(!client.toolRequiresUserInteraction("mcp__bench__nope"));
     try testing.expect(!client.toolRequiresUserInteraction("mcp__bench"));
     try testing.expect(!client.toolRequiresUserInteraction("Bash"));
+}
+
+test "bench-r16: a canonical name resolves to the server that built it, not to its first __" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    const tools = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[
+        \\  {"name":"write_probe","inputSchema":{"type":"object"}},
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}}
+        \\]}}
+    );
+    defer freeToolInfos(allocator, tools);
+    // Two server names the canonical scheme cannot be inverted back to: one
+    // whose own name contains `__` (the split loses `__v2`), one whose `.` the
+    // scheme rewrote to `_` (the split cannot put it back).
+    client.cacheToolList("reports__v2", tools);
+    client.cacheToolList("my.server", tools);
+
+    {
+        const hit = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe").?;
+        try testing.expectEqualStrings("reports__v2", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    {
+        const hit = client.resolveCachedMcpToolName("mcp__my_server__write_probe").?;
+        try testing.expectEqualStrings("my.server", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    // The server segment the canonical scheme spelled, for the gate.
+    try testing.expectEqualStrings("reports__v2", client.canonicalServerSegment("mcp__reports__v2__write_probe").?);
+    try testing.expectEqualStrings("my_server", client.canonicalServerSegment("mcp__my_server__write_probe").?);
+    try testing.expect(client.canonicalServerSegment("mcp__nobody__write_probe") == null);
+    try testing.expect(client.canonicalServerSegment("Bash") == null);
+
+    // The `_meta` opt-in is a documented TIGHTENING, so a server whose name
+    // cannot be recovered by splitting must not lose it.
+    try testing.expect(client.toolRequiresUserInteraction("mcp__reports__v2__guard"));
+    try testing.expect(client.toolRequiresUserInteraction("mcp__my_server__guard"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__reports__v2__write_probe"));
+    // Nothing advertises these, so nothing resolves them.
+    try testing.expect(client.resolveCachedMcpToolName("mcp__reports__guard") == null);
+    try testing.expect(client.resolveCachedMcpToolName("mcp__reports__v2__nope") == null);
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__reports__guard"));
+}
+
+test "bench-r16: the longest server claim wins when two servers' namespaces nest" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    // `reports` advertising `v2__write_probe` and `reports__v2` advertising
+    // `write_probe` build the SAME canonical name. The one that claims more of
+    // the name wins, so a longer server name is never shadowed by a shorter
+    // one that happens to be its prefix.
+    const outer = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[{"name":"v2__write_probe","inputSchema":{"type":"object"}}]}}
+    );
+    defer freeToolInfos(allocator, outer);
+    const inner = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[{"name":"write_probe","inputSchema":{"type":"object"}}]}}
+    );
+    defer freeToolInfos(allocator, inner);
+    client.cacheToolList("reports", outer);
+    client.cacheToolList("reports__v2", inner);
+
+    const hit = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe").?;
+    try testing.expectEqualStrings("reports__v2", hit.server);
+    try testing.expectEqualStrings("write_probe", hit.tool);
+
+    // The shorter server still answers for its own tools.
+    const other = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe_x");
+    try testing.expect(other == null);
+}
+
+test "bench-r16: an unlisted configured server still resolves for dispatch" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    try client.add("reports__v2", "stdio:python3 server.py");
+    try client.add("my.server", "stdio:python3 server.py");
+
+    // Nothing has listed either server, so only the server half can be
+    // resolved -- which is the half dispatch was getting wrong.
+    {
+        const hit = client.resolveMcpToolName("mcp__reports__v2__write_probe").?;
+        defer freeResolvedMcpTool(client.allocator, hit);
+        try testing.expectEqualStrings("reports__v2", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    {
+        const hit = client.resolveMcpToolName("mcp__my_server__write_probe").?;
+        defer freeResolvedMcpTool(client.allocator, hit);
+        try testing.expectEqualStrings("my.server", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    try testing.expectEqualStrings("reports__v2", client.canonicalServerSegment("mcp__reports__v2__write_probe").?);
+    // No configured server claims this one, so dispatch keeps whatever it had.
+    try testing.expect(client.resolveMcpToolName("mcp__nobody__write_probe") == null);
 }
 
 test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {

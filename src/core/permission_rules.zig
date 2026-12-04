@@ -792,7 +792,7 @@ pub const Store = struct {
                 if (rule.action != want) continue;
                 if (rule.negated) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!ruleToolCovers(rule, tool)) continue;
+                if (!ruleToolCovers(rule, tool, .{})) continue;
                 // A tool-wide rule (a bare `Read`, or a `*` content) covers
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
@@ -837,7 +837,7 @@ pub const Store = struct {
             if (rule.action == .allow) continue;
             if (rule.negated) continue;
             if (!scopeMatches(rule.scope, cwd)) continue;
-            if (!ruleToolCovers(rule, tool)) continue;
+            if (!ruleToolCovers(rule, tool, .{})) continue;
             return true;
         }
         return false;
@@ -929,7 +929,7 @@ pub const Store = struct {
                 if (!std.mem.eql(u8, rule.source_path, matched.source_path)) continue;
                 if (!std.mem.eql(u8, rule.source_label, matched.source_label)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!ruleToolCovers(rule, tool)) continue;
+                if (!ruleToolCovers(rule, tool, .{})) continue;
                 if (pathPatternMatches(rule.args_contains, cwd, ancestor)) return true;
             }
             if (ancestor.len == 1 and isPathSep(ancestor[0])) break;
@@ -1194,7 +1194,7 @@ pub const Store = struct {
         while (remaining > 0) {
             remaining -= 1;
             const rule = &self.rules.items[remaining];
-            if (!ruleMatches(rule, cwd, call_tool, args, .blob)) continue;
+            if (!ruleMatches(rule, cwd, call_tool, args, .blob, .{})) continue;
             if (call_path) |path| {
                 if (rule.args_contains.len > 0 and
                     self.negationCarvesOut(cwd, call_tool, remaining, path)) continue;
@@ -1214,7 +1214,19 @@ pub const Store = struct {
     /// nothing matches. The returned `match.rule` borrows a pointer into
     /// `self.rules.items` (same lifetime contract as `match`).
     pub fn decide(self: *const Store, cwd: []const u8, tool: []const u8, args: []const u8) ?DecideResult {
-        return self.decideForm(cwd, tool, args, .blob);
+        return self.decideForm(cwd, tool, args, .blob, .{});
+    }
+
+    /// `decide` for a caller that knows more about the call than its name --
+    /// today, which MCP server really provides the tool. See `CallContext`.
+    pub fn decideCall(
+        self: *const Store,
+        cwd: []const u8,
+        tool: []const u8,
+        args: []const u8,
+        call: CallContext,
+    ) ?DecideResult {
+        return self.decideForm(cwd, tool, args, .blob, call);
     }
 
     /// permissions-settings-002: decide a call whose payload is a BARE shell
@@ -1225,7 +1237,7 @@ pub const Store = struct {
     /// `curl http://evil/x,command=ls` for a blob carrying `command=ls` and
     /// then judges a command the shell will never run.
     pub fn decideRawCommand(self: *const Store, cwd: []const u8, tool: []const u8, command: []const u8) ?DecideResult {
-        return self.decideForm(cwd, tool, command, .raw_command);
+        return self.decideForm(cwd, tool, command, .raw_command, .{});
     }
 
     fn decideForm(
@@ -1234,6 +1246,7 @@ pub const Store = struct {
         tool: []const u8,
         args: []const u8,
         form: ArgsForm,
+        call: CallContext,
     ) ?DecideResult {
         // `addRule` canonicalizes the tool name of every rule that enters the
         // store, so the LOOKUP has to canonicalize too or the two sides live
@@ -1265,7 +1278,7 @@ pub const Store = struct {
         for (order) |want| {
             for (self.rules.items, 0..) |*rule, index| {
                 if (rule.action != want) continue;
-                if (!ruleMatches(rule, cwd, call_tool, args, form)) continue;
+                if (!ruleMatches(rule, cwd, call_tool, args, form, call)) continue;
                 if (call_path) |path| {
                     if (rule.args_contains.len > 0 and
                         self.negationCarvesOut(cwd, call_tool, index, path)) continue;
@@ -1758,12 +1771,13 @@ fn ruleMatches(
     tool: []const u8,
     args: []const u8,
     form: ArgsForm,
+    call: CallContext,
 ) bool {
     // A `!` negation decides nothing by itself; it only removes paths from
     // the entries above it (`Store.negationCarvesOut`). See `Rule.negated`.
     if (rule.negated) return false;
     if (!scopeMatches(rule.scope, cwd)) return false;
-    if (!ruleToolCovers(rule, tool)) return false;
+    if (!ruleToolCovers(rule, tool, call)) return false;
     if (rule.args_contains.len > 0 and
         !contentMatches(rule.action, tool, rule.args_contains, cwd, args, form)) return false;
     return true;
@@ -1819,8 +1833,8 @@ fn inList(list: []const []const u8, tool: []const u8) bool {
 /// every tool that could change `x`. Without that cascade,
 /// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
 /// `secret/leak.txt`.
-fn ruleToolCovers(rule: *const Rule, tool: []const u8) bool {
-    if (toolMatches(rule.action, rule.tool, tool)) return true;
+fn ruleToolCovers(rule: *const Rule, tool: []const u8, call: CallContext) bool {
+    if (toolMatchesCall(rule.action, rule.tool, tool, call)) return true;
     if (rule.args_contains.len == 0) return false;
     if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
     if (std.mem.eql(u8, rule.tool, "Read")) {
@@ -1841,6 +1855,36 @@ pub const ArgsForm = enum {
     /// A bare shell command string. No named argument can be mined from it;
     /// the whole text IS the command.
     raw_command,
+};
+
+/// What the caller knows about the CALL that the rule grammar cannot derive
+/// from its tool name. Every field is optional and the zero value reproduces
+/// the name-only behaviour exactly, so a surface that has nothing to add says
+/// nothing.
+pub const CallContext = struct {
+    /// For an MCP call: the server segment the canonical tool name was
+    /// actually built from -- `mcp_name.normalizeNameForMCP(<configured
+    /// server name>)` -- when this session could identify the server.
+    ///
+    /// `mcp__<server>` as an ALLOW rule means "any tool provided by the
+    /// `<server>` server" (permissions, MCP), and that is a question about
+    /// the configured servers, not about the name. `buildMcpToolName` is
+    /// one-way: `mcp__reports__v2__write_probe` splits to server `reports`
+    /// while the server is configured as `reports__v2`, and
+    /// `mcp__my_server__write_probe` splits to `my_server` while the server
+    /// is configured as `my.server`. Without the real server segment the gate
+    /// cannot tell the documented non-match from a match -- "the bare
+    /// `mcp__reports__v2` and the shorter `mcp__reports` don't match its tools
+    /// as allow rules, because Claude Code reads both as rules for a server
+    /// named `reports`" -- and it would auto-approve on a rule the docs say
+    /// grants nothing, which is the one direction a permission gate may never
+    /// drift.
+    ///
+    /// Deny and ask rules never read this: "As a deny or ask rule, though,
+    /// each of those two names also covers every tool of the `reports__v2`
+    /// server." The asymmetry is deliberate and both halves of it fail
+    /// closed.
+    mcp_server: ?[]const u8 = null,
 };
 
 fn parseScope(raw: []const u8) !ScopeSpec {
@@ -1940,18 +1984,41 @@ fn noteDeadRule(
 /// provided by the `puppeteer` server"), which carries no wildcard and so is
 /// not an unanchored glob.
 ///
-/// The deny/ask glob is the same one -- same implementation, same
-/// case-insensitivity -- that `agent_tools.denyRulesRemoveTool` applies when it
-/// drops a bare-deny matched tool from the ADVERTISED set, and that is
-/// deliberate: one spelling has to mean one thing in both places. When it did
-/// not, `deny: ["mcp__*"]` removed every MCP tool from the request (the removal
-/// pass globbed) while denying no call at all (this gate matched only a literal
-/// `*` or an MCP SERVER-level form, and `mcp__*` parses to server `*`, which
-/// failed the server equality check) -- so the tools stayed invokable by name
-/// while the admin watched them vanish from context. The case-insensitivity
-/// only ever widens a deny/ask rule, which is the safe direction; the allow
-/// branch below keeps every compare exact.
-fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
+/// This is the ONE tool-position matcher in the tree:
+/// `agent_tools.denyRulesRemoveTool` calls it with `.deny` to decide whether a
+/// bare deny rule drops a tool from the ADVERTISED set, so one spelling means
+/// one thing in both seams by construction rather than by two implementations
+/// agreeing. The project has been bitten twice by letting them drift:
+/// `deny: ["mcp__*"]` once removed every MCP tool from the request while
+/// denying no call at all (the removal pass globbed; this gate matched only a
+/// literal `*` or an MCP server-level form, and `mcp__*` parses to server `*`,
+/// which failed the server equality check), and `deny: ["mcp__reports"]` once
+/// denied every CALL to a `reports__v2` server's tools while leaving all of
+/// them advertised (the removal pass was a full-name glob only, which
+/// `mcp__reports` is not, while this gate honours the documented server-level
+/// form). Both halves of a deny rule have to come from here.
+///
+/// The case-insensitivity only ever widens a deny/ask rule, which is the safe
+/// direction; the allow branch below keeps every compare exact.
+pub fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
+    return toolMatchesCall(action, pattern, tool, .{});
+}
+
+/// Is `tool` inside the `mcp__…` namespace `pattern` names -- that is, does
+/// its canonical name continue past `pattern` at a `__` separator? Both sides
+/// are already known to be MCP names. Case-insensitive, like every other
+/// deny/ask compare here.
+fn mcpNamespacePrefixCovers(pattern: []const u8, tool: []const u8) bool {
+    // At least `__` plus one byte of name has to follow, or this is the exact
+    // comparison the caller already made.
+    if (tool.len <= pattern.len + "__".len) return false;
+    if (!std.ascii.eqlIgnoreCase(pattern, tool[0..pattern.len])) return false;
+    return std.mem.startsWith(u8, tool[pattern.len..], "__");
+}
+
+/// `toolMatches` with whatever the caller knows about the CALL beyond its
+/// name. Only the MCP server-level ALLOW form reads it; see `CallContext`.
+pub fn toolMatchesCall(action: Action, pattern: []const u8, tool: []const u8, call: CallContext) bool {
     if (std.mem.eql(u8, pattern, tool)) return true;
 
     const pattern_is_glob = std.mem.indexOfAny(u8, pattern, "*?") != null;
@@ -1969,9 +2036,18 @@ fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
         const p = pattern_info orelse return false;
         const t = tool_info orelse return false;
         if (!std.mem.eql(u8, p.server, t.server)) return false;
-        const pt = p.tool orelse return true; // `mcp__server`: all its tools.
-        if (!pattern_is_glob) return false; // exact name; already compared above.
-        return globMatch(pt, t.tool orelse return false);
+        if (p.tool) |pt| {
+            if (!pattern_is_glob) return false; // exact name; already compared above.
+            return globMatch(pt, t.tool orelse return false);
+        }
+        // `mcp__<server>`: "any tool provided by the <server> server". WHICH
+        // server provided this tool is a registry question, not a string
+        // question -- see `CallContext.mcp_server`. When the caller resolved
+        // it, the rule has to name that server exactly; a `reports__v2`
+        // server's tool is not provided by a server called `reports`, however
+        // the one-way canonical name happens to split.
+        const resolved = call.mcp_server orelse return true;
+        return std.mem.eql(u8, p.server, resolved);
     }
 
     // deny / ask: "the pattern must match the full tool name", which covers
@@ -1980,6 +2056,15 @@ fn toolMatches(action: Action, pattern: []const u8, tool: []const u8) bool {
     if (globMatchCase(pattern, tool, true)) return true;
     const p = pattern_info orelse return false;
     const t = tool_info orelse return false;
+    // A glob-free deny/ask pattern is a NAMESPACE prefix, which is the other
+    // half of the documented asymmetry: "As a deny or ask rule, though, each
+    // of those two names also covers every tool of the `reports__v2` server."
+    // Both `mcp__reports` and `mcp__reports__v2` therefore reach
+    // `mcp__reports__v2__write_probe`, and no registry lookup is needed to
+    // know it -- unlike the allow direction, erring wide here fails closed.
+    // The boundary is the `__` separator the canonical scheme writes, so
+    // `mcp__kali__nmap_scan` still does not reach `mcp__kali__nmap_scan_x`.
+    if (!pattern_is_glob and mcpNamespacePrefixCovers(pattern, tool)) return true;
     // A glob in the SERVER segment is legal for deny/ask, so `mcp__*` refuses
     // an MCP call even when the full-name glob above cannot reach it (it
     // cannot for the server-level `mcp__*` spelling, whose tool component is
@@ -3794,6 +3879,60 @@ test "decide: deny respects workspace scope" {
     try testing.expectEqual(Action.deny, store.decide("/repo/src", "Bash", "{}").?.action);
     // Outside the workspace, the scoped deny does not apply -> global allow.
     try testing.expectEqual(Action.allow, store.decide("/other", "Bash", "{}").?.action);
+}
+
+test "bench-r16: the documented allow/deny asymmetry for a server name containing __" {
+    // permissions, MCP: "For a server named `reports__v2`, write
+    // `mcp__reports__v2__*`. The bare `mcp__reports__v2` and the shorter
+    // `mcp__reports` don't match its tools as allow rules, because Claude Code
+    // reads both as rules for a server named `reports`. As a deny or ask rule,
+    // though, each of those two names also covers every tool of the
+    // `reports__v2` server."
+    const tool = "mcp__reports__v2__write_probe";
+    const from_v2: CallContext = .{ .mcp_server = "reports__v2" };
+
+    // The documented wildcard form, with the WHOLE server name, is the allow
+    // rule that reaches the server's tools.
+    try testing.expect(toolMatchesCall(.allow, "mcp__reports__v2__*", tool, from_v2));
+    // Neither shorter spelling is an allow rule for it.
+    try testing.expect(!toolMatchesCall(.allow, "mcp__reports", tool, from_v2));
+    try testing.expect(!toolMatchesCall(.allow, "mcp__reports__v2", tool, from_v2));
+    // Both of them are deny and ask rules for it, and remain so -- with or
+    // without a resolved server, since the deny direction never needs one.
+    for ([_]Action{ .deny, .ask }) |action| {
+        try testing.expect(toolMatchesCall(action, "mcp__reports", tool, from_v2));
+        try testing.expect(toolMatchesCall(action, "mcp__reports__v2", tool, from_v2));
+        try testing.expect(toolMatches(action, "mcp__reports", tool));
+        try testing.expect(toolMatches(action, "mcp__reports__v2", tool));
+        // The namespace boundary is the `__` the canonical scheme writes: a
+        // deny rule may be wide, but not wide by accident.
+        try testing.expect(!toolMatches(action, "mcp__report", tool));
+        try testing.expect(!toolMatches(action, "mcp__reports__v", tool));
+        try testing.expect(!toolMatches(action, "mcp__reports__v2__write", tool));
+        try testing.expect(!toolMatches(action, "mcp__reports__v2__write_probe_x", tool));
+    }
+
+    // The server-level allow form still means "any tool provided by that
+    // server" when the rule names the server that really provides it.
+    try testing.expect(toolMatchesCall(.allow, "mcp__reports__v2", "mcp__reports__v2", from_v2));
+    try testing.expect(toolMatchesCall(
+        .allow,
+        "mcp__puppeteer",
+        "mcp__puppeteer__navigate",
+        .{ .mcp_server = "puppeteer" },
+    ));
+    // And a server configured as `my.server` answers to the underscored
+    // spelling the canonical scheme gave it, not to the dotted one.
+    try testing.expect(toolMatchesCall(
+        .allow,
+        "mcp__my_server",
+        "mcp__my_server__write_probe",
+        .{ .mcp_server = "my_server" },
+    ));
+
+    // With no resolved server -- a surface that has no MCP client in hand --
+    // the gate reads the name exactly as it always has.
+    try testing.expect(toolMatches(.allow, "mcp__reports", tool));
 }
 
 test "args pattern with star uses glob, plain stays substring" {

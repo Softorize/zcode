@@ -1858,15 +1858,32 @@ fn invokeMcpDynamic(
 
     if (mcp == null) return .{ .text = try allocator.dupe(u8, "MCP client unavailable"), .is_error = true };
 
+    // Ask the registry which configured server advertised this name, instead
+    // of trusting the split above. `mcp_name.buildMcpToolName` is a ONE-WAY
+    // transform: it rewrites `.`, ` ` and every other disallowed byte to `_`,
+    // and a server name may itself contain `__`. So the split returns
+    // `reports` for a server configured as `reports__v2` and `my_server` for
+    // one configured as `my.server` -- and every lookup past this point
+    // (`tool_list_cache`, `rpcRequestForServer`) is keyed on the RAW
+    // configured name, so both servers were simply unreachable: every call
+    // came back "MCP invoke failed for server <truncated>: ServerNotFound".
+    //
+    // The resolver answers null only when no configured server claims the
+    // name, in which case the split stands and the error says so as before.
+    const resolved = mcp.?.resolveMcpToolName(req.name);
+    defer if (resolved) |r| mcp_client.freeResolvedMcpTool(mcp.?.allocator, r);
+    const server = if (resolved) |r| r.server else parsed.server;
+    const tool = if (resolved) |r| r.tool else parsed.tool;
+
     // The model called `mcp__<server>__<tool>` with a JSON input object, which
     // the dispatch layer has already flattened to `key=value;...`. Rebuild
     // that object from the tool's own `inputSchema` so the server receives the
     // arguments it declared, instead of one `input` string holding the
     // flattened text -- which is what reached it before, so every declared
     // argument was missing and the call failed on its own parameters.
-    const rebuilt = rebuildMcpArguments(allocator, mcp.?, parsed.server, parsed.tool, req.args);
+    const rebuilt = rebuildMcpArguments(allocator, mcp.?, server, tool, req.args);
     defer if (rebuilt) |json| allocator.free(json);
-    return mcp.?.invokeDetailed(parsed.server, parsed.tool, rebuilt orelse payload);
+    return mcp.?.invokeDetailed(server, tool, rebuilt orelse payload);
 }
 
 /// Best-effort: look up `tool`'s declared input schema on `server` and
@@ -1901,6 +1918,13 @@ const ParsedMcpToolName = struct {
     tool: []const u8,
 };
 
+/// Split a tool name into a server and a tool LEXICALLY.
+///
+/// This is a guess, not a resolution: the canonical scheme is one-way, so the
+/// split is only right for a server whose configured name contains neither
+/// `__` nor a character the scheme rewrites. `invokeMcpDynamic` asks the
+/// registry instead and keeps this as the fallback for a name no configured
+/// server claims (and for the legacy `mcp::` spelling, which is unambiguous).
 fn parseMcpToolName(name: []const u8) ?ParsedMcpToolName {
     // Canonical `mcp__server__tool` form first.
     if (mcp_name.mcpInfoFromString(name)) |info| {
