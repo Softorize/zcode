@@ -158,20 +158,41 @@ pub fn applyToConfig(cfg: *config_mod.Config, model: []const u8, catalog: []cons
 /// operator configured -- so a startup listing there would be a network call
 /// that cannot change the answer.
 ///
-/// This is why the gate exists at all: it keeps the startup discovery off
-/// every hosted-API run (`anthropic`, `gemini`, `openrouter`, `mock`) and on
-/// exactly the self-hosted and gateway endpoints the window actually varies
-/// on.
+/// The gate is therefore an exact list of the adapters that reach
+/// `appendModelInfoOwnedWithWindowAuthority` with the bit set, which is the
+/// two built on `providers/openai.zig`. It is NOT a hosted-vs-self-hosted
+/// split: `openai` is on it because its base URL is routinely pointed at a
+/// gateway or a vLLM `/v1` route (`OPENAI_BASE_URL`, `provider_base_url`),
+/// and api.openai.com simply reports no window field, so the probe there
+/// resolves to the configured number and costs one cached GET.
+///
+/// Everything else is off it because the call provably cannot change the
+/// answer, not because it would be slow:
+///
+///   * `local`/`ollama` read Ollama's `/api/tags`, which carries no context
+///     length at all (`/api/show` does, per model -- a separate feature);
+///   * `groq` and `deepseek` stamp their own 128_000 / 64_000 on every id;
+///   * `azure` has no listing route and answers from a static table.
+///
+/// All four land as `.discovered`, which `appendCatalogModel` refuses to let
+/// displace `.configured`. Keeping them on the gate bought nothing and cost
+/// blocking startup latency -- up to the 600_000 ms floor `local`'s adapter
+/// puts on its timeout, against a host that silently drops packets.
 pub fn providerReportsServedWindow(provider: []const u8) bool {
     return std.mem.eql(u8, provider, "openai") or
-        std.mem.eql(u8, provider, "openai-compatible") or
-        std.mem.eql(u8, provider, "local") or
-        std.mem.eql(u8, provider, "ollama") or
-        std.mem.eql(u8, provider, "azure") or
-        std.mem.eql(u8, provider, "azure-openai") or
-        std.mem.eql(u8, provider, "groq") or
-        std.mem.eql(u8, provider, "deepseek");
+        std.mem.eql(u8, provider, "openai-compatible");
 }
+
+/// The probe's own deadline for its `/v1/models` GET, in milliseconds.
+///
+/// Handed to the adapter as `types.ProviderConfig.list_models_timeout_ms` so
+/// it bypasses `providers/openai.zig`'s 600_000 ms `.compatible` floor --
+/// that floor is sized for loading weights, and a model listing loads none.
+/// Nothing touched the network before the first turn until this probe
+/// existed, so its whole cost has to stay inside what a user would not
+/// notice: a few seconds, once an hour (`providers/model_cache.zig`), and the
+/// failure path is the configured window, which is where this started.
+pub const PROBE_TIMEOUT_MS: u32 = 5_000;
 
 const testing = std.testing;
 
@@ -241,17 +262,64 @@ test "context_window: applyToConfig writes the served window and refuses one it 
     try testing.expectEqual(@as(usize, 262_144), cfg.model_context_window);
 }
 
-test "context_window: only the providers whose listing reports a served window are probed" {
-    // The gate that keeps the startup listing off every hosted API: those
-    // adapters answer with their own fallback, which cannot change the
-    // resolved window, so the call would be pure latency.
-    try testing.expect(providerReportsServedWindow("local"));
-    try testing.expect(providerReportsServedWindow("ollama"));
-    try testing.expect(providerReportsServedWindow("openai-compatible"));
+test "context_window: only the two adapters that can answer authoritatively are probed" {
+    // The OpenAI-shaped reader is the only one that parses a server-reported
+    // window, so these two are the only providers whose listing can change
+    // the answer.
     try testing.expect(providerReportsServedWindow("openai"));
+    try testing.expect(providerReportsServedWindow("openai-compatible"));
+
+    // Everything else answers with the ADAPTER's fallback -- authority bit
+    // clear -- which `appendCatalogModel` refuses to let displace the
+    // configured number. A listing there is a network call that provably
+    // cannot move `cfg.model_context_window`, so it must not be made.
+    //
+    // `local`/`ollama` were the expensive mistake: their adapter floors its
+    // timeout at 600_000 ms, so a silently-dropping host turned a startup
+    // nicety into a ten-minute stall before the first turn.
+    try testing.expect(!providerReportsServedWindow("local"));
+    try testing.expect(!providerReportsServedWindow("ollama"));
+    try testing.expect(!providerReportsServedWindow("azure"));
+    try testing.expect(!providerReportsServedWindow("azure-openai"));
+    try testing.expect(!providerReportsServedWindow("groq"));
+    try testing.expect(!providerReportsServedWindow("deepseek"));
     try testing.expect(!providerReportsServedWindow("anthropic"));
     try testing.expect(!providerReportsServedWindow("gemini"));
     try testing.expect(!providerReportsServedWindow("openrouter"));
     try testing.expect(!providerReportsServedWindow("mock"));
     try testing.expect(!providerReportsServedWindow(""));
+}
+
+test "context_window: the excluded providers are excluded because their listing cannot move the window" {
+    // The proof behind the gate above, as arithmetic rather than assertion:
+    // a listing whose authority bit is clear arrives as `.discovered`, and
+    // `appendCatalogModel` leaves the configured entry standing -- so
+    // `applyToConfig` is a no-op no matter what the server said.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.model_context_window = 200_000;
+
+    var catalog = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+    // `local`'s 32_768, `groq`'s 128_000, `deepseek`'s 64_000, `azure`'s
+    // 128_000: all adapter-side constants, none of them authoritative.
+    try appendCatalogModel(alloc, &catalog, "qwen2.5-coder", 200_000, .configured);
+    try appendCatalogModel(alloc, &catalog, "qwen2.5-coder", 32_768, .discovered);
+    applyToConfig(&cfg, "qwen2.5-coder", catalog.items);
+    try testing.expectEqual(@as(usize, 200_000), cfg.model_context_window);
+}
+
+test "context_window: the probe's own deadline is far below the self-hosted generation floor" {
+    // `providers/local.zig` and `providers/openai.zig`'s compatible flavor
+    // both floor their GENERATION timeout at 600_000 ms, because a
+    // self-hosted model loads weights on the first request. A `/v1/models`
+    // GET does no such thing, and a startup nicety must not be able to
+    // outlast the user's patience -- so the probe hands the adapter a
+    // listing deadline of its own instead of inheriting that floor.
+    try testing.expect(PROBE_TIMEOUT_MS > 0);
+    try testing.expect(PROBE_TIMEOUT_MS <= 10_000);
 }

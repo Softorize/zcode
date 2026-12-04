@@ -1893,12 +1893,18 @@ pub const AgentRuntime = struct {
     /// run reported the 200,000-token config default as `contextWindow` and
     /// keyed its compaction threshold off it, on an endpoint serving 262,144.
     ///
-    /// Three things keep this cheap: it runs once, only for the providers
-    /// whose listing can report a served window at all (so no hosted-API run
-    /// makes the call), and `listModelsCached` serves it from disk for an
-    /// hour. Every failure is swallowed -- an endpoint with no `/v1/models`
-    /// route keeps the configured window, which is the behaviour this had
-    /// before.
+    /// This is the only thing in the process that touches the network before
+    /// the first turn, so four things bound what it can cost: it runs once;
+    /// only for the two providers whose listing can report a served window at
+    /// all (`context_window.providerReportsServedWindow` -- for anyone else
+    /// the call provably cannot change the answer); `listModelsCached` serves
+    /// it from disk for an hour; and it hands the adapter its OWN deadline,
+    /// `context_window.PROBE_TIMEOUT_MS`, rather than the generation timeout
+    /// -- which `openai-compatible` floors at 600_000 ms for weight loading,
+    /// so a host that silently drops packets would otherwise have stalled
+    /// startup for ten minutes. Every failure is swallowed: an endpoint with
+    /// no `/v1/models` route keeps the configured window, which is the
+    /// behaviour this had before.
     fn probeServedContextWindow(allocator: std.mem.Allocator, cfg: *const config_mod.Config) void {
         if (startup_context_window_probed) return;
         startup_context_window_probed = true;
@@ -1907,10 +1913,13 @@ pub const AgentRuntime = struct {
         if (cfg.default_model.len == 0) return;
 
         const providers = @import("providers/mod.zig");
+        var overrides = agent_history.providerAdapterOverrides(cfg, cfg.default_provider, false);
+        // The session's credentials and base URL, but not its patience.
+        overrides.list_models_timeout_ms = context_window_mod.PROBE_TIMEOUT_MS;
         var adapter = providers.createAdapterWithOverrides(
             allocator,
             cfg.default_provider,
-            agent_history.providerAdapterOverrides(cfg, cfg.default_provider, false),
+            overrides,
         ) catch return;
         defer adapter.deinit(allocator);
         const discovered = providers.listModelsCached(allocator, &adapter, cfg.default_provider) catch return;
