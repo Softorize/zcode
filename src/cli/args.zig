@@ -2404,6 +2404,29 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
         }
     }
 
+    // errors, "Conflict between --bg and --print": "--bg starts a background
+    // session that you later attach to with `claude agents`, while --print
+    // runs non-interactively and never starts the interactive session that
+    // `claude agents` attaches to." The pair is refused rather than silently
+    // "creating a background job that could never be attached to", which is
+    // what zcode did: `main.zig` only detaches for `.repl`/`.run`/`.exec`, so
+    // a `--print` run dropped `--bg` on the floor and just ran the turn.
+    //
+    // Checked here, after the whole of argv has been seen but before the
+    // positional dispatch below (which has ~30 `return options` exits), so
+    // every spelling of the invocation is covered. `-p` is zcode's
+    // `--provider`, not `--print`, so only the long flag participates.
+    if (options.bg and options.print) {
+        try std_io.stderrWriter().writeAll(
+            "error: --bg and --print cannot be combined.\n" ++
+                "  - --bg starts a background session to attach to later; --print runs non-interactively and never starts one.\n" ++
+                "  - Drop --print to background the session, or drop --bg to run headless.\n",
+        );
+        // The specific line is already out; UsageErrorReported makes
+        // main.zig exit non-zero without a second generic line.
+        return error.UsageErrorReported;
+    }
+
     // The whole of argv has been seen, so `--print` is settled and the
     // `--agents` path arm can finally be resolved. It goes here rather than
     // after the positional dispatch below because that dispatch has ~30
@@ -5854,6 +5877,50 @@ test "parse --background is an alias for --bg" {
     var opts = try parse(allocator, argv[0..]);
     defer opts.deinit(allocator);
     try testing.expect(opts.bg);
+}
+
+test "parse refuses --bg together with --print" {
+    const allocator = testing.allocator;
+
+    // errors, "Conflict between --bg and --print": "--bg starts a background
+    // session that you later attach to with `claude agents`, while --print
+    // runs non-interactively and never starts the interactive session that
+    // `claude agents` attaches to." The documented outcome is a refusal, and
+    // zcode's own detach gate only covers `.repl`/`.run`/`.exec`, so before
+    // this check a `--print --bg` run silently dropped the flag and sent the
+    // turn anyway.
+    const orders = [_][2][]const u8{
+        .{ "--bg", "--print" },
+        .{ "--print", "--bg" },
+        .{ "--background", "--print" },
+    };
+    for (orders) |pair| {
+        const argv = [_][]const u8{ pair[0], pair[1], "do a thing" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
+
+    // ...and neither flag on its own is affected.
+    {
+        const argv = [_][]const u8{ "--bg", "run", "do a thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.bg);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "do a thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.print);
+        try testing.expect(!opts.bg);
+    }
+    // `-p` is zcode's `--provider`, not a `--print` short form, so it does
+    // not participate in the conflict.
+    {
+        const argv = [_][]const u8{ "--bg", "-p", "openai", "run", "hi" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.bg);
+    }
 }
 
 // phase-26 daemon-background-11: -n / --name session label at creation.
