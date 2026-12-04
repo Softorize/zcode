@@ -45,10 +45,25 @@ const RetryStandIn = struct {
     /// the attempts any test expects, or the server would stop early and the
     /// client would see a connection error instead of the scripted status.
     max_requests: usize = 8,
+    /// Stop LISTENING once this many requests have been served, so every later
+    /// attempt gets `ECONNREFUSED` -- curl exit 7, which the transport maps to
+    /// `error.ConnectionRefused`: a real attempt that got no HTTP response and
+    /// therefore no header of its own. Instant, where a peer that merely goes
+    /// quiet costs curl's whole idle budget per attempt.
+    ///
+    /// Such an attempt never reaches `bodies`, so a test that scripts one
+    /// counts the retries through `common.setGlobalRetryEventCallback`
+    /// instead -- which is also where "this attempt had no HTTP response" is
+    /// legible, as `error_status: 0`.
+    listen_until: ?usize = null,
 
     server: std.Io.net.Server = undefined,
     port: u16 = 0,
     thread: ?std.Thread = null,
+    /// Whether the listener has been closed, so `stop()` and the serving
+    /// thread cannot close the same socket twice (which would shut an fd this
+    /// process has since reused for something else). Guarded by `mutex`.
+    listener_closed: bool = false,
 
     /// Request bodies, in arrival order. Owned by the stand-in.
     bodies: std.ArrayList([]u8) = .empty,
@@ -67,12 +82,23 @@ const RetryStandIn = struct {
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
     }
 
+    /// Close the listener once, whoever gets there first.
+    fn closeListener(self: *RetryStandIn) void {
+        self.mutex.lockUncancelable(rt.io);
+        defer self.mutex.unlock(rt.io);
+        if (self.listener_closed) return;
+        self.listener_closed = true;
+        self.server.deinit(rt.io);
+    }
+
     fn stop(self: *RetryStandIn) void {
         // The serving thread blocks in `accept` until `max_requests` have
         // arrived, so it is woken by closing the listener first and joined
         // after. Done the other way round, a test that made fewer requests
-        // than the cap would hang forever in `join`.
-        self.server.deinit(rt.io);
+        // than the cap would hang forever in `join`. (A `listen_until` script
+        // has already closed it from the serving thread; `closeListener` is
+        // idempotent, and that thread has returned, so the join is immediate.)
+        self.closeListener();
         if (self.thread) |t| {
             t.join();
             self.thread = null;
@@ -117,16 +143,29 @@ const RetryStandIn = struct {
                 buf[0..0];
             self.record(body);
 
-            const reply = self.replyFor(served);
-            var unbuffered: [0]u8 = undefined;
-            var sw = conn.writer(rt.io, &unbuffered);
-            const w = &sw.interface;
-            w.print("HTTP/1.1 {d} Scripted\r\n", .{reply.status}) catch continue;
-            w.print("content-type: application/json\r\ncontent-length: {d}\r\n", .{reply.body.len}) catch continue;
-            for (reply.headers) |h| w.print("{s}\r\n", .{h}) catch continue;
-            w.writeAll("connection: close\r\n\r\n") catch continue;
-            w.writeAll(reply.body) catch continue;
+            writeReply(conn, self.replyFor(served));
+
+            // A `listen_until` script stops listening here rather than at
+            // `max_requests`, so the NEXT attempt is refused by the kernel
+            // instead of answered.
+            if (self.listen_until) |n| {
+                if (served + 1 >= n) {
+                    self.closeListener();
+                    return;
+                }
+            }
         }
+    }
+
+    fn writeReply(conn: std.Io.net.Stream, reply: Reply) void {
+        var unbuffered: [0]u8 = undefined;
+        var sw = conn.writer(rt.io, &unbuffered);
+        const w = &sw.interface;
+        w.print("HTTP/1.1 {d} Scripted\r\n", .{reply.status}) catch return;
+        w.print("content-type: application/json\r\ncontent-length: {d}\r\n", .{reply.body.len}) catch return;
+        for (reply.headers) |h| w.print("{s}\r\n", .{h}) catch return;
+        w.writeAll("connection: close\r\n\r\n") catch return;
+        w.writeAll(reply.body) catch return;
     }
 
     fn replyFor(self: *const RetryStandIn, index: usize) Reply {
@@ -342,6 +381,66 @@ test "retry table: the server's x-should-retry overrides this client's table, bo
         try testing.expectError(error.ConnectionTimeout, driveAdapterSend(alloc, base, 2));
         try testing.expectEqual(@as(usize, 1), stand_in.requestCount());
     }
+}
+
+test "retry table: an attempt with no response is not judged by the previous one's headers" {
+    const alloc = testing.allocator;
+    // The header stash is what `x-should-retry` and `retry-after` are read
+    // from, and it is filled only by a >= 400 RESPONSE. An attempt that never
+    // got one -- connection refused, connection timed out, curl itself failed
+    // -- therefore has to be judged on an EMPTY header set, or the PREVIOUS
+    // attempt's verdict silently decides it.
+    //
+    // Scripted as the real sequence: a 503 whose `x-should-retry: false` is
+    // obeyed-with-the-overload-carve-out (so the loop does come back), then a
+    // peer that is simply gone. The `false` carve-out covers
+    // `ServerOverloaded` / `HttpTransport` and NOT the connection errors, so a
+    // surviving header aborted the loop on the very class the header-less
+    // table retries unconditionally -- one retry instead of two, and a
+    // transport blip reported as a hard failure.
+    //
+    // The TIMING half of the same staleness (a `retry-after: 60` from the 503
+    // applied to the later transport fault, turning a 100-200ms backoff into
+    // the one-minute ceiling) is pinned by `providers/common.zig`'s "the
+    // error-response header stash is per attempt" test: scripting it here
+    // would make this test PAY the minute.
+    const Sink = struct {
+        var count: usize = 0;
+        var statuses: [8]u16 = @splat(0);
+        fn onRetry(_: ?*anyopaque, event: common.RetryEvent) void {
+            if (count < statuses.len) statuses[count] = event.error_status;
+            count += 1;
+        }
+    };
+    Sink.count = 0;
+    Sink.statuses = @splat(0);
+    common.setGlobalRetryEventCallback(.{ .ctx = null, .on_retry = Sink.onRetry });
+    defer common.setGlobalRetryEventCallback(null);
+
+    var stand_in: RetryStandIn = .{
+        .script = &.{.{ .status = 503, .headers = &.{"x-should-retry: false"} }},
+        // One answered request, then the listener goes away: attempts 2 and 3
+        // are refused by the kernel, which is curl exit 7 ->
+        // `error.ConnectionRefused` and costs no wall time at all.
+        .listen_until = 1,
+        .max_requests = 4,
+    };
+    try stand_in.start();
+    defer stand_in.stop();
+
+    const base = try stand_in.url(alloc, "");
+    defer alloc.free(base);
+
+    try testing.expectError(error.ConnectionRefused, driveAdapterSend(alloc, base, 2));
+    // One request reached the server; the two refused attempts never did, so
+    // the witness is the retry the adapter announced for each.
+    try testing.expectEqual(@as(usize, 1), stand_in.requestCount());
+    try testing.expectEqual(@as(usize, 2), Sink.count);
+    // And each retry event names the status of the attempt behind IT: the 503,
+    // then 0 for "this attempt got no HTTP response" -- the same per-attempt
+    // fact the headers now have to agree with.
+    try testing.expectEqual(@as(u16, 503), Sink.statuses[0]);
+    try testing.expectEqual(@as(u16, 0), Sink.statuses[1]);
 }
 
 test "retry table: a retried row stops once the budget is spent, and a later 200 wins" {

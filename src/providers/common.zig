@@ -94,15 +94,28 @@ pub var cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(f
 /// Set by `requestCancel`, cleared to `.none` by `beginNewRequest`.
 pub var cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none));
 
-/// The parsed inbound headers from the most recent HTTP error response
-/// (status >= 400). The retry path in `agent_history.callWithAdapter` consults
-/// these to honor `retry-after` / `anthropic-ratelimit-unified-reset` instead of
-/// guessing the backoff. The error path discards the headers from `HttpResult`
-/// (it returns a mapped Zig error, which cannot carry a payload), so they are
-/// stashed here right before mapping. The slice is heap-allocated with
-/// `last_response_headers_alloc`; `setLastResponseHeaders` frees the previous
-/// slice before replacing it. Single-threaded with respect to a given top-level
-/// model call (one curl in flight at a time), so no lock is needed.
+/// The parsed inbound headers from THIS ATTEMPT's HTTP error response (status
+/// >= 400), or an empty slice when this attempt got no HTTP response at all.
+/// Every adapter's `send` loop and the turn-level loop in
+/// `agent_history.callWithAdapter` consult them to honor `x-should-retry` and
+/// `retry-after` / `anthropic-ratelimit-unified-reset` instead of guessing. The
+/// error path discards the headers from `HttpResult` (it returns a mapped Zig
+/// error, which cannot carry a payload), so they are stashed here right before
+/// mapping. The slice is heap-allocated with `last_response_headers_alloc`;
+/// `setLastResponseHeaders` frees the previous slice before replacing it.
+/// Single-threaded with respect to a given top-level model call (one curl in
+/// flight at a time), so no lock is needed.
+///
+/// PER ATTEMPT, like `last_attempt_error_status` and for the same reason:
+/// `beginAttempt` clears it at the top of both transport paths. An attempt
+/// that never reached a server (ConnectionRefused / ConnectionTimeout, a curl
+/// that failed to spawn) has no headers of its own, and judging it by the
+/// PREVIOUS attempt's was two live regressions at once -- a stale
+/// `x-should-retry: false` aborted a retry loop on a genuinely retriable
+/// transport fault (the `false` carve-out covers `ServerOverloaded` /
+/// `HttpTransport`, not the connection errors the header-less table retried
+/// unconditionally), and a stale `retry-after: 60` turned that attempt's
+/// 100-200ms backoff into the one-minute ceiling.
 var last_response_headers: []const HeaderPair = &.{};
 var last_response_headers_alloc: ?std.mem.Allocator = null;
 
@@ -117,16 +130,17 @@ fn setLastResponseHeaders(allocator: std.mem.Allocator, headers: []const HeaderP
     last_response_headers_alloc = allocator;
 }
 
-/// The headers from the most recent HTTP error response, or an empty slice when
-/// none have been captured this request. Borrowed; valid until the next
-/// `setLastResponseHeaders` / `clearLastResponseHeaders` call.
+/// The headers from THIS attempt's HTTP error response, or an empty slice when
+/// the attempt got no HTTP response. Borrowed; valid until the next
+/// `setLastResponseHeaders` / `clearLastResponseHeaders` / `beginAttempt` call.
 pub fn lastResponseHeaders() []const HeaderPair {
     return last_response_headers;
 }
 
-/// Drop the cached error-response headers. Called from `beginNewRequest` at the
-/// start of each top-level model call so a stale header from an earlier turn
-/// cannot influence the next turn's retry timing, and to free the heap slice.
+/// Drop the cached error-response headers. Called from `beginAttempt` at the
+/// top of each transport attempt (so an attempt that got no response is judged
+/// on its own, empty, evidence) and from `beginNewRequest` at the start of each
+/// top-level model call, and in both cases to free the heap slice.
 pub fn clearLastResponseHeaders() void {
     if (last_response_headers_alloc) |a| {
         extractors.freeHeaderDump(a, last_response_headers);
@@ -188,8 +202,15 @@ pub fn lastErrorStatus() u16 {
 /// HTTP response"), so it needs the narrower value. 0 = no HTTP response.
 var last_attempt_error_status: u16 = 0;
 
+/// Reset everything that describes ONE transport attempt, at the top of both
+/// transport paths. The status and the inbound headers are reset together
+/// because they answer the same question -- "what did THIS attempt get back?"
+/// -- and both must read as "nothing" for an attempt that never reached a
+/// server. See `last_response_headers` for the two regressions a surviving
+/// header set caused.
 fn beginAttempt() void {
     last_attempt_error_status = 0;
+    clearLastResponseHeaders();
 }
 
 pub fn lastAttemptErrorStatus() u16 {
@@ -5277,6 +5298,45 @@ test "lastAttemptErrorStatus is per attempt, not per request" {
     try testing.expectEqual(@as(u16, 0), lastAttemptErrorStatus());
     // The request-scoped stash the SDK result envelope reads is untouched.
     try testing.expectEqual(@as(u16, 529), lastErrorStatus());
+}
+
+// The inbound HEADERS are per attempt for the same reason the status is, and
+// they are what the retry DECISION and the retry TIMING are read from -- so
+// inheriting them from the previous attempt was two regressions at once.
+test "the error-response header stash is per attempt, not per request" {
+    beginNewRequest();
+    defer beginNewRequest();
+
+    // Attempt 1 really did get this 408: `x-should-retry: false` is its own
+    // server's word and is obeyed (the loopback 408 row in
+    // `retry_policy_tests.zig` pins that end to end), and `retry-after: 60`
+    // is an instruction rather than a guess, so it is obeyed to the second.
+    const from_attempt_one = [_]HeaderPair{
+        .{ .name = "x-should-retry", .value = "false" },
+        .{ .name = "retry-after", .value = "60" },
+    };
+    setLastResponseHeadersForTest(&from_attempt_one);
+    try testing.expect(!shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+    try testing.expectEqual(@as(u64, 60_000), adapterRetryDelayMs(lastResponseHeaders(), 0));
+
+    // Attempt 2 never reached a server: curl could not connect, so there is no
+    // response and therefore no header to read.
+    beginAttempt();
+    try testing.expectEqual(@as(usize, 0), lastResponseHeaders().len);
+
+    // (1) It is judged on the header-less table, which retries a transport
+    // fault unconditionally. The `false` carve-out above covers only
+    // `ServerOverloaded` / `HttpTransport`, so a surviving header aborted the
+    // whole loop on a failure that had every chance of succeeding on replay.
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionRefused, lastResponseHeaders()));
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+
+    // (2) And promptly: the computed schedule's first step plus at most the
+    // documented +25% of jitter, not the minute the EARLIER response asked
+    // for. (`core/backoff.zig` owns the exhaustive test of the arithmetic.)
+    const delay = adapterRetryDelayMs(lastResponseHeaders(), 0);
+    try testing.expect(delay >= ADAPTER_RETRY_BASE_MS);
+    try testing.expect(delay <= ADAPTER_RETRY_BASE_MS * 5 / 4);
 }
 
 test "describeProviderError surfaces actionable text for RequestTooLarge" {
