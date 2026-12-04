@@ -2,6 +2,7 @@ const std = @import("std");
 const clock = @import("../core/clock.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_registry = @import("registry.zig");
+const tool_schemas = @import("tool_schemas.zig");
 const mcp_client = @import("../mcp/client.zig");
 
 /// Maximum number of concurrent threads for parallel tool execution.
@@ -21,6 +22,13 @@ const ThreadContext = struct {
     /// was a way around the session's tool set. Read-only on the worker
     /// threads; the main thread owns the value it points at.
     tool_visibility: ?tool_dispatch.ToolVisibilityFilter = null,
+    /// bench-r15: where a `ToolSearch` on this thread records the schema it
+    /// disclosed, so the promotion into the next request's `tools` array
+    /// happens on this path too. `ToolSearch` is parallel-eligible, so
+    /// without it a disclosure made beside a second read-only call was
+    /// silently dropped and the tool stayed uncallable. The set guards itself
+    /// with a mutex; the main thread owns it.
+    disclosed_tools: ?*tool_schemas.DisclosedToolSet = null,
     arena: std.heap.ArenaAllocator,
     // Results (written by thread, read after join)
     output: ?[]u8 = null,
@@ -72,6 +80,7 @@ pub fn executeParallel(
     sandbox_profile: []const u8,
     mcp: ?*mcp_client.Client,
     tool_visibility: ?tool_dispatch.ToolVisibilityFilter,
+    disclosed_tools: ?*tool_schemas.DisclosedToolSet,
 ) !BatchResult {
     if (calls.len == 0) {
         return .{ .outputs = try allocator.alloc(BatchResult.ToolOutput, 0) };
@@ -92,6 +101,7 @@ pub fn executeParallel(
             .sandbox_profile = sandbox_profile,
             .mcp = mcp,
             .tool_visibility = tool_visibility,
+            .disclosed_tools = disclosed_tools,
             .arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
@@ -165,6 +175,7 @@ fn executeToolThread(ctx: *ThreadContext) void {
         .cwd = ctx.cwd,
         .sandbox_profile = ctx.sandbox_profile,
         .tool_visibility = ctx.tool_visibility,
+        .disclosed_tools = ctx.disclosed_tools,
     };
 
     // The dispatch-adjacent execution gates (empty-workspace guard, shell
@@ -205,7 +216,7 @@ pub const ToolCall = struct {
 const testing = std.testing;
 
 test "executeParallel handles empty call list" {
-    var result = try executeParallel(testing.allocator, &.{}, ".", "danger-full-access", null, null);
+    var result = try executeParallel(testing.allocator, &.{}, ".", "danger-full-access", null, null, null);
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), result.outputs.len);
 }
@@ -229,7 +240,7 @@ test "executeParallel applies the dispatch-adjacent execution gates" {
         .{ .name = "Read", .args = "path=nothing.txt" },
         .{ .name = "Grep", .args = "pattern=x" },
     };
-    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, null);
+    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, null, null);
     defer result.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 2), result.outputs.len);
@@ -268,7 +279,7 @@ test "bench-r9: a batched ToolSearch honours the session's tool set" {
         .{ .name = "ToolSearch", .args = "\"query\":\"select:WebFetch,Grep\"" },
         .{ .name = "ToolSearch", .args = "\"query\":\"WebFetch\"" },
     };
-    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, filter);
+    var result = try executeParallel(alloc, &calls, cwd, "danger-full-access", null, filter, null);
     defer result.deinit(alloc);
 
     try testing.expectEqual(@as(usize, 2), result.outputs.len);

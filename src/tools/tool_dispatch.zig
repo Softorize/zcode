@@ -32,6 +32,7 @@ const args = @import("arg_parse.zig");
 const http_common = @import("../providers/common.zig");
 const hooks_mod = @import("../core/hooks.zig");
 const detached_commands = @import("../core/detached_commands.zig");
+const bash_security = @import("bash_security.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -160,6 +161,18 @@ pub const ToolExecutionRequest = struct {
     /// "every tool in the registry", which is what a caller outside the tool
     /// gate gets. See `ToolVisibilityFilter`.
     tool_visibility: ?ToolVisibilityFilter = null,
+    /// bench-r15: where `ToolSearch` records the names it disclosed, so the
+    /// next request's `tools` array carries their schemas. Null at call sites
+    /// with no session in reach (the API server, tests): a disclosure there
+    /// still returns the schema, it just promotes nothing. Borrowed -- the
+    /// runtime owns it. See `tool_schemas.DisclosedToolSet`.
+    disclosed_tools: ?*tool_schemas.DisclosedToolSet = null,
+    /// bench-r15: which of `Glob`/`Grep` this session ADVERTISES, which is
+    /// what decides whether the Bash tool may refuse a `grep`/`find` and
+    /// steer at them. The default is the documented platform default, so a
+    /// caller that does not know the session's arms behaves as the platform
+    /// does. See `bash_security.SearchToolGate`.
+    search_tools: bash_security.SearchToolGate = .{},
 };
 
 const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror![]u8;
@@ -543,6 +556,18 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     const bg_raw = args.primaryAliasArg(req.args, "run_in_background") orelse "false";
     const bg = parseBool(bg_raw);
     if (bg) {
+        // The background path owns the command's output file and tells the
+        // model to `Read` it. A command that redirects its own stdout, or
+        // backgrounds itself a second time with `&`, makes that report
+        // false, so it is refused here rather than started and mis-reported.
+        // See `bash_security.backgroundOutputConflict`.
+        if (bash_security.backgroundOutputConflict(cmd)) |reason| {
+            return std.fmt.allocPrint(
+                allocator,
+                "$ {s}\n[background_task_started=false]\nerror: {s}\n",
+                .{ cmd, reason },
+            );
+        }
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
         defer if (title_owned) |buf| allocator.free(buf);
         const title = title_owned orelse "shell background task";
@@ -564,7 +589,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
     };
     const child_env: shell_tool.ChildEnv = .{ .settings_env = settings_env, .session_id = req.session_id };
-    const output = try shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
+    const output = try shell_tool.runWithSnapshotEnvAndTools(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits, req.search_tools);
     errdefer allocator.free(output);
     try creditBashFileView(allocator, req.cwd, cmd, output);
     return output;
@@ -2095,6 +2120,8 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
             if (name.len == 0) continue;
             if (findSearchableSchema(pool.items, name)) |schema| {
                 try writeFunctionEntry(w, schema);
+                // Loaded: promote it into the next request's `tools` array.
+                if (req.disclosed_tools) |set| set.record(schema.name);
                 found += 1;
             }
         }
@@ -2111,7 +2138,7 @@ fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req:
     // exact-name fast path, mcp__ prefix fast path, then a +required-aware
     // scored ranking over name parts / search_hint / description. Replaces the
     // old plain containsIgnoreCase substring match.
-    return scoredKeywordSearch(allocator, query, max_results, pool.items);
+    return scoredKeywordSearch(allocator, query, max_results, pool.items, req.disclosed_tools);
 }
 
 /// May `ToolSearch` disclose the schema of the tool named `tool_name`?
@@ -2154,6 +2181,7 @@ fn scoredKeywordSearch(
     query: []const u8,
     max_results: usize,
     pool: []const types.ToolSchema,
+    disclosed: ?*tool_schemas.DisclosedToolSet,
 ) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -2172,7 +2200,7 @@ fn scoredKeywordSearch(
     for (pool) |schema| {
         if (parse_helpers.eqlIgnoreCase(schema.name, query_lower)) {
             var single = [_]types.ToolSchema{schema};
-            return renderSchemas(allocator, single[0..]);
+            return renderSchemas(allocator, single[0..], disclosed);
         }
     }
 
@@ -2187,7 +2215,7 @@ fn scoredKeywordSearch(
             }
         }
         if (prefix_hits.items.len > 0) {
-            return renderSchemas(allocator, prefix_hits.items);
+            return renderSchemas(allocator, prefix_hits.items, disclosed);
         }
     }
 
@@ -2232,17 +2260,23 @@ fn scoredKeywordSearch(
     for (scored.items[0..limit]) |item| {
         try hits.append(arena, item.schema);
     }
-    return renderSchemas(allocator, hits.items);
+    return renderSchemas(allocator, hits.items, disclosed);
 }
 
-/// Render the `<functions>` JSON block for the given schemas, in order.
-fn renderSchemas(allocator: std.mem.Allocator, schemas: []const types.ToolSchema) ![]u8 {
+/// Render the `<functions>` JSON block for the given schemas, in order, and
+/// record each one as disclosed so the next request carries its schema.
+fn renderSchemas(
+    allocator: std.mem.Allocator,
+    schemas: []const types.ToolSchema,
+    disclosed: ?*tool_schemas.DisclosedToolSet,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     const w = out.writer();
     try w.writeAll("<functions>\n");
     for (schemas) |schema| {
         try writeFunctionEntry(w, schema);
+        if (disclosed) |set| set.record(schema.name);
     }
     try w.writeAll("</functions>\n");
     return out.toOwnedSlice();
@@ -3469,6 +3503,80 @@ test "a backgrounded command's envelope names its log once and does not deny hav
     try testing.expect(std.mem.indexOf(u8, out, "\noutput=") == null);
     // One mention of the log, not two.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "background_output="));
+}
+
+test "bench-r15: a run_in_background command that redirects its own output is refused, not started" {
+    // The envelope above promises `[background_output=<path>]` is where the
+    // command's output is. A command that redirects its own stdout makes that
+    // promise false -- the file is empty and the model reads the wrong path.
+    // `tool_descriptions.SHELL_USAGE` has asked models not to do this since
+    // bench-r9; the path that owns the file enforces it now.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi > hi.log\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_started=false]") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "already captures") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_id=") == null);
+
+    // A trailing `&` is refused for the same reason: the path already
+    // detaches, so the pid that came back belonged to an exited shell.
+    const amp = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sleep 5 &\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(amp);
+    try testing.expect(std.mem.indexOf(u8, amp, "[background_task_started=false]") != null);
+    try testing.expect(std.mem.indexOf(u8, amp, "detaches") != null);
+}
+
+test "bench-r15: a ToolSearch disclosure is recorded on the session" {
+    // The schema text alone is not enough: an OpenAI-shaped server can only
+    // emit a call for a tool present in `tools[]`, so the disclosure has to
+    // reach the next request's tool set. See `tool_schemas.DisclosedToolSet`.
+    var disclosed: tool_schemas.DisclosedToolSet = .{};
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:Monitor,WebFetch\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Monitor\"") != null);
+    try testing.expect(disclosed.has("Monitor"));
+    try testing.expect(disclosed.has("WebFetch"));
+    try testing.expect(!disclosed.has("Grep"));
+
+    // A keyword search records what it disclosed too.
+    const kw = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:Grep\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(kw);
+    try testing.expect(disclosed.has("Grep"));
+
+    // And a name the session does not have is never disclosed, so it is
+    // never promoted. `ToolVisibilityFilter` is what refuses it.
+    const nothing = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:NoSuchToolAtAll\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(nothing);
+    try testing.expect(!disclosed.has("NoSuchToolAtAll"));
 }
 
 test "tools-09: ScheduleWakeup clamps delaySeconds to [60, 3600]" {

@@ -25,6 +25,7 @@ const turn_control = @import("core/turn_control.zig");
 const tokenizer = @import("core/tokenizer.zig");
 const policy_mod = @import("policy/policy.zig");
 const tool_registry = @import("tools/registry.zig");
+const bash_security = @import("tools/bash_security.zig");
 
 const session_store = @import("session/store.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
@@ -1544,6 +1545,18 @@ pub const AgentRuntime = struct {
     /// model's own id rather than one zcode invented. Borrowed from the
     /// round's parsed response, which outlives the dispatch.
     active_wire_call_id: []const u8 = "",
+
+    /// bench-r15: which deferred tool schemas `ToolSearch` has handed this
+    /// session. Written by the `ToolSearch` handler (through
+    /// `ToolExecContext.disclosed_tools`) and read when the next request's
+    /// tool set is built, so a loaded schema reaches the `tools` array rather
+    /// than only the model's context. Owned here, inline, for the session's
+    /// life -- see `tool_schemas.DisclosedToolSet` for why a disclosure that
+    /// goes nowhere makes `ToolSearch` a dead end on an OpenAI-shaped
+    /// provider. Default-init so both constructors get it for free; a
+    /// spawned child runtime starts with its own empty set, which is right:
+    /// its tool set and its context are its own.
+    disclosed_tools: tool_registry.DisclosedToolSet = .{},
 
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
@@ -3289,6 +3302,13 @@ pub const AgentRuntime = struct {
                             // whether this round has a shell at all, so it is
                             // resolved per round next to the mode.
                             .search_tools = self.sessionSearchTools(read_only_tools),
+                            // bench-r15: and what `ToolSearch` has already
+                            // loaded. A disclosed schema belongs in THIS
+                            // request's `tools` array; on an OpenAI-shaped
+                            // provider the server can only emit a call for a
+                            // tool listed there, so a disclosure that never
+                            // reaches it bought the model nothing.
+                            .disclosed = &self.disclosed_tools,
                         },
                     };
                     const tool_set = try tool_registry.collectToolSet(
@@ -4897,6 +4917,9 @@ pub const AgentRuntime = struct {
                                 self.cfg.sandbox,
                                 self.mcp,
                                 batch_visibility.dispatchFilter(),
+                                // bench-r15: a `ToolSearch` in this batch has
+                                // to promote its disclosure too.
+                                &self.disclosed_tools,
                             );
                             defer batch.deinit(self.allocator);
 
@@ -5880,6 +5903,28 @@ pub const AgentRuntime = struct {
             read_only_tools,
             self.skillToolSurfaces(&surfaces),
         );
+    }
+
+    /// bench-r15: the same answer, in the form the Bash tool's "use Grep/Glob
+    /// instead" refusal asks it (`bash_security.SearchToolGate`).
+    ///
+    /// Two inputs, because there are two ways a search tool reaches the
+    /// model's `tools` array: the documented restore arms
+    /// (`resolveSearchTools`), and a `ToolSearch` that loaded the schema on
+    /// request (`disclosed_tools`). The refusal must fire exactly when the
+    /// tool it names is really there -- on macOS/Linux with neither, `grep`
+    /// and `find` through Bash are the documented route and must run.
+    ///
+    /// `read_only_tools = false`: a plan/review round removing the shell is
+    /// itself one of the restore arms, and asking with the round's own value
+    /// would make the refusal depend on the mode rather than on what the
+    /// request advertised.
+    fn bashSearchToolGate(self: *AgentRuntime) bash_security.SearchToolGate {
+        const set = self.sessionSearchTools(false);
+        return .{
+            .glob = set.glob or self.disclosed_tools.has("Glob"),
+            .grep = set.grep or self.disclosed_tools.has("Grep"),
+        };
     }
 
     /// One layer of the check above: the denial trace `restriction` produces for
@@ -8311,6 +8356,12 @@ pub const AgentRuntime = struct {
             .block_writes_outside_working_dirs = self.block_writes_outside_working_dirs,
             .permission_mode_override = self.permission_mode_override,
             .shell_snapshot_path = self.shell_snapshot_path,
+            // bench-r15: where a `ToolSearch` disclosure lands, and which
+            // search tools a Bash `grep`/`find` refusal may steer at. The
+            // search arms come from the same resolver the request's tool list
+            // asks, so the refusal cannot name a tool the request left out.
+            .disclosed_tools = &self.disclosed_tools,
+            .search_tools = self.bashSearchToolGate(),
             .web_fetch_ctx = self.buildWebFetchContext(),
             // What the `StructuredOutput` handler validates the model's final
             // payload against. The loop re-validates it too, to decide whether
@@ -10365,6 +10416,10 @@ pub const AgentRuntime = struct {
                 // bench-r14: and the same search-tool arm, so the oracle
                 // reports the `Glob`/`Grep` pair a turn would really carry.
                 .search_tools = self.sessionSearchTools(read_only_tools),
+                // bench-r15: and the same disclosure log, so the oracle
+                // reports the tools a turn would really carry after a
+                // `ToolSearch`.
+                .disclosed = &self.disclosed_tools,
             },
         };
         var tool_schemas: []types.ToolSchema = blk: {

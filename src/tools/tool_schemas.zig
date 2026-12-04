@@ -848,6 +848,79 @@ pub const SearchToolSet = struct {
     }
 };
 
+/// The names `ToolSearch` has handed this session a full schema for.
+///
+/// bench-r15: `ToolSearch` was a dead end on every OpenAI-shaped provider.
+/// The documented contract is that a deferred tool's schema loads on demand
+/// and the tool is then "immediately callable exactly like any tool defined
+/// at the top of the prompt" -- but zcode's `ToolSearch` returned the schema
+/// text and recorded nothing, so the NEXT request's `tools` array was
+/// byte-identical and still lacked the tool. Accepting the name at dispatch
+/// is not enough: an OpenAI-shaped server can only emit a `tool_calls` entry
+/// for a tool present in `tools[]`, so the model's call for a tool it had
+/// just loaded came back as plain assistant text and the turn stalled.
+/// Measured against a live endpoint: the same conversation returned
+/// `finish_reason=stop` with an empty `tool_calls` when the tool was absent
+/// from `tools[]`, and `finish_reason=tool_calls` when it was appended.
+///
+/// So a disclosure is a PROMOTION: `isDeferredToolFor` answers false for a
+/// disclosed name, which moves it out of the deferred-name advisory and into
+/// the request's `tools` array, for every surface that asks that one
+/// predicate.
+///
+/// It is NOT a way around the tool set. `ToolSearch` filters by
+/// `toolSearchDiscloses` before it discloses anything, so a name the operator
+/// removed (`--disallowedTools`, `permissions.deny`, `--restricted`, a
+/// subagent's `tools:` list) never reaches here and cannot be promoted.
+///
+/// Names are COPIED into fixed storage rather than borrowed: an MCP schema's
+/// name is freed with the pool `ToolSearch` listed it from, and this set
+/// outlives any one tool call.
+///
+/// Reads come from the request-building path and writes from a tool handler,
+/// which can be a worker thread in the parallel read-only batch, so both go
+/// through the mutex.
+pub const DisclosedToolSet = struct {
+    /// Enough for a session that works its way through the whole deferred
+    /// half. Past it, further disclosures still WORK (dispatch accepts them);
+    /// they just do not get promoted, which is the pre-bench-r15 behaviour
+    /// and is bounded rather than unbounded memory on a runaway loop.
+    pub const max_names: usize = 96;
+    pub const max_name_len: usize = 128;
+
+    storage: [max_names][max_name_len]u8 = undefined,
+    lengths: [max_names]u8 = @splat(0),
+    count: usize = 0,
+    mutex: std.Io.Mutex = .init,
+
+    /// Record `name` as disclosed. Silently ignores a name too long to store
+    /// or one past `max_names`, and is idempotent.
+    pub fn record(self: *DisclosedToolSet, name: []const u8) void {
+        if (name.len == 0 or name.len > max_name_len) return;
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (std.mem.eql(u8, self.storage[i][0..self.lengths[i]], name)) return;
+        }
+        if (self.count >= max_names) return;
+        @memcpy(self.storage[self.count][0..name.len], name);
+        self.lengths[self.count] = @intCast(name.len);
+        self.count += 1;
+    }
+
+    pub fn has(self: *DisclosedToolSet, name: []const u8) bool {
+        if (name.len == 0) return false;
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            if (std.mem.eql(u8, self.storage[i][0..self.lengths[i]], name)) return true;
+        }
+        return false;
+    }
+};
+
 /// bench-r11 (fault B): the facts about THIS session that decide whether a
 /// conditionally-always-loaded tool can fire at all.
 ///
@@ -882,6 +955,11 @@ pub const SessionShape = struct {
     /// REPL). False for `-p` / `--print` and the SDK's one-shot query, where
     /// no answer can come back and nothing resumes the loop.
     interactive: bool = true,
+    /// What `ToolSearch` has already loaded for this session, promoted into
+    /// the next request's tool set. Null for a caller with no session in
+    /// reach (tests, the API server), which is the set this file advertised
+    /// before the promotion existed. Borrowed -- the runtime owns it.
+    disclosed: ?*DisclosedToolSet = null,
     /// Which of `Glob`/`Grep` this session has back (see `SearchToolSet`).
     /// Independent of `interactive`: the withdrawal is about the platform and
     /// the operator's flags, not about who is reading the answer.
@@ -954,6 +1032,13 @@ pub fn isDeferredTool(schema: types.ToolSchema) bool {
 /// `system:init` tool line, the deferred-tool advisory, `prompt inspect` --
 /// asks this with the same shape the request was built with.
 pub fn isDeferredToolFor(schema: types.ToolSchema, shape: SessionShape) bool {
+    // A tool `ToolSearch` has already loaded for this session is no longer
+    // deferred: its schema belongs in the next request's `tools` array, or
+    // the load bought the model nothing on an OpenAI-shaped provider. See
+    // `DisclosedToolSet`.
+    if (shape.disclosed) |set| {
+        if (set.has(schema.name)) return false;
+    }
     if (schema.should_defer) return true;
     return !isAlwaysLoadedToolNameFor(schema.name, shape);
 }
@@ -1676,6 +1761,92 @@ pub fn freeSchemas(
 }
 
 const testing = std.testing;
+
+test "bench-r15: a ToolSearch disclosure promotes the tool out of the deferred half" {
+    // `ToolSearch` returned a schema and recorded nothing, so the next
+    // request's `tools` array was byte-identical. On an OpenAI-shaped
+    // provider the server can only emit a `tool_calls` entry for a tool
+    // listed there, so the model's call for the tool it had just loaded came
+    // back as plain assistant text and the turn stalled.
+    var disclosed: DisclosedToolSet = .{};
+    const shape_before = SessionShape{ .interactive = false };
+    const shape_after = SessionShape{ .interactive = false, .disclosed = &disclosed };
+
+    // `Monitor` is deferred by its own schema flag in every session.
+    const monitor = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "Monitor")) break s;
+    } else return error.SkipZigTest;
+
+    try testing.expect(isDeferredToolFor(monitor, shape_before));
+    try testing.expect(isDeferredToolFor(monitor, shape_after));
+    disclosed.record("Monitor");
+    try testing.expect(!isDeferredToolFor(monitor, shape_after));
+    // And a shape with no disclosure log is untouched.
+    try testing.expect(isDeferredToolFor(monitor, shape_before));
+}
+
+test "bench-r15: a disclosed search tool joins the advertised set and leaves the advisory" {
+    // The withdrawal and the disclosure are different statements: the
+    // platform default withdraws `Grep` and points the model at bash `grep`,
+    // but a model that asks for `Grep` by name gets the schema -- and then
+    // has to be able to CALL it.
+    if (!search_tools_out_of_default_set) return error.SkipZigTest;
+
+    const grep = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "Grep")) break s;
+    } else return error.SkipZigTest;
+
+    var disclosed: DisclosedToolSet = .{};
+    const shape = SessionShape{ .disclosed = &disclosed };
+    try testing.expect(isDeferredToolFor(grep, shape));
+
+    disclosed.record("Grep");
+    try testing.expect(!isDeferredToolFor(grep, shape));
+
+    // The advisory names deferred tools; a promoted one is no longer there.
+    const advisory = try renderDeferredToolNamesListForShape(testing.allocator, true, false, &.{}, shape);
+    defer testing.allocator.free(advisory);
+    try testing.expect(std.mem.indexOf(u8, advisory, "Grep") == null);
+
+    // And the advertised builtin names now carry it.
+    const names = try advertisedBuiltinToolNamesFor(testing.allocator, null, shape);
+    defer testing.allocator.free(names);
+    var found = false;
+    for (names) |n| {
+        if (std.mem.eql(u8, n, "Grep")) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "bench-r15: the disclosure log is idempotent, bounded and copies its names" {
+    var set: DisclosedToolSet = .{};
+    try testing.expect(!set.has("Grep"));
+    var name_buf = [_]u8{ 'G', 'r', 'e', 'p' };
+    set.record(name_buf[0..]);
+    // Scribbling over the caller's buffer must not change what was recorded.
+    name_buf = [_]u8{ 'X', 'X', 'X', 'X' };
+    try testing.expect(set.has("Grep"));
+    try testing.expectEqual(@as(usize, 1), set.count);
+
+    set.record("Grep");
+    try testing.expectEqual(@as(usize, 1), set.count);
+
+    // Over-long and empty names are ignored rather than truncated into a
+    // name that is not the tool's.
+    set.record("");
+    set.record(@import("../core/comptime_str.zig").repeat("x", DisclosedToolSet.max_name_len + 1));
+    try testing.expectEqual(@as(usize, 1), set.count);
+
+    // Bounded: past the ceiling nothing more is recorded, and nothing is
+    // corrupted.
+    var i: usize = 0;
+    var buf: [32]u8 = undefined;
+    while (i < DisclosedToolSet.max_names + 10) : (i += 1) {
+        set.record(std.fmt.bufPrint(&buf, "Tool{d}", .{i}) catch unreachable);
+    }
+    try testing.expectEqual(DisclosedToolSet.max_names, set.count);
+    try testing.expect(set.has("Grep"));
+}
 
 test "builtin schemas include expanded tool set" {
     try testing.expect(builtin_schemas.len >= 40);
