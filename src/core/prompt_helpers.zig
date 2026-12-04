@@ -266,7 +266,30 @@ pub fn renderSystemPolicy(
     // and never serves a stale prefix across styles. A resolve failure degrades
     // to keeping the base section (the safe default that matches today).
     const keep_coding = output_styles.keepCodingInstructions(allocator, cwd, output_style_name) catch true;
-    return system_prompt.renderStaticPrefix(allocator, keep_coding, searchToolsInRequest(advertised_tool_schemas));
+    return system_prompt.renderStaticPrefixForShape(
+        allocator,
+        keep_coding,
+        searchToolsInRequest(advertised_tool_schemas),
+        askUserQuestionInRequest(advertised_tool_schemas),
+    );
+}
+
+/// Does this turn's `tools` array actually carry `AskUserQuestion`?
+///
+/// bench-r16: read from the built set for exactly the reason
+/// `searchToolsInRequest` is -- the prompt has to describe the request it
+/// ships inside, and asking the request is the only way that cannot drift
+/// from it. A `-p` run defers the schema
+/// (`tool_schemas.canFireInSession`), and so does any run where a `--tools`
+/// list, an agent allowlist or a deny rule removed it; in all of those the
+/// clarification bullet would be naming a tool the same request does not
+/// carry. Pass `&.{}` and the answer is false, which is the safe direction:
+/// the prompt then names no tool the model cannot call.
+fn askUserQuestionInRequest(advertised_tool_schemas: []const types.ToolSchema) bool {
+    for (advertised_tool_schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "AskUserQuestion")) return true;
+    }
+    return false;
 }
 
 /// bench-r14: which search tools this turn's `tools` array actually carries.
@@ -458,10 +481,25 @@ pub fn renderDynamicSystemPolicy(
                 "\n" ++
                 "REQUIRED on this turn -- pick exactly one:\n" ++
                 "  (a) BUILD: call Write to create the first project file (manifest + entry point).\n" ++
-                "  (b) RESEARCH: call WebFetch / WebSearch for any external API or library named in the user prompt.\n" ++
-                "  (c) CLARIFY: call AskUserQuestion ONCE with concrete options if a required design choice is genuinely missing.\n" ++
-                "</system-reminder>\n",
+                "  (b) RESEARCH: call WebFetch / WebSearch for any external API or library named in the user prompt.\n",
         );
+        // bench-r16: the third arm exists only where something can answer it.
+        // This reminder goes out on EVERY turn of an empty workspace, and in a
+        // `-p` run `AskUserQuestion`'s schema is not in the request at all
+        // (`tool_schemas.canFireInSession`), so offering it as one of three
+        // required choices steered the model at a tool it could not call.
+        // Asking the request rather than `is_headless` also covers the runs
+        // where a `--tools` list or a deny rule took it away.
+        if (askUserQuestionInRequest(advertised_tool_schemas)) {
+            try out.writer().writeAll(
+                "  (c) CLARIFY: call AskUserQuestion ONCE with concrete options if a required design choice is genuinely missing.\n",
+            );
+        } else {
+            try out.writer().writeAll(
+                "  (c) STATE THE BLOCKER: if a required design choice is genuinely missing, say which one and stop. Nothing in this session can answer a question mid-task.\n",
+            );
+        }
+        try out.writer().writeAll("</system-reminder>\n");
     }
     try out.writer().print("output_style={s}\n", .{resolved_style.name});
     if (resolved_style.prompt.len > 0) {
@@ -553,8 +591,21 @@ pub fn renderDynamicSystemPolicy(
                 "# Risks\n" ++
                 "Short list of things that could go wrong, plus the mitigation for each. Include irreversible steps and external effects (pushes, deploys, PR creation).\n" ++
                 "\n" ++
-                "Keep the plan tight -- aim for under 600 words total. Do NOT start executing; the user will review and approve separately. If you need more information before planning, ask ONE concrete question via AskUserQuestion. Do NOT re-plan or restate the plan across turns; produce it once per turn.\n",
+                "Keep the plan tight -- aim for under 600 words total. Do NOT start executing; the user will review and approve separately.\n",
         );
+        // bench-r16: how a plan handles a missing fact depends on whether
+        // anything can supply one. A plan-mode `-p` run keeps `ExitPlanMode`
+        // (`shape.plan_mode`) but not `AskUserQuestion`, so the old wording
+        // pointed at a schema that request does not carry.
+        if (askUserQuestionInRequest(advertised_tool_schemas)) {
+            try out.writer().writeAll(
+                "If you need more information before planning, ask ONE concrete question via AskUserQuestion. Do NOT re-plan or restate the plan across turns; produce it once per turn.\n",
+            );
+        } else {
+            try out.writer().writeAll(
+                "If you need more information before planning, state the assumption you are planning under in the Overview instead; nothing in this session can answer a question mid-task. Do NOT re-plan or restate the plan across turns; produce it once per turn.\n",
+            );
+        }
     } else if (prompt_mode == .brainstorm) {
         try out.writer().writeAll(
             "\n# Brainstorm mode\n" ++
@@ -1591,10 +1642,16 @@ fn aroundDeferredAdvisory(rendered: []const u8) [2][]const u8 {
 /// telling the model to call a nonexistent `TaskRun` -- in the one block that
 /// goes out on literally every turn -- was invisible to it for a whole round.
 /// Any future always-sent surface belongs here, not in one test's local array.
+/// bench-r16: `ask_available` picks which spelling of the tool-protocol
+/// reminder this shape sends. The reminder is shape-dependent now (a request
+/// without `AskUserQuestion` does not carry the line that names it), so a
+/// one-shot scan that reused the interactive spelling would check a surface
+/// that shape never ships -- and miss the one it does.
 fn alwaysSentPromptSurfaces(
     static_prefix: []const u8,
     plan_halves: [2][]const u8,
     exec_halves: [2][]const u8,
+    ask_available: bool,
 ) [6][]const u8 {
     return .{
         static_prefix,
@@ -1602,7 +1659,7 @@ fn alwaysSentPromptSurfaces(
         plan_halves[1],
         exec_halves[0],
         exec_halves[1],
-        @import("prompt_engine.zig").TOOL_PROTOCOL_REMINDER,
+        @import("prompt_engine.zig").toolProtocolReminder(ask_available),
     };
 }
 
@@ -1685,6 +1742,7 @@ test "bench-r9: a prompt zcode always sends may not name a tool that does not ex
         static_prefix,
         aroundDeferredAdvisory(planning),
         aroundDeferredAdvisory(execution),
+        true,
     );
 
     const Counter = struct {
@@ -1734,7 +1792,22 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     // prefix on every turn of plan mode -- where the gap is widest, because
     // `collectSchemas` drops deferred tools BEFORE `filterReadOnlySchemas`
     // picks the read-only set a planning turn advertises.
-    const static_prefix = try system_prompt.renderStaticPrefix(allocator, true, .{});
+    //
+    // bench-r16: the INTERACTIVE surfaces have to be rendered for an
+    // interactive request, which now means handing them a tool set that
+    // carries `AskUserQuestion` -- the clarification text keys off the
+    // request's own `tools` array (`askUserQuestionInRequest`), so passing
+    // `&.{}` here would render the headless spelling and then scan it against
+    // the interactive gate. Checking a surface no shape actually sends is how
+    // this guard goes quietly vacuous.
+    // Only the name is read (`askUserQuestionInRequest`), so a name-only entry
+    // is the whole fixture.
+    const ask_schema = [_]types.ToolSchema{.{
+        .name = "AskUserQuestion",
+        .description = "",
+        .json_schema = "{}",
+    }};
+    const static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, true);
     defer allocator.free(static_prefix);
     const planning = try renderDynamicSystemPolicy(
         allocator,
@@ -1747,7 +1820,7 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         "",
         .planning,
         false,
-        &.{},
+        &ask_schema,
     );
     defer allocator.free(planning);
     const execution = try renderDynamicSystemPolicy(
@@ -1761,13 +1834,13 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         "",
         .execution,
         false,
-        &.{},
+        &ask_schema,
     );
     defer allocator.free(execution);
 
     const plan_halves = aroundDeferredAdvisory(planning);
     const exec_halves = aroundDeferredAdvisory(execution);
-    const surfaces = alwaysSentPromptSurfaces(static_prefix, plan_halves, exec_halves);
+    const surfaces = alwaysSentPromptSurfaces(static_prefix, plan_halves, exec_halves, true);
     var offenders: usize = 0;
     for (surfaces) |text| {
         for (tool_schemas.builtin_schemas) |schema| {
@@ -1790,14 +1863,22 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "Bash"));
 
     // bench-r11: the same invariant for the one-shot (`-p`) shape, which
-    // defers four tools an interactive session advertises. The gate and the
-    // prompt text have to move together in THAT shape too -- which is
-    // exactly why `AskUserQuestion` is not among the four: the static prefix
-    // names it on every turn, in every shape.
+    // defers tools an interactive session advertises. The gate and the prompt
+    // text have to move together in THAT shape too.
+    //
+    // bench-r16: and now there are FIVE, because `AskUserQuestion` joined
+    // them. The r11 note here used to record it as the exception -- "the
+    // static prefix names it on every turn, in every shape" -- which was the
+    // blocker, not a law: that prefix is rendered per shape now
+    // (`renderStaticPrefixForShape`), so the one-shot surfaces below are
+    // built from the one-shot prefix, and the scan is what holds the two
+    // halves together.
     //
     // A `-p` run renders its own dynamic policy (the autonomy paragraph is
     // headless-only), so the surfaces are rebuilt with `is_headless = true`
     // rather than reusing the interactive ones.
+    const headless_static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, false);
+    defer allocator.free(headless_static_prefix);
     const headless_planning = try renderDynamicSystemPolicy(
         allocator,
         &cfg,
@@ -1827,9 +1908,10 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     );
     defer allocator.free(headless_execution);
     const one_shot_surfaces = alwaysSentPromptSurfaces(
-        static_prefix,
+        headless_static_prefix,
         aroundDeferredAdvisory(headless_planning),
         aroundDeferredAdvisory(headless_execution),
+        false,
     );
 
     const one_shot = tool_schemas.SessionShape{ .interactive = false };
@@ -1846,13 +1928,43 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         }
     }
     try testing.expectEqual(@as(usize, 0), one_shot_offenders);
-    // Live, not vacuous: the four really are deferred in that shape.
-    for ([_][]const u8{ "ExitPlanMode", "ReportFindings", "ScheduleWakeup", "ListAgents" }) |name| {
+    // Live, not vacuous: the five really are deferred in that shape and
+    // advertised in the interactive one.
+    for ([_][]const u8{
+        "ExitPlanMode",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "ListAgents",
+        "AskUserQuestion",
+    }) |name| {
         const schema = for (tool_schemas.builtin_schemas) |s| {
             if (std.mem.eql(u8, s.name, name)) break s;
         } else return error.TestUnexpectedResult;
         try testing.expect(tool_schemas.isDeferredToolFor(schema, one_shot));
         try testing.expect(!tool_schemas.isDeferredTool(schema));
+    }
+
+    // bench-r16: and the two halves really did both move. The interactive
+    // prefix still names the tool it still advertises; the one-shot prefix
+    // names it nowhere, and neither does the one-shot tool-protocol reminder.
+    // Without this pair the scan above would also pass if the prompt text had
+    // been trimmed in BOTH shapes, which would have cost the interactive
+    // session its clarification channel.
+    try testing.expect(tool_schemas.namesToolIdentifier(static_prefix, "AskUserQuestion"));
+    try testing.expect(!tool_schemas.namesToolIdentifier(headless_static_prefix, "AskUserQuestion"));
+    try testing.expect(tool_schemas.namesToolIdentifier(
+        @import("prompt_engine.zig").toolProtocolReminder(true),
+        "AskUserQuestion",
+    ));
+    try testing.expect(!tool_schemas.namesToolIdentifier(
+        @import("prompt_engine.zig").toolProtocolReminder(false),
+        "AskUserQuestion",
+    ));
+    // The guidance the bullet carried survives the rewrite in both shapes:
+    // only the escalation channel differs, not the advice around it.
+    for ([_][]const u8{ static_prefix, headless_static_prefix }) |prefix| {
+        try testing.expect(std.mem.indexOf(u8, prefix, "diagnose why before switching tactics") != null);
+        try testing.expect(std.mem.indexOf(u8, prefix, "not as a first response to friction") != null);
     }
 }
 

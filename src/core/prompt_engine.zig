@@ -956,6 +956,7 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
     // tool-calling (local/ollama). Native-capable providers do native tools, so
     // telling them to emit JSON is redundant and diverges from Claude Code
     // (PRD #533); suppress it there.
+    const ask_available = askUserQuestionAdvertised(env.tool_schemas);
     if (!env.suppress_response_contract) {
         try buf.writer().writeAll(
             "<system-reminder name=\"zcode-response-contract\">\n" ++
@@ -967,13 +968,21 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
                 "When no more tool work is needed, set tool_calls=[] and control.continue=false.\n" ++
                 "Do not emit duplicate tool_calls with identical name and args across consecutive turns.\n" ++
                 "Do not emit raw pseudo-XML tags like <tool_calls> or [TOOL_CALL]; emit only JSON.\n" ++
-                "If a tool is denied/blocked, adapt with a safer alternative or report blocker clearly.\n" ++
-                "NEVER return an empty turn. A response with assistant=\"\" AND tool_calls=[] is a protocol violation. Every turn must emit at least ONE of: (a) a non-empty assistant message answering the user or explaining next steps, (b) one or more tool_calls to gather information, or (c) an AskUserQuestion call if a required fact is missing. If the user sent a terse prompt like `ls` or `what's here`, call Bash rather than emitting nothing.\n" ++
-                "</system-reminder>\n\n",
+                "If a tool is denied/blocked, adapt with a safer alternative or report blocker clearly.\n",
         );
+        // bench-r16: the third arm of "never return an empty turn" is only an
+        // option where the request carries `AskUserQuestion`. Where it does
+        // not, two arms are still exhaustive -- an answer, or a tool call --
+        // so dropping the clause costs the contract nothing and stops it
+        // offering an escape hatch the request does not contain.
+        try buf.writer().writeAll(if (ask_available)
+            "NEVER return an empty turn. A response with assistant=\"\" AND tool_calls=[] is a protocol violation. Every turn must emit at least ONE of: (a) a non-empty assistant message answering the user or explaining next steps, (b) one or more tool_calls to gather information, or (c) an AskUserQuestion call if a required fact is missing. If the user sent a terse prompt like `ls` or `what's here`, call Bash rather than emitting nothing.\n"
+        else
+            "NEVER return an empty turn. A response with assistant=\"\" AND tool_calls=[] is a protocol violation. Every turn must emit at least ONE of: (a) a non-empty assistant message answering the user or explaining next steps, (b) one or more tool_calls to gather information. If the user sent a terse prompt like `ls` or `what's here`, call Bash rather than emitting nothing.\n");
+        try buf.writer().writeAll("</system-reminder>\n\n");
     }
 
-    try buf.writer().writeAll(TOOL_PROTOCOL_REMINDER);
+    try buf.writer().writeAll(toolProtocolReminder(ask_available));
 
     const orchestration = try renderOrchestrationReminder(allocator, env);
     defer allocator.free(orchestration);
@@ -1146,7 +1155,43 @@ fn renderSystemPromptBody(allocator: std.mem.Allocator, env: *const types.Prompt
 /// line naming a tool that does not exist survived a whole round. See
 /// `prompt_helpers.zig`'s "a prompt zcode always sends may not name a tool
 /// that does not exist".
+/// bench-r16: `TOOL_PROTOCOL_REMINDER` is the spelling for a request that
+/// carries `AskUserQuestion`; `TOOL_PROTOCOL_REMINDER_NO_ASK` is the one for a
+/// request that does not (a `-p` run, or any run where a `--tools` list or a
+/// deny rule removed it). The clarification line is simply absent there -- the
+/// line right after it, "Do not ask for permission to use tools or to begin
+/// execution", already covers what is left to say, so nothing had to be
+/// invented to replace it.
+///
+/// Both are named constants so the r8/r9 invariant guards can scan whichever
+/// one a shape sends; `toolProtocolReminder` is what the renderer calls.
+pub fn toolProtocolReminder(ask_user_question_available: bool) []const u8 {
+    return if (ask_user_question_available)
+        TOOL_PROTOCOL_REMINDER
+    else
+        TOOL_PROTOCOL_REMINDER_NO_ASK;
+}
+
+/// Is `AskUserQuestion` in the tool set this turn's request advertises?
+/// See `prompt_helpers.askUserQuestionInRequest` -- same question, same
+/// reason: the prompt has to describe the request it ships inside.
+pub fn askUserQuestionAdvertised(schemas: []const types.ToolSchema) bool {
+    for (schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "AskUserQuestion")) return true;
+    }
+    return false;
+}
+
+const ASK_USER_QUESTION_PROTOCOL_LINE =
+    "Call AskUserQuestion only when a required fact or user choice is missing. Never use it to ask whether you should proceed with work the user already requested.\n";
+
 pub const TOOL_PROTOCOL_REMINDER =
+    TOOL_PROTOCOL_REMINDER_HEAD ++ ASK_USER_QUESTION_PROTOCOL_LINE ++ TOOL_PROTOCOL_REMINDER_TAIL;
+
+pub const TOOL_PROTOCOL_REMINDER_NO_ASK =
+    TOOL_PROTOCOL_REMINDER_HEAD ++ TOOL_PROTOCOL_REMINDER_TAIL;
+
+const TOOL_PROTOCOL_REMINDER_HEAD =
     "<system-reminder name=\"zcode-tool-protocol\">\n" ++
     "Use only tools listed in [TOOLS].\n" ++
     "Every tool listed in [TOOLS] is real and callable in this turn.\n" ++
@@ -1176,8 +1221,9 @@ pub const TOOL_PROTOCOL_REMINDER =
     "To launch background work, call Bash with `run_in_background: true`; pass the command unchanged (no `&`, no `>`/`2>&1` of your own) because the result's `[background_output=<path>]` already captures its output, and `Read` that path before claiming completion.\n" ++
     "Use Bash only for non-interactive commands. Interactive terminal commands such as vim, less, top, ssh, or REPLs require the local `/!` interactive-shell workflow instead of Bash.\n" ++
     "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, `kill -0 PID` for tracked PIDs, `lsof -i :PORT` for port listeners, or `ps -p PID` for process checks. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
-    "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n" ++
-    "Call AskUserQuestion only when a required fact or user choice is missing. Never use it to ask whether you should proceed with work the user already requested.\n" ++
+    "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n";
+
+const TOOL_PROTOCOL_REMINDER_TAIL =
     "Do not ask for permission to use tools or to begin execution; the runtime handles approvals.\n" ++
     // bench-r14: this line used to read "if the first Grep or Glob returns no
     // matches". Both are out of the documented default tool set on macOS,
