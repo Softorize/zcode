@@ -1731,9 +1731,25 @@ pub const AgentRuntime = struct {
     /// spawned as, resolved to the protocol enum. Null when the definition
     /// declared nothing usable.
     ///
-    /// Consumed by `withSubagentCacheTtl`, which also owns its place in the
-    /// documented precedence chain.
+    /// Consumed by `applySubagentCacheTtl`, which places it in the documented
+    /// precedence chain.
     agent_cache_ttl: ?prompt_cache_ttl_mod.Ttl = null,
+    /// Whether the agent definition this runtime was spawned as named its own
+    /// `effort` level. Consumed by `applySubagentEffort`: a level the
+    /// definition chose is a level that WAS "assigned another way", so the
+    /// fleet-wide `CLAUDE_CODE_SUBAGENT_EFFORT` default stays out of its way.
+    agent_effort_set: bool = false,
+    /// Whether this child is one of the spawn modes the subagent-scoped
+    /// DEFAULTS are documented not to reach: "it doesn't apply to forks,
+    /// forked skills, or teammates".
+    ///
+    /// A fork is not a delegation to a differently-configured agent, it is a
+    /// continuation of the conversation in a second thread -- which is why
+    /// `/subtask` also "always runs on your model" and skips
+    /// `--append-subagent-system-prompt`. Set by `applySubagentScope` for a
+    /// `/subtask` fork (where `model_pinned` already marks it) and by
+    /// `runForkedSkill`, which builds its child by hand.
+    fork_scope: bool = false,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
     /// Per-session reasoning effort override, set via /effort. `.auto`
@@ -2617,7 +2633,7 @@ pub const AgentRuntime = struct {
     ///     startup. The full skill content is injected, not only the
     ///     description."
     ///   * `experimental.cacheTtl` -- "the prompt cache lifetime for this
-    ///     subagent's requests". `withSubagentCacheTtl` additionally refuses
+    ///     subagent's requests". `withSubagentScope` additionally refuses
     ///     to touch a depth-0 request, so the main conversation stays on its
     ///     own lifetime even if some future call site activates a definition
     ///     on the root runtime.
@@ -2631,6 +2647,14 @@ pub const AgentRuntime = struct {
             prompt_cache_ttl_mod.parse(spec.cache_ttl)
         else
             null;
+        // Recorded, not applied: the level itself was applied by the caller
+        // (`activateAgentByNameApplyingModel`, for every depth). What is
+        // subagent-scoped is the CONSEQUENCE -- a definition that named a
+        // level has been "assigned a level another way", so
+        // `CLAUDE_CODE_SUBAGENT_EFFORT`, which is only a default, must not
+        // then overwrite it on the way to the wire.
+        self.agent_effort_set = spec.effort.len > 0 and
+            types.ReasoningEffort.fromString(spec.effort) != null;
         self.preloadAgentSkills(spec);
     }
 
@@ -2746,6 +2770,7 @@ pub const AgentRuntime = struct {
             // keeps the runtime alive on "agent not found".
             self.omit_instruction_files = false;
             self.agent_cache_ttl = null;
+            self.agent_effort_set = false;
         }
         // "the model key in a developer's own files" is the third source
         // `availableModels` is documented to constrain, and `model: haiku` in
@@ -2951,6 +2976,7 @@ pub const AgentRuntime = struct {
         // history, like every other context that was already delivered.)
         self.omit_instruction_files = false;
         self.agent_cache_ttl = null;
+        self.agent_effort_set = false;
         return agent_history.clearActiveAgentImpl(self.allocator, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model);
     }
 
@@ -7477,6 +7503,11 @@ pub const AgentRuntime = struct {
 
         var child = try AgentRuntime.init(self.allocator, self.cwd, self.cfg, self.policy, self.audit, self.store, self.mcp, self.browser, false, true, self.strict, self.yolo_mode);
         child.depth = self.depth + 1;
+        // "It doesn't apply to forks, forked skills, or teammates": a forked
+        // skill is the second of those, and this path builds its child by
+        // hand rather than through `applySubagentScope`, so the exemption is
+        // marked here. See `AgentRuntime.fork_scope`.
+        child.fork_scope = true;
         child.max_tool_rounds_override = 15;
         // bench-r14: the fork is `interactive = false` and has no approver of
         // its own, so without the parent's every MEDIUM-tier call it makes --
@@ -9664,47 +9695,75 @@ pub const AgentRuntime = struct {
         self.additional_directories = next;
     }
 
-    /// Apply `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "the prompt cache TTL
-    /// for requests outside the main conversation, such as subagents,
-    /// workflows, and background work" -- to a request about to go out.
+    /// Apply the operator configuration that is scoped to "requests outside
+    /// the main conversation, such as subagents, workflows, and background
+    /// work" to a request about to go out.
     ///
     /// `self.depth` is the signal: 0 is the main conversation, anything above
     /// it is a spawned child, and this method is the per-runtime funnel every
     /// request passes through, so it is the last point that still knows which
     /// of the two this is. `agent_history.callModel` below applies the
-    /// conversation-wide chain and does not, which is why the decision is
+    /// conversation-wide chains and does not, which is why these decisions are
     /// marked on the request rather than re-derived there.
     ///
-    /// The main conversation is returned untouched, so with the variable set
-    /// the nested request carries the hour-long lifetime and the main loop
-    /// keeps paying the five-minute cache-write rate on every turn -- the
-    /// whole reason the variable is separate from
-    /// `CLAUDE_CODE_PROMPT_CACHE_TTL`.
-    /// It also applies a subagent definition's own `experimental.cacheTtl`,
-    /// one rung BELOW the environment variable, which is the documented order
-    /// ("When more than one control applies, Claude Code takes the first match
-    /// in this order: 1. `FORCE_PROMPT_CACHING_5M` ... 2. the bucket's
-    /// environment variable, 3. the bucket's setting, 4. for a subagent's
-    /// requests, the `cacheTtl` value in the subagent's `experimental`
-    /// frontmatter field, 5. `ENABLE_PROMPT_CACHING_1H` ...").
-    /// `promptCacheTtlFromEnv` covers rungs 1-2 and already returns non-null
-    /// for the force, so a plain `orelse` chain puts the frontmatter exactly
-    /// where it belongs: it loses to an operator's variable and wins over the
-    /// session-wide `ENABLE_PROMPT_CACHING_1H`, which the fall-through to
-    /// `prompt_cache_ttl.resolve` reads as the lowest authority.
-    fn withSubagentCacheTtl(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
+    /// The main conversation is returned untouched, which is the whole reason
+    /// these knobs are separate from their session-wide twins: with them set
+    /// the nested request carries the hour-long lifetime and the delegated
+    /// effort level, while the main loop keeps paying the five-minute
+    /// cache-write rate and running at the level the user chose.
+    fn withSubagentScope(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
         if (self.depth == 0) return request;
-        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse
-            self.agent_cache_ttl orelse
-            return request;
         var scoped = request;
-        scoped.prompt_cache_ttl = ttl.wireValue() orelse "";
-        scoped.prompt_cache_ttl_decided = true;
+        self.applySubagentCacheTtl(&scoped);
+        self.applySubagentEffort(&scoped);
         return scoped;
     }
 
+    /// Rungs 1-4 of the nested bucket's prompt-cache chain, for a request that
+    /// is already known to be nested. `core/subagent_scope.zig`'s
+    /// `promptCacheTtlForNested` owns the order; what belongs here is the one
+    /// input only the runtime has, the subagent definition's own
+    /// `experimental.cacheTtl`. A null leaves the request alone, which hands
+    /// it to the session-wide chain (`prompt_cache_ttl.resolve`) and so to
+    /// rung 5, `ENABLE_PROMPT_CACHING_1H`.
+    fn applySubagentCacheTtl(self: *AgentRuntime, request: *types.ModelRequest) void {
+        const ttl = subagent_scope.promptCacheTtlForNested(
+            self.cfg.subagent_prompt_cache_ttl,
+            self.agent_cache_ttl,
+        ) orelse return;
+        request.prompt_cache_ttl = ttl.wireValue() orelse "";
+        request.prompt_cache_ttl_decided = true;
+    }
+
+    /// `CLAUDE_CODE_SUBAGENT_EFFORT` -- "the default effort level for
+    /// subagents and workflow agents" -- for a request that is already known
+    /// to be nested.
+    ///
+    /// It is a DEFAULT, so the one source documented to outrank it is honoured
+    /// first: an agent definition that named its own `effort` has already been
+    /// assigned a level, and `agent_effort_set` records that. The level the
+    /// child merely inherited from the conversation that spawned it is not
+    /// such an assignment -- it is the parent's choice, and the point of a
+    /// subagent-scoped default is to run delegated work at one level whatever
+    /// the conversation above it is doing.
+    ///
+    /// A `maxEffortLevel` cap still binds, because "any higher level runs at
+    /// the cap instead, including one from ... a skill's or subagent's
+    /// `effort` frontmatter, or the model's own default" -- a fleet-wide
+    /// subagent default is no more entitled to exceed an operator's cap than
+    /// any of those.
+    ///
+    /// And "it doesn't apply to forks, forked skills, or teammates", which
+    /// `fork_scope` marks: a fork continues the conversation rather than
+    /// delegating to a differently-configured agent.
+    fn applySubagentEffort(self: *AgentRuntime, request: *types.ModelRequest) void {
+        if (self.fork_scope or self.agent_effort_set) return;
+        const level = subagent_scope.effortFromEnv() orelse return;
+        request.reasoning_effort = effort_level_mod.applyCap(level, self.effort_cap);
+    }
+
     fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
-        const request = self.withSubagentCacheTtl(raw_request);
+        const request = self.withSubagentScope(raw_request);
 
         // The request the next attempt sends. Re-pointed at the new model after
         // each swap, because `request.model` BORROWS the old self.active_model
@@ -11341,6 +11400,10 @@ pub const AgentRuntime = struct {
         explicit_model: ?[]const u8,
         model_pinned: bool,
     ) void {
+        // `model_pinned` IS "this child is a fork" at this seam, and the
+        // subagent-scoped defaults have the same exemption the model does:
+        // "it doesn't apply to forks, forked skills, or teammates".
+        child.fork_scope = model_pinned;
         if (append_system_prompt.len > 0) {
             const base: []const u8 = if (child.active_agent) |spec| spec.system_prompt else "";
             if (subagent_scope.joinSystemPrompt(child.allocator, base, append_system_prompt)) |joined| {
@@ -12642,7 +12705,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // the conversation-wide chain in `agent_history.callModel` still answers
     // for it.
     h.runtime.depth = 0;
-    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    const main_loop = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
     try testing.expect(!main_loop.prompt_cache_ttl_decided);
 
@@ -12650,7 +12713,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // decided -- without the mark, the shared funnel would overwrite it with
     // the conversation's lifetime.
     h.runtime.depth = 1;
-    const nested = h.runtime.withSubagentCacheTtl(base);
+    const nested = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
     try testing.expect(nested.prompt_cache_ttl_decided);
 
@@ -12659,7 +12722,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // is how five minutes is spelled) rather than left unset.
     try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
     try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
-    const nested_5m = h.runtime.withSubagentCacheTtl(base);
+    const nested_5m = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", nested_5m.prompt_cache_ttl);
     try testing.expect(nested_5m.prompt_cache_ttl_decided);
 
@@ -12667,14 +12730,14 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // nothing is decided here, so the funnel's `1h` applies to it too.
     env_mod.clearOverrides();
     try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
-    const inherited = h.runtime.withSubagentCacheTtl(base);
+    const inherited = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", inherited.prompt_cache_ttl);
     try testing.expect(!inherited.prompt_cache_ttl_decided);
 
     // A value outside the two-item enum is not an instruction to change what
     // the operator is billed.
     try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "30m");
-    const typo = h.runtime.withSubagentCacheTtl(base);
+    const typo = h.runtime.withSubagentScope(base);
     try testing.expect(!typo.prompt_cache_ttl_decided);
 
     h.runtime.depth = 0;
@@ -12708,12 +12771,12 @@ test "bench-r16: a subagent file's experimental.cacheTtl ranks below the env var
     // requests": the main conversation is not one of them, whatever a
     // definition activated on the root runtime says.
     h.runtime.depth = 0;
-    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    const main_loop = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
     try testing.expect(!main_loop.prompt_cache_ttl_decided);
 
     h.runtime.depth = 1;
-    const nested = h.runtime.withSubagentCacheTtl(base);
+    const nested = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
     try testing.expect(nested.prompt_cache_ttl_decided);
 
@@ -12721,14 +12784,14 @@ test "bench-r16: a subagent file's experimental.cacheTtl ranks below the env var
     // variable" is consulted before "the `cacheTtl` value in the subagent's
     // `experimental` frontmatter field".
     try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
-    const env_wins = h.runtime.withSubagentCacheTtl(base);
+    const env_wins = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", env_wins.prompt_cache_ttl);
     try testing.expect(env_wins.prompt_cache_ttl_decided);
 
     // Rung 1 beats both.
     env_mod.clearOverrides();
     try env_mod.setOverride(prompt_cache_ttl_mod.FORCE_5M_ENV, "1");
-    const forced = h.runtime.withSubagentCacheTtl(base);
+    const forced = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", forced.prompt_cache_ttl);
     try testing.expect(forced.prompt_cache_ttl_decided);
 
@@ -12736,10 +12799,139 @@ test "bench-r16: a subagent file's experimental.cacheTtl ranks below the env var
     // the conversation-wide chain (rung 5 onwards) answers for the child.
     env_mod.clearOverrides();
     h.runtime.agent_cache_ttl = null;
-    const untouched = h.runtime.withSubagentCacheTtl(base);
+    const untouched = h.runtime.withSubagentScope(base);
     try testing.expect(!untouched.prompt_cache_ttl_decided);
 
     h.runtime.depth = 0;
+}
+
+test "bench-r17: the subagentPromptCacheTtl setting is rung 3 of the nested chain" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // What `applySettingsJsonBridge` installs for
+    // `{"subagentPromptCacheTtl":"1h"}`. The harness owns the Config, so the
+    // field is set the way load() would have.
+    try h.cfg.setOwnedString(alloc, &h.cfg.subagent_prompt_cache_ttl, "1h");
+
+    // "This key applies to subagents, workflows, and Claude Code's own
+    // background and helper requests" -- and to nothing else: the main
+    // conversation keeps the lifetime `promptCacheTtl` chose for it, which is
+    // the whole point of the pair.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentScope(base);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // Rung 2 over rung 3: "then `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, then
+    // this key".
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    const env_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", env_wins.prompt_cache_ttl);
+    try testing.expect(env_wins.prompt_cache_ttl_decided);
+
+    // Rung 3 over rung 4: the setting outranks a definition's own
+    // `experimental.cacheTtl`.
+    env_mod.clearOverrides();
+    try h.cfg.setOwnedString(alloc, &h.cfg.subagent_prompt_cache_ttl, "5m");
+    h.runtime.agent_cache_ttl = .one_hour;
+    const setting_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", setting_wins.prompt_cache_ttl);
+    try testing.expect(setting_wins.prompt_cache_ttl_decided);
+
+    h.runtime.agent_cache_ttl = null;
+    h.runtime.depth = 0;
+}
+
+test "bench-r17: CLAUDE_CODE_SUBAGENT_EFFORT moves the nested level and not the conversation's" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "low");
+
+    // A conversation that chose a level of its own, so "the main one does not
+    // carry it" is a real claim and not a vacuous one.
+    h.runtime.reasoning_effort = .xhigh;
+    const base = types.ModelRequest{
+        .model = "claude-opus-5",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+        .reasoning_effort = .xhigh,
+    };
+
+    // "The default effort level for subagents and workflow agents": the main
+    // conversation is neither.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, main_loop.reasoning_effort);
+
+    // A spawned child is, and the level the parent chose does not shield it:
+    // what the parent is doing is not an assignment to the subagent.
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.low, nested.reasoning_effort);
+
+    // An agent definition that named its own `effort` HAS been assigned a
+    // level another way, so a fleet-wide default must not overwrite it.
+    h.runtime.agent_effort_set = true;
+    const definition_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, definition_wins.reasoning_effort);
+    h.runtime.agent_effort_set = false;
+
+    // "It doesn't apply to forks, forked skills, or teammates": a fork
+    // continues the conversation, so it keeps the conversation's level.
+    h.runtime.fork_scope = true;
+    const forked = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, forked.reasoning_effort);
+    h.runtime.fork_scope = false;
+
+    // "Any higher level runs at the cap instead": a cap binds this default as
+    // it binds every other source.
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "max");
+    h.runtime.effort_cap = .medium;
+    const capped = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.medium, capped.reasoning_effort);
+    h.runtime.effort_cap = null;
+
+    // A spelling outside the documented five is "no opinion", so the level
+    // the child would otherwise have run at stands.
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "deep");
+    const typo = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, typo.reasoning_effort);
+
+    h.runtime.depth = 0;
+    h.runtime.reasoning_effort = .auto;
 }
 
 test "bench-r16: a spawned subagent applies omitClaudeMd, cacheTtl and preloads its skills" {

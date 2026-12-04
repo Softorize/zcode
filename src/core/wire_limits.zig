@@ -284,13 +284,31 @@ pub fn resolveThinkingBudget(
     return effort_budget;
 }
 
+/// What the active model will accept in a `thinking` parameter. Two
+/// independent facts, because a model can accept one of them and not the
+/// other -- the adaptive-reasoning families take the off position but have no
+/// fixed budget to be given, and the oldest ids take neither.
+///
+///   `fixed_budget` -- the model accepts `{"type":"enabled","budget_tokens"}`.
+///   `can_turn_off` -- the model accepts `{"type":"disabled"}`. False for the
+///                     models documented as refusing it: "You can't turn
+///                     thinking off on Opus 5.5, Sonnet 5.5, Haiku 5.5, or the
+///                     Fable models ... a saved `alwaysThinkingEnabled: false`
+///                     or `MAX_THINKING_TOKENS=0` has no effect there."
+///                     See `core/effort_level.zig`'s `modelAllowsThinkingOff`.
+pub const ThinkingSupport = struct {
+    fixed_budget: bool,
+    can_turn_off: bool,
+};
+
 /// The whole `thinking` parameter decision for one request. Pure: every input
-/// is passed in, so the precedence between the two "off" switches is testable
+/// is passed in, so the precedence between the "off" switches is testable
 /// without a process environment.
 ///
 ///   `env_disabled`    -- `CLAUDE_CODE_DISABLE_THINKING` is truthy.
 ///   `always_thinking` -- settings.json `alwaysThinkingEnabled`, null when the
 ///                        key is absent.
+///   `support`         -- what the model accepts, see `ThinkingSupport`.
 ///   the rest          -- exactly `resolveThinkingBudget`'s inputs.
 ///
 /// Precedence, and why:
@@ -301,59 +319,142 @@ pub fn resolveThinkingBudget(
 ///   - `alwaysThinkingEnabled: false` then wins over `MAX_THINKING_TOKENS` and
 ///     over the `/effort` band. "Turn extended thinking off for every session"
 ///     is unconditional; a budget is a size for thinking that is on.
+///   - `MAX_THINKING_TOKENS=0` is the other spelling of the same instruction:
+///     "Set to `0` to disable thinking on the Anthropic API". It reaches the
+///     wire as the API's off position, NOT as a missing parameter -- the two
+///     are different requests, and the one this value asks for is the one that
+///     stops the model thinking. (Omitting instead is documented only for
+///     third-party providers, which have their own adapters, and for the
+///     gateway knob above.) Getting this wrong cost more than a parameter:
+///     with thinking never observably off, the documented effort repair for
+///     the combination Opus 5 rejects had no state to fire on.
+///   - Either off switch on a model that refuses to turn thinking off is a
+///     no-op, which on the wire means `omit`: an object the model rejects is
+///     not a safer way to honour a setting it is documented to ignore.
 ///   - `true` is documented as changing nothing ("Thinking is on by default, so
 ///     `true` changes nothing"), so it is NOT a floor that forces the parameter
 ///     on at `.auto` effort -- it falls through to the budget resolution
 ///     untouched.
+///   - A model with no fixed budget mode carries no parameter once the off
+///     switches have had their say: there is no `budget_tokens` for it to
+///     accept, and "on these models, the model decides per step how much to
+///     think based on the effort level".
 pub fn resolveThinkingParam(
     env_disabled: bool,
     always_thinking: ?bool,
     env_budget: ?u32,
     effort_budget: u32,
     max_output: u32,
+    support: ThinkingSupport,
 ) ThinkingParam {
     if (env_disabled) return .omit;
-    if (always_thinking) |on| {
-        if (!on) return .disabled;
+    if (thinkingTurnedOff(always_thinking, env_budget)) {
+        return if (support.can_turn_off) .disabled else .omit;
     }
+    if (!support.fixed_budget) return .omit;
     const resolved = resolveThinkingBudget(false, env_budget, effort_budget, max_output);
     return if (resolved) |n| .{ .enabled = n } else .omit;
 }
 
+/// Whether the operator asked for thinking to be OFF, as opposed to sized.
+/// The two spellings of that instruction, in precedence order: the settings
+/// key's `false` arm, then `MAX_THINKING_TOKENS=0`.
+///
+/// Split out of `resolveThinkingParam` so "off was asked for" has one
+/// definition. It is deliberately not "no budget resolved": an `.auto`
+/// session with nothing set asks for no thinking parameter, which is not the
+/// same as asking for thinking to stop.
+pub fn thinkingTurnedOff(always_thinking: ?bool, env_budget: ?u32) bool {
+    if (always_thinking) |on| {
+        if (!on) return true;
+    }
+    if (env_budget) |requested| {
+        if (requested == 0) return true;
+    }
+    return false;
+}
+
 const testing = std.testing;
 
-test "resolveThinkingParam: the env switch omits the parameter, the settings key disables it" {
-    // The two switches are not the same on the wire. A gateway that rejects
-    // the key must not see it in any form; an operator who turned thinking off
-    // in settings.json gets the API's own off position.
-    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, null, 4096, 0, 16000));
-    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, null, 0, 16000));
+/// The common case in these tests: a model that takes both a fixed budget and
+/// the off position (the 4.x family the benchmark's default model is in).
+const both: ThinkingSupport = .{ .fixed_budget = true, .can_turn_off = true };
+
+/// An adaptive-reasoning model that accepts the off position but has no fixed
+/// budget mode -- Opus 5 and the other `-5` ids.
+const off_only: ThinkingSupport = .{ .fixed_budget = false, .can_turn_off = true };
+
+/// The newest point releases, where "a saved `alwaysThinkingEnabled: false` or
+/// `MAX_THINKING_TOKENS=0` has no effect".
+const neither: ThinkingSupport = .{ .fixed_budget = false, .can_turn_off = false };
+
+test "resolveThinkingParam: the gateway switch omits the parameter, the off switches disable it" {
+    // The two are not the same on the wire. A gateway that rejects the key
+    // must not see it in any form; an operator who turned thinking off gets
+    // the API's own off position.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, null, 4096, 0, 16000, both));
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, null, 0, 16000, both));
 }
 
 test "resolveThinkingParam: the env switch outranks the settings key" {
     // Both off at once: the compatibility knob wins, because an object is
     // still the parameter the gateway cannot parse.
-    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, false, null, 16000, 32000));
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, false, null, 16000, 32000, both));
 }
 
 test "resolveThinkingParam: alwaysThinkingEnabled false outranks a budget and a band" {
-    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, 4096, 16000, 32000));
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, false, 4096, 16000, 32000, both));
 }
 
 test "resolveThinkingParam: an absent key leaves the budget resolution alone" {
-    try testing.expectEqual(ThinkingParam{ .enabled = 4096 }, resolveThinkingParam(false, null, 4096, 0, 16000));
-    try testing.expectEqual(ThinkingParam{ .enabled = 16000 }, resolveThinkingParam(false, null, null, 16000, 32000));
+    try testing.expectEqual(ThinkingParam{ .enabled = 4096 }, resolveThinkingParam(false, null, 4096, 0, 16000, both));
+    try testing.expectEqual(ThinkingParam{ .enabled = 16000 }, resolveThinkingParam(false, null, null, 16000, 32000, both));
     // Nothing asking for thinking at all: no parameter, as before.
-    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, null, 0, 32000));
-    // MAX_THINKING_TOKENS=0 is the documented "disable thinking" value and
-    // keeps omitting the parameter -- it is an env knob, not this setting.
-    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, 0, 16000, 32000));
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, null, 0, 32000, both));
+}
+
+test "resolveThinkingParam: MAX_THINKING_TOKENS=0 sends the API's off position" {
+    // "Set to `0` to disable thinking on the Anthropic API" -- the same
+    // instruction `alwaysThinkingEnabled: false` gives, so the same request.
+    // It also outranks an `/effort` band, like the settings key does.
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, null, 0, 16000, 32000, both));
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, null, 0, 0, 32000, both));
+    // An adaptive model has no fixed budget to send but still turns off.
+    try testing.expectEqual(ThinkingParam.disabled, resolveThinkingParam(false, null, 0, 24000, 64000, off_only));
+    // The gateway knob still outranks it in both directions.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(true, null, 0, 0, 32000, both));
+}
+
+test "resolveThinkingParam: a model that cannot turn thinking off sends no parameter" {
+    // "A saved `alwaysThinkingEnabled: false` or `MAX_THINKING_TOKENS=0` has
+    // no effect there" -- so neither switch may put an object the model
+    // rejects on the wire.
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, false, null, 0, 32000, neither));
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, 0, 24000, 64000, neither));
+}
+
+test "resolveThinkingParam: a model with no fixed budget mode carries no budget" {
+    // The band and an operator's number both have nothing to size on an
+    // adaptive-reasoning model: "on these models, the model decides per step
+    // how much to think based on the effort level".
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, 4096, 0, 16000, off_only));
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, null, null, 24000, 64000, off_only));
 }
 
 test "resolveThinkingParam: alwaysThinkingEnabled true changes nothing" {
     // Documented: "Thinking is on by default, so true changes nothing."
-    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, true, null, 0, 32000));
-    try testing.expectEqual(ThinkingParam{ .enabled = 8192 }, resolveThinkingParam(false, true, null, 8192, 32000));
+    try testing.expectEqual(ThinkingParam.omit, resolveThinkingParam(false, true, null, 0, 32000, both));
+    try testing.expectEqual(ThinkingParam{ .enabled = 8192 }, resolveThinkingParam(false, true, null, 8192, 32000, both));
+}
+
+test "thinkingTurnedOff is the two spellings of off and nothing else" {
+    try testing.expect(thinkingTurnedOff(false, null));
+    try testing.expect(thinkingTurnedOff(null, 0));
+    try testing.expect(thinkingTurnedOff(true, 0));
+    // "No budget" is not "off": an unconfigured session asks for neither.
+    try testing.expect(!thinkingTurnedOff(null, null));
+    try testing.expect(!thinkingTurnedOff(true, null));
+    try testing.expect(!thinkingTurnedOff(null, 4096));
 }
 
 test "installAlwaysThinkingSetting round-trips and clears" {

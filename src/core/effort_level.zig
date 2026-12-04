@@ -229,11 +229,11 @@ pub fn clampToModel(level: ReasoningEffort, model: []const u8) ?ReasoningEffort 
 /// default to `medium`, and Opus 4.7 defaults to `xhigh`. Other models in the
 /// effort levels table default to `high`."
 ///
-/// This is only consulted when a cap has to lower that default (see
-/// `resolveWireEffort`). zcode never SENDS the default otherwise: an
-/// unconfigured session carries no effort parameter, and "when Claude Code
-/// sends no effort level to a supported model, the API's default applies
-/// instead of Claude Code's".
+/// This is step 5 of the documented resolution chain -- the step that applies
+/// when nothing above it did -- so it is what an otherwise unconfigured
+/// session puts on the wire, not merely what a cap lowers. See
+/// `resolveWireEffort` and `sendsNoEffortLevel` for the one state in which no
+/// parameter is sent at all.
 pub fn modelDefaultEffort(model: []const u8) ?ReasoningEffort {
     if (modelLevels(model) == .none) return null;
     var buf: [128]u8 = undefined;
@@ -248,36 +248,104 @@ pub fn modelDefaultEffort(model: []const u8) ?ReasoningEffort {
     return .high;
 }
 
+/// Whether this session sends no effort level at all.
+///
+/// There is exactly one documented way to ask for that, and it is not "leave
+/// everything unconfigured": "To have Claude Code send none, start `claude`
+/// from a shell that exports `CLAUDE_CODE_EFFORT_LEVEL` with the value `auto`
+/// or the value `unset`, which do the same thing." Those two spellings are
+/// precisely what `classifyEnv` already folds into `.force_auto`, so the
+/// switch is read off the same classification the rest of the chain uses
+/// rather than re-parsed here.
+///
+/// An unconfigured session is NOT this state: step 5 of the chain is "the
+/// model's default effort", so the parameter is present and carries that
+/// default. Reading "or unset" in the variable's row as "or leave the
+/// variable unset" is what made zcode send no effort parameter for every
+/// session that had not named a level -- a whole documented resolution step
+/// that never reached the wire.
+pub fn sendsNoEffortLevel() bool {
+    return envOverride() == .force_auto;
+}
+
 /// The value this request's `output_config.effort` carries, or null when the
 /// request carries no effort parameter at all.
 ///
 /// The whole of what a cap does on the wire, in one place, because "Claude
 /// Code applies the cap itself before each request, so it holds on every
-/// provider". Three rules compose here:
+/// provider". Four rules compose here:
 ///
 ///   1. A model with no effort levels carries no parameter, whatever the
 ///      session asked for ("models not listed here do not support effort").
-///   2. A level the session chose goes out capped, then clamped to what the
+///   2. `send_none` -- the explicit `CLAUDE_CODE_EFFORT_LEVEL=auto`/`unset`
+///      choice, see `sendsNoEffortLevel` -- carries no parameter either, "so
+///      that the API applies its own default for the model".
+///   3. A level the session chose goes out capped, then clamped to what the
 ///      model has: "naming a higher level with `--effort` or `/effort` runs at
 ///      the cap instead", and "`xhigh` runs as `high` on Opus 4.6".
-///   3. `.auto` normally sends nothing -- but under a cap it sends "its own
-///      default for the model, lowered to that cap", which is the one way a
-///      cap can bind "the model's own default". The session level stays
-///      `.auto` throughout (see `applyCap`), so the thinking band, which
-///      budgets from the session level, is untouched: a cap never turns
-///      extended thinking on.
+///   4. `.auto` with nothing suppressing the parameter sends step 5 of the
+///      resolution chain, "the model's default effort", capped and clamped the
+///      same way -- which is also how a cap binds "the model's own default".
+///      The session level stays `.auto` throughout (see `applyCap`), so the
+///      thinking band, which budgets from the session level, is untouched: a
+///      capped or defaulted `auto` session never turns extended thinking on.
 pub fn resolveWireEffort(
     level: ReasoningEffort,
     cap: ?ReasoningEffort,
     model: []const u8,
+    send_none: bool,
 ) ?ReasoningEffort {
     if (modelLevels(model) == .none) return null;
     if (level == .auto) {
-        const ceiling = cap orelse return null;
+        if (send_none) return null;
         const model_default = modelDefaultEffort(model) orelse return null;
-        return clampToModel(applyCap(model_default, ceiling), model);
+        return clampToModel(applyCap(model_default, cap), model);
     }
     return clampToModel(applyCap(level, cap), model);
+}
+
+/// `level` lowered to `high` when extended thinking is turned off on this
+/// request.
+///
+/// "With thinking turned off on the Anthropic API, Claude Code sends effort
+/// `high` instead of a higher level to models it knows don't accept that
+/// combination, such as Opus 5" -- the client-side repair for the error
+/// "Effort '<level>' isn't available with thinking turned off on this model".
+///
+/// Takes the already-resolved wire level (so null, "no parameter", stays
+/// null) and asks nothing about the model, because the only models that can
+/// reach a level above `high` are the ones with such a level in the first
+/// place, and the only way a request gets here is that it carries the API's
+/// `{"type":"disabled"}` off position -- which the models that refuse to turn
+/// thinking off never do (see `modelAllowsThinkingOff`). Lowering a level the
+/// combination would in fact have accepted costs a little reasoning depth;
+/// not lowering one it rejects costs the whole request.
+pub fn loweredForThinkingOff(level: ?ReasoningEffort) ?ReasoningEffort {
+    const resolved = level orelse return null;
+    return switch (resolved) {
+        .xhigh, .ultracode, .max => .high,
+        .auto, .low, .medium, .high => resolved,
+    };
+}
+
+/// Whether `model` accepts the Messages API's `{"type":"disabled"}` thinking
+/// parameter at all.
+///
+/// "You can't turn thinking off on Opus 5.5, Sonnet 5.5, Haiku 5.5, or the
+/// Fable models. ... a saved `alwaysThinkingEnabled: false` or
+/// `MAX_THINKING_TOKENS=0` has no effect there. On these models, the model
+/// decides per step how much to think based on the effort level."
+///
+/// It lives beside `modelLevels` because it asks the same question of the
+/// same id in the same spellings (and so shares `normalizedId`): the models
+/// that refuse to turn thinking off are exactly the newest adaptive-reasoning
+/// point releases, where the effort level IS the thinking control.
+pub fn modelAllowsThinkingOff(model: []const u8) bool {
+    var buf: [128]u8 = undefined;
+    const id = normalizedId(model, &buf);
+    if (has(id, "fable")) return false;
+    if (has(id, "opus-5-5") or has(id, "sonnet-5-5") or has(id, "haiku-5-5")) return false;
+    return true;
 }
 
 /// Resolve the effort level that should actually be applied, following the full
@@ -536,28 +604,102 @@ test "modelDefaultEffort: the documented per-model defaults" {
     try testing.expect(modelDefaultEffort("") == null);
 }
 
-test "resolveWireEffort: auto sends nothing until a cap has a default to lower" {
-    // "Unset, so no cap applies": the uncapped default path carries no
-    // parameter, exactly as it did before the key existed.
-    try testing.expect(resolveWireEffort(.auto, null, "claude-opus-5") == null);
-    try testing.expect(resolveWireEffort(.auto, parseCap("max"), "claude-opus-5") == null);
+test "resolveWireEffort: auto sends the model's own default effort" {
+    // Step 5 of the chain, "the model's default effort", is a step that
+    // reaches the wire: an unconfigured opus-5 session carries `high`, not
+    // nothing. Sending nothing is a separate, explicit choice (below).
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.auto, null, "claude-opus-5", false).?);
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.auto, parseCap("max"), "claude-opus-5", false).?);
+    // opus-5-5 defaults to medium rather than high.
+    try testing.expectEqual(ReasoningEffort.medium, resolveWireEffort(.auto, null, "claude-opus-5-5", false).?);
+    // "Opus 4.7 defaults to `xhigh`."
+    try testing.expectEqual(ReasoningEffort.xhigh, resolveWireEffort(.auto, null, "claude-opus-4-7", false).?);
     // "Claude Code sends its own default for the model, lowered to that cap":
     // opus-5 defaults to high, so a low cap sends low...
-    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.auto, .low, "claude-opus-5").?);
+    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.auto, .low, "claude-opus-5", false).?);
     // ... and a cap the default already sits under sends that default.
-    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.auto, .xhigh, "claude-opus-5").?);
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.auto, .xhigh, "claude-opus-5", false).?);
     // opus-5-5 defaults to medium, so the same xhigh cap sends medium there.
-    try testing.expectEqual(ReasoningEffort.medium, resolveWireEffort(.auto, .xhigh, "claude-opus-5-5").?);
+    try testing.expectEqual(ReasoningEffort.medium, resolveWireEffort(.auto, .xhigh, "claude-opus-5-5", false).?);
     // "Models not listed here do not support effort" -- cap or no cap.
-    try testing.expect(resolveWireEffort(.auto, .low, "claude-3-opus") == null);
+    try testing.expect(resolveWireEffort(.auto, .low, "claude-3-opus", false) == null);
+    try testing.expect(resolveWireEffort(.auto, null, "claude-3-opus", false) == null);
+}
+
+test "resolveWireEffort: the explicit send-none choice removes the parameter" {
+    // "Set it to `auto` or `unset` to have Claude Code send no effort level,
+    // so that the API applies its own default for the model." Only this state
+    // removes the parameter -- a cap cannot bring it back, because a cap only
+    // ever lowers a level that is being sent.
+    try testing.expect(resolveWireEffort(.auto, null, "claude-opus-5", true) == null);
+    try testing.expect(resolveWireEffort(.auto, .low, "claude-opus-5", true) == null);
+    // It is the `auto` level's own state, so it cannot silently swallow a
+    // level some other source named: the variable that sets it IS the top of
+    // the precedence chain, and when it names a level that level is sent.
+    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.low, null, "claude-opus-5", true).?);
+}
+
+test "sendsNoEffortLevel is exactly the auto/unset spellings of the variable" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+    // An unconfigured session is not the send-none state.
+    try testing.expect(!sendsNoEffortLevel());
+    try env.setOverride(ENV_VAR, "auto");
+    try testing.expect(sendsNoEffortLevel());
+    try env.setOverride(ENV_VAR, "UNSET");
+    try testing.expect(sendsNoEffortLevel());
+    // A level, or a value the variable cannot have, is not it either.
+    try env.setOverride(ENV_VAR, "low");
+    try testing.expect(!sendsNoEffortLevel());
+    try env.setOverride(ENV_VAR, "banana");
+    try testing.expect(!sendsNoEffortLevel());
 }
 
 test "resolveWireEffort: an explicit level is capped, then clamped to the model" {
-    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.max, .low, "claude-opus-5").?);
-    try testing.expectEqual(ReasoningEffort.xhigh, resolveWireEffort(.xhigh, null, "claude-opus-5").?);
+    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.max, .low, "claude-opus-5", false).?);
+    try testing.expectEqual(ReasoningEffort.xhigh, resolveWireEffort(.xhigh, null, "claude-opus-5", false).?);
     // "`xhigh` runs as `high` on Opus 4.6", after the cap has had its say.
-    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.max, .xhigh, "claude-opus-4-6").?);
-    try testing.expect(resolveWireEffort(.max, .low, "claude-3-opus") == null);
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.max, .xhigh, "claude-opus-4-6", false).?);
+    try testing.expect(resolveWireEffort(.max, .low, "claude-3-opus", false) == null);
+}
+
+test "loweredForThinkingOff lowers only what sits above high" {
+    // "Claude Code sends effort `high` instead of a higher level."
+    try testing.expectEqual(ReasoningEffort.high, loweredForThinkingOff(.xhigh).?);
+    try testing.expectEqual(ReasoningEffort.high, loweredForThinkingOff(.max).?);
+    try testing.expectEqual(ReasoningEffort.high, loweredForThinkingOff(.ultracode).?);
+    // Everything at or below `high` is the combination the model accepts.
+    try testing.expectEqual(ReasoningEffort.high, loweredForThinkingOff(.high).?);
+    try testing.expectEqual(ReasoningEffort.low, loweredForThinkingOff(.low).?);
+    try testing.expectEqual(ReasoningEffort.medium, loweredForThinkingOff(.medium).?);
+    // A request with no effort parameter does not gain one from the repair.
+    try testing.expect(loweredForThinkingOff(null) == null);
+}
+
+test "modelAllowsThinkingOff refuses the newest adaptive point releases" {
+    // "You can't turn thinking off on Opus 5.5, Sonnet 5.5, Haiku 5.5, or the
+    // Fable models."
+    for ([_][]const u8{
+        "claude-opus-5-5",
+        "claude-opus-5.5",
+        "claude-sonnet-5-5-20260101",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "anthropic/claude-fable-5-1[1m]",
+    }) |id| {
+        try testing.expect(!modelAllowsThinkingOff(id));
+    }
+    // "You can turn thinking off on models such as `claude-opus-5`,
+    // `claude-sonnet-5`, and `claude-haiku-4-5`."
+    for ([_][]const u8{
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-5-20250929",
+    }) |id| {
+        try testing.expect(modelAllowsThinkingOff(id));
+    }
 }
 
 test "resolveStartupCapped: the cap outranks the env var and the persisted level" {

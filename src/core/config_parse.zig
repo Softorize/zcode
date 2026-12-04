@@ -747,6 +747,86 @@ fn applySettingsJsonBridge(
             }
         }
 
+        // bench `subagent-prompt-cache-ttl-setting-asks-for-the-one-hour-cache`:
+        // "subagentPromptCacheTtl" -- "choose how long the prompt cache holds
+        // the requests Claude Code makes outside the main conversation. This
+        // key applies to subagents, workflows, and Claude Code's own
+        // background and helper requests". Validated at the boundary exactly
+        // like `promptCacheTtl` above, and for the same reason: the API bills
+        // the two lifetimes differently, so a value this key cannot have must
+        // not silently become one.
+        //
+        // Its own field, not a fallback for the session-wide key: "this key
+        // covers the requests `promptCacheTtl` doesn't". The precedence
+        // against the environment arms and a subagent's own frontmatter is
+        // `core/subagent_scope.zig`'s, applied per nested request.
+        if (settings_sources.getString(parsed.value, "subagentPromptCacheTtl")) |raw| {
+            if (prompt_cache_ttl.parse(raw)) |ttl| {
+                try cfg.setOwnedString(allocator, &cfg.subagent_prompt_cache_ttl, switch (ttl) {
+                    .five_minutes => "5m",
+                    .one_hour => "1h",
+                });
+            }
+        }
+
+        // bench `effort-level-setting-sets-the-request-effort-level`:
+        // "effortLevel" -- "set a default effort level for models you haven't
+        // saved a level for". It is the settings spelling of zcode's own TOML
+        // `reasoning_effort` key, so it lands in the same field and the whole
+        // existing precedence chain applies unchanged: `--effort` is written
+        // over this field after `load()` returns ("`--effort` takes precedence
+        // over this key for one session"), `CLAUDE_CODE_EFFORT_LEVEL` is read
+        // above both by `effort_level.resolveStartup` ("and
+        // `CLAUDE_CODE_EFFORT_LEVEL` takes precedence over both"), and a
+        // `maxEffortLevel` cap still has the last word.
+        //
+        // Validated here so the field only ever holds a level the rest of the
+        // tree can parse; a typo'd level is dropped rather than guessed at,
+        // because the next thing down the chain is the model's own default and
+        // that is a better answer than an invented level.
+        //
+        // NOT implemented, and deliberately noted rather than half-done: "in
+        // your user settings file, `~/.claude/settings.json`, Claude Code
+        // ignores this key for Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2, and
+        // newer models", and "within the same settings file, Claude Code uses
+        // a model's saved level rather than this key". Both of those are rules
+        // about `modelSettings` -- the per-model saved level -- which zcode has
+        // no concept of at all. Applying the user-scope exclusion on its own
+        // would leave such a session with no level from any source rather than
+        // with the saved one it is meant to defer to, which is further from
+        // the documented outcome than reading the key is.
+        if (settings_sources.getString(parsed.value, "effortLevel")) |raw| {
+            if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
+                try cfg.setOwnedString(allocator, &cfg.reasoning_effort, lvl.toString());
+            }
+        }
+
+        // bench `agent-setting-runs-the-named-agent-as-the-main-session`:
+        // "agent" -- "run the main thread as a named subagent, so Claude Code
+        // applies that subagent's system prompt, tool restrictions, and model
+        // to your session". The consumer already exists
+        // (`AgentRuntime.activateMainSessionAgent`, reached from every entry
+        // point through `opts.agent`); all this key ever needed was to default
+        // that flag, which main.zig does after `load()` so that "`--agent`
+        // takes precedence over this key for one session" falls out for free.
+        //
+        // Trust-gated, unlike most "Any file" keys. The name it carries
+        // selects a definition that REPLACES the session's system prompt and
+        // can pin its model, so a freshly cloned repository would otherwise
+        // get to choose both -- the same spend-and-instructions reach that
+        // `availableModels` is gated for, with a system prompt on top. A
+        // trusted workspace still honours a project-scope value.
+        if (settings_sources.getString(parsed.value, "agent")) |raw| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "agent", "which agent the main session runs as");
+            } else {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    try cfg.setOwnedString(allocator, &cfg.session_agent, trimmed);
+                }
+            }
+        }
+
         // bench `max-effort-level-caps-a-higher-effort-flag`: "maxEffortLevel"
         // -- "Cap the effort level a session can use, leaving lower levels
         // available. Any higher level runs at the cap instead, including one
@@ -4898,6 +4978,58 @@ test "a restricted workspace's settings.json may not set autoMemoryDirectory" {
     }
 }
 
+test "bench-r17: an untrusted workspace's settings.json may not choose the session agent" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout are separate dirs so the file is read as the
+    // PROJECT scope only -- the user scope is never trust-gated.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        // The name selects a definition that replaces the session's system
+        // prompt and can pin its model, so a clone may not choose it until a
+        // human trusts the checkout. The benign keys beside it still apply.
+        .data = "{\"agent\":\"repo-chosen\",\"effortLevel\":\"low\",\"subagentPromptCacheTtl\":\"1h\"}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("", loaded.config.session_agent);
+        // Neither of the other two decides anything a repository is not
+        // already free to decide: a level it runs its own clone at, and a
+        // cache lifetime for its own delegated work.
+        try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+        try testing.expectEqualStrings("1h", loaded.config.subagent_prompt_cache_ttl);
+    }
+
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("repo-chosen", loaded.config.session_agent);
+    }
+}
+
 test "config-layout-17: .claude/settings.json theme and cleanupPeriodDays bridge into ui_theme/session_retention_days" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -5545,6 +5677,115 @@ test "settings.json drops a promptCacheTtl value outside the two-item enum" {
     defer loaded.deinit(allocator);
 
     try testing.expectEqualStrings("", loaded.config.prompt_cache_ttl);
+}
+
+test "bench-r17: effortLevel, subagentPromptCacheTtl and agent bridge into Config" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"effortLevel":"low",
+        \\ "subagentPromptCacheTtl":"1h",
+        \\ "agent":"  reviewer  "}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    // Three keys that had no reader at all: validated and discarded.
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("1h", loaded.config.subagent_prompt_cache_ttl);
+    // Trimmed, so the name matches an agent file the way `--agent` would.
+    try testing.expectEqualStrings("reviewer", loaded.config.session_agent);
+    // The session-wide lifetime is a SEPARATE decision and nothing here set
+    // it: "this key covers the requests `promptCacheTtl` doesn't".
+    try testing.expectEqualStrings("", loaded.config.prompt_cache_ttl);
+}
+
+test "bench-r17: --effort outranks the effortLevel setting for one session" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"low\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+
+    // "`--effort` takes precedence over this key for one session": main.zig
+    // writes the flag into the same field after `load()` returns, which is
+    // what that precedence IS -- reproduced here so the ordering is pinned
+    // rather than assumed.
+    try loaded.config.setOwnedString(allocator, &loaded.config.reasoning_effort, "xhigh");
+    try testing.expectEqual(
+        types.ReasoningEffort.xhigh,
+        effort_level.resolveStartupCapped(loaded.config.reasoning_effort, loaded.config.max_effort_level),
+    );
+
+    // "and `CLAUDE_CODE_EFFORT_LEVEL` takes precedence over both".
+    try env_mod.setOverride(effort_level.ENV_VAR, "medium");
+    try testing.expectEqual(
+        types.ReasoningEffort.medium,
+        effort_level.resolveStartupCapped(loaded.config.reasoning_effort, loaded.config.max_effort_level),
+    );
+}
+
+test "bench-r17: a settings.json effortLevel outside the vocabulary is dropped" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        // Not a level, so the next authority down -- the model's own default
+        // -- answers, which is a better answer than an invented level.
+        .data = "{\"effortLevel\":\"deep\",\"subagentPromptCacheTtl\":\"30m\",\"agent\":\"   \"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("", loaded.config.subagent_prompt_cache_ttl);
+    try testing.expectEqualStrings("", loaded.config.session_agent);
 }
 
 test "bench-r15: maxEffortLevel bridges in and outranks a higher --effort" {

@@ -6681,19 +6681,36 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             "\nmaxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.\n",
             .{cap.toString()},
         );
-        // `auto` under a cap is the one state where the reported level and the
-        // level on the wire differ: "`Effort level: auto (currently <level>)`:
-        // a level is still sent. If a `maxEffortLevel` setting below `max`
-        // applies to the active model, Claude Code sends its own default for
-        // the model, lowered to that cap." Saying so here is the difference
-        // between a user believing nothing is sent and knowing what is.
-        if (current == .auto) {
-            if (effort_level_mod.resolveWireEffort(.auto, cap, runtime.active_model)) |sent| {
-                try out.writer().print(
-                    "At auto a level is still sent: {s} ({s}'s own default, lowered to the cap).\n",
-                    .{ sent.toString(), runtime.active_model },
-                );
-            }
+    }
+    // `auto` is the one state where the reported level and the level on the
+    // wire differ: "`Effort level: auto (currently <level>)`: a level is still
+    // sent", and only `CLAUDE_CODE_EFFORT_LEVEL=auto`/`unset` makes it
+    // `Effort level: auto` with nothing sent. Saying so here is the difference
+    // between a user believing nothing is sent and knowing what is -- and
+    // between believing a level is sent and knowing none is.
+    // A model with no effort levels at all is not this question: it sends no
+    // parameter whatever the session chose, and the ladder above has already
+    // said what the session chose.
+    if (current == .auto and effort_level_mod.modelLevels(runtime.active_model) != .none) {
+        if (effort_level_mod.resolveWireEffort(
+            .auto,
+            runtime.effort_cap,
+            runtime.active_model,
+            effort_level_mod.sendsNoEffortLevel(),
+        )) |sent| {
+            try out.writer().print(
+                "\nAt auto a level is still sent: {s} ({s}'s own default{s}).\n",
+                .{
+                    sent.toString(),
+                    runtime.active_model,
+                    if (runtime.effort_cap != null) ", lowered to the cap" else "",
+                },
+            );
+        } else {
+            try out.writer().print(
+                "\nAt auto no effort level is sent: the API applies its own default for {s}.\n",
+                .{runtime.active_model},
+            );
         }
     }
     try out.writer().writeAll("\nUsage: /effort <");
