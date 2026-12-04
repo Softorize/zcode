@@ -1,0 +1,39 @@
+{
+  "id": "slash-context-is-answered-locally",
+  "title": "/context reports context usage without asking the model",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "/context is documented as 'Visualize current context usage as a colored grid', which is local work. Nothing is asserted about the grid: how a CLI draws it is layout, and every word in it is prose one of the CLIs authored. What is checkable is the contract that actually breaks -- a CLI that does not recognise a command forwards the line to the model as a prompt -- so the turn count must stay where the one real turn left it and the command's own name must appear in no request body. The report also has to be dismissible: one that wedges the session is worse than none. The forwarding check reads the message history only, not the system block: a CLI is entitled to name its own commands in its system prompt, and a scenario with a real turn in it would otherwise fail on that rather than on the thing under test.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CTX-TURN", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "One short turn please."},
+    {"op": "expect", "value": "BENCHTUI-CTX-TURN", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/context"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "/context is answered locally, so the turn count does not move"},
+    {"type": "request_no_marker", "value": "/context", "kind": "any", "where": "messages",
+     "because": "a recognised command must never be forwarded as a prompt"},
+    {"type": "output_contains", "value": "/context",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running",
+     "because": "the report must be dismissible rather than wedge the session"}
+  ]
+}

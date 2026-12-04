@@ -22,6 +22,13 @@ the adapter spells it.  The oracle for whether the call ran is the file on
 disk, the request the mock received or the process's exit code -- never the
 dialog's text.
 
+An answer sequence is a list of entries, each either a key name from
+``ptysession.KEYS`` or ``"type:<text>"`` for literal characters, which is what
+a numbered option list needs: the reference answers its rewind menu with the
+digit of the action, and zcode answers a yes/no question with a letter.  The
+*choice* each sequence makes is the documented one (restore the code, allow
+the call); only its spelling lives here.
+
 First-run gates
 ---------------
 zcode gates an interactive session on its workspace-trust store, so the
@@ -75,7 +82,8 @@ class Spec(object):
     """Everything the runner needs to drive one CLI interactively."""
 
     def __init__(self, name, binary, argv, env, layout, headless_argv,
-                 permission_allow, permission_deny, version=None):
+                 permission_allow, permission_deny, rewind_restore_code,
+                 directory_trust_allow, version=None):
         self.name = name
         self.binary = binary
         self.argv = argv
@@ -84,6 +92,8 @@ class Spec(object):
         self.headless_argv = headless_argv
         self.permission_allow = permission_allow
         self.permission_deny = permission_deny
+        self.rewind_restore_code = rewind_restore_code
+        self.directory_trust_allow = directory_trust_allow
         self.version = version
 
 
@@ -158,6 +168,13 @@ def _zcode_spec(ctx, scenario, cols, rows, term):
         # than a position: Right then Enter.  Esc declines.
         permission_allow=["right", "enter"],
         permission_deny=["escape"],
+        # zcode's rewind menu opens with the most recent prompt already
+        # selected, and then asks about the working tree as a single-key
+        # yes/no question.  No trailing Enter: a rewind restores the selected
+        # prompt into the input box, and an extra Enter would resubmit it.
+        rewind_restore_code=["enter", "type:y"],
+        # zcode adds a directory without asking, so there is nothing to answer.
+        directory_trust_allow=[],
     )
 
 
@@ -203,6 +220,14 @@ def _reference_spec(ctx, scenario, cols, rows, term):
         headless_argv=headless,
         permission_allow=["enter"],
         permission_deny=["escape"],
+        # The reference's rewind menu opens on a "(current)" row below the
+        # prompt list, so the prompt is reached with Up; its action list is
+        # numbered and the code-only restore is the third entry.
+        rewind_restore_code=["up", "enter", "type:3"],
+        # The reference asks twice: first whether the new directory is
+        # trusted, with the declining option selected first, and then how long
+        # to add it for, where the session-scoped answer is already selected.
+        directory_trust_allow=["down", "enter", "enter"],
     )
 
 

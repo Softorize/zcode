@@ -1,0 +1,30 @@
+{
+  "id": "slash-terminal-setup-is-answered-locally",
+  "title": "/terminal-setup is handled locally and leaves the session usable",
+  "doc_url": "https://code.claude.com/docs/en/terminal-config",
+  "notes": "/terminal-setup installs a terminal keybinding, which is documented but whose effect lands in editor or terminal configuration this isolated run does not have. So the scenario asserts only what is observable from outside and what actually breaks: the command is recognised and answered locally, nothing is sent to the model as a prompt, and the session is back at a working input prompt afterwards. It says nothing about what the command reports, because in a throwaway HOME both outcomes -- installed, or nothing to do here -- are correct.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/terminal-setup"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "terminal setup is local work, not a prompt"},
+    {"type": "request_no_marker", "value": "/terminal-setup", "kind": "any"},
+    {"type": "output_contains", "value": "/terminal-setup",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running"}
+  ]
+}

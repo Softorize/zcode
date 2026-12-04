@@ -1,0 +1,31 @@
+{
+  "id": "slash-config-is-answered-locally",
+  "title": "/config opens the settings interface locally and can be left again",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "/config is documented as 'Open the Settings interface to adjust preferences'. Deliberately asserts nothing about what the panel contains: every row of it is a label one of the CLIs chose. The structural contract is the part that goes wrong -- an unrecognised command is forwarded to the model as a prompt, and a modal panel that cannot be closed wedges the session -- so this checks that nothing reached the model and that a readiness barrier passes again afterwards.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/config"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "a settings panel is local: nothing may reach the model"},
+    {"type": "request_no_marker", "value": "/config", "kind": "any"},
+    {"type": "output_contains", "value": "/config",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running",
+     "because": "the panel has to be closable"}
+  ]
+}

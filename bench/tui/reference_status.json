@@ -2,10 +2,22 @@
   "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing.",
   "reference_version": "2.1.333",
   "scenarios": {
+    "a-long-single-line-prompt-wraps-and-is-sent-intact": {
+      "status": "pass"
+    },
+    "a-prompt-queued-while-a-turn-streams-is-sent-after-it": {
+      "status": "pass"
+    },
+    "arrow-keys-edit-the-middle-of-a-prompt": {
+      "status": "pass"
+    },
     "at-file-mention-attaches-the-file-contents": {
       "status": "pass"
     },
     "backslash-enter-continues-on-a-second-line": {
+      "status": "pass"
+    },
+    "backspace-deletes-wide-and-emoji-characters-one-at-a-time": {
       "status": "pass"
     },
     "bang-prefix-runs-a-bash-command": {
@@ -14,19 +26,58 @@
     "continue-resumes-the-previous-session": {
       "status": "pass"
     },
+    "ctrl-a-and-ctrl-e-move-within-the-line": {
+      "status": "pass"
+    },
+    "ctrl-b-backgrounds-a-running-bash-command": {
+      "status": "pass"
+    },
     "ctrl-c-clears-the-input-then-a-second-exits": {
       "status": "pass"
     },
     "ctrl-d-on-empty-input-exits": {
       "status": "pass"
     },
+    "ctrl-k-deletes-to-the-end-of-the-line": {
+      "status": "pass"
+    },
+    "ctrl-l-redraws-and-keeps-the-input": {
+      "status": "pass"
+    },
+    "ctrl-o-toggles-the-transcript-and-returns": {
+      "status": "pass"
+    },
+    "ctrl-u-then-ctrl-y-restores-the-deleted-line": {
+      "status": "pass"
+    },
+    "ctrl-w-deletes-back-to-the-previous-whitespace": {
+      "status": "pass"
+    },
+    "ctrl-z-suspends-and-sigcont-restores-the-session": {
+      "status": "pass"
+    },
+    "custom-output-style-instructions-reach-the-request": {
+      "status": "pass"
+    },
+    "custom-slash-command-receives-its-arguments": {
+      "status": "pass"
+    },
+    "custom-status-line-command-output-is-shown": {
+      "status": "pass"
+    },
     "default-mode-asks-before-a-write": {
+      "status": "pass"
+    },
+    "esc-esc-clears-the-draft-and-up-recalls-it": {
       "status": "pass"
     },
     "esc-interrupts-a-streaming-reply": {
       "status": "pass"
     },
     "large-bracketed-paste-arrives-as-one-prompt": {
+      "status": "pass"
+    },
+    "mcp-tool-call-round-trips-in-an-interactive-session": {
       "status": "pass"
     },
     "narrow-terminal-still-renders-the-reply": {
@@ -50,10 +101,31 @@
     "plan-mode-does-not-write": {
       "status": "pass"
     },
+    "pretooluse-hook-denies-a-write-in-a-session": {
+      "status": "pass"
+    },
     "prompt-enter-sends-one-request-and-renders-the-reply": {
       "status": "pass"
     },
+    "rewind-restores-a-file-the-model-edited": {
+      "status": "pass"
+    },
+    "sessionstart-hook-context-reaches-the-first-prompt": {
+      "status": "pass"
+    },
     "shift-tab-switches-to-accept-edits": {
+      "status": "pass"
+    },
+    "sighup-ends-the-session-and-restores-the-terminal": {
+      "status": "pass"
+    },
+    "sigterm-ends-the-session-and-restores-the-terminal": {
+      "status": "pass"
+    },
+    "slash-add-dir-grants-access-to-another-directory": {
+      "status": "pass"
+    },
+    "slash-agents-is-answered-locally": {
       "status": "pass"
     },
     "slash-clear-drops-the-previous-turn": {
@@ -62,21 +134,72 @@
     "slash-commands-are-answered-locally-known-and-unknown": {
       "status": "pass"
     },
+    "slash-compact-replaces-the-history-with-a-summary": {
+      "status": "pass"
+    },
+    "slash-config-is-answered-locally": {
+      "status": "pass"
+    },
+    "slash-context-is-answered-locally": {
+      "status": "pass"
+    },
     "slash-cost-reports-usage-without-a-model-request": {
       "status": "pass"
     },
     "slash-exit-ends-the-session-and-restores-the-terminal": {
       "status": "pass"
     },
+    "slash-export-writes-the-conversation-to-a-file": {
+      "status": "pass"
+    },
+    "slash-init-writes-the-project-instructions-file": {
+      "status": "pass"
+    },
+    "slash-mcp-lists-a-configured-server": {
+      "status": "pass"
+    },
+    "slash-memory-lists-the-project-instructions-file": {
+      "status": "pass"
+    },
     "slash-model-switches-the-model-on-the-wire": {
+      "status": "pass"
+    },
+    "slash-permissions-lists-a-configured-rule": {
+      "status": "pass"
+    },
+    "slash-resume-picker-is-local-and-dismissible": {
+      "status": "pass"
+    },
+    "slash-review-asks-the-model-about-the-diff": {
+      "status": "pass"
+    },
+    "slash-status-is-answered-locally": {
+      "status": "pass"
+    },
+    "slash-terminal-setup-is-answered-locally": {
       "status": "pass"
     },
     "startup-prompt-survives-a-resize": {
       "status": "pass"
     },
+    "tiny-terminal-20x10-stays-usable": {
+      "status": "pass"
+    },
+    "up-arrow-recalls-a-prompt-from-before-slash-clear": {
+      "status": "pass"
+    },
     "up-arrow-recalls-the-previous-prompt": {
+      "status": "pass"
+    },
+    "vim-mode-dd-deletes-the-line-so-nothing-is-sent": {
+      "status": "pass"
+    },
+    "vim-mode-normal-mode-insert-goes-to-the-line-start": {
+      "status": "pass"
+    },
+    "wide-terminal-200x60-renders-the-reply": {
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-03"
+  "updated_at": "2026-12-04"
 }

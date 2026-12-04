@@ -1,0 +1,38 @@
+{
+  "id": "vim-mode-dd-deletes-the-line-so-nothing-is-sent",
+  "title": "With vim mode on, dd in NORMAL mode deletes the line and nothing is sent",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: in vim NORMAL mode 'dd Delete line'. This is the strongest shape an input-editing assertion can take, because its oracle is a negative on the wire: after dd and Enter, nothing at all may have reached the model, and the text that was typed must appear in no request body. A CLI that treats d as a literal character sends 'ddBENCHTUI...' and fails; one where Enter submits the undeleted line fails on the marker; one where dd clears the line correctly passes with zero requests. The two d keystrokes are sent as separate steps with a pause between them, and the Esc before them is given longer to settle: sending 'dd' as one write flaked once under parallel load, and operator-pending in vim has no time limit, so slowing it down costs nothing and removes a race.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {"autoMemoryEnabled": false, "editorMode": "vim"}
+  },
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIVIMDELETED97"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "d"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "d"},
+    {"op": "expect_gone", "value": "BENCHTUIVIMDELETED97", "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "the line was deleted, so Enter had nothing to send"},
+    {"type": "request_no_marker", "value": "BENCHTUIVIMDELETED97", "kind": "any",
+     "because": "deleted text must never reach the model"},
+    {"type": "process_running"}
+  ]
+}

@@ -15,6 +15,13 @@ throwaway config dir, an env built from scratch, a dummy credential and a
 loopback base URL. No real model, no network, no API spend, no access to the
 user's real `~/.claude`, `~/.zcode` or login.
 
+The scenarios are grouped by what they drive rather than by directory (there
+is one flat `scenarios/` folder): startup and the terminal contract, the
+keyboard, input editing, command history, the built-in commands, the things a
+project configures (custom commands, a status line, an output style, hooks, MCP
+servers), permission modes, checkpointing, background work, and the signals a
+terminal application has to survive.
+
 ```
 bench/tui/
   run.sh                  entry point (bash 3.2 compatible)
@@ -230,8 +237,14 @@ See the `spec.py` module docstring for the full field list.
 | `prior_session_prompt` | hold one complete earlier interactive session (prompt, then `/exit`) before the session under test starts — what `--continue` resumes |
 | `prior_prompt` | run one headless `--print` turn before the session starts |
 
-Placeholders (`{WORKDIR}`, `{HOME}`, `{BASE_URL}`, `{CONFIG_DIR}`, …) are the
-same set the scripted tier expands, in the same places.
+Placeholders (`{WORKDIR}`, `{HOME}`, `{BASE_URL}`, `{CONFIG_DIR}`,
+`{COMMANDS_DIR}`, `{AGENTS_DIR}`, …) are the same set the scripted tier
+expands, in the same places — object **keys** included. `setup.files` is keyed
+by path, so a scenario that writes `{COMMANDS_DIR}/x.md` names the file in the
+key and nowhere else; `spec.expand` used to leave keys alone, which silently
+created a directory literally called `{COMMANDS_DIR}` under the work dir and
+left the CLI with no such file. That scenario then failed against both CLIs and
+looked like a product gap.
 
 ### Steps
 
@@ -247,8 +260,19 @@ same set the scripted tier expands, in the same places.
 | `resize` | `TIOCSWINSZ` on the pty plus `SIGWINCH` to the group |
 | `signal` | send a named signal to the process group |
 | `permission_allow` / `permission_deny` | the adapter's answer to a permission prompt |
+| `rewind_restore_code` | the adapter's "restore the code" answer to an open rewind menu |
+| `directory_trust_allow` | the adapter's "yes, add it" answer to a directory-trust question |
 | `await_exit` | wait for the process to exit; **fails** if it does not |
 | `snapshot` | label the screen in the step log, for failure reports |
+
+The four adapter-answered ops all take their keystrokes from `clis.py`, never
+from the scenario. An answer sequence is a list whose entries are either a key
+name from `ptysession.KEYS` or `type:<text>` for literal characters, which is
+what a numbered option list needs — the reference picks a rewind action with
+its digit, and zcode answers a yes/no question with a letter. A sequence may
+also be **empty**, which is how a CLI that does not ask a question answers it:
+zcode adds a directory without a trust dialog, so its `directory_trust_allow`
+sends nothing.
 
 A failing `expect` or `await_exit` is a scenario *failure*, with the expected
 string and the screen tail in the report — not a harness error.
@@ -310,7 +334,19 @@ selection with reverse video on a dumb terminal is honouring it.
 
 1. `bench/tui/run.sh --cli reference --id <id>` — **it must pass.** If the
    reference fails, the scenario or the mock script is wrong. Fix *that*, never
-   the expectation.
+   the expectation. Three kinds of mistake account for most first drafts, and
+   all three showed up while this tier was grown:
+   * **A dialog in the way.** `/add-dir` asks whether the directory is
+     trusted and then for how long; `/init` and a custom command are refused
+     outright if the command file has no frontmatter. A readiness barrier that
+     fails right after a command is nearly always an unanswered question.
+   * **An assertion on a behaviour the docs do not promise.** `/agents` is
+     documented as printing a *reminder*, so an assertion that it lists a
+     configured subagent is wrong, and the reference says so.
+   * **A precondition that is really the subject.** zcode refuses exploration
+     tools in a workspace with no files at all, which made an empty work dir,
+     not `/add-dir`, the thing the scenario measured. Give the scenario the
+     world it needs.
 2. `bench/tui/run.sh --cli zcode --id <id>` — record whatever happens. A zcode
    failure is a product finding; leave it failing.
 3. `bench/tui/run.sh --cli reference --write-reference-status`.
@@ -334,19 +370,27 @@ fail-open shows up as a case that expected a failure and got none.
 the reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current: 19 / 25 = 76%** (zcode 0.12.88, reference `claude` 2.1.333). The
-reference passes all 25. The six zcode failures, all left failing on purpose:
+**Current: 54 / 66 = 82%** (zcode 0.12.94, reference `claude` 2.1.333). The
+reference passes all 66. The first 25 scenarios all pass on zcode now; the
+twelve failures are all in the 41 scenarios added in the second round, and all
+are left failing on purpose:
 
 | scenario | observed on zcode | the reference |
 | --- | --- | --- |
-| `default-mode-asks-before-a-write` | with no `--permission-mode`, a `Write` runs unasked: the file appears and the tool result goes back | asks, and the turn parks |
-| `large-bracketed-paste-arrives-as-one-prompt` | the block is spooled to `$TMPDIR/zcode-pasted-text/paste-*.txt` and the prompt becomes a bare `@<abs path>` that is never expanded, so **none** of the pasted text reaches the model | sends the whole block |
-| `esc-interrupts-a-streaming-reply` | Esc does nothing; the turn runs to completion and the reply's tail is rendered | aborts the stream |
-| `shift-tab-switches-to-accept-edits` | the first Shift-Tab lands in **plan** mode, so the edit is refused | lands in accept-edits |
-| `ctrl-d-on-empty-input-exits` | two presses do nothing; it takes three | two |
-| `one-prompt-makes-one-model-request-by-default` | auto-memory is on by default, so a turn costs **two** full tool-set requests | one |
+| `slash-compact-replaces-the-history-with-a-summary` | `/compact` asks the model for nothing at all — two requests where three are due — and the compacted prompt is still in the history sent afterwards, so no context was freed | summarises, and the next request carries the summary instead of the prompt |
+| `slash-memory-lists-the-project-instructions-file` | `/memory` manages a separate store (`~/.zcode/memory/*.md`) and never names `CLAUDE.md` or any instructions file | lists the instructions files across user and project scope |
+| `slash-permissions-lists-a-configured-rule` | bare `/permissions` prints its own subcommand usage; the project's `Bash(benchtuirule:*)` rule is nowhere on the screen | shows the configured rule |
+| `rewind-restores-a-file-the-model-edited` | the menu opens and offers the restore, then answers `no checkpoint found to restore code from; rewound the conversation only` — the model's edit stays on disk | puts the file back as it was before the turn |
+| `up-arrow-recalls-a-prompt-from-before-slash-clear` | after `/clear`, Up reaches only the new session's own entries; the earlier prompt is never recalled, and a further Up plus Enter re-ran `/clear` | recalls the prompt from before the clear and resends it |
+| `esc-esc-clears-the-draft-and-up-recalls-it` | Esc-Esc clears the draft, but Up does not bring it back: the input stays empty and nothing is sent | recalls the cleared draft whole |
+| `ctrl-u-then-ctrl-y-restores-the-deleted-line` | Ctrl-U clears the line and Ctrl-Y pastes nothing back; the prompt stays empty and no request is made | pastes the deleted line back |
+| `ctrl-k-deletes-to-the-end-of-the-line` | Ctrl-K deletes nothing; the whole line, including the text after the cursor, is sent | deletes from the cursor to the end of the line |
+| `ctrl-a-and-ctrl-e-move-within-the-line` | neither key moves the cursor: `0x01` is dropped as a lone control byte and `0x05` is bound to the transcript viewer, so the overlay opens and swallows the Enter — zero requests | moves to the start and the end of the line |
+| `backspace-deletes-wide-and-emoji-characters-one-at-a-time` | a backspace over a three-byte CJK character removes one **byte**: the prompt that reached the model was `BENCHTUIWIDE🙂漢<U+FFFD>ENCHTUIOK` | removes one character per press |
+| `vim-mode-normal-mode-insert-goes-to-the-line-start` | `editorMode: vim` is ignored: Esc does not enter NORMAL mode and `I` is swallowed, so the head text lands at the end of the line | enters NORMAL mode and inserts at the line start |
+| `vim-mode-dd-deletes-the-line-so-nothing-is-sent` | same cause: `dd` deletes nothing and the line goes to the model | deletes the line, so Enter sends nothing |
 
-Three more divergences were found while calibrating and have **no scenario**,
+Three divergences found while calibrating the first round have **no scenario**,
 because each one is either a design choice the public docs do not speak to, or
 a race that a deterministic benchmark must not depend on. They are recorded
 here instead of being left as flake:
@@ -372,15 +416,29 @@ here instead of being left as flake:
 rather than typing it, which keeps the scenario's subject (does a mention
 attach the file's contents?) separate from the completer's input handling.
 
+The second round added one more of the same kind:
+
+- **Exploration tools are refused outright in an empty workspace.** With only
+  `.git` in the working directory, zcode answers a `Read` with
+  `[BLOCKED] tool=Read cannot run: the workspace has no source files`, whatever
+  directories have been added. The docs say nothing about such a gate, and
+  whether a CLI short-circuits a pointless read is a design choice, so
+  `slash-add-dir-grants-access-to-another-directory` simply puts a file in the
+  working directory. Without it the scenario measured the gate rather than
+  `/add-dir`, which is a scenario bug and not a product finding.
+
 ### The ratchet
 
 `baseline.json` lists the ids zcode passes today; `--check-baseline` fails if
 any of them now fails. CI runs it **non-blocking** (the `parity-bench-tui` job
 in `.github/workflows/ci.yml`), for two reasons: the tier is new, and it is
 timing-sensitive in a way the scripted tier is not. Three consecutive local
-runs on x86_64 macOS were identical (19/25, baseline holds), which is the bar
-the job was added against; the Linux leg has not been measured locally and
-only CI on a PR can measure it.
+runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (54/66, the
+same twelve failures each time), which is the bar the tier is held to;
+`baseline.json` is the intersection of those three runs rather than the result
+of any single one, so a scenario that passes only sometimes never enters the
+ratchet. The Linux leg has not been measured locally and only CI on a PR can
+measure it.
 
 ---
 
@@ -397,6 +455,18 @@ only CI on a PR can measure it.
   lets the CLI's own repaint fill the new grid. Scenarios therefore assert
   that a resize is *survivable*, never what it looks like afterwards.
 - **`/help` content is not asserted.** See "Ground rules" above.
+- **Documented behaviour still uncovered.** Named here so the next round does
+  not have to rediscover it: `Ctrl+R` reverse history search (the classic and
+  fullscreen renderers answer it with completely different UIs, so a neutral
+  oracle needs thought); every `Option`/`Alt` binding (`Alt+B`, `Alt+F`,
+  `Alt+D`, `Option+T` for extended thinking, `Option+P` for the model picker),
+  which the docs say require configuring Option as Meta and whose effect — a
+  request field rather than text — the assertion vocabulary cannot read yet;
+  the `Tab` completer in any form; `Ctrl+S` prompt stashing; the
+  "Yes, and don't ask again" arm of a permission prompt, which the docs say
+  persists a rule to `.claude/settings.local.json` at the repository root and
+  which needs one more adapter answer sequence; and image paste, which has no
+  oracle without an image round trip.
 - **Timing, not events.** Several scenarios wait a fixed number of seconds
   because the thing they are waiting for has no observable event — "the turn
   is parked on a question" looks, from outside, exactly like "the turn is

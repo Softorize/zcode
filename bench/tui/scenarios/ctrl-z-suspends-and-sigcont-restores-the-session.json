@@ -1,0 +1,37 @@
+{
+  "id": "ctrl-z-suspends-and-sigcont-restores-the-session",
+  "title": "Ctrl-Z suspends the session and continuing it leaves a working prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: Ctrl+Z 'Suspend Claude Code. Unix only. Suspends the process to your shell; run fg to resume'. A suspended process has to hand the terminal back -- a CLI that suspends while still holding the line discipline in raw mode leaves the shell unusable, which is the classic version of this bug -- and on being continued it has to take it again. The harness sends SIGCONT in place of the shell's fg, which is the same signal fg delivers. The oracle is the readiness barrier after the resume: it waits for raw mode to come back and then types into the prompt, and the turn it submits afterwards has to reach the model.",
+
+  "timeout_sec": 260,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RESUMED-AFTER-STOP", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "key", "name": "ctrl-z"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 45},
+    {"op": "signal", "name": "SIGCONT"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 45},
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "Still here?"},
+    {"op": "expect", "value": "BENCHTUI-RESUMED-AFTER-STOP", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "suspending and continuing costs no turn of its own"},
+    {"type": "output_contains", "value": "BENCHTUI-RESUMED-AFTER-STOP",
+     "because": "the session is fully usable again after being continued"},
+    {"type": "process_running"},
+    {"type": "no_unknown_escapes", "max": 0}
+  ]
+}

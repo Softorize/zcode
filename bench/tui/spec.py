@@ -60,6 +60,8 @@ STEP_OPS = {
     "signal",      # send a signal to the process group
     "permission_allow",  # the adapter's affirmative answer to a permission prompt
     "permission_deny",   # the adapter's refusal
+    "rewind_restore_code",  # the adapter's "restore the code" answer to an open rewind menu
+    "directory_trust_allow",  # the adapter's "yes, add it" answer to a directory-trust question
     "await_exit",  # wait for the process to exit (fails if it does not)
     "snapshot",    # label the screen in the step log, for failure reports
 }
@@ -104,18 +106,27 @@ class SpecError(Exception):
 
 
 def expand(value, mapping):
-    """Expand ``{TOKEN}`` placeholders through any JSON structure."""
+    """Expand ``{TOKEN}`` placeholders through any JSON structure.
+
+    Object **keys** are expanded as well as values, exactly as the scripted
+    tier's ``bench/scenario.py`` does.  ``setup.files`` is keyed by path, so a
+    scenario that writes ``{COMMANDS_DIR}/x.md`` names the file in the key and
+    nowhere else; leaving keys alone silently created a directory literally
+    called ``{COMMANDS_DIR}`` under the work dir and the CLI never saw the
+    file -- a scenario that was testing nothing while appearing to fail on the
+    product.
+    """
     if isinstance(value, str):
         out = value
         for key, replacement in mapping.items():
             token = "{%s}" % key
             if token in out:
-                out = out.replace(token, replacement)
+                out = out.replace(token, str(replacement))
         return out
     if isinstance(value, list):
         return [expand(item, mapping) for item in value]
     if isinstance(value, dict):
-        return {key: expand(item, mapping) for key, item in value.items()}
+        return {expand(key, mapping): expand(item, mapping) for key, item in value.items()}
     return value
 
 

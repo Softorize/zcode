@@ -1,0 +1,30 @@
+{
+  "id": "slash-status-is-answered-locally",
+  "title": "/status shows the session's status locally and can be dismissed",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "/status is documented as opening 'the Settings interface on the Status tab, showing version, model, account, and connectivity'. Nothing on that tab is asserted: every row of it is each CLI's own labelling, and the one field a scenario could plant (the model id) is rendered as a display name by at least one of them. What is left, and what breaks in practice, is that the command is recognised and answered without a request and that the tab can be closed again.",
+
+  "timeout_sec": 180,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/status"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "a status report is answered locally"},
+    {"type": "request_no_marker", "value": "/status", "kind": "any"},
+    {"type": "output_contains", "value": "/status",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running"}
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "id": "sessionstart-hook-context-reaches-the-first-prompt",
+  "title": "A SessionStart hook's context is in the first request an interactive turn makes",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Documented: a SessionStart hook's additionalContext is 'wrapped in a system reminder and inserted at the start of the conversation, before the first prompt'. The scripted tier covers this for a headless run; the interactive arm is a different code path and a different failure -- a session whose hooks run only when a prompt is passed on the command line never fires SessionStart at all, and nothing headless can see that. The marker is the scenario's own, and the hook also writes its stdin to a file so the scenario can prove the event really fired rather than inferring it from the request.",
+
+  "timeout_sec": 240,
+
+  "setup": {
+    "git_init": true,
+    "hooks": {
+      "SessionStart": [
+        {"matcher": "*", "hooks": [{"type": "command", "command": "{WORKDIR}/sessionstart.sh"}]}
+      ]
+    },
+    "files": {
+      "sessionstart.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/sessionstart.json'\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"BENCHTUI-STARTCTX-39 is the on-call marker.\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-STARTCTX-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "What is the marker?"},
+    {"op": "expect", "value": "BENCHTUI-STARTCTX-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_contains", "path": "sessionstart.json", "value": "SessionStart",
+     "because": "the event really fired, with its own name in the payload"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "request_index": 0, "where": "any",
+     "value": "BENCHTUI-STARTCTX-39",
+     "because": "the hook's context is in the conversation before the first prompt"},
+    {"type": "process_running"}
+  ]
+}

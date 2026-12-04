@@ -1,0 +1,48 @@
+{
+  "id": "ctrl-b-backgrounds-a-running-bash-command",
+  "title": "Ctrl-B moves a running Bash command to the background and the prompt comes back",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Press Ctrl+B to move a regular Bash tool invocation to the background ... Claude Code can respond to new prompts while the command continues executing'. Both halves are asserted and the pair is the contract: the prompt is usable again (the readiness barrier passes) while the command is still running, and the command is still running (its file appears only after the sleep it was given). A CLI that ignores Ctrl-B fails the first because the prompt is still blocked; a CLI that kills the command instead of backgrounding it fails the second because the file never appears. The command is allowed by a user-scope rule so the turn does not park on a permission question, which is a different scenario's subject.",
+
+  "timeout_sec": 300,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryEnabled": false,
+      "permissions": {"allow": ["Bash"]}
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {"type": "assistant", "text": "Starting the slow command.",
+       "tool_use": [{"id": "toolu_bg_1", "name": "Bash",
+                     "input": {"command": "sleep 12; printf 'BENCHTUI-BG-FINISHED-71\\n' > benchtui-bg-done.txt",
+                               "description": "A slow command"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-BG-TURN-OVER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Run the slow command for me."},
+    {"op": "expect", "value": "sleep 12", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-b"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "sleep", "seconds": 16.0},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-bg-done.txt",
+     "because": "a backgrounded command keeps running to completion"},
+    {"type": "file_contains", "path": "benchtui-bg-done.txt", "value": "BENCHTUI-BG-FINISHED-71"},
+    {"type": "process_running",
+     "because": "the session carried on while the command ran"}
+  ]
+}

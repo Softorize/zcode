@@ -246,6 +246,21 @@ def _expect_gone(session, needle, timeout):
     return needle not in session.screen_text()
 
 
+def send_answer(session, sequence, gap=0.2):
+    """Send one of the adapter's answer sequences (see ``clis.py``).
+
+    An entry is either a key name from ``ptysession.KEYS`` or ``type:<text>``
+    for literal characters -- a numbered option list is answered with a digit
+    and a yes/no question with a letter, and neither is a named key.
+    """
+    for entry in sequence:
+        if entry.startswith("type:"):
+            session.send(entry[len("type:"):])
+        else:
+            session.send_key(entry)
+        session.pump(gap)
+
+
 def drive(session, scenario, cli_spec, deadline, step_log):
     for index, step in enumerate(scenario.steps):
         op = step["op"]
@@ -297,13 +312,15 @@ def drive(session, scenario, cli_spec, deadline, step_log):
         elif op == "signal":
             session.signal_group(getattr(signal, step["name"]))
         elif op == "permission_allow":
-            for name in cli_spec.permission_allow:
-                session.send_key(name)
-                session.pump(0.2)
+            send_answer(session, cli_spec.permission_allow)
         elif op == "permission_deny":
-            for name in cli_spec.permission_deny:
-                session.send_key(name)
-                session.pump(0.2)
+            send_answer(session, cli_spec.permission_deny)
+        elif op == "rewind_restore_code":
+            send_answer(session, cli_spec.rewind_restore_code,
+                        gap=float(step.get("gap", 0.6)))
+        elif op == "directory_trust_allow":
+            send_answer(session, cli_spec.directory_trust_allow,
+                        gap=float(step.get("gap", 0.4)))
         elif op == "await_exit":
             if not session.wait_exit(budget):
                 raise StepError(label, "the process exits",

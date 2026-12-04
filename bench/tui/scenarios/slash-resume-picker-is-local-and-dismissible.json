@@ -1,0 +1,41 @@
+{
+  "id": "slash-resume-picker-is-local-and-dismissible",
+  "title": "/resume opens a session picker locally and the session survives dismissing it",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/resume [session]' opens a picker over the saved sessions. An earlier interactive session runs first so there is something to list. Nothing about the picker's rows is asserted: a row is a session id, a timestamp and a summary one of the CLIs generated, none of which a scenario may name. What is asserted is the part that breaks -- a picker that costs a model request, or one that cannot be dismissed and wedges the session. Whether the picker actually resumes the chosen session is already covered on the wire by continue-resumes-the-previous-session. Nothing asserts that the literal '/resume' is absent from the request bodies: calibration showed the reference keeps the typed command line in the transcript it sends, which is a presentation choice rather than documented behaviour.",
+
+  "timeout_sec": 300,
+
+  "setup": {
+    "git_init": true,
+    "prior_session_prompt": "Remember BENCHTUI-RESUMABLE-94 for later, and say nothing else."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RESUMABLE-NOTED", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-PICKER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "/resume"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Still usable?"},
+    {"op": "expect", "value": "BENCHTUI-AFTER-PICKER", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "one turn in the earlier session, one after the picker: the picker itself costs nothing"},
+    {"type": "output_contains", "value": "/resume",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running",
+     "because": "dismissing the picker returns to a working prompt"}
+  ]
+}
