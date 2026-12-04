@@ -1193,8 +1193,13 @@ fn onHookNotice(notice: hook_notice.Notice) void {
     sink.appendNotice(notice);
 }
 
-/// Drop the published sink and stop the broadcast. The global goes first, the
-/// storage it pointed at is freed after.
+/// Drop the published sink and stop routing notices into it. The global goes
+/// first, the storage it pointed at is freed after.
+///
+/// This does not silence the channel: with no listener installed the emitter
+/// falls back to stderr, which is exactly what a note raised after this run's
+/// last stream line needs -- it has nowhere structured left to go, and
+/// dropping it would lose it.
 fn uninstallNoticeListener() void {
     hook_notice.instance.setListener(null);
     g_notice_sink = null;
@@ -1478,12 +1483,24 @@ fn runTurn(
     // before it reaches Claude. Can block the expansion." It fires only on a
     // command that actually resolved, so a prompt that merely starts with a
     // slash never reports an expansion that did not happen -- and it fires
-    // BEFORE the tool grant below, because `allowed-tools` is part of what the
-    // expansion buys and a blocked expansion must buy nothing.
+    // before anything arms the tool grant, because `allowed-tools` is part of
+    // what the expansion buys and a blocked expansion must buy nothing.
     var expansion_blocked: ?[]u8 = null;
     defer if (expansion_blocked) |r| allocator.free(r);
+    // The expansion whose frontmatter the grant comes from, once there is a
+    // turn to install it for. Resolving the expansion and ARMING the grant are
+    // separated because a SessionStart hook's `initialUserMessage` runs a turn
+    // of its own between the two, and that turn is not the one that invoked
+    // the command: "the tools Claude may use without asking during the turn
+    // that invoked the command". Installing here would have widened the grant
+    // to cover a turn whose content came from a hook -- so `zcode -p
+    // "/somecmd"` against a `.claude/commands/somecmd.md` declaring
+    // `allowed-tools: Bash(curl:*)` would auto-approve those tools for text
+    // the operator never wrote. It points into `expansion`, which outlives
+    // this whole function.
+    var grant_from: ?*const slash_expansion.Expansion = null;
     const effective_prompt: []const u8 = switch (expansion) {
-        .expanded => |e| blk: {
+        .expanded => |*e| blk: {
             const inv = slash_expansion.parse(prompt);
             const hook_outcome = runtime.fireUserPromptExpansionHook(
                 "slash_command",
@@ -1497,11 +1514,7 @@ fn runTurn(
                 break :blk prompt;
             }
             if (hook_outcome.reason) |r| allocator.free(r);
-            tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
-            if (e.disallowed_tools.len > 0) {
-                const view = skill_types.restrictionView(e.name, &.{}, e.disallowed_tools);
-                skill_mark = try runtime.setTurnSkillRestriction(&view);
-            }
+            grant_from = e;
             break :blk e.prompt;
         },
         else => prompt,
@@ -1528,12 +1541,33 @@ fn runTurn(
     // any request, which is the whole point of `decision: "block"`.
     const typed_prompt_is_empty = std.mem.trim(u8, effective_prompt, " \t\r\n").len == 0;
     var prompt_for_turn: []const u8 = effective_prompt;
+    // Whether the turn this function is about to run is the command's own
+    // body, which is the only turn the command's `allowed-tools` may cover.
+    var turn_runs_command_body = grant_from != null;
     if (hook_first_message) |msg| {
         if (typed_prompt_is_empty) {
             prompt_for_turn = msg;
+            // The single turn carries the HOOK's message, not the command's
+            // body (a command that expanded to nothing but frontmatter), so
+            // the command's grant has no turn to apply to.
+            turn_runs_command_body = false;
         } else if (expansion_blocked == null) {
+            // Deliberately OUTSIDE the grant below: this turn runs on the
+            // session's ordinary permission surface.
             var first_turn = try runtime.handlePromptDetailedWithReporter(msg, reporter);
             first_turn.deinit(allocator);
+        }
+    }
+
+    // Now the grant, for the turn that actually invoked the command. Both
+    // halves of the frontmatter pair are armed here, and both are handed back
+    // by the `defer`s above when this function returns.
+    if (turn_runs_command_body) {
+        const e = grant_from.?;
+        tools_grant = runtime.grantTurnAllowedTools(e.allowed_tools);
+        if (e.disallowed_tools.len > 0) {
+            const view = skill_types.restrictionView(e.name, &.{}, e.disallowed_tools);
+            skill_mark = try runtime.setTurnSkillRestriction(&view);
         }
     }
 
@@ -2276,6 +2310,13 @@ pub fn runOutput(
 
     // And a hook's `systemMessage`, for the same reason: the docs name the
     // output format, not a flag. See `installNoticeListener`.
+    //
+    // Only stream-json SUBSCRIBES, because only stream-json has a typed line
+    // to render the note as. `text` and `json` do not install anything and do
+    // not need to: an unsubscribed notice is not dropped, it goes to the
+    // emitter's stderr fallback, which is the only channel either of those
+    // formats has left (their stdout is the answer, and a `json` run's stdout
+    // is one JSON object a note cannot be wedged into).
     if (format == .stream_json) event_log.installNoticeListener();
     defer if (format == .stream_json) uninstallNoticeListener();
 
@@ -4757,8 +4798,10 @@ test "bench-r17: a hook's systemMessage becomes a system/info stream line" {
     try testing.expect(std.mem.indexOf(u8, line, "\"session_id\":\"sess-hn\"") != null);
 }
 
-test "bench-r17: a notice broadcast after the sink is gone is dropped" {
+test "bench-r17: a notice broadcast after the sink is gone never reaches it" {
     const alloc = testing.allocator;
+    // `resetForTest` also parks the emitter's unsubscribed fallback on
+    // `discard`, so this exercises the uninstall and not the stderr write.
     hook_notice.resetForTest();
     defer hook_notice.resetForTest();
     {
@@ -4767,8 +4810,8 @@ test "bench-r17: a notice broadcast after the sink is gone is dropped" {
         log.installNoticeListener();
         uninstallNoticeListener();
     }
-    // The log is gone; the global was cleared first, so this is a no-op
-    // rather than a write into freed storage.
+    // The log is gone; the global was cleared first, so this reaches the
+    // emitter's fallback rather than writing into freed storage.
     hook_notice.instance.emit(.{ .hook_event = "Stop", .message = "late" });
 }
 
@@ -5181,6 +5224,152 @@ test "LIVE cli-flags-15: --disable-slash-commands leaves a headless /name prompt
     defer alloc.free(verbatim);
     try testing.expect(std.mem.indexOf(u8, verbatim, "ZCODE-SLASHOFF-PROBE") == null);
     try testing.expect(std.mem.indexOf(u8, verbatim, "/probecmd") != null);
+}
+
+test "LIVE bench-r17: a SessionStart initialUserMessage turn runs outside the command's allowed-tools grant" {
+    // Regression (bench-r17 r2): the grant was installed while computing
+    // `effective_prompt`, and the hook's extra model turn ran afterwards -- so
+    // `zcode -p "/somecmd"` against a `.claude/commands/somecmd.md` declaring
+    // `allowed-tools: Bash(touch:*)` auto-approved those tools for a SECOND
+    // turn whose content came from a SessionStart hook. "The tools Claude may
+    // use without asking during the turn that invoked the command" names one
+    // turn, and that is not it.
+    const alloc = testing.allocator;
+
+    // Arm A: a SessionStart hook supplies the first turn, and THAT is the turn
+    // the model spends on a `touch`. It must be refused.
+    // Arm B: the control -- same command, same scripted tool call, no hook, so
+    // the tool call lands in the command's own turn and the grant applies.
+    const Outcome = struct {
+        /// Did the scripted `touch` actually run?
+        touched: bool,
+        /// Did the hook's message really become a turn of its own? Without
+        /// this the "no leak" assertion could pass for the wrong reason -- a
+        /// hook that never fired has no turn to leak the grant into.
+        hook_turn_ran: bool,
+    };
+    const Arm = struct {
+        fn run(
+            a: std.mem.Allocator,
+            with_hook: bool,
+            probe: []const u8,
+            answer: []const u8,
+            sid: []const u8,
+        ) !Outcome {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try test_helpers.tmpDirCwd(a, &tmp);
+            defer a.free(root);
+
+            // The command whose frontmatter does the granting.
+            try tmp.dir.createDirPath(rt.io, ".claude/commands");
+            try tmp.dir.writeFile(rt.io, .{
+                .sub_path = ".claude/commands/granting.md",
+                .data =
+                \\---
+                \\description: A command that pre-approves touch
+                \\allowed-tools: Bash(touch:*)
+                \\---
+                \\Do the thing.
+                ,
+            });
+
+            // Pin HOME into the tmp tree: no developer `~/.zcode` settings,
+            // and the hook (when there is one) is the only one configured.
+            try tmp.dir.createDirPath(rt.io, "home");
+            const home = try test_helpers.tmpDirPath(a, &tmp, "home");
+            defer a.free(home);
+            try env_mod.setOverride("HOME", home);
+            defer env_mod.clearOverrides();
+
+            if (with_hook) {
+                try tmp.dir.createDirPath(rt.io, "home/.zcode");
+                try tmp.dir.writeFile(rt.io, .{
+                    .sub_path = "home/.zcode/settings.json",
+                    .data =
+                    \\{"hooks":{"SessionStart":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"initialUserMessage\":\"HOOK_SUPPLIED_TURN\"}}'"}]}]}}
+                    ,
+                });
+            }
+
+            // One scripted tool call, then an answer. Whichever turn runs
+            // first gets the tool call; the later turn gets the clamped last
+            // response. Distinct `answer` text per arm keeps the mock's
+            // process-global response index from carrying between arms.
+            const script = try std.fmt.allocPrint(
+                a,
+                "[\"{{\\\"assistant\\\":\\\"touching\\\",\\\"tool_calls\\\":[{{\\\"name\\\":\\\"Bash\\\",\\\"args\\\":{{\\\"command\\\":\\\"touch {s}\\\"}}}}]}}\",\"{{\\\"assistant\\\":\\\"{s}\\\",\\\"tool_calls\\\":[]}}\"]",
+                .{ probe, answer },
+            );
+            defer a.free(script);
+            try env_mod.setOverride("ZCODE_MOCK_RESPONSES", script);
+
+            agent_runtime.hooks_test_override = true;
+            defer agent_runtime.hooks_test_override = false;
+            hook_notice.resetForTest();
+            defer hook_notice.resetForTest();
+
+            var h = try LiveHarness.init(a, root);
+            defer h.deinit();
+
+            var buf = std_io.StringBuilder.init(a);
+            defer buf.deinit();
+            const Sink = struct {
+                sb: *std_io.StringBuilder,
+                fn writeAll(self: @This(), bytes: []const u8) !void {
+                    try self.sb.appendSlice(bytes);
+                }
+            };
+            var rc = h.runContext();
+            rc.caps.session_id_override = sid;
+            _ = try runOutput(rc, .json, "/granting", Sink{ .sb = &buf });
+
+            // Did the `touch` run? The probe path is relative to the session
+            // cwd, which is the tmp root.
+            const probe_path = try std.fs.path.join(a, &.{ root, probe });
+            defer a.free(probe_path);
+            const touched = if (std.Io.Dir.cwd().access(rt.io, probe_path, .{})) |_| true else |_| false;
+
+            // The session's own `user` turns say which prompts really ran.
+            // Read back through the store, because the transcript is encrypted
+            // at rest.
+            var loaded = try h.store.load(sid);
+            defer loaded.deinit(a);
+            var hook_turn_ran = false;
+            for (loaded.history) |turn| {
+                if (turn.role != .user) continue;
+                if (std.mem.indexOf(u8, turn.content, "HOOK_SUPPLIED_TURN") != null) hook_turn_ran = true;
+            }
+            return .{ .touched = touched, .hook_turn_ran = hook_turn_ran };
+        }
+    };
+
+    // Control first: the grant genuinely pre-approves this tool call, so the
+    // assertion below is about WHICH turn it covers and not about a tool call
+    // that could never have run.
+    const no_hook = try Arm.run(
+        alloc,
+        false,
+        "zcode-grant-control.txt",
+        "ARM_B_DONE",
+        "33333333-3333-4333-8333-333333333333",
+    );
+    try testing.expect(no_hook.touched);
+    try testing.expect(!no_hook.hook_turn_ran);
+
+    // The regression: the same call, in the hook's turn, is not pre-approved.
+    const hooked = try Arm.run(
+        alloc,
+        true,
+        "zcode-grant-leak.txt",
+        "ARM_A_DONE",
+        "44444444-4444-4444-8444-444444444444",
+    );
+    // The hook's message really did become a turn, so there WAS a turn the
+    // grant could have leaked into...
+    try testing.expect(hooked.hook_turn_ran);
+    // ...and it did not.
+    try testing.expect(!hooked.touched);
 }
 
 test "LIVE: --output-format stream-json emits system:init first then result" {

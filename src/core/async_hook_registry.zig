@@ -381,8 +381,12 @@ pub const Registry = struct {
     /// Still bounded, two ways: any read that finds nothing within the slice
     /// ends the poll with "not done" (a child that is streaming steadily is
     /// read while it has bytes and left alone the moment it pauses), and the
-    /// buffer cannot grow past `max_stdout_bytes`, which is the runaway-output
-    /// cap `collect` force-stops on.
+    /// buffer stops growing at `max_stdout_bytes`, the runaway-output cap.
+    /// Hitting the cap also reports "done" -- the entry is then retired by
+    /// `collect`, whose drain returns `.overflow` on the already-over-cap
+    /// buffer without reading again and force-stops the child. "Done" here
+    /// therefore means "`collect` can finish with this entry now", not
+    /// "the child exited".
     ///
     /// Implementation note: to keep the registry simple and the acceptance
     /// tests deterministic, partial reads are buffered into `prefetched`.
@@ -403,8 +407,13 @@ pub const Registry = struct {
             // Keep what was read and look for the EOF behind it.
             p.prefetched.appendSlice(allocator, buf[0..n]) catch return true;
         }
-        // Past the runaway cap: `collect` force-stops the child rather than
-        // reading more, so report it as ready for that handling.
+        // Past the runaway cap: report it as ready, because the handling it
+        // needs is `collect`'s. The drain there sees a buffer already at the
+        // cap, stops with `.overflow` WITHOUT a single further read, and
+        // `collect` force-stops the child on that status -- so the entry is
+        // retired on this poll with whatever it had written, instead of being
+        // reported "not done" forever (which is what used to happen, one
+        // extra poll per 4096 bytes).
         return true;
     }
 };
@@ -489,13 +498,31 @@ fn drainStdout(allocator: std.mem.Allocator, p: *PendingAsyncHook) !DrainResult 
     if (p.child.stdout) |out_file| {
         var read_buf: [4096]u8 = undefined;
         while (true) {
+            // The runaway cap is checked BEFORE each read, not after, and it
+            // counts the bytes `childLikelyDone` prefetched. Checking it only
+            // after a successful read made it unreachable on the two paths
+            // that matter: the `error.Timeout => continue` branch below jumps
+            // back over a check at the bottom of the loop, so a hook that had
+            // already written its cap's worth and then went silent WITHOUT
+            // exiting -- which is exactly the state `childLikelyDone` reports
+            // "done" for -- span here until its whole `timeout_ns` was spent
+            // (600 s for a command hook, with the registry mutex held), and an
+            // entry with no budget at all fell into the unbounded read below
+            // with the cap already blown. `>=` because `childLikelyDone` stops
+            // prefetching at `>= max_stdout_bytes`, so an exact hit is over
+            // the cap too, not one byte short of it.
+            if (buf.items.len >= max_stdout_bytes) {
+                status = .overflow;
+                break;
+            }
             if (Registry.budgetRemainingNs(p)) |remaining| {
                 if (remaining == 0) {
                     status = .timed_out;
                     break;
                 }
                 const n = readStreamingTimeout(out_file, &read_buf, @min(remaining, probe_slice_ns)) catch |err| switch (err) {
-                    // Nothing yet; loop so the budget gets re-checked.
+                    // Nothing yet; loop so the budget and the cap get
+                    // re-checked.
                     error.Timeout => continue,
                     error.ReadFailed => break,
                 };
@@ -505,10 +532,6 @@ fn drainStdout(allocator: std.mem.Allocator, p: *PendingAsyncHook) !DrainResult 
                 const n = out_file.readStreaming(rt.io, &.{&read_buf}) catch break;
                 if (n == 0) break;
                 try buf.appendSlice(allocator, read_buf[0..n]);
-            }
-            if (buf.items.len > max_stdout_bytes) {
-                status = .overflow;
-                break;
             }
         }
         if (status == .eof) {
@@ -699,6 +722,80 @@ test "checkResponses does not block on a running but silent hook" {
     // Still running, so nothing is drained and the entry stays pending.
     try testing.expectEqual(@as(usize, 0), responses.len);
     try testing.expectEqual(@as(usize, 1), reg.count());
+}
+
+test "checkResponses does not block on a hook that ran away and then went silent" {
+    // Regression (bench-r17 r2): `childLikelyDone` reports "done" the moment
+    // `prefetched` reaches `max_stdout_bytes`, but `collect` sets `force` only
+    // from `budgetExhausted` -- so an over-cap entry went on to `drainStdout`
+    // anyway. There the read loop's `error.Timeout => continue` branch jumped
+    // straight back over the overflow check at the bottom, so a hook that had
+    // written its cap's worth of output and then went silent WITHOUT exiting
+    // span in that loop until its whole `timeout_ns` was spent. A command
+    // hook's default budget is `COMMAND_HOOK_TIMEOUT_MS` = 600_000, so the
+    // supposedly non-blocking round-boundary poll could hold the registry
+    // mutex -- and the agent -- for ten minutes.
+    //
+    // The child writes EXACTLY `max_stdout_bytes` and then sleeps: that is the
+    // state the bug needs, because it leaves nothing behind in the pipe for
+    // the drain's first read to find.
+    const alloc = testing.allocator;
+    var reg: Registry = .{};
+    defer reg.clear(alloc);
+
+    const json_line = "{\"hookSpecificOutput\":{\"additionalContext\":\"OVERCAP\"}}";
+    const pad = max_stdout_bytes - (json_line.len + 1);
+    const script = try std.fmt.allocPrint(
+        alloc,
+        "printf '%s\\n' '{s}'; head -c {d} /dev/zero | tr '\\0' x; sleep 600",
+        .{ json_line, pad },
+    );
+    defer alloc.free(script);
+
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    // A 20 s budget stands in for the 600 s default: long enough that burning
+    // it is unmistakable, short enough that a regression fails rather than
+    // hangs the suite.
+    _ = try reg.register(alloc, child, .post_tool_use, false, "runaway", 20 * std.time.ns_per_s, null);
+    child = undefined;
+
+    // Poll the way a turn does. Every INDIVIDUAL poll must come back promptly;
+    // the loop exists only because the child may still be mid-write when the
+    // first one runs.
+    var responses: []AsyncResponse = &.{};
+    const loop_started = clock.nowNanos();
+    var attempt: usize = 0;
+    while (attempt < 300) : (attempt += 1) {
+        const started = clock.nowNanos();
+        responses = try reg.checkResponses(alloc);
+        const poll_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+        try testing.expect(poll_ms < 5_000);
+        if (responses.len > 0) break;
+        alloc.free(responses);
+        responses = &.{};
+        clock.sleepNanos(10 * std.time.ns_per_ms);
+    }
+    defer freeResponses(alloc, responses);
+    const total_ms = @divTrunc(clock.nowNanos() - loop_started, std.time.ns_per_ms);
+
+    // The over-cap entry is dealt with, not left pending, and the budget was
+    // not burned to deal with it.
+    try testing.expectEqual(@as(usize, 1), responses.len);
+    try testing.expectEqual(@as(usize, 0), reg.count());
+    try testing.expect(total_ms < 15_000);
+    // Cut off at the cap, not timed out: the hook was stopped for writing too
+    // much, which is a distinct outcome from outliving its budget.
+    try testing.expect(!responses[0].timed_out);
+    try testing.expectEqual(@as(u8, 1), responses[0].exit_code);
+    // And the bytes it had already written are still parsed, so a runaway hook
+    // whose contract line came first is not silently discarded.
+    try testing.expect(responses[0].additional_context != null);
+    try testing.expectEqualStrings("OVERCAP", responses[0].additional_context.?);
 }
 
 test "asyncRewake hook exiting 2 surfaces rewake with its reason" {

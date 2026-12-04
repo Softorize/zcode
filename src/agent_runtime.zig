@@ -204,6 +204,22 @@ pub const ToolTrace = struct {
     executed: bool,
     duration_ms: i64,
     output: []u8,
+    /// What the tool itself produced, when that is NOT what `output` says.
+    ///
+    /// `output` is the model-facing text, and a PostToolUse hook's
+    /// `updatedToolOutput` is documented to rewrite exactly that: "Replaces
+    /// the tool's output with the provided value before it is sent to Claude."
+    /// The audit record must not move with it. The same page warns that "The
+    /// tool has already run by the time the hook fires ... Telemetry such as
+    /// OpenTelemetry tool spans and analytics events also captures the
+    /// original output before the hook runs" -- so a hook that can rewrite
+    /// the audited record of what a tool returned would be a hook that can
+    /// launder its own tool calls.
+    ///
+    /// Null means "nothing replaced the output", which is the ordinary case
+    /// and leaves every existing producer unchanged;
+    /// `agent_tools.auditOutputOf` resolves the two. Owned; freed by `deinit`.
+    audit_output: ?[]u8 = null,
     /// True when the tool RAN and reported its own failure, as distinct from
     /// a permission gate refusing it (`approval_state`) or the runtime never
     /// executing it (`executed`). An MCP server marking a result
@@ -245,6 +261,7 @@ pub const ToolTrace = struct {
         allocator.free(self.name);
         allocator.free(self.args);
         allocator.free(self.output);
+        if (self.audit_output) |a| allocator.free(a);
         if (self.call_id.len > 0) allocator.free(self.call_id);
     }
 };
@@ -9984,7 +10001,11 @@ pub const AgentRuntime = struct {
         // Claude. Appending it here turned a human-facing warning into model
         // context, so a hook could not warn an operator without also steering
         // the turn. It now reaches the operator through
-        // `core/hook_notice.zig`, which the stream-json writer subscribes to.
+        // `core/hook_notice.zig`: the stream-json writer subscribes and renders
+        // it as a `system`/`info` line, and every other front end -- the
+        // interactive REPL, `--output-format text`, `--output-format json` --
+        // gets the emitter's stderr fallback, so the field is delivered in all
+        // of them rather than in one.
         const reason: ?[]u8 = blk: {
             const r = result.stop_reason orelse (if (result.output.len > 0) result.output else null);
             if (r) |v| break :blk self.allocator.dupe(u8, v) catch null;
