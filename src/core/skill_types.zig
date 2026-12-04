@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
+const frontmatter_nested = @import("frontmatter_nested.zig");
 
 pub const SkillScope = enum { builtin, user, workspace, plugin, mcp };
 
@@ -375,10 +376,10 @@ pub fn parse(
             .disable_model_invocation = parseBool(getEither(fm, "disable-model-invocation", "disableModelInvocation"), false),
             .version = try allocator.dupe(u8, frontmatter.getValue(fm, "version") orelse ""),
             .aliases = try parseCommaList(allocator, frontmatter.getValue(fm, "aliases") orelse ""),
-            .hooks_json = try allocator.dupe(u8, jsonObjectFrom(fm, "hooks")),
+            .hooks_json = try jsonObjectAlloc(allocator, fm, "hooks"),
             .disallowed_tools = try parseCommaList(allocator, getEither(fm, "disallowed-tools", "disallowedTools") orelse ""),
             .argument_hint = try allocator.dupe(u8, getEither(fm, "argument-hint", "argumentHint") orelse ""),
-            .metadata_json = try allocator.dupe(u8, jsonObjectFrom(fm, "metadata")),
+            .metadata_json = try jsonObjectAlloc(allocator, fm, "metadata"),
         };
     }
 
@@ -481,11 +482,58 @@ fn parseContext(v: ?[]const u8) SkillContext {
 /// slice aliases into `fm`; the caller dupes it. Only the JSON-object form is
 /// supported (a constrained format in place of a YAML sub-parser); a non-`{`
 /// value degrades to "" rather than faulting.
+///
+/// This is the INLINE half only. The spelling the docs actually show for
+/// `hooks:` is an indented YAML block, which `frontmatter.getValue` stops
+/// short of -- go through `jsonObjectAlloc` to accept both.
 pub fn jsonObjectFrom(fm: []const u8, key: []const u8) []const u8 {
     const v = frontmatter.getValue(fm, key) orelse return "";
     const t = std.mem.trim(u8, v, " \t\r");
     if (t.len == 0 or t[0] != '{') return "";
     return t;
+}
+
+/// A frontmatter field that holds an object, as owned JSON text, in EITHER
+/// spelling: the inline `key: {...}` one `jsonObjectFrom` reads, or the
+/// indented YAML block the public docs show --
+///
+///     hooks:
+///       PreToolUse:
+///         - matcher: "Bash"
+///           hooks:
+///             - type: command
+///               command: ./hook.sh
+///
+/// which is the shape `frontmatter_nested.blockToJson` already converts for
+/// an agent file's `mcpServers:` and `experimental:`. Reading only the inline
+/// form meant a `hooks:` block written the documented way parsed to "", so
+/// `hooksSettingsJson` returned null and the hooks silently never ran.
+///
+/// Returns `""` (owned, empty) when the field is absent or does not convert to
+/// a JSON *object*: these fields are wrapped into a settings-shaped `{"hooks":
+/// <obj>}` and handed to the hook parser, so a block that came out as a scalar
+/// or a sequence is no more usable than a missing one. Fail-closed on purpose
+/// -- a half-read `hooks:` block names commands that get spawned. The caller
+/// owns the returned slice.
+pub fn jsonObjectAlloc(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) ![]u8 {
+    const inline_obj = jsonObjectFrom(fm, key);
+    if (inline_obj.len != 0) return allocator.dupe(u8, inline_obj);
+    return (try nestedJsonObject(allocator, fm, key)) orelse allocator.dupe(u8, "");
+}
+
+/// `key`'s indented block as JSON text, but only when it converts to an
+/// object. Null on a missing block, a conversion failure, or a non-object.
+fn nestedJsonObject(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) !?[]u8 {
+    const json = (frontmatter_nested.blockToJson(allocator, fm, key) catch null) orelse return null;
+    var keep = false;
+    defer if (!keep) allocator.free(json);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+
+    keep = true;
+    return json;
 }
 
 /// skills-11: wrap a skill's opaque `hooks_json` into a settings-shaped object
@@ -980,6 +1028,69 @@ test "skills-11: parse extracts a single-line JSON hooks block; absent yields em
         var spec = try parse(alloc, raw, "bad", .workspace, "/p");
         defer spec.deinit(alloc);
         try testing.expectEqualStrings("", spec.hooks_json);
+    }
+}
+
+test "a nested YAML hooks block is read, not only the inline-JSON spelling" {
+    const alloc = testing.allocator;
+    const hook_config = @import("hook_config.zig");
+
+    // This is the spelling the public docs show, and the only one an author
+    // writing YAML would reach for. It used to parse to "" -- `getValue`
+    // returns the empty remainder of the `hooks:` line -- so
+    // `hooksSettingsJson` returned null and the hooks silently never ran.
+    const raw =
+        \\---
+        \\name: guarded
+        \\description: d
+        \\hooks:
+        \\  PreToolUse:
+        \\    - matcher: "Bash"
+        \\      hooks:
+        \\        - type: command
+        \\          command: ./pre.sh
+        \\          timeout: 7
+        \\---
+        \\body
+        \\
+    ;
+    var spec = try parse(alloc, raw, "guarded", .workspace, "/p");
+    defer spec.deinit(alloc);
+    try testing.expect(spec.hooks_json.len > 0);
+
+    // ...and it reaches the hook engine in the same shape the inline form does.
+    const settings = (try hooksSettingsJson(alloc, &spec)).?;
+    defer alloc.free(settings);
+    var parsed = try hook_config.parse(alloc, settings);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.defs.len);
+    try testing.expectEqualStrings("Bash", parsed.defs[0].matcher);
+    try testing.expectEqualStrings("./pre.sh", parsed.defs[0].body);
+    try testing.expectEqual(@as(?u32, 7), parsed.defs[0].timeout_s);
+}
+
+test "jsonObjectAlloc: both spellings in, everything that is not an object out" {
+    const alloc = testing.allocator;
+
+    const cases = [_]struct { fm: []const u8, want_object: bool }{
+        // Inline JSON, unchanged from before.
+        .{ .fm = "hooks: {\"PreToolUse\":[]}\n", .want_object = true },
+        // An indented block.
+        .{ .fm = "hooks:\n  PreToolUse:\n    - matcher: \"*\"\n", .want_object = true },
+        // Absent.
+        .{ .fm = "name: x\n", .want_object = false },
+        // Present but a scalar: not an object, so nothing to wrap.
+        .{ .fm = "hooks: notjson\n", .want_object = false },
+        // A block that converts to a SEQUENCE, not a mapping. Fail-closed:
+        // these entries name commands to spawn, so a shape the hook parser
+        // cannot read is treated as "no hooks", never half-read.
+        .{ .fm = "hooks:\n  - PreToolUse\n  - PostToolUse\n", .want_object = false },
+    };
+    for (cases) |c| {
+        const got = try jsonObjectAlloc(alloc, c.fm, "hooks");
+        defer alloc.free(got);
+        try testing.expectEqual(c.want_object, got.len > 0);
+        if (c.want_object) try testing.expect(got[0] == '{');
     }
 }
 
