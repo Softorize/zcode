@@ -653,6 +653,12 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         // same reason `.aborted` is: a `--print` caller that reads exit 0 and
         // the final text would be handed raw tool-call markup as its result.
         .output_contract_violation => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The loop stopped itself because the turn was going nowhere. No
+        // answer was produced, so this is an error for exactly the reason
+        // `.aborted` and `.output_contract_violation` are: a `--print`
+        // caller that reads exit 0 would treat the repeated text as the
+        // result of work that never finished.
+        .no_progress => .{ .subtype = .error_during_execution, .stop_reason = "error" },
     };
 }
 
@@ -1603,6 +1609,57 @@ fn maybeEmitAuthStatus(allocator: std.mem.Allocator, enabled: bool, session_id: 
     try writer.writeAll(line);
 }
 
+/// The documented env gate for `session_state_changed` messages:
+/// "`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS` | Set to `1` to add
+/// `session_state_changed` messages, which carry the session's state, to the
+/// message stream. Requires either the Agent SDK or `--print`,
+/// `--output-format stream-json`, and `--verbose`."
+pub const SESSION_STATE_EVENTS_ENV = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS";
+
+/// Is the session-state stream enabled for this run?
+///
+/// The format half of the documented gate is checked here together with the
+/// variable, rather than at each call site, so the two halves cannot drift:
+/// the messages belong to the stream-json wire and nothing else. `--verbose`
+/// is not re-checked because `output.validateVerboseGate` already refuses a
+/// `--print --output-format stream-json` run without it before any of this
+/// runs -- re-testing it here would be a second copy of a rule that is
+/// already a hard startup error.
+fn sessionStateEventsEnabled(format: output.OutputFormat) bool {
+    return format == .stream_json and env_mod.isEnvTruthy(SESSION_STATE_EVENTS_ENV);
+}
+
+/// Write one `system`/`session_state_changed` line, if the run asked for them.
+///
+/// A no-op when the variable is unset, which is the default -- so a host that
+/// does not parse the message never sees it, and one that does gets the
+/// current state rather than a transition ("Claude Code can report the same
+/// state more than once, so read a message as the session's current state").
+///
+/// Scope limit, stated rather than left to be discovered: the two states
+/// zcode reports are `running` and `idle`, the pair that answers the question
+/// the message exists for ("still working" vs "waiting for you"). The third
+/// documented value, `requires_action`, belongs to a session blocked on an
+/// answer it sent the host -- `structured_io.RelayApprover`'s `can_use_tool`
+/// round trip -- and is not emitted yet. `output.SessionState` carries the
+/// value so the wire format is complete, but nothing here fabricates one:
+/// a host polling for `requires_action` sees no message rather than a wrong
+/// one.
+fn maybeEmitSessionState(
+    allocator: std.mem.Allocator,
+    enabled: bool,
+    state: output.SessionState,
+    session_id: []const u8,
+    writer: anytype,
+) !void {
+    if (!enabled) return;
+    const line_uuid = try uuid_mod.allocV4(allocator);
+    defer allocator.free(line_uuid);
+    const line = try output.serializeSessionStateChanged(allocator, state, session_id, line_uuid);
+    defer allocator.free(line);
+    try writer.writeAll(line);
+}
+
 /// Scratch storage for everything `buildInitInfo` gathers from live registries
 /// (MCP servers, plugins, tool names, a fresh uuid). The returned `InitInfo`
 /// borrows from these buffers, so they must outlive it; `deinit` frees
@@ -2145,6 +2202,19 @@ pub fn runOutput(
             // flag is off, which is the default).
             try maybeEmitAuthStatus(allocator, rc.caps.enable_auth_status, result.session_id, writer);
 
+            // CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: the session is working
+            // from here until the result line below, so `running` goes out
+            // with the opening frames and `idle` after the result.
+            //
+            // The run's turn has in fact already executed by the time any of
+            // these lines are written -- the same batch-then-serialize scope
+            // limit this module's doc comment states for the `tool_use` /
+            // `tool_result` interleaving. The states are still the real ones
+            // in the real order: this run did work and then went idle, and
+            // nothing is reported that did not happen.
+            const state_events = sessionStateEventsEnabled(format);
+            try maybeEmitSessionState(allocator, state_events, .running, result.session_id, writer);
+
             // cli-headless-07: the turn's real `stream_event` deltas and
             // `hook_event` system lines, in the order they occurred, now that
             // the session id they carry is known.
@@ -2232,6 +2302,14 @@ pub fn runOutput(
                 defer allocator.free(suggestion_line);
                 try writer.writeAll(suggestion_line);
             }
+
+            // The turn is over and nothing more will be asked of the model,
+            // so the session is waiting for a next prompt. Written AFTER the
+            // result line, which is the order the documented "a turn's `idle`
+            // message and its `result` message can arrive in either order"
+            // sentence permits and the one a host reading the stream
+            // sequentially finds least surprising.
+            try maybeEmitSessionState(allocator, state_events, .idle, result.session_id, writer);
         },
     }
     return result.subtype;
@@ -2680,6 +2758,15 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 try maybeEmitAuthStatus(allocator, self.rc.caps.enable_auth_status, runtime.session_id, self);
             }
 
+            // CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: a streaming-input
+            // session reports `running` at the head of EVERY turn and `idle`
+            // once that turn's result is out, because the session outlives
+            // the turn -- which is the case the message exists for, and the
+            // one where a host otherwise cannot tell "still working" from
+            // "waiting for you".
+            const state_events = sessionStateEventsEnabled(self.out_format);
+            try maybeEmitSessionState(allocator, state_events, .running, runtime.session_id, self);
+
             // headless-sdk-11 (`rewind_files`): remember where THIS turn's
             // own user message lands in history, keyed by the uuid the host
             // supplied on it (if any) -- see `known_user_messages`'s doc
@@ -2836,6 +2923,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // own `.claude/skills`, or wrote a new skill file) after the
             // result line, per the reference's own fire-and-forget push.
             self.maybeEmitCommandsChanged(runtime.cwd, result.session_id);
+
+            // This turn is done and the session is back to waiting for the
+            // host's next message. See the `running` emission above.
+            try maybeEmitSessionState(allocator, state_events, .idle, result.session_id, self);
         }
 
         /// Run one turn on the persistent runtime and map it to an SDK result.
@@ -4252,6 +4343,110 @@ test "cli-headless-07: LIVE --include-partial-messages emits real stream_event d
     defer plain.deinit();
     _ = try runOutput(h.runContext(), .stream_json, "hello", Sink{ .sb = &plain });
     try testing.expect(std.mem.indexOf(u8, plain.items(), "\"type\":\"stream_event\"") == null);
+}
+
+test "bench-r15: CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS adds running and idle to the stream" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    env_mod.setOverride("ZCODE_MOCK_RESPONSE", "state events checked") catch unreachable;
+    env_mod.setOverride(SESSION_STATE_EVENTS_ENV, "1") catch unreachable;
+    defer env_mod.clearOverrides();
+
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    _ = try runOutput(h.runContext(), .stream_json, "hello", Sink{ .sb = &buf });
+
+    // Every line still parses as JSON, and the two states a finished headless
+    // turn goes through are both present with the documented keys.
+    var seen_running: usize = 0;
+    var seen_idle: usize = 0;
+    var results: usize = 0;
+    var session_id: []const u8 = "";
+    defer if (session_id.len > 0) alloc.free(session_id);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, buf.items(), "\n"), '\n');
+    while (lines.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (obj.get("type")) |t| {
+            if (std.mem.eql(u8, t.string, "result")) results += 1;
+        }
+        const subtype = obj.get("subtype") orelse continue;
+        if (!std.mem.eql(u8, subtype.string, "session_state_changed")) continue;
+        try testing.expectEqualStrings("system", obj.get("type").?.string);
+        try testing.expect(obj.get("uuid").?.string.len > 0);
+        const sid = obj.get("session_id").?.string;
+        try testing.expect(sid.len > 0);
+        // Both states belong to the SAME session, which is what makes the
+        // pair readable as one turn rather than two unrelated events.
+        if (session_id.len == 0) {
+            session_id = try alloc.dupe(u8, sid);
+        } else {
+            try testing.expectEqualStrings(session_id, sid);
+        }
+        const state = obj.get("state").?.string;
+        if (std.mem.eql(u8, state, "running")) seen_running += 1;
+        if (std.mem.eql(u8, state, "idle")) seen_idle += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seen_running);
+    try testing.expectEqual(@as(usize, 1), seen_idle);
+    // The sibling assertion: adding the messages does not disturb the result
+    // line the stream already carried.
+    try testing.expectEqual(@as(usize, 1), results);
+
+    // Unset, the same run emits none of them -- the variable is the gate.
+    env_mod.clearOverrides();
+    env_mod.setOverride("ZCODE_MOCK_RESPONSE", "state events checked") catch unreachable;
+    var plain = std_io.StringBuilder.init(alloc);
+    defer plain.deinit();
+    _ = try runOutput(h.runContext(), .stream_json, "hello", Sink{ .sb = &plain });
+    try testing.expect(std.mem.indexOf(u8, plain.items(), "session_state_changed") == null);
+}
+
+test "bench-r15: session-state events belong to the stream-json wire only" {
+    defer env_mod.clearOverrides();
+    env_mod.setOverride(SESSION_STATE_EVENTS_ENV, "1") catch unreachable;
+    try testing.expect(sessionStateEventsEnabled(.stream_json));
+    // `json` is one object for the run, and `text` has no message stream at
+    // all: neither has a place to put the message.
+    try testing.expect(!sessionStateEventsEnabled(.json));
+    try testing.expect(!sessionStateEventsEnabled(.text));
+
+    env_mod.clearOverrides();
+    try testing.expect(!sessionStateEventsEnabled(.stream_json));
+    env_mod.setOverride(SESSION_STATE_EVENTS_ENV, "0") catch unreachable;
+    try testing.expect(!sessionStateEventsEnabled(.stream_json));
+}
+
+test "bench-r15: a turn the loop gave up on is not reported as a success" {
+    // `.no_progress` is the loop abandoning the turn mid-task. Before it
+    // existed that break set `.completed`, so the run reported
+    // subtype:"success", is_error:false and exit 0 over an unfinished task.
+    const mapped = mapTerminalReason(.no_progress);
+    try testing.expectEqual(output.ResultSubtype.error_during_execution, mapped.subtype);
+    try testing.expect(mapped.subtype.isError());
+
+    // `.completed` is still the ONLY reason that maps to success, so no
+    // future give-up reason can slip through as one.
+    inline for (@typeInfo(agent_runtime.TerminalReason).@"enum".field_names, 0..) |name, idx| {
+        const reason: agent_runtime.TerminalReason = @fromBackingInt(@intCast(idx));
+        const is_success = mapTerminalReason(reason).subtype == .success;
+        try testing.expectEqual(std.mem.eql(u8, name, "completed"), is_success);
+    }
 }
 
 test "cli-headless-07: the hook-event channel serializes a real observation" {

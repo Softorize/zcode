@@ -117,6 +117,9 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_DISABLE_WEB_FETCH", .category = .zcode_config, .description = "Truthy: remove the WebFetch tool from the advertised tool set (WebSearch stays available)", .sensitive = false },
     .{ .name = "CLAUDE_CODE_ENABLE_TASKS", .category = .zcode_config, .description = "Which task-tracking tools the session gets: default is TaskCreate/TaskUpdate/TaskGet/TaskList; set to a falsy value (0/false/no/off) for the legacy TodoWrite instead", .sensitive = false },
     .{ .name = "CLAUDE_CODE_GLOB_NO_IGNORE", .category = .zcode_config, .description = "Set to a falsy value (0/false/no/off) to make the Glob tool respect .gitignore patterns; by default Glob returns all matching files including gitignored ones", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_TMPDIR", .category = .zcode_config, .description = "Override the temp root zcode's own temp files use; the private directory `claude-<uid>` is created under it at startup and the session refuses to start when that directory is unsafe or cannot be created", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS", .category = .zcode_config, .description = "Set to 1 so a --output-format stream-json run also writes an error_during_execution result naming why it refused to start (startup_failure_reason, zeroed totals, the message in errors)", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", .category = .zcode_config, .description = "Set to 1 to add system/session_state_changed messages to the stream so a host can tell 'still working' from 'waiting for you'; zcode reports the running and idle states (not requires_action). Requires --print with --output-format stream-json and --verbose", .sensitive = false },
     .{ .name = "USE_API_CLEAR_TOOL_RESULTS", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of read-tool results (clear_tool_uses); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "USE_API_CLEAR_TOOL_USES", .category = .zcode_config, .description = "Truthy: opt in to native Anthropic context-management clearing of tool uses (excluding write tools); requires the matching anthropic-beta token", .sensitive = false },
     .{ .name = "API_MAX_INPUT_TOKENS", .category = .zcode_config, .description = "Trigger threshold (input tokens) for native API context-management clearing; default 180000", .sensitive = false },
@@ -358,6 +361,9 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "ZCODE_ANTHROPIC_BETA",
         "ANTHROPIC_BETAS",
         "CLAUDE_CODE_GLOB_NO_IGNORE",
+        "CLAUDE_CODE_TMPDIR",
+        "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+        "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",
     };
 
     for (expected) |name| {

@@ -401,6 +401,11 @@ pub const SettingsReadError = error{
     SettingsFileTooLarge,
     /// Present and readable but not valid JSON.
     SettingsJsonInvalid,
+    /// Present but not a regular file: a character/block device, a FIFO or a
+    /// socket. Separate from `SettingsFileUnreadable` because the two have
+    /// different remedies and because this one is the dangerous case -- see
+    /// the regular-file check in `readSettingsFileStrict`.
+    SettingsFileNotRegular,
 };
 
 /// Shared bounded-JSON-file reader used by every disk-backed source, in its
@@ -415,6 +420,41 @@ pub const SettingsReadError = error{
 /// and `ensurePolicySourceReadable`); user/project/local keep loading through
 /// the lenient wrapper below, which warns instead of failing the session.
 fn readSettingsFileStrict(allocator: std.mem.Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
+    // A settings path must name a REGULAR file before anything reads it.
+    //
+    // Documented (errors, "Settings file exceeds the 2MiB limit"): "Claude
+    // Code rejects a `--settings` path that isn't a regular file the same
+    // way: a device, FIFO, or socket reports `Error: Cannot use settings file
+    // (Not a regular file (device, FIFO, or socket))` followed by the path,
+    // and a directory reports an `EISDIR` reason." The same section records
+    // why the check exists: "Before v2.1.214, Claude Code read the file with
+    // no size check, and a multi-gigabyte file or a device file such as
+    // `/dev/zero` grew memory without bound."
+    //
+    // The size cap alone does not cover this, and that is the whole point. A
+    // character device stats as size 0, so `readFileAlloc(.limited(N))`
+    // returns NO bytes and never trips the cap -- after which the
+    // whitespace-only branch below substitutes `{}` and the session starts
+    // with an empty, permissive settings object, exactly as though the
+    // operator had passed nothing. `--settings /dev/zero` must fail closed
+    // (it is an operator-supplied path that could not be honoured), never
+    // degrade to a silent `{}`. A FIFO is the same failure with the opposite
+    // symptom: it stats as size 0 and then blocks forever, hanging a CI job.
+    //
+    // `statFile` follows symlinks, so a symlink to a real settings file keeps
+    // working; it is what the link points AT that has to be regular.
+    const st = std.Io.Dir.cwd().statFile(rt.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.BadPathName, error.NameTooLong => return null,
+        else => return SettingsReadError.SettingsFileUnreadable,
+    };
+    switch (st.kind) {
+        .file => {},
+        // A directory is its own documented reason (`EISDIR`), and it is the
+        // one non-regular kind that is a plain mistake rather than a hazard.
+        .directory => return SettingsReadError.SettingsFileUnreadable,
+        else => return SettingsReadError.SettingsFileNotRegular,
+    }
+
     const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(MAX_SETTINGS_BYTES)) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.StreamTooLong => return SettingsReadError.SettingsFileTooLarge,
@@ -457,6 +497,9 @@ pub fn readErrorReason(err: anyerror) []const u8 {
         SettingsReadError.SettingsFileTooLarge => "larger than the 256 KiB settings cap",
         SettingsReadError.SettingsJsonInvalid => "not valid JSON",
         SettingsReadError.SettingsFileUnreadable => "present but unreadable",
+        // The documented parenthetical, verbatim, so the operator can match
+        // the line against the errors page.
+        SettingsReadError.SettingsFileNotRegular => "Not a regular file (device, FIFO, or socket)",
         else => "unusable",
     };
 }
@@ -553,6 +596,65 @@ pub fn ensurePolicySourceReadable(allocator: std.mem.Allocator) !void {
         std_io.stderrWriter().print(
             "error: managed settings error: {s} is {s}. Managed files fail closed; fix or remove the file.\n",
             .{ p, readErrorReason(err) },
+        ) catch {};
+        return err;
+    } orelse return;
+    parsed.deinit();
+}
+
+/// Fail-closed startup gate for the OTHER authoritative settings source: the
+/// `--settings` value the operator typed on the command line.
+///
+/// `readSourceIgnoringSelection` has always been able to PRODUCE a
+/// `SettingsReadError` for this scope -- it routes a non-inline value through
+/// `readSettingsFileStrict` and inline JSON through a strict parse -- but
+/// nothing ever turned that error into an exit code, because
+/// `ensurePolicySourceReadable` had no sibling for the `flag` scope. Every
+/// consumer reaches the flag level through `sourceOrder()`, and each of them
+/// handles a read failure by carrying on with the other four levels, so an
+/// unusable `--settings` meant a session that started fully permissive with
+/// nothing on screen and exit 0 -- the same failure mode the policy gate was
+/// added to stop, one level down the precedence stack.
+///
+/// It is a refusal rather than a warning for the reason the strict read
+/// exists: `--settings` is level 2 of the documented precedence stack and it
+/// is something a human or a launcher typed FOR THIS RUN. A path that cannot
+/// be honoured is a wrong instruction, not missing configuration, and the
+/// documented behaviour is to exit ("`claude` exits with code 1 at startup
+/// instead of loading it").
+///
+/// Prints the path and the reason before returning the error, so the caller
+/// only has to choose an exit code.
+pub fn ensureFlagSourceReadable(allocator: std.mem.Allocator, flag_path: ?[]const u8) !void {
+    const value = effectiveFlagValue(flag_path) orelse return;
+
+    if (looksLikeInlineJson(value)) {
+        var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std_io.stderrWriter().writeAll(
+                    "Error: Invalid JSON provided to --settings\n" ++
+                        "  - Pass a JSON object, or a path to a regular settings.json file.\n",
+                ) catch {};
+                return SettingsReadError.SettingsJsonInvalid;
+            },
+        };
+        parsed.deinit();
+        return;
+    }
+
+    // A path that does not exist is NOT one of the documented refusals:
+    // `readSettingsFileStrict`'s contract is that a missing file reads as
+    // "nothing configured there" and only a file that is PRESENT and unusable
+    // is an error. Refusing a missing path would be a reading the docs never
+    // state, and would break the common launcher pattern of naming a settings
+    // path that has not been created yet -- so the `orelse return` below is
+    // deliberate, not an oversight.
+    var parsed = readSettingsFileStrict(allocator, value) catch |err| {
+        std_io.stderrWriter().print(
+            "Error: Cannot use settings file ({s}): {s}\n" ++
+                "  - Point --settings at a regular JSON settings file, or pass the JSON inline.\n",
+            .{ readErrorReason(err), value },
         ) catch {};
         return err;
     } orelse return;
@@ -1121,6 +1223,81 @@ test "an oversize managed-settings.json is an error, not an empty policy tier" {
     try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
 
     try testing.expectError(SettingsReadError.SettingsFileTooLarge, ensurePolicySourceReadable(alloc));
+}
+
+test "bench-r15 settings flag: a device file is refused rather than read as an empty object" {
+    const alloc = testing.allocator;
+    defer env_mod.clearOverrides();
+
+    // /dev/null is a character device on both platforms this suite runs on,
+    // and (unlike /dev/zero) it cannot hang a test if the check regresses --
+    // the kind check is what is under test, not the read.
+    const dev = "/dev/null";
+    const st = std.Io.Dir.cwd().statFile(rt.io, dev, .{}) catch return error.SkipZigTest;
+    if (st.kind == .file) return error.SkipZigTest;
+
+    // The bug this pins: a character device stats as size 0, so the bounded
+    // read returned no bytes, the whitespace-only branch substituted "{}",
+    // and the operator's level-2 settings silently became an empty object.
+    try testing.expectError(
+        SettingsReadError.SettingsFileNotRegular,
+        readSourceIgnoringSelection(alloc, "/nonexistent-cwd", .flag, dev),
+    );
+    try testing.expectError(
+        SettingsReadError.SettingsFileNotRegular,
+        ensureFlagSourceReadable(alloc, dev),
+    );
+    try testing.expectEqualStrings(
+        "Not a regular file (device, FIFO, or socket)",
+        readErrorReason(SettingsReadError.SettingsFileNotRegular),
+    );
+}
+
+test "bench-r15 settings flag: the startup gate accepts a real file and inline JSON" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env_mod.clearOverrides();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ok.json", .data = "{\"model\":\"m\"}\n" });
+    const ok_path = try test_helpers.tmpDirPath(alloc, &tmp, "ok.json");
+    defer alloc.free(ok_path);
+
+    try ensureFlagSourceReadable(alloc, ok_path);
+    try ensureFlagSourceReadable(alloc, "{\"model\":\"m\"}");
+    // A missing path stays non-fatal: only a file that is PRESENT and
+    // unusable is a refusal.
+    try ensureFlagSourceReadable(alloc, "/definitely/not/here/settings.json");
+    // No --settings at all is the overwhelmingly common case.
+    try ensureFlagSourceReadable(alloc, null);
+}
+
+test "bench-r15 settings flag: the startup gate refuses invalid JSON and a directory" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env_mod.clearOverrides();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "bad.json", .data = "{not json" });
+    const bad_path = try test_helpers.tmpDirPath(alloc, &tmp, "bad.json");
+    defer alloc.free(bad_path);
+    try testing.expectError(
+        SettingsReadError.SettingsJsonInvalid,
+        ensureFlagSourceReadable(alloc, bad_path),
+    );
+    try testing.expectError(
+        SettingsReadError.SettingsJsonInvalid,
+        ensureFlagSourceReadable(alloc, "{\"model\":"),
+    );
+
+    // A directory keeps its own documented reason (`EISDIR`) rather than
+    // being lumped in with the device/FIFO/socket kinds.
+    const dir_path = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(dir_path);
+    try testing.expectError(
+        SettingsReadError.SettingsFileUnreadable,
+        ensureFlagSourceReadable(alloc, dir_path),
+    );
 }
 
 test "a malformed project settings.json still loads leniently" {
