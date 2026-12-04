@@ -457,11 +457,18 @@ test "temp_dir ensureUsable refuses a symlink planted at the private dir path" {
     const target = try std.fs.path.join(alloc, &.{ tmp_cwd, "victim" });
     defer alloc.free(target);
     try std.Io.Dir.cwd().createDirPath(rt.io, target);
-    {
-        var victim = try std.Io.Dir.cwd().openDir(rt.io, target, .{});
-        defer victim.close(rt.io);
-        try victim.setPermissions(rt.io, std.Io.Dir.Permissions.fromMode(0o700));
-    }
+    // `setFilePermissions` (fchmodat by path), NOT `openDir` +
+    // `setPermissions`: on Linux `openDir` with `iterate: false` sets `O_PATH`,
+    // and `fchmod` on an `O_PATH` descriptor returns EBADF, which Zig 0.17's
+    // `Threaded.setPermissionsPosix` treats as a programmer bug and panics on.
+    // macOS has no `O_PATH`, so the fd form passes there and fails only on
+    // Linux. fchmodat also ignores the umask, which `createDir*` does not.
+    try std.Io.Dir.cwd().setFilePermissions(
+        rt.io,
+        target,
+        std.Io.File.Permissions.fromMode(0o700),
+        .{},
+    );
 
     const dir_path = try privateDirPath(alloc);
     defer alloc.free(dir_path);
@@ -524,11 +531,14 @@ test "temp_dir ensureUsable refuses a pre-created private dir other users can re
     const dir_path = try privateDirPath(alloc);
     defer alloc.free(dir_path);
     try std.Io.Dir.cwd().createDirPath(rt.io, dir_path);
-    {
-        var loose = try std.Io.Dir.cwd().openDir(rt.io, dir_path, .{});
-        defer loose.close(rt.io);
-        try loose.setPermissions(rt.io, std.Io.Dir.Permissions.fromMode(0o755));
-    }
+    // fchmodat by path for the reason spelled out in the symlink test above:
+    // the `openDir` + `fchmod` form panics on Linux against an `O_PATH` fd.
+    try std.Io.Dir.cwd().setFilePermissions(
+        rt.io,
+        dir_path,
+        std.Io.File.Permissions.fromMode(0o755),
+        .{},
+    );
 
     var refusal = (try ensureUsable(alloc)) orelse return error.TestExpectedRefusal;
     defer refusal.deinit(alloc);
