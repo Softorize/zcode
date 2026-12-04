@@ -38,6 +38,7 @@ const hook_config_mod = @import("core/hook_config.zig");
 const output_styles = @import("core/output_styles.zig");
 const todos_mod = @import("core/todos.zig");
 const compaction_mod = @import("core/compaction.zig");
+const autocompact_threshold = @import("core/autocompact_threshold.zig");
 const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
@@ -517,6 +518,22 @@ pub const TokenStatus = struct {
     /// beside it. Labels which response the `last_*` snapshot belongs to --
     /// see `ResponseUsage.response_index`.
     responses: usize = 0,
+
+    /// Tokens the LAST request actually occupied in the context window: the
+    /// provider's billable `input_tokens` plus the prompt-cache prefix it
+    /// reports beside it.
+    ///
+    /// Every context-OCCUPANCY question must use this rather than
+    /// `last_input_tokens` alone. Anthropic reports a cache hit outside
+    /// `input_tokens`, and zcode's cache breakpoint keeps the history and the
+    /// tool schemas inside the cached prefix, so the billable tail stays at a
+    /// few hundred tokens however large the conversation grows -- a window
+    /// test against it would never fire. Pricing is the other way round: it
+    /// wants the billable part alone, with the cache counters billed at their
+    /// own rates, so both are kept rather than summed at record time.
+    pub fn contextOccupiedTokens(self: TokenStatus) usize {
+        return self.last_input_tokens + self.last_cache_read_tokens + self.last_cache_creation_tokens;
+    }
 };
 
 pub const ApprovalPromptFn = *const fn (ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse;
@@ -1497,6 +1514,30 @@ pub const AgentRuntime = struct {
     /// MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES. Default 0 so both constructors get
     /// it for free without listing it in their init literals.
     compaction_consecutive_failures: u8 = 0,
+
+    /// Between-responses state of the reported-usage auto-compaction trigger:
+    /// the one-decision-per-response latch AND the runaway breaker that keeps a
+    /// session whose reported occupancy never comes back under the window from
+    /// re-compacting (two hook fires, a summarizer model call and the whole
+    /// prompt-cache prefix) on every single response for the rest of its life.
+    /// Both live in `autocompact_threshold.AutoCompactLatch`, whose doc comment
+    /// explains why the threshold comparison alone is not enough.
+    auto_compact_latch: autocompact_threshold.AutoCompactLatch = .{},
+
+    /// Did the last `forceCompactionWithInstructions` call actually compact?
+    ///
+    /// False when a PreCompact hook vetoed it (exit 2 / `decision: "block"`),
+    /// which returns before the summarizer and leaves the history exactly as
+    /// it was, and false when the compaction itself reported that it rewrote
+    /// nothing. It is therefore set from what `agent_history.forceCompaction`
+    /// returns, AFTER that call -- setting it before would make it mean only
+    /// "no veto", which is not what either consumer reads it for.
+    ///
+    /// The agent loop needs the distinction: a real compaction invalidates the
+    /// opening user packet the turn's [HISTORY] was rendered from and must
+    /// force a wire rebuild, while a vetoed or no-op one has nothing to rebuild
+    /// and should keep the conversation's prompt-cache prefix intact.
+    last_forced_compaction_applied: bool = false,
 
     /// Phase 8 (compaction-17): one-turn suppression of the near-capacity
     /// compact warning. Set true right after a successful `forceCompaction`;
@@ -3539,6 +3580,36 @@ pub const AgentRuntime = struct {
                     }
                 }
                 const prompt_mode: types.PromptMode = @fromBackingInt(@intCast(@backingInt(effective_mode)));
+                // The documented auto-compaction trigger: "Auto-compact when
+                // the conversation reaches the auto-compact window." Evaluated
+                // HERE, at the top of a request build, because that is where
+                // the reference compacts -- before the next request goes out,
+                // using what the provider said the last one occupied. A turn
+                // that ends never builds another request, so a run finishing
+                // past the window does no pointless summarizing work, and a
+                // turn that continues compacts before its next round ships
+                // the oversized history again.
+                //
+                // `forceCompactionWithTrigger("auto")` is the path that fires
+                // PreCompact, SessionStart(compact) and PostCompact; the
+                // per-turn `compaction.maybeCompact` inside
+                // `prompt_engine.build` below is a silent history transform
+                // off a local estimate and fires nothing. Both can run in one
+                // round: they answer different questions (reported occupancy
+                // vs. estimated history share) and the second is a no-op once
+                // the first has collapsed the history.
+                //
+                // A PreCompact hook that exits 2 vetoes it from inside
+                // `forceCompactionWithInstructions`, which returns before the
+                // summarizer: "If compaction was triggered proactively before
+                // the context limit, Claude Code skips it and the conversation
+                // continues uncompacted." That is exactly what happens here --
+                // the history is untouched, no PostCompact fires, and the
+                // round proceeds to build its request as it would have.
+                if (self.autoCompactDueFromReportedUsage()) {
+                    try self.forceCompactionWithTrigger("auto");
+                    if (self.last_forced_compaction_applied) wire_restart_pending = true;
+                }
                 const working_context = try self.buildWorkingContext(prompt, .{
                     .round = rounds + 1,
                     .mode = effective_mode,
@@ -4471,10 +4542,14 @@ pub const AgentRuntime = struct {
                     // distinguish it from a manual `/compact`. compactionCleanup
                     // runs inside forceCompactionWithTrigger (compaction-18).
                     try self.forceCompactionWithTrigger("auto");
-                    // Same reason as the `built.compaction_applied` rebuild
-                    // above: the compacted history only reaches the wire if the
-                    // opening user packet is re-rendered from it.
-                    wire_restart_pending = true;
+                    if (self.last_forced_compaction_applied) {
+                        // Same reason as the `built.compaction_applied` rebuild
+                        // above: the compacted history only reaches the wire if
+                        // the opening user packet is re-rendered from it. A
+                        // vetoed compaction rewrote nothing, so it must NOT
+                        // throw the conversation's cached prefix away.
+                        wire_restart_pending = true;
+                    }
                 }
 
                 if (parsed.tool_calls.len == 0) {
@@ -9018,8 +9093,7 @@ pub const AgentRuntime = struct {
         if (outcome.reason) |r| self.allocator.free(r);
     }
 
-    /// Start the session's `FileChanged` filesystem watcher, once, on the
-    /// first turn.
+    /// Start the session's filesystem watcher, once, on the first turn.
     ///
     /// `FileChanged` is documented to be detected "with a filesystem watcher,
     /// not by inspecting tool calls, so it runs the hook no matter what
@@ -9029,10 +9103,23 @@ pub const AgentRuntime = struct {
     /// could only ever report zcode's own file-writing tools, which is the one
     /// implementation the docs rule out.
     ///
-    /// The watch list is the set of literal filenames the configured
-    /// FileChanged matchers name (`hooks.fileChangedWatchNames`). When that is
-    /// empty nothing is allocated and no thread is spawned -- "Claude Code
-    /// starts the watcher only when something names a file to watch."
+    /// `ConfigChange` -- "Runs when a configuration file changes during a
+    /// session" -- needs the same watcher for the same reason, and used to get
+    /// nothing. Its two callers (`/config set`, `/reload-skills`) are both
+    /// REPL commands that rewrite no file, so the event could only ever report
+    /// a change zcode itself made through one of its own menus. Anything else
+    /// that rewrote `.claude/settings.json` mid-session -- a `Bash` command, a
+    /// teammate's `git pull`, the operator in another editor -- was invisible,
+    /// which is the whole of what an auditing hook is configured to see. So a
+    /// session that configures a ConfigChange hook now starts the watcher even
+    /// with no FileChanged matcher at all, over the settings files
+    /// `hooks.configChangeWatchTargets` names.
+    ///
+    /// The FileChanged watch list is the set of literal filenames the
+    /// configured matchers name (`hooks.fileChangedWatchNames`). When BOTH
+    /// that list is empty and no ConfigChange hook is configured, nothing is
+    /// allocated and no thread is spawned -- "Claude Code starts the watcher
+    /// only when something names a file to watch."
     ///
     /// Only the root runtime watches: a sub-agent shares its parent's session
     /// and working directory, so a second watcher would just fire every hook
@@ -9044,7 +9131,8 @@ pub const AgentRuntime = struct {
 
         const names = hooks_mod.fileChangedWatchNames(self.allocator, self.cwd) catch return;
         defer hooks_mod.freeNames(self.allocator, names);
-        if (names.len == 0) return;
+        const watch_config = hooks_mod.hasConfiguredEvent(self.allocator, self.cwd, .config_change);
+        if (names.len == 0 and !watch_config) return;
 
         const watcher = self.allocator.create(file_watcher_mod.Watcher) catch return;
         watcher.* = file_watcher_mod.Watcher.init(self.allocator, .{
@@ -9058,6 +9146,12 @@ pub const AgentRuntime = struct {
             return;
         };
         for (names) |name| watcher.addWatchName(name) catch {};
+        if (watch_config) {
+            if (hooks_mod.configChangeWatchTargets(self.allocator, self.cwd)) |targets| {
+                defer hooks_mod.freeConfigWatchTargets(self.allocator, targets);
+                for (targets) |t| watcher.addConfigPath(t.path, t.source) catch {};
+            } else |_| {}
+        }
         if (watcher.count() == 0) {
             watcher.deinit();
             self.allocator.destroy(watcher);
@@ -9525,6 +9619,53 @@ pub const AgentRuntime = struct {
         try self.appendHistoryTurn(.system, block);
     }
 
+    /// Is an automatic compaction due, going by what the PROVIDER said the
+    /// last request occupied?
+    ///
+    /// This is the bridge the hook-firing compaction path was missing. zcode
+    /// has two compaction paths and they were reading different numbers:
+    ///
+    ///   * `compaction.maybeCompact`, called from `prompt_engine.build` on
+    ///     every prompt build, decides from LOCALLY ESTIMATED history tokens
+    ///     against a percentage of the input budget -- and fires no hook at
+    ///     all, because it is a history transform with no session around it.
+    ///   * `forceCompactionWithInstructions`, which fires PreCompact,
+    ///     SessionStart(compact) and PostCompact, was reachable only from
+    ///     `/compact` or from a MODEL-emitted `control.compact` action.
+    ///
+    /// So "Auto-compact when the conversation reaches the auto-compact window"
+    /// -- the documented `auto` matcher for both compaction events -- had no
+    /// trigger: the window is an absolute token count
+    /// (`settings-reference`: `autoCompactWindow`, "how full the context
+    /// window gets before Claude Code compacts automatically"), the only
+    /// honest measure of "how full" is the provider's own reported usage, and
+    /// nothing compared the two. A session could sit far past its window
+    /// without either hook ever running.
+    ///
+    /// `autoCompactEnabled: false` means auto-compaction must not fire at all,
+    /// so neither must its events; that is the one gate that belongs here
+    /// rather than in the latch, because it is configuration, not state.
+    /// `auto_compact_latch` owns the rest: one decision per response, no
+    /// decision before the first response, the threshold comparison, and the
+    /// breaker that refuses to pay for another compaction when the provider's
+    /// number has not come down since the last one. Its doc comment carries
+    /// the reasoning for each.
+    ///
+    /// Consuming (not merely reading) the latch is why this takes `self` by
+    /// pointer and is not a predicate: asking the question commits the answer.
+    fn autoCompactDueFromReportedUsage(self: *AgentRuntime) bool {
+        if (!self.cfg.auto_compact_enabled) return false;
+        return self.auto_compact_latch.decide(
+            self.token_status.responses,
+            self.token_status.contextOccupiedTokens(),
+            autocompact_threshold.sessionAutoCompactThreshold(
+                self.cfg.model_context_window,
+                self.cfg.reserved_output_tokens,
+                self.cfg.auto_compact_window,
+            ),
+        );
+    }
+
     /// Run a compaction with the given trigger ("manual" for `/compact`, "auto"
     /// for the in-turn auto-compaction control action). Fires PreCompact before
     /// the summarizer, SessionStart and PostCompact after a successful
@@ -9546,6 +9687,11 @@ pub const AgentRuntime = struct {
     /// is "manual" for the explicit `/compact` path and "auto" for the in-turn
     /// auto-compaction control action.
     pub fn forceCompactionWithInstructions(self: *AgentRuntime, trigger: []const u8, user_instructions: []const u8) !void {
+        // Cleared up front and set once the PreCompact veto is past, so a
+        // caller can tell a real compaction from a vetoed one. See the field's
+        // doc comment.
+        self.last_forced_compaction_applied = false;
+
         // Phase 5 (hooks-01) + Phase 8 (compaction-05): PreCompact fires before
         // compaction runs, on both the settings.json hook path and the plugin
         // subprocess path. `trigger` is "manual" for the explicit `/compact`
@@ -9648,7 +9794,7 @@ pub const AgentRuntime = struct {
         // the typed `CompactTrigger` the boundary marker records. Unknown values
         // (none today) default to auto.
         const compact_trigger = types.CompactTrigger.fromString(trigger) orelse .auto;
-        try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
+        const did_compact = try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
 
         // Update the circuit breaker from the actual model-call outcome. The
         // summarizer records whether `llmCompact` returned a non-null summary;
@@ -9664,6 +9810,21 @@ pub const AgentRuntime = struct {
                 }
             }
         }
+
+        // What the flag MEANS: did this call rewrite the conversation? Set from
+        // what the compaction reported, and only now that it has run -- a
+        // value written before the call can only ever say "the hooks did not
+        // veto", and both consumers read it as "there is something to rebuild
+        // the wire conversation from".
+        self.last_forced_compaction_applied = did_compact;
+
+        // Nothing was rewritten, so nothing downstream is true: PostCompact
+        // must not claim "Claude Code completes a compact operation", the
+        // post-compact SessionStart has no continuation to seed, there are no
+        // freed tokens to restore files into and no stale count to suppress the
+        // near-capacity warning over. Returning here keeps a no-op compaction
+        // from costing two hook fires and a file re-read every time.
+        if (!did_compact) return;
 
         // Phase 8 (compaction-05): SessionStart fires after a successful
         // compaction with trigger "compact", so a session-start hook can restore
@@ -9684,11 +9845,18 @@ pub const AgentRuntime = struct {
         // compaction completes, on both the settings.json hook path and the
         // plugin path, carrying the FINAL summary text. Any additionalContext a
         // settings hook injects lands in history for the next turn.
+        // "PostCompact hooks receive `trigger` and `compact_summary`. The
+        // `compact_summary` field contains the conversation summary generated
+        // by the compact operation." `handoff_summary` IS that text -- the
+        // plugin path below was already handed it, while the settings.json
+        // path shipped the event with neither field, so a hook configured
+        // exactly as the docs describe saw an empty payload.
         const summary = self.snapshot.handoff_summary;
         const post = self.fireLifecycleHook(.{
             .event = .post_compact,
             .cwd = self.cwd,
             .trigger = trigger,
+            .compact_summary = summary,
         });
         if (post.reason) |r| self.allocator.free(r);
         _ = self.firePluginCompactionEvent(.post_compact, trigger, summary);

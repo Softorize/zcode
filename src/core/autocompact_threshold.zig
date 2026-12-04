@@ -138,6 +138,135 @@ pub fn blockingOverrideFromEnv() ?usize {
     return parseUsizeEnv(ENV_BLOCKING_LIMIT_OVERRIDE);
 }
 
+/// The window override the session is actually running with, resolving the
+/// documented precedence once so every consumer agrees.
+///
+/// `--autocompact` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is a per-run override
+/// of a persisted preference, so it wins over settings.json
+/// `autoCompactWindow` ("how full the context window gets before Claude Code
+/// compacts automatically"). `settings_window` is `Config.auto_compact_window`,
+/// where 0 means "unset". Null means "no override": the model's own context
+/// window stands.
+pub fn sessionWindowOverride(settings_window: u32) ?usize {
+    if (windowOverrideFromEnv()) |env_window| return env_window;
+    if (settings_window > 0) return @as(usize, settings_window);
+    return null;
+}
+
+/// The absolute token count at which this session's auto-compaction is due,
+/// with every override the session carries already folded in.
+///
+/// This is the number a PROVIDER-REPORTED context usage is compared against.
+/// The percentage bands in `types.BudgetPlan.CompactionThresholds` gate the
+/// cheap per-turn rule-based snapshot off locally ESTIMATED history tokens;
+/// that estimate is not the context the provider says the request occupied,
+/// so a session whose reported usage is past the window would never have
+/// tripped it. Zero means "no usable threshold" (a context window smaller
+/// than the reserved summary budget), which callers must read as "do not
+/// compact" rather than as "compact always".
+pub fn sessionAutoCompactThreshold(
+    ctx_window: usize,
+    max_output_tokens_for_model: usize,
+    settings_window: u32,
+) usize {
+    const effective = effectiveContextWindow(
+        ctx_window,
+        max_output_tokens_for_model,
+        sessionWindowOverride(settings_window),
+    );
+    return autoCompactThreshold(effective, pctOverrideFromEnv());
+}
+
+/// Is `reported_context_tokens` -- the provider's own count of what the last
+/// request occupied, cache included -- at or past `threshold`?
+///
+/// A separate predicate rather than a bare `>=` at each call site so the
+/// zero-threshold guard above cannot be forgotten by one of them.
+pub fn reportedUsagePastThreshold(reported_context_tokens: usize, threshold: usize) bool {
+    if (threshold == 0) return false;
+    return reported_context_tokens >= threshold;
+}
+
+/// The between-responses state of the reported-usage auto-compaction trigger.
+/// Two separate jobs, which is why this is a struct and not a bare predicate:
+///
+///   * `decided_response` is the one-decision-per-response latch. The provider's
+///     reading is fixed until the next response comes back, so re-deciding on
+///     every round of the same turn would compact again over a number already
+///     judged -- and re-ask a PreCompact hook whose veto was already honoured.
+///
+///   * `fired_occupancy` is the runaway breaker, and it is the reason the
+///     threshold comparison alone is not enough. A compaction does NOT truncate
+///     the durable history: it records a summary snapshot and a
+///     `compact_boundary` marker, while the prompt VIEW is what the token-budget
+///     history window shapes. So the provider's reported occupancy need not come
+///     down after one at all -- a session whose non-history prompt (system
+///     prompt, tool definitions, CLAUDE.md, restored files) already sits past the
+///     window, or whose history has nothing left to collapse, reports the same
+///     number again. Without the breaker EVERY later response would re-fire
+///     PreCompact, spend another summarizer model call, re-fire PostCompact and
+///     discard the conversation's whole prompt-cache prefix, for the rest of the
+///     session, and never get back under the window. The compaction circuit
+///     breaker does not catch this, because it counts summarizer *failures*, not
+///     compactions that freed nothing.
+pub const AutoCompactLatch = struct {
+    /// Which response (`TokenStatus.responses`) has already been judged. Zero
+    /// means "none yet", which is correct for a fresh runtime because
+    /// `responses` starts at 0 and the trigger only runs after a response.
+    decided_response: usize = 0,
+
+    /// The reported occupancy the last compaction this trigger asked for was
+    /// decided on. Zero means "no compaction outstanding", and is never a real
+    /// reading here: a fired decision is always past a non-zero threshold.
+    fired_occupancy: usize = 0,
+
+    /// Is an auto-compaction due for response `responses` at reported
+    /// `occupancy`, against `threshold`? Consuming (not merely reading) the
+    /// latch is why this takes `*AutoCompactLatch`: asking commits the answer,
+    /// so a caller must not poll it.
+    ///
+    /// `responses == 0` is always false -- a turn's first request has no
+    /// reported usage, and the pre-send estimate is not what the window
+    /// measures.
+    pub fn decide(
+        self: *AutoCompactLatch,
+        responses: usize,
+        occupancy: usize,
+        threshold: usize,
+    ) bool {
+        if (responses == 0) return false;
+        if (self.decided_response == responses) return false;
+        self.decided_response = responses;
+
+        if (!reportedUsagePastThreshold(occupancy, threshold)) {
+            // Back inside the window: the session has headroom again, so the
+            // next crossing is a fresh question and must be free to fire even
+            // at a reading no lower than the last one that did.
+            self.fired_occupancy = 0;
+            return false;
+        }
+
+        // A compaction was already asked for on a reading no higher than this
+        // one, and the provider's number has not come down since. Another one
+        // would cost the same -- two hook fires, a summarizer call and the
+        // prompt cache -- and free the same nothing.
+        if (self.fired_occupancy != 0 and occupancy >= self.fired_occupancy) return false;
+
+        self.fired_occupancy = occupancy;
+        return true;
+    }
+
+    /// Forget everything: a different conversation is starting (`/clear`).
+    ///
+    /// Needed because `token_status` is NOT reset there, so the breaker would
+    /// otherwise carry the discarded conversation's armed reading into the new
+    /// one and refuse its first compaction -- a fresh conversation that starts
+    /// out past the window is entitled to ask once.
+    pub fn reset(self: *AutoCompactLatch) void {
+        self.* = .{};
+    }
+};
+
 fn parseUsizeEnv(name: []const u8) ?usize {
     const raw = env.getenv(name) orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -218,6 +347,130 @@ test "warningState blocking override forces the limit" {
     try testing.expect(!below.is_at_blocking_limit);
     const at = warningState(50_000, effective, auto_thr, true, 50_000);
     try testing.expect(at.is_at_blocking_limit);
+}
+
+test "sessionWindowOverride prefers the env/CLI override over settings.json" {
+    // Hermetic: the two override env vars are pinned empty, which every
+    // *FromEnv parser reads as "unset" (trim -> len 0 -> null).
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
+    try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    defer env.clearOverrides();
+
+    // Nothing set anywhere -> no override, the model's own window stands.
+    try testing.expectEqual(@as(?usize, null), sessionWindowOverride(0));
+    // settings.json autoCompactWindow alone.
+    try testing.expectEqual(@as(?usize, 100_000), sessionWindowOverride(100_000));
+    // `--autocompact` / CLAUDE_CODE_AUTO_COMPACT_WINDOW outranks it: a per-run
+    // override of a persisted preference.
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "60000");
+    try testing.expectEqual(@as(?usize, 60_000), sessionWindowOverride(100_000));
+    try testing.expectEqual(@as(?usize, 60_000), sessionWindowOverride(0));
+}
+
+test "sessionAutoCompactThreshold folds autoCompactWindow into the buffer model" {
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
+    try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    defer env.clearOverrides();
+
+    // zcode's defaults: a 200k window reserving 16,384 output tokens.
+    // 200k - 16,384 = 183,616 effective; minus the 13k auto-compact buffer.
+    try testing.expectEqual(
+        @as(usize, 183_616 - AUTOCOMPACT_BUFFER_TOKENS),
+        sessionAutoCompactThreshold(200_000, 16_384, 0),
+    );
+    // settings.json `autoCompactWindow: 100000` -- the documented minimum --
+    // clamps the window down: 100,000 - 16,384 - 13,000.
+    const windowed = sessionAutoCompactThreshold(200_000, 16_384, 100_000);
+    try testing.expectEqual(@as(usize, 100_000 - 16_384 - AUTOCOMPACT_BUFFER_TOKENS), windowed);
+    // The reported usages the compaction-hook scenarios report are both past
+    // that point, and a fresh session is not.
+    try testing.expect(reportedUsagePastThreshold(150_000, windowed));
+    try testing.expect(reportedUsagePastThreshold(400_000, windowed));
+    try testing.expect(!reportedUsagePastThreshold(0, windowed));
+    try testing.expect(!reportedUsagePastThreshold(windowed - 1, windowed));
+    try testing.expect(reportedUsagePastThreshold(windowed, windowed));
+}
+
+test "AutoCompactLatch decides at most once per response" {
+    const threshold: usize = 100_000;
+    var latch: AutoCompactLatch = .{};
+    // No response recorded yet: a turn's first request has no reported usage.
+    try testing.expect(!latch.decide(0, 400_000, threshold));
+    // The first response past the window is due.
+    try testing.expect(latch.decide(1, 150_000, threshold));
+    // A later round of the SAME turn reads the same number, already judged.
+    try testing.expect(!latch.decide(1, 150_000, threshold));
+    try testing.expect(!latch.decide(1, 400_000, threshold));
+}
+
+test "AutoCompactLatch does not re-fire while the reported occupancy has not come down" {
+    // THE REGRESSION. A compaction leaves the durable history in place, so a
+    // session whose reported occupancy stays past the window reports the same
+    // number on the next response. Without the breaker that re-fires
+    // PreCompact, the summarizer model call and PostCompact, and throws the
+    // prompt-cache prefix away, on EVERY response for the rest of the session.
+    const threshold: usize = 100_000;
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(latch.decide(1, 150_000, threshold));
+
+    // Unmoved, then higher: both refused.
+    try testing.expect(!latch.decide(2, 150_000, threshold));
+    try testing.expect(!latch.decide(3, 180_000, threshold));
+
+    // Ten more responses still past the window: still not one more compaction.
+    var r: usize = 4;
+    while (r <= 13) : (r += 1) {
+        try testing.expect(!latch.decide(r, 160_000, threshold));
+    }
+
+    // A reading that actually came down (while still past the window) is
+    // progress, so the next compaction is worth what it costs.
+    try testing.expect(latch.decide(14, 120_000, threshold));
+}
+
+test "AutoCompactLatch re-arms once the session is back inside the window" {
+    const threshold: usize = 100_000;
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(latch.decide(1, 150_000, threshold));
+    try testing.expect(!latch.decide(2, 150_000, threshold));
+
+    // Headroom restored: nothing due, and the breaker disarms.
+    try testing.expect(!latch.decide(3, 40_000, threshold));
+
+    // The conversation grows past the window again. That is a fresh crossing
+    // and must fire, even though the reading is no lower than the one the
+    // earlier compaction was decided on.
+    try testing.expect(latch.decide(4, 150_000, threshold));
+}
+
+test "AutoCompactLatch reset lets a fresh conversation ask once" {
+    // `/clear` does not reset the reported-usage counters, so a breaker left
+    // armed by the discarded conversation would refuse the new one's first
+    // compaction at the same or a higher reading.
+    const threshold: usize = 100_000;
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(latch.decide(1, 150_000, threshold));
+    try testing.expect(!latch.decide(2, 160_000, threshold));
+    latch.reset();
+    try testing.expect(latch.decide(2, 160_000, threshold));
+}
+
+test "AutoCompactLatch never fires on a zero threshold" {
+    // A context window smaller than the reserved summary budget saturates the
+    // threshold to 0, which must read as "do not compact", not "always".
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(!latch.decide(1, 999_999, 0));
+    try testing.expect(!latch.decide(2, 999_999, 0));
+}
+
+test "reportedUsagePastThreshold never fires on a zero threshold" {
+    // A context window smaller than the reserved summary budget saturates the
+    // effective window to 0, and `autoCompactThreshold` with it. Read as a
+    // bare `usage >= 0` that would compact on every single request.
+    const degenerate = sessionAutoCompactThreshold(10_000, 64_000, 0);
+    try testing.expectEqual(@as(usize, 0), degenerate);
+    try testing.expect(!reportedUsagePastThreshold(0, degenerate));
+    try testing.expect(!reportedUsagePastThreshold(999_999, degenerate));
 }
 
 test "warningState warning and error tiers and auto-disabled threshold" {

@@ -4401,7 +4401,7 @@ test "a SessionStart hook's lifecycle events stream with no --include-hook-event
 // The denial channel: a permission gate's refusal now reaches a headless
 // subscriber and becomes a `system`/`permission_denied` line. Driven through
 // the REAL process-wide seam (`core/permission_events.zig`, which
-// `agent_tools.firePermissionDeniedHook` broadcasts on), because the gap was
+// `agent_tools.notePermissionDenial` broadcasts on), because the gap was
 // precisely that nothing was subscribed to it: a denial reached the wire only
 // in the final result envelope's `permission_denials`, i.e. after the run.
 test "a refused tool call becomes a system/permission_denied line while the run is going" {

@@ -6807,6 +6807,11 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
     // Phase 10 Task 6 (memory-05): reset the per-session summarizer cursors so a
     // cleared conversation starts a fresh init/threshold window.
     runtime.session_mem_state.reset();
+    // Same reason for the reported-usage auto-compaction latch: the reported
+    // token counters are NOT cleared here, so its runaway breaker would carry
+    // the discarded conversation's armed reading into the new one and refuse
+    // its first compaction.
+    runtime.auto_compact_latch.reset();
     // Drop the recent-outcomes ring so the next prompt doesn't see
     // stale context from the old conversation.
     for (runtime.snapshot.recent_tool_outcomes) |outcome| {

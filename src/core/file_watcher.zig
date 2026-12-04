@@ -1,4 +1,13 @@
-//! The `FileChanged` filesystem watcher.
+//! The filesystem watcher behind `FileChanged` and `ConfigChange`.
+//!
+//! Two events, one poll loop, because they ask the same question of the same
+//! mechanism -- "has this file on disk moved since I last looked?" -- and
+//! differ only in which files and which event name. `FileChanged` takes its
+//! files from the matcher; `ConfigChange` ("Runs when a configuration file
+//! changes during a session") has a fixed set the docs name for it, added
+//! through `addConfigPath` from `hooks.configChangeWatchTargets`. An entry
+//! records which of the two (or both) it serves, so a session that configures
+//! only one event never fires the other.
 //!
 //! Documented contract (public hooks docs, `FileChanged`): "Runs when a
 //! watched file changes on disk. Claude Code detects changes with a
@@ -97,6 +106,11 @@ pub fn kindName(kind: ChangeKind) []const u8 {
 pub const Sink = struct {
     ctx: ?*anyopaque,
     onChange: *const fn (?*anyopaque, []const u8, ChangeKind) void,
+    /// The `ConfigChange` half, with the documented `source` the change
+    /// reports. Optional because most tests only drive the detection rule,
+    /// which is shared; a test that cares WHICH event a moved file produces
+    /// installs this as well.
+    onConfigChange: ?*const fn (?*anyopaque, []const u8, ChangeKind, []const u8) void = null,
 };
 
 /// How many watchers are running in this process. Atomic because the poll
@@ -227,6 +241,17 @@ const Entry = struct {
     /// configuration are always watched", so only the dynamic half is
     /// replaceable.
     dynamic: bool,
+    /// Report a `FileChanged` for this path. False for a settings file added
+    /// only on `ConfigChange`'s behalf: those are not files anybody named in
+    /// a FileChanged matcher, so reporting them as FileChanged would invent
+    /// an event nothing asked for.
+    file_changed: bool = true,
+    /// The `ConfigChange` `source` this path reports when it moves
+    /// ("project_settings", ...), or null when it is not a settings file.
+    /// Owned. Non-null and `file_changed` are independent: a FileChanged
+    /// matcher naming `settings.json` makes one entry do both jobs rather
+    /// than two entries racing to re-snapshot the same file.
+    config_source: ?[]u8 = null,
     present: bool,
     size: u64,
     mtime_ns: i128,
@@ -289,7 +314,10 @@ pub const Watcher = struct {
     /// never started.
     pub fn deinit(self: *Watcher) void {
         self.stopAndJoin();
-        for (self.entries.items) |e| self.allocator.free(e.path);
+        for (self.entries.items) |e| {
+            self.allocator.free(e.path);
+            if (e.config_source) |s| self.allocator.free(s);
+        }
         self.entries.deinit(self.allocator);
         self.allocator.free(self.cwd);
         self.allocator.free(self.session_id);
@@ -337,7 +365,29 @@ pub const Watcher = struct {
             else
                 try std.fs.path.join(self.allocator, &.{ self.cwd, trimmed });
         };
-        try self.addAbsolute(abs, false);
+        try self.addAbsolute(abs, false, true, null);
+    }
+
+    /// Watch one settings file on `ConfigChange`'s behalf, reporting `source`
+    /// when it moves.
+    ///
+    /// Unlike `addWatchName` this takes an already-absolute path and applies
+    /// no glob rule: nothing in the configuration names these files, so there
+    /// is no matcher segment to interpret -- the documented matcher table
+    /// fixes the set (see `hooks.configChangeWatchTargets`). The path is NOT
+    /// marked as a FileChanged watch, so `isWatchedPath` keeps answering
+    /// "no" for it and `agent_tools`' FileChanged tool-call fallback is left
+    /// alone for a `Write` to a settings file.
+    pub fn addConfigPath(self: *Watcher, abs_path: []const u8, source: []const u8) !void {
+        if (abs_path.len == 0 or source.len == 0) return;
+        const abs = try self.allocator.dupe(u8, abs_path);
+        const owned_source = self.allocator.dupe(u8, source) catch |err| {
+            self.allocator.free(abs);
+            return err;
+        };
+        // `addAbsolute` owns both allocations from here on and frees whatever
+        // it does not store, including on its error path -- so no `errdefer`.
+        try self.addAbsolute(abs, false, false, owned_source);
     }
 
     /// Replace the dynamic (`watchPaths`) half of the watch list. Paths from
@@ -363,7 +413,7 @@ pub const Watcher = struct {
             // and frees it itself on every failure path, so an `errdefer`
             // would be a double free on OOM.
             const owned = try self.allocator.dupe(u8, p);
-            try self.addAbsolute(owned, true);
+            try self.addAbsolute(owned, true, true, null);
         }
     }
 
@@ -377,18 +427,29 @@ pub const Watcher = struct {
     /// that, which was a double free the moment `entries.append` hit OOM --
     /// and `agent_runtime` swallows the error, so the corruption would have
     /// surfaced somewhere else entirely.
-    fn addAbsolute(self: *Watcher, abs: []u8, dynamic: bool) !void {
+    fn addAbsolute(self: *Watcher, abs: []u8, dynamic: bool, file_changed: bool, config_source: ?[]u8) !void {
         self.lock.lock(rt.io) catch {};
         defer self.lock.unlock(rt.io);
-        for (self.entries.items) |e| {
-            if (std.mem.eql(u8, e.path, abs)) {
-                self.allocator.free(abs);
-                return;
+        for (self.entries.items) |*e| {
+            if (!std.mem.eql(u8, e.path, abs)) continue;
+            // One path, one entry, both jobs: a FileChanged matcher that names
+            // a settings file and a ConfigChange watch on the same file must
+            // not become two entries. They would each re-snapshot it after
+            // their own hook ran, so whichever polled second would see the
+            // other's absorbed write as a fresh change and the pair would
+            // fire each other forever.
+            e.file_changed = e.file_changed or file_changed;
+            if (config_source) |s| {
+                if (e.config_source == null) e.config_source = s else self.allocator.free(s);
             }
+            self.allocator.free(abs);
+            return;
         }
         var entry: Entry = .{
             .path = abs,
             .dynamic = dynamic,
+            .file_changed = file_changed,
+            .config_source = config_source,
             .present = false,
             .size = 0,
             .mtime_ns = 0,
@@ -397,16 +458,25 @@ pub const Watcher = struct {
         snapshot(&entry);
         self.entries.append(self.allocator, entry) catch |err| {
             self.allocator.free(abs);
+            if (config_source) |s| self.allocator.free(s);
             return err;
         };
     }
 
     /// Is `abs` -- an already-normalized absolute path -- in this watcher's
-    /// watch list? The per-path half of `isWatchedPath`.
+    /// FileChanged watch list? The per-path half of `isWatchedPath`.
+    ///
+    /// A settings file watched only for `ConfigChange` is deliberately NOT a
+    /// match: this predicate exists to tell `agent_tools`' tool-call
+    /// FileChanged fallback to stand down for paths the watcher already
+    /// reports that event for, and such a path is not one of them. Answering
+    /// "yes" would silence FileChanged for every `Write` to a settings file in
+    /// a session that merely audits its configuration.
     fn watches(self: *Watcher, abs: []const u8) bool {
         self.lock.lock(rt.io) catch {};
         defer self.lock.unlock(rt.io);
         for (self.entries.items) |e| {
+            if (!e.file_changed) continue;
             if (std.mem.eql(u8, e.path, abs)) return true;
         }
         return false;
@@ -482,6 +552,13 @@ pub const Watcher = struct {
             var fire_path_buf: [std.fs.max_path_bytes]u8 = undefined;
             var fire_len: usize = 0;
             var fire_kind: ChangeKind = .change;
+            // The entry's roles, copied out beside its path for the same
+            // reason the path is: the lock is released before the hook runs.
+            // A `ConfigChange` source is one of a handful of short documented
+            // literals, so a small inline buffer holds any of them.
+            var fire_file_changed = false;
+            var fire_source_buf: [64]u8 = undefined;
+            var fire_source_len: usize = 0;
 
             {
                 self.lock.lock(rt.io) catch {};
@@ -522,13 +599,25 @@ pub const Watcher = struct {
                         @memcpy(fire_path_buf[0..entry.path.len], entry.path);
                         fire_len = entry.path.len;
                         fire_kind = k;
+                        fire_file_changed = entry.file_changed;
+                        if (entry.config_source) |s| {
+                            if (s.len <= fire_source_buf.len) {
+                                @memcpy(fire_source_buf[0..s.len], s);
+                                fire_source_len = s.len;
+                            }
+                        }
                     }
                 }
             }
 
             if (fire_len > 0) {
                 const fired = fire_path_buf[0..fire_len];
-                self.report(fired, fire_kind);
+                self.report(
+                    fired,
+                    fire_kind,
+                    fire_file_changed,
+                    if (fire_source_len > 0) fire_source_buf[0..fire_source_len] else null,
+                );
                 reported += 1;
                 // Absorb whatever the hook itself did to the file it was told
                 // about. Rewrite-the-watched-file is the common shape for
@@ -563,35 +652,109 @@ pub const Watcher = struct {
     }
 
     /// Deliver one change: to the test sink when one is installed, otherwise
-    /// to the real `FileChanged` hook engine.
+    /// to the hook engine, as `FileChanged` and/or `ConfigChange` depending on
+    /// why the path was being watched.
     ///
     /// Best-effort by construction. FileChanged "hooks have no decision
     /// control. They can't block the file change from occurring", so there is
     /// no outcome to honour, and a failing hook must not be able to break the
     /// session that observes it.
-    fn report(self: *Watcher, path: []const u8, kind: ChangeKind) void {
+    fn report(
+        self: *Watcher,
+        path: []const u8,
+        kind: ChangeKind,
+        as_file_changed: bool,
+        config_source: ?[]const u8,
+    ) void {
         if (self.sink) |s| {
-            s.onChange(s.ctx, path, kind);
+            if (as_file_changed) s.onChange(s.ctx, path, kind);
+            if (config_source) |source| {
+                if (configChangeWorthReporting(kind)) {
+                    if (s.onConfigChange) |cb| cb(s.ctx, path, kind, source);
+                }
+            }
             return;
         }
+        if (as_file_changed) {
+            if (hooks.runEvent(self.allocator, .{
+                .event = .file_changed,
+                .cwd = self.cwd,
+                .file_path = path,
+                .file_change_event = kindName(kind),
+                .session_id = self.session_id,
+                .transcript_path = self.transcript_path,
+                .permission_mode = self.permission_mode,
+                .mcp_ctx = self.mcp_ctx,
+            })) |res| {
+                // `additionalContext` is deliberately dropped: "Claude Code
+                // reads `watchPaths` and `systemMessage` from their JSON output
+                // and discards `continue`", and the systemMessage "doesn't
+                // reach the SDK message stream" -- so a FileChanged hook's
+                // stdout is not history, unlike every event
+                // `AgentRuntime.fireLifecycleHook` handles.
+                var r = res;
+                r.deinit(self.allocator);
+            } else |_| {}
+        }
+        if (config_source) |source| self.reportConfigChange(path, kind, source);
+    }
+
+    /// Fire `ConfigChange` for a settings file that moved: "Runs when a
+    /// configuration file changes during a session." `source` is the
+    /// documented enum value for which file it was, and `file_path` is the
+    /// optional absolute path the payload also carries.
+    ///
+    /// Known divergence, documented rather than faked: "Rules and settings you
+    /// save with **Yes, and don't ask again**, `/permissions`, or `/model`, in
+    /// the session you saved them from" are documented to take effect WITHOUT
+    /// running the hooks, and a watcher cannot tell its own session's write
+    /// from anybody else's. zcode has one such writer that touches a
+    /// settings.json (`repl_commands_parity.appendBashAllowRules`, the
+    /// read-only-Bash allow proposal); a REPL user who accepts it while an
+    /// auditing hook is configured gets one extra event. Every other
+    /// settings-saving path in the tree writes zcode-native files, which are
+    /// not watched. Erring this way reports a change that genuinely happened
+    /// rather than hiding one, which is the safer direction for the audit
+    /// surface this event exists to feed.
+    ///
+    /// The hook's decision control is read and discarded, which this build
+    /// cannot honour and says so rather than pretending: "ConfigChange hooks
+    /// can block configuration changes from taking effect ... When blocked,
+    /// the new settings are not applied to the running session." zcode reads
+    /// its settings once at startup, so a mid-session rewrite is not applied
+    /// to the running session in the first place and a block has nothing to
+    /// prevent. The audit half of the event -- which is what the docs lead
+    /// with, and the half an operator configures -- works exactly as
+    /// documented.
+    fn reportConfigChange(self: *Watcher, path: []const u8, kind: ChangeKind, source: []const u8) void {
+        if (!configChangeWorthReporting(kind)) return;
         var result = hooks.runEvent(self.allocator, .{
-            .event = .file_changed,
+            .event = .config_change,
             .cwd = self.cwd,
+            .source = source,
             .file_path = path,
-            .file_change_event = kindName(kind),
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
             .permission_mode = self.permission_mode,
             .mcp_ctx = self.mcp_ctx,
         }) catch return;
-        // `additionalContext` is deliberately dropped: "Claude Code reads
-        // `watchPaths` and `systemMessage` from their JSON output and
-        // discards `continue`", and the systemMessage "doesn't reach the SDK
-        // message stream" -- so a FileChanged hook's stdout is not history,
-        // unlike every event `AgentRuntime.fireLifecycleHook` handles.
         result.deinit(self.allocator);
     }
 };
+
+/// Does a change of this kind to a settings file count as a configuration
+/// change?
+///
+/// An `unlink` does not. The documented matcher rows all read "<file>
+/// changes", and a settings file that is deleted has not changed the session's
+/// configuration from a watcher's point of view -- zcode loads its settings at
+/// startup and does not reload them, so there is nothing a deletion could have
+/// altered. Reporting one would tell an audit log that project settings
+/// changed every time a `git checkout` momentarily removed the file. An `add`
+/// does count: a settings file appearing mid-session IS new configuration.
+fn configChangeWorthReporting(kind: ChangeKind) bool {
+    return kind != .unlink;
+}
 
 /// Fill in the on-disk state of `entry.path`. An unreadable or missing path
 /// is "not present", which is also what a path under a directory that does
@@ -946,6 +1109,166 @@ test "file_watcher: a hook that rewrites the watched file does not re-trigger it
     try testing.expectEqual(@as(usize, 2), reformatter.runs);
 }
 
+/// Collects the `ConfigChange` half of what a watcher reported, alongside the
+/// `FileChanged` half, so a test can assert WHICH event a moved file produced.
+const RoleRecorder = struct {
+    allocator: std.mem.Allocator,
+    file_changed: std.ArrayList([]u8) = .empty,
+    config: std.ArrayList([]u8) = .empty,
+    config_sources: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *RoleRecorder) void {
+        for (self.file_changed.items) |p| self.allocator.free(p);
+        self.file_changed.deinit(self.allocator);
+        for (self.config.items) |p| self.allocator.free(p);
+        self.config.deinit(self.allocator);
+        for (self.config_sources.items) |p| self.allocator.free(p);
+        self.config_sources.deinit(self.allocator);
+    }
+
+    fn onChange(ctx: ?*anyopaque, path: []const u8, kind: ChangeKind) void {
+        _ = kind;
+        const self: *RoleRecorder = @ptrCast(@alignCast(ctx.?));
+        const owned = self.allocator.dupe(u8, path) catch return;
+        self.file_changed.append(self.allocator, owned) catch self.allocator.free(owned);
+    }
+
+    fn onConfigChange(ctx: ?*anyopaque, path: []const u8, kind: ChangeKind, source: []const u8) void {
+        _ = kind;
+        const self: *RoleRecorder = @ptrCast(@alignCast(ctx.?));
+        const owned = self.allocator.dupe(u8, path) catch return;
+        self.config.append(self.allocator, owned) catch {
+            self.allocator.free(owned);
+            return;
+        };
+        const owned_source = self.allocator.dupe(u8, source) catch return;
+        self.config_sources.append(self.allocator, owned_source) catch self.allocator.free(owned_source);
+    }
+
+    fn sink(self: *RoleRecorder) Sink {
+        return .{ .ctx = @ptrCast(self), .onChange = onChange, .onConfigChange = onConfigChange };
+    }
+};
+
+test "file_watcher: a ConfigChange-only path reports ConfigChange and not FileChanged" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}\n" });
+    const settings_abs = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.json" });
+    defer alloc.free(settings_abs);
+
+    var rec = RoleRecorder{ .allocator = alloc };
+    defer rec.deinit();
+
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+    w.sink = rec.sink();
+    try w.addConfigPath(settings_abs, "project_settings");
+    // Nothing named a file for FileChanged, but the session still has a reason
+    // to poll -- which is the whole point: a ConfigChange hook used to start
+    // no watcher at all.
+    try testing.expectEqual(@as(usize, 1), w.count());
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+
+    // Something outside zcode rewrites the project settings mid-session.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{\"model\":\"x\"}\n" });
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), rec.config.items.len);
+    try testing.expectEqualStrings(settings_abs, rec.config.items[0]);
+    try testing.expectEqualStrings("project_settings", rec.config_sources.items[0]);
+    // Nobody named this file in a FileChanged matcher, so inventing that event
+    // for it would fire a hook nothing configured.
+    try testing.expectEqual(@as(usize, 0), rec.file_changed.items.len);
+
+    // And the tool-call FileChanged fallback is untouched for this path: the
+    // watcher does not report FileChanged for it, so standing the fallback
+    // down would lose the event for every `Write` to a settings file.
+    w.start();
+    defer w.stopAndJoin();
+    try testing.expect(!isWatchedPath(root, settings_abs));
+}
+
+test "file_watcher: a deleted settings file is not a configuration change" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    const settings_abs = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
+    defer alloc.free(settings_abs);
+
+    var rec = RoleRecorder{ .allocator = alloc };
+    defer rec.deinit();
+
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+    w.sink = rec.sink();
+    try w.addConfigPath(settings_abs, "local_settings");
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+
+    // An `add` IS new configuration and is reported.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = "{}\n" });
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), rec.config.items.len);
+
+    // A deletion is detected (the poll reports it) but is not a configuration
+    // change: a `git checkout` that momentarily removes the file must not
+    // land in an audit log as "project settings changed".
+    try tmp.dir.deleteFile(rt.io, ".claude/settings.local.json");
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    try testing.expectEqual(@as(usize, 1), rec.config.items.len);
+}
+
+test "file_watcher: one path watched for both events is one entry doing both jobs" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{}\n" });
+    const settings_abs = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.json" });
+    defer alloc.free(settings_abs);
+
+    var rec = RoleRecorder{ .allocator = alloc };
+    defer rec.deinit();
+
+    var w = try Watcher.init(alloc, .{ .cwd = root });
+    defer w.deinit();
+    w.sink = rec.sink();
+    // A FileChanged matcher that names the settings file, AND the ConfigChange
+    // watch on the same file. Two entries for one path would each re-snapshot
+    // it after their own hook ran, so whichever polled second would read the
+    // other's absorbed write as a fresh change and the pair would fire each
+    // other forever.
+    try w.addWatchName(".claude/settings.json");
+    try w.addConfigPath(settings_abs, "project_settings");
+    try testing.expectEqual(@as(usize, 1), w.count());
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = "{\"model\":\"x\"}\n" });
+    try testing.expectEqual(@as(usize, 1), w.pollOnce());
+    // Both events fire, once each.
+    try testing.expectEqual(@as(usize, 1), rec.file_changed.items.len);
+    try testing.expectEqual(@as(usize, 1), rec.config.items.len);
+    // Nothing more on a quiet poll.
+    try testing.expectEqual(@as(usize, 0), w.pollOnce());
+
+    // The FileChanged half still owns the event for this path, so the
+    // tool-call fallback stands down as it always did.
+    w.start();
+    defer w.stopAndJoin();
+    try testing.expect(isWatchedPath(root, settings_abs));
+}
+
 test "file_watcher: an allocation failure adding a watch path frees it exactly once" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -961,7 +1284,7 @@ test "file_watcher: an allocation failure adding a watch path frees it exactly o
     // `entries.append` failure. Walking the failure index over both of them
     // hits that append, and the testing allocator catches the second free.
     var fail_index: usize = 0;
-    while (fail_index < 24) : (fail_index += 1) {
+    while (fail_index < 40) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         const fa = failing.allocator();
         var w = Watcher.init(fa, .{ .cwd = root }) catch continue;
@@ -969,6 +1292,10 @@ test "file_watcher: an allocation failure adding a watch path frees it exactly o
         w.addWatchName("a.txt") catch {};
         w.addWatchName("b.txt") catch {};
         w.setDynamicPaths(&.{dyn}) catch {};
+        // `addConfigPath` allocates TWICE (path and source) and hands both to
+        // `addAbsolute`, so it has the same shape of double-free to avoid.
+        w.addConfigPath(dyn, "project_settings") catch {};
+        w.addConfigPath("/etc/zcode-does-not-exist.json", "user_settings") catch {};
     }
 }
 
