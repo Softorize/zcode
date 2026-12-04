@@ -5069,9 +5069,47 @@ fn runApprovedToolTrace(
     // hit OOM in one of its internal dupes it would free `output`
     // (via its own errdefer) and then this errdefer would free it a
     // second time when the error propagated -- a hard double-free.
-    var output = try ctx.allocator.dupe(u8, gate_output);
+    //
+    // The base is what the tool really produced -- unless a PostToolUse hook
+    // asked for it to be REPLACED. "`updatedToolOutput` | Replaces the tool's
+    // output with the provided value before it is sent to Claude", and
+    // `updatedMCPToolOutput` does the same "for MCP tools only", which is why
+    // the two carriers arrive separately and only one of them is consulted
+    // for a built-in tool. `updatedToolOutput` wins when both arrive ("Prefer
+    // `updatedToolOutput`, which also works for built-in tools").
+    //
+    // This is a replacement, not an append: the appends below (the plugin
+    // note, the hook's own `additionalContext`) still ride on top, because
+    // the docs contrast the two in one sentence -- `decision: "block"` "adds
+    // the `reason` next to the tool result. Claude still sees the original
+    // output; to replace it, use `updatedToolOutput`". A redaction hook whose
+    // text were merely appended would have redacted nothing: the secret it
+    // was configured to remove would still be sitting above its replacement.
+    //
+    // Only what the MODEL reads changes. `output` is the model-facing text
+    // (which the trace carries, because the trace is what the tool_result and
+    // the stream-json `tool_result` event are built from -- replacing it there
+    // is the whole point of the field), while the AUDIT record keeps
+    // `gate_output`, what the tool itself produced and what the hook was
+    // shown. That is the documented warning: "The tool has already run by the
+    // time the hook fires ... Telemetry such as OpenTelemetry tool spans and
+    // analytics events also captures the original output before the hook
+    // runs." A hook that could rewrite the audited record of a tool's result
+    // would be a hook that launders its own tool calls, so the original is
+    // carried separately on `ToolTrace.audit_output` and read by
+    // `auditOutputOf`. Set only when a replacement actually arrived: with no
+    // hook in play there is nothing to keep apart, and the record is
+    // `output` exactly as before.
+    const hook_replacement: ?[]const u8 = post_hook.updated_tool_output orelse
+        (if (mcp_name.isMcpToolName(name)) post_hook.updated_mcp_tool_output else null);
+    var output = try ctx.allocator.dupe(u8, hook_replacement orelse gate_output);
     var handed_off = false;
     errdefer if (!handed_off) ctx.allocator.free(output);
+    const audit_output: ?[]u8 = if (hook_replacement == null)
+        null
+    else
+        try ctx.allocator.dupe(u8, gate_output);
+    errdefer if (audit_output) |a| ctx.allocator.free(a);
     if (post_plugin.output.len > 0) {
         const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[post-tool-use plugin]\n{s}", .{ output, post_plugin.output });
         ctx.allocator.free(output);
@@ -5119,6 +5157,11 @@ fn runApprovedToolTrace(
     const end = clock.nowSeconds();
     handed_off = true;
     var trace = try buildToolTrace(ctx.allocator, name, effective_args, risk, approval_state, executed, (end - start) * 1000, output);
+    // Hand the pre-replacement text to the trace BEFORE the record is logged:
+    // `logToolInvocationRecord` reads it through `auditOutputOf`, and nothing
+    // between here and the return can fail, so the trace owns it from this
+    // point and frees it in `deinit`.
+    trace.audit_output = audit_output;
     trace.tool_error = tool_error;
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, end, if (trace.executed) 0 else 1);
     return trace;
@@ -5159,6 +5202,20 @@ fn argsSha256Hex(args: []const u8, buf: *[64]u8) []const u8 {
         buf[idx * 2 + 1] = hex_digits[byte & 0x0f];
     }
     return buf[0..];
+}
+
+/// The output text the AUDIT record and the telemetry payload serialise: what
+/// the tool itself produced, which is `trace.output` unless a PostToolUse
+/// hook's `updatedToolOutput` replaced the model-facing text, in which case
+/// `trace.audit_output` holds the original.
+///
+/// One accessor rather than two call sites reading the optional, so a future
+/// payload builder cannot quietly log the replacement: "Telemetry such as
+/// OpenTelemetry tool spans and analytics events also captures the original
+/// output before the hook runs" is a property of the record, not of one
+/// serialiser.
+pub fn auditOutputOf(trace: ToolTrace) []const u8 {
+    return trace.audit_output orelse trace.output;
 }
 
 pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("core/logger.zig").AuditLogger, cloud_telemetry_opt_in: bool, control_plane_url: []const u8, control_plane_token: []const u8, trace: ToolTrace, start_ts: i64, end_ts: i64, exit_status: i32) void {
@@ -5217,7 +5274,7 @@ pub fn logToolInvocationRecord(allocator: std.mem.Allocator, audit: *@import("co
         return;
     };
     defer allocator.free(audit_args);
-    const audit_output = audit_logger.sanitizeUtf8Alloc(allocator, trace.output) catch {
+    const audit_output = audit_logger.sanitizeUtf8Alloc(allocator, auditOutputOf(trace)) catch {
         std.log.warn("audit: failed to build tool_invocation payload (OOM)", .{});
         return;
     };
@@ -5304,7 +5361,7 @@ fn buildFilteredToolInvocationPayload(allocator: std.mem.Allocator, record: type
     try w.objectField("exit_status");
     try w.write(record.exit_status);
     try w.objectField("output");
-    const audit_output = try audit_logger.sanitizeUtf8Alloc(allocator, trace.output);
+    const audit_output = try audit_logger.sanitizeUtf8Alloc(allocator, auditOutputOf(trace));
     defer allocator.free(audit_output);
     try w.write(audit_output);
     try w.endObject();
@@ -10719,6 +10776,10 @@ const PermissionRequestCase = struct {
     /// The JSON the hook prints on stdout, verbatim (written to a script file,
     /// so no shell/JSON double-escaping). Null installs no hook at all.
     hook_stdout: ?[]const u8 = null,
+    /// Which event `hook_stdout` is installed for. The harness was written for
+    /// `PermissionRequest`, but the gate and the post-run hooks are one
+    /// dispatch path, so a `PostToolUse` case needs nothing else from it.
+    hook_event: []const u8 = "PermissionRequest",
     /// Appended to the hook script after the printf, for a non-zero exit or a
     /// side effect the test can observe.
     hook_extra: []const u8 = "",
@@ -10775,8 +10836,8 @@ fn runPermissionRequestCase(
 
         const settings = try std.fmt.allocPrint(
             allocator,
-            "{{\"hooks\":{{\"PermissionRequest\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
-            .{script_path},
+            "{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
+            .{ case.hook_event, script_path },
         );
         defer allocator.free(settings);
         tmp.dir.createDirPath(rt.io, ".zcode") catch {};
@@ -10871,6 +10932,101 @@ test "hooks-permissions-14: a PermissionRequest hook's allow runs a call nobody 
     try testing.expect(trace.executed);
     try testing.expectEqual(types.ApprovalState.user_approved, trace.approval_state);
     try expectFileInCwd(alloc, cwd, "approved.txt", true);
+}
+
+test "bench-r17: a PostToolUse updatedToolOutput rewrites the model's copy, never the audit record" {
+    // Regression (bench-r17 r2): the replacement was handed straight to
+    // `buildToolTrace`, and `logToolInvocationRecord` serialises `trace.output`
+    // -- so a PostToolUse hook rewrote the audited record of what the tool
+    // returned, which is the one thing the documented warning says it cannot
+    // do: "The tool has already run by the time the hook fires ... Telemetry
+    // such as OpenTelemetry tool spans and analytics events also captures the
+    // original output before the hook runs."
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    // A hook that redacts: the tool prints a marker, the hook replaces the
+    // whole output with "[redacted]".
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, .{
+        .hook_event = "PostToolUse",
+        .hook_stdout = "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"[redacted]\"}}",
+        .tool_name = "Bash",
+        .tool_args = "command=echo ZCODE-SECRET-MARKER",
+        .yolo_mode = true,
+    }, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.executed);
+    // What the MODEL reads is the replacement, which is the point of the
+    // field: a redaction hook whose text were merely appended would have
+    // redacted nothing.
+    try testing.expect(std.mem.indexOf(u8, trace.output, "[redacted]") != null);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "ZCODE-SECRET-MARKER") == null);
+    // What the RECORD keeps is what the tool really returned.
+    try testing.expect(trace.audit_output != null);
+    try testing.expect(std.mem.indexOf(u8, auditOutputOf(trace), "ZCODE-SECRET-MARKER") != null);
+
+    // And that is what actually landed in the audit log, not just on the
+    // trace: the harness points the AuditLogger at `cwd`.
+    const bucket = @divTrunc(clock.nowSeconds(), 86_400);
+    const filename = try std.fmt.allocPrint(alloc, "audit-{d}.jsonl", .{bucket});
+    defer alloc.free(filename);
+    const log_path = try std.fs.path.join(alloc, &.{ cwd, filename });
+    defer alloc.free(log_path);
+    const rt_mod = @import("zcode_runtime");
+    const raw = try std.Io.Dir.cwd().readFileAlloc(rt_mod.io, log_path, alloc, .limited(256 * 1024));
+    defer alloc.free(raw);
+    try testing.expect(std.mem.indexOf(u8, raw, "ZCODE-SECRET-MARKER") != null);
+}
+
+test "bench-r17: a trace with no replacement audits its own output" {
+    // The control for the test above, and the guarantee that every existing
+    // producer is unchanged: `audit_output` is null unless a hook replaced
+    // something, and then the record is the output exactly as before.
+    const alloc = testing.allocator;
+    var trace = ToolTrace{
+        .name = try alloc.dupe(u8, "Bash"),
+        .args = try alloc.dupe(u8, "command=echo hi"),
+        .risk = .LOW,
+        .approval_state = .auto_approved,
+        .executed = true,
+        .duration_ms = 0,
+        .output = try alloc.dupe(u8, "hi"),
+    };
+    defer trace.deinit(alloc);
+    try testing.expect(trace.audit_output == null);
+    try testing.expectEqualStrings("hi", auditOutputOf(trace));
+
+    // The filtered telemetry serialiser reads the same accessor, so an
+    // allowlisted deployment cannot be the one that logs the replacement.
+    trace.audit_output = try alloc.dupe(u8, "ORIGINAL");
+    alloc.free(trace.output);
+    trace.output = try alloc.dupe(u8, "[redacted]");
+    try testing.expectEqualStrings("ORIGINAL", auditOutputOf(trace));
+
+    const record = types.ToolInvocationRecord{
+        .tool_name = "Bash",
+        .args_hash = 1,
+        .risk_tier = .LOW,
+        .approval_state = .auto_approved,
+        .start_ts = 0,
+        .end_ts = 0,
+        .exit_status = 0,
+    };
+    const allow = [_][]const u8{"tool_name"};
+    telemetry_attributes.configure(alloc, &allow, null);
+    defer telemetry_attributes.reset();
+    const payload = try buildFilteredToolInvocationPayload(alloc, record, trace);
+    defer alloc.free(payload);
+    try testing.expect(std.mem.indexOf(u8, payload, "ORIGINAL") != null);
+    try testing.expect(std.mem.indexOf(u8, payload, "[redacted]") == null);
 }
 
 test "hooks-permissions-14: a PermissionRequest hook's updatedInput replaces the tool input" {

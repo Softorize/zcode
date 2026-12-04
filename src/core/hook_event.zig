@@ -156,6 +156,53 @@ pub fn isBlockingCapable(e: Event) bool {
     };
 }
 
+/// The four events whose hook runs are documented NOT to announce themselves
+/// on the SDK stream the way every other event's do.
+///
+/// cli-reference, `--include-hook-events`: "Some hook events, such as
+/// `Notification`, `SessionEnd`, `PreCompact`, and `PostCompact`, never
+/// produce a `hook_started` event, even with this flag. For those events,
+/// Claude Code still emits `hook_progress` while a command hook that runs for
+/// more than a second produces output, and emits `hook_response` only when a
+/// hook that runs in the background finishes."
+///
+/// Both halves of that sentence read off this one set, which is why it is a
+/// set and not two copies of four enum arms. `hook_progress` is unrestricted,
+/// so it has no predicate.
+const quiet_lifecycle_events = [_]Event{ .notification, .session_end, .pre_compact, .post_compact };
+
+fn isQuietLifecycleEvent(e: Event) bool {
+    for (quiet_lifecycle_events) |q| {
+        if (q == e) return true;
+    }
+    return false;
+}
+
+/// Does a hook run for this event announce itself with a `hook_started`
+/// stream event?
+///
+/// False for the four `quiet_lifecycle_events`. A consumer counting
+/// `hook_started`/`hook_response` pairs to tell a hung hook from a finished
+/// one has to be able to trust that a start it never saw is a start that was
+/// never meant to arrive -- otherwise the first `SessionEnd` hook in a
+/// `--include-hook-events` stream looks like a hook that started and never
+/// came back.
+pub fn emitsStartedEvent(e: Event) bool {
+    return !isQuietLifecycleEvent(e);
+}
+
+/// Does a SYNCHRONOUS hook run for this event announce its completion with a
+/// `hook_response` stream event?
+///
+/// False for the four `quiet_lifecycle_events`, where the docs scope the event
+/// to background hooks only ("emits `hook_response` only when a hook that runs
+/// in the background finishes"). Asked of the synchronous runner alone, so a
+/// background drain that grows a `hook_response` of its own is not gated by
+/// this.
+pub fn emitsSyncResponseEvent(e: Event) bool {
+    return !isQuietLifecycleEvent(e);
+}
+
 /// Does this event add a hook's PLAIN (non-JSON) stdout to the model's context?
 ///
 /// From the exit-code table in the hooks docs: on exit 0 "Stdout is parsed as
@@ -494,4 +541,31 @@ test "only the four documented events add plain stdout as context" {
     try testing.expect(!addsPlainStdoutAsContext(.post_tool_use));
     try testing.expect(!addsPlainStdoutAsContext(.session_end));
     try testing.expect(!addsPlainStdoutAsContext(.stop));
+}
+
+test "bench-r17: only the four quiet events produce no hook_started" {
+    // "Some hook events, such as Notification, SessionEnd, PreCompact, and
+    // PostCompact, never produce a hook_started event, even with this flag."
+    try testing.expect(!emitsStartedEvent(.notification));
+    try testing.expect(!emitsStartedEvent(.session_end));
+    try testing.expect(!emitsStartedEvent(.pre_compact));
+    try testing.expect(!emitsStartedEvent(.post_compact));
+
+    try testing.expect(emitsStartedEvent(.session_start));
+    try testing.expect(emitsStartedEvent(.setup));
+    try testing.expect(emitsStartedEvent(.pre_tool_use));
+    try testing.expect(emitsStartedEvent(.post_tool_use));
+    try testing.expect(emitsStartedEvent(.stop));
+}
+
+test "bench-r17: the same four events get no synchronous hook_response" {
+    // "...and emits hook_response only when a hook that runs in the
+    // background finishes" -- so the synchronous runner emits none.
+    try testing.expect(!emitsSyncResponseEvent(.notification));
+    try testing.expect(!emitsSyncResponseEvent(.session_end));
+    try testing.expect(!emitsSyncResponseEvent(.pre_compact));
+    try testing.expect(!emitsSyncResponseEvent(.post_compact));
+
+    try testing.expect(emitsSyncResponseEvent(.session_start));
+    try testing.expect(emitsSyncResponseEvent(.pre_tool_use));
 }

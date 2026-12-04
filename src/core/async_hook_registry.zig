@@ -67,6 +67,15 @@ pub const AsyncResponse = struct {
     /// `hookSpecificOutput.additionalContext` from the hook's first sync JSON
     /// line, if any. Injected into the next turn by the caller.
     additional_context: ?[]u8 = null,
+    /// `systemMessage` from the same line. A BACKGROUND hook's goes to the
+    /// model, not to the operator: "Claude Code delivers the
+    /// `additionalContext` and `systemMessage` fields from the hook's JSON
+    /// response to Claude on the next conversation turn ... Unlike a
+    /// synchronous hook's `systemMessage`, neither field is shown to you."
+    /// That is the exact opposite of the synchronous rule, which is why this
+    /// field exists here and why `core/hook_notice.zig` is never fed from the
+    /// background path.
+    system_message: ?[]u8 = null,
     /// A reason/stopReason the hook supplied (used for the rewake continuation).
     reason: ?[]u8 = null,
     /// The hook outran its `timeout_ns` budget and was killed. Its exit code is
@@ -75,6 +84,7 @@ pub const AsyncResponse = struct {
 
     pub fn deinit(self: *AsyncResponse, allocator: std.mem.Allocator) void {
         if (self.additional_context) |v| allocator.free(v);
+        if (self.system_message) |v| allocator.free(v);
         if (self.reason) |v| allocator.free(v);
     }
 };
@@ -163,7 +173,17 @@ pub const Registry = struct {
     /// until it finishes (the session is ending, so a short block is fine).
     /// Same parse/return contract as `checkResponses`; the registry is emptied.
     pub fn finalizeAll(self: *Registry, allocator: std.mem.Allocator) ![]AsyncResponse {
-        return self.collect(allocator, true);
+        const responses = try self.collect(allocator, true);
+        // `collect` removes each entry but keeps the list's backing store, so
+        // a session that ran any background hook leaked it for the rest of
+        // the process -- which a debug run reports as a SafeAllocator leak on
+        // stderr at exit. The session is over and `collect(.., true)` drained
+        // everything, so hand the store back here; `clear` is the only other
+        // path that does, and it is the hard-reset one.
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        self.pending.clearAndFree(allocator);
+        return responses;
     }
 
     /// Kill and drop any remaining background hooks without parsing their
@@ -336,34 +356,65 @@ pub const Registry = struct {
     }
 
     /// Heuristic for "the child has finished" without a non-blocking waitpid
-    /// (the Io abstraction does not expose WNOHANG). We attempt a single
-    /// bounded read; a zero-length read means the writer end closed, i.e. the
-    /// child exited. Any bytes read are stashed on the entry so the later full
-    /// drain does not lose them. A child that has exited reads 0 promptly.
+    /// (the Io abstraction does not expose WNOHANG). We read what is there,
+    /// bounded; a zero-length read means the writer end closed, i.e. the child
+    /// exited. Any bytes read are stashed on the entry so the later full drain
+    /// does not lose them. A child that has exited reads 0 promptly.
     ///
-    /// The read is bounded by `probe_slice_ns` so a child that is RUNNING AND
+    /// Each read is bounded by `probe_slice_ns` so a child that is RUNNING AND
     /// SILENT -- which an unbounded read would sit on until it finally wrote
     /// or exited -- does not stall the turn-boundary poll.
     ///
+    /// It LOOPS, and that is the whole point of the function: the common
+    /// async hook writes its JSON line and exits, so the very first read
+    /// returns bytes and the EOF is one read further on. A single probe
+    /// therefore reported "not done" for a hook that had already finished,
+    /// and only the NEXT poll could see it -- so delivery cost one extra turn
+    /// boundary per 4096 bytes of output. In a `claude -p` run that is fatal
+    /// rather than merely late: the boundaries are the rounds of one turn, a
+    /// short run has two or three, and the hook was still "pending" when
+    /// teardown finalized it as cancelled. Its `additionalContext` was then
+    /// never delivered to anything, which is the documented behaviour
+    /// ("Claude Code delivers the `additionalContext` ... on the next
+    /// conversation turn") failing closed and silent.
+    ///
+    /// Still bounded, two ways: any read that finds nothing within the slice
+    /// ends the poll with "not done" (a child that is streaming steadily is
+    /// read while it has bytes and left alone the moment it pauses), and the
+    /// buffer stops growing at `max_stdout_bytes`, the runaway-output cap.
+    /// Hitting the cap also reports "done" -- the entry is then retired by
+    /// `collect`, whose drain returns `.overflow` on the already-over-cap
+    /// buffer without reading again and force-stops the child. "Done" here
+    /// therefore means "`collect` can finish with this entry now", not
+    /// "the child exited".
+    ///
     /// Implementation note: to keep the registry simple and the acceptance
-    /// tests deterministic, the partial read is buffered into `prefetched`.
+    /// tests deterministic, partial reads are buffered into `prefetched`.
     fn childLikelyDone(allocator: std.mem.Allocator, p: *PendingAsyncHook) bool {
         const out_file = p.child.stdout orelse return true; // no pipe -> reap now
         var buf: [4096]u8 = undefined;
-        const n = readStreamingTimeout(out_file, &buf, probe_slice_ns) catch |err| switch (err) {
-            // Still running with nothing to say: not done, and we did not
-            // block on it.
-            error.Timeout => return false,
-            error.ReadFailed => return true,
-        };
-        if (n == 0) {
-            // EOF: writer closed -> child is done.
-            return true;
+        while (p.prefetched.items.len < max_stdout_bytes) {
+            const n = readStreamingTimeout(out_file, &buf, probe_slice_ns) catch |err| switch (err) {
+                // Still running with nothing to say: not done, and we did not
+                // block on it.
+                error.Timeout => return false,
+                error.ReadFailed => return true,
+            };
+            if (n == 0) {
+                // EOF: writer closed -> child is done.
+                return true;
+            }
+            // Keep what was read and look for the EOF behind it.
+            p.prefetched.appendSlice(allocator, buf[0..n]) catch return true;
         }
-        // The child produced data and may still be running. Stash what we read
-        // so the full drain picks up from here, and report "not done yet".
-        p.prefetched.appendSlice(allocator, buf[0..n]) catch return true;
-        return false;
+        // Past the runaway cap: report it as ready, because the handling it
+        // needs is `collect`'s. The drain there sees a buffer already at the
+        // cap, stops with `.overflow` WITHOUT a single further read, and
+        // `collect` force-stops the child on that status -- so the entry is
+        // retired on this poll with whatever it had written, instead of being
+        // reported "not done" forever (which is what used to happen, one
+        // extra poll per 4096 bytes).
+        return true;
     }
 };
 
@@ -447,13 +498,31 @@ fn drainStdout(allocator: std.mem.Allocator, p: *PendingAsyncHook) !DrainResult 
     if (p.child.stdout) |out_file| {
         var read_buf: [4096]u8 = undefined;
         while (true) {
+            // The runaway cap is checked BEFORE each read, not after, and it
+            // counts the bytes `childLikelyDone` prefetched. Checking it only
+            // after a successful read made it unreachable on the two paths
+            // that matter: the `error.Timeout => continue` branch below jumps
+            // back over a check at the bottom of the loop, so a hook that had
+            // already written its cap's worth and then went silent WITHOUT
+            // exiting -- which is exactly the state `childLikelyDone` reports
+            // "done" for -- span here until its whole `timeout_ns` was spent
+            // (600 s for a command hook, with the registry mutex held), and an
+            // entry with no budget at all fell into the unbounded read below
+            // with the cap already blown. `>=` because `childLikelyDone` stops
+            // prefetching at `>= max_stdout_bytes`, so an exact hit is over
+            // the cap too, not one byte short of it.
+            if (buf.items.len >= max_stdout_bytes) {
+                status = .overflow;
+                break;
+            }
             if (Registry.budgetRemainingNs(p)) |remaining| {
                 if (remaining == 0) {
                     status = .timed_out;
                     break;
                 }
                 const n = readStreamingTimeout(out_file, &read_buf, @min(remaining, probe_slice_ns)) catch |err| switch (err) {
-                    // Nothing yet; loop so the budget gets re-checked.
+                    // Nothing yet; loop so the budget and the cap get
+                    // re-checked.
                     error.Timeout => continue,
                     error.ReadFailed => break,
                 };
@@ -463,10 +532,6 @@ fn drainStdout(allocator: std.mem.Allocator, p: *PendingAsyncHook) !DrainResult 
                 const n = out_file.readStreaming(rt.io, &.{&read_buf}) catch break;
                 if (n == 0) break;
                 try buf.appendSlice(allocator, read_buf[0..n]);
-            }
-            if (buf.items.len > max_stdout_bytes) {
-                status = .overflow;
-                break;
             }
         }
         if (status == .eof) {
@@ -506,6 +571,9 @@ fn buildResponse(allocator: std.mem.Allocator, p: *PendingAsyncHook, drained: ?[
 
     if (parsed.output.additional_context) |ac| {
         response.additional_context = try allocator.dupe(u8, ac);
+    }
+    if (parsed.output.system_message) |sm| {
+        response.system_message = try allocator.dupe(u8, sm);
     }
     const reason = parsed.output.stop_reason orelse parsed.output.reason orelse parsed.output.permission_decision_reason;
     if (reason) |r| {
@@ -654,6 +722,80 @@ test "checkResponses does not block on a running but silent hook" {
     // Still running, so nothing is drained and the entry stays pending.
     try testing.expectEqual(@as(usize, 0), responses.len);
     try testing.expectEqual(@as(usize, 1), reg.count());
+}
+
+test "checkResponses does not block on a hook that ran away and then went silent" {
+    // Regression (bench-r17 r2): `childLikelyDone` reports "done" the moment
+    // `prefetched` reaches `max_stdout_bytes`, but `collect` sets `force` only
+    // from `budgetExhausted` -- so an over-cap entry went on to `drainStdout`
+    // anyway. There the read loop's `error.Timeout => continue` branch jumped
+    // straight back over the overflow check at the bottom, so a hook that had
+    // written its cap's worth of output and then went silent WITHOUT exiting
+    // span in that loop until its whole `timeout_ns` was spent. A command
+    // hook's default budget is `COMMAND_HOOK_TIMEOUT_MS` = 600_000, so the
+    // supposedly non-blocking round-boundary poll could hold the registry
+    // mutex -- and the agent -- for ten minutes.
+    //
+    // The child writes EXACTLY `max_stdout_bytes` and then sleeps: that is the
+    // state the bug needs, because it leaves nothing behind in the pipe for
+    // the drain's first read to find.
+    const alloc = testing.allocator;
+    var reg: Registry = .{};
+    defer reg.clear(alloc);
+
+    const json_line = "{\"hookSpecificOutput\":{\"additionalContext\":\"OVERCAP\"}}";
+    const pad = max_stdout_bytes - (json_line.len + 1);
+    const script = try std.fmt.allocPrint(
+        alloc,
+        "printf '%s\\n' '{s}'; head -c {d} /dev/zero | tr '\\0' x; sleep 600",
+        .{ json_line, pad },
+    );
+    defer alloc.free(script);
+
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    // A 20 s budget stands in for the 600 s default: long enough that burning
+    // it is unmistakable, short enough that a regression fails rather than
+    // hangs the suite.
+    _ = try reg.register(alloc, child, .post_tool_use, false, "runaway", 20 * std.time.ns_per_s, null);
+    child = undefined;
+
+    // Poll the way a turn does. Every INDIVIDUAL poll must come back promptly;
+    // the loop exists only because the child may still be mid-write when the
+    // first one runs.
+    var responses: []AsyncResponse = &.{};
+    const loop_started = clock.nowNanos();
+    var attempt: usize = 0;
+    while (attempt < 300) : (attempt += 1) {
+        const started = clock.nowNanos();
+        responses = try reg.checkResponses(alloc);
+        const poll_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+        try testing.expect(poll_ms < 5_000);
+        if (responses.len > 0) break;
+        alloc.free(responses);
+        responses = &.{};
+        clock.sleepNanos(10 * std.time.ns_per_ms);
+    }
+    defer freeResponses(alloc, responses);
+    const total_ms = @divTrunc(clock.nowNanos() - loop_started, std.time.ns_per_ms);
+
+    // The over-cap entry is dealt with, not left pending, and the budget was
+    // not burned to deal with it.
+    try testing.expectEqual(@as(usize, 1), responses.len);
+    try testing.expectEqual(@as(usize, 0), reg.count());
+    try testing.expect(total_ms < 15_000);
+    // Cut off at the cap, not timed out: the hook was stopped for writing too
+    // much, which is a distinct outcome from outliving its budget.
+    try testing.expect(!responses[0].timed_out);
+    try testing.expectEqual(@as(u8, 1), responses[0].exit_code);
+    // And the bytes it had already written are still parsed, so a runaway hook
+    // whose contract line came first is not silently discarded.
+    try testing.expect(responses[0].additional_context != null);
+    try testing.expectEqualStrings("OVERCAP", responses[0].additional_context.?);
 }
 
 test "asyncRewake hook exiting 2 surfaces rewake with its reason" {

@@ -33,6 +33,7 @@ const cost_mod = @import("cost.zig");
 const budget_control_mod = @import("budget_control.zig");
 const sdk_headless = @import("../sdk/headless.zig");
 const mock_provider = @import("../providers/mock.zig");
+const hook_notice = @import("hook_notice.zig");
 
 const testing = std.testing;
 
@@ -1144,6 +1145,12 @@ test "hooks: a hook that does not set continue:false leaves the loop alone" {
 
     agent_runtime.hooks_test_override = true;
     defer agent_runtime.hooks_test_override = false;
+
+    // The hook's `systemMessage` is a real operator notice, and an emitter
+    // with no listener writes one to stderr. Park it for the duration so this
+    // test does not decorate the runner's output.
+    hook_notice.resetForTest();
+    defer hook_notice.resetForTest();
 
     var h = try Harness.init(alloc, root, cwd);
     defer h.deinit();

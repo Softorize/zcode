@@ -10,6 +10,7 @@ const hook_matcher = @import("hook_matcher.zig");
 const hook_io = @import("hook_io.zig");
 const hook_event = @import("hook_event.zig");
 const hook_output_cap = @import("hook_output_cap.zig");
+const hook_notice = @import("hook_notice.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
@@ -665,6 +666,47 @@ pub const HookRunResult = struct {
     system_message: ?[]u8 = null,
     additional_context: ?[]u8 = null,
     updated_input: ?[]u8 = null,
+    /// The tool result a `PostToolUse` / `PostToolUseFailure` hook asked to
+    /// REPLACE the real one with ("Replaces the tool's output with the
+    /// provided value before it is sent to Claude"), already flattened into
+    /// the text shape zcode's tool-result channel carries -- see
+    /// `flattenUpdatedToolOutput`.
+    ///
+    /// Its own field rather than a fold onto `additional_context`, because
+    /// the two are opposites and the docs say so in one sentence:
+    /// `decision: "block"` "adds the `reason` next to the tool result. Claude
+    /// still sees the original output; to replace it, use
+    /// `updatedToolOutput`". A redaction hook that only appends has redacted
+    /// nothing.
+    ///
+    /// Null when the hook sent nothing, and ALSO when what it sent could not
+    /// be read as a tool output shape -- "If your replacement value doesn't
+    /// match a built-in tool's output shape, Claude can get what the tool
+    /// returned instead of your replacement."
+    updated_tool_output: ?[]u8 = null,
+    /// The same thing from the `updatedMCPToolOutput` spelling, which
+    /// "Replaces the output for MCP tools only". Kept apart from the field
+    /// above instead of merged into it precisely because of that clause: one
+    /// merged carrier would let the MCP-only spelling rewrite a `Bash`
+    /// result, which is the one thing its own documentation rules out. The
+    /// apply site prefers `updated_tool_output` when both arrive, as the docs
+    /// do ("Prefer `updatedToolOutput`, which also works for built-in
+    /// tools").
+    updated_mcp_tool_output: ?[]u8 = null,
+    /// The first user message a `SessionStart` hook supplied: "String used as
+    /// the first user message of the session, in non-interactive mode with
+    /// the `-p` flag. It becomes the first turn even if you pass no prompt. A
+    /// prompt you do pass follows as the next turn."
+    ///
+    /// Cannot share `additional_context`'s carrier: that one is context
+    /// attached to a turn somebody else started, and this one is a turn. The
+    /// consumer has to run a model request for it, which is why only the
+    /// non-interactive driver reads it (`sdk/headless.zig`).
+    ///
+    /// Non-null only on `SessionStart` -- every other event drops it, since
+    /// no other event documents the field and a `PreToolUse` hook must not be
+    /// able to inject a user turn.
+    initial_user_message: ?[]u8 = null,
     permission: HookPermission = .none,
     permission_reason: ?[]u8 = null,
     /// The `decision.updatedPermissions` array a `PermissionRequest` hook
@@ -708,6 +750,9 @@ pub const HookRunResult = struct {
         if (self.system_message) |value| allocator.free(value);
         if (self.additional_context) |value| allocator.free(value);
         if (self.updated_input) |value| allocator.free(value);
+        if (self.updated_tool_output) |value| allocator.free(value);
+        if (self.updated_mcp_tool_output) |value| allocator.free(value);
+        if (self.initial_user_message) |value| allocator.free(value);
         if (self.permission_reason) |value| allocator.free(value);
         if (self.permission_updates) |value| allocator.free(value);
         if (self.elicitation) |*value| value.deinit(allocator);
@@ -2527,7 +2572,10 @@ fn processDef(
     if (run_res.timed_out) {
         // Task 16: a timed-out hook reports a `cancelled` response (reference
         // outcome 'cancelled'), so a consumer sees the run end rather than hang.
-        hook_events.instance.emitResponse(engine_event, hook_id, def.body, "", "", null, .cancelled);
+        // Same synchronous-response carve-out as the success path below.
+        if (hook_event.emitsSyncResponseEvent(engine_event)) {
+            hook_events.instance.emitResponse(engine_event, hook_id, def.body, "", "", null, .cancelled);
+        }
         return failureResult(allocator, ctx, def, last_output, failed, "timed out");
     }
 
@@ -2545,6 +2593,24 @@ fn processDef(
         parsed.output.system_message = null;
         parsed.output.continue_run = null;
     }
+    // The two carriers that belong to ONE event each, dropped for every other
+    // event right here beside the elicitation drop and for the same reason:
+    // a carrier is only a carrier on the event that documents it, and the
+    // cheapest way for that to stay true is for the parse to be narrowed once
+    // rather than for each consumer to re-check which event it is holding.
+    //
+    //   * `initialUserMessage` is SessionStart's. Left universal, any hook
+    //     could inject a user turn -- a PreToolUse guard would get to put
+    //     words in the user's mouth.
+    //   * `updatedToolOutput` / `updatedMCPToolOutput` are PostToolUse's
+    //     ("PostToolUse decision control"), and reach the one seam that can
+    //     apply them. `PostToolUseFailure` shares that seam and the same tool
+    //     result, so it keeps them.
+    if (engine_event != .session_start) parsed.output.initial_user_message = null;
+    if (engine_event != .post_tool_use and engine_event != .post_tool_use_failure) {
+        parsed.output.updated_tool_output = null;
+        parsed.output.updated_mcp_tool_output = null;
+    }
 
     // ── The documented 10,000-character ceiling ───────────────────────────
     // "A hook's `additionalContext`, `systemMessage`, and `initialUserMessage`
@@ -2560,10 +2626,7 @@ fn processDef(
     // becomes context for the four events `addsPlainStdoutAsContext` names,
     // and the stderr that becomes a block reason. Capping downstream instead
     // would mean capping in each consumer, and the consumer that was forgotten
-    // would be the one that floods the request. `initialUserMessage` is the one
-    // documented carrier with nothing to cap: zcode does not parse it yet (see
-    // `hook_io.Output`), and the cap is written per carrier at this seam, so it
-    // gets its `hook_output_cap.apply` call when the field itself lands.
+    // would be the one that floods the request.
     //
     // Every string is measured on its own, so two over-cap carriers from one
     // hook produce two spill files -- which is what "measures each string on
@@ -2580,6 +2643,31 @@ fn processDef(
     }
     if (parsed.output.reason) |v| {
         parsed.output.reason = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "reason"), v);
+    }
+    if (parsed.output.initial_user_message) |v| {
+        parsed.output.initial_user_message = hook_output_cap.apply(allocator, &capped_store, capSite(spill_dir, engine_event, "initialUserMessage"), v);
+    }
+
+    // ── `systemMessage` goes to the OPERATOR, and only to the operator ─────
+    //
+    // "Warning message shown to the user. In Agent SDK and `--output-format
+    // stream-json` output, it can arrive as an `SDKInformationalMessage`."
+    // Broadcast here, after the cap (the cap is measured on the string, so
+    // emitting before it would put the uncapped text on the wire) and before
+    // the `text` precedence below, which is the model-facing channel this
+    // field is deliberately not part of. See `core/hook_notice.zig` for why
+    // it is its own sink and not a `hook_events` phase.
+    //
+    // Synchronous hooks only: this function returns before here for an
+    // `async` / `asyncRewake` def, and that is the documented split --
+    // "Unlike a synchronous hook's `systemMessage`, neither field is shown to
+    // you" for a background hook, whose two fields go to Claude on the next
+    // turn instead.
+    if (parsed.output.system_message) |sm| {
+        hook_notice.instance.emit(.{
+            .hook_event = hook_event.canonicalName(engine_event),
+            .message = sm,
+        });
     }
 
     // What the hook SAID, in the precedence the docs give: an explicit
@@ -2605,9 +2693,23 @@ fn processDef(
         capSite(spill_dir, engine_event, "stderr"),
         std.mem.trim(u8, run_res.stderr, " \t\r\n"),
     );
+    //
+    // A hook whose stdout IS a single JSON object has already said everything
+    // it has to say through the contract's named carriers, so its raw bytes
+    // are never the message. Without this guard the fallback handed the whole
+    // JSON document to `last_output` -- which `agent_tools` appends to the
+    // tool result the model reads -- so a PostToolUse hook whose only output
+    // was `{"systemMessage":"..."}` got an operator warning, and the field
+    // names around it, injected into the conversation. `plain_context`
+    // seventy lines below already carried exactly this guard; the two have to
+    // agree on what "plain" means, because they read the same bytes.
+    //
+    // stderr is unaffected: a JSON-printing hook that exits non-zero still
+    // speaks through stderr, which is what the exit-code table promises.
+    const plain_stdout: []const u8 = if (parsed.isJsonObject()) "" else stdout_text;
     const text = parsed.output.additional_context orelse
         parsed.output.reason orelse
-        (if (stdout_text.len > 0 or run_res.exit_code == 0) stdout_text else stderr_text);
+        (if (plain_stdout.len > 0 or run_res.exit_code == 0) plain_stdout else stderr_text);
     allocator.free(last_output.*);
     last_output.* = try allocator.dupe(u8, text);
 
@@ -2625,7 +2727,14 @@ fn processDef(
     // A blocking outcome is reported as `error`; otherwise `success`. Emitted
     // once here so both the contract-signal early return and the plain
     // fall-through below see a single response event.
-    hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, run_res.stderr, run_res.exit_code, if (blocked) .@"error" else .success);
+    //
+    // Four events are left out, the same four that produce no `hook_started`:
+    // for them Claude Code "emits `hook_response` only when a hook that runs
+    // in the background finishes", and this is the SYNCHRONOUS runner -- see
+    // `hook_event.emitsSyncResponseEvent`.
+    if (hook_event.emitsSyncResponseEvent(engine_event)) {
+        hook_events.instance.emitResponse(engine_event, hook_id, def.body, run_res.stdout, run_res.stderr, run_res.exit_code, if (blocked) .@"error" else .success);
+    }
 
     // ── The elicitation answer, in the documented precedence ──────────────
     //
@@ -2706,11 +2815,29 @@ fn processDef(
         }
     }
 
+    // The flattened replacement tool result(s), if the hook asked for one.
+    // Flattened HERE rather than at the apply site so an unreadable
+    // replacement is already null by the time anything can act on it: "If
+    // your replacement value doesn't match a built-in tool's output shape,
+    // Claude can get what the tool returned instead of your replacement."
+    const replacement = try flattenUpdatedToolOutput(allocator, parsed.output.updated_tool_output);
+    errdefer if (replacement) |r| allocator.free(r);
+    const mcp_replacement = try flattenUpdatedToolOutput(allocator, parsed.output.updated_mcp_tool_output);
+    errdefer if (mcp_replacement) |r| allocator.free(r);
+
     // A blocking hook short-circuits; a non-blocking hook that carried
     // any contract signal (continue:false, suppressOutput, a permission
-    // decision, an injected context/message, updated input, retry)
-    // also returns immediately so the caller sees those fields rather
-    // than having them overwritten by a later hook's plainer result.
+    // decision, an injected context/message, updated input or tool output,
+    // a first user message, retry) also returns immediately so the caller
+    // sees those fields rather than having them overwritten by a later
+    // hook's plainer result.
+    //
+    // `updated_tool_output` and `initial_user_message` belong on this list
+    // for exactly the reason the list exists: a redaction hook whose only
+    // output is `{"updatedToolOutput":{...}}` carries no other signal, so
+    // without them it returned `null` here, dispatch read that as "this hook
+    // said nothing", and the replacement was dropped before any consumer
+    // could see it.
     const has_signal = blocked or
         (parsed.output.continue_run orelse true) == false or
         (parsed.output.suppress_output orelse false) or
@@ -2719,6 +2846,9 @@ fn processDef(
         plain_context != null or
         parsed.output.system_message != null or
         parsed.output.updated_input != null or
+        replacement != null or
+        mcp_replacement != null or
+        parsed.output.initial_user_message != null or
         (parsed.output.retry orelse false);
 
     if (has_signal) {
@@ -2732,6 +2862,9 @@ fn processDef(
             .system_message = try dupeOpt(allocator, parsed.output.system_message),
             .additional_context = try dupeOpt(allocator, parsed.output.additional_context orelse plain_context),
             .updated_input = try flattenUpdatedInput(allocator, parsed.output.updated_input),
+            .updated_tool_output = replacement,
+            .updated_mcp_tool_output = mcp_replacement,
+            .initial_user_message = try dupeOpt(allocator, parsed.output.initial_user_message),
             .permission = mapPermission(parsed.output.permission_decision),
             .permission_reason = try dupeOpt(allocator, parsed.output.permission_decision_reason orelse parsed.output.reason),
             .permission_updates = try dupeOpt(allocator, parsed.output.decision_updated_permissions),
@@ -2775,6 +2908,69 @@ pub fn flattenUpdatedInput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u
     defer parsed.deinit();
     if (parsed.value != .object) return try allocator.dupe(u8, json);
     return try parse_helpers.argsToKvText(allocator, parsed.value);
+}
+
+/// Convert a hook's `updatedToolOutput` / `updatedMCPToolOutput` -- a JSON
+/// value in the shape of *the tool's own output* -- into the flat text zcode's
+/// tool-result channel carries, or null when it is not a shape this can read.
+///
+/// The documented shapes, and nothing else:
+///
+///   * **A string.** "For an MCP tool, return a string or an array of content
+///     blocks." Used verbatim.
+///   * **An object with `stdout` / `stderr`.** The built-in shape the docs'
+///     own worked example uses: "the `Bash` tool returns an object with
+///     `stdout`, `stderr`, `interrupted`, and `isImage` fields". stdout is the
+///     result; a non-empty stderr follows it, because a replacement that
+///     dropped it would hide the half a redaction hook most often rewrites.
+///   * **An array of content blocks.** `[{"type":"text","text":"[redacted]"}]`
+///     -- every `text` field, joined by newlines, which is how a content-block
+///     list reads once zcode's single-string tool channel has it.
+///
+/// Anything else returns null, and null means "do not replace". That is the
+/// documented failure mode rather than a guess: "If your replacement value
+/// doesn't match a built-in tool's output shape, Claude can get what the tool
+/// returned instead of your replacement." Re-serializing an unrecognised
+/// object into the result instead would hand the model a JSON blob it has no
+/// reason to read as a tool result -- which is the same mistake as letting a
+/// hook's raw stdout JSON through, one seam over.
+///
+/// A recognised shape whose text is legitimately EMPTY (`{"stdout":""}`) still
+/// replaces, and returns an empty string: blanking a tool result is exactly
+/// what a redaction hook may want, and is distinguishable from null here.
+pub fn flattenUpdatedToolOutput(allocator: std.mem.Allocator, raw: ?[]const u8) !?[]u8 {
+    const json = raw orelse return null;
+    var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, json) catch return null;
+    defer parsed.deinit();
+    return switch (parsed.value) {
+        .string => |s| try allocator.dupe(u8, s),
+        .object => |obj| blk: {
+            const out = if (obj.get("stdout")) |v| (if (v == .string) v.string else "") else null;
+            const err = if (obj.get("stderr")) |v| (if (v == .string) v.string else "") else null;
+            if (out == null and err == null) break :blk null;
+            const out_text = out orelse "";
+            const err_text = err orelse "";
+            if (err_text.len == 0) break :blk try allocator.dupe(u8, out_text);
+            if (out_text.len == 0) break :blk try allocator.dupe(u8, err_text);
+            break :blk try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ out_text, err_text });
+        },
+        .array => |items| blk: {
+            var sb = std_io.StringBuilder.init(allocator);
+            defer sb.deinit();
+            var wrote = false;
+            for (items.items) |item| {
+                if (item != .object) continue;
+                const t = item.object.get("text") orelse continue;
+                if (t != .string) continue;
+                if (wrote) try sb.writer().writeAll("\n");
+                try sb.writer().writeAll(t.string);
+                wrote = true;
+            }
+            if (!wrote) break :blk null;
+            break :blk try sb.toOwnedSlice();
+        },
+        else => null,
+    };
 }
 
 /// What a failed hook does to the event, once `onFailure` is taken into
@@ -4642,6 +4838,122 @@ test "a PermissionRequest decision object maps onto permission and updated_input
     // The rewritten input arrives in the flattened arg dialect the tools read.
     const arg_parse = @import("../tools/arg_parse.zig");
     try testing.expectEqualStrings("touch rewritten.txt", arg_parse.getArg(result.updated_input.?, "command").?);
+}
+
+test "bench-r17: a PostToolUse updatedToolOutput travels as a replacement" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":{\"stdout\":\"[redacted]\",\"stderr\":\"\",\"interrupted\":false,\"isImage\":false}}}'"}]}]}}
+    ,
+        .post_tool_use,
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+    // The replacement arrives in the flat text the tool-result channel carries.
+    try testing.expectEqualStrings("[redacted]", result.updated_tool_output.?);
+    // And the hook's raw JSON is NOT what the model is told the tool said: a
+    // hook whose only output is `hookSpecificOutput` has spoken through the
+    // contract, so its bytes are not a message.
+    try testing.expectEqualStrings("", result.output);
+}
+
+test "bench-r17: a hook's systemMessage never becomes model-facing output" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // The sink the field IS documented to reach: "Warning message shown to
+    // the user. In Agent SDK and --output-format stream-json output, it can
+    // arrive as an SDKInformationalMessage."
+    const Capture = struct {
+        var count: usize = 0;
+        var buf: [256]u8 = undefined;
+        var len: usize = 0;
+        fn onNotice(notice: hook_notice.Notice) void {
+            count += 1;
+            len = @min(notice.message.len, buf.len);
+            @memcpy(buf[0..len], notice.message[0..len]);
+        }
+        fn message() []const u8 {
+            return buf[0..len];
+        }
+    };
+    Capture.count = 0;
+    Capture.len = 0;
+    hook_notice.resetForTest();
+    defer hook_notice.resetForTest();
+    hook_notice.instance.setListener(Capture.onNotice);
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"systemMessage\":\"MARKER-OPERATOR-ONLY\"}'"}]}]}}
+    ,
+        .post_tool_use,
+    );
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    // The operator sees it...
+    try testing.expectEqual(@as(usize, 1), Capture.count);
+    try testing.expectEqualStrings("MARKER-OPERATOR-ONLY", Capture.message());
+    try testing.expectEqualStrings("MARKER-OPERATOR-ONLY", result.system_message.?);
+
+    // ...and the model does not. `output` is what `agent_tools` appends to
+    // the tool result, and `additional_context` is the carrier that is
+    // documented to reach Claude; neither may carry a systemMessage, nor the
+    // raw JSON that held it.
+    try testing.expectEqualStrings("", result.output);
+    try testing.expect(result.additional_context == null);
+}
+
+test "bench-r17: only SessionStart can carry an initialUserMessage" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var ss = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"initialUserMessage\":\"MARKER-FIRST-TURN\"}}'"}]}]}}
+    ,
+        .session_start,
+    );
+    defer ss.deinit(alloc);
+    try testing.expectEqualStrings("MARKER-FIRST-TURN", ss.initial_user_message.?);
+
+    // A PreToolUse hook printing the same field gets nothing: no other event
+    // documents it, and a tool guard must not be able to put words in the
+    // user's mouth.
+    var pt = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"initialUserMessage\":\"MARKER-FIRST-TURN\"}}'"}]}]}}
+    ,
+        .pre_tool_use,
+    );
+    defer pt.deinit(alloc);
+    try testing.expect(pt.initial_user_message == null);
 }
 
 test "a PermissionRequest allow carries its updatedPermissions entries" {
@@ -7105,6 +7417,62 @@ test "flattenUpdatedInput passes a non-object through unchanged" {
     defer alloc.free(same);
     try testing.expectEqualStrings("not json at all", same);
     try testing.expect((try flattenUpdatedInput(alloc, null)) == null);
+}
+
+test "bench-r17: flattenUpdatedToolOutput reads the documented Bash shape" {
+    const alloc = testing.allocator;
+    // The docs' own worked example: "the Bash tool returns an object with
+    // stdout, stderr, interrupted, and isImage fields".
+    const only_out = (try flattenUpdatedToolOutput(
+        alloc,
+        "{\"stdout\":\"[redacted]\",\"stderr\":\"\",\"interrupted\":false,\"isImage\":false}",
+    )).?;
+    defer alloc.free(only_out);
+    try testing.expectEqualStrings("[redacted]", only_out);
+
+    // A replacement that keeps a stderr half: both arrive, stdout first.
+    const both = (try flattenUpdatedToolOutput(
+        alloc,
+        "{\"stdout\":\"out\",\"stderr\":\"err\"}",
+    )).?;
+    defer alloc.free(both);
+    try testing.expectEqualStrings("out\nerr", both);
+
+    // Blanking a result is a legitimate replacement, and is NOT "no
+    // replacement": an empty string, not null.
+    const blanked = (try flattenUpdatedToolOutput(alloc, "{\"stdout\":\"\"}")).?;
+    defer alloc.free(blanked);
+    try testing.expectEqualStrings("", blanked);
+}
+
+test "bench-r17: flattenUpdatedToolOutput reads a string and content blocks" {
+    const alloc = testing.allocator;
+    // "For an MCP tool, return a string or an array of content blocks, such
+    // as [{\"type\": \"text\", \"text\": \"[redacted]\"}]."
+    const str = (try flattenUpdatedToolOutput(alloc, "\"[redacted]\"")).?;
+    defer alloc.free(str);
+    try testing.expectEqualStrings("[redacted]", str);
+
+    const blocks = (try flattenUpdatedToolOutput(
+        alloc,
+        "[{\"type\":\"text\",\"text\":\"first\"},{\"type\":\"text\",\"text\":\"second\"}]",
+    )).?;
+    defer alloc.free(blocks);
+    try testing.expectEqualStrings("first\nsecond", blocks);
+}
+
+test "bench-r17: an unreadable updatedToolOutput replaces nothing" {
+    const alloc = testing.allocator;
+    // "If your replacement value doesn't match a built-in tool's output
+    // shape, Claude can get what the tool returned instead of your
+    // replacement." Null is how this function says "do not replace", which
+    // is strictly better than handing the model a JSON blob to read as a
+    // tool result.
+    try testing.expect((try flattenUpdatedToolOutput(alloc, null)) == null);
+    try testing.expect((try flattenUpdatedToolOutput(alloc, "{\"result\":\"oops\"}")) == null);
+    try testing.expect((try flattenUpdatedToolOutput(alloc, "[1,2,3]")) == null);
+    try testing.expect((try flattenUpdatedToolOutput(alloc, "17")) == null);
+    try testing.expect((try flattenUpdatedToolOutput(alloc, "not json at all")) == null);
 }
 
 // ── bench-r8: a plugin's `hooks/hooks.json` ────────────────────────────────
