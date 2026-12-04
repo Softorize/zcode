@@ -51,12 +51,21 @@ It covers startup and SIGWINCH, multi-line input, Ctrl-C / Ctrl-D / Esc,
 history recall, slash commands, interactive permission prompts and mode
 switching, `@file` mentions, `!` shell mode, bracketed paste, `--continue`, a
 40-column terminal, `NO_COLOR` with `TERM=dumb`, piped stdin against a TTY
-stdout, and whether the terminal is handed back usable on exit. Python 3 stdlib
-only (`pty`, `termios`, `select`, `struct`), deterministic against the same
-scripted mock, with its own `reference_status.json` and `baseline.json` ratchet
-and its own **non-blocking** CI job. 25 scenarios; the reference passes all 25
-and zcode passes 19. See `bench/tui/README.md` for the six gaps and for why a
-screen model, a behavioural readiness barrier and a process-group kill are all
+stdout, and whether the terminal is handed back usable on exit. A second round
+added the rest of the documented interactive surface: the readline editing keys
+and the cursor, wrapped and wide/emoji input, Ctrl-L / Ctrl-O / Ctrl-B /
+Ctrl-Z, vim editing mode, queued prompts, the rewind menu and checkpoint
+restore, the locally answered commands (`/context`, `/config`, `/status`,
+`/memory`, `/permissions`, `/agents`, `/resume`, `/mcp`, `/terminal-setup`),
+the ones that ask the model (`/compact`, `/init`, `/review`), `/export`,
+`/add-dir`, a custom slash command, a custom status line, a custom output
+style, hooks and MCP inside a session, 200x60 and 20x10 terminals, and SIGTERM
+and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
+deterministic against the same scripted mock, with its own
+`reference_status.json` and `baseline.json` ratchet and its own
+**non-blocking** CI job. 66 scenarios; the reference passes all 66 and zcode
+passes 54. See `bench/tui/README.md` for the twelve gaps and for why a screen
+model, a behavioural readiness barrier and a process-group kill are all
 load-bearing.
 
 ---
@@ -106,7 +115,7 @@ reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
 **Current score: 541 / 541 = 100%** (zcode 0.12.94, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **25 / 25 = 100%** separately.
+The interactive tier (`bench/tui/`) scores **54 / 66 = 82%** separately.
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found

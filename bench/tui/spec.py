@@ -12,6 +12,8 @@ that must hold afterwards.
       "title": "Ctrl-D at an empty prompt exits the session",
       "doc_url": "https://code.claude.com/docs/en/interactive-mode",
       "notes": "free text for the next human",
+      "scored": true,          // false + "unscored_reason" keeps it out of
+                               // the parity denominator (see README/Scoring)
 
       "model": "claude-sonnet-4-5-20250929",
       "timeout_sec": 120,
@@ -38,7 +40,10 @@ that must hold afterwards.
 Validation is strict on purpose: an unknown step op or assertion type is a
 malformed scenario (exit 2), never a silently skipped check.  A scenario with
 no ``doc_url`` is inadmissible -- the provenance rule in ``bench/README.md``
-applies to this tier unchanged.
+applies to this tier unchanged.  ``scored: false`` is inadmissible without an
+``unscored_reason``, because dropping a scenario out of the parity denominator
+is a claim about what its assertions cannot tell apart and the next reader is
+owed that claim in writing.
 """
 
 import json
@@ -60,6 +65,11 @@ STEP_OPS = {
     "signal",      # send a signal to the process group
     "permission_allow",  # the adapter's affirmative answer to a permission prompt
     "permission_deny",   # the adapter's refusal
+    "rewind_restore_code",  # the adapter's "restore the code" answer to an open rewind menu
+    "directory_trust_allow",  # the adapter's "yes, add it" answer to a directory-trust question
+    "expect_file",     # wait until a path exists (fails if it never does)
+    "expect_no_file",  # assert a path does NOT exist at this point in the run
+    "expect_termios",  # wait until the pty's line discipline matches
     "await_exit",  # wait for the process to exit (fails if it does not)
     "snapshot",    # label the screen in the step log, for failure reports
 }
@@ -104,18 +114,27 @@ class SpecError(Exception):
 
 
 def expand(value, mapping):
-    """Expand ``{TOKEN}`` placeholders through any JSON structure."""
+    """Expand ``{TOKEN}`` placeholders through any JSON structure.
+
+    Object **keys** are expanded as well as values, exactly as the scripted
+    tier's ``bench/scenario.py`` does.  ``setup.files`` is keyed by path, so a
+    scenario that writes ``{COMMANDS_DIR}/x.md`` names the file in the key and
+    nowhere else; leaving keys alone silently created a directory literally
+    called ``{COMMANDS_DIR}`` under the work dir and the CLI never saw the
+    file -- a scenario that was testing nothing while appearing to fail on the
+    product.
+    """
     if isinstance(value, str):
         out = value
         for key, replacement in mapping.items():
             token = "{%s}" % key
             if token in out:
-                out = out.replace(token, replacement)
+                out = out.replace(token, str(replacement))
         return out
     if isinstance(value, list):
         return [expand(item, mapping) for item in value]
     if isinstance(value, dict):
-        return {key: expand(item, mapping) for key, item in value.items()}
+        return {expand(key, mapping): expand(item, mapping) for key, item in value.items()}
     return value
 
 
@@ -137,6 +156,13 @@ class Scenario(object):
         self.cli = raw.get("cli") or {}
         self.steps = raw.get("steps") or []
         self.assertions = raw.get("assertions") or []
+        # A scenario whose assertions cannot tell the behaviour under test
+        # from a CLI that does not implement it at all is **unscored**: it is
+        # still run, still ratcheted, still a guard against the session
+        # wedging, but it is kept out of the parity denominator so it cannot
+        # inflate the headline number.  Declaring one costs a reason.
+        self.scored = raw.get("scored", True) is not False
+        self.unscored_reason = raw.get("unscored_reason") or ""
 
     # -- per-CLI pieces -------------------------------------------------
     def args_for(self, cli):
@@ -175,6 +201,11 @@ def validate(raw, path):
         raise SpecError("%s: id %r must equal the file name %r" % (path, raw["id"], stem))
     if not str(raw["doc_url"]).startswith("http"):
         raise SpecError("%s: doc_url must be a public URL" % path)
+    if raw.get("scored") is False and not raw.get("unscored_reason"):
+        raise SpecError("%s: scored:false needs an 'unscored_reason' saying what "
+                        "the assertions cannot tell apart" % path)
+    if raw.get("scored") is not False and raw.get("unscored_reason"):
+        raise SpecError("%s: 'unscored_reason' without scored:false" % path)
     for step in raw["steps"]:
         if not isinstance(step, dict) or "op" not in step:
             raise SpecError("%s: every step needs an 'op'" % path)

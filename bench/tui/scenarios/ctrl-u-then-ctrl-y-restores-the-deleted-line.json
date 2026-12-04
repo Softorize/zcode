@@ -1,0 +1,38 @@
+{
+  "id": "ctrl-u-then-ctrl-y-restores-the-deleted-line",
+  "title": "Ctrl-U clears the line and Ctrl-Y pastes it back, and the restored text is what is sent",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Two documented rows of the text-editing table in one contract, because neither half means anything alone: Ctrl+U 'Delete from cursor to line start. Stores deleted text for pasting', and Ctrl+Y 'Pastes the text you last deleted with one of the word or line deletion shortcuts'. The oracle is the request: the full typed line has to arrive intact after being deleted and pasted back, which no screen reading can fake. The intermediate state is checked too -- the marker has to actually leave the screen -- so a CLI where Ctrl-U does nothing cannot pass by leaving the text alone.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-YANK-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "Answer about BENCHTUI-YANKED-LINE-37 only."},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-u"},
+    {"op": "expect_gone", "value": "BENCHTUI-YANKED-LINE-37", "timeout_sec": 20},
+    {"op": "key", "name": "ctrl-y"},
+    {"op": "expect", "value": "BENCHTUI-YANKED-LINE-37", "where": "screen", "timeout_sec": 20},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-YANK-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "Answer about BENCHTUI-YANKED-LINE-37 only.",
+     "because": "the line came back whole, not partially"},
+    {"type": "process_running"}
+  ]
+}

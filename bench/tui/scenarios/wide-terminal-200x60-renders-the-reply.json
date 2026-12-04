@@ -1,0 +1,33 @@
+{
+  "id": "wide-terminal-200x60-renders-the-reply",
+  "title": "A 200x60 terminal takes a prompt and renders the reply without overflowing",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The counterpart to the existing 40-column scenario: a layout that hard-codes eighty columns is as wrong on a very wide terminal as on a narrow one, and the failure is quieter -- a box rule drawn at a fixed width, or a line padded past the grid. max_line_width catches the overflow, since a rendered line longer than the grid can only come from a CLI writing past the right edge. The reply marker is short so nothing about the assertion depends on wrapping, and the screen model must have understood every escape, which a resize-heavy repaint is a good way to break.",
+
+  "timeout_sec": 200,
+  "term": {"cols": 200, "rows": 60},
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-WIDE200-OK", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Short answer please."},
+    {"op": "expect", "value": "BENCHTUI-WIDE200-OK", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-WIDE200-OK"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "max_line_width", "max": 200,
+     "because": "nothing may be drawn past the right edge of the grid"},
+    {"type": "no_unknown_escapes", "max": 0},
+    {"type": "process_running"}
+  ]
+}

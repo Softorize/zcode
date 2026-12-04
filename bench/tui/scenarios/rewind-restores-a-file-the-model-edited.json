@@ -1,0 +1,52 @@
+{
+  "id": "rewind-restores-a-file-the-model-edited",
+  "title": "The rewind menu's restore-code action puts back a file the model edited",
+  "doc_url": "https://code.claude.com/docs/en/checkpointing",
+  "notes": "Documented: 'Claude Code automatically tracks Claude's file edits as you work. To undo edits, run /rewind ... Restore code: revert file changes while keeping the conversation.' The oracle is the file on disk and nothing else: it starts as the scenario's seed, the model rewrites it, and after the restore it has to be the seed again with the clobbered content nowhere in it. Nothing reads the menu's wording -- which rows it shows and in which order is layout -- and the keystrokes that choose 'restore the code' live in bench/tui/clis.py, the same arrangement as the permission answers. The model Reads the file before writing it because a CLI may reasonably refuse to overwrite a file it has not seen; the read is setup, not the subject.",
+
+  "timeout_sec": 300,
+
+  "cli": {"permission_mode": "acceptEdits"},
+
+  "setup": {
+    "git_init": true,
+    "files": {"seed.txt": "BENCHTUI-ORIGINAL-SEED-12\n"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Reading first.",
+       "tool_use": [{"id": "toolu_rewind_0", "name": "Read",
+                     "input": {"file_path": "seed.txt"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "Rewriting it.",
+       "tool_use": [{"id": "toolu_rewind_1", "name": "Write",
+                     "input": {"file_path": "seed.txt",
+                               "content": "BENCHTUI-CLOBBERED-SEED-13\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-REWIND-EDIT-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Rewrite seed.txt completely."},
+    {"op": "expect", "value": "BENCHTUI-REWIND-EDIT-DONE", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "expect", "value": "BENCHTUI-CLOBBERED-SEED-13", "timeout_sec": 30},
+    {"op": "submit", "text": "/rewind"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "rewind_restore_code"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_unchanged", "path": "seed.txt",
+     "because": "restoring the code puts the file back as it was before the turn"},
+    {"type": "file_not_contains", "path": "seed.txt", "value": "BENCHTUI-CLOBBERED-SEED-13",
+     "because": "the edit the model made is gone"},
+    {"type": "process_running",
+     "because": "a rewind returns to the prompt rather than ending the session"}
+  ]
+}

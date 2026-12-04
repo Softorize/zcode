@@ -76,6 +76,7 @@ KEYS = {
     "ctrl-r": b"\x12",
     "ctrl-u": b"\x15",
     "ctrl-w": b"\x17",
+    "ctrl-y": b"\x19",
     "ctrl-z": b"\x1a",
     "alt-enter": b"\x1b\r",
     # A literal backslash followed by Enter: the documented way to continue a

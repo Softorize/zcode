@@ -246,7 +246,61 @@ def _expect_gone(session, needle, timeout):
     return needle not in session.screen_text()
 
 
-def drive(session, scenario, cli_spec, deadline, step_log):
+def send_answer(session, sequence, gap=0.2):
+    """Send one of the adapter's answer sequences (see ``clis.py``).
+
+    An entry is either a key name from ``ptysession.KEYS`` or ``type:<text>``
+    for literal characters -- a numbered option list is answered with a digit
+    and a yes/no question with a letter, and neither is a named key.
+    """
+    for entry in sequence:
+        if entry.startswith("type:"):
+            session.send(entry[len("type:"):])
+        else:
+            session.send_key(entry)
+        session.pump(gap)
+
+
+def _expect_file(session, workdir, declared, timeout, want):
+    """Does `declared` exist (or not) on disk, pumping the pty while waiting.
+
+    A file is the one oracle in this tier that is ordered in *time* rather
+    than at the end of the run: "the backgrounded command had not finished yet
+    when the next prompt was answered" is an assertion about a moment, and the
+    end-of-run file checks cannot express it.
+    """
+    path = declared if os.path.isabs(declared) else os.path.join(workdir, declared)
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        if os.path.exists(path) == want:
+            return True
+        if time.time() >= deadline:
+            return os.path.exists(path) == want
+        session.pump(0.05)
+
+
+def _expect_termios(session, want, timeout):
+    """Wait until the pty's line discipline matches `want`; describe it if not.
+
+    This is the oracle `terminal_restored` applies after the child is gone,
+    read *during* the run instead -- which is the only way to check that a
+    suspended CLI handed the terminal back before it stopped.
+    """
+    deadline = time.time() + timeout
+    attrs = None
+    while True:
+        attrs = session.capture_termios()
+        if attrs is not None and all(attrs.get(k) == v for k, v in want.items()):
+            return "ok"
+        if time.time() >= deadline:
+            break
+        session.pump(0.05)
+    if attrs is None:
+        return "the pty's line discipline could not be read"
+    return str({k: attrs.get(k) for k in sorted(want)})
+
+
+def drive(session, scenario, cli_spec, deadline, step_log, workdir):
     for index, step in enumerate(scenario.steps):
         op = step["op"]
         label = "step %d (%s)" % (index + 1, op)
@@ -297,13 +351,29 @@ def drive(session, scenario, cli_spec, deadline, step_log):
         elif op == "signal":
             session.signal_group(getattr(signal, step["name"]))
         elif op == "permission_allow":
-            for name in cli_spec.permission_allow:
-                session.send_key(name)
-                session.pump(0.2)
+            send_answer(session, cli_spec.permission_allow)
         elif op == "permission_deny":
-            for name in cli_spec.permission_deny:
-                session.send_key(name)
-                session.pump(0.2)
+            send_answer(session, cli_spec.permission_deny)
+        elif op == "rewind_restore_code":
+            send_answer(session, cli_spec.rewind_restore_code,
+                        gap=float(step.get("gap", 0.6)))
+        elif op == "directory_trust_allow":
+            send_answer(session, cli_spec.directory_trust_allow,
+                        gap=float(step.get("gap", 0.4)))
+        elif op == "expect_file":
+            if not _expect_file(session, workdir, step["path"], budget, want=True):
+                raise StepError(label, "%s exists" % step["path"],
+                                "it does not, after %.1fs" % budget)
+        elif op == "expect_no_file":
+            if not _expect_file(session, workdir, step["path"], 0.0, want=False):
+                raise StepError(label, "%s does not exist yet" % step["path"],
+                                "it already does")
+        elif op == "expect_termios":
+            want = {k: bool(v) for k, v in step.items()
+                    if k in ("echo", "icanon", "isig", "opost", "icrnl")}
+            got = _expect_termios(session, want, budget)
+            if got != "ok":
+                raise StepError(label, "line discipline %s" % want, got)
         elif op == "await_exit":
             if not session.wait_exit(budget):
                 raise StepError(label, "the process exits",
@@ -367,6 +437,8 @@ def run_one(scenario, cli_name, keep=False, verbose=False):
     result = {
         "id": scenario.id,
         "title": scenario.title,
+        "scored": scenario.scored,
+        "unscored_reason": scenario.unscored_reason,
         "cli": cli_name,
         "status": "error",
         "failures": [],
@@ -456,7 +528,7 @@ def run_one(scenario, cli_name, keep=False, verbose=False):
         step_log = []
         step_failure = None
         try:
-            drive(session, bound, cli_spec, deadline, step_log)
+            drive(session, bound, cli_spec, deadline, step_log, ctx.workdir)
         except StepError as err:
             step_failure = err.failure
 
@@ -547,17 +619,30 @@ def summarise(results):
 
 
 def parity_score(zcode_results, reference_status):
+    """zcode passes / the scenarios the reference passes -- **scored ones only**.
+
+    Two kinds of scenario are excluded from the denominator, for opposite
+    reasons.  One the reference fails is evidence the *scenario* is wrong.
+    One the scenario itself declares ``scored: false`` is a scenario whose
+    assertions cannot tell the behaviour under test from a CLI that does not
+    implement it, so counting it would inflate the number with a check that
+    discriminates nothing.  Both are reported rather than silently dropped.
+    """
     reference_passes = {
         scenario_id for scenario_id, row in (reference_status.get("scenarios") or {}).items()
         if row.get("status") == "pass"
     }
-    considered = [r for r in zcode_results if r["id"] in reference_passes]
+    eligible = [r for r in zcode_results if r["id"] in reference_passes]
+    unscored = [r for r in eligible if r.get("scored") is False]
+    considered = [r for r in eligible if r.get("scored") is not False]
     passed = [r for r in considered if r["status"] == "pass"]
     return {
         "reference_passes": len(reference_passes),
         "considered": len(considered),
         "zcode_passes": len(passed),
         "score": (len(passed) / len(considered)) if considered else None,
+        "unscored": sorted(r["id"] for r in unscored),
+        "unscored_passes": sorted(r["id"] for r in unscored if r["status"] == "pass"),
         "missing_from_run": sorted(reference_passes - {r["id"] for r in zcode_results}),
     }
 
@@ -694,7 +779,8 @@ def main(argv=None):
 
     if args.list:
         for item in scenarios:
-            say("%-52s %s" % (item.id, item.title))
+            say("%-52s %s%s" % (item.id, "" if item.scored else "[unscored] ",
+                                item.title))
         return 0
     if not scenarios:
         sys.stderr.write("bench/tui: no scenarios matched\n")
@@ -719,9 +805,15 @@ def main(argv=None):
             extra["parity"] = parity_score(results, load_json(REFERENCE_STATUS_PATH, {}))
             score = extra["parity"]["score"]
             if score is not None:
-                say("  parity score: %.0f%% (%d/%d of the scenarios the reference passes)"
+                say("  parity score: %.0f%% (%d/%d of the SCORED scenarios the "
+                    "reference passes)"
                     % (score * 100, extra["parity"]["zcode_passes"],
                        extra["parity"]["considered"]))
+            unscored = extra["parity"]["unscored"]
+            if unscored:
+                say("  unscored (no oracle for the behaviour under test, %d of them "
+                    "passing): %s"
+                    % (len(extra["parity"]["unscored_passes"]), ", ".join(unscored)))
         path, payload = write_results(cli_name, results, extra)
         payloads[cli_name] = payload
         say("  wrote %s" % path)

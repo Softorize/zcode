@@ -1,0 +1,33 @@
+{
+  "id": "slash-memory-lists-the-project-instructions-file",
+  "title": "/memory lists the project's CLAUDE.md among the memory files",
+  "doc_url": "https://code.claude.com/docs/en/memory",
+  "notes": "Documented: '/memory lists your CLAUDE.md, CLAUDE.local.md, and other memory file locations across user and project scopes'. The asserted string is a file name the documentation itself names and that the scenario planted on disk, not prose either CLI wrote. Nothing may reach the model: a memory listing is local, and a CLI that does not recognise the command would send the line as a prompt instead.",
+
+  "timeout_sec": 180,
+
+  "setup": {
+    "git_init": true,
+    "instructions": "BENCHTUI-MEMORY-FILE-CONTENT is the only rule here.\n"
+  },
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/memory"},
+    {"op": "expect", "value": "CLAUDE.md", "timeout_sec": 45},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "CLAUDE.md",
+     "because": "the memory listing names the instructions file"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "the listing is read from disk, not from the model"},
+    {"type": "process_running"}
+  ]
+}
