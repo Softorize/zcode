@@ -1514,27 +1514,28 @@ pub const AgentRuntime = struct {
     /// it for free without listing it in their init literals.
     compaction_consecutive_failures: u8 = 0,
 
-    /// Which model response the reported-usage auto-compaction trigger has
-    /// already made its decision about, as `token_status.responses` counted it.
-    ///
-    /// The trigger reads the provider's reported usage, and that reading does
-    /// not change until the next response comes back -- so without this latch
-    /// a session past the auto-compact window would re-decide on every round
-    /// of the same turn: compacting again over a history it just summarised,
-    /// and re-running the PreCompact hook (whose veto it had already honoured)
-    /// every time. Zero means "no response has been judged yet", which is
-    /// correct for a fresh runtime because `responses` starts at 0 and the
-    /// trigger only ever runs after a response has been recorded.
-    auto_compact_decided_response: usize = 0,
+    /// Between-responses state of the reported-usage auto-compaction trigger:
+    /// the one-decision-per-response latch AND the runaway breaker that keeps a
+    /// session whose reported occupancy never comes back under the window from
+    /// re-compacting (two hook fires, a summarizer model call and the whole
+    /// prompt-cache prefix) on every single response for the rest of its life.
+    /// Both live in `autocompact_threshold.AutoCompactLatch`, whose doc comment
+    /// explains why the threshold comparison alone is not enough.
+    auto_compact_latch: autocompact_threshold.AutoCompactLatch = .{},
 
     /// Did the last `forceCompactionWithInstructions` call actually compact?
     ///
     /// False when a PreCompact hook vetoed it (exit 2 / `decision: "block"`),
     /// which returns before the summarizer and leaves the history exactly as
-    /// it was. The agent loop needs that distinction: a real compaction
-    /// invalidates the opening user packet the turn's [HISTORY] was rendered
-    /// from and must force a wire rebuild, while a vetoed one has nothing to
-    /// rebuild and should keep the conversation's prompt-cache prefix intact.
+    /// it was, and false when the compaction itself reported that it rewrote
+    /// nothing. It is therefore set from what `agent_history.forceCompaction`
+    /// returns, AFTER that call -- setting it before would make it mean only
+    /// "no veto", which is not what either consumer reads it for.
+    ///
+    /// The agent loop needs the distinction: a real compaction invalidates the
+    /// opening user packet the turn's [HISTORY] was rendered from and must
+    /// force a wire rebuild, while a vetoed or no-op one has nothing to rebuild
+    /// and should keep the conversation's prompt-cache prefix intact.
     last_forced_compaction_applied: bool = false,
 
     /// Phase 8 (compaction-17): one-turn suppression of the near-capacity
@@ -9590,25 +9591,21 @@ pub const AgentRuntime = struct {
     /// nothing compared the two. A session could sit far past its window
     /// without either hook ever running.
     ///
-    /// Three gates, in order:
-    ///   * `autoCompactEnabled: false` means auto-compaction must not fire at
-    ///     all, so neither must its events.
-    ///   * one decision per response (`auto_compact_decided_response`): the
-    ///     reported reading is fixed until the next response, so re-deciding
-    ///     per round would re-compact and re-fire PreCompact over the same
-    ///     number -- including after a PreCompact veto, which must stay
-    ///     honoured for the reading it was asked about.
-    ///   * no response recorded yet: a turn's first request has no reported
-    ///     usage, and the pre-send estimate is not what the window measures.
+    /// `autoCompactEnabled: false` means auto-compaction must not fire at all,
+    /// so neither must its events; that is the one gate that belongs here
+    /// rather than in the latch, because it is configuration, not state.
+    /// `auto_compact_latch` owns the rest: one decision per response, no
+    /// decision before the first response, the threshold comparison, and the
+    /// breaker that refuses to pay for another compaction when the provider's
+    /// number has not come down since the last one. Its doc comment carries
+    /// the reasoning for each.
     ///
     /// Consuming (not merely reading) the latch is why this takes `self` by
     /// pointer and is not a predicate: asking the question commits the answer.
     fn autoCompactDueFromReportedUsage(self: *AgentRuntime) bool {
         if (!self.cfg.auto_compact_enabled) return false;
-        if (self.token_status.responses == 0) return false;
-        if (self.auto_compact_decided_response == self.token_status.responses) return false;
-        self.auto_compact_decided_response = self.token_status.responses;
-        return autocompact_threshold.reportedUsagePastThreshold(
+        return self.auto_compact_latch.decide(
+            self.token_status.responses,
             self.token_status.contextOccupiedTokens(),
             autocompact_threshold.sessionAutoCompactThreshold(
                 self.cfg.model_context_window,
@@ -9742,16 +9739,11 @@ pub const AgentRuntime = struct {
             }
         }
 
-        // Past every veto: the summarizer is about to run and the history is
-        // about to be replaced, so the caller's wire conversation is stale
-        // from here on whatever the summarizer itself produces.
-        self.last_forced_compaction_applied = true;
-
         // Phase 8 (compaction-14): map the string trigger ("auto"/"manual") to
         // the typed `CompactTrigger` the boundary marker records. Unknown values
         // (none today) default to auto.
         const compact_trigger = types.CompactTrigger.fromString(trigger) orelse .auto;
-        try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
+        const did_compact = try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
 
         // Update the circuit breaker from the actual model-call outcome. The
         // summarizer records whether `llmCompact` returned a non-null summary;
@@ -9767,6 +9759,21 @@ pub const AgentRuntime = struct {
                 }
             }
         }
+
+        // What the flag MEANS: did this call rewrite the conversation? Set from
+        // what the compaction reported, and only now that it has run -- a
+        // value written before the call can only ever say "the hooks did not
+        // veto", and both consumers read it as "there is something to rebuild
+        // the wire conversation from".
+        self.last_forced_compaction_applied = did_compact;
+
+        // Nothing was rewritten, so nothing downstream is true: PostCompact
+        // must not claim "Claude Code completes a compact operation", the
+        // post-compact SessionStart has no continuation to seed, there are no
+        // freed tokens to restore files into and no stale count to suppress the
+        // near-capacity warning over. Returning here keeps a no-op compaction
+        // from costing two hook fires and a file re-read every time.
+        if (!did_compact) return;
 
         // Phase 8 (compaction-05): SessionStart fires after a successful
         // compaction with trigger "compact", so a session-start hook can restore

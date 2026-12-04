@@ -353,6 +353,13 @@ pub fn pushRecentOutcome(
     snapshot.recent_tool_outcomes = out;
 }
 
+/// Compact `history` unconditionally (the threshold is forced to 0 below), and
+/// report whether anything was actually rewritten.
+///
+/// `true` means the snapshot was swapped for the new summary and a
+/// `compact_boundary` marker was appended. `false` means `maybeCompact` found
+/// nothing to collapse and this call left both untouched -- the caller must not
+/// announce a compaction that did not happen, and must not keep paying for one.
 pub fn forceCompaction(
     history: *History,
     snapshot: *types.SessionSnapshot,
@@ -366,7 +373,7 @@ pub fn forceCompaction(
     // in-turn auto-compaction control action; "manual" is the explicit
     // `/compact` command. Threaded into the structured boundary marker below.
     trigger: types.CompactTrigger,
-) !void {
+) !bool {
     const allocator = history.allocator;
     var budget = types.BudgetPlan.init(
         model_context_window,
@@ -389,7 +396,11 @@ pub fn forceCompaction(
     var result = try compaction.maybeCompact(allocator, history.view(), budget, summarizer, custom_instructions);
     defer result.deinit(allocator);
 
-    if (!result.did_compact) return;
+    // `false` means "this rewrote nothing": no snapshot swap, no boundary
+    // marker. The caller needs that answer -- a compaction that freed nothing
+    // must not be announced as one, and must not be paid for again -- so it is
+    // RETURNED rather than inferred from the absence of an error.
+    if (!result.did_compact) return false;
 
     // Clone first, then swap: if cloneSnapshot OOMs after we've
     // already freed `snapshot.*`, we would leave dangling slice
@@ -420,6 +431,7 @@ pub fn forceCompaction(
         try allocator.dupe(u8, "compact_boundary trigger=auto pre_tokens=0 tools= head= anchor= tail=");
     defer allocator.free(marker);
     try history.append(session_id, .system, marker);
+    return true;
 }
 
 /// Opt-in bounded keep-window compaction (compaction-11, Task 13)
@@ -4828,7 +4840,13 @@ test "forceCompaction appends a structured compact_boundary turn that resume can
 
     // No summarizer: the rule-based fallback path. compact_percent is forced to
     // 0 inside forceCompaction, so this always compacts. Trigger = manual.
-    try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    //
+    // The returned flag is what the runtime sets `last_forced_compaction_applied`
+    // from, and it has to come from the compaction's own outcome rather than
+    // from "the hooks did not veto": it is the answer to "is there a rewritten
+    // conversation to rebuild the wire from?".
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
 
     // The last in-memory turn is the structured boundary system turn.
     const last = history.at(history.len() - 1);
