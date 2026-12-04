@@ -2104,6 +2104,24 @@ pub fn main(init: std.process.Init) !void {
         // warning goes to the debug log instead."
         reportEffortCap(&loaded_cfg.config, lvl, &opts);
     }
+    // bench `agent-setting-runs-the-named-agent-as-the-main-session`: the
+    // settings.json `agent` key -- "run the main thread as a named subagent,
+    // so Claude Code applies that subagent's system prompt, tool
+    // restrictions, and model to your session".
+    //
+    // Defaulting the FLAG from the key, rather than giving the key a reader of
+    // its own, is what makes "`--agent` takes precedence over this key for one
+    // session" true by construction: `opts.agent` is already threaded to every
+    // entry point (`runInteractive`, `runOneShot`, the resume paths, the MCP
+    // server), and the consumer -- `AgentRuntime.activateMainSessionAgent` --
+    // already exists. A second route to the same decision is how the flag and
+    // the key end up disagreeing on one of the nine call sites.
+    //
+    // Only when the flag said nothing: a flag value of `""` is not reachable
+    // (the parser rejects an empty `--agent`), so "unset" is unambiguous here.
+    if (opts.agent == null and loaded_cfg.config.session_agent.len > 0) {
+        opts.agent = loaded_cfg.config.session_agent;
+    }
     if (opts.autocompact) |raw| {
         applyAutocompactOverride(raw) catch {
             try std_io.stderrWriter().print(

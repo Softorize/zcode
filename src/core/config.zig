@@ -333,6 +333,30 @@ pub const Config = struct {
     /// `core/prompt_cache_ttl.zig`, which owns the four-step precedence chain
     /// this key sits third in.
     prompt_cache_ttl: []u8,
+    /// settings.json `subagentPromptCacheTtl`: how long the prompt cache holds
+    /// "the requests Claude Code makes outside the main conversation", `"5m"`
+    /// or `"1h"`. `""` (the default) is "unset, so each of these requests gets
+    /// its default lifetime".
+    ///
+    /// Deliberately a SEPARATE field from `prompt_cache_ttl` rather than a
+    /// fallback for it: "this key covers the requests `promptCacheTtl`
+    /// doesn't", and the point of the pair is to buy the hour-long cache write
+    /// where the work is repetitive without paying the premium on every
+    /// main-loop turn. It sits third in its own chain
+    /// (`FORCE_PROMPT_CACHING_5M`, then
+    /// `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, then this key, then a
+    /// subagent's `experimental.cacheTtl`, then `ENABLE_PROMPT_CACHING_1H`),
+    /// applied per nested request by `AgentRuntime.withSubagentCacheTtl`.
+    subagent_prompt_cache_ttl: []u8,
+    /// settings.json `agent`: "Run the main thread as a named subagent, so
+    /// Claude Code applies that subagent's system prompt, tool restrictions,
+    /// and model to your session." `""` (the default) is unset.
+    ///
+    /// This is the settings spelling of `--agent`, which "takes precedence
+    /// over this key for one session" -- so main.zig defaults the flag from
+    /// this field rather than the other way round, and everything downstream
+    /// keeps reading the one `opts.agent` it always read.
+    session_agent: []u8,
     /// settings.json `modelOverrides`: Anthropic model id -> provider-specific
     /// model id, applied to the `model` field of a request body and nowhere
     /// else. Empty by default. See `core/model_overrides.zig`.
@@ -850,6 +874,8 @@ pub const Config = struct {
             .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
             .prompt_cache_ttl = try allocator.dupe(u8, ""),
+            .subagent_prompt_cache_ttl = try allocator.dupe(u8, ""),
+            .session_agent = try allocator.dupe(u8, ""),
             .model_overrides = ModelOverrideList.init(allocator),
         };
     }
@@ -913,6 +939,8 @@ pub const Config = struct {
         allocator.free(self.permission_prompts);
         allocator.free(self.system_prompt_override);
         allocator.free(self.prompt_cache_ttl);
+        allocator.free(self.subagent_prompt_cache_ttl);
+        allocator.free(self.session_agent);
         for (self.settings_env.items) |pair| {
             allocator.free(pair.name);
             allocator.free(pair.value);

@@ -729,6 +729,14 @@ const ThinkingPlan = struct {
     param: wire_limits.ThinkingParam,
     /// Whether to ask for `interleaved-thinking-2025-05-14`.
     interleaved: bool,
+    /// What `output_config.effort` carries, or null when the request carries
+    /// no effort parameter. It rides on the thinking plan because the two
+    /// knobs are not independent: "with thinking turned off on the Anthropic
+    /// API, Claude Code sends effort `high` instead of a higher level to
+    /// models it knows don't accept that combination, such as Opus 5". The
+    /// repair needs the resolved thinking parameter, so resolving the two
+    /// anywhere else is how they drift apart and the API rejects the turn.
+    effort: ?types.ReasoningEffort,
 
     /// `thinking.budget_tokens` when thinking is actually on, else null.
     fn budget(self: ThinkingPlan) ?u32 {
@@ -745,12 +753,23 @@ fn planThinking(request: types.ModelRequest) ThinkingPlan {
     // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
     // the default `.auto` effort too.
     //
-    // A model with no extended thinking at all gets `.omit`, not `.disabled`:
-    // `thinking` is a parameter of the extended-thinking feature, and the
-    // older ids that predate it reject the key whichever `type` it carries.
-    // The settings key is about turning a feature off, not about teaching an
-    // old model to say no.
-    const param: wire_limits.ThinkingParam = if (!modelSupportsExtendedThinking(request.model))
+    // A model with no extended thinking at all accepts no `thinking` key of
+    // any shape -- not even the off position -- because `thinking` is a
+    // parameter of the extended-thinking feature and the older ids that
+    // predate it reject the key whichever `type` it carries. An off switch is
+    // about turning a feature off, not about teaching an old model to say no.
+    // The adaptive-reasoning families are the mirror image: they know the
+    // parameter and take the off position, but have no fixed `budget_tokens`
+    // mode, so `fixed_budget` and `can_turn_off` are asked separately.
+    const supports_fixed_budget = modelSupportsExtendedThinking(request.model);
+    const knows_thinking_param =
+        supports_fixed_budget or effort_level.modelLevels(request.model) != .none;
+    const support: wire_limits.ThinkingSupport = .{
+        .fixed_budget = supports_fixed_budget,
+        .can_turn_off = knows_thinking_param and
+            effort_level.modelAllowsThinkingOff(request.model),
+    };
+    const param: wire_limits.ThinkingParam = if (!knows_thinking_param)
         .omit
     else
         wire_limits.resolveThinkingParam(
@@ -777,13 +796,32 @@ fn planThinking(request: types.ModelRequest) ThinkingPlan {
                 break :blk effort_level.clampToModel(capped, request.model) orelse capped;
             }),
             wire_limits.wireMaxOutputTokens(request.max_output_tokens),
+            support,
         );
+    // The session's level, resolved for the wire, then repaired against the
+    // thinking decision just made. The repair fires on exactly one state --
+    // `.disabled`, the API's off position -- because that is what "with
+    // thinking turned off on the Anthropic API" names. `.omit` is not off:
+    // thinking is on by default, so a request with no `thinking` key (the
+    // gateway knob, a model that does not know the parameter) is one where
+    // the model still reasons and the level it was given is the level it may
+    // have.
+    const wire_effort = effort_level.resolveWireEffort(
+        request.reasoning_effort,
+        request.effort_cap,
+        request.model,
+        effort_level.sendsNoEffortLevel(),
+    );
     return .{
         .param = param,
         // The beta only advertises thinking that is actually enabled, and only
         // on the 4.x family that accepts the token. `.disabled` is not
         // enabled thinking, so it advertises nothing either.
         .interleaved = param.budget() != null and modelSupportsInterleavedThinking(request.model),
+        .effort = if (param == .disabled)
+            effort_level.loweredForThinkingOff(wire_effort)
+        else
+            wire_effort,
     };
 }
 
@@ -839,7 +877,8 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // Figure out thinking mode before we write temperature -- extended
     // thinking requires temperature=1.0, and if we committed to some
     // other temperature up front we would have to go back and patch it.
-    const thinking_param = planThinking(request).param;
+    const thinking_plan = planThinking(request);
+    const thinking_param = thinking_plan.param;
     const use_thinking = thinking_param.budget() != null;
 
     // Collect .system history turns and elevate them into the Anthropic
@@ -899,25 +938,31 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // on `budgetForEffort` and never written down, so `--effort low` reached
     // the provider as a 2048-token thinking budget and nothing else -- the
     // parameter the API reads for effort was absent from every request zcode
-    // has ever sent. The two stay independent on purpose; see `planThinking`'s
-    // comment for what collapsing them into one predicate broke.
+    // has ever sent. The budget and the level stay independent on purpose; see
+    // `planThinking`'s comment for what collapsing them into one predicate
+    // broke.
+    //
+    // Resolved by `planThinking` rather than here, because the level depends
+    // on the `thinking` parameter written just above it: "with thinking turned
+    // off on the Anthropic API, Claude Code sends effort `high` instead of a
+    // higher level to models it knows don't accept that combination". Reading
+    // the session level again here is how that repair gets lost.
     //
     // Gated on the model: "the available effort levels depend on the model.
     // Models not listed here do not support effort", so an id with no levels
     // carries no parameter whatever the session asked for -- the same rule
-    // `modelSupportsExtendedThinking` applies to `thinking`, and for the same
-    // reason (a model that predates the feature rejects the key outright).
-    // `resolveWireEffort` also lowers a level the model lacks to "the highest
-    // supported level at or below" it, so `xhigh` goes out as `high` on an
-    // id that has no `xhigh`.
+    // `thinking` follows, and for the same reason (a model that predates the
+    // feature rejects the key outright). `resolveWireEffort` also lowers a
+    // level the model lacks to "the highest supported level at or below" it,
+    // so `xhigh` goes out as `high` on an id that has no `xhigh`.
     //
     // It is also where the `maxEffortLevel` cap binds the wire -- "Claude
     // Code applies the cap itself before each request" -- including the one
     // case the session level cannot carry: a session that chose no level at
-    // all still sends "its own default for the model, lowered to that cap".
-    // Keeping that here rather than in the session level is what stops a cap
+    // all still sends "the model's default effort", lowered to any cap.
+    // Keeping that there rather than in the session level is what stops a cap
     // from budgeting a thinking block nobody asked for; see `planThinking`.
-    if (effort_level.resolveWireEffort(request.reasoning_effort, request.effort_cap, request.model)) |eff| {
+    if (thinking_plan.effort) |eff| {
         if (eff.wireName()) |level_name| {
             try writer.writeAll(",\"output_config\":{\"effort\":");
             try writer.print("{f}", .{json_text.fmt(level_name)});
@@ -1421,19 +1466,49 @@ test "bench-r15-r2: an explicit level above the cap goes out at the cap" {
     try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}") != null);
 }
 
-test "bench-r15-r2: an uncapped auto session carries no effort parameter" {
-    // The no-cap arm has to stay byte-identical to the behaviour that
-    // predates the key: "unset, so no cap applies".
-    for ([_][]const u8{ "claude-opus-5", "claude-opus-4-6", "claude-3-opus-20240229" }) |model| {
-        const body = try renderBodyForEffortCapped(.auto, null, model);
+test "bench-r15-r2: an uncapped auto session carries the model's own default effort" {
+    // Step 5 of the documented chain -- "the model's default effort" -- is a
+    // step that reaches the wire, so the no-cap arm is not an empty one: both
+    // of these models have a default, and send it.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "claude-opus-5", "\"output_config\":{\"effort\":\"high\"}" },
+        .{ "claude-opus-4-6", "\"output_config\":{\"effort\":\"high\"}" },
+    }) |case| {
+        const body = try renderBodyForEffortCapped(.auto, null, case[0]);
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, case[1]) != null);
+        // And it does NOT switch extended thinking on: a session that asked
+        // for no level asked for no thinking budget either.
+        try testing.expect(std.mem.indexOf(u8, body, "\"thinking\"") == null);
+    }
+    // A model with no effort levels carries no parameter, cap or no cap:
+    // "models not listed here do not support effort".
+    for ([_]?types.ReasoningEffort{ null, .low }) |cap| {
+        const body = try renderBodyForEffortCapped(.auto, cap, "claude-3-opus-20240229");
         defer testing.allocator.free(body);
         try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
     }
-    // ... and a model with no effort levels carries none even under a cap:
-    // "models not listed here do not support effort".
-    const body = try renderBodyForEffortCapped(.auto, .low, "claude-3-opus-20240229");
-    defer testing.allocator.free(body);
-    try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+}
+
+test "bench-r17: CLAUDE_CODE_EFFORT_LEVEL=auto is the one way to send no effort parameter" {
+    // "Set it to `auto` or `unset` to have Claude Code send no effort level,
+    // so that the API applies its own default for the model."
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "auto", "unset" }) |value| {
+        try env_mod.setOverride(effort_level.ENV_VAR, value);
+        const body = try renderBodyForEffortCapped(.auto, null, "claude-opus-5");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // A cap cannot bring the parameter back: a cap only lowers a level that is
+    // being sent.
+    try env_mod.setOverride(effort_level.ENV_VAR, "auto");
+    const capped = try renderBodyForEffortCapped(.auto, .low, "claude-opus-5");
+    defer testing.allocator.free(capped);
+    try testing.expect(std.mem.indexOf(u8, capped, "output_config") == null);
 }
 
 test "bench-r15: the effort level reaches the wire as output_config.effort" {
@@ -1460,15 +1535,7 @@ test "bench-r15: the effort level reaches the wire as output_config.effort" {
     }
 }
 
-test "bench-r15: no effort parameter at the default level or on a model without levels" {
-    // `.auto` means "say nothing and let the model's own default stand", so
-    // the default path's body is byte-identical to the one before this
-    // parameter existed.
-    {
-        const body = try renderBodyForEffort(.auto, "claude-opus-5");
-        defer testing.allocator.free(body);
-        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
-    }
+test "bench-r15: no effort parameter on a model without levels" {
     // "Models not listed here do not support effort": an id with no levels
     // carries no parameter however loudly the session asked for one.
     {
@@ -2436,7 +2503,10 @@ test "planThinking omits thinking for a caller whose own cap is tiny" {
     try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
 }
 
-test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
+test "bench-r17: MAX_THINKING_TOKENS=0 writes the API's off position, not a missing key" {
+    // "Set to `0` to disable thinking on the Anthropic API" -- the same
+    // request `alwaysThinkingEnabled: false` produces, and over an `/effort`
+    // band that would otherwise have carried a budget.
     const env_mod = @import("../core/env.zig");
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
@@ -2452,7 +2522,140 @@ test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
         .reasoning_effort = .high,
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    // No `budget_tokens` beside it: the field is only valid on the `enabled`
+    // form. And no temperature clamp -- thinking is not on.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "budget_tokens") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+    // The beta token only advertises thinking that is actually enabled.
+    try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
+}
+
+test "bench-r17: the gateway knob still removes the parameter over MAX_THINKING_TOKENS=0" {
+    // "A compatibility option for proxies and gateways that reject the
+    // parameter": an object is still the parameter such a gateway cannot
+    // parse, so the off position must not reappear here.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+    try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+}
+
+test "bench-r17: a model that cannot turn thinking off gets no thinking key either way" {
+    // "You can't turn thinking off on Opus 5.5, Sonnet 5.5, Haiku 5.5, or the
+    // Fable models ... a saved `alwaysThinkingEnabled: false` or
+    // `MAX_THINKING_TOKENS=0` has no effect there." An object the model
+    // rejects is not a safer way to honour a setting it ignores.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    for ([_][]const u8{ "claude-opus-5-5", "claude-fable-5-2" }) |model| {
+        const req = types.ModelRequest{
+            .model = model,
+            .prompt = "[USER]\nhi",
+            .max_output_tokens = 64000,
+            .temperature = 0.3,
+            .reasoning_effort = .xhigh,
+        };
+
+        env_mod.clearOverrides();
+        try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+        wire_limits.installAlwaysThinkingSetting(null);
+        var by_env = std_io.StringBuilder.init(testing.allocator);
+        defer by_env.deinit();
+        try writeRequestBody(by_env.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, by_env.items(), "\"thinking\"") == null);
+        // And with thinking not actually off, the effort repair does not fire:
+        // the level the session asked for is the level it may have.
+        try testing.expect(std.mem.indexOf(u8, by_env.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+
+        env_mod.clearOverrides();
+        wire_limits.installAlwaysThinkingSetting(false);
+        var by_setting = std_io.StringBuilder.init(testing.allocator);
+        defer by_setting.deinit();
+        try writeRequestBody(by_setting.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"thinking\"") == null);
+        try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+    }
+}
+
+test "bench-r17: an effort level above high goes out as high when thinking is off" {
+    // "With thinking turned off on the Anthropic API, Claude Code sends effort
+    // `high` instead of a higher level to models it knows don't accept that
+    // combination, such as Opus 5." The repair fires on the off position, and
+    // on nothing else.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    for ([_]types.ReasoningEffort{ .xhigh, .max, .ultracode }) |level| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+        const req = types.ModelRequest{
+            .model = "claude-opus-5",
+            .prompt = "[USER]\nhi",
+            .max_output_tokens = 64000,
+            .temperature = 0.3,
+            .reasoning_effort = level,
+        };
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"output_config\":{\"effort\":\"high\"}") != null);
+    }
+
+    // The settings key is the other spelling of "thinking off", so it repairs
+    // the level too -- the two switches must not disagree about one request.
+    env_mod.clearOverrides();
+    wire_limits.installAlwaysThinkingSetting(false);
+    const req = types.ModelRequest{
+        .model = "claude-opus-5",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 64000,
+        .temperature = 0.3,
+        .reasoning_effort = .xhigh,
+    };
+    var by_setting = std_io.StringBuilder.init(testing.allocator);
+    defer by_setting.deinit();
+    try writeRequestBody(by_setting.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"output_config\":{\"effort\":\"high\"}") != null);
+
+    // Thinking left alone: `xhigh` is the level the request carries, because
+    // nothing turned the combination the model refuses into this one.
+    env_mod.clearOverrides();
+    wire_limits.installAlwaysThinkingSetting(null);
+    var untouched = std_io.StringBuilder.init(testing.allocator);
+    defer untouched.deinit();
+    try writeRequestBody(untouched.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, untouched.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+
+    // And `CLAUDE_CODE_DISABLE_THINKING` is NOT thinking off: it removes the
+    // parameter for a gateway's sake, and "thinking is on by default", so the
+    // level stands.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+    var gateway = std_io.StringBuilder.init(testing.allocator);
+    defer gateway.deinit();
+    try writeRequestBody(gateway.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, gateway.items(), "\"thinking\"") == null);
+    try testing.expect(std.mem.indexOf(u8, gateway.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
 }
 
 test "bench-r8: alwaysThinkingEnabled false writes thinking type disabled with no budget" {

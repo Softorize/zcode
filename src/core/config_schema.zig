@@ -320,6 +320,7 @@ const shape_array_or_string = [_]JsonShape{ .array, .string };
 /// accessor with nothing on stderr naming the key -- so it must not be able to
 /// reach a release.
 pub const settings_keys = [_]SettingsKeySpec{
+    .{ .name = "agent", .shapes = &shape_string },
     .{ .name = "alwaysThinkingEnabled", .shapes = &shape_boolean },
     .{ .name = "apiKeyHelper", .shapes = &shape_string },
     .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
@@ -334,6 +335,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "deniedModels", .shapes = &shape_array },
     .{ .name = "disableAllHooks", .shapes = &shape_boolean },
     .{ .name = "disableSkillShellExecution", .shapes = &shape_boolean },
+    .{ .name = "effortLevel", .shapes = &shape_string },
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
     .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
@@ -352,6 +354,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "skillListingMaxDescChars", .shapes = &shape_integer },
     .{ .name = "skillOverrides", .shapes = &shape_object },
     .{ .name = "statusLine", .shapes = &shape_object },
+    .{ .name = "subagentPromptCacheTtl", .shapes = &shape_string },
     .{ .name = "theme", .shapes = &shape_string },
 };
 

@@ -1,8 +1,8 @@
 //! Operator configuration that applies to the NESTED agent loop only.
 //!
-//! Five documented knobs are scoped to a spawned subagent rather than to the
-//! conversation that spawned it, and each one is wrong if it leaks into the
-//! main loop:
+//! Several documented knobs are scoped to a spawned subagent rather than to
+//! the conversation that spawned it, and each one is wrong if it leaks into
+//! the main loop:
 //!
 //!   - `CLAUDE_CODE_SUBAGENT_MODEL` -- "The default model for subagents ...
 //!     that aren't assigned a model another way. Accepts an alias such as
@@ -43,7 +43,15 @@
 //!     `CLAUDE_CODE_PROMPT_CACHE_TTL`, resolved by the same parser
 //!     (`core/prompt_cache_ttl.zig`), but a *separate* decision: the point of
 //!     the variable is to buy the hour-long cache write where the work is
-//!     repetitive without paying the premium on every main-loop turn.
+//!     repetitive without paying the premium on every main-loop turn. The
+//!     `subagentPromptCacheTtl` setting is one rung below it in the same
+//!     chain; `promptCacheTtlForNested` is the whole order.
+//!   - `CLAUDE_CODE_SUBAGENT_EFFORT` -- "The default effort level for
+//!     subagents and workflow agents: `low`, `medium`, `high`, `xhigh`, or
+//!     `max`. It doesn't apply to forks, forked skills, or teammates." The
+//!     effort twin of `CLAUDE_CODE_SUBAGENT_MODEL`, and scoped the same way:
+//!     delegated work runs at one level without moving the level the
+//!     conversation itself runs at.
 //!   - `--append-subagent-system-prompt` / `-file` -- "Append custom text to
 //!     the end of every subagent's system prompt, nested subagents included,
 //!     apart from a forked subagent, which reuses the conversation's own
@@ -57,6 +65,7 @@
 const std = @import("std");
 const env = @import("env.zig");
 const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
+const types = @import("types.zig");
 
 /// `CLAUDE_CODE_SUBAGENT_MODEL`: the fleet-wide default model for a subagent
 /// that is not assigned one another way.
@@ -267,6 +276,65 @@ pub fn promptCacheTtlFromEnv() ?prompt_cache_ttl.Ttl {
     if (env.isEnvTruthy(prompt_cache_ttl.FORCE_5M_ENV)) return .five_minutes;
     const raw = env.getenv(PROMPT_CACHE_TTL_ENV) orelse return null;
     return prompt_cache_ttl.parse(raw);
+}
+
+/// The lifetime a nested request asks for, over the whole documented chain
+/// for the "outside the main conversation" bucket, or null when nothing in it
+/// has an opinion and the session-wide chain should decide.
+///
+/// "When more than one control applies, Claude Code takes the first match in
+/// this order: 1. `FORCE_PROMPT_CACHING_5M` ... 2. the bucket's environment
+/// variable, 3. the bucket's setting, 4. for a subagent's requests, the
+/// `cacheTtl` value in the subagent's `experimental` frontmatter field,
+/// 5. `ENABLE_PROMPT_CACHING_1H`".
+///
+/// `promptCacheTtlFromEnv` covers rungs 1-2. Rung 3 -- the
+/// `subagentPromptCacheTtl` setting -- was the missing one: the chain jumped
+/// straight from the variable to the frontmatter, so an administrator's
+/// committed key was read, validated and never reached a request. Rung 5 is
+/// the caller's fall-through to `prompt_cache_ttl.resolve`, which reads
+/// `ENABLE_PROMPT_CACHING_1H` as the lowest authority in the session-wide
+/// chain (see `promptCacheTtlFromEnv` for why it is not read twice).
+///
+/// `setting` is `Config.subagent_prompt_cache_ttl` (`""` when unset);
+/// `frontmatter` is the subagent definition's own parsed `experimental
+/// .cacheTtl`, null when it has none.
+pub fn promptCacheTtlForNested(
+    setting: []const u8,
+    frontmatter: ?prompt_cache_ttl.Ttl,
+) ?prompt_cache_ttl.Ttl {
+    return promptCacheTtlFromEnv() orelse
+        prompt_cache_ttl.parse(setting) orelse
+        frontmatter;
+}
+
+/// `CLAUDE_CODE_SUBAGENT_EFFORT`: the effort level for requests the nested
+/// agent loop makes.
+pub const EFFORT_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_EFFORT";
+
+/// The effort level a nested request should run at, or null when the operator
+/// has no subagent-specific opinion.
+///
+/// "The default effort level for subagents and workflow agents: `low`,
+/// `medium`, `high`, `xhigh`, or `max`. It doesn't apply to forks, forked
+/// skills, or teammates."
+///
+/// `auto`/`unset` are NOT a value here, unlike in `CLAUDE_CODE_EFFORT_LEVEL`:
+/// this variable's documented vocabulary is the five levels, it names a
+/// *default* rather than a session-wide override, and "send no effort level"
+/// is a decision about the whole session that the conversation-wide variable
+/// already makes. A spelling outside the five is "nothing usable set", which
+/// every caller reads as "leave the level the subagent would otherwise run
+/// at" -- a typo must not quietly make delegated work cheaper or dearer.
+pub fn effortFromEnv() ?types.ReasoningEffort {
+    const raw = env.getenv(EFFORT_ENV) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const level = types.ReasoningEffort.fromString(trimmed) orelse return null;
+    return switch (level) {
+        .auto, .ultracode => null,
+        .low, .medium, .high, .xhigh, .max => level,
+    };
 }
 
 /// `CLAUDE_CODE_SUBAGENT_MODEL`'s value, or null when the operator has no
@@ -574,6 +642,78 @@ test "the subagent lifetime is independent of the main conversation's" {
     try env.setOverride(prompt_cache_ttl.TTL_ENV, "1h");
     try testing.expect(promptCacheTtlFromEnv() == null);
     try testing.expectEqualStrings("1h", prompt_cache_ttl.wireTtl(""));
+}
+
+test "promptCacheTtlForNested puts the setting between the variable and the frontmatter" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Rung 3 on its own: the setting decides when nothing above it speaks.
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("1h", null).?);
+    try testing.expectEqual(prompt_cache_ttl.Ttl.five_minutes, promptCacheTtlForNested("5m", null).?);
+
+    // Rung 3 over rung 4: the bucket's setting outranks the definition's own
+    // `experimental.cacheTtl`.
+    try testing.expectEqual(
+        prompt_cache_ttl.Ttl.five_minutes,
+        promptCacheTtlForNested("5m", .one_hour).?,
+    );
+
+    // Rung 2 over rung 3.
+    try env.setOverride(PROMPT_CACHE_TTL_ENV, "1h");
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("5m", .five_minutes).?);
+
+    // Rung 1 over everything.
+    try env.setOverride(prompt_cache_ttl.FORCE_5M_ENV, "1");
+    try testing.expectEqual(prompt_cache_ttl.Ttl.five_minutes, promptCacheTtlForNested("1h", .one_hour).?);
+
+    // Nothing in the bucket at all: the caller falls through to the
+    // session-wide chain, which is what null means.
+    env.clearOverrides();
+    try testing.expect(promptCacheTtlForNested("", null) == null);
+    // A typo'd setting is "nothing usable set", and the frontmatter below it
+    // still speaks.
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("30m", .one_hour).?);
+    try testing.expect(promptCacheTtlForNested("30m", null) == null);
+}
+
+test "effortFromEnv reads the five documented levels and nothing else" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    try testing.expect(effortFromEnv() == null);
+    for ([_]struct { []const u8, types.ReasoningEffort }{
+        .{ "low", .low },
+        .{ "medium", .medium },
+        .{ "high", .high },
+        .{ "xhigh", .xhigh },
+        .{ "max", .max },
+        .{ " HIGH \n", .high },
+    }) |case| {
+        try env.setOverride(EFFORT_ENV, case[0]);
+        try testing.expectEqual(case[1], effortFromEnv().?);
+    }
+
+    // Outside the documented vocabulary: no opinion, so the subagent keeps
+    // whatever level it would otherwise have run at. `auto`/`unset` are the
+    // conversation-wide variable's values, not this one's.
+    for ([_][]const u8{ "", "   ", "auto", "unset", "ultracode", "deep", "4" }) |bad| {
+        try env.setOverride(EFFORT_ENV, bad);
+        try testing.expect(effortFromEnv() == null);
+    }
+}
+
+test "the subagent effort variable is not the conversation's effort variable" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    const effort_level = @import("effort_level.zig");
+    try env.setOverride(EFFORT_ENV, "low");
+    // The nested bucket has a level...
+    try testing.expectEqual(types.ReasoningEffort.low, effortFromEnv().?);
+    // ... and the conversation-wide chain is untouched by it, which is the
+    // whole claim of the word "subagent" in the variable's row.
+    try testing.expectEqual(types.ReasoningEffort.auto, effort_level.resolveStartup(""));
 }
 
 test "joinSystemPrompt appends at the end and copies either way" {
