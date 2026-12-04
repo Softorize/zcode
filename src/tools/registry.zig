@@ -20,6 +20,7 @@ pub const collectSchemasWithOptions = tool_schemas.collectSchemasWithOptions;
 pub const McpAdvertiseOptions = tool_schemas.McpAdvertiseOptions;
 pub const SessionShape = tool_schemas.SessionShape;
 pub const SearchToolSet = tool_schemas.SearchToolSet;
+pub const DisclosedToolSet = tool_schemas.DisclosedToolSet;
 pub const isSearchToolName = tool_schemas.isSearchToolName;
 pub const search_tools_out_of_default_set = tool_schemas.search_tools_out_of_default_set;
 pub const ToolSet = tool_schemas.ToolSet;

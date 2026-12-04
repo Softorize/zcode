@@ -1384,21 +1384,20 @@ fn readRangeInner(
     }
 
     if (offset == 0 and limit == 0) {
-        // Full file: wrap with cat -n style line numbers starting at 1.
-        const numbered = try numberedReadOutput(allocator, text, 1);
         if (!was_truncated) {
-            if (try enforceReadTokenCap(allocator, path, numbered, token_cap)) |err_msg| {
-                // The content was swapped for an error, so nothing was
-                // delivered -- leave the entry marked incomplete.
-                return err_msg;
-            }
+            // Full file: wrap with cat -n style line numbers starting at 1,
+            // held to the token budget.
+            const bounded = try numberedReadOutputBounded(allocator, path, text, 1, token_cap);
+            errdefer allocator.free(bounded.text);
             // The whole file is on its way to the model. This is the only
             // delivery that may be answered with the unchanged-file stub
-            // later on.
-            trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
-            return numbered;
+            // later on -- and only when the token budget did not cut it,
+            // because a partial delivery must not be stubbed out.
+            if (!bounded.token_truncated) trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
+            return bounded.text;
         }
         // Append a footer telling the model the content is truncated.
+        const numbered = try numberedReadOutput(allocator, text, 1);
         defer allocator.free(numbered);
         return std.fmt.allocPrint(
             allocator,
@@ -1443,13 +1442,11 @@ fn readRangeInner(
     }
 
     const slice = sliceByLineRange(text, start_line, limit);
-    const numbered = try numberedReadOutput(allocator, slice, start_line);
     if (!was_truncated) {
-        if (try enforceReadTokenCap(allocator, path, numbered, token_cap)) |err_msg| {
-            return err_msg;
-        }
-        return numbered;
+        const bounded = try numberedReadOutputBounded(allocator, path, slice, start_line, token_cap);
+        return bounded.text;
     }
+    const numbered = try numberedReadOutput(allocator, slice, start_line);
     defer allocator.free(numbered);
     return std.fmt.allocPrint(
         allocator,
@@ -1465,17 +1462,34 @@ fn readRangeInner(
 /// file full of single-character lines tokenises to ~100k tokens,
 /// which blows the model's budget even though it's well under the
 /// 256 KiB byte cap. This token cap is a second safety net that
-/// refuses the read after we know the actual token cost.
+/// bounds the read after we know the actual token cost.
 ///
-/// Overridable via `ZCODE_FILE_READ_MAX_TOKENS` for power-user
-/// workflows that legitimately need to page through larger files
-/// (and understand the context tradeoff).
+/// Documented (env-vars reference): "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS
+/// | Override the default token limit for file reads, which is 25,000 tokens.
+/// Useful when you need to read larger files in full." So the budget is an
+/// operator knob, and the operator who SHRINKS it (to protect a small context
+/// window) is asking for less of the file per call -- not for the call to
+/// fail. See `boundToReadTokenCap`.
+///
+/// Overridable via `ZCODE_FILE_READ_MAX_TOKENS` (preferred) or
+/// `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` (the reference-compat spelling),
+/// the same two-name shape the byte cap already carries in
+/// `tool_dispatch.resolveReadMaxBytes`.
 pub const FILE_READ_MAX_TOKENS_DEFAULT: usize = 25_000;
 
+/// The env names that set the Read token budget, in precedence order.
+pub const FILE_READ_MAX_TOKENS_ENV_NAMES = [_][]const u8{
+    "ZCODE_FILE_READ_MAX_TOKENS",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+};
+
 fn readTokenCap() usize {
-    if (@import("../core/env.zig").getenv("ZCODE_FILE_READ_MAX_TOKENS")) |v| {
-        const parsed = std.fmt.parseInt(usize, v, 10) catch return FILE_READ_MAX_TOKENS_DEFAULT;
-        if (parsed == 0) return FILE_READ_MAX_TOKENS_DEFAULT;
+    for (FILE_READ_MAX_TOKENS_ENV_NAMES) |name| {
+        const raw = @import("../core/env.zig").getenv(name) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch continue;
+        if (parsed == 0) continue;
         return parsed;
     }
     return FILE_READ_MAX_TOKENS_DEFAULT;
@@ -1499,6 +1513,40 @@ fn readTokenCap() usize {
 fn numberedReadOutput(allocator: std.mem.Allocator, text: []const u8, start_line: usize) ![]u8 {
     const numbered = try format.addLineNumbers(allocator, text, start_line);
     return sanitizedFileText(allocator, numbered);
+}
+
+/// One rendered Read window and whether the token budget had to cut it short.
+pub const BoundedReadOutput = struct {
+    /// The model-facing text, owned by the caller.
+    text: []u8,
+    /// True when `boundToReadTokenCap` dropped lines off the end. The caller
+    /// must not credit the file as COMPLETELY delivered in that case -- the
+    /// unchanged-file stub on a later read would otherwise stand in for bytes
+    /// the model never saw.
+    token_truncated: bool,
+};
+
+/// `numberedReadOutput`, held to the Read token budget.
+///
+/// The budget is measured on the NUMBERED text, because that is what reaches
+/// the model, and the cut happens BEFORE `sanitizedFileText` so a stripped-
+/// Unicode `<system-reminder>` is appended to what survives rather than being
+/// the first thing the cut throws away.
+fn numberedReadOutputBounded(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    text: []const u8,
+    start_line: usize,
+    token_cap: usize,
+) !BoundedReadOutput {
+    const numbered = try format.addLineNumbers(allocator, text, start_line);
+    const bounded = try boundToReadTokenCap(allocator, path, numbered, token_cap, start_line);
+    // No errdefer on `bounded.text`: `sanitizedFileText` takes ownership of
+    // it and frees it on its own error path, so one here would double-free.
+    return .{
+        .text = try sanitizedFileText(allocator, bounded.text),
+        .token_truncated = bounded.token_truncated,
+    };
 }
 
 /// Strip the invisible-Unicode ranges from model-facing file content and
@@ -1552,26 +1600,91 @@ fn sanitizedFileText(allocator: std.mem.Allocator, owned: []u8) ![]u8 {
     );
 }
 
-/// Check `content` against `cap`, the Read token cap in force for THIS call:
+/// Hold `content` to `cap`, the Read token budget in force for THIS call:
 /// `readTokenCap()` normally, or the context-window-sized budget when the
-/// caller passed `allow_large`. Returns null when the content fits; returns an
-/// owned error string when it's over (and frees `content` as a side effect so
-/// the caller doesn't have to remember the double-handoff).
+/// caller passed `allow_large`. Takes OWNERSHIP of `content`: it is either
+/// handed back unchanged or freed and replaced.
+///
+/// TRUNCATES rather than refuses. This used to answer an over-budget render
+/// with `error: file ... rendered to N tokens, exceeding the Read cap`, which
+/// made the two Read ceilings disagree with each other: the BYTE cap already
+/// returns the prefix it could fit plus a paging footer (see the
+/// `was_truncated` branches above), so shrinking
+/// `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` -- documented as a limit on how
+/// much a read RETURNS, with the note that raising it is what you do "when
+/// you need to read larger files in full" -- turned every Read of a
+/// middle-sized file into a failed tool call instead of a smaller one. An
+/// operator protecting a 32k context window got a session that could not read
+/// at all.
+///
+/// At least one line always survives, even when that one line is over budget
+/// on its own: a window with no content in it tells the model nothing and
+/// cannot be paged forward from.
 ///
 /// Uses our conservative tokenizer estimate - slightly over-counts
 /// compared to real BPE, which is the safer direction for a context-
 /// budget guard.
-fn enforceReadTokenCap(allocator: std.mem.Allocator, path: []const u8, content: []u8, cap: usize) !?[]u8 {
+fn boundToReadTokenCap(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    content: []u8,
+    cap: usize,
+    start_line: usize,
+) !BoundedReadOutput {
     const tokenizer = @import("../core/tokenizer.zig");
     const estimated = tokenizer.estimateText("", "", content);
-    if (estimated <= cap) return null;
+    if (estimated <= cap) return .{ .text = content, .token_truncated = false };
 
     defer allocator.free(content);
-    return try std.fmt.allocPrint(
+    const kept = content[0..tokenBoundedPrefixLen(content, cap)];
+    const kept_lines = countTotalLines(kept);
+    const text = try std.fmt.allocPrint(
         allocator,
-        "error: file '{s}' rendered to {d} tokens, exceeding the Read cap of {d} tokens. Use offset/limit to fetch a narrower window (e.g. Read with offset=1 limit=500), or Grep for specific content instead of reading the whole file. Override with ZCODE_FILE_READ_MAX_TOKENS if you genuinely need a larger cap.",
-        .{ path, estimated, cap },
+        "{s}\n\n[file '{s}' rendered to {d} tokens, over the {d}-token Read budget, so only the first {d} line(s) of this window are shown. Re-issue Read with offset={d} (1-indexed line number) to page through the rest, or raise CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS (alias ZCODE_FILE_READ_MAX_TOKENS).]",
+        .{ kept, path, estimated, cap, kept_lines, start_line + kept_lines },
     );
+    return .{ .text = text, .token_truncated = true };
+}
+
+/// Byte length of the longest whole-line prefix of `numbered` that the
+/// tokenizer estimates at `cap` tokens or fewer -- never shorter than one
+/// line. Binary search over line counts: `tokenizer.estimateText` is
+/// non-decreasing in its input's length (every term it sums is a count, and
+/// the only division is a floor/ceil of one), so a prefix that fits implies
+/// every shorter prefix fits.
+fn tokenBoundedPrefixLen(numbered: []const u8, cap: usize) usize {
+    const tokenizer = @import("../core/tokenizer.zig");
+    const total_lines = countTotalLines(numbered);
+    if (total_lines <= 1) return numbered.len;
+
+    var best = prefixLenForLines(numbered, 1);
+    var lo: usize = 2;
+    var hi: usize = total_lines;
+    while (lo <= hi) {
+        const mid = lo + (hi - lo) / 2;
+        const len = prefixLenForLines(numbered, mid);
+        if (tokenizer.estimateText("", "", numbered[0..len]) <= cap) {
+            best = len;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+/// Byte length of the first `lines` lines of `raw`, including each trailing
+/// newline. Clamps to `raw.len` when `raw` has fewer lines than that.
+fn prefixLenForLines(raw: []const u8, lines: usize) usize {
+    if (lines == 0) return 0;
+    var seen: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] != '\n') continue;
+        seen += 1;
+        if (seen == lines) return i + 1;
+    }
+    return raw.len;
 }
 
 /// Count the number of 1-indexed lines in `raw`. A file with no
@@ -4652,9 +4765,10 @@ test "readRange sliced re-read never returns the unchanged stub" {
 
 test "readRange enforces token cap on oversized content" {
     // Ports the reference's DEFAULT_MAX_OUTPUT_TOKENS safety net.
-    // Even if the byte cap is lifted, a file that tokenizes to
-    // more than the token cap gets refused with a clean error
-    // pointing at offset/limit as the recovery path.
+    // Even if the byte cap is lifted, a file that tokenizes to more than the
+    // token budget comes back CUT SHORT -- the head, then a footer naming the
+    // offset to page from. It used to come back refused, which disagreed with
+    // what the byte cap does to the same file; see `boundToReadTokenCap`.
     if (builtin.os.tag == .windows) return;
 
     resetReadTrackerForTesting();
@@ -4681,9 +4795,17 @@ test "readRange enforces token cap on oversized content" {
     const result = try readRange(testing.allocator, cwd, "verbose.txt", 4 * 1024 * 1024, 0, 0);
     defer testing.allocator.free(result);
 
-    try testing.expect(std.mem.indexOf(u8, result, "exceeding the Read cap") != null);
-    try testing.expect(std.mem.indexOf(u8, result, "offset/limit") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "over the") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "-token Read budget") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "Re-issue Read with offset=") != null);
     try testing.expect(std.mem.indexOf(u8, result, "verbose.txt") != null);
+    // Truncated, not refused: the head is present and the result does not
+    // open with a failure marker.
+    try testing.expect(std.mem.indexOf(u8, result, "     1\xe2\x86\x92a b c d e") != null);
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    // And it really is a PREFIX: the last line of a 30,000-line file cannot
+    // have survived a 25,000-token budget.
+    try testing.expect(std.mem.indexOf(u8, result, " 30000\xe2\x86\x92a b c d e") == null);
 }
 
 test "readRange passes through content well under the token cap" {
@@ -4702,9 +4824,166 @@ test "readRange passes through content well under the token cap" {
     const result = try readRange(testing.allocator, cwd, "small.txt", 4096, 0, 0);
     defer testing.allocator.free(result);
 
-    try testing.expect(std.mem.indexOf(u8, result, "exceeding the Read cap") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "-token Read budget") == null);
     try testing.expect(std.mem.indexOf(u8, result, "hello") != null);
     try testing.expect(std.mem.indexOf(u8, result, "world") != null);
+}
+
+test "bench-r15: CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS cuts a large read instead of refusing it" {
+    // env-vars reference: "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS | Override
+    // the default token limit for file reads, which is 25,000 tokens." Only
+    // ZCODE_FILE_READ_MAX_TOKENS was read, so the documented spelling did
+    // nothing at all; and the budget refused instead of truncating, so even
+    // once it was read the read failed rather than returning less.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "40");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try body.writer().writeAll("HEAD-MARKER\n");
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        try body.writer().writeAll("filler lorem ipsum dolor sit amet consectetur adipiscing elit\n");
+    }
+    try body.writer().writeAll("TAIL-MARKER\n");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try readRange(testing.allocator, cwd, "big.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(result);
+
+    try testing.expect(std.mem.indexOf(u8, result, "HEAD-MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "TAIL-MARKER") == null);
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "-token Read budget") != null);
+}
+
+test "bench-r15: a token-truncated full-file read is not credited as a complete delivery" {
+    // The unchanged-file stub stands in for "you have already seen all of
+    // this". A read the token budget cut short has not delivered all of it,
+    // so the next read must return content again rather than the stub.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "40");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        try body.writer().writeAll("filler lorem ipsum dolor sit amet consectetur adipiscing elit\n");
+    }
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "big.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "-token Read budget") != null);
+
+    const second = try readRange(testing.allocator, cwd, "big.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "unchanged since your earlier Read") == null);
+    try testing.expect(std.mem.indexOf(u8, second, "filler lorem ipsum") != null);
+}
+
+test "bench-r15: the token budget keeps at least one line of a window" {
+    // A budget smaller than the first line still has to return that line:
+    // an empty window tells the model nothing and gives it no offset to page
+    // forward from.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "1");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "two.txt", .data = "ONE-MARKER\nTWO-MARKER\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try readRange(testing.allocator, cwd, "two.txt", 4096, 0, 0);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "ONE-MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "TWO-MARKER") == null);
+}
+
+test "bench-r15: a sliced read's paging footer names the next line after the window" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "40");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        try body.writer().writeAll("filler lorem ipsum dolor sit amet consectetur adipiscing elit\n");
+    }
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Window starts at line 50, so the footer's offset must be above it.
+    const result = try readRange(testing.allocator, cwd, "big.txt", 256 * 1024, 50, 100);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "    50\xe2\x86\x92filler") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "-token Read budget") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "Re-issue Read with offset=5") != null);
+}
+
+test "bench-r15: the Read token budget reads both env spellings" {
+    const env = @import("../core/env.zig");
+    // Unset: the documented 25,000-token default. Skipped when the ambient
+    // environment already pins one of the two names.
+    for (FILE_READ_MAX_TOKENS_ENV_NAMES) |name| {
+        if (env.getenv(name) != null) return error.SkipZigTest;
+    }
+    try testing.expectEqual(FILE_READ_MAX_TOKENS_DEFAULT, readTokenCap());
+
+    try env.setOverride("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "4096");
+    defer env.clearOverrides();
+    try testing.expectEqual(@as(usize, 4096), readTokenCap());
+
+    // The zcode spelling wins when both are set.
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "77");
+    defer env.clearOverrides();
+    try testing.expectEqual(@as(usize, 77), readTokenCap());
+
+    // Junk and zero fall back rather than disabling the budget.
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "0");
+    try testing.expectEqual(@as(usize, 4096), readTokenCap());
+    try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "lots");
+    try testing.expectEqual(@as(usize, 4096), readTokenCap());
 }
 
 test "readRange returns an explicit marker for empty files" {

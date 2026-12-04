@@ -32,6 +32,7 @@ const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
+const bash_security = @import("tools/bash_security.zig");
 const tool_error_mod = @import("tools/tool_error.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
 pub const web_summarize = @import("tools/web_summarize.zig");
@@ -1639,6 +1640,19 @@ pub const ToolExecContext = struct {
     /// shell commands source the user's captured aliases/functions. Borrowed
     /// -- the runtime owns the lifetime. Null at non-main call sites.
     shell_snapshot_path: ?[]const u8 = null,
+    /// bench-r15: the session's `ToolSearch` disclosure log. A disclosure is
+    /// recorded here and promoted into the next request's `tools` array, so
+    /// loading a deferred schema actually makes the tool callable on an
+    /// OpenAI-shaped provider. Borrowed -- the runtime owns it; null at call
+    /// sites with no session (tests, the API server). See
+    /// `tool_schemas.DisclosedToolSet`.
+    disclosed_tools: ?*tool_registry.DisclosedToolSet = null,
+    /// bench-r15: which of `Glob`/`Grep` this session ADVERTISES, which is
+    /// what decides whether the Bash tool may refuse a `grep`/`find` and
+    /// steer at them. Resolved by `resolveSearchTools`, the same resolver the
+    /// request's tool list asks, so the refusal cannot name a tool the
+    /// request did not carry. The default is the documented platform default.
+    search_tools: bash_security.SearchToolGate = .{},
     /// Phase 9 Task 1: secondary-summarization context for WebFetch's `prompt`
     /// pass. Carries the model-call trampoline + provider/model so the WebFetch
     /// handler can run a small/fast-model summarization. Null at call sites
@@ -2419,7 +2433,6 @@ fn autoMemGate(ctx: ToolExecContext, name: []const u8, args: []const u8, start: 
 
     // Bash: only non-mutating (read-only) commands.
     if (matchesToolName(name, &.{ "Bash", "bash", "shell" })) {
-        const bash_security = @import("tools/bash_security.zig");
         const command = arg_parse.getArg(args, "command") orelse args;
         if (!bash_security.isMutatingCommand(command)) return null;
         return try autoMemDenyTrace(
@@ -4387,6 +4400,10 @@ fn runApprovedToolTrace(
         .path_safety_approved = ctx.path_safety_approved,
         .browser = ctx.browser,
         .shell_snapshot_path = ctx.shell_snapshot_path,
+        // bench-r15: where a `ToolSearch` disclosure is recorded, and which
+        // search tools a `grep`/`find` refusal may steer at.
+        .disclosed_tools = ctx.disclosed_tools,
+        .search_tools = ctx.search_tools,
         // Exported into a Bash command's subprocess as CLAUDE_CODE_SESSION_ID.
         // `ctx.session_id` is the runtime's final id (after a `--session-id`
         // override or a resume), which is the same id the result envelope

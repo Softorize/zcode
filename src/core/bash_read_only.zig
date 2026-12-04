@@ -459,13 +459,74 @@ fn acceptGitShortOption(literal: []const u8) bool {
 
 fn acceptFindArg(literal: []const u8) bool {
     if (literal[0] != '-') return true;
+    return !isFindUnsafeAction(literal);
+}
+
+/// Is `literal` one of the `find` primaries that runs a command, deletes a
+/// file or writes a file?
+fn isFindUnsafeAction(literal: []const u8) bool {
     for (FIND_UNSAFE_ACTIONS) |action| {
-        if (std.mem.eql(u8, literal, action)) return false;
+        if (std.mem.eql(u8, literal, action)) return true;
     }
     for (FIND_UNSAFE_ACTION_PREFIXES) |prefix| {
-        if (std.mem.startsWith(u8, literal, prefix)) return false;
+        if (std.mem.startsWith(u8, literal, prefix)) return true;
     }
-    return true;
+    return false;
+}
+
+/// Is `command` a `find` invocation carrying one of those actions?
+///
+/// Documented (permissions, "Exec wrappers and `find` actions"): "A prefix
+/// rule like `Bash(watch *)` or `Bash(find *)` can't auto-approve the
+/// following commands, so in Manual mode they prompt ... `find`: with an
+/// action that runs commands, deletes files, or writes files, such as
+/// `-exec`, `-delete`, `-rm`, or `-fprint`, or with `-files0-from`".
+///
+/// `isReadOnly` already refuses such a find, but that only decides whether
+/// the built-in read-only set covers it -- a session with an explicit
+/// `Bash(find:*)` allow rule never reaches that branch, and a plain prefix
+/// match handed `find victim -type f -delete` a pre-approval nobody granted.
+/// `core/permission_rules.zig` asks this on the allow path so the prefix rule
+/// stops short of exactly the commands the documentation says it cannot
+/// cover.
+///
+/// Reads the command's own words through `bash_ast.pieces`, so an action
+/// inside quotes or a command substitution is not mistaken for this
+/// command's. Fails CLOSED on a command the scanner could not finish.
+pub fn findActionNeedsApproval(command: []const u8) bool {
+    var it = bash_ast.pieces(command);
+    var first_word = true;
+    var is_find = false;
+    while (it.next()) |piece| {
+        switch (piece.kind) {
+            .separator => {
+                // A new simple command starts: re-read its program word.
+                first_word = true;
+                is_find = false;
+            },
+            .redirect => {},
+            .word => {
+                if (first_word) {
+                    first_word = false;
+                    is_find = if (programNamed(piece.text)) |p| p == .find else false;
+                    continue;
+                }
+                if (!is_find) continue;
+                // An operand the text does not fully determine could BE one
+                // of the actions, which is the documented reason an unquoted
+                // glob next to `find` needs approval: "commands with
+                // write-capable or exec-capable flags, such as `find`, ...
+                // prompt when an unquoted glob is present, because the glob
+                // could expand to a flag like `-delete`."
+                const literal = literalWord(piece.text) orelse return true;
+                if (hasGlobChar(literal) and !globIsQuoted(piece.text)) return true;
+                if (literal.len > 1 and literal[0] == '-' and isFindUnsafeAction(literal)) return true;
+            },
+        }
+    }
+    // An unparseable command hides the rest of its words.
+    if (it.aborted() and std.mem.indexOf(u8, command, "find") != null) return true;
+    return false;
 }
 
 fn acceptWhichArg(literal: []const u8) bool {
@@ -594,6 +655,54 @@ test "bash_read_only: find actions and unquoted globs need approval" {
     }
     // The quoted form is the one that runs.
     try testing.expect(isReadOnly("find . -name '*.tmp'"));
+}
+
+test "bench-r15: findActionNeedsApproval names what a prefix rule cannot pre-approve" {
+    // Documented (permissions, "Exec wrappers and `find` actions"). The
+    // prefix-rule carve-out lives in `core/permission_rules.zig`; this is the
+    // predicate it asks.
+    for ([_][]const u8{
+        "find . -type f -delete",
+        "find . -name '*.zig' -exec wc -l {} \\;",
+        "find . -name '*.log' -execdir rm {} +",
+        "find . -ok rm {} \\;",
+        "find . -fprint out.txt",
+        "find . -fprintf out.txt %p",
+        "find . -fls listing.txt",
+        "find . -rm",
+        "find . -files0-from list.txt",
+        // Not fully determined by the text, so it could BE one of those.
+        "find . -name *.zig",
+        "find . $FLAGS",
+        "find . $(cat flags)",
+        // A second simple command's `find` counts too.
+        "ls && find . -delete",
+        "echo hi\nfind . -delete",
+    }) |cmd| {
+        testing.expect(findActionNeedsApproval(cmd)) catch |err| {
+            std.debug.print("expected approval needed for: {s}\n", .{cmd});
+            return err;
+        };
+    }
+
+    for ([_][]const u8{
+        "find .",
+        "find . -type f",
+        "find . -name '*.zig'",
+        "find . -name '*.zig' -print",
+        "find src -maxdepth 2 -type d",
+        // Not `find` at all. An action-looking word belongs to its own
+        // command, and `-delete` inside a quoted operand is a word.
+        "ls -delete",
+        "git status",
+        "grep -rn delete src",
+        "echo 'find . -delete'",
+    }) |cmd| {
+        testing.expect(!findActionNeedsApproval(cmd)) catch |err| {
+            std.debug.print("expected no approval needed for: {s}\n", .{cmd});
+            return err;
+        };
+    }
 }
 
 test "bash_read_only: only read-only git forms qualify" {

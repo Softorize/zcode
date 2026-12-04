@@ -596,6 +596,26 @@ pub fn runWithSnapshotAndEnv(
     child_env: ChildEnv,
     limits: OutputLimits,
 ) ![]u8 {
+    return runWithSnapshotEnvAndTools(allocator, cwd, command, timeout_seconds, sandbox_profile, snapshot_path, child_env, limits, .{});
+}
+
+/// Same as `runWithSnapshotAndEnv`, plus which dedicated search tools this
+/// session advertises. Only the "use Grep/Glob instead" refusal reads it
+/// (`bash_security.SearchToolGate`): on macOS, Linux and WSL the documented
+/// default withdraws both, and bash `grep`/`find` is then the route this
+/// session has, so the refusal must not fire. `.{}` is the platform default,
+/// which is what every caller outside the Bash tool handler wants.
+pub fn runWithSnapshotEnvAndTools(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    command: []const u8,
+    timeout_seconds: usize,
+    sandbox_profile: []const u8,
+    snapshot_path: ?[]const u8,
+    child_env: ChildEnv,
+    limits: OutputLimits,
+    search_tools: security.SearchToolGate,
+) ![]u8 {
     // Input validation before any security/analysis work: empty,
     // null-byte, over-long. Cheap and surfaces clean errors.
     if (security.validateCommandInput(command)) |reason| {
@@ -614,7 +634,7 @@ pub fn runWithSnapshotAndEnv(
     // `bash_security.SecurityResult.advice`.
     var tool_advice: []const u8 = "";
     if (!danger_full_access) {
-        const analysis = security.analyzeCommand(command);
+        const analysis = security.analyzeCommandFor(command, search_tools);
         tool_advice = analysis.advice;
         if (analysis.risk_level == .blocked) {
             return std.fmt.allocPrint(allocator, "$ {s}\n[BLOCKED] {s}\n", .{ command, analysis.reason });
@@ -623,7 +643,7 @@ pub fn runWithSnapshotAndEnv(
             return formatInteractiveReroute(allocator, command, analysis.reason);
         }
         if (analysis.kind == .redirect_tool) {
-            return formatToolRedirect(allocator, command, analysis.reason);
+            return formatToolRedirectForSegment(allocator, command, analysis.reason, analysis.offending_segment);
         }
         // Fail-closed: the structural scanner could not parse the command
         // (unbalanced quote/paren/brace, or over-length). `analyzeCommand`
@@ -1001,9 +1021,33 @@ pub fn formatInteractiveReroute(allocator: std.mem.Allocator, command: []const u
 }
 
 pub fn formatToolRedirect(allocator: std.mem.Allocator, command: []const u8, reason: []const u8) ![]u8 {
+    return formatToolRedirectForSegment(allocator, command, reason, "");
+}
+
+/// `formatToolRedirect`, naming the one segment the refusal is about.
+///
+/// A compound command is refused whole -- running the harmless half of
+/// `ls && grep -n TODO src` would execute something nobody asked for -- so
+/// without this line a model that sent two commands joined by `&&` was told
+/// only that "this command" was declined, and the work in the OTHER segments
+/// went with it. Naming the segment is what lets the model re-send the rest.
+/// Empty `segment` (the whole command is the segment, or a caller with
+/// nothing to name) prints nothing extra.
+pub fn formatToolRedirectForSegment(
+    allocator: std.mem.Allocator,
+    command: []const u8,
+    reason: []const u8,
+    segment: []const u8,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     try out.writer().print("$ {s}\n[redirect_tool=true]\n{s}\nThe Bash tool did not execute this command. Use the dedicated tool suggested above.\n", .{ command, reason });
+    if (segment.len > 0 and !std.mem.eql(u8, std.mem.trim(u8, command, " \t\r\n"), segment)) {
+        try out.writer().print(
+            "[refused_segment={s}]\nOnly that one segment is the problem; nothing in this command ran, including its other segments. Re-send the rest without it.\n",
+            .{segment},
+        );
+    }
     try appendShellResultContract(&out, .{
         .sandbox_profile = "not_started",
         .sandbox_status = "not_started",
@@ -1237,6 +1281,12 @@ pub fn runBackground(allocator: std.mem.Allocator, cwd: []const u8, command: []c
     const security_mod = @import("bash_security.zig");
     if (security_mod.validateCommandInput(command)) |reason| {
         return std.fmt.allocPrint(allocator, "[invalid command] {s}\n", .{reason});
+    }
+    // This path's own launch line is `nohup <cmd> >/dev/null 2>&1 &`, so a
+    // command carrying its own redirect or `&` collides with it exactly as it
+    // does on the managed background path. Same check, same refusal.
+    if (security_mod.backgroundOutputConflict(command)) |reason| {
+        return std.fmt.allocPrint(allocator, "$ {s}\n[background failed: not started]\nerror: {s}\n", .{ command, reason });
     }
 
     // Build the same sandboxed execution as foreground, but wrap in nohup
@@ -3741,6 +3791,88 @@ test "statusFromOutput honours the producer's documented-non-error verdicts" {
     // new failure verdict to the producer cannot silently read as success.
     const unknown = "$ x\n[shell_result] {\"termination\":\"exited\",\"exit_code\":4,\"return_code_interpretation\":\"something_new\"}\n";
     try testing.expect(statusFromOutput(alloc, unknown).failed);
+}
+
+test "bench-r15: the shell entry point honours the session's search-tool gate" {
+    // `danger-full-access` is an explicit opt-out of the redirect-tool gate
+    // altogether (see `runWithSnapshotEnvAndTools`), so this has to go
+    // through a profile that runs it.
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "hay.txt", .data = "alpha\nBENCH-R15-NEEDLE\nomega\n" });
+
+    // Withdrawn (the documented macOS/Linux/WSL default): bash `grep` is the
+    // route this session has, so the command must RUN rather than be
+    // redirected at a tool that is not in the model's `tools` array.
+    const ran = try runWithSnapshotEnvAndTools(
+        testing.allocator,
+        cwd,
+        "grep -n BENCH-R15-NEEDLE hay.txt",
+        20,
+        "workspace-write",
+        null,
+        .{},
+        .{},
+        .neither,
+    );
+    defer testing.allocator.free(ran);
+    try testing.expect(std.mem.indexOf(u8, ran, "[redirect_tool=true]") == null);
+    try testing.expect(std.mem.indexOf(u8, ran, "2:BENCH-R15-NEEDLE") != null);
+
+    // Advertised: the refusal stands exactly as before, and nothing ran.
+    const refused = try runWithSnapshotEnvAndTools(
+        testing.allocator,
+        cwd,
+        "grep -n BENCH-R15-NEEDLE hay.txt",
+        20,
+        "workspace-write",
+        null,
+        .{},
+        .{},
+        .both,
+    );
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "[redirect_tool=true]") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "Grep tool") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "2:BENCH-R15-NEEDLE") == null);
+}
+
+test "bench-r15: a refused compound command names the segment and keeps the siblings visible" {
+    const out = try formatToolRedirectForSegment(
+        testing.allocator,
+        "ls -la && grep -rn TODO src",
+        "bash grep is banned",
+        "grep -rn TODO src",
+    );
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "[refused_segment=grep -rn TODO src]") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Re-send the rest without it") != null);
+
+    // A single-segment refusal has nothing extra to say.
+    const single = try formatToolRedirectForSegment(
+        testing.allocator,
+        "grep -rn TODO src",
+        "bash grep is banned",
+        "grep -rn TODO src",
+    );
+    defer testing.allocator.free(single);
+    try testing.expect(std.mem.indexOf(u8, single, "[refused_segment=") == null);
+}
+
+test "bench-r15: runBackground refuses a command that redirects its own output" {
+    if (builtin.os.tag == .windows) return;
+
+    const redirected = try runBackground(testing.allocator, ".", "sleep 5 > out.log", "danger-full-access");
+    defer testing.allocator.free(redirected);
+    try testing.expect(std.mem.indexOf(u8, redirected, "not started") != null);
+    try testing.expect(std.mem.indexOf(u8, redirected, "[background_output=") != null or
+        std.mem.indexOf(u8, redirected, "background_output") != null);
+    // Nothing was spawned, so no pid is reported.
+    try testing.expect(std.mem.indexOf(u8, redirected, "[backgrounded]") == null);
 }
 
 test "runBackground reports failure when the command exits immediately" {

