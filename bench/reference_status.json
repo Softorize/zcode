@@ -1450,6 +1450,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-request-hook-set-mode-bypass-is-a-no-op-without-launch-bypass": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "permission-request-hook-updated-input-rewrites-the-call": {
       "category": "permissions",
       "status": "pass"

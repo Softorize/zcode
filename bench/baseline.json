@@ -351,6 +351,7 @@
     "permission-request-hook-allows-a-call-nobody-could-approve",
     "permission-request-hook-session-allow-rule-approves-the-next-call",
     "permission-request-hook-set-mode-accept-edits-approves-the-next-write",
+    "permission-request-hook-set-mode-bypass-is-a-no-op-without-launch-bypass",
     "permission-request-hook-updated-input-rewrites-the-call",
     "permissiondenied-hook-does-not-fire-for-a-deny-rule",
     "plan-mode-blocks-file-write",

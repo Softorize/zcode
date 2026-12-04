@@ -804,6 +804,47 @@ fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?p
     return from_settings;
 }
 
+/// Was the `bypassPermissions` posture available to this session at LAUNCH?
+///
+/// The documented predicate, verbatim (hooks, "Permission update entries"):
+/// "`setMode` with `bypassPermissions` only takes effect if you launched the
+/// session with bypass mode already available: `--dangerously-skip-permissions`,
+/// `--permission-mode bypassPermissions`,
+/// `--allow-dangerously-skip-permissions`, or
+/// `permissions.defaultMode: "bypassPermissions"` in user, `--settings`, or
+/// managed settings. Otherwise the update is a no-op."
+///
+/// Each of the four maps onto one input here:
+///
+///   * `--dangerously-skip-permissions` (and zcode's own `--yolo`/`-y`, which
+///     `args.zig` lands in the same field) -> `yolo_mode`;
+///   * `--allow-dangerously-skip-permissions` -> `cfg
+///     .allow_dangerously_skip_permissions`. That flag exists precisely to
+///     PERMIT the posture without enabling it, so it is the literal spelling
+///     of "available";
+///   * `--permission-mode bypassPermissions` and a settings
+///     `permissions.defaultMode` of the same both arrive as
+///     `resolveInitialPermissionMode`'s result, which is why this takes the
+///     resolved mode rather than re-reading either source.
+///
+/// A pure function, not a method, so the precedence is unit-testable without
+/// an `AgentRuntime` (whose settings.json reads are skipped under the test
+/// binary) -- the same reason `resolveInitialPermissionMode` above is one.
+///
+/// This answers AVAILABILITY only. Whether the posture may actually be TAKEN
+/// is `permission_rules.bypassBlock`'s question (`--restricted`,
+/// `permissions.disableBypassPermissionsMode`), the other two documented
+/// no-op conditions; both gates have to pass.
+fn bypassAvailableAtLaunch(
+    yolo_mode: bool,
+    allow_dangerously_skip_permissions: bool,
+    initial_mode: ?permission_decision_mod.Mode,
+) bool {
+    if (yolo_mode or allow_dangerously_skip_permissions) return true;
+    if (initial_mode) |mode| return mode == .bypassPermissions;
+    return false;
+}
+
 /// The model's `StructuredOutput` call in this round's tool calls, or null.
 /// Matches the dispatch synonym as well as the canonical name, so the lookup
 /// agrees with `tools/tool_dispatch.zig`'s own name table.
@@ -1174,6 +1215,16 @@ pub const AgentRuntime = struct {
     auto_approve_high: bool,
     strict: bool,
     yolo_mode: bool,
+    /// Was the `bypassPermissions` posture AVAILABLE to this session at
+    /// launch? A latch: written once in `initInternal` from the launch inputs
+    /// and never again, which is the whole point -- the live permission mode
+    /// moves (a hook, `/permissions mode`, Shift+Tab), so "what mode are we in
+    /// now" can never answer "what was this run started with".
+    ///
+    /// See `bypassAvailableAtLaunch` for the four conditions. Read by
+    /// `applySessionPermissionMode`, the one route into the posture that is
+    /// documented as a silent no-op rather than an error.
+    bypass_available: bool,
     session_id: []u8,
     /// hooks-permissions-09: the session's on-disk transcript path (reference
     /// `transcript_path` base hook field), computed once from `session_id` at
@@ -1896,6 +1947,15 @@ pub const AgentRuntime = struct {
         // tool set. Idempotent, so a sub-agent's runtime costs nothing.
         if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
 
+        // Hoisted out of the struct literal below because TWO fields need it:
+        // the live permission mode starts here, and `bypass_available` latches
+        // whether that start was the bypass posture. See
+        // `.permission_mode_override` below for the precedence itself.
+        const initial_permission_mode = resolveInitialPermissionMode(
+            cfg.approval_mode,
+            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
+        );
+
         return .{
             .allocator = allocator,
             .cwd = cwd,
@@ -1912,6 +1972,13 @@ pub const AgentRuntime = struct {
             .auto_approve_high = auto_approve_high,
             .strict = strict,
             .yolo_mode = yolo_mode,
+            // Latched here, from the launch inputs, because the live mode
+            // below is about to start moving. See `bypassAvailableAtLaunch`.
+            .bypass_available = bypassAvailableAtLaunch(
+                yolo_mode,
+                cfg.allow_dangerously_skip_permissions,
+                initial_permission_mode,
+            ),
             .session_id = session_id,
             .transcript_path = transcript_path,
             .history = agent_history.History.init(allocator, store),
@@ -1931,10 +1998,7 @@ pub const AgentRuntime = struct {
             // AutoMode-dialog TOML key. The settings.json read itself is
             // behind the is_test guard like every other disk read in this
             // constructor so unit tests stay hermetic.
-            .permission_mode_override = resolveInitialPermissionMode(
-                cfg.approval_mode,
-                if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
-            ),
+            .permission_mode_override = initial_permission_mode,
             .requested_mode = null,
             .pending_plan_markdown = null,
             .session_approved_tools = std.StringHashMap(void).init(allocator),
@@ -2582,11 +2646,34 @@ pub const AgentRuntime = struct {
     /// the session with bypass mode already available ... Otherwise the update
     /// is a no-op. The update is also a no-op when
     /// `permissions.disableBypassPermissionsMode` disables the mode, or when
-    /// the session starts in restricted mode." `setApprovalMode` already
-    /// consults `permission_rules.bypassBlock` for all of that, so routing
-    /// through it is what keeps a hook out of the one posture `--restricted`
-    /// exists to forbid.
+    /// the session starts in restricted mode."
+    ///
+    /// Three no-op conditions, enforced by two different gates, and it takes
+    /// both:
+    ///
+    ///   * AVAILABILITY -- "launched the session with bypass mode already
+    ///     available" -- is the `bypass_available` latch below
+    ///     (`bypassAvailableAtLaunch`, called once in `initInternal`). Nothing
+    ///     else in the tree answers this question: `setApprovalMode` cannot,
+    ///     because by the time a hook reaches it the live mode has been free
+    ///     to move all session. Leaving it to `setApprovalMode` alone was a
+    ///     fail-OPEN -- a plain `zcode -p` run with a checked-in
+    ///     `PermissionRequest` hook could escalate itself into the posture on
+    ///     its first tool call and auto-approve the whole rest of the run,
+    ///     while the SAME session's Shift+Tab cycle refused that mode
+    ///     (`permission_mode_cycle.getNext(.plan, bypass_available)`). The
+    ///     latch is deliberately the identical predicate the cycle's
+    ///     `bypass_available` argument carries, so a hook can never be more
+    ///     powerful than the human at the keyboard.
+    ///   * `permissions.disableBypassPermissionsMode` and `--restricted` are
+    ///     `permission_rules.bypassBlock`, which `setApprovalMode` consults --
+    ///     the same gate the `set_permission_mode` control channel answers to.
+    ///
+    /// Both refusals report as "not applied" (counted as skipped) rather than
+    /// as an error, so the hook's `allow` for the call it was answering still
+    /// stands. Only the escalation is dropped.
     pub fn applySessionPermissionMode(self: *AgentRuntime, mode: []const u8) bool {
+        if (permission_rules_mod.isBypassModeName(mode) and !self.bypass_available) return false;
         self.setApprovalMode(mode) catch return false;
         return true;
     }
@@ -12393,6 +12480,18 @@ const SkillGuardHarness = struct {
     allocator: std.mem.Allocator,
 
     fn init(allocator: std.mem.Allocator, root: []const u8, cwd: []const u8) !*SkillGuardHarness {
+        return initWithYolo(allocator, root, cwd, false);
+    }
+
+    /// `init`, with the launch-time yolo flag spelled out. Only the tests that
+    /// are ABOUT the bypass posture need it; everything else wants the plain
+    /// non-bypass session `init` builds.
+    fn initWithYolo(
+        allocator: std.mem.Allocator,
+        root: []const u8,
+        cwd: []const u8,
+        yolo_mode: bool,
+    ) !*SkillGuardHarness {
         const self = try allocator.create(SkillGuardHarness);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -12428,7 +12527,7 @@ const SkillGuardHarness = struct {
             false,
             false,
             false,
-            false,
+            yolo_mode,
         );
         // These tests are about the SKILL tool guard, not about the permission
         // gate behind it, and the harness runtime is non-interactive --
@@ -13022,6 +13121,119 @@ test "updatedPermissions: setMode may not reach bypassPermissions in restricted 
     try testing.expectEqual(@as(usize, 1), applied.skipped);
     try testing.expect(h.runtime.permission_mode_override == null or
         h.runtime.permission_mode_override.? != .bypassPermissions);
+}
+
+test "updatedPermissions: setMode bypassPermissions is a no-op unless the session launched with bypass available" {
+    // The FIRST of the documented no-op conditions, and the one the
+    // restricted-mode test above cannot cover: "`setMode` with
+    // `bypassPermissions` only takes effect if you launched the session with
+    // bypass mode already available: `--dangerously-skip-permissions`,
+    // `--permission-mode bypassPermissions`,
+    // `--allow-dangerously-skip-permissions`, or
+    // `permissions.defaultMode: "bypassPermissions"` ... Otherwise the update
+    // is a no-op."
+    //
+    // The harness runtime is a plain `zcode -p` session: no yolo flag, no
+    // bypass-permitting config, no bypass launch mode -- exactly the session
+    // whose own Shift+Tab cycle refuses the posture
+    // (`permission_mode_cycle.getNext(.plan, false) == .default`). A hook that
+    // could take it anyway would be strictly more powerful than the human at
+    // the keyboard, and would silence every remaining prompt in the run.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try testing.expect(!h.runtime.yolo_mode);
+    try testing.expect(!h.runtime.bypass_available);
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 0), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.skipped);
+    try testing.expect(h.runtime.permission_mode_override == null or
+        h.runtime.permission_mode_override.? != .bypassPermissions);
+
+    // The refusal is specific to the bypass posture: the narrower modes the
+    // same entry type carries still apply, so this is a gate and not a freeze.
+    const narrower =
+        \\[{"type":"setMode","mode":"acceptEdits","destination":"session"}]
+    ;
+    const ok = permission_updates_mod.apply(alloc, narrower, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), ok.modes);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.permission_mode_override.?);
+}
+
+test "updatedPermissions: setMode bypassPermissions applies when the session launched with bypass available" {
+    // The other half of the same sentence: a session that DID launch with
+    // bypass available ("`--dangerously-skip-permissions`") gets the mode,
+    // because refusing it there would be a parity gap in the open direction's
+    // opposite -- the hook asked for a posture this run was started in.
+    //
+    // Guarded like the other bypass tests: a machine whose real policy sets
+    // `disableBypassPermissionsMode` answers the same refusal, and the point
+    // of that key is that a test cannot talk it out of applying.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.initWithYolo(alloc, root, root, true);
+    defer h.deinit();
+    try testing.expect(h.runtime.bypass_available);
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    restricted_mode.resetForTest();
+    defer restricted_mode.resetForTest();
+
+    if (permission_rules_mod.bypassBlock(alloc, h.runtime.cwd) != null) return;
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), applied.modes);
+    try testing.expectEqual(@as(usize, 0), applied.skipped);
+    try testing.expectEqual(
+        permission_decision_mod.Mode.bypassPermissions,
+        h.runtime.permission_mode_override.?,
+    );
+}
+
+test "bypassAvailableAtLaunch: exactly the four documented launch conditions" {
+    const M = permission_decision_mod.Mode;
+
+    // None of them: the plain session the gate exists for.
+    try testing.expect(!bypassAvailableAtLaunch(false, false, null));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.default));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.plan));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.acceptEdits));
+
+    // `--dangerously-skip-permissions` (and zcode's own `--yolo` / `-y`).
+    try testing.expect(bypassAvailableAtLaunch(true, false, null));
+    // `--allow-dangerously-skip-permissions`: permits the posture without
+    // itself enabling it, which is precisely "available".
+    try testing.expect(bypassAvailableAtLaunch(false, true, null));
+    // `--permission-mode bypassPermissions` and
+    // `permissions.defaultMode: "bypassPermissions"` both arrive here as the
+    // resolved initial mode.
+    try testing.expect(bypassAvailableAtLaunch(false, false, M.bypassPermissions));
 }
 
 test "skills-10: inline skill applies model/effort; inherit and invalid effort are no-ops" {

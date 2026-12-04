@@ -179,8 +179,15 @@ The field fails closed in every direction:
   from an unrecognised behavior, and from any other event's `decision` object;
 - an unrecognised `type`, `behavior`, `mode` or `destination` is skipped rather
   than coerced onto a neighbouring value;
-- `setMode` to `bypassPermissions` still answers to `--restricted` and
-  `permissions.disableBypassPermissionsMode`, where it is a no-op;
+- `setMode` to `bypassPermissions` takes effect only in a session that launched
+  with that posture available - `--dangerously-skip-permissions` (zcode's
+  `--yolo`/`-y`), `--permission-mode bypassPermissions`,
+  `--allow-dangerously-skip-permissions`, or a settings
+  `permissions.defaultMode` of `bypassPermissions`. In any other session it is a
+  no-op, so a hook can never reach a mode that session's own Shift+Tab cycle
+  refuses. It still answers to `--restricted` and
+  `permissions.disableBypassPermissionsMode` as well, where it is a no-op even
+  when the posture was launch-available;
 - `addDirectories` refuses a path that does not exist and a path a `deny` rule
   already covers for writing - a hook cannot move the filesystem boundary onto
   something the operator refused;
