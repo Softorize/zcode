@@ -105,6 +105,10 @@ traffic such as title generation never shifts an index):
         tool_use id, with that error flag and content substring
     {"type": "tool_result_absent", "request_index": 1,
      "tool_use_id": "toolu_1"}
+    {"type": "tool_result_error_count", "request_index": 1,
+     "tool_use_ids": ["toolu_1", "toolu_2"], "equals": 1}
+        how many of several tool_use ids came back as errors, without saying
+        which -- for a parallel batch, whose order no doc prescribes
     {"type": "no_request_to", "path_contains": "/v1/complete"}
 
 Wire protocol -- the structure of what the CLI actually sent.  Every argument
@@ -790,6 +794,45 @@ def check_tool_result_absent(outcome, spec):
     return None
 
 
+def check_tool_result_error_count(outcome, spec):
+    """How many of several tool_use ids came back as errors, without saying which.
+
+    The calls in one parallel assistant message have no documented order, so a
+    scenario that names WHICH of them a limit refuses asserts more than the
+    docs do: a CLI that refused the other one would be equally faithful.  This
+    counts the error results among ``tool_use_ids`` and bounds the count, so
+    "exactly one of these two was refused" is expressible.
+
+        {"type": "tool_result_error_count", "request_index": 1,
+         "tool_use_ids": ["toolu_1", "toolu_2"], "equals": 1}
+
+    ``min`` / ``max`` / ``equals`` bound the count; the default is at least
+    one.  Every named id must have a tool_result in that request, because a
+    count taken over a half-answered batch would not mean anything.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    results = _tool_results(request)
+    by_id = {}
+    for block in results:
+        by_id.setdefault(block.get("tool_use_id"), block)
+    wanted = list(spec.get("tool_use_ids") or [])
+    missing = [i for i in wanted if i not in by_id]
+    if missing:
+        return Failure(
+            _label(spec),
+            "a tool_result for every id in %r" % (wanted,),
+            "no tool_result for %r; request has ids %r" % (missing, sorted(by_id)),
+        )
+    errors = [i for i in wanted if bool(by_id[i].get("is_error", False))]
+    bounds = dict(spec)
+    if not any(k in bounds for k in ("min", "max", "equals")):
+        bounds["min"] = 1
+    return _bounds(bounds, len(errors),
+                   "error tool_results among %s" % json.dumps(wanted))
+
+
 def check_no_request_to(outcome, spec):
     needle = spec["path_contains"]
     hits = [r["path"] for r in outcome.capture if needle in r.get("path", "")]
@@ -1236,6 +1279,7 @@ CHECKS = {
     "request_marker_absent": check_request_marker_absent,
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
+    "tool_result_error_count": check_tool_result_error_count,
     "no_request_to": check_no_request_to,
     "request_to": check_request_to,
     "request_tool_description": check_request_tool_description,

@@ -3,7 +3,7 @@
   "category": "skills-commands-agents",
   "title": "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS caps how many subagents run at once",
   "doc_url": "https://code.claude.com/docs/en/sub-agents#concurrent-subagent-limit",
-  "notes": "Documented: 'By default, at least 20 subagents can run at once in a session. At the limit, spawning another with the Agent tool fails with Concurrent subagent limit reached, and the error tells Claude not to retry', and 'To change the limit, set CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS to any positive whole number.' The mock asks for two subagents in one assistant message and the cap is one, so exactly one spawn must be refused -- which is the only arm of the limit a scripted run can reach. subagent-spawn-depth-one-refuses-nesting covers the depth limit; the concurrency limit was uncovered.",
+  "notes": "Documented: 'By default, at least 20 subagents can run at once in a session. At the limit, spawning another with the Agent tool fails with Concurrent subagent limit reached, and the error tells Claude not to retry', and 'To change the limit, set CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS to any positive whole number.' The mock asks for two subagents in one assistant message and the cap is one, so exactly one spawn must be refused -- which is the only arm of the limit a scripted run can reach. The assertion counts the refusals across both ids rather than naming one of them: the docs prescribe no order for the calls in one parallel batch, so a CLI that admitted the second and refused the first would be equally faithful, and an earlier form of this scenario that pinned toolu_conc_2 asserted more than the docs do. subagent-spawn-depth-one-refuses-nesting covers the depth limit; the concurrency limit was uncovered.",
   "timeout_sec": 120,
   "setup": {
     "git_init": true,
@@ -64,10 +64,13 @@
       "equals": 0
     },
     {
-      "type": "tool_result",
+      "type": "tool_result_error_count",
       "request_index": 1,
-      "tool_use_id": "toolu_conc_2",
-      "is_error": true
+      "tool_use_ids": [
+        "toolu_conc_1",
+        "toolu_conc_2"
+      ],
+      "equals": 1
     },
     {
       "type": "wall_time",

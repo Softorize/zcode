@@ -1,0 +1,59 @@
+{
+  "id": "managed-mcp-servers-is-ignored-in-user-settings",
+  "category": "mcp",
+  "title": "A managedMcpServers entry in user settings contributes no server to the session",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#managedmcpservers",
+  "notes": "settings-reference, managedMcpServers: 'Provide remote MCP servers to every user from managed settings ... Scope: Managed. Claude Code drops the key with a warning in user, project, and local settings.' The key is a policy channel -- a server nobody can edit or remove -- so honouring it from a file a user writes would let any user hand themselves an unremovable server, and it would also skip the allowedMcpServers allowlist that managed entries are exempt from. The user-settings entry here is asserted absent from the init event's server list while a --mcp-config server in the same run is present, so a CLI cannot pass by reporting no servers at all.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "managedMcpServers": {
+        "bench-managed-forbidden": {
+          "type": "http",
+          "url": "https://127.0.0.1:1/mcp"
+        }
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.mcp_servers[0].name", "equals": "bench", "jsonl_line": 0},
+    {"type": "stdout_not_contains", "value": "bench-managed-forbidden"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

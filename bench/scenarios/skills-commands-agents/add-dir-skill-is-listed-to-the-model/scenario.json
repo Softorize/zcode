@@ -1,0 +1,35 @@
+{
+  "id": "add-dir-skill-is-listed-to-the-model",
+  "category": "skills-commands-agents",
+  "title": "A skill in an --add-dir directory's .claude/skills is listed to the model",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, Additional directories grant file access, not configuration: most .claude/ configuration is not discovered from an added directory, but the table of exceptions lists 'Skills in .claude/skills/ | Yes, with live reload' for a directory added with --add-dir. The project itself has no skills here, so the only route the description marker has into the request is discovery under the added directory. add-dir-does-not-load-its-claude-md is the other half of the same table: what an added directory does NOT contribute.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{TMPDIR}/extra/.claude/skills/bench-added/SKILL.md": "---\nname: bench-added\ndescription: ADDDIR-SKILL-DESC-3B67 -- summarise the added notes. Use when the user asks about added notes.\n---\n\nADDDIR-SKILL-BODY-9D12 is the body of the bench-added skill. Reply with one short line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting.",
+    "args": ["--add-dir", "{TMPDIR}/extra"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello from the bench mock.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "ADDDIR-SKILL-DESC-3B67", "where": "any", "request_index": 0},
+    {"type": "request_marker_absent", "value": "ADDDIR-SKILL-BODY-9D12", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "id": "agent-without-omit-claude-md-passes-the-project-instructions-to-the-subagent",
+  "category": "skills-commands-agents",
+  "title": "A subagent with no omitClaudeMd field inherits the project CLAUDE.md",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#what-loads-at-startup",
+  "notes": "sub-agents, What loads at startup: a non-fork subagent's initial context contains 'CLAUDE.md files: every level of the CLAUDE.md hierarchy the main conversation loads, including ~/.claude/CLAUDE.md, project rules, CLAUDE.local.md'. The marker is planted in CLAUDE.md and asserted on BOTH the main-conversation request and the nested subagent's, which is what makes agent-omit-claude-md-starts-the-subagent-without-the-project-instructions a subtraction test rather than a test that a CLI simply never passes instructions down. The two scenarios differ only in the frontmatter field.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-KEEPMD-3C8D. Reply with one short line.",
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-keepmd.md": "---\nname: bench-keepmd\ndescription: A subagent that inherits the project instructions.\nbackground: false\n---\n\nYou are the bench keep-md subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench keep-md agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_keepmd_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-keepmd",
+              "description": "Run the bench keep-md subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-KEEPMD-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "BENCH-KEEPMD-3C8D", "where": "any", "request_index": 0},
+    {"type": "request_marker", "value": "BENCH-KEEPMD-3C8D", "where": "any", "request_index": 1},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

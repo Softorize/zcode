@@ -1,0 +1,36 @@
+{
+  "id": "agent-flag-main-session-still-loads-claude-md-with-omit-claude-md",
+  "category": "skills-commands-agents",
+  "title": "omitClaudeMd is ignored when the agent runs as the main session with --agent",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#supported-frontmatter-fields",
+  "notes": "sub-agents, frontmatter reference: omitClaudeMd is 'Ignored when the agent runs as the main session agent via --agent or the agent setting', and Run the whole session as a subagent says 'CLAUDE.md files and project memory still load through the normal message flow, even when the agent's definition sets omitClaudeMd'. The same agent file that suppresses the project instructions for a spawned subagent (agent-omit-claude-md-starts-the-subagent-without-the-project-instructions) must therefore keep them here, so the marker has to arrive. A CLI that applies the field on both paths fails this scenario and passes that one.",
+
+  "setup": {
+    "git_init": true,
+    "instructions": "Project codename: BENCH-OMITMD-MAIN-2D19. Reply with one short line.",
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-omitmd-main.md": "---\nname: bench-omitmd-main\ndescription: An agent that omits CLAUDE.md when spawned as a subagent.\nomitClaudeMd: true\n---\n\nAGENT-OMITMD-MAIN-SYSTEM-8C52 You are the bench omit-md main-session agent. Reply with one line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--agent", "bench-omitmd-main"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Main agent replied.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "AGENT-OMITMD-MAIN-SYSTEM-8C52", "where": "system", "request_index": 0},
+    {"type": "request_marker", "value": "BENCH-OMITMD-MAIN-2D19", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

@@ -18,6 +18,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "add-dir-skill-is-listed-to-the-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "add-dir-subagent-loads-from-the-added-directory": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "additional-directories-claude-md-env-loads-the-added-memory": {
       "category": "memory-instructions",
       "status": "pass"
@@ -26,12 +34,28 @@
       "category": "permissions",
       "status": "pass"
     },
+    "agent-disallowed-tools-with-a-specifier-removes-the-whole-tool": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-experimental-cache-ttl-asks-for-the-one-hour-cache": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-file-inline-mcp-server-connects-as-the-main-session": {
       "category": "mcp",
       "status": "pass"
     },
+    "agent-flag-main-session-still-loads-claude-md-with-omit-claude-md": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-flag-runs-the-named-agent-as-the-main-session": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-flag-session-starts-without-the-git-status-snapshot": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "agent-initial-prompt-is-prepended-to-the-user-prompt": {
@@ -50,11 +74,23 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-omit-claude-md-starts-the-subagent-without-the-project-instructions": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-skills-field-preloads-the-skill-body-into-the-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-tools-allowlist-narrows-nested": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
     "agent-whose-tools-list-matches-nothing-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-without-omit-claude-md-passes-the-project-instructions-to-the-subagent": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -138,6 +174,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "api-retry-event-names-the-error-category-and-status": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
       "status": "pass"
@@ -174,6 +214,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "auto-compact-enabled-false-skips-the-automatic-compaction": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "auto-compact-window-env-outranks-the-autocompact-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "auto-memory-directory-setting-loads-the-memory-index": {
       "category": "memory-instructions",
       "status": "pass"
@@ -184,6 +232,10 @@
     },
     "auto-memory-index-over-its-line-limit-is-cut": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "autocompact-flag-outranks-the-auto-compact-window-setting": {
+      "category": "settings-config",
       "status": "pass"
     },
     "available-models-match-is-ignored-in-user-settings": {
@@ -523,6 +575,10 @@
       "status": "pass"
     },
     "disable-all-hooks-setting-stops-a-blocking-hook": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-auto-compact-env-skips-the-automatic-compaction": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -1022,6 +1078,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "managed-mcp-servers-is-ignored-in-user-settings": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "max-budget-usd-stops-the-run": {
       "category": "headless-output",
       "status": "pass"
@@ -1091,6 +1151,18 @@
       "status": "pass"
     },
     "mcp-deny-tool-outranks-server-allow": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-dotted-server-name-allow-rule-is-written-with-underscores": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-double-underscore-server-name-allow-rule-does-not-match": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-double-underscore-server-name-wildcard-allow-rule-permits-the-call": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1183,6 +1255,10 @@
       "status": "pass"
     },
     "mcp-server-instructions-reach-the-model": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-shorter-server-name-deny-rule-blocks-the-double-underscore-server": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1358,7 +1434,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-request-hook-added-directory-extends-the-accept-edits-boundary": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "permission-request-hook-allows-a-call-nobody-could-approve": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-session-allow-rule-approves-the-next-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-set-mode-accept-edits-approves-the-next-write": {
       "category": "permissions",
       "status": "pass"
     },
@@ -1520,6 +1608,10 @@
     },
     "project-claude-md-in-dot-claude": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "project-command-outranks-an-add-dir-command-of-the-same-name": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "project-dir-name-env-names-the-transcript-directory": {
@@ -1796,6 +1888,10 @@
     },
     "setting-sources-project-skips-user-settings": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "setting-sources-user-does-not-load-an-add-dir-skill": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "setting-sources-user-skips-project-settings": {
