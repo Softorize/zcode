@@ -1132,6 +1132,15 @@ fn writeAltScreenThenOutput(writer: anytype, use_fullscreen: bool, output: ?[]co
     }
 }
 
+// A test build never analyses `runRepl`, so a module this file reaches ONLY
+// from inside that function is never pulled into the test binary and its own
+// tests are silently not collected -- they neither pass nor fail, they are
+// absent. `repl_suspend.zig` was in exactly that position: its four tests had
+// never run. Referencing the module here puts them back in the binary.
+test {
+    _ = repl_suspend_mod;
+}
+
 test "writeAltScreenThenOutput leaves the alt screen before writing output (commands-12)" {
     var out = std_io.StringBuilder.init(std.testing.allocator);
     defer out.deinit();
@@ -8383,8 +8392,18 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         writer.print("\nSuspended. Run `fg` to resume.\n", .{}) catch {};
                         raw_mode.disable();
                         repl_suspend_mod.raiseStop();
-                        repl_suspend_mod.waitForContinue();
+                        const resumed = repl_suspend_mod.waitForContinue();
                         raw_mode.enable();
+                        // POSIX discards a stop signal sent to an orphaned
+                        // process group, so "Suspended" can be a lie: nothing
+                        // stopped, there is no shell in the foreground, and
+                        // `fg` is not available to anyone. Say so and carry
+                        // on at the prompt rather than sit in a suspension
+                        // that never happened. See repl_suspend.zig.
+                        if (resumed == .no_job_control) {
+                            writer.print("cannot suspend: this session has no job control, so nothing stopped it. Back at the prompt.\n", .{}) catch {};
+                            setHint(&input_hint_buf, &input_hint_len, "cannot suspend: no job control");
+                        }
                         if (was_fullscreen) {
                             enterAltScreen(writer) catch {};
                             fullscreen_active = true;
