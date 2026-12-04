@@ -5,6 +5,7 @@ const clock = @import("../core/clock.zig");
 const http_common = @import("../providers/common.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const spinner_glyph = @import("../core/spinner_glyph.zig");
+const streaming_child = @import("../core/streaming_child.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
 const THINKING_INPUT_POLL_INTERVAL_NS: u64 = 8 * std.time.ns_per_ms;
@@ -32,9 +33,36 @@ fn currentGlyphSet() [spinner_glyph.SET_LEN][]const u8 {
     return spinner_glyph.defaultCharacters(term, is_darwin);
 }
 
+/// A block of lines appended as one unit, named so it can be taken back
+/// later -- Ctrl+O's expanded tool detail.
+///
+/// It is a pair of positions in the transcript's LIFETIME, not indices and
+/// not a count from either end, because neither of those survives the two
+/// things that happen between appending a block and collapsing it: the front
+/// evicts once `max_lines` is reached (so a saved `lines.items.len`, and the
+/// difference between two of them, name different rows afterwards -- when the
+/// transcript is already full the difference is a flat zero), and a turn can
+/// append under the block (so "the last N lines" is somebody else's content).
+pub const LineSpan = struct {
+    /// Lifetime position of the first line in the block.
+    start: usize = 0,
+    /// One past the lifetime position of the last line.
+    end: usize = 0,
+
+    pub const none: LineSpan = .{ .start = 0, .end = 0 };
+
+    pub fn isEmpty(self: LineSpan) bool {
+        return self.end <= self.start;
+    }
+};
+
 pub const UiTranscript = struct {
     lines: std.array_list.Managed([]u8),
     max_lines: usize,
+    /// How many lines have left the transcript from the front over its
+    /// lifetime (front eviction, plus `clear`). `evicted + index` is a line's
+    /// lifetime position, which is what a `LineSpan` records.
+    evicted: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_lines: usize) UiTranscript {
         return .{
@@ -53,7 +81,18 @@ pub const UiTranscript = struct {
     /// doesn't share screen space with the cheat-sheet banner.
     pub fn clear(self: *UiTranscript, allocator: std.mem.Allocator) void {
         for (self.lines.items) |line| allocator.free(line);
+        // Everything that was here left from the front as far as lifetime
+        // positions are concerned, so `end()` stays monotonic and any span
+        // recorded before the clear now names rows that are gone -- which is
+        // the truth, and makes `removeSpan` on a stale span a no-op.
+        self.evicted += self.lines.items.len;
         self.lines.clearRetainingCapacity();
+    }
+
+    /// One past the lifetime position of the last line: the `start` a block
+    /// appended next would get.
+    pub fn end(self: *const UiTranscript) usize {
+        return self.evicted + self.lines.items.len;
     }
 
     pub fn appendLine(self: *UiTranscript, allocator: std.mem.Allocator, line: []const u8) !void {
@@ -75,7 +114,37 @@ pub const UiTranscript = struct {
                 const dropped = self.lines.orderedRemove(0);
                 allocator.free(dropped);
             }
+            self.evicted += overflow;
         }
+    }
+
+    /// Drop the lines a `LineSpan` names, and report how many were still
+    /// there to drop. Whatever of the span has already been evicted from the
+    /// front is simply not there to remove, and a span from before a `clear`
+    /// removes nothing.
+    ///
+    /// The span is CONSUMED -- reset to `.none` -- because removing lines
+    /// from the middle shifts the lifetime positions of every line after
+    /// them. A span recorded before this call would therefore name the wrong
+    /// rows, including this span itself on a second call, so only one span
+    /// may be live at a time: record a span, remove it, record the next. A
+    /// span recorded AFTER this call is unaffected, since `end()` moves down
+    /// with the lines.
+    pub fn removeSpan(self: *UiTranscript, allocator: std.mem.Allocator, span_ref: *LineSpan) usize {
+        const span = span_ref.*;
+        span_ref.* = .none;
+        if (span.isEmpty()) return 0;
+        const lo_pos = @max(span.start, self.evicted);
+        const hi_pos = @min(span.end, self.end());
+        if (hi_pos <= lo_pos) return 0;
+        const lo = lo_pos - self.evicted;
+        const hi = hi_pos - self.evicted;
+        var i = hi;
+        while (i > lo) : (i -= 1) {
+            const dropped = self.lines.orderedRemove(i - 1);
+            allocator.free(dropped);
+        }
+        return hi - lo;
     }
 
     pub fn appendText(self: *UiTranscript, allocator: std.mem.Allocator, text: []const u8) !void {
@@ -855,6 +924,23 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     var is_cancel_key = byte[0] == 0x03; // Ctrl+C (raw)
     const is_escape = byte[0] == 0x1b;
     var is_bare_escape = false;
+
+    // Ctrl+B: "Press Ctrl+B to move a regular Bash tool invocation to the
+    // background ... Claude Code can respond to new prompts while the command
+    // continues executing" (code.claude.com/docs/en/interactive-mode).
+    //
+    // It has to be handled HERE and nowhere else: while a tool call is in
+    // flight this poll is the only thing reading the keyboard, so a chord the
+    // prompt's own input loop owns is simply never seen. `requestBackground`
+    // is read by the `streaming_child.run` loop that is driving the command.
+    if (byte[0] == 0x02) {
+        streaming_child.requestBackground();
+        state.write_mutex.lock(rt.io) catch {};
+        const msg = "\r\x1b[2K\x1b[33m[moving the command to the background]\x1b[0m\n";
+        _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+        state.write_mutex.unlock(rt.io);
+        return;
+    }
 
     if (is_escape) {
         // Bare Escape only when the WHOLE follow-up budget stayed empty --
@@ -2005,6 +2091,104 @@ pub fn hexNibble(ch: u8) ?u8 {
 }
 
 const testing = std.testing;
+
+// Bench tui `ctrl-o-toggles-the-transcript-and-returns`: Ctrl+O appends the
+// expanded tool detail and a second press has to take back exactly what it
+// appended -- no more, and nothing that was there before.
+test "removeSpan drops only the block it names" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "kept one");
+    try t.appendLine(allocator, "kept two");
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    try t.appendLine(allocator, "detail c");
+
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try std.testing.expectEqual(@as(usize, 3), t.removeSpan(allocator, &span));
+    try std.testing.expect(span.isEmpty());
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("kept one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("kept two", t.lines.items[1]);
+}
+
+// The Ctrl+O accounting used to measure the block it appended as
+// `lines.items.len` after minus before. A FULL transcript evicts one line
+// from the front for every line appended, so that difference is a flat zero:
+// the second press collapsed nothing and appended a second copy of the whole
+// detail store instead, pushing the real transcript out the front.
+test "a detail block appended to a full transcript is taken back exactly" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 4);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "turn one");
+    try t.appendLine(allocator, "turn two");
+    try t.appendLine(allocator, "turn three");
+    try t.appendLine(allocator, "turn four");
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    // The transcript was already at its cap, so the append freed nothing up:
+    // the two detail lines are there and two turns were evicted for them.
+    try std.testing.expectEqual(@as(usize, 4), t.lines.items.len);
+
+    try std.testing.expectEqual(@as(usize, 2), t.removeSpan(allocator, &span));
+    for (t.lines.items) |line| {
+        try std.testing.expect(std.mem.indexOf(u8, line, "detail ") == null);
+    }
+    try std.testing.expectEqualStrings("turn three", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn four", t.lines.items[1]);
+}
+
+// Eviction can take part of the block, or all of it, before the second press
+// arrives. What is gone is not removed twice, and the lines that outlived it
+// are left alone.
+test "removeSpan survives the block itself being partly evicted" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 3);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try t.appendLine(allocator, "turn after one");
+    try t.appendLine(allocator, "turn after two");
+
+    // "detail a" was evicted to make room; only "detail b" is left of the
+    // block, and the two later lines must survive.
+    try std.testing.expectEqual(@as(usize, 1), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("turn after one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn after two", t.lines.items[1]);
+
+    // Asking again removes nothing rather than eating the survivors: the
+    // span was consumed by the call that removed it.
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+}
+
+test "removeSpan on a span from before a clear removes nothing" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    t.clear(allocator);
+    try t.appendLine(allocator, "fresh session line");
+
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 1), t.lines.items.len);
+    try std.testing.expectEqualStrings("fresh session line", t.lines.items[0]);
+}
 
 test "deriveThinkingTopicTitle maps common progress text" {
     var out: [96]u8 = undefined;

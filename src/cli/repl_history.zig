@@ -318,6 +318,25 @@ fn writeHistoryLogAtomic(allocator: std.mem.Allocator, target: []const u8, bytes
     try std.Io.Dir.renameAbsolute(tmp_path, target, rt.io);
 }
 
+/// The workspace's persisted prompts, most recent first, deduplicated.
+///
+/// `appendPrompt` has always written this log and `buildSearchItems` has
+/// always read it for the Ctrl+R search, but nothing read it for *recall*:
+/// the Up-arrow ring started empty in every session, so the documented
+/// "earlier sessions' prompts after them" had no implementation. This is the
+/// loader that half needs -- the same file, the same per-workspace filter and
+/// the same dedup as the search, exposed on its own so the recall ring can be
+/// seeded without building search items.
+pub fn loadWorkspacePrompts(
+    allocator: std.mem.Allocator,
+    workspace: []const u8,
+    max_items: usize,
+) ![]SearchItem {
+    const home_dir = try resolveHistoryHomeDir(allocator);
+    defer allocator.free(home_dir);
+    return loadWorkspaceHistoryFromHomeDir(allocator, home_dir, workspace, max_items);
+}
+
 pub fn buildSearchItems(
     allocator: std.mem.Allocator,
     workspace: []const u8,

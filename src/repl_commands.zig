@@ -2429,6 +2429,10 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/clear") or std.mem.eql(u8, command, "/reset") or std.mem.eql(u8, command, "/new")) {
+        // The Ctrl+O detail store describes the conversation that is going
+        // away, so it goes with it rather than staying one keypress from
+        // the screen.
+        @import("cli/repl_tool_detail.zig").clear();
         return @as(?[]u8, try handleClearConversation(allocator, runtime));
     }
 
@@ -3318,38 +3322,40 @@ pub fn buildStatuslinePrompt(allocator: std.mem.Allocator, hint: []const u8) ![]
 
 fn runPermissionsCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, args: []const u8) ![]u8 {
     if (args.len == 0 or std.mem.eql(u8, args, "status")) {
-        return std.fmt.allocPrint(
+        // `/permissions` with no argument is the documented "interactive
+        // dialog where you can view rules by scope, add or remove rules"
+        // (code.claude.com/docs/en/permissions), and VIEWING THE RULES is
+        // the first thing it is for. This arm used to print the approval
+        // mode and a list of subcommands and stop, so a rule the project
+        // had configured appeared only if the user already knew to type
+        // `/permissions list` -- the one subcommand nobody needs to be told
+        // about. The rules are now part of the answer.
+        // The status block and the subcommand index are the preamble; the
+        // RULES go last, because a terminal transcript clips from the top
+        // and the rules are what the dialog exists to show. The status
+        // fields are packed onto fewer lines for the same reason -- the
+        // nine-line usage list this used to end with pushed everything
+        // above it off the screen.
+        const status = try std.fmt.allocPrint(
             allocator,
             "permissions:\n" ++
-                "  approval_mode: {s}\n" ++
-                "  sandbox: {s}\n" ++
-                "  auto_approve_high: {}\n" ++
-                "  yolo_mode: {}\n" ++
-                "  strict_mode: {}\n" ++
-                "  rule_file: {s}\n" ++
-                "  persistent_rules: {d}\n\n" ++
-                "Persistent rules are evaluated before approval mode; deny wins, then ask, then allow.\n" ++
-                "Policy BLOCKED and sandbox denials still win over persistent allow rules.\n\n" ++
-                "Usage:\n" ++
-                "  /permissions list\n" ++
-                "  /permissions lint\n" ++
-                "  /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]\n" ++
-                "  /permissions replace [--workspace] <allow|deny|ask> [tool[:args] ...]\n" ++
-                "  /permissions remove <index>\n" ++
-                "  /permissions mode <default|tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>\n" ++
-                "  /permissions add-dir <path>\n" ++
-                "  /permissions remove-dir <index|path>\n" ++
-                "  /permissions explain <tool|*> [args]",
+                "  approval_mode: {s} | sandbox: {s} | strict_mode: {}\n" ++
+                "  auto_approve_high: {} | yolo_mode: {}\n" ++
+                "subcommands: list, lint, add, replace, remove, mode, add-dir, remove-dir, explain\n",
             .{
                 runtime.cfg.approval_mode,
                 runtime.cfg.sandbox,
+                runtime.strict,
                 runtime.auto_approve_high,
                 runtime.yolo_mode,
-                runtime.strict,
-                permissionRulesPathForDisplay(runtime),
-                runtime.permission_rules.rules.items.len,
             },
         );
+        defer allocator.free(status);
+
+        const rules = try formatPermissionRuleList(allocator, runtime);
+        defer allocator.free(rules);
+
+        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ status, rules });
     }
 
     if (std.mem.eql(u8, args, "list")) {

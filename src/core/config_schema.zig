@@ -337,6 +337,10 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
     .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
+    // "Editor mode for input. Options: normal, vim." The bridge reads only
+    // those two spellings and leaves the field alone for anything else, so a
+    // wrong TYPE still has to be named here rather than dropped in silence.
+    .{ .name = "editorMode", .shapes = &shape_string },
     .{ .name = "env", .shapes = &shape_object },
     .{ .name = "extraKnownMarketplaces", .shapes = &shape_object },
     .{ .name = "fallbackModel", .shapes = &shape_array_or_string },

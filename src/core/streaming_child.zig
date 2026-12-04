@@ -51,6 +51,18 @@ pub const Outcome = enum {
     timed_out,
     /// `cancel` returned true.
     cancelled,
+    /// Somebody asked for the command to be moved to the background while it
+    /// was still running -- Ctrl+B at the prompt: "Press Ctrl+B to move a
+    /// regular Bash tool invocation to the background ... Claude Code can
+    /// respond to new prompts while the command continues executing"
+    /// (code.claude.com/docs/en/interactive-mode).
+    ///
+    /// Treated exactly like a timeout under `.detach`: the child is handed to
+    /// a reaper and keeps running, the output captured so far is returned,
+    /// and `Result.detached` is set. The difference is only in who decided
+    /// and what the caller says about it -- which is why it is its own
+    /// outcome rather than a forged `timed_out`.
+    backgrounded,
 };
 
 /// What to do with a child that is still running when `timeout_ns` elapses.
@@ -120,7 +132,46 @@ pub const Options = struct {
     /// log rather than just its tail. The path is copied. A null keeps the
     /// old behaviour: the post-timeout output is dropped.
     detached_output_path: ?[]const u8 = null,
+    /// May an explicit "move this to the background" request (see
+    /// `requestBackground`) detach this child?
+    ///
+    /// The POLICY lives with the caller, not here: `tools/shell.zig` knows
+    /// whether `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is set and whether
+    /// this particular command is one that may outlive its call. This flag
+    /// is the answer it hands down, so a run that must never leave a child
+    /// behind cannot be made to by a keypress.
+    allow_background_request: bool = false,
 };
+
+/// Set when the user asks for the running command to be moved to the
+/// background, and consumed by the next `run` loop that is allowed to honour
+/// it.
+///
+/// A flag rather than a callback because of who sets it: while a tool call is
+/// in flight the only thing reading the keyboard is the spinner's poll (see
+/// `cli/repl_spinner.pollInputDuringThinking`), which runs on its own thread
+/// and has no handle on the child. One atomic between them is the whole
+/// mechanism.
+var background_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+/// Ask for the command currently running to be moved to the background.
+/// Harmless when nothing is running: the next `run` consumes the flag at its
+/// first poll, and `run` clears it on entry so a request made while nothing
+/// was running cannot background an unrelated later command.
+pub fn requestBackground() void {
+    background_requested.store(true, .release);
+}
+
+/// True when a background request is pending. Does not consume it.
+pub fn backgroundRequestPending() bool {
+    return background_requested.load(.acquire);
+}
+
+/// Drop any pending request. Called on entry to `run` so a stale press
+/// cannot background the next command, and once a request has been honoured.
+pub fn clearBackgroundRequest() void {
+    background_requested.store(false, .release);
+}
 
 /// How much of a moved-to-background command's output `detached_output_path`
 /// keeps. Bounded because the reaper may run for as long as the command does
@@ -656,6 +707,9 @@ pub fn awaitDetached(timeout_ns: u64) bool {
 }
 
 pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
+    // A press that landed while nothing was running must not background the
+    // next command the session happens to start.
+    clearBackgroundRequest();
     var child = try std.process.spawn(rt.io, .{
         .argv = opts.argv,
         .cwd = if (opts.cwd) |p| std.process.Child.Cwd{ .path = p } else .inherit,
@@ -691,6 +745,14 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                 outcome = .cancelled;
                 break;
             }
+        }
+        // Checked after cancel on purpose: a user who asked for the command
+        // to STOP must not have it kept alive by a background request that
+        // arrived in the same poll interval.
+        if (opts.allow_background_request and backgroundRequestPending()) {
+            clearBackgroundRequest();
+            outcome = .backgrounded;
+            break;
         }
         if (opts.timeout_ns != 0) {
             const elapsed = clock.nowNanos() - start_ns;
@@ -772,7 +834,16 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
     // A full slot table means `max_detached` commands are already in the
     // background: fall through and stop this one, so the thread and process
     // cost of "moved to the background" stays bounded.
-    if (outcome == .timed_out and opts.timeout_action == .detach and child.id != null) {
+    const detach_now = switch (outcome) {
+        // A timeout only detaches when the caller asked for that.
+        .timed_out => opts.timeout_action == .detach,
+        // An explicit request is its own authorisation, gated by the caller's
+        // `allow_background_request` (which is how the disable switch and the
+        // never-outlive-the-call commands say no).
+        .backgrounded => true,
+        else => false,
+    };
+    if (detach_now and child.id != null) {
         const pid = child.id.?;
         if (reserveDetachedSlot(pid) == null) {
             reportDetachRefused(pid, "all background slots are in use");
@@ -806,7 +877,11 @@ pub fn run(allocator: std.mem.Allocator, opts: Options) !Result {
                     .stdout = try out_capture.buf.toOwnedSlice(allocator),
                     .stderr = try err_capture.buf.toOwnedSlice(allocator),
                     .term = .{ .unknown = 0 },
-                    .outcome = .timed_out,
+                    // Keep the reason: "the deadline moved it along" and "the
+                    // user moved it along" produce different results for the
+                    // model, and the caller can only tell them apart from
+                    // here.
+                    .outcome = outcome,
                     .stdout_truncated = out_capture.truncated,
                     .stderr_truncated = err_capture.truncated,
                     .detached = true,
@@ -1002,6 +1077,86 @@ test "a timeout under .detach keeps the child running instead of stopping it" {
     try testing.expectEqual(@as(u32, 0), detachedCount());
     const moved_exists = if (tmp.dir.access(rt.io, "moved.txt", .{})) |_| true else |_| false;
     try testing.expect(moved_exists);
+}
+
+// Bench tui `ctrl-b-backgrounds-a-running-bash-command`. "Press Ctrl+B to
+// move a regular Bash tool invocation to the background ... Claude Code can
+// respond to new prompts while the command continues executing." The press
+// has to come back from the call at once and leave the command finishing.
+test "a background request moves a running child along and the call returns at once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const marker = try std.fs.path.join(testing.allocator, &.{ dir, "finished.txt" });
+    defer testing.allocator.free(marker);
+    const script = try std.fmt.allocPrint(
+        testing.allocator,
+        "echo started; sleep 0.6; echo done > {s}",
+        .{marker},
+    );
+    defer testing.allocator.free(script);
+
+    // The request is made BEFORE the run, which is the race a keypress wins
+    // in practice: `run` clears the flag on entry, so this one has to be
+    // made from a thread while the child is alive.
+    const Requester = struct {
+        fn go() void {
+            clock.sleepNanos(120 * std.time.ns_per_ms);
+            requestBackground();
+        }
+    };
+    var thread = try std.Thread.spawn(.{}, Requester.go, .{});
+
+    const started = clock.nowNanos();
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", script },
+        // No timeout at all: the only thing that can end this call early is
+        // the request.
+        .timeout_ns = 0,
+        .timeout_action = .detach,
+        .allow_background_request = true,
+        .poll_interval_ms = 20,
+    });
+    defer result.deinit(testing.allocator);
+    thread.join();
+
+    try testing.expectEqual(Outcome.backgrounded, result.outcome);
+    try testing.expect(result.detached);
+    // Back long before the child's own sleep is over.
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 450);
+    // What it printed before the move still reached us.
+    try testing.expectEqualStrings("started\n", result.stdout);
+
+    // And it really does carry on to completion.
+    try testing.expect(awaitDetached(20 * std.time.ns_per_s));
+    const done_exists = if (tmp.dir.access(rt.io, "finished.txt", .{})) |_| true else |_| false;
+    try testing.expect(done_exists);
+    // The request was consumed, so it cannot background the next command.
+    try testing.expect(!backgroundRequestPending());
+}
+
+test "a background request is ignored by a run that did not opt into it" {
+    requestBackground();
+    defer clearBackgroundRequest();
+    const started = clock.nowNanos();
+    var result = try run(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "echo quick" },
+        .timeout_ns = 5 * std.time.ns_per_s,
+        .poll_interval_ms = 20,
+    });
+    defer result.deinit(testing.allocator);
+
+    // `run` clears the flag on entry, so a press made while nothing was
+    // running cannot background an unrelated later command -- and a run with
+    // `allow_background_request = false` would not honour it anyway.
+    try testing.expectEqual(Outcome.exited, result.outcome);
+    try testing.expect(!result.detached);
+    try testing.expectEqualStrings("quick\n", result.stdout);
+    const elapsed_ms = @divTrunc(clock.nowNanos() - started, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 5_000);
 }
 
 test "readStep tells end-of-stream, a short read and a failed read apart" {

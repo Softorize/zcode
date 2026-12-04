@@ -723,6 +723,17 @@ pub fn runWithSnapshotEnvAndTools(
         // the timeout moves this one along, the reaper takes the deletion
         // over instead.
         .detached_cleanup_dir = plan.temp_dir,
+        // "Press Ctrl+B to move a regular Bash tool invocation to the
+        // background ... Claude Code can respond to new prompts while the
+        // command continues executing." The same commands that may be moved
+        // along by a timeout may be moved along by the user, and no others:
+        // `timeout_action` is already the answer to "may this command outlive
+        // its call?", and it is what chose the plan kind -- a command built as
+        // `foreground_stopped` has `--die-with-parent` on its sandbox and no
+        // adopted scratch directory, so backgrounding it would hand the model
+        // a command that cannot finish. It is also how
+        // CLAUDE_CODE_DISABLE_BACKGROUND_TASKS says no.
+        .allow_background_request = timeout_action == .detach,
     };
     // Only a command that CAN be moved along gets a log path; the file itself
     // is created only if one actually is (see `Result.detached_output_ready`),
@@ -742,6 +753,7 @@ pub fn runWithSnapshotEnvAndTools(
 
     var timed_out = false;
     var cancelled = false;
+    var backgrounded_on_request = false;
     var moved_to_background = false;
     var moved_log_ready = false;
     var term: std.process.Child.Term = .{ .signal = std.posix.SIG.TERM };
@@ -758,6 +770,7 @@ pub fn runWithSnapshotEnvAndTools(
             .exited => {},
             .timed_out => timed_out = true,
             .cancelled => cancelled = true,
+            .backgrounded => backgrounded_on_request = true,
         }
     }
 
@@ -767,7 +780,7 @@ pub fn runWithSnapshotEnvAndTools(
     // A timeout is not a failure here -- the command either carries on in
     // the background or was stopped by us, and in both cases the partial
     // output is all there is, so there is nothing to excerpt away.
-    const command_failed = !timed_out and !cancelled and switch (term) {
+    const command_failed = !timed_out and !cancelled and !backgrounded_on_request and switch (term) {
         .exited => |code| code != 0,
         else => true,
     };
@@ -837,6 +850,47 @@ pub fn runWithSnapshotEnvAndTools(
                 "danger-full-access profile deliberately, or set " ++
                 "ZCODE_ALLOW_UNISOLATED_SHELL=1 to accept an unisolated shell.\n",
         );
+    }
+
+    if (backgrounded_on_request) {
+        // Documented: "Press Ctrl+B to move a regular Bash tool invocation to
+        // the background. Once in the background, the command continues
+        // running and Claude Code can respond to new prompts while the
+        // command continues executing." The model has to be told that the
+        // work is still in flight -- a result that just stopped would read as
+        // "it finished with no output" and invite a re-run of something that
+        // is still going.
+        try out.writer().writeAll(
+            "\n[moved_to_background=true]\n" ++
+                "The user moved this command to the background. It is still running; this session " ++
+                "stays open for it until it exits. Its effects will land on their own; do not re-run it.\n",
+        );
+        if (moved_log_ready) {
+            if (moved_log) |path| {
+                try out.writer().print(
+                    "[background_output={s}]\n" ++
+                        "Everything it printed, before and after the move, is being captured to that file. " ++
+                        "`Read` it when you want the output; no other tool is needed.\n",
+                    .{path},
+                );
+            }
+        }
+        try appendShellResultContract(&out, .{
+            .sandbox_profile = sandbox_profile,
+            .sandbox_status = effective_sandbox_status,
+            .exit_code = null,
+            .termination = "moved_to_background",
+            .return_code_interpretation = "moved_to_background",
+            .no_output_expected = false,
+            .output_truncated = truncated,
+            .max_output_bytes = effective_output_cap,
+            .truncated_lines = truncated_lines,
+            .image_output = trunc.is_image,
+            .image_media_type = image_media_type,
+            .timed_out = false,
+            .cancelled = false,
+        });
+        return finalizeShellOutput(allocator, &out, command);
     }
 
     if (timed_out) {
