@@ -51,6 +51,7 @@ const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
 const permission_decision_mod = @import("core/permission_decision.zig");
+const permission_updates_mod = @import("core/permission_updates.zig");
 const approval_mod = @import("core/approval.zig");
 const denial_tracking_mod = @import("core/denial_tracking.zig");
 const workspace_dirs_mod = @import("core/workspace_dirs.zig");
@@ -1325,6 +1326,21 @@ pub const AgentRuntime = struct {
     /// exec context borrows the slice. Threaded into the sandbox so file ops
     /// on paths inside these roots pass authorization (permissions-05).
     additional_directories: [][]u8,
+    /// Outer arrays `addSessionWorkingDirectory` replaced, kept alive until
+    /// the session ends.
+    ///
+    /// A session directory is added from INSIDE a tool call, whose
+    /// `ToolExecContext` already BORROWS `additional_directories` -- and so do
+    /// the sandbox checks that still have to run for that same call. Freeing
+    /// the array the append replaced would leave those borrows dangling, so
+    /// the old array is retired here instead. Only the outer array is retired:
+    /// the path strings are moved into the new array, which owns them, so each
+    /// string still has exactly one owner.
+    ///
+    /// Bounded by the number of DISTINCT directories a session adds (a repeat
+    /// is deduplicated without reallocating), so this does not grow with the
+    /// number of tool calls.
+    retired_directory_lists: std.array_list.Managed([][]u8),
     /// `permissions.blockWritesOutsideWorkingDirectories`, resolved once at
     /// session start. Threaded into `ToolExecContext` so the containment gate
     /// knows whether a bare `Write`/`Edit`/`NotebookEdit` allow rule may
@@ -1927,6 +1943,7 @@ pub const AgentRuntime = struct {
             .permission_rules_path = permission_rules_path,
             .denial_tracking = denial_tracking_mod.State.init(),
             .additional_directories = additional_directories,
+            .retired_directory_lists = std.array_list.Managed([][]u8).init(allocator),
             .block_writes_outside_working_dirs = block_writes_outside_working_dirs,
             .original_auto_approve_high = auto_approve_high,
             .token_status = .{},
@@ -2150,6 +2167,8 @@ pub const AgentRuntime = struct {
         self.permission_rules.deinit();
         self.allocator.free(self.permission_rules_path);
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
+        for (self.retired_directory_lists.items) |old| self.allocator.free(old);
+        self.retired_directory_lists.deinit();
         if (self.pending_response_schema) |schema| self.allocator.free(schema);
         if (self.pending_initial_prompt) |p| self.allocator.free(p);
     }
@@ -2509,6 +2528,180 @@ pub const AgentRuntime = struct {
             old_mode,
             new_mode,
         );
+    }
+
+    // --- `updatedPermissions`: a PermissionRequest hook's session updates ---
+    //
+    // The three documented entry types zcode applies, each routed to the
+    // applier the equivalent user action already uses, so a hook's update and
+    // the human's version of it mean exactly the same thing:
+    //
+    //   * `addRules`       -> the rule store, in-memory (`addSessionRuleString`)
+    //   * `setMode`        -> `setApprovalMode`, the `set_permission_mode` path
+    //   * `addDirectories` -> `additional_directories`, in-memory
+    //
+    // `core/permission_updates.zig` parses the array and calls these through
+    // the `Sink` vtable; `permissionUpdateSink` below builds it. Each returns
+    // `false` for "recognised but not applied", which the dispatcher counts as
+    // skipped -- the hook's `allow` for the call it answered still stands.
+    //
+    // Every one of them is SESSION-scoped and nothing here writes a settings
+    // file or `workspace-dirs.txt`: "in-memory only, discarded when the
+    // session ends". A `localSettings`/`projectSettings`/`userSettings`
+    // destination is therefore honoured for this session and NOT persisted --
+    // the grant the hook asked for, minus a durability zcode does not yet
+    // implement, which is the closed direction of the two.
+
+    /// Add one `addRules` rule for the rest of this session.
+    pub fn addSessionPermissionRule(
+        self: *AgentRuntime,
+        action: permission_rules_mod.Action,
+        rule_string: []const u8,
+    ) !void {
+        // Workspace scope, not global: a hook answering a request in THIS
+        // checkout has no business pre-approving tools in a sibling one a
+        // later `/add-dir` or sub-agent runs in. Same reasoning, same scope,
+        // as `grantTurnAllowedTools`.
+        const scope: permission_rules_mod.ScopeSpec =
+            if (self.cwd.len > 0) .{ .workspace = self.cwd } else .global;
+        try self.permission_rules.addSessionRuleString(
+            action,
+            scope,
+            rule_string,
+            "",
+            "PermissionRequest hook updatedPermissions",
+        );
+    }
+
+    /// Apply a `setMode` entry. Returns false when the mode could not be
+    /// taken, which today means exactly one thing: a `bypassPermissions` this
+    /// run forbids.
+    ///
+    /// That refusal is also the documented outcome rather than an error --
+    /// "`setMode` with `bypassPermissions` only takes effect if you launched
+    /// the session with bypass mode already available ... Otherwise the update
+    /// is a no-op. The update is also a no-op when
+    /// `permissions.disableBypassPermissionsMode` disables the mode, or when
+    /// the session starts in restricted mode." `setApprovalMode` already
+    /// consults `permission_rules.bypassBlock` for all of that, so routing
+    /// through it is what keeps a hook out of the one posture `--restricted`
+    /// exists to forbid.
+    pub fn applySessionPermissionMode(self: *AgentRuntime, mode: []const u8) bool {
+        self.setApprovalMode(mode) catch return false;
+        return true;
+    }
+
+    /// Add one `addDirectories` path to this session's working directories,
+    /// in memory. Returns true when the list grew.
+    ///
+    /// Deliberately NOT `workspace_dirs.add`, which persists to
+    /// `workspace-dirs.txt` and would make a session-scoped grant outlive the
+    /// session and apply to every future run in this home.
+    ///
+    /// Three ways it refuses, all fail-closed:
+    ///   * a blank path, or one that is not an existing directory -- a
+    ///     boundary cannot be moved to somewhere we cannot resolve;
+    ///   * a path a `deny` rule already covers for writing. A deny rule is
+    ///     the thing a hook may never clear ("The hook can't approve what a
+    ///     deny rule refuses"), and adding its directory to the working set
+    ///     would hand the acceptEdits auto-approval a path the operator
+    ///     refused;
+    ///   * a path already in the list (no change, nothing allocated).
+    ///
+    /// Note for `/add-dir`: `reloadAdditionalDirectories` rebuilds the list
+    /// from the persisted file, so an unrelated `/add-dir` later in the
+    /// session drops session-added entries. That loses a grant rather than
+    /// widening one, and it cannot race a tool call (both run on the REPL
+    /// thread), so it is left as-is.
+    pub fn addSessionWorkingDirectory(self: *AgentRuntime, raw: []const u8) !bool {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return false;
+
+        // Resolve relative to the workspace: the list holds absolute roots
+        // (`sandbox.pathWithinWorkspace` compares them as such), so a
+        // relative entry stored verbatim would match nothing.
+        const abs = if (std.fs.path.isAbsolute(trimmed))
+            try self.allocator.dupe(u8, trimmed)
+        else
+            try std.fs.path.join(self.allocator, &.{ self.cwd, trimmed });
+        errdefer self.allocator.free(abs);
+
+        var probe = std.Io.Dir.cwd().openDir(core_rt.io, abs, .{}) catch {
+            self.allocator.free(abs);
+            return false;
+        };
+        probe.close(core_rt.io);
+
+        if (self.permission_rules.decideFileAccess(self.cwd, .write, abs)) |decided| {
+            if (decided.action == .deny) {
+                self.allocator.free(abs);
+                return false;
+            }
+        }
+
+        for (self.additional_directories) |existing| {
+            if (std.mem.eql(u8, existing, abs)) {
+                self.allocator.free(abs);
+                return false;
+            }
+        }
+
+        const next = try self.allocator.alloc([]u8, self.additional_directories.len + 1);
+        errdefer self.allocator.free(next);
+        @memcpy(next[0..self.additional_directories.len], self.additional_directories);
+        next[self.additional_directories.len] = abs;
+        // The replaced outer array stays alive: a live `ToolExecContext`
+        // borrows it. See `retired_directory_lists`.
+        try self.retired_directory_lists.append(self.additional_directories);
+        self.additional_directories = next;
+        return true;
+    }
+
+    fn permissionUpdateAddRule(
+        ctx: *anyopaque,
+        behavior: permission_updates_mod.Behavior,
+        rule_string: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        const action: permission_rules_mod.Action = switch (behavior) {
+            .allow => .allow,
+            .deny => .deny,
+            .ask => .ask,
+        };
+        self.addSessionPermissionRule(action, rule_string) catch return false;
+        return true;
+    }
+
+    fn permissionUpdateSetMode(
+        ctx: *anyopaque,
+        mode: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        return self.applySessionPermissionMode(mode);
+    }
+
+    fn permissionUpdateAddDirectory(
+        ctx: *anyopaque,
+        path: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        return self.addSessionWorkingDirectory(path) catch false;
+    }
+
+    /// The sink `agent_tools` hands a hook's `updatedPermissions` array to.
+    pub fn permissionUpdateSink(self: *AgentRuntime) permission_updates_mod.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .add_rule = permissionUpdateAddRule,
+            .set_mode = permissionUpdateSetMode,
+            .add_directory = permissionUpdateAddDirectory,
+        };
     }
 
     /// Switch the active model for subsequent turns. Frees the old owned model
@@ -8697,6 +8890,11 @@ pub const AgentRuntime = struct {
             .additional_directories = self.additional_directories,
             .block_writes_outside_working_dirs = self.block_writes_outside_working_dirs,
             .permission_mode_override = self.permission_mode_override,
+            // Where a PermissionRequest hook's `updatedPermissions` entries
+            // land. The context carries only a SNAPSHOT of the mode and the
+            // directory list, so an entry that changes either has to come
+            // back here to the session that owns them.
+            .permission_updates = self.permissionUpdateSink(),
             .shell_snapshot_path = self.shell_snapshot_path,
             // bench-r15: where a `ToolSearch` disclosure lands, and which
             // search tools a Bash `grep`/`find` refusal may steer at. The
@@ -12697,6 +12895,133 @@ fn skills10PinHome(alloc: std.mem.Allocator, root: []const u8, zcode_home: []con
     _ = setenv("HOME", root_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");
     paths_mod.ensureDir(zcode_home) catch {};
+}
+
+test "updatedPermissions: the sink applies addRules, setMode and addDirectories to the session" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    try tmp.dir.createDirPath(core_rt.io, "extra");
+    const extra = try test_helpers.tmpDirPath(alloc, &tmp, "extra");
+    defer alloc.free(extra);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const json = try std.fmt.allocPrint(alloc,
+        \\[{{"type":"addRules","rules":[{{"toolName":"Bash"}}],"behavior":"allow","destination":"session"}},
+        \\ {{"type":"setMode","mode":"acceptEdits","destination":"session"}},
+        \\ {{"type":"addDirectories","directories":["{s}"],"destination":"session"}}]
+    , .{extra});
+    defer alloc.free(json);
+
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), applied.rules);
+    try testing.expectEqual(@as(usize, 1), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.directories);
+    try testing.expectEqual(@as(usize, 0), applied.skipped);
+
+    // addRules: the rule is live for the rest of the session, and a later
+    // turn boundary does not take it back.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch second.txt") != null);
+    h.runtime.permission_rules.truncateEphemeral(0);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch second.txt") != null);
+
+    // setMode: the live override every later tool call reads.
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.permission_mode_override.?);
+    try testing.expectEqualStrings("acceptEdits", h.runtime.effectiveLivePermissionModeString());
+
+    // addDirectories: in the session's working set, and NOT persisted to
+    // workspace-dirs.txt (session scope must not outlive the session).
+    var found = false;
+    for (h.runtime.additional_directories) |dir| {
+        if (std.mem.eql(u8, dir, extra)) found = true;
+    }
+    try testing.expect(found);
+    const persisted = try workspace_dirs_mod.load(alloc);
+    defer workspace_dirs_mod.freeList(alloc, persisted);
+    try testing.expectEqual(@as(usize, 0), persisted.len);
+
+    // Re-applying the same directory is a no-op rather than a duplicate.
+    const before = h.runtime.additional_directories.len;
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(extra));
+    try testing.expectEqual(before, h.runtime.additional_directories.len);
+}
+
+test "updatedPermissions: addDirectories refuses what it cannot or must not grant" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    try tmp.dir.createDirPath(core_rt.io, "denied");
+    const denied = try test_helpers.tmpDirPath(alloc, &tmp, "denied");
+    defer alloc.free(denied);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Blank, and a path that is not a directory at all.
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory("   "));
+    const missing = try std.fs.path.join(alloc, &.{ root, "nope" });
+    defer alloc.free(missing);
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(missing));
+
+    // "The hook can't approve what a deny rule refuses": a directory an
+    // operator's deny rule already covers for writing must not join the
+    // working set, where acceptEdits auto-approval would reach it.
+    const pattern = try std.fmt.allocPrint(alloc, "Edit({s}/**)", .{denied});
+    defer alloc.free(pattern);
+    try h.runtime.permission_rules.addSettingsFileRuleString(.deny, .global, pattern, "", "user");
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(denied));
+    try testing.expectEqual(@as(usize, 0), h.runtime.additional_directories.len);
+}
+
+test "updatedPermissions: setMode may not reach bypassPermissions in restricted mode" {
+    // "The update is ... a no-op ... when the session starts in restricted
+    // mode." `setApprovalMode`'s bypass gate is the one the control channel
+    // already answers to, so a hook gets the same refusal -- reported as "not
+    // applied" rather than as an error that would turn the hook's allow into
+    // a denial.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    restricted_mode.resetForTest();
+    defer restricted_mode.resetForTest();
+    restricted_mode.install(true);
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 0), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.skipped);
+    try testing.expect(h.runtime.permission_mode_override == null or
+        h.runtime.permission_mode_override.? != .bypassPermissions);
 }
 
 test "skills-10: inline skill applies model/effort; inherit and invalid effort are no-ops" {

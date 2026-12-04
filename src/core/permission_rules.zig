@@ -199,6 +199,13 @@ pub fn toolListNamesTool(csv: []const u8, tool_name: []const u8) bool {
 ///   * `.per_turn_frontmatter` -- a slash command's or skill's
 ///     `allowed-tools:` header. A per-turn grant from a file the model's own
 ///     context can name, so it is both ephemeral and non-widening.
+///   * `.session_update` -- a `PermissionRequest` hook's `updatedPermissions`
+///     `addRules` entry with `destination: "session"`, documented as
+///     "in-memory only, discarded when the session ends". Like
+///     `.per_turn_frontmatter` it must never reach `rules.tsv`, but it
+///     outlives the turn that created it, so it is NOT turn-scoped (see
+///     `RuleFlags.turn_scoped`). Non-widening: a hook that wants to move the
+///     filesystem boundary has `addDirectories` for that.
 ///
 /// Adding an origin is the place to think about this again; defaulting a new
 /// surface to `.cli_flag` is the safe choice.
@@ -206,12 +213,27 @@ pub const RuleOrigin = enum {
     settings_file,
     cli_flag,
     per_turn_frontmatter,
+    session_update,
 };
 
-/// The two bits of a rule that are not part of matching, named rather than
-/// passed as a pair of trailing bools.
+/// Is a rule from this origin barred from `rules.tsv`?
+fn originIsEphemeral(origin: RuleOrigin) bool {
+    return switch (origin) {
+        .settings_file, .cli_flag => false,
+        .per_turn_frontmatter, .session_update => true,
+    };
+}
+
+/// Is a rule from this origin revoked when its TURN ends?
+fn originIsTurnScoped(origin: RuleOrigin) bool {
+    return origin == .per_turn_frontmatter;
+}
+
+/// The bits of a rule that are not part of matching, named rather than passed
+/// as a run of trailing bools.
 const RuleFlags = struct {
     ephemeral: bool = false,
+    turn_scoped: bool = false,
     widens_outside_workspace: bool = false,
 };
 
@@ -238,6 +260,21 @@ pub const Rule = struct {
     /// process. `stripDangerous`'s comment makes the same point about why its
     /// own in-memory edits are not saved.
     ephemeral: bool = false,
+    /// True for an ephemeral rule whose life is ONE TURN, not the session:
+    /// a slash command's or skill's `allowed-tools:` grant, which
+    /// `revokeTurnAllowedTools` takes back when that turn ends.
+    ///
+    /// `ephemeralCount` / `truncateEphemeral` -- the grant/revoke pair -- work
+    /// on exactly these rules. The distinction exists because a
+    /// `PermissionRequest` hook's `addRules` entry with `destination:
+    /// "session"` is equally in-memory-only but is documented to last until
+    /// "the session ends": counted among the turn-scoped rules it would have
+    /// been revoked by the next `revokeTurnAllowedTools` of an unrelated
+    /// slash command, silently taking back a grant the hook made for the
+    /// rest of the run.
+    ///
+    /// Always false for a durable rule; only meaningful alongside `ephemeral`.
+    turn_scoped: bool = false,
     /// True when this rule carries the one documented power the BARE tool
     /// spelling has and the parenthesised one does not: pre-approving a file
     /// tool OUTSIDE the working directories. Two things must hold --
@@ -544,7 +581,8 @@ pub const Store = struct {
             }
             noteDeadRule(action, trimmed, "", trimmed, source_label);
             try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, .{
-                .ephemeral = origin == .per_turn_frontmatter,
+                .ephemeral = originIsEphemeral(origin),
+                .turn_scoped = originIsTurnScoped(origin),
             });
             return;
         }
@@ -568,7 +606,8 @@ pub const Store = struct {
             0,
             source_label,
             .{
-                .ephemeral = origin == .per_turn_frontmatter,
+                .ephemeral = originIsEphemeral(origin),
+                .turn_scoped = originIsTurnScoped(origin),
                 // The documented outside-the-working-directories grant is a
                 // property of a settings `permissions.allow` ENTRY, not of
                 // the rule-string grammar that several surfaces share. See
@@ -636,26 +675,54 @@ pub const Store = struct {
         return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .per_turn_frontmatter);
     }
 
-    /// How many ephemeral rules the store currently holds. Taken as a mark
-    /// before a scoped grant and handed back to `truncateEphemeral` to undo
-    /// exactly the rules added since -- counting rather than indexing, so a
-    /// durable rule added in between (an interactive "always allow") does not
-    /// shift what gets revoked.
+    /// `addRuleString` for a `PermissionRequest` hook's `updatedPermissions`
+    /// `addRules` entry with `destination: "session"` -- "in-memory only,
+    /// discarded when the session ends".
+    ///
+    /// In-memory only, so `saveToFile` skips it exactly as it skips a per-turn
+    /// grant: a hook's answer to one permission request has no business being
+    /// written to `{zcode_home}/permissions/rules.tsv` by the next unrelated
+    /// `/permissions add` and reloaded by every future session.
+    ///
+    /// But NOT turn-scoped, which is the whole point of the entry: the thing
+    /// it exists to do is pre-approve a FOLLOWING call, for the rest of the
+    /// run. See `Rule.turn_scoped`.
+    pub fn addSessionRuleString(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .session_update);
+    }
+
+    /// How many TURN-SCOPED ephemeral rules the store currently holds. Taken
+    /// as a mark before a scoped grant and handed back to `truncateEphemeral`
+    /// to undo exactly the rules added since -- counting rather than indexing,
+    /// so a durable rule added in between (an interactive "always allow") does
+    /// not shift what gets revoked.
+    ///
+    /// Session-scoped in-memory rules (`addSessionRuleString`) are
+    /// deliberately not counted and not revoked: they are ephemeral in the
+    /// "never written to disk" sense only.
     pub fn ephemeralCount(self: *const Store) usize {
         var n: usize = 0;
         for (self.rules.items) |*rule| {
-            if (rule.ephemeral) n += 1;
+            if (rule.ephemeral and rule.turn_scoped) n += 1;
         }
         return n;
     }
 
-    /// Drop every ephemeral rule past the first `keep`, in store order.
-    /// `truncateEphemeral(0)` drops them all. Durable rules are untouched.
+    /// Drop every turn-scoped ephemeral rule past the first `keep`, in store
+    /// order. `truncateEphemeral(0)` drops them all. Durable rules and
+    /// session-scoped in-memory rules are untouched.
     pub fn truncateEphemeral(self: *Store, keep: usize) void {
         var seen: usize = 0;
         var index: usize = 0;
         while (index < self.rules.items.len) {
-            if (!self.rules.items[index].ephemeral) {
+            if (!(self.rules.items[index].ephemeral and self.rules.items[index].turn_scoped)) {
                 index += 1;
                 continue;
             }
@@ -1029,6 +1096,7 @@ pub const Store = struct {
             .source_line = source_line,
             .source_label = try self.allocator.dupe(u8, source_label),
             .ephemeral = flags.ephemeral,
+            .turn_scoped = flags.turn_scoped,
             .widens_outside_workspace = flags.widens_outside_workspace,
             .negated = isNegationContent(canonical_tool, args_contains),
         };
@@ -5075,6 +5143,59 @@ test "an ephemeral rule matches like any other but is never serialized" {
     try testing.expectEqual(@as(usize, 1), reloaded.rules.items.len);
     try testing.expectEqual(Action.deny, reloaded.rules.items[0].action);
     try testing.expect(reloaded.decideRawCommand(root, "Bash", "curl https://example.com") == null);
+}
+
+test "a session rule matches, is never serialized, and outlives the turn" {
+    // A PermissionRequest hook's `addRules` entry with `destination:
+    // "session"` -- "in-memory only, discarded when the session ends". Two
+    // properties, and the second is the whole point of the entry:
+    //   * it never reaches rules.tsv (like a per-turn `allowed-tools` grant);
+    //   * an unrelated slash command's turn ending does NOT revoke it, so it
+    //     really does pre-approve a FOLLOWING call.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const rules_path = try std.fs.path.join(allocator, &.{ root, "permissions", "rules.tsv" });
+    defer allocator.free(rules_path);
+
+    var store = Store.init(allocator);
+    defer store.deinit();
+
+    try store.addSessionRuleString(.allow, .{ .workspace = root }, "Bash", "", "PermissionRequest hook");
+
+    // It is a rule: the matcher honours it.
+    const decided = store.decideRawCommand(root, "Bash", "touch second.txt").?;
+    try testing.expectEqual(Action.allow, decided.action);
+
+    // A turn-scoped grant made after it, then revoked, leaves it standing.
+    const mark = store.ephemeralCount();
+    try testing.expectEqual(@as(usize, 0), mark);
+    try store.addEphemeralRuleString(.allow, .global, "WebSearch", "", "command allowed-tools");
+    store.truncateEphemeral(mark);
+    try testing.expect(store.decide(root, "WebSearch", "") == null);
+    try testing.expect(store.decideRawCommand(root, "Bash", "touch second.txt") != null);
+
+    // Even the hardest revoke (`/rewind`'s truncateEphemeral(0)) does not
+    // touch it, and it is never written to disk.
+    store.truncateEphemeral(0);
+    try testing.expect(store.decideRawCommand(root, "Bash", "touch second.txt") != null);
+    try store.saveToFile(rules_path);
+    var reloaded = Store.init(allocator);
+    defer reloaded.deinit();
+    _ = try reloaded.loadFromFile(rules_path);
+    try testing.expectEqual(@as(usize, 0), reloaded.rules.items.len);
+}
+
+test "a session rule does not carry the outside-the-working-directories grant" {
+    // Only a settings `permissions.allow` entry does (`RuleOrigin`). A hook
+    // that wants to move the filesystem boundary has `addDirectories`.
+    const allocator = testing.allocator;
+    var store = Store.init(allocator);
+    defer store.deinit();
+    try store.addSessionRuleString(.allow, .global, "Write", "", "PermissionRequest hook");
+    try testing.expect(!store.widensToolOutsideWorkspace("/repo", "Write"));
 }
 
 test "truncateEphemeral revokes only the ephemeral rules added since the mark" {
