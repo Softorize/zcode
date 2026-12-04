@@ -5897,8 +5897,22 @@ pub fn emitEditBlockFromTrace(reporter: repl.ProgressReporter, args: []const u8,
 }
 
 pub fn emitWriteBlockFromTrace(reporter: repl.ProgressReporter, args: []const u8, output: []const u8) void {
+    const path = tool_registry.getArg(args, "path") orelse tool_registry.getArg(args, "file_path") orelse "unknown";
+    // A write is rendered as the edit it is: nothing removed, the written
+    // content added. This used to print only the tool's own summary line
+    // ("rewrote seed.txt (1 lines, was 1; 27 bytes)"), so a Write was the one
+    // file-changing tool whose effect never reached the screen -- an Edit
+    // next to it showed its new lines. The card caps the number of lines it
+    // prints, so a large write still costs a fixed number of rows.
+    if (reporter.emit_edit_block) |emit_edit| {
+        const content = tool_registry.getArg(args, "content") orelse tool_registry.getArg(args, "new_string");
+        if (content) |text| {
+            const success = toolActionSucceeded("Write", args, output);
+            emit_edit(reporter.ctx, path, "", text, 1, success);
+            return;
+        }
+    }
     if (reporter.emit_tool_output) |emit_tool| {
-        const path = tool_registry.getArg(args, "path") orelse tool_registry.getArg(args, "file_path") orelse "unknown";
         emit_tool(reporter.ctx, "Write", path, output);
     }
 }
