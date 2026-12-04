@@ -105,7 +105,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 516 / 516 = 100%** (zcode 0.12.93, reference `claude` 2.1.333).
+**Current score: 541 / 541 = 100%** (zcode 0.12.94, reference `claude` 2.1.333).
 The interactive tier (`bench/tui/`) scores **25 / 25 = 100%** separately.
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
@@ -467,6 +467,34 @@ startup crash this tier had been recording since it opened: handing libc a
 `std.posix.termios` on Linux overflows the buffer by 16 bytes, which tripped
 the stack canary in `TerminalRawMode.enable` and killed every scenario that
 reaches fullscreen. See the 0.12.93 section of `CHANGELOG.md`.
+
+A fourteenth completeness pass then added 24 more scenarios, taking the suite to
+540 and the score to 526/540. Round 15 closed all 14 across six lanes and added
+one scenario of its own
+(`bash-tool/bash-heredoc-body-is-not-a-command`, release notes written through
+`cat > NOTES.md <<'EOF'` whose six body lines begin more/less/man/top/watch/vi:
+the per-segment Bash checks were reading a heredoc body as a list of commands
+and refusing the write). The suite is now 541 and the score
+**541/541 = 100%**; the ratchet went from 526 to 541 ids and nothing was
+removed. The 14 findings clustered in six places: the compaction lifecycle had
+no hook surface at all (`PreCompact`/`SessionStart(compact)`/`PostCompact` never
+fired from the per-turn path that actually compacts, `PostCompact` carried
+neither documented field, and no concrete matcher could select it);
+`ConfigChange` never fired for anything but zcode's own `/config set`, and
+`PermissionDenied` fired for every refusal rather than the documented auto-mode
+denial; `--settings` pointing at a device file read as `{}` and started the
+session permissively; three documented headless knobs
+(`CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`,
+the whitespace-only-prompt refusal) had no reader, and `CLAUDE_CODE_TMPDIR` was
+a no-op; `--effort xhigh`/`ultracode` degraded to `max` and the level never
+reached the request, with `maxEffortLevel` unimplemented; and `--agents` took no
+file path while an agent whose `tools:` list resolved to nothing launched with
+an empty tool set. Two lanes carried no scenario of their own: one found that
+every mid-turn `.system` directive -- the empty-response retry nudge among them
+-- was written into a packet region no request renders, so a retry re-sent a
+byte-identical body (five 68406-byte requests, four wasted round trips), and the
+same lane stopped a turn the loop gives up on from reporting `success` and exit
+0. See the 0.12.94 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

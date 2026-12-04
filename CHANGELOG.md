@@ -4,6 +4,350 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 15 (0.12.94)
+
+Round 15 of the parity loop, six lanes. The scripted suite gains one scenario
+(527 ids in `bench/reference_status.json`, reference 2.1.333 passing it).
+Alongside the parity work this round makes the tool layer usable by a real
+model (Read's token budget, the search-tool ban, heredoc bodies, `ToolSearch`
+disclosure), fires the compaction / config / denial hook lifecycle events that
+were unreachable, refuses unusable startup inputs before a request is billed,
+gets a mid-turn system directive onto the wire, puts the effort level on the
+Anthropic request behind a cap, and accepts the documented `--agents` file
+form. Every item below is a zcode behaviour change unless its bullet names a
+benchmark, CI or documentation file.
+
+#### The tool layer a real model actually drives
+
+- Read now honours `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` alongside
+  `ZCODE_FILE_READ_MAX_TOKENS`, and a read over the token budget returns the
+  head of the window with a paging note instead of failing the whole call --
+  the same thing the byte cap beside it already did.
+- The Bash tool no longer refuses `grep`/`rg`/`egrep`/`fgrep`/`find` and steer
+  at `Grep`/`Glob` in a session that does not advertise them, which is the
+  documented default on macOS, Linux and WSL. The refusal still stands wherever
+  those tools are in the tool set.
+- A newline now separates Bash command segments, so a leading `#` comment line
+  no longer hides the rest of a command from the per-segment checks, and a
+  refusal names the one segment it is about so a compound command's other work
+  is not lost with it.
+- `ToolSearch` now records the schemas it disclosed and the next request's
+  `tools` array carries them, so a tool whose schema was just loaded is
+  actually callable on an OpenAI-shaped provider instead of coming back as
+  plain text.
+- A `run_in_background` Bash command that redirects a stream to a file of its
+  own, or carries a bare `&`, is refused with a one-line reason instead of
+  started with a `[background_output=...]` path that would stay empty.
+- `Bash(find:*)` no longer pre-approves a `find` carrying `-exec`, `-delete`,
+  `-rm`, `-fprint`, `-files0-from` or an unquoted glob, as the permissions
+  reference's "Exec wrappers and find actions" requires. An exact rule naming
+  the action still covers it.
+- `src/tools/bash_security.zig`: SegmentIterator is heredoc-aware -- a
+  `<<`/`<<-` operator's delimiter word is recorded and the body is skipped up
+  to its terminator line, so body lines are no longer treated as command
+  segments by checkInteractiveCommands / checkBannedCommands /
+  checkDiscouragedCommands.
+- `src/tools/bash_security.zig`: new `parseHeredocOperator` +
+  `isHeredocDelimiterBreak` -- reads bare / 'quoted' / "quoted" / \escaped
+  delimiters, stops the unquoted delimiter word at a shell metacharacter so
+  `cat <<EOF | wc -l` still splits on the pipe, and refuses `<<<`
+  (here-string) including when scanned from its second `<`.
+- `src/tools/bash_security.zig`: new `SegmentIterator.skipHeredocBodies` --
+  consumes each pending body in order, handles `<<-` tab-stripped terminator
+  lines and CRLF, and fails closed (skips nothing) on an unterminated heredoc,
+  an unreadable delimiter, an arithmetic `<<`, or more than 8 heredocs on one
+  line.
+- `src/tools/bash_security.zig`: documented the constraint on
+  `separatorLength`'s newline split and the heredoc case it created, with the
+  concrete false refusal as the example.
+- `src/tools/bash_security.zig`: two new tests -- "bench-r15 r2:
+  SegmentIterator skips heredoc bodies and nothing else" (14 segment-level
+  cases) and "bench-r15 r2: a heredoc body is inline data, not command
+  segments" (analyzer level, including that the command before the operator and
+  after the terminator are still inspected, and that destructive/exfiltration
+  gates still fire inside a body).
+- `bench/scenarios/bash-tool/bash-heredoc-body-is-not-a-command/scenario.json`:
+  new black-box scenario -- release notes written through
+  `cat > NOTES.md <<'EOF'` whose six body lines begin
+  more/less/man/top/watch/vi, asserted on the file's exact bytes.
+- `bench/reference_status.json`: records that the reference CLI (2.1.333)
+  passes the new scenario.
+- `bench/baseline.json`: adds bash-heredoc-body-is-not-a-command
+  (526 -> 527 ids).
+
+#### The hook lifecycle events that fire from the agent loop
+
+- fix(hooks): auto-compaction now fires PreCompact, SessionStart(compact) and
+  PostCompact when the provider-reported context usage reaches the auto-compact
+  window. Previously the hook-firing compaction path was reachable only from
+  `/compact` or a model-emitted control action, while the per-turn path that
+  actually ran decided from locally estimated history tokens and fired nothing
+  -- so `autoCompactWindow` could be far exceeded without either compaction
+  event ever running. A PreCompact `exit 2` still skips the proactive
+  compaction and leaves the turn running uncompacted.
+- fix(hooks): PostCompact now ships its two documented fields, `trigger` and
+  `compact_summary`, and its `manual`/`auto` matcher can select a hook group --
+  previously the event carried neither field and no concrete matcher could ever
+  match it.
+- fix(hooks): ConfigChange now fires when anything rewrites
+  `.claude/settings.json`, `.claude/settings.local.json` or the user settings
+  file mid-session. The session's filesystem watcher starts for a configured
+  ConfigChange hook, not only for a FileChanged matcher, so a `Bash` command, a
+  `git pull` or an outside editor is reported with `source` and `file_path`
+  instead of only zcode's own `/config set`.
+- fix(hooks): PermissionDenied is scoped to an auto-mode denial as documented,
+  and no longer fires for a deny rule, a `PreToolUse`/`PermissionRequest` hook
+  block, or a declined permission dialog -- a fleet's audit log was recording a
+  rules denial as an auto-mode classifier verdict. Every refusal is still
+  reported: the call stays denied, the stream-json `permission_denied` messages
+  and the result envelope's `permission_denials` list are unchanged.
+- `src/core/autocompact_threshold.zig`: new `AutoCompactLatch`
+  (decided_response, fired_occupancy, decide(), reset()) holding the
+  reported-usage trigger's between-responses state -- the one-decision-per-response
+  latch plus a runaway breaker that refuses another compaction until the
+  provider's reported occupancy has actually come down, disarms when the
+  session drops back inside the window, and resets on /clear. Five hermetic
+  tests.
+- `src/agent_runtime.zig`: replaced the `auto_compact_decided_response: usize`
+  field with `auto_compact_latch: AutoCompactLatch`;
+  `autoCompactDueFromReportedUsage` now keeps only the `auto_compact_enabled`
+  config gate and delegates the rest to the latch.
+- `src/agent_runtime.zig`: `forceCompactionWithInstructions` no longer sets
+  `last_forced_compaction_applied = true` before the compaction; it captures
+  `agent_history.forceCompaction`'s returned outcome, sets the flag from it,
+  and returns early on a no-op so SessionStart(compact), PostCompact,
+  `restorePostCompactFiles` and `suppress_compact_warning` do not run for a
+  compaction that rewrote nothing. Field doc comment corrected.
+- `src/agent_history.zig`: `forceCompaction` returns `!bool` -- false when
+  `maybeCompact` reported nothing to collapse (no snapshot swap, no boundary
+  marker), true once the marker is appended. Doc comment added; the existing
+  compact_boundary test now asserts the returned flag.
+- `src/repl_commands.zig`: `handleClearConversation` resets
+  `runtime.auto_compact_latch`, since the reported-usage counters are not
+  cleared there.
+
+#### Startup refusals, the temp directory, and the stream's state contract
+
+- fix(settings): `--settings` pointing at a device, FIFO or socket is refused
+  by name (`Error: Cannot use settings file (Not a regular file (device, FIFO,
+  or socket)): <path>`) instead of read as an empty object -- a character
+  device stats as size 0, so the bounded read returned no bytes and the
+  whitespace-only branch silently substituted `{}`.
+- fix(settings): a `--settings` value that is present but unusable now exits
+  non-zero at startup (`ensureFlagSourceReadable`, the sibling of the
+  managed-settings gate) instead of being swallowed by every consumer and
+  starting the session permissively.
+- feat(config): `CLAUDE_CODE_TMPDIR` picks the temp root for zcode's own temp
+  files, and the documented temp-directory safety check creates
+  `<root>/claude-<uid>` and refuses to start the session (stderr + exit 1) when
+  the entry there is not a directory, is reachable by other users, cannot be
+  entered, or cannot be created.
+- feat(headless): `CLAUDE_CODE_STARTUP_FAILURE_RESULTS=1` makes a
+  `--output-format stream-json` run also write the documented
+  `error_during_execution` result before exiting, carrying
+  `startup_failure_reason`, zeroed totals and the failure message in `errors`.
+- fix(headless): a whitespace-only prompt in non-interactive mode is refused
+  with `Error: Input contained only whitespace.` and a non-zero exit, making
+  zero model requests, instead of being sent and billed a 400.
+- feat(headless): `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` adds
+  `system`/`session_state_changed` messages (`running` and `idle`, with `uuid`
+  and `session_id`) to a stream-json run, so a host can tell "still working"
+  from "waiting for you" without parsing partial deltas.
+- fix(agent): a turn the loop abandons after the model re-issues an identical
+  tool call reports `error_during_execution` and exits non-zero instead of
+  `subtype: "success"` and exit 0; a turn that also ran out of rounds still
+  reports the more specific `max_turns`.
+- `src/core/temp_dir.zig`: new `ensurePrivateDir(allocator)` -- creates
+  `<root>/claude-<uid>` at 0700 and returns it; documented as the single entry
+  point every temp writer uses, because `ensureUsable` checks exactly that
+  path.
+- `src/core/temp_dir.zig`: both stats of the `claude-<uid>` entry now use
+  `.{ .follow_symlinks = false }`, so a planted symlink is refused as
+  `TempDirNotDirectory` whatever it points at, and the mode verdicts come from
+  the entry instead of the link's target.
+- `src/core/temp_dir.zig`: the operator-supplied root keeps its follow-symlinks
+  stat on purpose (macOS `/tmp -> /private/tmp`), now stated in a comment
+  instead of implying symlink detection there; `Error.TempDirNotDirectory`'s
+  doc comment says which entry gets the lstat.
+- `src/core/temp_dir.zig`: comment at the `mode & 0o077` check records why it
+  stays a hard refusal now that the API-key-bearing curl config lives in the
+  directory, and names `CLAUDE_CODE_TMPDIR` as the way out on a filesystem that
+  cannot carry POSIX modes.
+- `src/providers/common.zig`: `uniqueTempPath` builds under `ensurePrivateDir`
+  instead of `root()` -- the curl config, request body and header dump all move
+  into the checked directory.
+- `src/session_cmds.zig`: extracted `shareDownloadDirPath(allocator, nonce)`
+  (under `ensurePrivateDir`) out of `writeTempBundle`, which also makes the
+  path testable.
+- `src/cli/repl_image_paste.zig`: `imagePasteDir` joins
+  `zcode-pasted-images` under the private dir; the segment `repl_attachments`
+  keys image classification off is preserved.
+- `src/cli/repl_prompt_editor.zig`: extracted
+  `promptDraftPath(allocator, attempt)` under the private dir out of
+  `editPromptInExternalEditor`.
+- Tests added (red first): symlink-to-a-user-owned-0700-directory planted at
+  the private path must refuse; `ensurePrivateDir` creates at 0700 and is
+  idempotent; one test per writer pinning its path under `privateDirPath`
+  rather than `root()`.
+
+#### A mid-turn directive reaches the wire, and a give-up is not a success
+
+- Fix: a mid-turn system directive now reaches the model. The empty-response
+  retry nudge, the read-only stall guard, the tools-disabled directive, a
+  mode-switch instruction and the structured-output corrective message were
+  appended as `.system` history turns, which no request renders -- the packet's
+  `[HISTORY]` region sits above the static boundary (so `roundDelta` cuts it)
+  and every adapter sends `wire_messages`, not `request.history`. The
+  empty-response retry therefore re-sent a byte-identical request: observed
+  live as five 68406-byte bodies with an identical message list, four wasted
+  round trips and ~14s. The turn loop now tracks how much of the history the
+  wire conversation carries and drains the unsent `.system` turns into the
+  round's user message under a `[SYSTEM_DIRECTIVE]` header. The fix is in the
+  agent loop, not one dialect's renderer, so it holds on the Anthropic path too
+  -- neither API's message array has a `system` role.
+- Fix: a turn that gives up because the model produced no output now reports
+  `subtype: error_during_execution`, `stop_reason: "error"`, `is_error: true`
+  and exits non-zero, instead of `subtype: success` / exit 0 with "The model
+  returned no output after several attempts..." sitting where the answer
+  belongs. Covers both exhausted-retry exits and a reasoning-only round (new
+  `TerminalReason.empty_model_output`, mapped in `mapTerminalReason`). A turn
+  that recovers on a retry still completes as a success.
+- Fix: the reasoning extractor reads the bare `reasoning` field as well as
+  `reasoning_content`, at every site that reads one. Against a server using
+  that spelling (OpenRouter, some vLLM builds), a round that streamed
+  `delta.reasoning` and then stopped on a tool-call stop token with zero
+  content looked like a round that produced literally nothing, so zcode ran
+  four pointless empty-response retries and printed the misleading "usually
+  transient -- re-run or rephrase" message instead of the accurate "produced
+  internal reasoning but no visible answer" diagnostic that exists to pre-empt
+  exactly that. The first non-empty spelling wins rather than both being
+  concatenated, and a non-string `reasoning` (the Responses-API dialect spells
+  it as an object) is ignored.
+- Internal: `providers/common.writeWireMessagesAsOpenAi` is audited and
+  documented -- it renders all four `wire_protocol.ContentBlock` kinds, and the
+  reason it does not read `request.history` now sits beside it, with a pointer
+  to where the mid-turn-directive fix lives, so the next reader does not patch
+  the renderer for a loss that is not there.
+- Internal: the mock provider records the `wire_messages` of the request it was
+  last asked to answer (`lastWireTextForTest` / `requestCountForTest` /
+  `resetWireRecordForTest`), so a test can assert on what zcode SENDS. Without
+  it, a retry that re-sent a byte-identical body passed every test in the tree
+  -- the nudge was in the history the whole time, so no history assertion could
+  tell the two apart.
+- `src/agent_runtime.zig`: added WIRE_ROUND_DIRECTIVE_TAG and
+  WIRE_MODE_INSTRUCTION_TAG volatile blocks; added
+  `AgentRuntime.wire_round_directives` (uuid marks, freed in deinit, cleared at
+  turn start/end and after each drain); `pendingWireDirectives` now returns
+  `WireDirectives{cumulative, this_round}` and skips mode instructions; added
+  appendRoundDirective / isRoundDirective / clearRoundDirectiveMarks /
+  renderWireDirective.
+- `src/agent_runtime.zig`: converted 24 per-round directive sites (read-only
+  stall guard, tools-disabled, structured-output corrective, all four
+  empty-retry nudges, truncation continue, question stall, textual-tool-call
+  and tool-call-required reprompts, continue-requested, auto-continue, timed
+  progress, background task, action contract, verification, read-only stall
+  block/loop, failed-action retries) from `appendHistoryTurn(.system, ...)` to
+  `appendRoundDirective`.
+- `src/agent_runtime.zig`: the send site appends only the cumulative block and
+  installs the round directive + live mode instruction as volatile blocks after
+  the round delta, both unconditionally so an empty value removes the previous
+  round's copy.
+- `src/agent_runtime.zig`: the reasoning-only arm now retries within
+  `max_auto_continuations` with REASONING_ONLY_RETRY_NUDGE before falling to
+  `.empty_model_output` with the accurate diagnostic;
+  `TerminalReason.empty_model_output` doc updated to say it is only set after
+  the budget is spent.
+- `src/agent_tools.zig`: added `isModeInstruction` + its unit test.
+- `src/sdk/headless.zig`: `mapTerminalReason` comment updated for the new
+  precondition.
+- `src/core/hooks_runtime_wire_test.zig`: two new loop tests; the r1
+  "reported, not retried" test rewritten as the exhaustion case.
+
+#### The effort level on the wire, and a cap that narrows a session
+
+- Added: `--effort xhigh` and `--effort ultracode` are now their own levels
+  instead of degrading to `max`, and the level a session runs at reaches the
+  Anthropic request as the documented `output_config.effort` parameter (gated
+  on the model having effort levels, and lowered to the highest level the model
+  supports at or below the one asked for).
+- Added: the `maxEffortLevel` setting (settings.json `maxEffortLevel`,
+  config.toml `max_effort_level`) caps a session's effort level. A higher
+  `--effort`, `/effort`, `CLAUDE_CODE_EFFORT_LEVEL` or persisted level runs at
+  the cap instead of being refused, levels above the cap leave the `/effort`
+  picker, the lowest cap across settings scopes applies, `max` is the no-cap
+  exemption, and a plain-text `--print` run above the cap warns on stderr
+  naming the requested and applied levels (the debug log in every other run
+  shape).
+- Fixed: `CLAUDE_CODE_EXTRA_BODY` can no longer supply `output_config`, which
+  would have duplicated the key the CLI now computes (the source of "API Error:
+  400 Invalid effort level") or seated a session above a managed effort cap.
+- Fixed: the Anthropic extended-thinking budget is now sized from the effort
+  level that actually runs, so `xhigh` on a model whose levels stop at `high`
+  no longer prices the turn as a level the request does not carry.
+- `src/core/effort_level.zig`: `applyCap` leaves `.auto` alone under any cap (a
+  level with no rank is not a level above the ceiling); new
+  `modelDefaultEffort` (the documented per-model default table) and
+  `resolveWireEffort` (model gate + cap + clamp, the whole wire decision in one
+  place); `normalizedId`/`has` factored out of `modelLevels` and shared.
+- `src/core/types.zig`: `ModelRequest` gains
+  `effort_cap: ?ReasoningEffort = null`, so the cap travels beside the level
+  instead of being folded into it.
+- `src/providers/anthropic.zig`: `output_config.effort` now comes from
+  `resolveWireEffort(level, effort_cap, model)`; `planThinking` budgets from
+  `applyCap(level, cap)` so a capped turn cannot be budgeted at the level it
+  was refused, while `.auto` still budgets 0.
+- `src/agent_runtime.zig`: both production `ModelRequest` sites (main
+  conversation, side question) pass `.effort_cap = self.effort_cap`.
+- `src/core/config_parse.zig`: new shared `mergeEffortCap` (lowest cap wins;
+  `max` only while no real cap is in force) now used by BOTH the settings.json
+  bridge and `applyKeyValue`'s TOML spelling, closing the path by which a
+  repo-supplied config could clear an operator's cap.
+- `src/core/config.zig`: corrected the `max_effort_level` doc comment, which
+  claimed `max` exempts a scope from a cap another scope set.
+- `src/repl_commands.zig`: `handleEffortSet` comment on why auto is never
+  capped; `/effort` status now names the level a capped auto session still
+  sends.
+- tests: 3 new red-first regression tests (one per defect) plus 5 unit tests in
+  `effort_level`; the accept-loop in "a cap value outside the documented set is
+  a config error" starts from a fresh Config per value now that the key merges
+  rather than overwrites.
+
+#### The agent definition surface
+
+- `--agents` now accepts the path to a JSON file in place of the inline object,
+  as documented for `--print` runs. The value is classified with the same
+  inline-or-path rule `--settings` uses (a leading `{`, or a value that parses
+  as JSON, is inline; anything else is a path), the file is read and
+  re-validated on every launch, and the two documented refusals of the file
+  form are reported in place of the inline one: a path in an interactive
+  session, and a path that does not exist. Previously the argv value itself had
+  to parse as a JSON object, so a path was rejected during argument parsing and
+  the process exited before the session started.
+- An agent whose `tools:` list declares entries and none of them resolves to a
+  usable tool is now refused at spawn -- the Agent call returns an error naming
+  the unresolved entries, grouped into "unrecognized" and "matched no tools in
+  this session", with no subagent created and no nested request made.
+  Previously the list simply filtered every tool away and the subagent launched
+  with an empty tool set, returning an empty or confusing result. The
+  documented boundary is respected exactly: omitting the `tools` field, leaving
+  the list empty, or having `disallowedTools` remove every entry in it all
+  still launch the subagent without tools.
+- `src/core/agents.zig`: `tools`, `disallowedTools`/`disallowed-tools` and
+  `skills` frontmatter now parse through new `parseFmList`/`parseFmListEither`
+  over `frontmatter.getListValue`, so the inline comma, flow-sequence and
+  block-sequence spellings all yield the same clean entries (per-entry quotes
+  stripped); three regression tests over `loadMarkdownFile` + `allowsTool`.
+- `src/core/frontmatter.zig`: `appendInlineItems` unquotes a whole quoted
+  scalar before splitting on commas, via the new `wholeQuotedScalar` predicate
+  that refuses to strip `'Read', 'Grep'`; one regression test.
+- `src/agent_tools.zig`: `admitAgentTools` treats an `mcp__...` entry about a
+  CONFIGURED but not-yet-listed server as resolved (new
+  `agentMcpEntryAwaitsConfiguredServer` + whole-server matcher
+  `agentMcpEntryTargetsServer`), and `agentToolEntryMatchesAny` also resolves
+  the bare `mcp__<server>` shorthand against known tool names;
+  `AgentToolsAdmission.unmatched` doc updated; three regression tests including
+  an end-to-end load of an agent .md through `agents.findByName`.
+
 ### Parity benchmark, round 14 (0.12.93)
 
 Round 14 of the parity loop, six lanes. The scripted suite gains one scenario
