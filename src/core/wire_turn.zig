@@ -280,6 +280,45 @@ pub const Conversation = struct {
         return false;
     }
 
+    /// Does this conversation already carry a `tool_result` whose content is
+    /// exactly `content`?
+    ///
+    /// bench-r16: `[WORKING_CONTEXT]`'s `recent_tool_outcomes` re-renders each
+    /// recent tool call as indented text, `output=` body and all -- a design
+    /// from before this module existed, when a flattened user string was the
+    /// only way the model ever saw tool output. Now that a round emits the real
+    /// `tool_use`/`tool_result` pair, the re-render is a second copy of bytes
+    /// the same request already carries in the structural place the API defines
+    /// for them, and it is in the volatile block, so it is rebuilt and re-sent
+    /// every round. Measured on a live capture: 26.9 KB over three tasks, 7.7%
+    /// of a late-round request and rising with the round count.
+    ///
+    /// The runtime asks this before rendering an outcome, so the elision is
+    /// conditioned on the duplicate actually being present rather than on a
+    /// count of rounds. That matters because the two are not always in step: a
+    /// compaction or a Stop-hook continuation calls `reset`, after which the
+    /// wire carries nothing while the outcome ring still holds ten entries. The
+    /// answer is then false for all of them and every body is rendered in full
+    /// -- which is the direction this has to fail in, since after a reset
+    /// `recent_tool_outcomes` is the only copy left.
+    ///
+    /// Scans every message, not just the trailing one (unlike `hasToolResult`,
+    /// whose question is about the round being answered right now): an outcome
+    /// can be several rounds old and still be on the wire.
+    pub fn hasToolResultContent(self: *const Conversation, content: []const u8) bool {
+        if (content.len == 0) return false;
+        for (self.entries.items) |entry| {
+            if (entry.role != .user) continue;
+            for (entry.blocks.items) |block| {
+                switch (block) {
+                    .tool_result => |tr| if (std.mem.eql(u8, tr.content, content)) return true,
+                    else => {},
+                }
+            }
+        }
+        return false;
+    }
+
     /// Answer every `tool_use` in the trailing assistant message with one
     /// explicit error result -- i.e. every call that was recorded and then left
     /// without an outcome.

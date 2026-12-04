@@ -765,6 +765,18 @@ const WorkingContextState = struct {
     read_only_stall_block_rounds: u8,
     action_reprompt_attempts: u8,
     latest_assistant_text: []const u8,
+    /// The conversation the request being rendered will carry, or null for a
+    /// caller that is not building a wire request (the one-shot summary path,
+    /// tests).
+    ///
+    /// bench-r16: what it is consulted for is whether an entry of
+    /// `recent_tool_outcomes` would be a SECOND copy of a `tool_result` the
+    /// same request already carries natively, in which case the re-rendered
+    /// `output=` body is replaced by a one-line pointer to it. Null means
+    /// "cannot tell", and every body is then written in full -- see
+    /// `wire_turn.Conversation.hasToolResultContent` for why that is the safe
+    /// direction.
+    wire: ?*const wire_turn.Conversation = null,
 };
 
 const McpInstructionDelta = struct {
@@ -3751,6 +3763,14 @@ pub const AgentRuntime = struct {
                     .read_only_stall_block_rounds = read_only_stall_block_rounds,
                     .action_reprompt_attempts = action_reprompt_attempts,
                     .latest_assistant_text = final_text,
+                    // bench-r16: the request this packet is being rendered for
+                    // is the one `wire_conv` holds, so it is also the authority
+                    // on which tool outputs are already on it natively. Read
+                    // before the conversation is grown for this round below,
+                    // which is correct: this round's own results are not on the
+                    // wire yet and their outcome entries do not exist yet
+                    // either.
+                    .wire = &wire_conv,
                 });
                 defer self.allocator.free(working_context);
                 // skills-04: refresh the sticky conditional-skill activation set from
@@ -7741,7 +7761,7 @@ pub const AgentRuntime = struct {
         try writeContextStringList(writer, "file_focus", self.snapshot.file_focus, 16, 300);
         try writeContextStringList(writer, "decisions", self.snapshot.decisions, 8, 500);
         try writeContextStringList(writer, "pinned_facts", self.snapshot.pinned_facts, 8, 500);
-        try writeContextStringList(writer, "recent_tool_outcomes", self.snapshot.recent_tool_outcomes, 6, 1200);
+        try writeRecentToolOutcomes(writer, self.snapshot.recent_tool_outcomes, 6, 1200, state.wire);
         if (self.snapshot.handoff_summary.len > 0) {
             try writer.writeAll("handoff_summary:\n");
             try writeIndentedContextBlock(writer, self.snapshot.handoff_summary, 1600);
@@ -7899,6 +7919,65 @@ pub const AgentRuntime = struct {
         const count = @min(items.len, max_items);
         for (items[0..count]) |item| {
             try writeIndentedContextBlock(writer, item, max_bytes);
+        }
+        if (items.len > count) {
+            try writer.print("  - [... {d} more omitted ...]\n", .{items.len - count});
+        }
+    }
+
+    /// What replaces a re-rendered `output=` body when the request already
+    /// carries the same bytes as a native `tool_result`.
+    ///
+    /// It names where the output is rather than merely dropping it, because
+    /// the model reads this block as the authoritative continuation state: an
+    /// outcome listed with no output at all reads as "this tool produced
+    /// nothing", which is a different and false claim.
+    const WIRE_NATIVE_OUTPUT_POINTER = "output=(see this call's tool_result in this request)";
+
+    /// `writeContextStringList` for `recent_tool_outcomes`, eliding the half of
+    /// each entry that duplicates a native `tool_result` in the same request.
+    ///
+    /// bench-r16. An entry is `tool=`/`args=`/`state=`/`risk=`/`output=`, and
+    /// `output=` is byte-identical to the `tool_result` content the same round
+    /// put on the wire (both are the one `historyOutputForToolResult` result).
+    /// The four header lines are NOT duplicated -- the approval state and the
+    /// risk tier appear nowhere else on the wire -- so they always go out, and
+    /// only the body is replaced.
+    fn writeRecentToolOutcomes(
+        writer: anytype,
+        items: []const []const u8,
+        max_items: usize,
+        max_bytes: usize,
+        wire: ?*const wire_turn.Conversation,
+    ) !void {
+        const conv = wire orelse
+            return writeContextStringList(writer, "recent_tool_outcomes", items, max_items, max_bytes);
+
+        try writer.writeAll("recent_tool_outcomes:\n");
+        if (items.len == 0) {
+            try writer.writeAll("  - (none)\n");
+            return;
+        }
+        const count = @min(items.len, max_items);
+        for (items[0..count]) |item| {
+            const marker = "\noutput=";
+            const at = std.mem.indexOf(u8, item, marker);
+            // No `output=` line at all: not an outcome this function knows how
+            // to split, so it goes out exactly as before.
+            const body = if (at) |idx| item[idx + marker.len ..] else {
+                try writeIndentedContextBlock(writer, item, max_bytes);
+                continue;
+            };
+            if (!conv.hasToolResultContent(body)) {
+                try writeIndentedContextBlock(writer, item, max_bytes);
+                continue;
+            }
+            // The headers through the shared indenter, then the pointer on its
+            // own continuation line -- the same two-space shape every other
+            // line of an entry has. No allocation: the header slice is already
+            // in `item`, and the pointer is a literal.
+            try writeIndentedContextBlock(writer, item[0..at.?], max_bytes);
+            try writer.print("    {s}\n", .{WIRE_NATIVE_OUTPUT_POINTER});
         }
         if (items.len > count) {
             try writer.print("  - [... {d} more omitted ...]\n", .{items.len - count});
@@ -15087,4 +15166,108 @@ test "bench-r15 r2: the mode instruction tracks the live mode instead of being d
         defer alloc.free(text);
         try testing.expect(std.mem.indexOf(u8, text, "Do NOT use mutation tools") == null);
     }
+}
+
+test "bench-r16: an outcome whose result block is in the request does not re-ship its output" {
+    // The duplicate this removes: one round's `historyOutputForToolResult`
+    // result reaches the wire twice -- once as the native `tool_result`
+    // content, and once more as the `output=` body of the SAME bytes inside
+    // `[WORKING_CONTEXT]`'s `recent_tool_outcomes`, which is rebuilt and
+    // re-sent on every later round of the turn.
+    const alloc = testing.allocator;
+    // A real Bash result, shaped like the live capture this came from: the
+    // command echo, the output, the exit marker and the `[shell_result]`
+    // contract line.
+    const body = "$ ./run_tests.sh\n" ++
+        "ok   reverse_in_place(\"\")\n" ++
+        "FAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n" ++
+        "FAIL reverse_in_place(\"abcd\") = \"dbca\", want \"dcba\"\n" ++
+        "\n3 test(s) failed\n\n[exit_code=1]\n" ++
+        "[shell_result] {\"schema_version\":1,\"sandbox_profile\":\"workspace-write\"," ++
+        "\"sandbox_status\":\"enforced\",\"exit_code\":1,\"termination\":\"exited\"," ++
+        "\"return_code_interpretation\":\"error\"}";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh;description=Run the C test suite\n" ++
+        "state=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{\"command\":\"./run_tests.sh\"}");
+    try conv.addToolResult("call_1", body, true);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    const rendered = out.items();
+
+    // The output body is gone from the block...
+    try testing.expect(std.mem.indexOf(u8, rendered, "want \"ba\"") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "3 test(s) failed") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "shell_result") == null);
+    // ...replaced by a pointer that says where it is, so the entry does not
+    // read as "this call produced nothing".
+    try testing.expect(std.mem.indexOf(u8, rendered, AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) != null);
+    // ...and the metadata that exists NOWHERE else on the wire survives.
+    try testing.expect(std.mem.indexOf(u8, rendered, "tool=Bash") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "state=auto_approved") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "risk=MEDIUM") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "args=command=./run_tests.sh") != null);
+
+    // The win, measured against what the same entry used to render as. Not
+    // "shorter than the raw entry": for a one-line output the pointer can
+    // cost more than the body it replaces, and that is fine -- what matters
+    // is that it never grows with the output, which is the term that made
+    // this block scale with the turn.
+    var full = std_io.StringBuilder.init(alloc);
+    defer full.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(full.writer(), &.{outcome}, 6, 1200, null);
+    try testing.expect(rendered.len * 2 < full.items().len);
+}
+
+test "bench-r16: an outcome the request does NOT carry keeps its full output" {
+    // The safe direction, and the one a compaction or a Stop-hook restart puts
+    // the turn in: `wire_turn.Conversation.reset` empties the wire while the
+    // outcome ring still holds its ten entries, so the re-render is then the
+    // only copy of that output left and must survive intact.
+    const alloc = testing.allocator;
+    const body = "$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", body, false);
+    // A reset is exactly what a mid-turn compaction does.
+    conv.reset();
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "all tests passed") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) == null);
+
+    // And with no conversation to ask at all, nothing is elided either.
+    var out2 = std_io.StringBuilder.init(alloc);
+    defer out2.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out2.writer(), &.{outcome}, 6, 1200, null);
+    try testing.expect(std.mem.indexOf(u8, out2.items(), "all tests passed") != null);
+}
+
+test "bench-r16: a near-miss output is not treated as the same bytes" {
+    // The elision is an exact byte match, not a prefix or a fuzzy one: an
+    // output that merely RESEMBLES what the wire carries is different
+    // evidence, and dropping it would be information loss.
+    const alloc = testing.allocator;
+    const on_wire = "$ ./run_tests.sh\n3 test(s) failed\n[exit_code=1]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\n" ++
+        "output=$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", on_wire, true);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "all tests passed") != null);
 }
