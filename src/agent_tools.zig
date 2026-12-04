@@ -83,6 +83,40 @@ pub fn modeInstruction(mode: repl.SessionMode) []const u8 {
     };
 }
 
+/// Whether `text` is one of the mode instructions `modeInstruction` returns,
+/// compared ignoring surrounding whitespace.
+///
+/// The turn loop appends the active mode's instruction to the history as a
+/// `.system` turn when the mode changes, and the wire has to carry the
+/// instruction of the mode that is live for the round being sent. Those two
+/// are not the same thing: `modeInstruction(.execution)` is `""`, so a
+/// mid-turn switch OUT of planning/review/brainstorm appends nothing that
+/// could supersede the instruction already on the wire, and the earlier
+/// "Do NOT use mutation tools" directive would otherwise keep riding along
+/// every remaining round while the request advertises those very tools. The
+/// drain in `agent_runtime` therefore skips a mode instruction and reinstalls
+/// the live one as its own volatile block every round, and this predicate is
+/// how it recognises one.
+pub fn isModeInstruction(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    inline for (.{ .execution, .planning, .brainstorm, .review }) |mode| {
+        const instruction = std.mem.trim(u8, modeInstruction(mode), " \t\r\n");
+        if (instruction.len > 0 and std.mem.eql(u8, instruction, trimmed)) return true;
+    }
+    return false;
+}
+
+test "isModeInstruction recognises every non-empty mode instruction" {
+    try testing.expect(isModeInstruction(modeInstruction(.planning)));
+    try testing.expect(isModeInstruction(modeInstruction(.brainstorm)));
+    try testing.expect(isModeInstruction(modeInstruction(.review)));
+    // `.execution` has no instruction, so nothing can match it -- and an
+    // empty string must not be mistaken for one.
+    try testing.expect(!isModeInstruction(modeInstruction(.execution)));
+    try testing.expect(!isModeInstruction("READ-ONLY STALL GUARD: ..."));
+}
+
 /// Assemble a ToolTrace safely from unowned name/args plus an already-
 /// allocated output buffer that the helper takes ownership of. Each
 /// interior `dupe` has its own errdefer so a mid-sequence OOM frees

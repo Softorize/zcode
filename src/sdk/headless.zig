@@ -659,6 +659,13 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         // caller that reads exit 0 would treat the repeated text as the
         // result of work that never finished.
         .no_progress => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The turn gave up: the recovery budget was spent on rounds that were
+        // empty or carried only internal reasoning. `final_text`
+        // is the give-up advice, so reporting success handed a caller that
+        // greps `subtype`/`is_error`/exit code a run that looked like it
+        // worked while the answer slot held "The model returned no output
+        // after several attempts...".
+        .empty_model_output => .{ .subtype = .error_during_execution, .stop_reason = "error" },
     };
 }
 
