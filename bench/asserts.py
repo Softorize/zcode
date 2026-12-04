@@ -29,6 +29,11 @@ Process:
 Stdout / stderr:
     {"type": "stdout_json"}                      stdout parses as one JSON doc
     {"type": "stdout_jsonl"}                     every non-blank line is JSON
+    {"type": "stdout_jsonl_any",
+     "match": {"$.subtype": "session_state_changed", "$.state": "idle"},
+     "min": 1}
+        how many JSONL lines match every clause -- for an event a stream
+        carries at an index no scenario may predict
     {"type": "stdout_contains", "value": "s"}
     {"type": "stdout_not_contains", "value": "s"}
     {"type": "stderr_contains", "value": "s"}
@@ -486,6 +491,60 @@ def check_json_path_differs(outcome, spec):
                        "%s to differ from %s" % (spec["path"], spec["other_path"]),
                        "both are %r" % (left,))
     return None
+
+
+def check_stdout_jsonl_any(outcome, spec):
+    """How many JSONL stdout lines match every clause in ``match``.
+
+    The fixed-index ``jsonl_line`` form cannot express "one of the lines is
+    this event": a stream's length is not something a scenario may predict,
+    since a CLI is free to emit more or fewer events around the ones under
+    test.  This counts the lines on which every clause holds.
+
+    Each clause compares a JSON path against a value the scenario itself
+    states, and ``exists`` names paths that must merely be present, so the
+    check can no more read model-facing prose than ``json_path`` can.
+
+        {"type": "stdout_jsonl_any",
+         "match": {"$.subtype": "session_state_changed", "$.state": "idle"},
+         "min": 1}
+        {"type": "stdout_jsonl_any", "match": {"$.subtype": "hook_response"},
+         "exists": ["$.uuid"], "equals": 0}
+
+    ``min``/``max``/``equals`` bound the count; the default is at least one.
+    """
+    clauses = spec.get("match") or {}
+    required = spec.get("exists") or []
+    lines = [l for l in outcome.stdout.splitlines() if l.strip()]
+    matched = 0
+    for line in lines:
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        ok = True
+        for path, wanted in sorted(clauses.items()):
+            try:
+                if _dig(doc, path) != wanted:
+                    ok = False
+                    break
+            except KeyError:
+                ok = False
+                break
+        if ok:
+            for path in required:
+                try:
+                    _dig(doc, path)
+                except KeyError:
+                    ok = False
+                    break
+        if ok:
+            matched += 1
+    bounds = dict(spec)
+    if not any(k in bounds for k in ("min", "max", "equals")):
+        bounds["min"] = 1
+    return _bounds(bounds, matched,
+                   "JSONL stdout lines matching %s" % json.dumps(clauses, sort_keys=True))
 
 
 def check_file_exists(outcome, spec):
@@ -1151,6 +1210,7 @@ CHECKS = {
     "wall_time": check_wall_time,
     "stdout_json": check_stdout_json,
     "stdout_jsonl": check_stdout_jsonl,
+    "stdout_jsonl_any": check_stdout_jsonl_any,
     "stdout_contains": check_stdout_contains,
     "stdout_not_contains": check_stdout_not_contains,
     "stderr_contains": check_stderr_contains,

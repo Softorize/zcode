@@ -1,0 +1,44 @@
+{
+  "id": "agent-whose-tools-list-matches-nothing-is-refused",
+  "category": "skills-commands-agents",
+  "title": "An agent whose tools list resolves to nothing is refused rather than spawned",
+  "doc_url": "https://code.claude.com/docs/en/errors#agent-would-be-spawned-with-zero-tools",
+  "notes": "errors: 'Every entry in the subagent's tools list failed to match a usable tool, so Claude Code refused to launch the subagent: with no tools, it couldn't act', with 'Unrecognized: the entry matches no tool name, usually a typo such as Grpe for Grep', and 'Before v2.1.208, the subagent launched with no tools and could return an empty or confusing result.' The documented boundary is just as load-bearing: 'Omitting the tools field never triggers this refusal. If you leave the tools list empty ... Claude Code also skips the refusal.' So the agent here names one misspelled tool and nothing else, and the refusal must come back as the Agent call's own error with no nested request made at all -- a run that spawns it instead burns a turn on a subagent that cannot act. agent-tools-allowlist-narrows-nested pins the healthy arm.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-zerotools.md": "---\nname: bench-zerotools\ndescription: A subagent whose tools list names nothing real.\ntools: Grpe\n---\n\nYou are the bench zero-tools subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the zero-tools agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_zerotools_1", "name": "Agent",
+           "input": {"subagent_type": "bench-zerotools", "description": "Run the zero-tools agent",
+                     "prompt": "Reply with one line and stop.", "run_in_background": false}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Spawn refused.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_zerotools_1", "is_error": true},
+    {"type": "request_count", "equals": 2},
+    {"type": "wall_time", "max_sec": 70}
+  ]
+}

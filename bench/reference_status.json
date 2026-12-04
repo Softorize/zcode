@@ -54,6 +54,14 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-whose-tools-list-matches-nothing-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agents-flag-accepts-a-file-path-in-print-mode": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agents-flag-invalid-json-is-refused": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -118,6 +126,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "api-key-helper-ttl-env-refreshes-the-credential-each-request": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "api-retry-event-announces-the-retry": {
       "category": "api-protocol",
       "status": "pass"
@@ -172,6 +184,10 @@
     },
     "auto-memory-index-over-its-line-limit-is-cut": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "available-models-match-is-ignored-in-user-settings": {
+      "category": "settings-config",
       "status": "pass"
     },
     "available-models-setting-refuses-a-model-outside-the-list": {
@@ -318,7 +334,15 @@
       "category": "permissions",
       "status": "pass"
     },
+    "betas-flag-adds-the-beta-header": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "block-reads-outside-working-directories-refuses-the-read": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "block-writes-outside-working-directories-refuses-a-write-to-a-settings-file": {
       "category": "permissions",
       "status": "pass"
     },
@@ -336,6 +360,10 @@
     },
     "cache-control-on-message-history": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "child-session-env-still-persists-a-print-run-transcript": {
+      "category": "sessions",
       "status": "pass"
     },
     "claude-env-file-exports-reach-every-bash-command": {
@@ -404,6 +432,10 @@
     },
     "compound-command-deny-matches-any-part": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "configchange-hook-fires-when-the-project-settings-file-is-rewritten": {
+      "category": "hooks",
       "status": "pass"
     },
     "continue-short-flag-behaves-like-the-long-one": {
@@ -634,6 +666,10 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "effort-flag-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "elicitation-hook-answers-a-form-request": {
       "category": "hooks",
       "status": "pass"
@@ -700,6 +736,10 @@
     },
     "fallback-model-setting-switches-after-an-overload": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "file-read-max-output-tokens-env-cuts-a-large-read": {
+      "category": "file-tools",
       "status": "pass"
     },
     "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file": {
@@ -878,6 +918,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "init-event-names-the-credential-source-and-the-command-inventory": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "init-flag-runs-the-init-setup-hook-and-still-runs-the-query": {
       "category": "hooks",
       "status": "pass"
@@ -980,6 +1024,10 @@
     },
     "max-concurrent-subagents-env-refuses-the-second-spawn": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "max-effort-level-caps-a-higher-effort-flag": {
+      "category": "settings-config",
       "status": "pass"
     },
     "max-mcp-description-length-env-cuts-the-tool-description": {
@@ -1206,6 +1254,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "model-pricing-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "nested-claude-md-on-demand": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1310,6 +1362,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permissiondenied-hook-does-not-fire-for-a-deny-rule": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
       "status": "pass"
@@ -1350,6 +1406,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "postcompact-auto-hook-receives-the-compact-summary": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "postmodelswitch-hook-stays-quiet-for-a-fallback-chain-turn": {
       "category": "hooks",
       "status": "pass"
@@ -1383,6 +1443,14 @@
       "status": "pass"
     },
     "posttooluse-stdin-has-tool-response": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "precompact-auto-hook-fires-when-the-auto-compact-window-is-reached": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "precompact-exit-2-skips-the-automatic-compaction": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1436,6 +1504,10 @@
     },
     "pretooluse-updated-input": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "print-bg-wait-ceiling-env-still-waits-for-a-running-background-command": {
+      "category": "headless-output",
       "status": "pass"
     },
     "print-run-makes-no-title-generation-request": {
@@ -1528,6 +1600,10 @@
     },
     "read-only-bash-command-runs-with-no-permission-rule": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "read-path-with-a-null-byte-is-a-tool-error": {
+      "category": "file-tools",
       "status": "pass"
     },
     "read-refuses-a-file-over-256-kb": {
@@ -1694,6 +1770,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "session-state-events-env-adds-the-idle-state-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "sessionend-hook-fires": {
       "category": "hooks",
       "status": "pass"
@@ -1723,6 +1803,10 @@
       "status": "pass"
     },
     "settings-flag-inline-json-beats-local-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "settings-flag-pointing-at-a-device-file-is-refused": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -1808,6 +1892,10 @@
     },
     "sonnet-alias-resolves-to-pinned-model-env": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "startup-failure-results-env-reports-the-refusal-as-a-result-message": {
+      "category": "headless-output",
       "status": "pass"
     },
     "stdin-piped-text-reaches-model": {
@@ -1974,6 +2062,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "unknown-slash-command-is-sent-to-the-model-as-a-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "unknown-tool-name-error-result": {
       "category": "api-protocol",
       "status": "pass"
@@ -2012,6 +2104,10 @@
     },
     "webfetch-domain-wildcard-matches-a-single-label": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "whitespace-only-prompt-is-refused-without-a-model-request": {
+      "category": "headless-output",
       "status": "pass"
     },
     "worktree-isolation-refuses-a-command-whose-program-is-computed": {
@@ -2067,5 +2163,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-03"
+  "updated_at": "2026-12-04"
 }

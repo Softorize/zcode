@@ -1,0 +1,33 @@
+{
+  "id": "child-session-env-still-persists-a-print-run-transcript",
+  "category": "sessions",
+  "title": "CLAUDE_CODE_CHILD_SESSION does not stop a print run from persisting its transcript",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_CHILD_SESSION | Set to 1 in subprocesses Claude Code spawns via the Bash, PowerShell, and Monitor tools, hook commands, and status line commands ... A nested interactive claude TUI started this way is automatically excluded from --resume, --continue, up-arrow history, and the claude agents list. Non-interactive claude -p sessions still persist.' The last sentence is the contract, and the variable reaches a run by inheritance rather than by choice: anything a session launches carries it, so a nested `-p` run that treated the marker as 'do not persist' would silently lose every transcript a hook, a wrapper script or a Bash-launched pipeline produced. no-session-persistence-writes-no-transcript and skip-prompt-history-env-writes-no-transcript pin the two switches that really do suppress the transcript, which is what makes this scenario the boundary between them and an inherited marker.",
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_CHILD_SESSION": "1"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Nested session reply.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string"},
+    {"type": "file_glob_exists", "glob": "{CONFIG_DIR}/**/*.jsonl", "min_count": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

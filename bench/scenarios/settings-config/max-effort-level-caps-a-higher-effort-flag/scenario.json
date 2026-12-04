@@ -1,0 +1,35 @@
+{
+  "id": "max-effort-level-caps-a-higher-effort-flag",
+  "category": "settings-config",
+  "title": "maxEffortLevel runs a higher --effort at the cap instead of the level asked for",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#maxeffortlevel",
+  "notes": "model-config, under the effort cap: 'Levels above the cap aren't offered in the /effort picker, and naming a higher level with --effort or /effort runs at the cap instead. If you start a plain-text --print run with --effort above the cap, a warning on stderr names the requested and applied levels.' maxEffortLevel is the settings key that sets the cap, and the point of a cap is that it binds the flag rather than the other way round -- 'To keep users at or below a level, set maxEffortLevel.' effort-flag-sets-the-request-effort-level pins the uncapped arm, so the pair separates 'the flag reaches the wire' from 'the cap outranks it'. The run is plain text so the documented stderr warning is the one a user would see, but the assertion is on the parameter, not on its wording. The model is claude-opus-5 for the same reason as its sibling: effort reaches the wire only on a model that has levels.",
+
+  "model": "claude-opus-5",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "maxEffortLevel": "low"
+    }
+  },
+
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Reply with one short line.",
+    "args": ["--effort", "xhigh"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Effort capped.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_body_field", "path": "output_config.effort", "equals": "low", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}
