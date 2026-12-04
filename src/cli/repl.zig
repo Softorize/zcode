@@ -6945,9 +6945,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     defer prompt_undo.deinit(allocator);
     var kill_ring: KillRing = .{};
     defer kill_ring.deinit(allocator);
-    // How many transcript lines the last Ctrl+O expansion appended, so a
-    // second press can take exactly those back.
-    var expanded_detail_lines: usize = 0;
+    // Which transcript lines the last Ctrl+O expansion appended, so a second
+    // press -- or the next turn -- can take exactly those back.
+    var expanded_detail: repl_spinner_mod.LineSpan = .none;
     var vim_state = VimState.init(allocator);
     defer vim_state.deinit();
     var stashed_prompt: ?StashedPrompt = null;
@@ -8549,9 +8549,8 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                             continue;
                         }
-                        if (expanded_detail_lines > 0) {
-                            transcript.truncateTail(allocator, expanded_detail_lines);
-                            expanded_detail_lines = 0;
+                        if (!expanded_detail.isEmpty()) {
+                            _ = transcript.removeSpan(allocator, &expanded_detail);
                             scroll_offset = 0;
                             setHint(&input_hint_buf, &input_hint_len, "tool detail hidden (Ctrl+O to expand)");
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
@@ -8563,15 +8562,20 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                             continue;
                         }
-                        const before = transcript.lines.items.len;
+                        // The block is named by where it lands, not by how
+                        // much longer the transcript got: a transcript at
+                        // `transcript_max_lines` evicts one line from the
+                        // front for every line appended, so the difference
+                        // between two lengths is zero and the collapse would
+                        // take back nothing. See `UiTranscript.LineSpan`.
+                        const detail_start = transcript.end();
                         for (details) |entry| {
                             var head_buf: [320]u8 = undefined;
                             const head = std.fmt.bufPrint(&head_buf, "detail: {s}", .{entry.label}) catch "detail:";
                             transcript.appendLine(allocator, head) catch {};
                             transcript.appendText(allocator, entry.text) catch {};
                         }
-                        const after = transcript.lines.items.len;
-                        expanded_detail_lines = if (after > before) after - before else 0;
+                        expanded_detail = .{ .start = detail_start, .end = transcript.end() };
                         scroll_offset = 0;
                         setHint(&input_hint_buf, &input_hint_len, "tool detail shown (Ctrl+O to collapse)");
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
@@ -9188,13 +9192,16 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         }
 
+        // Collapse any Ctrl+O expansion before the turn writes under it, in
+        // either render mode -- the key appends in both. Dropping the span
+        // without dropping the lines used to leave the detail stranded in the
+        // middle of the transcript, where every later press appended another
+        // full copy of the whole detail store on top of it.
+        _ = transcript.removeSpan(allocator, &expanded_detail);
+
         if (use_fullscreen) {
             setHint(&runtime_hint_buf, &runtime_hint_len, "running: processing turn");
             scroll_offset = 0;
-            // Any Ctrl+O expansion is no longer the tail of the transcript
-            // once a new turn starts writing to it, so the count that would
-            // take it back is stale. Collapsing is then the user's to redo.
-            expanded_detail_lines = 0;
             // First-input handoff: the welcome banner (cheat-sheet,
             // safety row, starter tip) takes ~25 rows. After the
             // user has committed to a prompt we drop it so the
