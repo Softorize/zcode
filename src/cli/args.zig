@@ -632,11 +632,16 @@ pub const CliOptions = struct {
     /// `ultracode` is its own level, so nothing is collapsed here. A
     /// `maxEffortLevel` cap can still lower it; see `core/effort_level.zig`.
     effort: ?[]const u8 = null,
-    /// `--autocompact <auto|N[k]>`: overrides
-    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for this process via
-    /// `core/env.zig`'s override map (wins over a real env var of the same
-    /// name, matching "an explicit flag beats ambient environment").
-    /// "auto" clears any such override.
+    /// `--autocompact <auto|N[k]>`: this run's auto-compact window, recorded
+    /// by `autocompact_threshold.setSessionWindowRequest`. It wins over the
+    /// `autoCompactWindow` setting but LOSES to a real
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` -- the one documented inversion of
+    /// zcode's usual "an explicit flag beats ambient environment", because the
+    /// docs sell that variable as the way scripts and cloud environments pin a
+    /// window for a command line they do not own: "the variable takes
+    /// precedence over the command, the flag, and the autoCompactWindow
+    /// setting". "auto" withdraws this run's request and leaves the variable
+    /// alone.
     autocompact: ?[]const u8 = null,
     /// `--chrome`/`--no-chrome`: override `browser_bridge_enabled` for this
     /// process only. null = flag absent (config file value stands).

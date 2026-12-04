@@ -213,14 +213,28 @@ pub fn llmCompact(
     };
 
     const response = adapter.send(allocator, request) catch return null;
-    defer allocator.free(response.raw);
+    // Every allocation a `ModelResponse` carries is the CALLER's, which this
+    // function used to get wrong: the old comment here claimed `text` pointed
+    // into `raw`, so only `raw` was released and the extracted summary text,
+    // the reasoning pair and any native tool-call JSON were leaked on every
+    // compaction. `send` allocates all of them separately (see
+    // `providers/common.extractFirstTextOrDupeRaw`), which is why the agent
+    // loop's own call sites free `text` and call `freeReasoning` too. In a
+    // debug build the leak surfaced as a `SafeAllocator: leaked` block on
+    // stderr -- a few bytes, but on the stderr a `-p` pipeline reads.
+    defer {
+        allocator.free(response.raw);
+        if (response.text.len > 0) allocator.free(response.text);
+        if (response.tool_calls_json.len > 0) allocator.free(response.tool_calls_json);
+        response.freeReasoning(allocator);
+    }
 
     if (response.text.len == 0) {
         return null;
     }
 
-    // The response.text is owned by the response (points into raw).
-    // Dupe it so it outlives the response.
+    // Duped rather than handed over, because the `defer` above owns the
+    // response's own storage as a unit.
     return allocator.dupe(u8, response.text) catch null;
 }
 
@@ -1632,13 +1646,22 @@ const StubAdapter = struct {
     seen_model: []const u8 = "",
     seen_overrides: []const types.ModelOverride = &.{},
 
+    /// `raw` and `text` are two SEPARATE allocations, as in every real
+    /// adapter: `send` runs the body through
+    /// `providers/common.extractFirstTextOrDupeRaw`, which allocates the
+    /// extracted text of its own. The stub used to alias them to one buffer,
+    /// which is why it never noticed that `llmCompact` released only `raw` --
+    /// `testing.allocator` saw every byte handed out come back. With them
+    /// split, this stub is the leak's regression test.
     fn vtableSend(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror!types.ModelResponse {
         const self: *StubAdapter = @ptrCast(@alignCast(ctx));
         self.seen_model = request.model;
         self.seen_overrides = request.model_overrides;
+        const raw = try allocator.dupe(u8, self.scripted);
+        errdefer allocator.free(raw);
         const text = try allocator.dupe(u8, self.scripted);
         return .{
-            .raw = text,
+            .raw = raw,
             .text = text,
             .usage_input_tokens = 0,
             .usage_output_tokens = 0,
@@ -1654,6 +1677,7 @@ const StubAdapter = struct {
     }
     fn vtableStream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror![]const u8 {
         const resp = try vtableSend(ctx, allocator, request);
+        allocator.free(resp.raw);
         return resp.text;
     }
     fn vtableHealthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!void {

@@ -165,13 +165,17 @@ pub const BuildOutput = struct {
 /// preprocessor issues a second model request from the same candidate blocks,
 /// and a gate applied to only one of them still ships the snapshot.
 ///
-/// `system_prompt_replaced` reads `cfg.system_prompt_override`, which is the
-/// only field that REPLACES the rendered system prompt
-/// (`--system-prompt`/`--system-prompt-file`; see `renderSystemPromptBody`).
-/// `--append-system-prompt` and an agent's own `session_system_prompt` layer
-/// on top of the default prompt rather than replacing it, so neither trips the
-/// documented "replaced the prompt" arm -- "to keep the snapshot ... add your
-/// instructions with `--append-system-prompt` instead of replacing the prompt".
+/// `system_prompt_replaced` holds the two documented ways the session's prompt
+/// stops being zcode's own: `cfg.system_prompt_override`, the field that
+/// REPLACES the rendered system prompt (`--system-prompt` /
+/// `--system-prompt-file`; see `renderSystemPromptBody`), and
+/// `cfg.session_agent_own_system_prompt`, a `--agent <name>` session whose
+/// agent file carries a prompt -- "if you run the session with `-p` as a
+/// custom agent that has its own prompt, it also starts without the git status
+/// snapshot" (sub-agents, Choose the subagent scope). `--append-system-prompt`
+/// is the documented way to keep the snapshot and is deliberately absent from
+/// both: "to keep the snapshot ... add your instructions with
+/// `--append-system-prompt` instead of replacing the prompt".
 pub fn gitInstructionGate(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -180,7 +184,8 @@ pub fn gitInstructionGate(
 ) git_instructions.Decision {
     return git_instructions.resolve(allocator, cwd, .{
         .non_interactive = is_headless,
-        .system_prompt_replaced = cfg.system_prompt_override.len > 0,
+        .system_prompt_replaced = cfg.system_prompt_override.len > 0 or
+            cfg.session_agent_own_system_prompt,
     });
 }
 
@@ -3943,4 +3948,41 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
     );
     defer interactive_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "operating autonomously") == null);
+}
+
+test "bench-r16: a --agent session with its own prompt is a replaced prompt for the git gate" {
+    // THE REGRESSION. "If you run the session with -p as a custom agent that
+    // has its own prompt, it also starts without the git status snapshot"
+    // (sub-agents, Choose the subagent scope). An agent's prompt never reaches
+    // `system_prompt_override` -- it travels as the separate
+    // `session_system_prompt` build parameter -- so the gate saw an unreplaced
+    // prompt and `context.gather` kept emitting the git-status block.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Hermetic: the disable variable must not speak here, so the only trigger
+    // under test is the session shape.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(git_instructions.ENV_DISABLE, "");
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // The control: a plain `-p` run keeps the snapshot.
+    try testing.expect(gitInstructionGate(allocator, cwd, &cfg, true).include_snapshot);
+
+    cfg.session_agent_own_system_prompt = true;
+    const headless = gitInstructionGate(allocator, cwd, &cfg, true);
+    try testing.expect(!headless.include_snapshot);
+    // Only the snapshot: the commit/PR instructions ride in the Bash tool's
+    // description, which replacing a system prompt does not touch.
+    try testing.expect(headless.include_workflow_instructions);
+
+    // The documented scope is `-p` and the Agent SDK, so an interactive
+    // `--agent` REPL still gets its snapshot.
+    try testing.expect(gitInstructionGate(allocator, cwd, &cfg, false).include_snapshot);
 }

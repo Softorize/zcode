@@ -292,6 +292,23 @@ pub const Config = struct {
     /// compact control action, or the reactive 413 recovery -- none of those
     /// are "auto-compaction" in the sense this setting names.
     auto_compact_enabled: bool = true,
+    /// bench-r16: this session is running as a custom agent that carries its
+    /// own system prompt (`--agent <name>` resolving to an agent file with a
+    /// prompt body). Not a settings key -- `main` sets it where it resolves
+    /// the `--agent` spec.
+    ///
+    /// Exists because the documented no-git-status-snapshot rule covers two
+    /// ways of supplying the prompt and `system_prompt_override` only carries
+    /// one: "If you replace the system prompt in non-interactive mode or the
+    /// Agent SDK, the session starts without the snapshot", and "if you run
+    /// the session with `-p` as a custom agent that has its own prompt, it
+    /// also starts without the git status snapshot". An agent's prompt travels
+    /// as the separate `session_system_prompt` build parameter, so without
+    /// this flag `prompt_engine.gitInstructionGate` saw an unreplaced prompt
+    /// and shipped the snapshot. Consumed only there, via
+    /// `git_instructions.SessionShape.system_prompt_replaced`, whose other
+    /// half (`non_interactive`) keeps an interactive `--agent` REPL's snapshot.
+    session_agent_own_system_prompt: bool = false,
     /// config-layout-17: settings.json `includeCoAuthoredBy` (default true).
     /// Gates the `Co-Authored-By: zcode <noreply@zcode.dev>` trailer
     /// instruction the `/commit` slash command's prompt template tells the

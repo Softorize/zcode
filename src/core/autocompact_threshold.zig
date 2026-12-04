@@ -32,6 +32,11 @@ pub const ENV_AUTO_COMPACT_WINDOW = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 pub const ENV_AUTOCOMPACT_PCT_OVERRIDE = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 pub const ENV_BLOCKING_LIMIT_OVERRIDE = "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE";
 
+/// "Set to 1 to disable automatic compaction, which the context window
+/// otherwise triggers. Overrides the `autoCompactEnabled` setting."
+/// (code.claude.com/docs/en/env-vars)
+pub const ENV_DISABLE_AUTO_COMPACT = "DISABLE_AUTO_COMPACT";
+
 /// Effective context window = contextWindow - reservedSummary, where the
 /// reserved summary budget is min(model max output, MAX_OUTPUT_TOKENS).
 /// `env_window_override` clamps the context window down (never up) and is
@@ -138,17 +143,74 @@ pub fn blockingOverrideFromEnv() ?usize {
     return parseUsizeEnv(ENV_BLOCKING_LIMIT_OVERRIDE);
 }
 
+/// Is automatic compaction switched off for this run by `DISABLE_AUTO_COMPACT`?
+///
+/// Documented as an OVERRIDE of `autoCompactEnabled`, not as an agreement with
+/// it, so it has to beat a settings file that sets the key explicitly true --
+/// which is why the gate cannot live behind `Config.auto_compact_enabled`.
+/// `sessionAutoCompactEnabled` is where the two are combined.
+pub fn autoCompactDisabledByEnv() bool {
+    return env.isEnvTruthy(ENV_DISABLE_AUTO_COMPACT);
+}
+
+/// Is auto-compaction allowed to fire at all this run, given the settings
+/// file's `autoCompactEnabled` (`Config.auto_compact_enabled`)?
+///
+/// One resolver for the documented precedence so no reader of the setting has
+/// to remember the variable: `main` folds the answer back into the Config once
+/// the settings `env` block has been applied, so every downstream consumer --
+/// the per-turn path, the reported-usage trigger, the "Context low" footer and
+/// `/context` -- sees the same decision.
+pub fn sessionAutoCompactEnabled(settings_enabled: bool) bool {
+    if (autoCompactDisabledByEnv()) return false;
+    return settings_enabled;
+}
+
+/// The per-run window asked for by `--autocompact <N>` or `/autocompact <N>`,
+/// in tokens. Null means neither has spoken this run.
+///
+/// Process-wide mutable state in the house `install*` style (cf.
+/// `core/wire_limits.installAlwaysThinkingSetting`) rather than an entry in
+/// `core/env.zig`'s override map under `ENV_AUTO_COMPACT_WINDOW`, which is
+/// where the flag and the command used to park their value. That shortcut
+/// inverted the documented precedence: `env.getenv` consults the override map
+/// before libc, so the flag's value *was* the variable and a real
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` could never be seen. The docs put the
+/// variable on top -- "the variable takes precedence over the command, the
+/// flag, and the `autoCompactWindow` setting"
+/// (code.claude.com/docs/en/model-config#set-the-auto-compact-window) -- so
+/// the flag and the slash command need a key of their own, below it.
+var session_window_request: ?usize = null;
+
+/// Record (or, with null, forget) the per-run window `--autocompact <N>` or
+/// `/autocompact <N>` asked for. `auto` forgets it, which leaves a real
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in force rather than clearing it: the
+/// variable is not this session's to reset.
+pub fn setSessionWindowRequest(tokens: ?usize) void {
+    session_window_request = tokens;
+}
+
+/// What `--autocompact` / `/autocompact` asked for, before precedence.
+pub fn sessionWindowRequest() ?usize {
+    return session_window_request;
+}
+
 /// The window override the session is actually running with, resolving the
 /// documented precedence once so every consumer agrees.
 ///
-/// `--autocompact` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is a per-run override
-/// of a persisted preference, so it wins over settings.json
-/// `autoCompactWindow` ("how full the context window gets before Claude Code
-/// compacts automatically"). `settings_window` is `Config.auto_compact_window`,
-/// where 0 means "unset". Null means "no override": the model's own context
-/// window stands.
+/// Top to bottom: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then `--autocompact` /
+/// `/autocompact`, then settings.json `autoCompactWindow` ("how full the
+/// context window gets before Claude Code compacts automatically"). The
+/// variable on top is the documented order for this one override and is the
+/// reverse of zcode's usual "an explicit flag beats ambient environment" --
+/// the docs sell the variable as the way scripts and cloud environments pin a
+/// window for a command line they do not own, which only works if it outranks
+/// that command line. `settings_window` is `Config.auto_compact_window`, where
+/// 0 means "unset". Null means "no override": the model's own context window
+/// stands.
 pub fn sessionWindowOverride(settings_window: u32) ?usize {
     if (windowOverrideFromEnv()) |env_window| return env_window;
+    if (session_window_request) |flag_window| return flag_window;
     if (settings_window > 0) return @as(usize, settings_window);
     return null;
 }
@@ -164,11 +226,17 @@ pub fn sessionWindowOverride(settings_window: u32) ?usize {
 /// tripped it. Zero means "no usable threshold" (a context window smaller
 /// than the reserved summary budget), which callers must read as "do not
 /// compact" rather than as "compact always".
+///
+/// `DISABLE_AUTO_COMPACT` collapses the threshold to that same zero rather
+/// than being checked separately by each caller: "no threshold" and "do not
+/// compact" are the same instruction, and a call site that forgot the variable
+/// would otherwise still compact.
 pub fn sessionAutoCompactThreshold(
     ctx_window: usize,
     max_output_tokens_for_model: usize,
     settings_window: u32,
 ) usize {
+    if (autoCompactDisabledByEnv()) return 0;
     const effective = effectiveContextWindow(
         ctx_window,
         max_output_tokens_for_model,
@@ -349,12 +417,23 @@ test "warningState blocking override forces the limit" {
     try testing.expect(at.is_at_blocking_limit);
 }
 
-test "sessionWindowOverride prefers the env/CLI override over settings.json" {
-    // Hermetic: the two override env vars are pinned empty, which every
-    // *FromEnv parser reads as "unset" (trim -> len 0 -> null).
+/// Pin every environment input this module reads to "unset" and forget any
+/// `--autocompact`/`/autocompact` request, so a test's precedence assertions
+/// do not depend on the environment the test runner inherited (or on what an
+/// earlier test in the same process left behind).
+fn pinEnvUnsetForTest() !void {
     try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
     try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    try env.setOverride(ENV_DISABLE_AUTO_COMPACT, "");
+    setSessionWindowRequest(null);
+}
+
+test "sessionWindowOverride prefers the env/CLI override over settings.json" {
+    // Hermetic: the override env vars are pinned empty, which every
+    // *FromEnv parser reads as "unset" (trim -> len 0 -> null).
+    try pinEnvUnsetForTest();
     defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
 
     // Nothing set anywhere -> no override, the model's own window stands.
     try testing.expectEqual(@as(?usize, null), sessionWindowOverride(0));
@@ -367,10 +446,94 @@ test "sessionWindowOverride prefers the env/CLI override over settings.json" {
     try testing.expectEqual(@as(?usize, 60_000), sessionWindowOverride(0));
 }
 
-test "sessionAutoCompactThreshold folds autoCompactWindow into the buffer model" {
-    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
-    try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+test "CLAUDE_CODE_AUTO_COMPACT_WINDOW outranks the --autocompact flag and the slash command" {
+    // THE REGRESSION (bench-r16, auto-compact-window-env-outranks-the-autocompact-flag).
+    // `--autocompact 100k` used to be shipped by writing the flag's value into
+    // the in-process override map UNDER `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and
+    // `env.getenv` reads that map before libc -- so the flag impersonated the
+    // variable and the operator's real 190,000 was unreachable. The documented
+    // order is the other way round: "the variable takes precedence over the
+    // command, the flag, and the autoCompactWindow setting".
+    try pinEnvUnsetForTest();
     defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
+
+    // The flag alone still wins over the settings key.
+    setSessionWindowRequest(100_000);
+    try testing.expectEqual(@as(?usize, 100_000), sessionWindowOverride(190_000));
+
+    // With the variable set, the variable wins -- flag and settings key both lose.
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "190000");
+    try testing.expectEqual(@as(?usize, 190_000), sessionWindowOverride(50_000));
+
+    // At the benchmark's reported usage the two windows disagree about whether
+    // a compaction is due, which is the whole point of the precedence.
+    const by_env = sessionAutoCompactThreshold(200_000, 16_384, 0);
+    try testing.expect(!reportedUsagePastThreshold(110_000, by_env));
+    setSessionWindowRequest(null);
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
+    setSessionWindowRequest(100_000);
+    const by_flag = sessionAutoCompactThreshold(200_000, 16_384, 0);
+    try testing.expect(reportedUsagePastThreshold(110_000, by_flag));
+}
+
+test "--autocompact auto forgets the flag's window without clearing a real variable" {
+    // `auto` is this session's way of dropping its own request. It must not
+    // reach the operator's environment: the variable outranks the flag, so a
+    // flag value of "auto" cannot be allowed to act as a veto on it.
+    try pinEnvUnsetForTest();
+    defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
+
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "190000");
+    setSessionWindowRequest(100_000);
+    try testing.expectEqual(@as(?usize, 190_000), sessionWindowOverride(0));
+
+    setSessionWindowRequest(null); // `--autocompact auto` / `/autocompact auto`
+    try testing.expectEqual(@as(?usize, 190_000), sessionWindowOverride(0));
+    try testing.expectEqual(@as(?usize, null), sessionWindowRequest());
+}
+
+test "DISABLE_AUTO_COMPACT overrides an explicitly true autoCompactEnabled" {
+    // THE REGRESSION (bench-r16, disable-auto-compact-env-skips-the-automatic-compaction).
+    // The variable had no reader at all, so a settings file that set
+    // `autoCompactEnabled: true` compacted anyway.
+    try pinEnvUnsetForTest();
+    defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
+
+    try testing.expect(!autoCompactDisabledByEnv());
+    try testing.expect(sessionAutoCompactEnabled(true));
+    try testing.expect(!sessionAutoCompactEnabled(false));
+
+    try env.setOverride(ENV_DISABLE_AUTO_COMPACT, "1");
+    try testing.expect(autoCompactDisabledByEnv());
+    // Overrides the setting, rather than merely agreeing with a false one.
+    try testing.expect(!sessionAutoCompactEnabled(true));
+    try testing.expect(!sessionAutoCompactEnabled(false));
+
+    // And the threshold itself collapses to the "do not compact" zero, so a
+    // reported usage far past the window is not due.
+    const thr = sessionAutoCompactThreshold(200_000, 16_384, 100_000);
+    try testing.expectEqual(@as(usize, 0), thr);
+    try testing.expect(!reportedUsagePastThreshold(150_000, thr));
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(!latch.decide(1, 150_000, thr));
+
+    // A defined-falsy value is not "set to 1": the setting decides again.
+    try env.setOverride(ENV_DISABLE_AUTO_COMPACT, "0");
+    try testing.expect(!autoCompactDisabledByEnv());
+    try testing.expect(sessionAutoCompactEnabled(true));
+    try testing.expect(reportedUsagePastThreshold(
+        150_000,
+        sessionAutoCompactThreshold(200_000, 16_384, 100_000),
+    ));
+}
+
+test "sessionAutoCompactThreshold folds autoCompactWindow into the buffer model" {
+    try pinEnvUnsetForTest();
+    defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
 
     // zcode's defaults: a 200k window reserving 16,384 output tokens.
     // 200k - 16,384 = 183,616 effective; minus the 13k auto-compact buffer.
