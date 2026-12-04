@@ -3367,6 +3367,31 @@ fn writeImagePartsOnly(writer: anytype, content: []const u8) !void {
 ///                              for an echoed reasoning block, and inventing
 ///                              one is how a request gets rejected.
 ///
+/// Those four are all of `wire_protocol.ContentBlock`, and `core/wire_turn.zig`
+/// is the only thing that builds the array: it puts `tool_use` on an assistant
+/// entry and `tool_result` at the head of a user entry, which is exactly the
+/// pairing rendered above. (A hand-built array that crossed those roles -- a
+/// `tool_result` on an assistant message -- would lose the block here, but the
+/// API rejects that shape anyway.)
+///
+/// What this branch does NOT read is `request.history`, and that is the right
+/// division rather than an omission -- but it is worth stating, because two
+/// separate bugs have been filed against this function for text that never
+/// reached the model and only one of them was actually here:
+///
+///   * The project instruction stack really was lost in this file (see the
+///     `history`/`instructions_region` branch of the caller, and the
+///     `CLAUDE.md` note in `bench/live/README.md`). Fixed here.
+///   * A mid-turn `.system` HISTORY turn -- the empty-response retry nudge,
+///     the read-only stall guard, a mode-switch instruction -- never reaches
+///     this function at all, because `wire_turn.Role` is `{user, assistant}`
+///     and a system turn has no place in either API's message array. Teaching
+///     this renderer to read `request.history` would have fixed one dialect
+///     and left the Anthropic path still dropping them, so the fix is in
+///     `agent_runtime`: the turn loop drains unsent `.system` turns into the
+///     round's user message (`pendingWireDirectives` / `wire_history_sent`),
+///     and they arrive here as ordinary `.text` blocks.
+///
 /// `msg_count` is the caller's running comma state, so the system message
 /// already written stays accounted for.
 fn writeWireMessagesAsOpenAi(

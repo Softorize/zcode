@@ -653,6 +653,13 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         // same reason `.aborted` is: a `--print` caller that reads exit 0 and
         // the final text would be handed raw tool-call markup as its result.
         .output_contract_violation => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The turn gave up: the empty-response retry budget was spent, or the
+        // round carried internal reasoning and no visible answer. `final_text`
+        // is the give-up advice, so reporting success handed a caller that
+        // greps `subtype`/`is_error`/exit code a run that looked like it
+        // worked while the answer slot held "The model returned no output
+        // after several attempts...".
+        .empty_model_output => .{ .subtype = .error_during_execution, .stop_reason = "error" },
     };
 }
 

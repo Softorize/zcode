@@ -32,6 +32,7 @@ const test_helpers = @import("test_helpers.zig");
 const cost_mod = @import("cost.zig");
 const budget_control_mod = @import("budget_control.zig");
 const sdk_headless = @import("../sdk/headless.zig");
+const mock_provider = @import("../providers/mock.zig");
 
 const testing = std.testing;
 
@@ -1614,4 +1615,172 @@ test "hooks-permissions-03: InstructionsLoaded fires once for a ZCODE.md discove
     const second_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(16 * 1024));
     defer alloc.free(second_data);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, second_data, "ZCODE.md"));
+}
+
+// --- bench-r15: empty-round recovery ----------------------------------------
+//
+// A turn whose model round came back empty is recoverable: the loop re-asks,
+// with a nudge that tells the model what the empty response violated. Observed
+// live, it recovered nothing -- zcode sent the SAME 68406-byte body five times,
+// burned four extra round trips, and then printed a give-up message while
+// reporting `subtype:"success"`, `is_error:false`, exit 0.
+//
+// Two defects, both pinned below. The nudge was appended as a `.system`
+// HISTORY turn, and a real agent round renders `wire_messages`, not
+// `request.history` -- the packet's `[HISTORY]` block sits above the static
+// boundary, so `roundDelta` cuts it too. So the retry was structurally
+// incapable of changing the request it was retrying. And the give-up that
+// followed left the turn on the success arm.
+
+test "bench-r15 empty-round-recovery: the retry nudge reaches the WIRE, not just the history" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One scripted response with no assistant text and no tool calls: every
+    // round comes back empty, so the retry budget is spent in full.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // More than one request: the loop did retry.
+    try testing.expect(mock_provider.requestCountForTest() > 1);
+    // And the LAST request carried the nudge. This is the assertion the bug
+    // failed: the nudge was in the history the whole time, and a history
+    // assertion therefore passed while the wire body never changed.
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expect(std.mem.indexOf(u8, wire, "Your previous response was empty") != null);
+    // Carried under the directive header, so the model does not read it as the
+    // conversation evidence the packet's own guide tells it to discount.
+    try testing.expect(std.mem.indexOf(u8, wire, agent_runtime.AgentRuntime.WIRE_DIRECTIVE_HEADER) != null);
+}
+
+test "bench-r15 empty-round-recovery: an exhausted retry budget is a failure, not a success" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // The answer slot holds the give-up advice...
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "returned no output after several attempts") != null);
+    // ...so the run must not claim success. Before this, the same turn exited
+    // 0 with `subtype:"success"` and that text where the answer belonged.
+    try testing.expectEqual(agent_runtime.TerminalReason.empty_model_output, result.terminal_reason);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+}
+
+test "bench-r15 empty-round-recovery: a round that recovers still completes" {
+    // The discriminating half. An empty first round followed by a real answer
+    // is a SUCCESS -- the retry is a recovery mechanism, and turning every
+    // empty round into a failed run would be the opposite error.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}","{\"assistant\":\"RECOVERED_ANSWER\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "RECOVERED_ANSWER") != null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(!sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+}
+
+test "bench-r15 empty-round-recovery: a reasoning-only round is reported, not retried" {
+    // With the bare `reasoning` spelling read (providers/extractors.zig), a
+    // round that streamed internal reasoning and no visible answer takes the
+    // accurate diagnostic branch instead of the empty-retry cascade -- one
+    // request, not five -- and still does not report success.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+    // The mock reports this as the round's `reasoning_text`, which is what the
+    // extractor now recovers from a `delta.reasoning` stream.
+    const thinking_z = try alloc.dupeSentinel(u8, "Now use Grep to find rule_417 in rules.py.", 0);
+    defer alloc.free(thinking_z);
+    _ = setenv("ZCODE_MOCK_THINKING", thinking_z, 1);
+    defer _ = unsetenv("ZCODE_MOCK_THINKING");
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "internal reasoning but no visible answer") != null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "returned no output after several attempts") == null);
+    try testing.expectEqual(@as(usize, 1), mock_provider.requestCountForTest());
+    try testing.expectEqual(agent_runtime.TerminalReason.empty_model_output, result.terminal_reason);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
 }
