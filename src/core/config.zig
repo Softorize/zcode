@@ -473,14 +473,18 @@ pub const Config = struct {
     ///
     /// One of "low"/"medium"/"high"/"xhigh"/"max", or "" when unset. A "max"
     /// value "sets no cap", so it is stored as written and read as no cap by
-    /// `effort_level.parseCap` -- the distinction matters because an explicit
-    /// `maxEffortLevel = "max"` is how a model is EXEMPTED from a cap set in a
-    /// lower-precedence file, which is not the same statement as saying
-    /// nothing. Default "".
+    /// `effort_level.parseCap` -- stored rather than dropped because saying
+    /// "max" is a statement ("this scope asks for no cap") and saying nothing
+    /// is not. It is NOT a way to lift a cap another scope set: "when several
+    /// scopes set a cap, the lowest applies", so every write to this field
+    /// goes through `config_parse.mergeEffortCap`, which keeps the lowest and
+    /// lets "max" through only while no real cap is in force. Default "".
     ///
-    /// This is a cap, not a level: it never raises anything, and it is applied
+    /// This is a cap, not a level: it never raises anything. It is applied
     /// after the whole precedence chain has picked a winner rather than inside
-    /// it. See `core/effort_level.zig`.
+    /// it -- and, for a session that picked no level at all, per request where
+    /// the effort parameter is written rather than to the session level. See
+    /// `core/effort_level.zig`.
     max_effort_level: []u8,
 
     // ── wp4-cli-flags: CLI-flag-carrier fields ──────────────────────────

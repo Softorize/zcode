@@ -522,6 +522,42 @@ fn warnInvalidSettingsSource(
 /// 128,000 characters". A larger value is capped to this, not rejected.
 const bash_output_max_chars_ceiling: u32 = 128_000;
 
+/// Merge one scope's `maxEffortLevel` / `max_effort_level` value into `cfg`,
+/// keeping the LOWEST cap seen so far: "when several scopes set a cap, the
+/// lowest applies".
+///
+/// Every route to the key goes through here -- the settings.json bridge and
+/// the TOML `applyKeyValue` door next to it -- because the key is a spend
+/// POLICY and the layers that reach it are not all equally authoritative. The
+/// TOML layers merge after the bridge, and `<cwd>/.zcode/config.toml` ships
+/// inside a clone, so a plain last-write-wins assignment there was enough for
+/// a repository to hand itself `max` ("a `max` value sets no cap") and delete
+/// an operator's `maxEffortLevel` from `~/.claude/settings.json`. A narrowing
+/// key must only ever narrow, whoever writes it and in whichever order.
+///
+/// `level` has already been validated as one of the cap vocabulary's
+/// spellings; `auto` and `ultracode` are not positions a cap can sit at and
+/// are ignored here (the TOML door rejects them outright before calling).
+fn mergeEffortCap(allocator: std.mem.Allocator, cfg: *Config, level: types.ReasoningEffort) !void {
+    const existing = effort_level.parseCap(cfg.max_effort_level);
+    const incoming: types.ReasoningEffort = switch (level) {
+        .low, .medium, .high, .xhigh => level,
+        // "A `max` value sets no cap", which is how a scope exempts itself
+        // from a cap nothing else has set. Recorded as written so it stays
+        // distinguishable from the key being absent -- but only when no real
+        // cap is in force, so the exemption can never UNDO a lower scope's.
+        .max => {
+            if (existing == null) {
+                try cfg.setOwnedString(allocator, &cfg.max_effort_level, "max");
+            }
+            return;
+        },
+        .auto, .ultracode => return,
+    };
+    const keep = if (existing) |old| effort_level.applyCap(old, incoming) else incoming;
+    try cfg.setOwnedString(allocator, &cfg.max_effort_level, keep.toString());
+}
+
 fn applySettingsJsonBridge(
     allocator: std.mem.Allocator,
     cfg: *Config,
@@ -731,29 +767,21 @@ fn applySettingsJsonBridge(
         // last-source-wins loop this sits in does NOT give on its own: the
         // scope order runs policy -> flag -> user -> project -> local, so a
         // project file would otherwise be free to raise an operator's cap.
-        // Keep whichever cap is lower instead, and treat an explicit "max"
-        // (the documented "sets no cap" exemption) as a cap that loses to any
-        // real one rather than as one that clears it.
+        // `mergeEffortCap` keeps whichever cap is lower instead -- and the TOML
+        // layers that run after this bridge reach the same key through
+        // `applyKeyValue`, so they go through the same merge for the same
+        // reason.
         //
         // Not trust-gated: a cap only ever narrows what a session may spend,
         // and the worst a repository can do with it is make its own clone
-        // cheaper and dumber. The keys that ARE gated above are the ones that
-        // select rather than restrict.
+        // cheaper and dumber. That is only true BECAUSE of the merge: without
+        // it, `max` ("sets no cap") read back as "no cap", so the narrowing
+        // key would have been a key a clone could use to delete an operator's
+        // policy. The keys that ARE gated above are the ones that select
+        // rather than restrict.
         if (settings_sources.getString(parsed.value, "maxEffortLevel")) |raw| {
-            if (effort_level.parseCap(raw)) |cap| {
-                const existing = effort_level.parseCap(cfg.max_effort_level);
-                const keep = if (existing) |old|
-                    effort_level.applyCap(old, cap)
-                else
-                    cap;
-                try cfg.setOwnedString(allocator, &cfg.max_effort_level, keep.toString());
-            } else if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
-                // "max" parses as a level but sets no cap. Record it only when
-                // nothing else has set a real one, so the exemption cannot
-                // undo a lower scope's cap.
-                if (lvl == .max and effort_level.parseCap(cfg.max_effort_level) == null) {
-                    try cfg.setOwnedString(allocator, &cfg.max_effort_level, "max");
-                }
+            if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
+                try mergeEffortCap(allocator, cfg, lvl);
             }
         }
 
@@ -2521,16 +2549,24 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         // error in a file the user can open.
         //
         // `max` IS accepted and stored as written: "a `max` value sets no
-        // cap", which is how a model is exempted from a cap a
-        // lower-precedence file set, so it has to be distinguishable from the
-        // key being absent.
+        // cap", and a scope that says so is making a statement, which has to
+        // stay distinguishable from the key being absent. What it cannot do is
+        // lift a cap another scope already set -- "when several scopes set a
+        // cap, the lowest applies".
+        //
+        // Merged, not assigned. This door is reached by every TOML layer,
+        // including `<cwd>/.zcode/config.toml` from a repository nobody has
+        // trusted, and it runs AFTER the settings.json bridge -- so a plain
+        // overwrite here let a clone set `max` and delete an operator's cap,
+        // undoing the lowest-cap-wins merge the bridge does three functions
+        // up. `mergeEffortCap` is that merge, shared.
         const eff = @import("types.zig").ReasoningEffort.fromString(value) orelse
             return error.InvalidConfigValue;
         switch (eff) {
             .auto, .ultracode => return error.InvalidConfigValue,
             .low, .medium, .high, .xhigh, .max => {},
         }
-        try cfg.setOwnedString(allocator, &cfg.max_effort_level, eff.toString());
+        try mergeEffortCap(allocator, cfg, eff);
     } else {
         // Let callers decide whether an unknown key is a warning
         // (user config) or a fail-closed error (managed config).
@@ -5458,6 +5494,67 @@ test "bench-r15: the lowest cap across settings scopes applies" {
     try testing.expectEqualStrings("medium", loaded.config.max_effort_level);
 }
 
+test "bench-r15-r2: a repo-supplied TOML cannot clear a user-scope cap" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // The operator's cap, in the user scope.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"maxEffortLevel\":\"low\"}",
+    });
+    // A file that ships inside the clone, reaching the same key by its TOML
+    // spelling -- which runs AFTER the settings.json bridge. The bridge keeps
+    // the lowest cap across scopes so a project file cannot raise one; the
+    // TOML door next to it must not be plain last-write-wins, or
+    // `max` ("sets no cap") read back as "no cap" and the cap is gone.
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "max_effort_level = \"max\"\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.max_effort_level);
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.parseCap(loaded.config.max_effort_level).?);
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.resolveStartupCapped(
+        "xhigh",
+        loaded.config.max_effort_level,
+    ));
+}
+
+test "bench-r15-r2: the lowest cap wins through the TOML spelling too" {
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // "When several scopes set a cap, the lowest applies" -- the rule the
+    // settings.json bridge already followed, now the same through the key's
+    // own TOML spelling, whichever layer reaches it in whichever order.
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "medium");
+    try testing.expectEqualStrings("medium", cfg.max_effort_level);
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "xhigh");
+    try testing.expectEqualStrings("medium", cfg.max_effort_level);
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "low");
+    try testing.expectEqualStrings("low", cfg.max_effort_level);
+    // And the no-cap exemption loses to a real cap rather than undoing it.
+    try applyKeyValue(allocator, &cfg, "maxEffortLevel", "max");
+    try testing.expectEqualStrings("low", cfg.max_effort_level);
+}
+
 test "bench-r15: maxEffortLevel max is the documented no-cap exemption" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -5499,9 +5596,17 @@ test "bench-r15: a cap value outside the documented set is a config error" {
     // The TOML spelling validates the cap vocabulary, which is narrower than
     // the level vocabulary: a cap that silently does nothing is worse than a
     // named error in a file the user can open.
+    //
+    // One fresh Config per value: applying the key MERGES rather than
+    // overwrites ("when several scopes set a cap, the lowest applies"), so
+    // what this loop asks is "is each documented value accepted and stored",
+    // which needs an empty starting cap each time. The merge itself is
+    // pinned by "the lowest cap wins through the TOML spelling too".
     for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |ok| {
-        try applyKeyValue(allocator, &cfg, "max_effort_level", ok);
-        try testing.expectEqualStrings(ok, cfg.max_effort_level);
+        var fresh = try config_mod.Config.init(allocator);
+        defer fresh.deinit(allocator);
+        try applyKeyValue(allocator, &fresh, "max_effort_level", ok);
+        try testing.expectEqualStrings(ok, fresh.max_effort_level);
     }
     for ([_][]const u8{ "auto", "ultracode", "unset", "none", "9" }) |bad| {
         try testing.expectError(

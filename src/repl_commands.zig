@@ -6675,6 +6675,20 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             "\nmaxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.\n",
             .{cap.toString()},
         );
+        // `auto` under a cap is the one state where the reported level and the
+        // level on the wire differ: "`Effort level: auto (currently <level>)`:
+        // a level is still sent. If a `maxEffortLevel` setting below `max`
+        // applies to the active model, Claude Code sends its own default for
+        // the model, lowered to that cap." Saying so here is the difference
+        // between a user believing nothing is sent and knowing what is.
+        if (current == .auto) {
+            if (effort_level_mod.resolveWireEffort(.auto, cap, runtime.active_model)) |sent| {
+                try out.writer().print(
+                    "At auto a level is still sent: {s} ({s}'s own default, lowered to the cap).\n",
+                    .{ sent.toString(), runtime.active_model },
+                );
+            }
+        }
     }
     try out.writer().writeAll("\nUsage: /effort <");
     for (levels, 0..) |level, idx| {
@@ -6745,6 +6759,11 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     // before persistence so the cap is also what gets written back: saving a
     // level the session is not allowed to run at would reinstate it the moment
     // the cap was lifted, which is not what the user chose.
+    //
+    // `auto` is the one choice a cap leaves alone (see `applyCap`), and it has
+    // to be: `/effort auto` is "clear your saved level", so a cap that lowered
+    // it would answer "clear my override" by making the cap the user's new
+    // permanent level -- the one thing the picker keeps offering `auto` for.
     const applied = effort_level_mod.applyCap(parsed, runtime.effort_cap);
     const capped = applied != parsed;
 
@@ -10959,6 +10978,52 @@ test "bench-r15: a capped session runs /effort at the cap and stops offering mor
         try testing.expect(std.mem.indexOf(u8, out.?, "xhigh") == null);
         try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel caps this session at medium") != null);
     }
+}
+
+test "bench-r15-r2: /effort auto in a capped session still clears the saved level" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    runtime.effort_cap = .medium;
+
+    // Save a level first, so "clear it" has something to clear.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort low");
+        try testing.expect(out != null);
+        allocator.free(out.?);
+    }
+
+    // "`/effort auto` to clear your saved level for the active model". A cap
+    // must not turn that into an explicit, PERSISTED level equal to the cap:
+    // auto is not a position on the dial for the cap to lower, it is the
+    // "send no level" choice, and it is the one choice a capped session has
+    // to be able to make -- it is why the picker keeps offering it.
+    const out = try replCommandCallback(runtime, allocator, "/effort auto");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "(this session only)") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "Set effort level to auto") != null);
+    // Not "medium runs at medium", and not a cap note at all: nothing was
+    // lowered.
+    try testing.expect(std.mem.indexOf(u8, out.?, "runs at") == null);
+    try testing.expectEqual(types.ReasoningEffort.auto, runtime.reasoning_effort);
+
+    const opts = @import("cli/args.zig").CliOptions{};
+    var loaded = try config_parse.load(allocator, h.cwd, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
 }
 
 test "bench-r15: an uncapped /effort picker offers every documented level" {

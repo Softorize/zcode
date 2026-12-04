@@ -117,16 +117,26 @@ pub fn parseCap(raw: []const u8) ?ReasoningEffort {
 /// So the cap is applied AFTER the precedence chain has picked a winner, not
 /// as another contender inside it -- every one of those sources loses to it.
 ///
-/// `.auto` under a cap resolves to the cap rather than staying `.auto`:
-/// `.auto` means "say nothing and let the model's default stand", and that
-/// default can be above the cap, which is exactly the case the documentation
-/// covers with "Claude Code sends its own default for the model, lowered to
-/// that cap". `parseCap` has already turned the no-cap spellings into null, so
-/// an unconfigured session still sends nothing.
+/// `.auto` is NOT lowered to the cap here, because it is not a position on the
+/// dial that could be above one: it is the "send no level" choice. A cap that
+/// rewrote it into an explicit level would take that choice away -- and the
+/// two places it would be taken away are the two that matter most. `/effort
+/// auto` is documented as "clear your saved level for the active model", so a
+/// capped session would save the cap as its new permanent level by asking to
+/// clear one; and the effort band budgets 0 for `.auto` but 2048 for `.low`,
+/// so a cap alone would switch extended thinking ON for every session that
+/// had none, raising what a turn costs through the key whose only job is to
+/// lower it.
+///
+/// A capped `auto` session does still put a level on the wire -- "if a
+/// `maxEffortLevel` setting below `max` applies to the active model, Claude
+/// Code sends its own default for the model, lowered to that cap", while
+/// `/effort status` keeps reporting `auto`. That substitution belongs to the
+/// request, not to the session level, and lives in `resolveWireEffort`.
 pub fn applyCap(level: ReasoningEffort, cap: ?ReasoningEffort) ReasoningEffort {
     const ceiling = cap orelse return level;
     const ceiling_rank = ceiling.rank() orelse return level;
-    const level_rank = level.rank() orelse return ceiling;
+    const level_rank = level.rank() orelse return level;
     return if (level_rank <= ceiling_rank) level else ceiling;
 }
 
@@ -155,6 +165,22 @@ pub const ModelLevels = enum {
     all,
 };
 
+/// Lower-case `model` and fold dots to dashes into `buf`, so the several
+/// spellings of one version (`claude-opus-4.6`, `claude-opus-4-6`, a dated id,
+/// a `[1m]` session modifier, a gateway prefix) all match one needle. Shared
+/// by every per-model table below.
+fn normalizedId(model: []const u8, buf: *[128]u8) []const u8 {
+    const take = @min(model.len, buf.len);
+    for (model[0..take], 0..) |c, i| {
+        buf[i] = if (c == '.') '-' else std.ascii.toLower(c);
+    }
+    return buf[0..take];
+}
+
+fn has(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
 /// Classify `model` against the documented per-model level table. Matching is
 /// on the version segment rather than on a full id, because the same version
 /// arrives spelled several ways (`claude-opus-5`, a dated
@@ -163,17 +189,7 @@ pub const ModelLevels = enum {
 /// `claude-opus-4.6` spelling classifies with `claude-opus-4-6`.
 pub fn modelLevels(model: []const u8) ModelLevels {
     var buf: [128]u8 = undefined;
-    const take = @min(model.len, buf.len);
-    for (model[0..take], 0..) |c, i| {
-        buf[i] = if (c == '.') '-' else std.ascii.toLower(c);
-    }
-    const id = buf[0..take];
-
-    const has = struct {
-        fn f(haystack: []const u8, needle: []const u8) bool {
-            return std.mem.indexOf(u8, haystack, needle) != null;
-        }
-    }.f;
+    const id = normalizedId(model, &buf);
 
     // "Fable models | low, medium, high, xhigh, max"
     if (has(id, "fable")) return .all;
@@ -206,6 +222,64 @@ pub fn clampToModel(level: ReasoningEffort, model: []const u8) ?ReasoningEffort 
     };
 }
 
+/// The level `model` runs at when nothing in the session asked for one, or
+/// null when the model has no effort levels at all.
+///
+/// "The model's default effort: Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5
+/// default to `medium`, and Opus 4.7 defaults to `xhigh`. Other models in the
+/// effort levels table default to `high`."
+///
+/// This is only consulted when a cap has to lower that default (see
+/// `resolveWireEffort`). zcode never SENDS the default otherwise: an
+/// unconfigured session carries no effort parameter, and "when Claude Code
+/// sends no effort level to a supported model, the API's default applies
+/// instead of Claude Code's".
+pub fn modelDefaultEffort(model: []const u8) ?ReasoningEffort {
+    if (modelLevels(model) == .none) return null;
+    var buf: [128]u8 = undefined;
+    const id = normalizedId(model, &buf);
+
+    // The point releases that default to `medium`. Matched before the bare
+    // major families below, which default to `high`.
+    if (has(id, "fable-5-2") or has(id, "opus-5-5") or
+        has(id, "sonnet-5-5") or has(id, "haiku-5-5")) return .medium;
+    // "Opus 4.7 defaults to `xhigh`."
+    if (has(id, "opus-4-7")) return .xhigh;
+    return .high;
+}
+
+/// The value this request's `output_config.effort` carries, or null when the
+/// request carries no effort parameter at all.
+///
+/// The whole of what a cap does on the wire, in one place, because "Claude
+/// Code applies the cap itself before each request, so it holds on every
+/// provider". Three rules compose here:
+///
+///   1. A model with no effort levels carries no parameter, whatever the
+///      session asked for ("models not listed here do not support effort").
+///   2. A level the session chose goes out capped, then clamped to what the
+///      model has: "naming a higher level with `--effort` or `/effort` runs at
+///      the cap instead", and "`xhigh` runs as `high` on Opus 4.6".
+///   3. `.auto` normally sends nothing -- but under a cap it sends "its own
+///      default for the model, lowered to that cap", which is the one way a
+///      cap can bind "the model's own default". The session level stays
+///      `.auto` throughout (see `applyCap`), so the thinking band, which
+///      budgets from the session level, is untouched: a cap never turns
+///      extended thinking on.
+pub fn resolveWireEffort(
+    level: ReasoningEffort,
+    cap: ?ReasoningEffort,
+    model: []const u8,
+) ?ReasoningEffort {
+    if (modelLevels(model) == .none) return null;
+    if (level == .auto) {
+        const ceiling = cap orelse return null;
+        const model_default = modelDefaultEffort(model) orelse return null;
+        return clampToModel(applyCap(model_default, ceiling), model);
+    }
+    return clampToModel(applyCap(level, cap), model);
+}
+
 /// Resolve the effort level that should actually be applied, following the full
 /// precedence chain env override -> persisted setting -> default. Mirrors
 /// resolveAppliedEffort. `persisted` is the level loaded from config (`.auto`
@@ -231,6 +305,11 @@ pub fn resolveStartup(persisted_str: []const u8) ReasoningEffort {
 /// (env var, persisted setting, and the `--effort` flag, which main.zig has
 /// already written into `cfg.reasoning_effort` by the time this runs), so it
 /// has to be the last word rather than one more contender.
+///
+/// What it does NOT do is invent a level for a session that chose none: an
+/// `auto` session stays `auto` whatever the cap (see `applyCap`), and the
+/// level such a session puts on the wire is resolved per request by
+/// `resolveWireEffort`, which is also the only thing that reads the cap again.
 ///
 /// `cap_str` is `cfg.max_effort_level` -- `""` when nothing set one.
 pub fn resolveStartupCapped(persisted_str: []const u8, cap_str: []const u8) ReasoningEffort {
@@ -406,11 +485,79 @@ test "applyCap: no cap leaves every level alone" {
     }
 }
 
-test "applyCap: auto under a cap sends the cap, not nothing" {
-    // "Claude Code sends its own default for the model, lowered to that cap."
-    try testing.expectEqual(ReasoningEffort.low, applyCap(.auto, .low));
-    // ... and with no cap configured, auto still means "say nothing".
-    try testing.expectEqual(ReasoningEffort.auto, applyCap(.auto, parseCap("max")));
+test "applyCap: auto stays auto under any cap" {
+    // bench-r15-r2: a cap must not rewrite the "send no level" choice into an
+    // explicit one. `/effort auto` is "clear your saved level", and the
+    // thinking band budgets 0 for `.auto` against 2048 for `.low`, so the one
+    // rewrite would both persist a level the user asked to drop and turn
+    // extended thinking on for a session that had none. What a capped `auto`
+    // session puts on the WIRE is `resolveWireEffort`'s job.
+    for ([_]?ReasoningEffort{ null, .low, .medium, .high, .xhigh, parseCap("max") }) |cap| {
+        try testing.expectEqual(ReasoningEffort.auto, applyCap(.auto, cap));
+    }
+}
+
+test "bench-r15-r2: a capped session's startup level keeps the user's auto" {
+    defer env.clearOverrides();
+    try testing.expectEqual(ReasoningEffort.auto, resolveStartupCapped("", "low"));
+    try testing.expectEqual(ReasoningEffort.auto, resolveStartupCapped("auto", "low"));
+    // The env's explicit "send nothing" is not a level for the cap to raise
+    // either.
+    try env.setOverride(ENV_VAR, "unset");
+    try testing.expectEqual(ReasoningEffort.auto, resolveStartupCapped("high", "low"));
+}
+
+test "modelDefaultEffort: the documented per-model defaults" {
+    // "Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 default to `medium`".
+    for ([_][]const u8{
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5-20260601",
+        "claude-haiku-5-5",
+        "anthropic/claude-opus-5-5[1m]",
+    }) |id| {
+        try testing.expectEqual(ReasoningEffort.medium, modelDefaultEffort(id).?);
+    }
+    // "Opus 4.7 defaults to `xhigh`."
+    try testing.expectEqual(ReasoningEffort.xhigh, modelDefaultEffort("claude-opus-4-7").?);
+    // "Other models in the effort levels table default to `high`."
+    for ([_][]const u8{
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4.6",
+        "claude-opus-4-8",
+        "claude-fable-5-1",
+    }) |id| {
+        try testing.expectEqual(ReasoningEffort.high, modelDefaultEffort(id).?);
+    }
+    // A model with no levels has no default to lower.
+    try testing.expect(modelDefaultEffort("claude-3-7-sonnet") == null);
+    try testing.expect(modelDefaultEffort("") == null);
+}
+
+test "resolveWireEffort: auto sends nothing until a cap has a default to lower" {
+    // "Unset, so no cap applies": the uncapped default path carries no
+    // parameter, exactly as it did before the key existed.
+    try testing.expect(resolveWireEffort(.auto, null, "claude-opus-5") == null);
+    try testing.expect(resolveWireEffort(.auto, parseCap("max"), "claude-opus-5") == null);
+    // "Claude Code sends its own default for the model, lowered to that cap":
+    // opus-5 defaults to high, so a low cap sends low...
+    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.auto, .low, "claude-opus-5").?);
+    // ... and a cap the default already sits under sends that default.
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.auto, .xhigh, "claude-opus-5").?);
+    // opus-5-5 defaults to medium, so the same xhigh cap sends medium there.
+    try testing.expectEqual(ReasoningEffort.medium, resolveWireEffort(.auto, .xhigh, "claude-opus-5-5").?);
+    // "Models not listed here do not support effort" -- cap or no cap.
+    try testing.expect(resolveWireEffort(.auto, .low, "claude-3-opus") == null);
+}
+
+test "resolveWireEffort: an explicit level is capped, then clamped to the model" {
+    try testing.expectEqual(ReasoningEffort.low, resolveWireEffort(.max, .low, "claude-opus-5").?);
+    try testing.expectEqual(ReasoningEffort.xhigh, resolveWireEffort(.xhigh, null, "claude-opus-5").?);
+    // "`xhigh` runs as `high` on Opus 4.6", after the cap has had its say.
+    try testing.expectEqual(ReasoningEffort.high, resolveWireEffort(.max, .xhigh, "claude-opus-4-6").?);
+    try testing.expect(resolveWireEffort(.max, .low, "claude-3-opus") == null);
 }
 
 test "resolveStartupCapped: the cap outranks the env var and the persisted level" {

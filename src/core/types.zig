@@ -560,6 +560,17 @@ pub const ModelRequest = struct {
     /// provider-specific request payload -- OpenAI o-series uses
     /// `reasoning_effort`, Anthropic uses extended_thinking budget bands.
     reasoning_effort: ReasoningEffort = .auto,
+    /// The `maxEffortLevel` cap in force for this session, or null for no cap.
+    ///
+    /// It travels beside the level instead of being folded INTO it because
+    /// the two are read by different knobs: "Claude Code applies the cap
+    /// itself before each request", so the cap binds the effort parameter the
+    /// request carries -- but `.auto` means "send no level", and lowering a
+    /// level nobody asked for would turn a cap into an opt-IN to extended
+    /// thinking (the band budgets 0 for `.auto` and 2048 for `.low`). So the
+    /// session level stays what the user chose and the provider resolves the
+    /// two together; see `core/effort_level.zig`'s `resolveWireEffort`.
+    effort_cap: ?ReasoningEffort = null,
     /// Structured conversation history. Providers that support native
     /// multi-turn messages (OpenAI, Anthropic, Gemini) can use this to
     /// build proper role-alternating message arrays instead of relying

@@ -3773,6 +3773,12 @@ pub const AgentRuntime = struct {
                     .cache_hints = effective_cache_hints,
                     .tool_schemas = if (allow_tools) tool_schemas else &.{},
                     .reasoning_effort = self.reasoning_effort,
+                    // "Claude Code applies the cap itself before each
+                    // request": the cap travels with the level rather than
+                    // being folded into it, because a session that chose no
+                    // level still has to send one under a cap while staying
+                    // `auto` everywhere else. See `ModelRequest.effort_cap`.
+                    .effort_cap = self.effort_cap,
                     .history = self.history.view(),
                     .response_schema = self.pending_response_schema,
                     .session_id = self.session_id,
@@ -8194,6 +8200,7 @@ pub const AgentRuntime = struct {
             .temperature = 0.2,
             .history = view,
             .reasoning_effort = self.reasoning_effort,
+            .effort_cap = self.effort_cap,
             .session_id = self.session_id,
         });
         defer self.allocator.free(response.raw);
