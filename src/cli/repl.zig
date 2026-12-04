@@ -4121,6 +4121,10 @@ const VimNormalEcho = struct {
 
 fn vimNormalEcho(before: []const u8, before_cursor: usize, after: []const u8, after_cursor: usize) ?VimNormalEcho {
     const inserted = extractInsertedText(before, before_cursor, after, after_cursor) orelse return null;
+    // Nothing was echoed, so there is no keystroke to dispatch and nothing to
+    // put back: a chord that resolved to `.none` without touching the buffer
+    // belongs to the generic handling below, not to NORMAL mode.
+    if (inserted.len == 0) return null;
     if (inserted.len != 1) return .{ .key = null };
     return .{ .key = inserted[0] };
 }
@@ -11696,6 +11700,8 @@ test "vimNormalEcho swallows a multi-byte echo rather than dispatching a key" {
 }
 
 test "vimNormalEcho reports nothing when the buffer did not grow at the cursor" {
+    // Unchanged: a chord that resolved to `.none` without touching the
+    // buffer is not a keystroke NORMAL mode has to act on.
     try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 3, "abc", 3));
     try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 3, "ab", 2));
     // Grew, but not at the cursor: not an echo of a keystroke.
