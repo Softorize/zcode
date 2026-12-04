@@ -144,14 +144,46 @@ pub const system_section: []const u8 =
     " - Users may configure 'hooks', shell commands that execute in response to events like tool calls, in settings. Treat feedback from hooks, including <user-prompt-submit-hook>, as coming from the user. If you get blocked by a hook, determine if you can adjust your actions in response to the blocked message. If not, ask the user to check their hooks configuration.\n" ++
     " - The system will automatically compress prior messages in your conversation as it approaches context limits. This means your conversation with the user is not limited by the context window.\n";
 
-pub const doing_tasks_section: []const u8 =
+/// The one bullet of `# Doing tasks` that names a clarification channel, in
+/// its two spellings.
+///
+/// bench-r16: the guidance (diagnose before switching tactics, do not abandon
+/// a viable approach after one failure, do not escalate at the first sign of
+/// friction) is right in both shapes. What differs is where a genuinely stuck
+/// turn goes. Interactively there is a human to ask, and `AskUserQuestion` is
+/// how. In a `-p` run there is not -- the same request's own autonomy
+/// paragraph says "The user is not watching in real time and cannot answer
+/// questions mid-task" -- so naming the tool there both contradicted that
+/// paragraph and pinned a 1.9 KB schema into every round
+/// (`tool_schemas.canFireInSession`). The headless spelling says to report the
+/// blocker instead, which is what a headless turn can actually do.
+const stuck_bullet_interactive: []const u8 =
+    " - If an approach fails, diagnose why before switching tactics -- read the error, check your assumptions, try a focused fix. Don't retry the identical action blindly, but don't abandon a viable approach after a single failure either. Escalate to the user with AskUserQuestion only when you're genuinely stuck after investigation, not as a first response to friction.\n";
+
+const stuck_bullet_headless: []const u8 =
+    " - If an approach fails, diagnose why before switching tactics -- read the error, check your assumptions, try a focused fix. Don't retry the identical action blindly, but don't abandon a viable approach after a single failure either. Report the blocker and stop only when you're genuinely stuck after investigation, not as a first response to friction.\n";
+
+/// `# Doing tasks`, with the clarification bullet matching the session shape.
+/// `interactive` false is the `-p` / SDK one-shot shape.
+pub fn doingTasksSection(interactive: bool) []const u8 {
+    return if (interactive) doing_tasks_section_interactive else doing_tasks_section_headless;
+}
+
+pub const doing_tasks_section_interactive: []const u8 =
+    doing_tasks_head ++ stuck_bullet_interactive ++ doing_tasks_tail;
+
+pub const doing_tasks_section_headless: []const u8 =
+    doing_tasks_head ++ stuck_bullet_headless ++ doing_tasks_tail;
+
+const doing_tasks_head: []const u8 =
     "\n# Doing tasks\n" ++
     " - The user will primarily request you to perform software engineering tasks. These may include solving bugs, adding new functionality, refactoring code, explaining code, and more. When given an unclear or generic instruction, consider it in the context of these software engineering tasks and the current working directory. For example, if the user asks you to change \"methodName\" to snake case, do not reply with just \"method_name\", instead find the method in the code and modify the code.\n" ++
     " - You are highly capable and often allow users to complete ambitious tasks that would otherwise be too complex or take too long. You should defer to user judgement about whether a task is too large to attempt.\n" ++
     " - In general, do not propose changes to code you haven't read. If a user asks about or wants you to modify a file, read it first. Understand existing code before suggesting modifications.\n" ++
     " - Do not create files unless they're absolutely necessary for achieving your goal. Generally prefer editing an existing file to creating a new one, as this prevents file bloat and builds on existing work more effectively.\n" ++
-    " - Avoid giving time estimates or predictions for how long tasks will take, whether for your own work or for users planning projects. Focus on what needs to be done, not how long it might take.\n" ++
-    " - If an approach fails, diagnose why before switching tactics -- read the error, check your assumptions, try a focused fix. Don't retry the identical action blindly, but don't abandon a viable approach after a single failure either. Escalate to the user with AskUserQuestion only when you're genuinely stuck after investigation, not as a first response to friction.\n" ++
+    " - Avoid giving time estimates or predictions for how long tasks will take, whether for your own work or for users planning projects. Focus on what needs to be done, not how long it might take.\n";
+
+const doing_tasks_tail: []const u8 =
     " - Be careful not to introduce security vulnerabilities such as command injection, XSS, SQL injection, and other OWASP top 10 vulnerabilities. If you notice that you wrote insecure code, immediately fix it. Prioritize writing safe, secure, and correct code.\n" ++
     " - Don't add features, refactor code, or make \"improvements\" beyond what was asked. A bug fix doesn't need surrounding code cleaned up. A simple feature doesn't need extra configurability. Don't add docstrings, comments, or type annotations to code you didn't change. Only add comments where the logic isn't self-evident.\n" ++
     " - Don't add error handling, fallbacks, or validation for scenarios that can't happen. Trust internal code and framework guarantees. Only validate at system boundaries (user input, external APIs). Don't use feature flags or backwards-compatibility shims when you can just change the code.\n" ++
@@ -328,12 +360,27 @@ pub const writing_for_user_section: []const u8 =
 /// prompt-cache fingerprint hashes them (`prompt_helpers.hashStablePrefix`),
 /// so the key varies in lockstep and a restored session never reads a
 /// withdrawn session's cached prefix.
+/// bench-r16: `interactive` is the same bit `tool_schemas.SessionShape` carries,
+/// and it changes the produced bytes for the same reason the two above do -- so
+/// it is hashed into the prefix fingerprint alongside them and a `-p` run never
+/// reads a REPL's cached prefix, or the reverse. Defaults to true, the shape
+/// this function described before the flag existed.
 pub fn renderStaticPrefix(
     allocator: std.mem.Allocator,
     keep_coding: bool,
     search: tool_schemas.SearchToolSet,
 ) ![]u8 {
+    return renderStaticPrefixForShape(allocator, keep_coding, search, true);
+}
+
+pub fn renderStaticPrefixForShape(
+    allocator: std.mem.Allocator,
+    keep_coding: bool,
+    search: tool_schemas.SearchToolSet,
+    interactive: bool,
+) ![]u8 {
     const using_tools = usingYourToolsSection(search);
+    const doing_tasks_section = doingTasksSection(interactive);
     // Coordinator mode swaps the engineering persona for the orchestrator
     // persona (remote-server-01). Gated on CLAUDE_CODE_COORDINATOR_MODE so the
     // common single-session path is unchanged. We keep the shared sections

@@ -1085,26 +1085,134 @@ const ShellResultContract = struct {
     cancelled: bool,
 };
 
+/// Write the `[shell_result]` contract line, carrying only the fields that say
+/// something.
+///
+/// bench-r16: the six always-true fields are the verdict -- `schema_version`,
+/// the two sandbox fields, `exit_code`, `termination` and
+/// `return_code_interpretation` -- and `statusFromOutput` below reads exactly
+/// three of them. The other seven are a flag at its default on almost every
+/// result, and they cost 176 of the line's 331 bytes:
+/// `no_output_expected:false`, `output_truncated:false`, `truncated_lines:0`,
+/// `image_output:false`, `image_media_type:""`, `timed_out:false`,
+/// `cancelled:false`, plus a `max_output_bytes` cap that only means anything
+/// once something was actually dropped by it.
+///
+/// That line rides every shell result, and a shell result is then re-rendered
+/// into `[WORKING_CONTEXT]`'s `recent_tool_outcomes` and re-sent on every
+/// later round of the turn, so the constant part is paid O(rounds) times.
+/// Omitting a field at its default is not a contract change: absence already
+/// means the default to every reader, which `statusFromOutput`'s own
+/// partial-object tests pin (`"$ false\n[shell_result] {"termination":...}"`
+/// carries three keys and parses), and a field that is NOT at its default is
+/// still always written.
 fn appendShellResultContract(out: *std_io.StringBuilder, result: ShellResultContract) !void {
-    try out.writer().print(
-        "[shell_result] {f}\n",
-        .{std.json.fmt(.{
-            .schema_version = @as(u8, 1),
-            .sandbox_profile = result.sandbox_profile,
-            .sandbox_status = result.sandbox_status,
-            .exit_code = result.exit_code,
-            .termination = result.termination,
-            .return_code_interpretation = result.return_code_interpretation,
-            .no_output_expected = result.no_output_expected,
-            .output_truncated = result.output_truncated,
-            .max_output_bytes = result.max_output_bytes,
-            .truncated_lines = result.truncated_lines,
-            .image_output = result.image_output,
-            .image_media_type = result.image_media_type,
-            .timed_out = result.timed_out,
-            .cancelled = result.cancelled,
-        }, .{})},
+    const w = out.writer();
+    try w.print("[shell_result] {{\"schema_version\":1,\"sandbox_profile\":{f},\"sandbox_status\":{f}", .{
+        std.json.fmt(result.sandbox_profile, .{}),
+        std.json.fmt(result.sandbox_status, .{}),
+    });
+    if (result.exit_code) |code| {
+        try w.print(",\"exit_code\":{d}", .{code});
+    } else {
+        try w.writeAll(",\"exit_code\":null");
+    }
+    try w.print(",\"termination\":{f},\"return_code_interpretation\":{f}", .{
+        std.json.fmt(result.termination, .{}),
+        std.json.fmt(result.return_code_interpretation, .{}),
+    });
+    if (result.no_output_expected) try w.writeAll(",\"no_output_expected\":true");
+    if (result.output_truncated) {
+        // The cap is what the truncation happened AT, so it is only evidence
+        // while there is a truncation to explain.
+        try w.print(",\"output_truncated\":true,\"max_output_bytes\":{d}", .{result.max_output_bytes});
+    }
+    if (result.truncated_lines > 0) try w.print(",\"truncated_lines\":{d}", .{result.truncated_lines});
+    if (result.image_output) try w.writeAll(",\"image_output\":true");
+    if (result.image_media_type.len > 0) {
+        try w.print(",\"image_media_type\":{f}", .{std.json.fmt(result.image_media_type, .{})});
+    }
+    if (result.timed_out) try w.writeAll(",\"timed_out\":true");
+    if (result.cancelled) try w.writeAll(",\"cancelled\":true");
+    try w.writeAll("}\n");
+}
+
+test "bench-r16: the shell_result line carries the verdict and omits defaulted flags" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try appendShellResultContract(&out, .{
+        .sandbox_profile = "workspace-write",
+        .sandbox_status = "enforced",
+        .exit_code = 0,
+        .termination = "exited",
+        .return_code_interpretation = "success",
+        .no_output_expected = false,
+        .output_truncated = false,
+        .max_output_bytes = 30000,
+        .timed_out = false,
+        .cancelled = false,
+    });
+    const line = out.items();
+
+    // The verdict every reader needs survives in full.
+    try testing.expectEqualStrings(
+        "[shell_result] {\"schema_version\":1,\"sandbox_profile\":\"workspace-write\"," ++
+            "\"sandbox_status\":\"enforced\",\"exit_code\":0,\"termination\":\"exited\"," ++
+            "\"return_code_interpretation\":\"success\"}\n",
+        line,
     );
+    // And the defaulted seven are gone, including the cap nothing hit.
+    for ([_][]const u8{
+        "no_output_expected", "output_truncated", "max_output_bytes",
+        "truncated_lines",    "image_output",     "image_media_type",
+        "timed_out",          "cancelled",
+    }) |absent| {
+        try testing.expect(std.mem.indexOf(u8, line, absent) == null);
+    }
+    // Still machine-readable, and still says what it said before.
+    const read = statusFromOutput(testing.allocator, line);
+    try testing.expectEqual(@as(?i32, 0), read.exit_code);
+    try testing.expect(!read.failed);
+}
+
+test "bench-r16: a shell_result field that is NOT at its default is still written" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try appendShellResultContract(&out, .{
+        .sandbox_profile = "workspace-write",
+        .sandbox_status = "enforced",
+        .exit_code = null,
+        .termination = "timeout",
+        .return_code_interpretation = "error",
+        .no_output_expected = true,
+        .output_truncated = true,
+        .max_output_bytes = 10000,
+        .truncated_lines = 42,
+        .image_output = true,
+        .image_media_type = "image/png",
+        .timed_out = true,
+        .cancelled = true,
+    });
+    const line = out.items();
+    for ([_][]const u8{
+        "\"exit_code\":null",
+        "\"no_output_expected\":true",
+        "\"output_truncated\":true",
+        "\"max_output_bytes\":10000",
+        "\"truncated_lines\":42",
+        "\"image_output\":true",
+        "\"image_media_type\":\"image/png\"",
+        "\"timed_out\":true",
+        "\"cancelled\":true",
+    }) |present| {
+        try testing.expect(std.mem.indexOf(u8, line, present) != null);
+    }
+    // Parses as one JSON object, so the hand-rolled commas are balanced.
+    const marker = "[shell_result] ";
+    const body = std.mem.trimEnd(u8, line[std.mem.indexOf(u8, line, marker).? + marker.len ..], "\n");
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value == .object);
 }
 
 /// What a finished shell-tool result says about the run, read back out of the

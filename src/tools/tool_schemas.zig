@@ -328,7 +328,7 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // aside that used to follow are the same guidance from the other
         // direction and cost ~1.1 KB per request to restate; the rule below
         // ("implementation planning only, never research") carries them.
-        .description = "Present your finished plan for the user's approval and leave plan mode.\n\n- Only for planning the implementation steps of work that writes code. For research -- gathering information, searching, reading files, understanding a codebase -- do not call this at all; just answer.\n- Calling it IS the request for approval, so never ask separately whether the plan is okay or whether to proceed.\n- Settle open questions about requirements or approach (AskUserQuestion) BEFORE calling it: the plan you pass should be complete and unambiguous.",
+        .description = "Present your finished plan for the user's approval and leave plan mode.\n\n- Only for planning the implementation steps of work that writes code. For research -- gathering information, searching, reading files, understanding a codebase -- do not call this at all; just answer.\n- Calling it IS the request for approval, so never ask separately whether the plan is okay or whether to proceed.\n- Settle open questions about requirements or approach BEFORE calling it: the plan you pass should be complete and unambiguous. Ask with AskUserQuestion when this request carries it; otherwise state the assumption in the plan, because nothing in that session can answer mid-task.",
         .json_schema = "{\"type\":\"object\",\"properties\":{}}",
         .usage_hint = "Use only after drafting the final plan for a code-writing task. Do NOT use for research or investigation tasks. The runtime keeps the session in planning flow until the user approves execution.",
     },
@@ -348,6 +348,16 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // `filterReadOnlySchemas` picks the read-only set a planning turn
         // advertises, so the turn whose own prompt says "ask ONE concrete
         // question via AskUserQuestion" advertised no way to ask one.
+        //
+        // bench-r16: all of that still holds for an INTERACTIVE session, and
+        // it is why the demotion is conditional rather than flat. A `-p` run
+        // is the case r8 did not separate out: there the schema advertises a
+        // channel nothing can answer, beside an autonomy paragraph in the
+        // same request that says the user "cannot answer questions mid-task".
+        // Every surface listed above is now rendered per shape -- each one
+        // asks the request whether it carries this tool -- so the two halves
+        // move together and `canFireInSession` can defer it in that shape
+        // without reopening any of the holes above.
         //
         // It is paid for the other way instead, as the budget ratchet
         // intends: ~2.5 KB -> ~1.7 KB. What went is restatement -- a
@@ -711,10 +721,14 @@ pub fn builtinSchemas() []const types.ToolSchema {
 /// MultiEdit's job one hunk at a time, and `Bash` covers the whole git family
 /// (which is also what `SHELL`'s own "# Git" section steers to).
 ///
-/// Two mode-control tools deliberately STAY, and both for the same reason:
-/// prompt text zcode sends on every turn tells the model to call them by
-/// name, so deferring them turns the advisory into a contradiction and buys a
-/// ToolSearch hop on the path the model is already stuck on.
+/// Two mode-control tools deliberately STAY in an interactive session, and
+/// both for the same reason: prompt text zcode sends on every turn tells the
+/// model to call them by name, so deferring them turns the advisory into a
+/// contradiction and buys a ToolSearch hop on the path the model is already
+/// stuck on. bench-r16: "in an interactive session" is the whole of it --
+/// both are in `canFireInSession`'s reachability gate, and the prompt text
+/// that names them is rendered per shape, so neither contradiction can arise
+/// in a shape that defers them.
 /// `ExitPlanMode` is also what planning mode gates its approval overlay on,
 /// and `AskUserQuestion` is the only clarification channel there is -- see
 /// its schema entry above for the plan-mode hole that demoting it opened, and
@@ -944,12 +958,15 @@ pub const DisclosedToolSet = struct {
 /// The defaults describe an interactive session, so a caller that does not
 /// know the shape gets exactly the set this file advertised before.
 ///
-/// `AskUserQuestion` is NOT here even though a `--print` run cannot ask
-/// anybody anything: the static system prefix zcode sends on every turn names
-/// it three times, and `prompt_helpers.zig`'s "a prompt zcode always sends
-/// may not tell the model to call a deferred tool" invariant forbids moving
-/// one half without the other. Trimming that prompt text is the other half,
-/// and it is not this seam.
+/// bench-r16: `AskUserQuestion` is the fifth, and it was the one blocked on
+/// the other half. The r11 note here read "the static system prefix zcode
+/// sends on every turn names it three times ... Trimming that prompt text is
+/// the other half, and it is not this seam." It is this seam now: the static
+/// prefix renders per shape (`system_prompt.renderStaticPrefixForShape`) and
+/// every prompt surface that named the tool asks the request whether it
+/// carries it, so the invariant in `prompt_helpers.zig` holds with both halves
+/// moved. Measured on a live capture: 1,877 B of the 19,378 B `tools` array
+/// plus ~460 B of packet text, on every round of a `-p` turn.
 pub const SessionShape = struct {
     /// A human is at the other end and the process outlives this turn (the
     /// REPL). False for `-p` / `--print` and the SDK's one-shot query, where
@@ -1005,6 +1022,15 @@ fn canFireInSession(name: []const u8, shape: SessionShape) bool {
     if (std.mem.eql(u8, name, "ReportFindings")) return shape.review_mode;
     if (std.mem.eql(u8, name, "ScheduleWakeup")) return false;
     if (std.mem.eql(u8, name, "ListAgents")) return false;
+    // bench-r16: the fifth, and the one the r11 note above said was blocked
+    // on "trimming that prompt text". In a `-p` run nobody can answer, and
+    // the headless autonomy paragraph the same request carries says so in as
+    // many words ("The user is not watching in real time and cannot answer
+    // questions mid-task"). So the schema was 1.9 KB per round advertising a
+    // channel that cannot carry anything, beside a paragraph telling the
+    // model not to use it. The four prompt surfaces that named it are now
+    // gated on the same `interactive` bit, which is what unblocks this.
+    if (std.mem.eql(u8, name, "AskUserQuestion")) return false;
     return true;
 }
 
@@ -2383,7 +2409,10 @@ test "mcp: the resource tools are deferred until a server declares resources" {
 /// zcode sends on every turn names it as the way to clarify, and plan mode
 /// cannot promote a deferred tool back (`collectSchemas` drops them before
 /// `filterReadOnlySchemas` runs), so deferring it left the turn that asks for
-/// a question with nothing to ask it with.
+/// a question with nothing to ask it with. bench-r16: the floor is the
+/// INTERACTIVE floor -- `isAlwaysLoadedToolName` answers for the default
+/// shape -- and a `-p` run defers it, with the prompt text that names it
+/// gone from the same request.
 const BENCH_R8_FLOOR = [_][]const u8{
     "Bash",       "Read",       "Write",        "Edit",
     "Skill",      "Agent",      "ToolSearch",   "TaskCreate",
@@ -2577,18 +2606,32 @@ test "bench-r11: a one-shot run does not advertise a tool it cannot reach" {
 
     // An interactive session keeps the whole observed set -- the gate only
     // ever subtracts, and only from a shape that cannot use the tool.
-    for ([_][]const u8{ "ExitPlanMode", "ReportFindings", "ScheduleWakeup", "ListAgents" }) |name| {
+    for ([_][]const u8{
+        "ExitPlanMode",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "ListAgents",
+        // bench-r16: the fifth gated name. It belongs in THIS loop and not in
+        // the floor loop below, which is where it used to sit.
+        "AskUserQuestion",
+    }) |name| {
         try testing.expect(isAlwaysLoadedToolNameFor(name, .{}));
         try testing.expect(isAlwaysLoadedToolNameFor(name, .{ .interactive = true }));
     }
 
     const one_shot = SessionShape{ .interactive = false };
     // No user to approve a plan, nothing to report a review under, no second
-    // invocation to wake, no peer to list.
+    // invocation to wake, no peer to list -- and nobody to answer a question.
     try testing.expect(!isAlwaysLoadedToolNameFor("ExitPlanMode", one_shot));
     try testing.expect(!isAlwaysLoadedToolNameFor("ReportFindings", one_shot));
     try testing.expect(!isAlwaysLoadedToolNameFor("ScheduleWakeup", one_shot));
     try testing.expect(!isAlwaysLoadedToolNameFor("ListAgents", one_shot));
+    try testing.expect(!isAlwaysLoadedToolNameFor("AskUserQuestion", one_shot));
+    // bench-r16: and unlike the plan/review pair, no arm brings it back --
+    // a headless PLAN run still cannot be asked anything, so `plan_mode`
+    // must not smuggle it in alongside `ExitPlanMode`.
+    try testing.expect(!isAlwaysLoadedToolNameFor("AskUserQuestion", .{ .interactive = false, .plan_mode = true }));
+    try testing.expect(!isAlwaysLoadedToolNameFor("AskUserQuestion", .{ .interactive = false, .review_mode = true }));
 
     // ...but the two with a reachable arm come straight back when it is on.
     try testing.expect(isAlwaysLoadedToolNameFor("ExitPlanMode", .{ .interactive = false, .plan_mode = true }));
@@ -2597,7 +2640,7 @@ test "bench-r11: a one-shot run does not advertise a tool it cannot reach" {
     try testing.expect(!isAlwaysLoadedToolNameFor("ReportFindings", .{ .interactive = false, .plan_mode = true }));
 
     // The floor is untouched: nothing a session needs to do work is gated.
-    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "ToolSearch", "Agent", "Skill", "AskUserQuestion" }) |name| {
+    for ([_][]const u8{ "Bash", "Read", "Write", "Edit", "ToolSearch", "Agent", "Skill" }) |name| {
         try testing.expect(isAlwaysLoadedToolNameFor(name, one_shot));
     }
     // ...and a one-shot run with the search tools restored keeps them, so
