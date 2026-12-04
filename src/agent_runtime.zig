@@ -6829,6 +6829,37 @@ pub const AgentRuntime = struct {
         }
     }
 
+    /// bench-r15: the "would be spawned with zero tools" refusal for one
+    /// requested `subagent_type`, or null when the spawn is admissible.
+    /// Caller owns the result.
+    ///
+    /// An unknown type returns null rather than a refusal: "agent not found"
+    /// is a different error and belongs to the activation path, which
+    /// reports it with the name the model asked for. Only a spec that EXISTS
+    /// and declares a `tools:` list nothing resolves can be refused here.
+    fn zeroToolsSpawnRefusal(self: *AgentRuntime, requested: []const u8) !?[]u8 {
+        var spec = (agents_mod.findByName(self.allocator, self.cwd, requested) catch return null) orelse
+            return null;
+        defer spec.deinit(self.allocator);
+        // The same `mcp_tool_bridge_enabled` gate the turn loop puts in
+        // front of `collectToolSet`: with the bridge off there are no
+        // `mcp__*` tools in this session, and an entry naming one has indeed
+        // matched nothing.
+        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+        const body = (try agent_tools.zeroToolsRefusal(
+            self.allocator,
+            &spec,
+            mcp_for_tools,
+            self.browser,
+        )) orelse return null;
+        defer self.allocator.free(body);
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "{s}\n{s}",
+            .{ tool_error_mod.marker, body },
+        );
+    }
+
     /// How `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` applies to one spawn.
     ///
     /// "The limit applies only to subagents Claude spawns with the Agent
@@ -6937,6 +6968,24 @@ pub const AgentRuntime = struct {
             if (parse_helpers.eqlIgnoreCase(requested, "fork")) {
                 return spawnForkAgent(self, config, &slot_handed_off);
             }
+            // bench-r15: "Every entry in the subagent's `tools` list failed
+            // to match a usable tool, so Claude Code refused to launch the
+            // subagent: with no tools, it couldn't act." It sits here, with
+            // the other two spawn-admission gates (depth, concurrency) and
+            // ahead of the background/foreground branch, because the whole
+            // point of the refusal is that no child is created and no round
+            // is burned on an agent that cannot act -- a subagent launched
+            // with an empty tool set "could return an empty or confusing
+            // result".
+            //
+            // Below the `fork` intercept, since a fork is a spawn MODE with
+            // no spec of its own, and after the deny gate, so a denied type
+            // keeps reporting the deny. Carries `tool_error.marker` for the
+            // same reason the depth refusal does: it reaches the model as a
+            // `tool_result` with `is_error: true` for this exact `tool_use`.
+            // See `agent_tools.admitAgentTools` for what the gate reads and,
+            // just as load-bearing, what it must not.
+            if (try self.zeroToolsSpawnRefusal(requested)) |msg| return msg;
         }
 
         // Background mode: spawn a thread that runs the child agent

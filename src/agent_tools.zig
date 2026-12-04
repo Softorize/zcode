@@ -1194,6 +1194,215 @@ pub fn filterToolNames(
     return out.toOwnedSlice();
 }
 
+/// bench-r15: the admission half of an agent spec's `tools:` list, as opposed
+/// to `ToolVisibility`/`filterAgentSchemas`, which are the FILTER half.
+///
+/// "Every entry in the subagent's `tools` list failed to match a usable tool,
+/// so Claude Code refused to launch the subagent: with no tools, it couldn't
+/// act" (errors, "Agent would be spawned with zero tools"). Without this a
+/// typo -- the documented example is `Grpe` for `Grep` -- matched nothing,
+/// the filter removed every schema, and the subagent was launched with an
+/// empty tool set and came back with "an empty or confusing result", which is
+/// precisely what the refusal exists to stop.
+///
+/// The gate is "DECLARED a non-empty list AND nothing in it resolved", never
+/// "ended up with no tools", because the documented boundary is explicit in
+/// both directions: "Omitting the `tools` field never triggers this refusal.
+/// If you leave the `tools` list empty, or `disallowedTools` removes every
+/// entry in it, Claude Code also skips the refusal and launches the subagent
+/// without tools." So this reads `agent.tools` and nothing else -- not
+/// `disallowed_tools`, not `--disallowedTools`, not a `permissions.deny`
+/// entry, not `--restricted`. Every one of those can empty the effective set
+/// of a list that resolved perfectly well, and none of them may turn into a
+/// refusal to launch.
+///
+/// It is deliberately the CONSERVATIVE side of `agents.allowsTool`: an entry
+/// is matched here as a name glob (`permission_rules.globMatch`), so
+/// `mcp__github__*` with that server connected counts as resolved, while
+/// `allowsTool` still compares entries by exact name. The two can therefore
+/// disagree in one direction only -- a glob entry that resolves here but
+/// filters nothing through -- which lands on "launch with no tools", the
+/// pre-existing behaviour and the same arm the documented empty-list boundary
+/// chooses. The reverse, refusing something `allowsTool` would have passed,
+/// is the direction that must not happen, and cannot.
+pub const AgentToolsAdmission = struct {
+    /// Entries that named no tool at all: the documented "Unrecognized"
+    /// group ("the entry matches no tool name, usually a typo such as `Grpe`
+    /// for `Grep`"). Borrowed from the spec.
+    unrecognized: []const []const u8,
+    /// Pattern entries that are well formed but matched nothing in this
+    /// session: the documented "Matched no tools in this session" group
+    /// (`mcp__github__*` with no GitHub MCP server connected). Borrowed from
+    /// the spec.
+    unmatched: []const []const u8,
+
+    /// Must this spawn be refused? True only when the spec declared a
+    /// non-empty `tools:` list and not one entry in it resolved.
+    pub fn refuses(self: AgentToolsAdmission) bool {
+        return self.unrecognized.len + self.unmatched.len > 0;
+    }
+};
+
+/// Does one `tools:` entry have to be checked against the session's dynamic
+/// tool set, rather than against the static builtin list alone? Only an MCP
+/// name or a wildcard can, which is what keeps the common case (a list of
+/// plain builtin names) from paying for a tool collection per spawn.
+fn agentToolEntryNeedsSessionLookup(entry: []const u8) bool {
+    if (std.mem.indexOfAny(u8, entry, "*?") != null) return true;
+    return entry.len >= 5 and std.ascii.eqlIgnoreCase(entry[0..5], "mcp__");
+}
+
+/// The tool NAME one `tools:`/`disallowedTools:` entry is about, with any
+/// call-shape specifier dropped.
+///
+/// `disallowedTools` is documented as "Same format as `tools`", and an entry
+/// there with a specifier "such as `Bash(git push *)`, still removes the
+/// whole tool" -- so a specifier in either list names its tool, and
+/// `tools: Bash(git log:*)` must resolve to `Bash` rather than be reported as
+/// a misspelling of nothing.
+fn agentToolEntryName(entry: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ')') {
+        if (std.mem.indexOfScalar(u8, trimmed, '(')) |open| {
+            if (open > 0) return std.mem.trim(u8, trimmed[0..open], " \t");
+        }
+    }
+    return trimmed;
+}
+
+fn agentToolEntryMatchesAny(entry: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| {
+        if (permission_rules_mod.globMatchCase(entry, candidate, true)) return true;
+    }
+    return false;
+}
+
+/// Classify an agent spec's `tools:` list against the tools this session can
+/// actually serve. See `AgentToolsAdmission` for what the verdict means and
+/// what it deliberately ignores.
+///
+/// `mcp`/`browser` are the session's dynamic tool sources, consulted only
+/// when an entry needs them (see `agentToolEntryNeedsSessionLookup`), and a
+/// null pair simply means this session has none. The returned slices borrow
+/// from `agent`, so they live exactly as long as it does; the scratch list
+/// each one is built in belongs to `arena`.
+pub fn admitAgentTools(
+    arena: std.mem.Allocator,
+    agent: *const agents_mod.AgentSpec,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+) !AgentToolsAdmission {
+    const none: AgentToolsAdmission = .{ .unrecognized = &.{}, .unmatched = &.{} };
+    // The field was omitted, or the list is empty: never a refusal.
+    if (agent.tools.len == 0) return none;
+    // `*`/`all` is "every tool", which resolves by definition.
+    if (agents_mod.allowsAllTools(agent)) return none;
+
+    // The STATIC builtin list, not this round's advertised set: a tool whose
+    // schema is deferred behind `ToolSearch`, or one the session shape leaves
+    // out of the default set (`Glob`/`Grep`), is still a real tool name that
+    // dispatch accepts, so measuring an entry against the advertised set
+    // would refuse `tools: Grep` outright.
+    const builtins = tool_registry.builtinSchemas();
+
+    var unresolved = std.array_list.Managed([]const u8).init(arena);
+    var needs_session = false;
+    for (agent.tools) |raw_entry| {
+        const entry = agentToolEntryName(raw_entry);
+        if (entry.len == 0) continue;
+        var resolved = false;
+        for (builtins) |schema| {
+            if (permission_rules_mod.globMatchCase(entry, schema.name, true)) {
+                resolved = true;
+                break;
+            }
+        }
+        if (resolved) return none;
+        if (agentToolEntryNeedsSessionLookup(entry)) needs_session = true;
+        try unresolved.append(entry);
+    }
+    // Every entry was blank -- an empty list by another spelling, so the
+    // documented empty-list boundary applies rather than the refusal.
+    if (unresolved.items.len == 0) return none;
+
+    var session_names: []const []const u8 = &.{};
+    if (needs_session) {
+        const schemas = tool_registry.collectSchemasWithOptions(arena, mcp, browser, .{
+            // Every MCP tool advertised, so a name is never missed just
+            // because this session would have deferred its schema.
+            .mode = .upfront,
+        }) catch &[_]types.ToolSchema{};
+        const names = try arena.alloc([]const u8, schemas.len);
+        for (schemas, 0..) |schema, idx| names[idx] = schema.name;
+        session_names = names;
+    }
+
+    var unrecognized = std.array_list.Managed([]const u8).init(arena);
+    var unmatched = std.array_list.Managed([]const u8).init(arena);
+    for (unresolved.items) |entry| {
+        if (agentToolEntryNeedsSessionLookup(entry)) {
+            if (agentToolEntryMatchesAny(entry, session_names)) return none;
+            try unmatched.append(entry);
+        } else {
+            try unrecognized.append(entry);
+        }
+    }
+    return .{
+        .unrecognized = unrecognized.items,
+        .unmatched = unmatched.items,
+    };
+}
+
+/// The documented refusal text for `admitAgentTools`, or null when the spec
+/// is admissible. Caller owns the result.
+///
+/// The message groups the entries by what went wrong, as documented. zcode
+/// has no "not available to subagents" tool set -- a subagent reaches the
+/// same builtin registry the conversation does -- so that third documented
+/// group has nothing to report here and is left out rather than guessed at.
+pub fn zeroToolsRefusal(
+    allocator: std.mem.Allocator,
+    agent: *const agents_mod.AgentSpec,
+    mcp: ?*mcp_client.Client,
+    browser: ?*browser_bridge_mod.BrowserBridge,
+) !?[]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const admission = try admitAgentTools(scratch.allocator(), agent, mcp, browser);
+    if (!admission.refuses()) return null;
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    const w = out.writer();
+    try w.print(
+        "Agent '{s}' would be spawned with zero tools \u{2014} refusing. Its tools list resolved to nothing: ",
+        .{agent.name},
+    );
+    var groups: usize = 0;
+    if (admission.unrecognized.len > 0) {
+        try w.writeAll("unrecognized [");
+        for (admission.unrecognized, 0..) |entry, idx| {
+            if (idx > 0) try w.writeAll(", ");
+            try w.writeAll(entry);
+        }
+        try w.writeAll("]");
+        groups += 1;
+    }
+    if (admission.unmatched.len > 0) {
+        if (groups > 0) try w.writeAll("; ");
+        try w.writeAll("matched no tools in this session [");
+        for (admission.unmatched, 0..) |entry, idx| {
+            if (idx > 0) try w.writeAll(", ");
+            try w.writeAll(entry);
+        }
+        try w.writeAll("]");
+    }
+    try w.writeAll(
+        ". Fix the agent's tools frontmatter or pass a different subagent_type.",
+    );
+    return try out.toOwnedSlice();
+}
+
 /// mcp-ide-02: the deny-shaped half of `isToolBlockedByCliFlags` --
 /// `--disallowedTools` only. A second name for the same call (the canonical
 /// `mcp__server__tool` behind an `mcp_invoke` wrapper) must be able to be
@@ -13246,4 +13455,171 @@ test "a plain Bash call without the flag is never asked about the sandbox" {
 
     try testing.expectEqual(@as(usize, 0), approver.asked);
     try testing.expect(std.mem.indexOf(u8, trace.output, override_dropped_note) == null);
+}
+
+/// An `AgentSpec` with the given `tools:`/`disallowedTools:` lists, allocated
+/// from `testing.allocator`. Caller `deinit`s it. See the `admitAgentTools`
+/// tests below.
+fn zeroToolsTestAgent(
+    tools: []const []const u8,
+    disallowed: []const []const u8,
+) !agents_mod.AgentSpec {
+    const list = try testing.allocator.alloc([]u8, tools.len);
+    for (tools, 0..) |name, i| list[i] = try testing.allocator.dupe(u8, name);
+    const deny = try testing.allocator.alloc([]u8, disallowed.len);
+    for (disallowed, 0..) |name, i| deny[i] = try testing.allocator.dupe(u8, name);
+    return agents_mod.AgentSpec{
+        .name = try testing.allocator.dupe(u8, "bench-zerotools"),
+        .description = try testing.allocator.dupe(u8, ""),
+        .system_prompt = try testing.allocator.dupe(u8, "p"),
+        .model = try testing.allocator.dupe(u8, ""),
+        .mode = .execution,
+        .tools = list,
+        .scope = .workspace,
+        .source_path = try testing.allocator.dupe(u8, "x"),
+        .mcp_servers = &.{},
+        .disallowed_tools = deny,
+        .skills = &.{},
+        .effort = try testing.allocator.dupe(u8, ""),
+        .permission_mode = try testing.allocator.dupe(u8, ""),
+        .max_turns = null,
+        .memory = try testing.allocator.dupe(u8, ""),
+        .hooks_json = try testing.allocator.dupe(u8, ""),
+        .color = try testing.allocator.dupe(u8, ""),
+    };
+}
+
+/// The zero-tools verdict for one declared pair of lists: null when the spawn
+/// is admitted, the refusal text (caller-owned) when it is refused. No MCP
+/// client and no browser bridge, i.e. a session whose only tools are the
+/// builtins.
+fn zeroToolsVerdict(tools: []const []const u8, disallowed: []const []const u8) !?[]u8 {
+    var agent = try zeroToolsTestAgent(tools, disallowed);
+    defer agent.deinit(testing.allocator);
+    return zeroToolsRefusal(testing.allocator, &agent, null, null);
+}
+
+test "bench-r15: an agent whose tools list resolves to nothing is refused" {
+    // "Every entry in the subagent's tools list failed to match a usable
+    // tool, so Claude Code refused to launch the subagent" -- the
+    // documented example is the typo `Grpe` for `Grep`. Before this, the
+    // list simply filtered every schema away and the subagent launched with
+    // an empty tool set.
+    const msg = (try zeroToolsVerdict(&.{"Grpe"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    defer testing.allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "zero tools") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "bench-zerotools") != null);
+    // Grouped by what went wrong: a typo is "Unrecognized".
+    try testing.expect(std.mem.indexOf(u8, msg, "unrecognized [Grpe]") != null);
+}
+
+test "bench-r15: the zero-tools gate keys off the DECLARED list, not the effective one" {
+    // The documented boundary, and the whole reason the gate is written as
+    // "declared a non-empty list AND nothing in it resolved":
+    // "Omitting the tools field never triggers this refusal. If you leave
+    // the tools list empty, or disallowedTools removes every entry in it,
+    // Claude Code also skips the refusal and launches the subagent without
+    // tools."
+    {
+        // Field omitted / list empty -- the same shape either way.
+        const none = try zeroToolsVerdict(&.{}, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        // Every entry subtracted by disallowedTools: the list still
+        // RESOLVED, so this launches with no tools rather than refusing.
+        const none = try zeroToolsVerdict(&.{ "Read", "Grep" }, &.{ "Read", "Grep" });
+        try testing.expect(none == null);
+    }
+    {
+        // A list of nothing but whitespace is an empty list by another
+        // spelling, not a list of unrecognized names.
+        const none = try zeroToolsVerdict(&.{ "", "   " }, &.{});
+        try testing.expect(none == null);
+    }
+}
+
+test "bench-r15: one entry that resolves is enough to admit the spawn" {
+    // The healthy arm `agent-tools-allowlist-narrows-nested` pins, plus the
+    // mixed list: a typo next to a real tool narrows the set, it does not
+    // refuse the agent.
+    {
+        const none = try zeroToolsVerdict(&.{ "Read", "Grep" }, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        const none = try zeroToolsVerdict(&.{ "Grpe", "Grep" }, &.{});
+        try testing.expect(none == null);
+    }
+    {
+        // `*`/`all` is "every tool", which resolves by definition.
+        const star = try zeroToolsVerdict(&.{"*"}, &.{});
+        try testing.expect(star == null);
+        const all = try zeroToolsVerdict(&.{"all"}, &.{});
+        try testing.expect(all == null);
+    }
+    {
+        // Case does not distinguish a tool name here any more than it does
+        // in `agents.allowsTool`.
+        const none = try zeroToolsVerdict(&.{"read"}, &.{});
+        try testing.expect(none == null);
+    }
+}
+
+test "bench-r15: a tool the session defers or leaves out of the default set still resolves" {
+    // Measured against the STATIC builtin list, not this round's advertised
+    // set: `Grep` is out of the documented default tool set on macOS/Linux
+    // and `MultiEdit` is deferred behind ToolSearch, yet both are real tool
+    // names dispatch accepts -- so `tools: Grep` must not be read as a typo.
+    for ([_][]const u8{ "Grep", "Glob", "MultiEdit", "GitLog" }) |name| {
+        const none = try zeroToolsVerdict(&.{name}, &.{});
+        if (none) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ name, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+}
+
+test "bench-r15: an MCP pattern that matches nothing in this session is its own group" {
+    // "Matched no tools in this session: the entry is valid but no tool in
+    // the current session matches it right now, such as mcp__github__* with
+    // no GitHub MCP server connected." This session has no MCP client at
+    // all, so that is exactly the state under test.
+    const msg = (try zeroToolsVerdict(&.{"mcp__github__*"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    defer testing.allocator.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "mcp__github__*") != null);
+    // ...and it is NOT reported as a typo, which would send the user looking
+    // for a misspelling in a perfectly well-formed entry.
+    try testing.expect(std.mem.indexOf(u8, msg, "unrecognized") == null);
+}
+
+test "bench-r15: a wildcard entry over builtin names resolves" {
+    // A name glob is matched as a glob, so an entry that covers real tools
+    // is never refused -- the conservative side of `agents.allowsTool`,
+    // which compares by exact name. See `admitAgentTools`.
+    const none = try zeroToolsVerdict(&.{"Gre*"}, &.{});
+    try testing.expect(none == null);
+}
+
+test "bench-r15: an entry with a call-shape specifier resolves to its tool" {
+    // "Same format as `tools`", and an entry with a specifier "such as
+    // `Bash(git push *)`, still removes the whole tool" -- so a specifier
+    // names its tool here too, and must not read as a misspelling.
+    for ([_][]const u8{ "Bash(git log:*)", "Bash(git push *)", "WebFetch(domain:*)" }) |entry| {
+        const none = try zeroToolsVerdict(&.{entry}, &.{});
+        if (none) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ entry, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+    // A specifier on a name that is still nothing stays a refusal: the
+    // stripping resolves the NAME, it does not excuse the entry.
+    const msg = (try zeroToolsVerdict(&.{"Grpe(x:*)"}, &.{})) orelse
+        return error.TestExpectedRefusal;
+    testing.allocator.free(msg);
 }

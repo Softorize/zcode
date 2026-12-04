@@ -525,11 +525,29 @@ pub const CliOptions = struct {
     /// comma-joined.
     betas: ?[]const u8 = null,
     _owned_betas: ?[]u8 = null,
-    /// `--agents <json>`: inline custom agent definitions for this process
-    /// only (not persisted). Raw JSON text, validated as well-formed JSON
-    /// at parse time; the agent registry merge is done by whatever reads
-    /// this field.
+    /// `--agents <json|path>`: custom agent definitions for this process
+    /// only (not persisted). Always the raw JSON TEXT by the time parsing
+    /// finishes, whether it arrived inline or was read out of the file the
+    /// value named -- so everything downstream (`main.zig`'s
+    /// `ENV_CLI_AGENTS_JSON` override, and `core/agents.zig` behind it) has
+    /// one shape to read. Validated as well-formed JSON at parse time; the
+    /// agent registry merge is done by whatever reads this field.
     agents_json: ?[]const u8 = null,
+    /// The `--agents` value that still has to be read off disk, parked here
+    /// until the whole of argv has been seen.
+    ///
+    /// "With `--print`, `--agents` also accepts the path to a JSON file in
+    /// place of the inline object" (errors, "Invalid `--agents`
+    /// configuration"), and the path form is legal ONLY in a headless run --
+    /// so the decision needs `--print`, which may appear after `--agents` in
+    /// argv. Hence two phases: the parse loop classifies the value (inline
+    /// JSON is validated on the spot, exactly as before), and
+    /// `resolveAgentsFileFlag` reads and validates the file arm once the
+    /// loop is done. Borrowed from argv.
+    _agents_path: ?[]const u8 = null,
+    /// The contents of the `--agents` file, owned. `agents_json` points at
+    /// this when the value was a path. See `_agents_path`.
+    _owned_agents_json: ?[]u8 = null,
     /// `--mcp-config <configs...>` (repeatable): each entry is either a
     /// path to a JSON file or an inline JSON string. Parsed/validated at
     /// parse time (see `parseMcpConfigEntries` test); the ephemeral-server
@@ -743,6 +761,12 @@ pub const CliOptions = struct {
             self._owned_system_prompt = null;
             self.system_prompt = null;
         }
+        if (self._owned_agents_json) |owned| {
+            allocator.free(owned);
+            self._owned_agents_json = null;
+            self.agents_json = null;
+        }
+        self._agents_path = null;
         if (self._owned_mcp_config) allocator.free(self.mcp_config);
         if (self._owned_plugin_dirs) allocator.free(self.plugin_dirs);
         if (self._owned_plugin_urls) allocator.free(self.plugin_urls);
@@ -819,20 +843,130 @@ fn normalizeEffortValue(raw: []const u8) ![]const u8 {
 /// `{"reviewer": {"description": "...", "prompt": "..."}}`); does not
 /// require any particular per-agent shape since the actual merge into the
 /// agent registry is a follow-on for whichever package wires it.
-fn validateAgentsJson(raw: []const u8) !void {
+///
+/// `source` names where the text came from, so the file arm's diagnostic
+/// says which file failed rather than blaming the argv value.
+fn validateAgentsJson(raw: []const u8, source: ?[]const u8) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
-        try std_io.stderrWriter().writeAll(
-            "error: --agents: value is not valid JSON.\n  - Expected an object like '{\"reviewer\":{\"description\":\"...\",\"prompt\":\"...\"}}'.\n",
-        );
+        if (source) |path| {
+            try std_io.stderrWriter().print(
+                "error: --agents: {s} does not contain valid JSON.\n  - Expected an object like '{{\"reviewer\":{{\"description\":\"...\",\"prompt\":\"...\"}}}}'.\n",
+                .{path},
+            );
+        } else {
+            try std_io.stderrWriter().writeAll(
+                "error: --agents: value is not valid JSON.\n  - Expected an object like '{\"reviewer\":{\"description\":\"...\",\"prompt\":\"...\"}}'.\n",
+            );
+        }
         return error.UsageErrorReported;
     };
     defer parsed.deinit();
     if (parsed.value != .object) {
-        try std_io.stderrWriter().writeAll(
-            "error: --agents: value must be a JSON object mapping agent name -> definition.\n",
+        if (source) |path| {
+            try std_io.stderrWriter().print(
+                "error: --agents: {s} must hold a JSON object mapping agent name -> definition.\n",
+                .{path},
+            );
+        } else {
+            try std_io.stderrWriter().writeAll(
+                "error: --agents: value must be a JSON object mapping agent name -> definition.\n",
+            );
+        }
+        return error.UsageErrorReported;
+    }
+}
+
+/// Is this `--agents` value the inline object rather than a path?
+///
+/// A leading `{` is the discriminator, which is both what the documentation
+/// describes -- "When the value begins with `{` but doesn't parse as JSON
+/// ... invalid JSON", and "A value that doesn't begin with `{` and isn't
+/// valid JSON is read as a path" -- and the rule the two sibling flags
+/// already use: `core/settings_sources.looksLikeInlineJson` for `--settings`
+/// and `validateMcpConfigEntry` for `--mcp-config`. One discriminator across
+/// all three is the point; a second spelling here would make
+/// `--agents '{...}'` and `--settings '{...}'` disagree about what inline
+/// means.
+fn looksLikeInlineAgentsJson(value: []const u8) bool {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (trimmed[0] == '{') return true;
+    // "A value that doesn't begin with `{` and isn't valid JSON is read as a
+    // path" -- so a value that IS valid JSON without the brace stays inline,
+    // and is refused for its SHAPE ("must hold a JSON object mapping agent
+    // name -> definition") rather than reported as a missing file. Without
+    // this arm `--agents '[1,2,3]'` would blame the filesystem for a value
+    // the user plainly typed as JSON.
+    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
+        return false;
+    parsed.deinit();
+    return true;
+}
+
+/// Upper bound on an `--agents` file, matching `--mcp-config`'s. A set of
+/// agent definitions is prose and a tool list per agent; a megabyte is far
+/// past any real one and keeps a hostile path from growing the process.
+const max_agents_file_bytes = 1 * 1024 * 1024;
+
+/// Phase two of `--agents`: read the file arm, now that the whole of argv
+/// has been seen and `--print` is therefore known.
+///
+/// "With `--print`, `--agents` also accepts the path to a JSON file in place
+/// of the inline object", and the file "is checked on every launch" -- so
+/// this reads and validates on each run rather than trusting the path. The
+/// two documented refusals of the file form are both here:
+///
+///   * `--agents takes a JSON object, or a file path only with --print`
+///     when the value is read as a path in an interactive session. The
+///     documented wording ends `--print (-p)`; zcode's `-p` is `--provider`
+///     (a standing divergence, see `printUsage`), so the message names
+///     `--print` and the `run`/`exec` one-shots instead of a short form that
+///     would mean something else here, and
+///   * `--agents file not found: <path>` when nothing is there. "A value
+///     that doesn't begin with `{` and isn't valid JSON is read as a path,
+///     so inline JSON that your shell mangled can fail this way too" --
+///     which is why the message quotes the value back.
+///
+/// `headless` is passed in rather than read off `options` because the
+/// `run`/`exec` one-shots do not set `options.headless` until the positional
+/// dispatch below, and they are print-equivalent entry points (the same
+/// reasoning `wantsPipedStdin` spells out).
+fn resolveAgentsFileFlag(
+    allocator: std.mem.Allocator,
+    options: *CliOptions,
+    headless: bool,
+) !void {
+    const path = options._agents_path orelse return;
+    options._agents_path = null;
+
+    if (!headless) {
+        try std_io.stderrWriter().print(
+            "error: --agents takes a JSON object, or a file path only with --print.\n  - '{s}' was read as a file path. Pass the definitions as inline JSON, or add --print (or use `zcode run`/`zcode exec`).\n",
+            .{path},
         );
         return error.UsageErrorReported;
     }
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(max_agents_file_bytes)) catch |err| switch (err) {
+        error.FileNotFound => {
+            try std_io.stderrWriter().print(
+                "error: --agents file not found: {s}\n  - A value that does not begin with '{{' is read as a path; check the path or the shell quoting.\n",
+                .{path},
+            );
+            return error.UsageErrorReported;
+        },
+        else => {
+            try std_io.stderrWriter().print(
+                "error: --agents: cannot read '{s}' ({s}).\n",
+                .{ path, @errorName(err) },
+            );
+            return error.UsageErrorReported;
+        },
+    };
+    errdefer allocator.free(bytes);
+    try validateAgentsJson(bytes, path);
+    options._owned_agents_json = bytes;
+    options.agents_json = bytes;
 }
 
 /// cli-flags-06: validate one `--mcp-config` entry. Claude accepts either a
@@ -2023,8 +2157,21 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.betas = try appendCommaJoined(allocator, &options._owned_betas, raw);
             } else if (std.mem.eql(u8, arg, "--agents") or std.mem.startsWith(u8, arg, "--agents=")) {
                 const raw = try parseFlagValue(argv, &i, arg, "--agents");
-                try validateAgentsJson(raw);
-                options.agents_json = raw;
+                // Inline JSON is validated here, where it always was: the
+                // value is self-contained, so nothing later in argv can
+                // change the verdict. A path arm cannot be judged yet --
+                // it is legal only with `--print`, which may come after
+                // this flag -- so it is parked for `resolveAgentsFileFlag`.
+                // A repeated flag is last-wins, so each arm clears the
+                // other.
+                if (looksLikeInlineAgentsJson(raw)) {
+                    try validateAgentsJson(raw, null);
+                    options.agents_json = raw;
+                    options._agents_path = null;
+                } else {
+                    options.agents_json = null;
+                    options._agents_path = raw;
+                }
             } else if (std.mem.eql(u8, arg, "--mcp-config") or std.mem.startsWith(u8, arg, "--mcp-config=")) {
                 const raw = try parseFlagValue(argv, &i, arg, "--mcp-config");
                 try validateMcpConfigEntry(allocator, raw);
@@ -2252,6 +2399,19 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
         } else {
             try positional.append(arg);
         }
+    }
+
+    // The whole of argv has been seen, so `--print` is settled and the
+    // `--agents` path arm can finally be resolved. It goes here rather than
+    // after the positional dispatch below because that dispatch has ~30
+    // `return options` exits; the one thing it still decides that matters
+    // here is whether the head positional is a `run`/`exec` one-shot, which
+    // is print-equivalent, so that is read straight off `positional`.
+    {
+        const head: ?[]const u8 = if (positional.items.len > 0) positional.items[0] else null;
+        const one_shot = head != null and
+            (std.mem.eql(u8, head.?, "run") or std.mem.eql(u8, head.?, "exec"));
+        try resolveAgentsFileFlag(allocator, &options, options.print or options.headless or one_shot);
     }
 
     if (options.command == .session_continue) {
@@ -5821,6 +5981,128 @@ test "cli-flags-05: --agents with a JSON array (not an object) is rejected" {
     const allocator = testing.allocator;
     const argv = [_][]const u8{ "--agents", "[1,2,3]", "run", "x" };
     try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: looksLikeInlineAgentsJson separates the inline object from a path" {
+    // The brace is the discriminator, leading whitespace and all.
+    try testing.expect(looksLikeInlineAgentsJson("{\"a\":{}}"));
+    try testing.expect(looksLikeInlineAgentsJson("  \n{\"a\":{}}"));
+    // Valid JSON without the brace is still inline -- it gets the
+    // shape refusal, not a missing-file one.
+    try testing.expect(looksLikeInlineAgentsJson("[1,2,3]"));
+    // A truncated object is still inline -- the brace decides, so it earns
+    // the `invalid JSON` refusal rather than a missing-file one.
+    try testing.expect(looksLikeInlineAgentsJson("{\"a\": "));
+    // Paths. The second is the one shape the documentation calls out: a
+    // value whose quoting the shell mangled, read as a path.
+    try testing.expect(!looksLikeInlineAgentsJson("/tmp/agents.json"));
+    try testing.expect(!looksLikeInlineAgentsJson("bench-agents.json"));
+    try testing.expect(!looksLikeInlineAgentsJson("reviewer: {description: d}"));
+    try testing.expect(!looksLikeInlineAgentsJson(""));
+}
+
+test "bench-r15: --agents accepts a file path in print mode and reads its contents" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body = "{\"filed\":{\"description\":\"d\",\"prompt\":\"p\"}}";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = body });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    // The flag comes BEFORE --print on purpose: the path arm is legal only
+    // in a headless run, so a parse that judged it where the flag appears
+    // would reject this ordering.
+    const argv = [_][]const u8{ "--agents", path, "--print", "x" };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+    // Downstream sees JSON TEXT, never the path -- main.zig hands this
+    // straight to agents.ENV_CLI_AGENTS_JSON.
+    try testing.expectEqualStrings(body, opts.agents_json.?);
+    try testing.expect(opts._agents_path == null);
+}
+
+test "bench-r15: --agents reads the file on every launch rather than caching a path" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"one\":{\"prompt\":\"p\"}}" });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+    const argv = [_][]const u8{ "--print", "--agents", path, "x" };
+
+    {
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"one\":{\"prompt\":\"p\"}}", opts.agents_json.?);
+    }
+    // "a value read from a file is checked on every launch": edit the file,
+    // and the next launch sees the edit.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"two\":{\"prompt\":\"q\"}}" });
+    {
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"two\":{\"prompt\":\"q\"}}", opts.agents_json.?);
+    }
+    // ...and a file that has become invalid JSON is refused on that launch,
+    // which is the half that makes "checked on every launch" worth anything.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"two\": " });
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: --agents with a file path outside print mode is refused" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "agents.json",
+        .data = "{\"filed\":{\"prompt\":\"p\"}}",
+    });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    // "Claude Code read the value as a file path in an interactive session.
+    // Pass the definitions as inline JSON, or add -p." The file exists and
+    // parses, so only the missing `--print` can be what refuses this.
+    const argv = [_][]const u8{ "--agents", path };
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: --agents with a path that does not exist is refused, not ignored" {
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{ "--print", "--agents", "/nonexistent/bench-r15/agents.json", "x" };
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: a repeated --agents is last-wins across the inline and file arms" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body = "{\"filed\":{\"prompt\":\"from-file\"}}";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = body });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    {
+        // inline, then file: the file wins and the inline value is gone.
+        const argv = [_][]const u8{ "--print", "--agents", "{\"inline\":{\"prompt\":\"i\"}}", "--agents", path, "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings(body, opts.agents_json.?);
+    }
+    {
+        // file, then inline: the parked path must NOT be resolved afterwards
+        // and overwrite the inline value that came later.
+        const argv = [_][]const u8{ "--print", "--agents", path, "--agents", "{\"inline\":{\"prompt\":\"i\"}}", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"inline\":{\"prompt\":\"i\"}}", opts.agents_json.?);
+        try testing.expect(opts._owned_agents_json == null);
+    }
 }
 
 test "cli-flags-06: --mcp-config accepts inline JSON, repeats, and --strict-mcp-config" {
