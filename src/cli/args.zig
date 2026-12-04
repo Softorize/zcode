@@ -11,6 +11,9 @@ const clock = @import("../core/clock.zig");
 /// names the built-in default, so it has to read it from the one place that
 /// defines it instead of spelling it out. See `approval_mode_help`.
 const config_mod = @import("../core/config.zig");
+/// For `normalizeEffortValue` only: the `--effort` vocabulary is
+/// `types.ReasoningEffort`'s, so the parser spells no level list of its own.
+const types = @import("../core/types.zig");
 
 // libc setenv (Zig 0.16 has no std wrapper). Used to mirror --bare/--no-memory
 // into the env-equivalents that core/memory_gate.zig reads as its single
@@ -606,10 +609,10 @@ pub const CliOptions = struct {
     disable_slash_commands: bool = false,
     /// `--betas`/API-beta-only-for-now flags above already cover betas;
     /// `--effort <level>` sets the startup reasoning-effort level for this
-    /// run without persisting it. "xhigh" (a level zcode's ReasoningEffort
-    /// enum does not model) is accepted and degraded to "max" with a
-    /// one-time stderr note, the same documented-degradation pattern as
-    /// `--permission-mode auto`.
+    /// run without persisting it. Holds the canonical spelling of the level
+    /// the user named -- every documented option including `xhigh` and
+    /// `ultracode` is its own level, so nothing is collapsed here. A
+    /// `maxEffortLevel` cap can still lower it; see `core/effort_level.zig`.
     effort: ?[]const u8 = null,
     /// `--autocompact <auto|N[k]>`: overrides
     /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for this process via
@@ -785,30 +788,25 @@ fn appendCommaJoined(allocator: std.mem.Allocator, owned: *?[]u8, value: []const
     return owned.*.?;
 }
 
-/// True once per process: guards the `--effort xhigh` degraded-synonym note.
-var printed_xhigh_degraded_note = false;
-
-/// cli-flags-22: normalize an `--effort` value against zcode's
-/// ReasoningEffort set (auto/low/medium/high/max). "xhigh" is a level the
-/// reference supports that zcode's enum does not model; it degrades to
-/// "max" with a one-time stderr note. Anything else must already be a
-/// known level -- rejected otherwise so a typo doesn't silently no-op.
+/// cli-flags-22: normalize an `--effort` value to the canonical spelling of
+/// the level it names. The documented options are "`low`, `medium`, `high`,
+/// `xhigh`, `max`, or `ultracode`", plus zcode's own `auto` (the
+/// "no opinion" position `CLAUDE_CODE_EFFORT_LEVEL=unset` also sets).
+///
+/// `xhigh` used to degrade to `max` here with a note, because
+/// `types.ReasoningEffort` had no `xhigh` in it. Collapsing it was never
+/// harmless: `xhigh` and `max` are distinct levels on the wire and distinct
+/// prices, and the level the request carried was not the level the user named.
+/// Both levels now exist, so the value travels as written; `ultracode` travels
+/// as written too and resolves to `xhigh` effort where the wire is built (see
+/// `ReasoningEffort.wireName`).
+///
+/// An unknown value is rejected rather than ignored, so a typo doesn't
+/// silently leave the session at whatever was configured before.
 fn normalizeEffortValue(raw: []const u8) ![]const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "xhigh")) {
-        if (!printed_xhigh_degraded_note) {
-            printed_xhigh_degraded_note = true;
-            std_io.stderrWriter().writeAll(
-                "note: --effort xhigh has no distinct zcode level; using max instead.\n",
-            ) catch {};
-        }
-        return "max";
-    }
-    const known = [_][]const u8{ "auto", "low", "medium", "high", "max" };
-    for (known) |k| {
-        if (std.ascii.eqlIgnoreCase(raw, k)) return raw;
-    }
+    if (types.ReasoningEffort.fromString(raw)) |level| return level.toString();
     try std_io.stderrWriter().print(
-        "error: invalid --effort '{s}'. Expected one of: low, medium, high, xhigh, max.\n",
+        "error: invalid --effort '{s}'. Expected one of: low, medium, high, xhigh, max, ultracode.\n",
         .{raw},
     );
     return error.UsageErrorReported;
@@ -3820,7 +3818,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
         \\      --chrome | --no-chrome      Override the Chrome bridge for this process only
         \\      --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
-        \\      --effort <level>            low | medium | high | xhigh (degrades to max) | max
+        \\      --effort <level>            low | medium | high | xhigh | max | ultracode
         \\      --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
         \\      --ax-screen-reader          Alias for --accessible
         \\      --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)
@@ -6196,19 +6194,22 @@ test "cli-flags-21: --fallback-model parses" {
     try testing.expectEqualStrings("haiku,sonnet", opts.fallback_model.?);
 }
 
-test "cli-flags-22: --effort accepts known levels, degrades xhigh, rejects bogus" {
+test "cli-flags-22: --effort carries every documented level through unchanged" {
     const allocator = testing.allocator;
-    {
-        const argv = [_][]const u8{ "--effort", "high", "run", "x" };
+    // The documented option list, each of which must survive as itself: a
+    // level that arrives as a different level is a different price.
+    for ([_][]const u8{ "low", "medium", "high", "xhigh", "max", "ultracode", "auto" }) |level| {
+        const argv = [_][]const u8{ "--effort", level, "run", "x" };
         var opts = try parse(allocator, argv[0..]);
         defer opts.deinit(allocator);
-        try testing.expectEqualStrings("high", opts.effort.?);
+        try testing.expectEqualStrings(level, opts.effort.?);
     }
+    // Canonicalised, not merely echoed.
     {
-        const argv = [_][]const u8{ "--effort", "xhigh", "run", "x" };
+        const argv = [_][]const u8{ "--effort", "XHIGH", "run", "x" };
         var opts = try parse(allocator, argv[0..]);
         defer opts.deinit(allocator);
-        try testing.expectEqualStrings("max", opts.effort.?);
+        try testing.expectEqualStrings("xhigh", opts.effort.?);
     }
     {
         const argv = [_][]const u8{ "--effort", "bogus", "run", "x" };

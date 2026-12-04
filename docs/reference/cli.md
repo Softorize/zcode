@@ -123,7 +123,7 @@ Flags:
       --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
       --chrome | --no-chrome      Override the Chrome bridge for this process only
       --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
-      --effort <level>            low | medium | high | xhigh (degrades to max) | max
+      --effort <level>            low | medium | high | xhigh | max | ultracode
       --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
       --ax-screen-reader          Alias for --accessible
       --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)

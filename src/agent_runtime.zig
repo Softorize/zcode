@@ -1398,6 +1398,13 @@ pub const AgentRuntime = struct {
     /// fields (OpenAI reasoning_effort, Anthropic extended_thinking
     /// budget, etc). Ported from Claude Code's /effort command.
     reasoning_effort: types.ReasoningEffort = .auto,
+    /// The `maxEffortLevel` cap in force for this session, or null when no
+    /// cap applies. Resolved from config at startup (see
+    /// `Config.max_effort_level`) and then consulted by every write to
+    /// `reasoning_effort` through `setReasoningEffort`, because the cap has to
+    /// bind the level whichever source named it -- the flag, the env var, the
+    /// persisted setting, `/effort`, or a skill's / subagent's frontmatter.
+    effort_cap: ?types.ReasoningEffort = null,
     /// Optional JSON schema applied to every subsequent model response
     /// until the user runs `/format clear`. Set via
     /// `/format json <schema-json>`. When null, providers emit no
@@ -1943,7 +1950,15 @@ pub const AgentRuntime = struct {
             // the precedence chain env CLAUDE_CODE_EFFORT_LEVEL > persisted
             // cfg.reasoning_effort > auto. env wins; an unparseable persisted
             // value falls back to auto.
-            .reasoning_effort = effort_level_mod.resolveStartup(cfg.reasoning_effort),
+            //
+            // `--effort` has already been written into `cfg.reasoning_effort`
+            // by main.zig when this runs, so capping the RESULT here is what
+            // makes `maxEffortLevel` outrank the flag as well as the env var.
+            .reasoning_effort = effort_level_mod.resolveStartupCapped(
+                cfg.reasoning_effort,
+                cfg.max_effort_level,
+            ),
+            .effort_cap = effort_level_mod.parseCap(cfg.max_effort_level),
             .pending_response_schema = null,
             .background_threads = std.array_list.Managed(BackgroundThread).init(allocator),
             .prompt_sections_registry = prompt_sections.Registry.init(allocator),
@@ -2213,7 +2228,7 @@ pub const AgentRuntime = struct {
         // `Client.setAgentMcpConfig`. `permissionMode` is still unwired.
         if (self.active_agent) |spec| {
             if (spec.effort.len > 0) {
-                if (types.ReasoningEffort.fromString(spec.effort)) |eff| self.reasoning_effort = eff;
+                if (types.ReasoningEffort.fromString(spec.effort)) |eff| _ = self.setReasoningEffort(eff);
             }
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
             self.registerAgentHooks(&spec);
@@ -3992,6 +4007,12 @@ pub const AgentRuntime = struct {
                     .cache_hints = effective_cache_hints,
                     .tool_schemas = if (allow_tools) tool_schemas else &.{},
                     .reasoning_effort = self.reasoning_effort,
+                    // "Claude Code applies the cap itself before each
+                    // request": the cap travels with the level rather than
+                    // being folded into it, because a session that chose no
+                    // level still has to send one under a cap while staying
+                    // `auto` everywhere else. See `ModelRequest.effort_cap`.
+                    .effort_cap = self.effort_cap,
                     .history = self.history.view(),
                     .response_schema = self.pending_response_schema,
                     .session_id = self.session_id,
@@ -6213,6 +6234,21 @@ pub const AgentRuntime = struct {
         };
     }
 
+    /// Set the session's reasoning-effort level, lowered to the
+    /// `maxEffortLevel` cap when one is in force. Every write to
+    /// `reasoning_effort` after startup goes through here: "any higher level
+    /// runs at the cap instead, including one from `/effort`, the `/model`
+    /// picker, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a skill's or
+    /// subagent's `effort` frontmatter, or the model's own default", so a cap
+    /// that only bound the startup path would be a cap one `/effort max` wide.
+    ///
+    /// Returns the level that actually took effect, so a caller that reports
+    /// the choice back to the user reports what is running.
+    pub fn setReasoningEffort(self: *AgentRuntime, level: types.ReasoningEffort) types.ReasoningEffort {
+        self.reasoning_effort = effort_level_mod.applyCap(level, self.effort_cap);
+        return self.reasoning_effort;
+    }
+
     /// bundled-skills-03/17: replace the active skill tool-surface restriction
     /// with `spec`'s (an empty spec clears it). See `active_skill_restriction`'s
     /// doc comment for the lifetime rule. Best-effort: an allocation failure
@@ -6645,7 +6681,7 @@ pub const AgentRuntime = struct {
         // silently dropping it. Applies to the forked child runtime.
         if (spec.effort.len > 0) {
             if (types.ReasoningEffort.fromString(spec.effort)) |eff|
-                child.reasoning_effort = eff
+                _ = child.setReasoningEffort(eff)
             else
                 warnInvalidSkillEffort(spec.name, spec.effort);
         }
@@ -6746,7 +6782,7 @@ pub const AgentRuntime = struct {
     fn applyInlineSkillOverrides(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
         if (spec.effort.len > 0) {
             if (types.ReasoningEffort.fromString(spec.effort)) |eff|
-                self.reasoning_effort = eff
+                _ = self.setReasoningEffort(eff)
             else
                 warnInvalidSkillEffort(spec.name, spec.effort);
         }
@@ -8465,6 +8501,7 @@ pub const AgentRuntime = struct {
             .temperature = 0.2,
             .history = view,
             .reasoning_effort = self.reasoning_effort,
+            .effort_cap = self.effort_cap,
             .session_id = self.session_id,
         });
         defer self.allocator.free(response.raw);

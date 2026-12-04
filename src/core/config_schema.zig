@@ -77,7 +77,17 @@ const api_profiles = [_][]const u8{ "read-only", "readonly", "editor", "full" };
 const api_roles = [_][]const u8{ "none", "viewer", "auditor", "editor", "owner" };
 const ui_densities = [_][]const u8{ "full", "clean" };
 const notif_channels = [_][]const u8{ "auto", "iterm2", "iterm2_with_bell", "kitty", "ghostty", "terminal_bell", "notifications_disabled" };
-const effort_levels = [_][]const u8{ "auto", "low", "medium", "high", "max" };
+/// The levels `/effort` and `--effort` accept, which is the documented
+/// `--effort` option list plus zcode's own `auto` ("no persisted override";
+/// the spelling `CLAUDE_CODE_EFFORT_LEVEL=unset` also means). Kept in step
+/// with `types.ReasoningEffort` by the test below, so a level added to the
+/// enum cannot be rejected by the config validator.
+const effort_levels = [_][]const u8{ "auto", "low", "medium", "high", "xhigh", "max", "ultracode" };
+/// `max_effort_level` / `maxEffortLevel`: the cap's own, narrower vocabulary.
+/// Documented as "string, one of `low`, `medium`, `high`, `xhigh`, or `max`" --
+/// `max` is accepted and means "no cap", while `auto` and `ultracode` are not
+/// positions a cap can sit at. See `core/effort_level.zig`'s `parseCap`.
+const max_effort_levels = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
 /// `prompt_cache_ttl` / `promptCacheTtl`: "5m or 1h, the only values Claude
 /// Code accepts". See `core/prompt_cache_ttl.zig`.
 const prompt_cache_ttls = [_][]const u8{ "5m", "1h" };
@@ -224,6 +234,8 @@ pub const keys = [_]KeySpec{
     .{ .name = "spinner_tips_exclude_default", .kind = .boolean },
     // Reasoning effort (commands-sweep-08): persisted /effort level.
     .{ .name = "reasoning_effort", .kind = .string, .enum_values = &effort_levels },
+    // The cap that binds all of them, whichever source named the level.
+    .{ .name = "max_effort_level", .kind = .string, .enum_values = &max_effort_levels },
 };
 
 // ── settings.json value validation ─────────────────────────────────────
@@ -331,6 +343,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "hooks", .shapes = &shape_object },
     .{ .name = "includeCoAuthoredBy", .shapes = &shape_boolean },
     .{ .name = "includeGitInstructions", .shapes = &shape_boolean },
+    .{ .name = "maxEffortLevel", .shapes = &shape_string },
     .{ .name = "model", .shapes = &shape_string },
     .{ .name = "modelOverrides", .shapes = &shape_object },
     .{ .name = "outputStyle", .shapes = &shape_string },
@@ -484,6 +497,37 @@ test "config schema: every listed key is accepted by applyKeyValue" {
             return err;
         };
     }
+}
+
+test "bench-r15: effort_levels lists exactly the levels ReasoningEffort models" {
+    // The schema carried five levels while the documented `--effort` set has
+    // seven spellings, so the generated key reference called a working
+    // `reasoning_effort = "xhigh"` invalid. The enum is the vocabulary; this
+    // list only publishes it, so the two cannot be allowed to drift.
+    const ReasoningEffort = @import("types.zig").ReasoningEffort;
+    const tags = @typeInfo(ReasoningEffort).@"enum".field_names;
+    try testing.expectEqual(tags.len, effort_levels.len);
+    inline for (tags) |tag| {
+        var found = false;
+        for (effort_levels) |listed| {
+            if (std.mem.eql(u8, listed, tag)) found = true;
+        }
+        if (!found) {
+            std.debug.print("ReasoningEffort.{s} is missing from effort_levels\n", .{tag});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Every cap value is a real level, and the cap set is a strict subset:
+    // `auto` and `ultracode` are not positions a cap can sit at.
+    for (max_effort_levels) |cap| {
+        try testing.expect(ReasoningEffort.fromString(cap) != null);
+        var listed = false;
+        for (effort_levels) |level| {
+            if (std.mem.eql(u8, level, cap)) listed = true;
+        }
+        try testing.expect(listed);
+    }
+    try testing.expect(max_effort_levels.len < effort_levels.len);
 }
 
 test "bench-r14: the approval_mode schema lists exactly what the validator accepts" {

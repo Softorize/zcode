@@ -861,6 +861,43 @@ fn mcpScopedConfigEnabled(cfg: *const config_mod.Config) bool {
     return !cfg.safe_mode;
 }
 
+/// Tell the user that a `maxEffortLevel` cap lowered the level `--effort`
+/// asked for. Reporting only: the cap itself is applied where the session's
+/// effort is resolved (`core/effort_level.zig`), so a run with no cap, or one
+/// whose flag is at or below it, writes nothing at all.
+///
+/// Where it is written is documented per run shape: a plain-text `--print`
+/// run gets it on stderr, because that is the only stream a `-p` user reads
+/// prose on; every other shape (interactive, `--output-format json` or
+/// `stream-json`, a background agent) gets it in the debug log instead, since
+/// a stderr line there would either interleave with the TUI or sit beside a
+/// machine-readable stdout that a caller is parsing.
+fn reportEffortCap(
+    cfg: *const config_mod.Config,
+    requested_raw: []const u8,
+    opts: *const cli.CliOptions,
+) void {
+    const effort_level = @import("core/effort_level.zig");
+    const cap = effort_level.parseCap(cfg.max_effort_level) orelse return;
+    const requested = @import("core/types.zig").ReasoningEffort.fromString(requested_raw) orelse return;
+    const applied = effort_level.applyCap(requested, cap);
+    if (applied == requested) return;
+
+    const plain_text_print = (opts.print or opts.headless) and
+        (opts.output_format == null or std.ascii.eqlIgnoreCase(opts.output_format.?, "text"));
+    if (plain_text_print) {
+        std_io.stderrWriter().print(
+            "warning: --effort {s} is above the maxEffortLevel cap {s}; running at {s}.\n",
+            .{ requested.toString(), cap.toString(), applied.toString() },
+        ) catch {};
+        return;
+    }
+    std.log.warn(
+        "--effort {s} is above the maxEffortLevel cap {s}; running at {s}",
+        .{ requested.toString(), cap.toString(), applied.toString() },
+    );
+}
+
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
     if (opts.used_permission_mode_flag) {
         // approval_mode already carries the (possibly auto->tiered-auto
@@ -2014,8 +2051,18 @@ pub fn main(init: std.process.Init) !void {
     // fallback_model/effort_level/autocompact_threshold -- without touching
     // config.toml).
     if (opts.effort) |lvl| {
-        // Already validated/normalized ("xhigh"->"max") at parse time.
+        // Already validated and canonicalised at parse time, as the level the
+        // user actually named -- nothing is collapsed on the way in.
         try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.reasoning_effort, lvl);
+        // A `maxEffortLevel` cap outranks the flag, which the session runtime
+        // applies for us (`effort_level.resolveStartupCapped`). All that is
+        // left here is telling the user, because the flag is the one source
+        // that was typed on this command line: "If you start a plain-text
+        // `--print` run with `--effort` above the cap, a warning on stderr
+        // names the requested and applied levels. In interactive sessions,
+        // with `json` or `stream-json` output, or in background agents, that
+        // warning goes to the debug log instead."
+        reportEffortCap(&loaded_cfg.config, lvl, &opts);
     }
     if (opts.autocompact) |raw| {
         applyAutocompactOverride(raw) catch {

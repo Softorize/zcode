@@ -16,6 +16,7 @@ const extra_body = @import("../core/extra_body.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_overrides = @import("../core/model_overrides.zig");
 const prompt_cache_ttl = @import("../core/prompt_cache_ttl.zig");
+const effort_level = @import("../core/effort_level.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -699,6 +700,10 @@ fn budgetForEffort(effort: types.ReasoningEffort) u32 {
         .low => 2048,
         .medium => 8192,
         .high => 16000,
+        // Between high and max, where the level itself sits on the dial.
+        // `ultracode` asks for `xhigh` effort (the "ultracode" half is a
+        // local workflow switch, not a deeper level), so it budgets the same.
+        .xhigh, .ultracode => 24000,
         .max => 32000,
     };
 }
@@ -752,7 +757,25 @@ fn planThinking(request: types.ModelRequest) ThinkingPlan {
             wire_limits.thinkingDisabled(),
             wire_limits.alwaysThinkingSetting(),
             wire_limits.thinkingBudgetOverride(),
-            budgetForEffort(request.reasoning_effort),
+            // Budgeted from the level that actually RUNS: on a model whose
+            // levels stop short of the one asked for, "Claude Code falls back
+            // to the highest supported level at or below" it, and a budget
+            // sized for a level the request does not carry would price the
+            // turn as something it is not. A model with no effort levels at
+            // all keeps budgeting straight from the session level, which is
+            // the behaviour that predates `output_config.effort`.
+            //
+            // The cap narrows this too, so a capped turn cannot be budgeted at
+            // the level it was refused. `applyCap` -- NOT the wire level from
+            // `resolveWireEffort` -- because the two differ in exactly the
+            // case that matters: a session at `.auto` sends the model's
+            // default lowered to the cap but budgets 0, since it asked for no
+            // thinking and a cap exists to lower what a turn costs, never to
+            // switch extended thinking on for a session that had none.
+            budgetForEffort(blk: {
+                const capped = effort_level.applyCap(request.reasoning_effort, request.effort_cap);
+                break :blk effort_level.clampToModel(capped, request.model) orelse capped;
+            }),
             wire_limits.wireMaxOutputTokens(request.max_output_tokens),
         );
     return .{
@@ -866,6 +889,40 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             ",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}",
             .{budget},
         ),
+    }
+    // `output_config.effort`: the documented wire form of the session's effort
+    // level, named by the troubleshooting step that tells a user to "remove
+    // any `output_config.effort` key from `CLAUDE_CODE_EXTRA_BODY`".
+    //
+    // This is the second of the two knobs that decide what a turn costs, and
+    // it is NOT the thinking budget above. The level used to be spent entirely
+    // on `budgetForEffort` and never written down, so `--effort low` reached
+    // the provider as a 2048-token thinking budget and nothing else -- the
+    // parameter the API reads for effort was absent from every request zcode
+    // has ever sent. The two stay independent on purpose; see `planThinking`'s
+    // comment for what collapsing them into one predicate broke.
+    //
+    // Gated on the model: "the available effort levels depend on the model.
+    // Models not listed here do not support effort", so an id with no levels
+    // carries no parameter whatever the session asked for -- the same rule
+    // `modelSupportsExtendedThinking` applies to `thinking`, and for the same
+    // reason (a model that predates the feature rejects the key outright).
+    // `resolveWireEffort` also lowers a level the model lacks to "the highest
+    // supported level at or below" it, so `xhigh` goes out as `high` on an
+    // id that has no `xhigh`.
+    //
+    // It is also where the `maxEffortLevel` cap binds the wire -- "Claude
+    // Code applies the cap itself before each request" -- including the one
+    // case the session level cannot carry: a session that chose no level at
+    // all still sends "its own default for the model, lowered to that cap".
+    // Keeping that here rather than in the session level is what stops a cap
+    // from budgeting a thinking block nobody asked for; see `planThinking`.
+    if (effort_level.resolveWireEffort(request.reasoning_effort, request.effort_cap, request.model)) |eff| {
+        if (eff.wireName()) |level_name| {
+            try writer.writeAll(",\"output_config\":{\"effort\":");
+            try writer.print("{f}", .{std.json.fmt(level_name, .{})});
+            try writer.writeAll("}");
+        }
     }
     if (request.system_prompt.len > 0 or has_reprompt) {
         // The cache boundary is a marker for THIS function, not prompt content.
@@ -1307,6 +1364,143 @@ test "writeRequestBody never emits a [1m] suffix in the model id" {
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "[1m]") == null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"claude-sonnet-4-6\"") != null);
+}
+
+fn renderBodyForEffortCapped(
+    effort: types.ReasoningEffort,
+    cap: ?types.ReasoningEffort,
+    model: []const u8,
+) ![]u8 {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    errdefer buf.deinit();
+    const req = types.ModelRequest{
+        .model = model,
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .reasoning_effort = effort,
+        .effort_cap = cap,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    return buf.toOwnedSlice();
+}
+
+fn renderBodyForEffort(effort: types.ReasoningEffort, model: []const u8) ![]u8 {
+    return renderBodyForEffortCapped(effort, null, model);
+}
+
+test "bench-r15-r2: a cap lowers the level on the wire without turning thinking on" {
+    // The regression: a cap was applied by resolving the SESSION level, so a
+    // session with no effort configured started at the cap -- and the
+    // effort->thinking band budgets 0 for `.auto` but 2048 for `.low`. So
+    // `maxEffortLevel: "low"` alone added a `thinking` block, a budget and
+    // (on the 4.x family) the interleaved-thinking beta to every request that
+    // previously carried none: the key whose whole purpose is to lower what a
+    // turn costs raised it, and changed the response shape.
+    //
+    // What a cap does to an `auto` session is on the WIRE only: "Claude Code
+    // sends its own default for the model, lowered to that cap" (`/effort
+    // status`), while the session level stays `auto`.
+    const body = try renderBodyForEffortCapped(.auto, .low, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"low\"}") != null);
+    if (std.mem.indexOf(u8, body, "\"thinking\"") != null) {
+        std.debug.print("capped auto body carried thinking: {s}\n", .{body});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "bench-r15-r2: an explicit level above the cap goes out at the cap" {
+    // The other half of the same rule: "naming a higher level with --effort
+    // or /effort runs at the cap instead" -- and there the thinking band
+    // follows the level that actually runs, which is a LOWER budget than the
+    // one asked for, never a higher one. 32000 tokens would be max's budget
+    // on a turn the cap refused to run at max.
+    const body = try renderBodyForEffortCapped(.max, .low, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"low\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}") != null);
+}
+
+test "bench-r15-r2: an uncapped auto session carries no effort parameter" {
+    // The no-cap arm has to stay byte-identical to the behaviour that
+    // predates the key: "unset, so no cap applies".
+    for ([_][]const u8{ "claude-opus-5", "claude-opus-4-6", "claude-3-opus-20240229" }) |model| {
+        const body = try renderBodyForEffortCapped(.auto, null, model);
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // ... and a model with no effort levels carries none even under a cap:
+    // "models not listed here do not support effort".
+    const body = try renderBodyForEffortCapped(.auto, .low, "claude-3-opus-20240229");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+}
+
+test "bench-r15: the effort level reaches the wire as output_config.effort" {
+    // The regression: the level was parsed, normalised, persisted and plumbed
+    // all the way to the provider -- and then spent only on a thinking
+    // budget. `output_config` appeared nowhere in the tree, so every request
+    // zcode ever sent was missing the parameter the API reads for effort.
+    for ([_]struct { types.ReasoningEffort, []const u8 }{
+        .{ .low, "\"output_config\":{\"effort\":\"low\"}" },
+        .{ .medium, "\"output_config\":{\"effort\":\"medium\"}" },
+        .{ .high, "\"output_config\":{\"effort\":\"high\"}" },
+        .{ .xhigh, "\"output_config\":{\"effort\":\"xhigh\"}" },
+        .{ .max, "\"output_config\":{\"effort\":\"max\"}" },
+        // "`ultracode` requests `xhigh` effort with ultracode turned on": the
+        // wire value is the effort, not the workflow switch's name.
+        .{ .ultracode, "\"output_config\":{\"effort\":\"xhigh\"}" },
+    }) |case| {
+        const body = try renderBodyForEffort(case[0], "claude-opus-5");
+        defer testing.allocator.free(body);
+        if (std.mem.indexOf(u8, body, case[1]) == null) {
+            std.debug.print("effort {s} produced: {s}\n", .{ case[0].toString(), body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "bench-r15: no effort parameter at the default level or on a model without levels" {
+    // `.auto` means "say nothing and let the model's own default stand", so
+    // the default path's body is byte-identical to the one before this
+    // parameter existed.
+    {
+        const body = try renderBodyForEffort(.auto, "claude-opus-5");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // "Models not listed here do not support effort": an id with no levels
+    // carries no parameter however loudly the session asked for one.
+    {
+        const body = try renderBodyForEffort(.max, "claude-3-opus-20240229");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // "`xhigh` runs as `high` on Opus 4.6."
+    {
+        const body = try renderBodyForEffort(.xhigh, "claude-opus-4-6");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"high\"}") != null);
+    }
+}
+
+test "bench-r15: effort and the thinking budget stay independent knobs" {
+    // The two are separate parameters and must not be collapsed again: one
+    // asks for a level, the other for a token budget, and the body carries
+    // both. See `planThinking`'s comment for what sharing a predicate broke.
+    const body = try renderBodyForEffort(.max, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"max\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32000}") != null);
+}
+
+test "bench-r15: the thinking budget follows the level the model actually runs" {
+    // `xhigh` runs as `high` on Opus 4.6, so the budget is high's, not one
+    // sized for a level this request does not carry.
+    const body = try renderBodyForEffort(.xhigh, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"high\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}") != null);
 }
 
 test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {

@@ -437,19 +437,31 @@ pub const ModelInfo = struct {
     window_is_authoritative: bool = false,
 };
 
+/// The effort level a turn runs at. The documented `--effort` vocabulary is
+/// `low`, `medium`, `high`, `xhigh`, `max` or `ultracode`, plus zcode's own
+/// `auto` ("no opinion; the model's own default applies"), which is also what
+/// the documented `CLAUDE_CODE_EFFORT_LEVEL=unset` spelling means.
+///
+/// Declaration order is NOT the dial: `ultracode` is the deepest-looking name
+/// but asks for `xhigh` effort, so every ordering question goes through
+/// `rank()` and every wire question through `wireName()`.
 pub const ReasoningEffort = enum {
     auto,
     low,
     medium,
     high,
+    xhigh,
     max,
+    ultracode,
 
     pub fn fromString(value: []const u8) ?ReasoningEffort {
         if (std.ascii.eqlIgnoreCase(value, "auto") or std.ascii.eqlIgnoreCase(value, "unset")) return .auto;
         if (std.ascii.eqlIgnoreCase(value, "low")) return .low;
         if (std.ascii.eqlIgnoreCase(value, "medium") or std.ascii.eqlIgnoreCase(value, "med")) return .medium;
         if (std.ascii.eqlIgnoreCase(value, "high")) return .high;
+        if (std.ascii.eqlIgnoreCase(value, "xhigh") or std.ascii.eqlIgnoreCase(value, "x-high")) return .xhigh;
         if (std.ascii.eqlIgnoreCase(value, "max") or std.ascii.eqlIgnoreCase(value, "maximum")) return .max;
+        if (std.ascii.eqlIgnoreCase(value, "ultracode")) return .ultracode;
         return null;
     }
 
@@ -459,7 +471,9 @@ pub const ReasoningEffort = enum {
             .low => "low",
             .medium => "medium",
             .high => "high",
+            .xhigh => "xhigh",
             .max => "max",
+            .ultracode => "ultracode",
         };
     }
 
@@ -469,7 +483,40 @@ pub const ReasoningEffort = enum {
             .low => "fastest, cheapest; minimal reasoning",
             .medium => "balanced reasoning budget for most tasks",
             .high => "more reasoning, slower, better on hard problems",
+            .xhigh => "deeper reasoning at higher token spend",
             .max => "maximum reasoning (Opus-class models only)",
+            .ultracode => "xhigh reasoning with ultracode turned on",
+        };
+    }
+
+    /// Where this level sits on the dial, for the `maxEffortLevel` cap and for
+    /// the per-model level sets in `core/effort_level.zig`. `auto` is not a
+    /// position on it -- it means "no opinion" -- so it has no rank.
+    ///
+    /// `ultracode` shares `xhigh`'s rank on purpose: the flag is documented as
+    /// requesting "`xhigh` effort with ultracode turned on", so it spends the
+    /// same reasoning and a cap at `xhigh` has nothing to lower.
+    pub fn rank(self: ReasoningEffort) ?u8 {
+        return switch (self) {
+            .auto => null,
+            .low => 1,
+            .medium => 2,
+            .high => 3,
+            .xhigh, .ultracode => 4,
+            .max => 5,
+        };
+    }
+
+    /// The value this level writes to the request's `output_config.effort`, or
+    /// null when the request carries no effort parameter at all. `auto` sends
+    /// nothing (the model's own default stands) and `ultracode` sends `xhigh`,
+    /// which is the effort it asks for -- the "ultracode" half is a local
+    /// workflow switch, not a level the API knows.
+    pub fn wireName(self: ReasoningEffort) ?[]const u8 {
+        return switch (self) {
+            .auto => null,
+            .ultracode => "xhigh",
+            else => self.toString(),
         };
     }
 
@@ -478,14 +525,18 @@ pub const ReasoningEffort = enum {
     /// src/constants/figures.ts: empty ring for low, half-fill for
     /// medium, full disc for high, bullseye for max. auto gets a
     /// dashed-circle hint so the user can tell it apart from an
-    /// explicit choice at a glance.
+    /// explicit choice at a glance. `xhigh` sits between high and max on the
+    /// same dial, and `ultracode` is off it (it is `xhigh` plus a workflow
+    /// switch), so those two carry glyphs of zcode's own choosing.
     pub fn glyph(self: ReasoningEffort) []const u8 {
         return switch (self) {
             .auto => "\xe2\x97\x8c", // ◌ dotted circle
             .low => "\xe2\x97\x8b", // ○ white circle
             .medium => "\xe2\x97\x90", // ◐ left half black
             .high => "\xe2\x97\x8f", // ● black circle
+            .xhigh => "\xe2\x97\x8e", // ◎ bullseye
             .max => "\xe2\x97\x89", // ◉ fisheye
+            .ultracode => "\xe2\x9c\xb3", // ✳ eight-spoked asterisk
         };
     }
 };
@@ -509,6 +560,17 @@ pub const ModelRequest = struct {
     /// provider-specific request payload -- OpenAI o-series uses
     /// `reasoning_effort`, Anthropic uses extended_thinking budget bands.
     reasoning_effort: ReasoningEffort = .auto,
+    /// The `maxEffortLevel` cap in force for this session, or null for no cap.
+    ///
+    /// It travels beside the level instead of being folded INTO it because
+    /// the two are read by different knobs: "Claude Code applies the cap
+    /// itself before each request", so the cap binds the effort parameter the
+    /// request carries -- but `.auto` means "send no level", and lowering a
+    /// level nobody asked for would turn a cap into an opt-IN to extended
+    /// thinking (the band budgets 0 for `.auto` and 2048 for `.low`). So the
+    /// session level stays what the user chose and the provider resolves the
+    /// two together; see `core/effort_level.zig`'s `resolveWireEffort`.
+    effort_cap: ?ReasoningEffort = null,
     /// Structured conversation history. Providers that support native
     /// multi-turn messages (OpenAI, Anthropic, Gemini) can use this to
     /// build proper role-alternating message arrays instead of relying
