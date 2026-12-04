@@ -83,6 +83,7 @@ const hooks_mod = @import("../core/hooks.zig");
 const hook_event_mod = @import("../core/hook_event.zig");
 const hook_events_mod = @import("../core/hook_events.zig");
 const permission_events = @import("../core/permission_events.zig");
+const hook_notice = @import("../core/hook_notice.zig");
 const repl_mod = @import("../cli/repl.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
@@ -754,6 +755,12 @@ const TurnEventLog = struct {
             reason: []u8,
             permission_mode: []u8,
         },
+        /// One hook `systemMessage`, recorded by the process-wide hook-notice
+        /// sink at the moment the hook printed it. `hook_event` is a static
+        /// string from `hook_event.canonicalName`; `message` is owned (the
+        /// emitter's slice borrows the hook runner's buffer for the duration
+        /// of the callback only).
+        notice: struct { hook_event: []const u8, message: []u8 },
         /// One provider retry that really happened, recorded by the
         /// process-wide retry-event sink. Nothing owned: `error_category` is
         /// a static label from `http_common.retryErrorCategory`.
@@ -783,6 +790,7 @@ const TurnEventLog = struct {
                 self.allocator.free(d.reason);
                 self.allocator.free(d.permission_mode);
             },
+            .notice => |n| self.allocator.free(n.message),
             .retry => {},
         };
         self.entries.clearRetainingCapacity();
@@ -924,6 +932,34 @@ const TurnEventLog = struct {
             self.allocator.free(reason);
             self.allocator.free(mode);
         };
+    }
+
+    /// Record one hook `systemMessage`. Same drop-on-OOM and same-lock
+    /// discipline as every other appender here -- a hook firing on a
+    /// background sub-agent thread really can land here while the main thread
+    /// is appending.
+    fn appendNotice(self: *TurnEventLog, notice: hook_notice.Notice) void {
+        self.lock.lock(rt.io) catch {};
+        defer self.lock.unlock(rt.io);
+        const message = self.allocator.dupe(u8, notice.message) catch return;
+        self.entries.append(self.allocator, .{
+            .notice = .{ .hook_event = notice.hook_event, .message = message },
+        }) catch self.allocator.free(message);
+    }
+
+    /// Point the process-wide hook-notice sink at this log, so each hook
+    /// `systemMessage` becomes a `system`/`info` line in the order it
+    /// happened.
+    ///
+    /// Not behind `--include-hook-events`: the documented row names the
+    /// output FORMAT -- "In Agent SDK and `--output-format stream-json`
+    /// output, it can arrive as an `SDKInformationalMessage`" -- the same way
+    /// `permission_denied` and `api_retry` do. Gating a hook's one
+    /// operator-facing message behind an observability switch would hide
+    /// every hook warning from the run that configured it.
+    fn installNoticeListener(self: *TurnEventLog) void {
+        g_notice_sink = self;
+        hook_notice.instance.setListener(onHookNotice);
     }
 
     /// Point the process-wide denial sink at this log, so each refusal
@@ -1070,6 +1106,18 @@ const TurnEventLog = struct {
                 defer self.allocator.free(line);
                 try writer.writeAll(line);
             },
+            .notice => |n| {
+                const uuid = try uuid_mod.allocV4(self.allocator);
+                defer self.allocator.free(uuid);
+                const line = try output.serializeHookNotice(self.allocator, .{
+                    .message = n.message,
+                    .hook_event_name = n.hook_event,
+                    .session_id = session_id,
+                    .uuid = uuid,
+                });
+                defer self.allocator.free(line);
+                try writer.writeAll(line);
+            },
             .retry => |r| {
                 const uuid = try uuid_mod.allocV4(self.allocator);
                 defer self.allocator.free(uuid);
@@ -1131,6 +1179,25 @@ fn onPermissionDenied(denial: permission_events.Denial) void {
 fn uninstallDenialListener() void {
     permission_events.instance.setListener(null);
     g_denial_sink = null;
+}
+
+/// `hook_notice.Listener` is a bare function pointer with no context
+/// parameter, so the log the process-wide hook-notice sink writes into is
+/// published here -- same single-transitional-global discipline, and the same
+/// install/uninstall ordering rules, as `g_denial_sink` above.
+var g_notice_sink: ?*TurnEventLog = null;
+
+/// `hook_notice.Listener`. A no-op when no run has published a sink.
+fn onHookNotice(notice: hook_notice.Notice) void {
+    const sink = g_notice_sink orelse return;
+    sink.appendNotice(notice);
+}
+
+/// Drop the published sink and stop the broadcast. The global goes first, the
+/// storage it pointed at is freed after.
+fn uninstallNoticeListener() void {
+    hook_notice.instance.setListener(null);
+    g_notice_sink = null;
 }
 
 /// cli-headless-03: the live wiring for `--permission-prompt-tool`. Holds the
@@ -1323,6 +1390,28 @@ fn runTurn(
         defer allocator.free(activation);
     }
 
+    // ── A SessionStart hook's `initialUserMessage` ────────────────────────
+    //
+    // "String used as the first user message of the session, in
+    // non-interactive mode with the `-p` flag. It becomes the first turn even
+    // if you pass no prompt. A prompt you do pass follows as the next turn."
+    //
+    // This is the driver the sentence is about, and the field needs something
+    // only a driver has: a turn of its own. `AgentRuntime.runTurn` runs the
+    // prompt it is handed, so two turns means asking for two turns -- which
+    // is also why the value is read HERE and not inside the runtime's own
+    // turn, where SessionStart used to fire for the first time. `take...`
+    // fires the event if it has not fired yet; the in-turn
+    // `maybeFireSessionStart` then becomes the no-op it already is on every
+    // later turn, so the hook still runs exactly once.
+    //
+    // Nothing else moves: the hook's `additionalContext` is injected into
+    // history by `fireLifecycleHook` exactly as before, and a session whose
+    // SessionStart hooks supply no `initialUserMessage` takes the same single
+    // turn it always did.
+    const hook_first_message: ?[]u8 = runtime.takePendingInitialUserMessage();
+    defer if (hook_first_message) |m| allocator.free(m);
+
     // A headless prompt may itself be a slash invocation -- `--print
     // "/bench-brief"`, `--print "/frontend:component Button"`,
     // `--print "/benchplug:review"`. The REPL has always expanded those
@@ -1425,6 +1514,29 @@ fn runTurn(
     // UserPromptSubmit block inside `AgentRuntime.handlePrompt*`, down to the
     // default `.completed` terminal reason -- a hook refusing a command is a
     // normal outcome, not a run failure.
+    // The hook's first user message, run as the turn the docs say it is.
+    //
+    // Two cases, both straight off the sentence. With a typed prompt, the
+    // hook's message is a turn of its OWN that goes first and the prompt
+    // "follows as the next turn" -- so it runs here and its result is thrown
+    // away, because what this function reports is the answer to what the user
+    // asked, not to what the hook asked. With no typed prompt ("even if you
+    // pass no prompt") there is only one turn to run and the hook's message
+    // is it, so it becomes the prompt instead of preceding an empty one.
+    //
+    // A blocked slash expansion runs neither: that turn was refused before
+    // any request, which is the whole point of `decision: "block"`.
+    const typed_prompt_is_empty = std.mem.trim(u8, effective_prompt, " \t\r\n").len == 0;
+    var prompt_for_turn: []const u8 = effective_prompt;
+    if (hook_first_message) |msg| {
+        if (typed_prompt_is_empty) {
+            prompt_for_turn = msg;
+        } else if (expansion_blocked == null) {
+            var first_turn = try runtime.handlePromptDetailedWithReporter(msg, reporter);
+            first_turn.deinit(allocator);
+        }
+    }
+
     var result = if (expansion_blocked) |reason| agent_runtime.TurnResult{
         .final_text = try allocator.dupe(u8, reason),
         .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
@@ -1432,7 +1544,7 @@ fn runTurn(
         .compaction_applied = false,
         .strict_violation = false,
         .preprocessor_summary = try allocator.dupe(u8, ""),
-    } else try runtime.handlePromptDetailedWithReporter(effective_prompt, reporter);
+    } else try runtime.handlePromptDetailedWithReporter(prompt_for_turn, reporter);
     defer result.deinit(allocator);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE
@@ -2161,6 +2273,11 @@ pub fn runOutput(
     // stream-json format itself, not for a flag. See `installDenialListener`.
     if (format == .stream_json) event_log.installDenialListener();
     defer if (format == .stream_json) uninstallDenialListener();
+
+    // And a hook's `systemMessage`, for the same reason: the docs name the
+    // output format, not a flag. See `installNoticeListener`.
+    if (format == .stream_json) event_log.installNoticeListener();
+    defer if (format == .stream_json) uninstallNoticeListener();
 
     // Documented: "a run in non-interactive mode with the `-p` flag stays
     // open after its result until that command exits". Declared BEFORE the
@@ -4598,6 +4715,61 @@ test "a SessionStart hook's lifecycle events stream with no --include-hook-event
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"hook_event\":\"SessionStart\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"hook_event\":\"Setup\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "PreToolUse") == null);
+}
+
+test "bench-r17: a hook's systemMessage becomes a system/info stream line" {
+    const alloc = testing.allocator;
+    var log = TurnEventLog{ .allocator = alloc };
+    defer log.deinit();
+
+    hook_notice.resetForTest();
+    defer hook_notice.resetForTest();
+
+    // What a plain `--output-format stream-json` run installs. No
+    // `--include-hook-events`: the documented row names the output FORMAT.
+    log.installNoticeListener();
+    defer uninstallNoticeListener();
+
+    hook_notice.instance.emit(.{
+        .hook_event = "PostToolUse",
+        .message = "the generated file is stale, run `bun generate`",
+    });
+    // An empty message is not a note and must not produce a blank line.
+    hook_notice.instance.emit(.{ .hook_event = "PostToolUse", .message = "" });
+    try testing.expectEqual(@as(usize, 1), log.entries.items.len);
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+    try log.emit(Sink{ .sb = &buf }, "sess-hn");
+
+    const line = std.mem.trimEnd(u8, buf.items(), "\n");
+    try testing.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"type\":\"system\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"subtype\":\"info\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "run `bun generate`") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"hook_event_name\":\"PostToolUse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, line, "\"session_id\":\"sess-hn\"") != null);
+}
+
+test "bench-r17: a notice broadcast after the sink is gone is dropped" {
+    const alloc = testing.allocator;
+    hook_notice.resetForTest();
+    defer hook_notice.resetForTest();
+    {
+        var log = TurnEventLog{ .allocator = alloc };
+        defer log.deinit();
+        log.installNoticeListener();
+        uninstallNoticeListener();
+    }
+    // The log is gone; the global was cleared first, so this is a no-op
+    // rather than a write into freed storage.
+    hook_notice.instance.emit(.{ .hook_event = "Stop", .message = "late" });
 }
 
 // The denial channel: a permission gate's refusal now reaches a headless

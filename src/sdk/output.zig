@@ -1393,6 +1393,58 @@ pub fn serializePermissionDenied(allocator: std.mem.Allocator, info: PermissionD
     return finalizeNdjson(allocator, out.items());
 }
 
+/// The data behind one hook `systemMessage`: "Warning message shown to the
+/// user. In Agent SDK and `--output-format stream-json` output, it can arrive
+/// as an `SDKInformationalMessage`."
+pub const HookNoticeInfo = struct {
+    /// The hook's message, verbatim (after the engine's 10,000-character cap).
+    message: []const u8,
+    /// The canonical hook event name the message came from ("PostToolUse"),
+    /// so a consumer can say which hook is talking. Omitted when empty.
+    hook_event_name: []const u8 = "",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize one hook `systemMessage` to a single newline-terminated NDJSON
+/// line. Caller owns the returned slice.
+///
+/// `subtype: "info"` and the `message` key, on the same `type: "system"`
+/// envelope `init`, `permission_denied` and `api_retry` already use: the
+/// documented name for this line is `SDKInformationalMessage`, and
+/// informational is what it is -- a note for the operator with no decision
+/// attached and nothing for the model in it.
+///
+/// `hook_event_name` rides along because a `systemMessage` is the only hook
+/// output a human reads directly, and "a hook warned you" is not actionable
+/// without knowing which. It is the same canonical spelling
+/// `serializeHookEventSystem` and `serializeHookLifecycle` put on the wire, so
+/// one event name means one string across every line a hook produces.
+pub fn serializeHookNotice(allocator: std.mem.Allocator, info: HookNoticeInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"info\",\"message\":");
+    try writeJsonString(w, info.message);
+    if (info.hook_event_name.len > 0) {
+        try w.writeAll(",\"hook_event_name\":");
+        try writeJsonString(w, info.hook_event_name);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
 /// The data behind one `system`/`api_retry` event: "When an API request fails
 /// with a retryable error, Claude Code emits a `system/api_retry` event before
 /// retrying ... You can use the event to show retry progress in your own
@@ -2282,6 +2334,41 @@ test "serializePermissionDenied: a newline-bearing input cannot break the line" 
     try testing.expect(p2.value.object.get("permission_mode") == null);
     // `reason` is always present, so a consumer can read it unconditionally.
     try testing.expectEqualStrings("denied", p2.value.object.get("reason").?.string);
+}
+
+test "bench-r17: serializeHookNotice carries a hook's systemMessage" {
+    const allocator = testing.allocator;
+    const line = try serializeHookNotice(allocator, .{
+        .message = "the deploy window closes at 16:00",
+        .hook_event_name = "PostToolUse",
+        .session_id = "sess-hn",
+        .uuid = "u-hn",
+    });
+    defer allocator.free(line);
+
+    // One line: a stream-json consumer reads it with a line reader.
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("info", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("the deploy window closes at 16:00", obj.get("message").?.string);
+    try testing.expectEqualStrings("PostToolUse", obj.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("sess-hn", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-hn", obj.get("uuid").?.string);
+
+    // A multi-line warning stays one parseable line, and the optional keys
+    // are omitted rather than emitted empty.
+    const bare = try serializeHookNotice(allocator, .{ .message = "two\nlines" });
+    defer allocator.free(bare);
+    try testing.expectEqual(@as(usize, bare.len - 1), std.mem.indexOfScalar(u8, bare, '\n').?);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    defer p2.deinit();
+    try testing.expectEqualStrings("two\nlines", p2.value.object.get("message").?.string);
+    try testing.expect(p2.value.object.get("hook_event_name") == null);
+    try testing.expect(p2.value.object.get("session_id") == null);
 }
 
 test "serializeHookEventSystem: omits optional context when empty" {

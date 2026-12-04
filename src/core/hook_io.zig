@@ -23,9 +23,10 @@ pub const Output = struct {
     stop_reason: ?[]const u8 = null,
     system_message: ?[]const u8 = null,
     permission_decision_reason: ?[]const u8 = null,
-    // updated_input / updated_mcp_tool_output are objects, so they are
-    // re-serialized into `Result.owned` (the parsed value is freed when the
-    // caller is done, but these raw slices must outlive that).
+    // updated_input / updated_tool_output / updated_mcp_tool_output are
+    // non-string JSON values, so they are re-serialized into `Result.owned`
+    // (the parsed value is freed when the caller is done, but these raw slices
+    // must outlive that).
     //
     // `watch_paths` is parsed but not yet acted on. FileChanged watching
     // itself is live -- `core/file_watcher.zig` watches every file a
@@ -34,7 +35,37 @@ pub const Output = struct {
     // `file_watcher.Watcher.setDynamicPaths` yet, so a hook that returns it
     // is still a no-op.
     updated_input: ?[]const u8 = null,
+    /// `hookSpecificOutput.updatedToolOutput`: "Replaces the tool's output
+    /// with the provided value before it is sent to Claude. The value must
+    /// match the tool's output shape."
+    ///
+    /// Deliberately separate from `additional_context`, which the same
+    /// section contrasts it with: `decision: "block"` "adds the `reason` next
+    /// to the tool result. Claude still sees the original output; to replace
+    /// it, use `updatedToolOutput`". A hook that redacts a secret out of a
+    /// command's stdout is only redacting if the original is GONE, so folding
+    /// this onto the append-beside carrier would be worse than not parsing it.
+    ///
+    /// Captured raw (any JSON value: the built-in tools take an object, an MCP
+    /// tool "a string or an array of content blocks") and converted to the
+    /// flat text zcode's tool-result channel carries by
+    /// `hooks.flattenUpdatedToolOutput`.
+    updated_tool_output: ?[]const u8 = null,
+    /// `hookSpecificOutput.updatedMCPToolOutput`: "Replaces the output for MCP
+    /// tools only. Prefer `updatedToolOutput`, which also works for built-in
+    /// tools." Its own field because the "MCP tools only" half is a real
+    /// restriction the apply site enforces -- see `agent_tools`.
     updated_mcp_tool_output: ?[]const u8 = null,
+    /// `hookSpecificOutput.initialUserMessage`, SessionStart's: "String used
+    /// as the first user message of the session, in non-interactive mode with
+    /// the `-p` flag. It becomes the first turn even if you pass no prompt. A
+    /// prompt you do pass follows as the next turn."
+    ///
+    /// Not `additional_context`: that one is "added to Claude's context ...
+    /// before the first prompt" and rides along with the turn the user
+    /// started. This one IS a turn, which is why it cannot share a carrier
+    /// with anything -- the consumer has to run a model request for it.
+    initial_user_message: ?[]const u8 = null,
     watch_paths: ?[]const u8 = null,
     retry: ?bool = null,
     // `hookSpecificOutput.decision`, the OBJECT spelling PermissionRequest
@@ -667,7 +698,8 @@ fn captureRaw(result: *Result, allocator: std.mem.Allocator, v: std.json.Value) 
 /// the nested `hookSpecificOutput` object and the common top-level fields, and
 /// honors the full sync contract (continue/stopReason/systemMessage/decision +
 /// hookSpecificOutput.{permissionDecisionReason, updatedInput,
-/// updatedMCPToolOutput, additionalContext, watchPaths, retry, decision}).
+/// updatedToolOutput, updatedMCPToolOutput, initialUserMessage,
+/// additionalContext, watchPaths, retry, decision}).
 pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Result {
     const trimmed = std.mem.trim(u8, stdout_bytes, " \t\r\n");
     if (trimmed.len == 0) return .{};
@@ -706,7 +738,18 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
         // list it feeds is not wired up yet (see the field's doc comment --
         // matcher-named watching is live in `core/file_watcher.zig`).
         if (objGet(hso, "updatedInput")) |v| out.updated_input = captureRaw(&result, allocator, v);
-        if (objGet(hso, "updatedMCPToolOutput")) |v| out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
+        // `updatedToolOutput` / `updatedMCPToolOutput` are captured for ANY
+        // JSON type, not just objects: "For an MCP tool, return a string or
+        // an array of content blocks". `null` is excluded -- a key present
+        // with a null value is a hook saying nothing, not a hook asking for
+        // the tool result to become the four letters `null`.
+        if (objGet(hso, "updatedToolOutput")) |v| {
+            if (v != .null) out.updated_tool_output = captureRaw(&result, allocator, v);
+        }
+        if (objGet(hso, "updatedMCPToolOutput")) |v| {
+            if (v != .null) out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
+        }
+        out.initial_user_message = asString(objGet(hso, "initialUserMessage"));
         if (objGet(hso, "watchPaths")) |v| out.watch_paths = captureRaw(&result, allocator, v);
         // The PermissionRequest decision object. A non-object `decision` here
         // is not this spelling and is ignored rather than coerced.
@@ -1123,6 +1166,62 @@ test "parseOutput reads stopReason and systemMessage" {
     try testing.expectEqualStrings("halt now", r.output.stop_reason.?);
     try testing.expectEqualStrings("hook says hi", r.output.system_message.?);
     try testing.expectEqual(@as(?bool, true), r.output.suppress_output);
+}
+
+test "bench-r17: parseOutput reads hookSpecificOutput updatedToolOutput" {
+    // The docs' own worked example for PostToolUse decision control.
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"a note","updatedToolOutput":{"stdout":"[redacted]","stderr":"","interrupted":false,"isImage":false}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("a note", r.output.additional_context.?);
+    try testing.expect(r.output.updated_tool_output != null);
+    try testing.expect(std.mem.indexOf(u8, r.output.updated_tool_output.?, "[redacted]") != null);
+    // The MCP-only spelling is a separate carrier, not an alias.
+    try testing.expect(r.output.updated_mcp_tool_output == null);
+}
+
+test "bench-r17: parseOutput reads a string and an array updatedToolOutput" {
+    // "For an MCP tool, return a string or an array of content blocks".
+    var r1 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedMCPToolOutput":"[redacted]"}}
+    );
+    defer r1.deinit();
+    try testing.expect(r1.output.updated_mcp_tool_output != null);
+
+    var r2 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedToolOutput":[{"type":"text","text":"[redacted]"}]}}
+    );
+    defer r2.deinit();
+    try testing.expect(r2.output.updated_tool_output != null);
+
+    // An explicit null is a hook saying nothing, not a hook asking for the
+    // four letters `null` to become the tool result.
+    var r3 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedToolOutput":null}}
+    );
+    defer r3.deinit();
+    try testing.expect(r3.output.updated_tool_output == null);
+}
+
+test "bench-r17: parseOutput reads hookSpecificOutput initialUserMessage" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"SessionStart","initialUserMessage":"review the open PRs"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("review the open PRs", r.output.initial_user_message.?);
+    // It is not `additionalContext`: the two do different things and sharing
+    // a carrier would make a turn out of context, or context out of a turn.
+    try testing.expect(r.output.additional_context == null);
+
+    // A non-string value is not this field.
+    var r2 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"initialUserMessage":{"text":"nope"}}}
+    );
+    defer r2.deinit();
+    try testing.expect(r2.output.initial_user_message == null);
 }
 
 test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {

@@ -1722,6 +1722,13 @@ pub const AgentRuntime = struct {
     ///     fire if deinit is reached twice.
     session_start_fired: bool = false,
     session_end_fired: bool = false,
+    /// A `SessionStart` hook's `initialUserMessage`, owned, waiting for the
+    /// driver that can run it as a turn (`takePendingInitialUserMessage`).
+    /// Null in every session where no hook supplied one, and in every session
+    /// whose driver already claimed it. Freed in `deinit` if nobody did --
+    /// the interactive REPL never claims one, because the documented field is
+    /// scoped to "non-interactive mode with the `-p` flag".
+    pending_initial_user_message: ?[]u8 = null,
     /// The session's `FileChanged` filesystem watcher, or null when this
     /// session has no FileChanged hook naming a file to watch ("Claude Code
     /// starts the watcher only when something names a file to watch"). Built
@@ -2223,6 +2230,12 @@ pub const AgentRuntime = struct {
         // inspect the transcript). Best-effort and is_test-gated inside.
         self.fireSessionEnd();
         self.finalizeAsyncHooks();
+        // An `initialUserMessage` nobody claimed: the interactive REPL never
+        // does, because the documented field is scoped to `-p` runs.
+        if (self.pending_initial_user_message) |m| {
+            self.allocator.free(m);
+            self.pending_initial_user_message = null;
+        }
         // Join any outstanding background agents BEFORE freeing state
         // they share with this runtime or the process-scope objects
         // main() is about to tear down. Without this, /quit with a
@@ -3941,6 +3954,29 @@ pub const AgentRuntime = struct {
                 // is a no-op on the main agent and best-effort everywhere. Called
                 // before the round runs so the cadence reflects work already done.
                 self.maybeBackgroundSummary(rounds);
+
+                // Drain any background (async / asyncRewake) hook that finished
+                // since the last request went out: "After the background
+                // process exits, Claude Code delivers the `additionalContext`
+                // and `systemMessage` fields from the hook's JSON response to
+                // Claude on the next conversation turn."
+                //
+                // The round boundary IS that next turn here. A `-p` run is ONE
+                // `runTurn` whose whole multi-round tool loop happens after the
+                // turn-top drain above, so a hook spawned by round 1's tool
+                // call had no delivery point at all: rounds 2 and 3 went out
+                // without it and the process exited, finalizing the hook as
+                // cancelled. The interactive case was already served by the
+                // turn-top drain; this is the case where "the next turn" never
+                // comes.
+                //
+                // Drained from round 1 on, not round 0: round 0's drain is the
+                // turn-top one, and draining twice before the first request
+                // would just be a second empty registry check. A `.system`
+                // turn appended here reaches this round's request through
+                // `pendingWireDirectives`, which classifies a hook's
+                // additionalContext as cumulative -- see `wire_round_directives`.
+                if (rounds > 0 and self.depth == 0) self.drainAsyncHooks();
 
                 effective_mode = agent_tools.effectiveMode(self.active_agent, current_mode);
                 // Permission model: execution is the ONLY write mode; plan, idea
@@ -9905,6 +9941,24 @@ pub const AgentRuntime = struct {
         /// A reason/stopReason the hook supplied, owned by the runtime allocator
         /// (caller frees), or null. Surfaced to the user / used as the block msg.
         reason: ?[]u8 = null,
+        /// A `SessionStart` hook's `initialUserMessage`, owned by the runtime
+        /// allocator (caller frees), or null. Only `SessionStart` can carry
+        /// one -- `core/hooks.zig` drops the field for every other event --
+        /// and only the non-interactive driver acts on it, because the
+        /// documented behaviour is "in non-interactive mode with the `-p`
+        /// flag. It becomes the first turn even if you pass no prompt. A
+        /// prompt you do pass follows as the next turn."
+        initial_user_message: ?[]u8 = null,
+
+        /// Free every owned field. Call sites that only ever see `reason`
+        /// (every event but `SessionStart`) may keep freeing that one field
+        /// directly; a `SessionStart` site must use this, because it is the
+        /// only event that can also carry `initial_user_message`.
+        pub fn deinit(self: *LifecycleOutcome, allocator: std.mem.Allocator) void {
+            if (self.reason) |r| allocator.free(r);
+            if (self.initial_user_message) |m| allocator.free(m);
+            self.* = .{};
+        }
     };
 
     /// Fire one lifecycle hook for `ctx` and inject any additionalContext into
@@ -9922,15 +9976,29 @@ pub const AgentRuntime = struct {
         if (result.additional_context) |ac| {
             if (ac.len > 0) self.appendHistoryTurn(.system, ac) catch {};
         }
-        if (result.system_message) |sm| {
-            if (sm.len > 0) self.appendHistoryTurn(.system, sm) catch {};
-        }
+        // `system_message` deliberately does NOT go into history. It is the
+        // one field in the hook contract aimed at the OPERATOR -- "Warning
+        // message shown to the user. In Agent SDK and `--output-format
+        // stream-json` output, it can arrive as an `SDKInformationalMessage`"
+        // -- and `additionalContext` beside it is the field that talks to
+        // Claude. Appending it here turned a human-facing warning into model
+        // context, so a hook could not warn an operator without also steering
+        // the turn. It now reaches the operator through
+        // `core/hook_notice.zig`, which the stream-json writer subscribes to.
         const reason: ?[]u8 = blk: {
             const r = result.stop_reason orelse (if (result.output.len > 0) result.output else null);
             if (r) |v| break :blk self.allocator.dupe(u8, v) catch null;
             break :blk null;
         };
-        return .{ .blocked = result.blocked, .reason = reason };
+        return .{
+            .blocked = result.blocked,
+            .reason = reason,
+            .initial_user_message = blk: {
+                const m = result.initial_user_message orelse break :blk null;
+                if (m.len == 0) break :blk null;
+                break :blk self.allocator.dupe(u8, m) catch null;
+            },
+        };
     }
 
     /// Fire `UserPromptExpansion` for a user-typed command that is about to
@@ -10142,6 +10210,40 @@ pub const AgentRuntime = struct {
             .source = "startup",
         });
         if (outcome.reason) |r| self.allocator.free(r);
+        // `initialUserMessage` is not something this function can act on: it
+        // is a TURN, and only the driver that owns the turn loop can run one.
+        // Parked here for `takePendingInitialUserMessage`, which the
+        // non-interactive driver calls before it sends the typed prompt. An
+        // unclaimed message is freed at runtime teardown rather than acted
+        // on, which is the right answer for the interactive REPL -- the
+        // documented field applies "in non-interactive mode with the `-p`
+        // flag".
+        if (outcome.initial_user_message) |m| {
+            if (self.pending_initial_user_message) |old| self.allocator.free(old);
+            self.pending_initial_user_message = m;
+        }
+    }
+
+    /// Take ownership of the first user message a `SessionStart` hook supplied,
+    /// or null when no hook supplied one. The caller frees it.
+    ///
+    /// "String used as the first user message of the session, in
+    /// non-interactive mode with the `-p` flag. It becomes the first turn even
+    /// if you pass no prompt. A prompt you do pass follows as the next turn."
+    /// Running it is the caller's job: this type owns a turn loop that starts
+    /// from a prompt it is handed, so a driver that wants two turns has to ask
+    /// for two turns. `sdk/headless.zig` is that driver.
+    ///
+    /// Fires `SessionStart` if it has not fired yet, so the caller does not
+    /// have to know that the event is lazy -- and so the one caller that needs
+    /// the answer BEFORE the first turn gets it without the event firing twice
+    /// (`maybeFireSessionStart` is idempotent, and the in-turn call becomes
+    /// the no-op).
+    pub fn takePendingInitialUserMessage(self: *AgentRuntime) ?[]u8 {
+        self.maybeFireSessionStart();
+        const msg = self.pending_initial_user_message orelse return null;
+        self.pending_initial_user_message = null;
+        return msg;
     }
 
     /// Start the session's filesystem watcher, once, on the first turn.
@@ -10575,6 +10677,15 @@ pub const AgentRuntime = struct {
             if (resp.additional_context) |ac| {
                 if (ac.len > 0) self.appendHistoryTurn(.system, ac) catch {};
             }
+            // A background hook's `systemMessage` goes to the MODEL, which is
+            // the reverse of the synchronous rule: "Claude Code delivers the
+            // `additionalContext` and `systemMessage` fields ... to Claude on
+            // the next conversation turn ... Unlike a synchronous hook's
+            // `systemMessage`, neither field is shown to you." So it is
+            // appended here and never broadcast to `core/hook_notice.zig`.
+            if (resp.system_message) |sm| {
+                if (sm.len > 0) self.appendHistoryTurn(.system, sm) catch {};
+            }
             if (resp.rewake) {
                 const reason = resp.reason orelse "A background hook requested the agent continue.";
                 const msg = std.fmt.allocPrint(
@@ -10883,12 +10994,16 @@ pub const AgentRuntime = struct {
         // (reference: processSessionStartHooks('compact')). Distinct from the
         // once-per-session startup SessionStart (source "startup").
         {
-            const ss = self.fireLifecycleHook(.{
+            var ss = self.fireLifecycleHook(.{
                 .event = .session_start,
                 .cwd = self.cwd,
                 .source = "compact",
             });
-            if (ss.reason) |r| self.allocator.free(r);
+            // A compact-source SessionStart is not the start of the session,
+            // so its `initialUserMessage` has no first turn to become: the
+            // documented field is "the first user message of the session".
+            // Freed with the rest of the outcome.
+            ss.deinit(self.allocator);
         }
         _ = self.firePluginCompactionEvent(.session_start, "compact", "");
 

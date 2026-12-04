@@ -5069,7 +5069,32 @@ fn runApprovedToolTrace(
     // hit OOM in one of its internal dupes it would free `output`
     // (via its own errdefer) and then this errdefer would free it a
     // second time when the error propagated -- a hard double-free.
-    var output = try ctx.allocator.dupe(u8, gate_output);
+    //
+    // The base is what the tool really produced -- unless a PostToolUse hook
+    // asked for it to be REPLACED. "`updatedToolOutput` | Replaces the tool's
+    // output with the provided value before it is sent to Claude", and
+    // `updatedMCPToolOutput` does the same "for MCP tools only", which is why
+    // the two carriers arrive separately and only one of them is consulted
+    // for a built-in tool. `updatedToolOutput` wins when both arrive ("Prefer
+    // `updatedToolOutput`, which also works for built-in tools").
+    //
+    // This is a replacement, not an append: the appends below (the plugin
+    // note, the hook's own `additionalContext`) still ride on top, because
+    // the docs contrast the two in one sentence -- `decision: "block"` "adds
+    // the `reason` next to the tool result. Claude still sees the original
+    // output; to replace it, use `updatedToolOutput`". A redaction hook whose
+    // text were merely appended would have redacted nothing: the secret it
+    // was configured to remove would still be sitting above its replacement.
+    //
+    // Only what the MODEL reads changes. `gate_output` is what the hook
+    // itself was shown, what the trace records and what the audit log keeps,
+    // which is the documented warning: "The tool has already run by the time
+    // the hook fires ... Telemetry such as OpenTelemetry tool spans and
+    // analytics events also captures the original output before the hook
+    // runs."
+    const hook_replacement: ?[]const u8 = post_hook.updated_tool_output orelse
+        (if (mcp_name.isMcpToolName(name)) post_hook.updated_mcp_tool_output else null);
+    var output = try ctx.allocator.dupe(u8, hook_replacement orelse gate_output);
     var handed_off = false;
     errdefer if (!handed_off) ctx.allocator.free(output);
     if (post_plugin.output.len > 0) {

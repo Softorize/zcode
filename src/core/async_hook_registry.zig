@@ -67,6 +67,15 @@ pub const AsyncResponse = struct {
     /// `hookSpecificOutput.additionalContext` from the hook's first sync JSON
     /// line, if any. Injected into the next turn by the caller.
     additional_context: ?[]u8 = null,
+    /// `systemMessage` from the same line. A BACKGROUND hook's goes to the
+    /// model, not to the operator: "Claude Code delivers the
+    /// `additionalContext` and `systemMessage` fields from the hook's JSON
+    /// response to Claude on the next conversation turn ... Unlike a
+    /// synchronous hook's `systemMessage`, neither field is shown to you."
+    /// That is the exact opposite of the synchronous rule, which is why this
+    /// field exists here and why `core/hook_notice.zig` is never fed from the
+    /// background path.
+    system_message: ?[]u8 = null,
     /// A reason/stopReason the hook supplied (used for the rewake continuation).
     reason: ?[]u8 = null,
     /// The hook outran its `timeout_ns` budget and was killed. Its exit code is
@@ -75,6 +84,7 @@ pub const AsyncResponse = struct {
 
     pub fn deinit(self: *AsyncResponse, allocator: std.mem.Allocator) void {
         if (self.additional_context) |v| allocator.free(v);
+        if (self.system_message) |v| allocator.free(v);
         if (self.reason) |v| allocator.free(v);
     }
 };
@@ -163,7 +173,17 @@ pub const Registry = struct {
     /// until it finishes (the session is ending, so a short block is fine).
     /// Same parse/return contract as `checkResponses`; the registry is emptied.
     pub fn finalizeAll(self: *Registry, allocator: std.mem.Allocator) ![]AsyncResponse {
-        return self.collect(allocator, true);
+        const responses = try self.collect(allocator, true);
+        // `collect` removes each entry but keeps the list's backing store, so
+        // a session that ran any background hook leaked it for the rest of
+        // the process -- which a debug run reports as a SafeAllocator leak on
+        // stderr at exit. The session is over and `collect(.., true)` drained
+        // everything, so hand the store back here; `clear` is the only other
+        // path that does, and it is the hard-reset one.
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        self.pending.clearAndFree(allocator);
+        return responses;
     }
 
     /// Kill and drop any remaining background hooks without parsing their
@@ -336,34 +356,56 @@ pub const Registry = struct {
     }
 
     /// Heuristic for "the child has finished" without a non-blocking waitpid
-    /// (the Io abstraction does not expose WNOHANG). We attempt a single
-    /// bounded read; a zero-length read means the writer end closed, i.e. the
-    /// child exited. Any bytes read are stashed on the entry so the later full
-    /// drain does not lose them. A child that has exited reads 0 promptly.
+    /// (the Io abstraction does not expose WNOHANG). We read what is there,
+    /// bounded; a zero-length read means the writer end closed, i.e. the child
+    /// exited. Any bytes read are stashed on the entry so the later full drain
+    /// does not lose them. A child that has exited reads 0 promptly.
     ///
-    /// The read is bounded by `probe_slice_ns` so a child that is RUNNING AND
+    /// Each read is bounded by `probe_slice_ns` so a child that is RUNNING AND
     /// SILENT -- which an unbounded read would sit on until it finally wrote
     /// or exited -- does not stall the turn-boundary poll.
     ///
+    /// It LOOPS, and that is the whole point of the function: the common
+    /// async hook writes its JSON line and exits, so the very first read
+    /// returns bytes and the EOF is one read further on. A single probe
+    /// therefore reported "not done" for a hook that had already finished,
+    /// and only the NEXT poll could see it -- so delivery cost one extra turn
+    /// boundary per 4096 bytes of output. In a `claude -p` run that is fatal
+    /// rather than merely late: the boundaries are the rounds of one turn, a
+    /// short run has two or three, and the hook was still "pending" when
+    /// teardown finalized it as cancelled. Its `additionalContext` was then
+    /// never delivered to anything, which is the documented behaviour
+    /// ("Claude Code delivers the `additionalContext` ... on the next
+    /// conversation turn") failing closed and silent.
+    ///
+    /// Still bounded, two ways: any read that finds nothing within the slice
+    /// ends the poll with "not done" (a child that is streaming steadily is
+    /// read while it has bytes and left alone the moment it pauses), and the
+    /// buffer cannot grow past `max_stdout_bytes`, which is the runaway-output
+    /// cap `collect` force-stops on.
+    ///
     /// Implementation note: to keep the registry simple and the acceptance
-    /// tests deterministic, the partial read is buffered into `prefetched`.
+    /// tests deterministic, partial reads are buffered into `prefetched`.
     fn childLikelyDone(allocator: std.mem.Allocator, p: *PendingAsyncHook) bool {
         const out_file = p.child.stdout orelse return true; // no pipe -> reap now
         var buf: [4096]u8 = undefined;
-        const n = readStreamingTimeout(out_file, &buf, probe_slice_ns) catch |err| switch (err) {
-            // Still running with nothing to say: not done, and we did not
-            // block on it.
-            error.Timeout => return false,
-            error.ReadFailed => return true,
-        };
-        if (n == 0) {
-            // EOF: writer closed -> child is done.
-            return true;
+        while (p.prefetched.items.len < max_stdout_bytes) {
+            const n = readStreamingTimeout(out_file, &buf, probe_slice_ns) catch |err| switch (err) {
+                // Still running with nothing to say: not done, and we did not
+                // block on it.
+                error.Timeout => return false,
+                error.ReadFailed => return true,
+            };
+            if (n == 0) {
+                // EOF: writer closed -> child is done.
+                return true;
+            }
+            // Keep what was read and look for the EOF behind it.
+            p.prefetched.appendSlice(allocator, buf[0..n]) catch return true;
         }
-        // The child produced data and may still be running. Stash what we read
-        // so the full drain picks up from here, and report "not done yet".
-        p.prefetched.appendSlice(allocator, buf[0..n]) catch return true;
-        return false;
+        // Past the runaway cap: `collect` force-stops the child rather than
+        // reading more, so report it as ready for that handling.
+        return true;
     }
 };
 
@@ -506,6 +548,9 @@ fn buildResponse(allocator: std.mem.Allocator, p: *PendingAsyncHook, drained: ?[
 
     if (parsed.output.additional_context) |ac| {
         response.additional_context = try allocator.dupe(u8, ac);
+    }
+    if (parsed.output.system_message) |sm| {
+        response.system_message = try allocator.dupe(u8, sm);
     }
     const reason = parsed.output.stop_reason orelse parsed.output.reason orelse parsed.output.permission_decision_reason;
     if (reason) |r| {
