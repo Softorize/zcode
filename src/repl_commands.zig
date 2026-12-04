@@ -1145,9 +1145,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         const arg = std.mem.trim(u8, command["/autocompact ".len..], " \t");
         if (arg.len == 0) return @as(?[]u8, try autocompactReport(allocator, runtime.cfg));
         if (std.ascii.eqlIgnoreCase(arg, "auto")) {
-            // Empty override string reads back as "unset" in every
-            // autocompact_threshold.zig *FromEnv parser (trim -> len==0 -> null).
-            try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
+            // Withdraws this session's request. It must not reach a real
+            // CLAUDE_CODE_AUTO_COMPACT_WINDOW, which outranks the command.
+            autocompact_threshold_mod.setSessionWindowRequest(null);
             const report = try autocompactReport(allocator, runtime.cfg);
             defer allocator.free(report);
             return @as(?[]u8, try std.fmt.allocPrint(
@@ -1162,7 +1162,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (tokens == 0) {
             return @as(?[]u8, try allocator.dupe(u8, "usage: /autocompact [auto|<tokens>]  (tokens must be > 0)"));
         }
-        try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, arg);
+        autocompact_threshold_mod.setSessionWindowRequest(tokens);
         const report = try autocompactReport(allocator, runtime.cfg);
         defer allocator.free(report);
         return @as(?[]u8, try std.fmt.allocPrint(
@@ -8744,11 +8744,14 @@ fn handleContextCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime) !?
 }
 
 /// commands-33: render the currently effective auto-compact threshold using
-/// the exact model in core/autocompact_threshold.zig, picking up whatever
-/// session override /autocompact has set via the env-override map (or the
-/// real env vars, or neither).
+/// the exact model in core/autocompact_threshold.zig.
+///
+/// Reads the resolved `sessionWindowOverride` rather than the env var alone,
+/// so the number printed is the one the trigger will actually use: a real
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks a `/autocompact <N>` typed after
+/// it, and the report must say so instead of echoing the request back.
 fn autocompactReport(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![]u8 {
-    const window_override = autocompact_threshold_mod.windowOverrideFromEnv();
+    const window_override = autocompact_threshold_mod.sessionWindowOverride(cfg.auto_compact_window);
     const effective = autocompact_threshold_mod.effectiveContextWindow(
         cfg.model_context_window,
         cfg.reserved_output_tokens,
@@ -11581,8 +11584,10 @@ test "commands-33: bare /autocompact reports the default (env-unset) threshold" 
     const runtime = &h.runtime;
 
     defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
 
     const out = try replCommandCallback(runtime, allocator, "/autocompact");
     try testing.expect(out != null);
@@ -11607,8 +11612,10 @@ test "commands-33: /autocompact <tokens> lowers the reported threshold without a
     h.cfg.reserved_output_tokens = 16_384;
 
     defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
 
     const before = try autocompactReport(allocator, runtime.cfg);
     defer allocator.free(before);
@@ -11631,6 +11638,44 @@ test "commands-33: /autocompact <tokens> lowers the reported threshold without a
     defer allocator.free(reverted.?);
     try testing.expect(std.mem.indexOf(u8, reverted.?, "reset to automatic") != null);
     try testing.expect(std.mem.indexOf(u8, reverted.?, "[session/env window override active]") == null);
+}
+
+test "bench-r16: CLAUDE_CODE_AUTO_COMPACT_WINDOW outranks a /autocompact window typed after it" {
+    // "The variable takes precedence over the command, the flag, and the
+    // autoCompactWindow setting" (model-config, Set the auto-compact window).
+    // The command used to write the variable's own key in the in-process
+    // override map, which made it indistinguishable from the variable; it now
+    // carries its own key one rung below, and the report tells the truth about
+    // which window is in force.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    h.cfg.model_context_window = 200_000;
+    h.cfg.reserved_output_tokens = 16_384;
+
+    defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
+    try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "190000");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
+
+    const by_env = try autocompactReport(allocator, runtime.cfg);
+    defer allocator.free(by_env);
+
+    const out = try replCommandCallback(runtime, allocator, "/autocompact 120000");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    // The command is recorded...
+    try testing.expectEqual(@as(?usize, 120_000), autocompact_threshold_mod.sessionWindowRequest());
+    // ...and loses: the reported threshold is unchanged by it.
+    const after = try autocompactReport(allocator, runtime.cfg);
+    defer allocator.free(after);
+    try testing.expectEqualStrings(by_env, after);
 }
 
 test "commands-33: /autocompact with a non-numeric, non-auto argument returns usage" {

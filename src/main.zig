@@ -1060,17 +1060,23 @@ fn appliesLateSafely(name: []const u8) bool {
     return true;
 }
 
-/// cli-flags-23: apply `--autocompact <auto|N[k]>` as a process-wide
-/// override via `core/env.zig`'s in-process override map, so
-/// `autocompact_threshold.zig`'s existing `*FromEnv` readers pick it up
-/// with zero changes to that module. "auto" clears any override (an
-/// explicit override map entry set to "" is treated as absent by
-/// `parseUsizeEnv`'s empty-after-trim check). Rejects a value outside
-/// Claude's documented 100k-1M range.
+/// cli-flags-23: apply `--autocompact <auto|N[k]>` as this run's window
+/// request, which `autocompact_threshold.sessionWindowOverride` folds into the
+/// documented precedence. "auto" withdraws the request. Rejects a value
+/// outside Claude's documented 100k-1M range.
+///
+/// bench-r16: the request used to be shipped by writing the flag's value into
+/// `core/env.zig`'s override map under `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+/// Because `env.getenv` reads that map before libc, the flag *became* the
+/// variable -- the exact inverse of the documented order, where "the variable
+/// takes precedence over the command, the flag, and the autoCompactWindow
+/// setting". The flag now carries its own key, one rung below the variable,
+/// and `auto` no longer silences a variable that is not this session's to
+/// reset.
 fn applyAutocompactOverride(raw: []const u8) !void {
-    const env_mod = @import("core/env.zig");
+    const act = @import("core/autocompact_threshold.zig");
     if (std.ascii.eqlIgnoreCase(raw, "auto")) {
-        try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, "");
+        act.setSessionWindowRequest(null);
         return;
     }
     var digits = raw;
@@ -1082,9 +1088,7 @@ fn applyAutocompactOverride(raw: []const u8) !void {
     const value = try std.fmt.parseInt(usize, digits, 10);
     const tokens = value * multiplier;
     if (tokens < 100_000 or tokens > 1_000_000) return error.OutOfRange;
-    var buf: [24]u8 = undefined;
-    const s = try std.fmt.bufPrint(&buf, "{d}", .{tokens});
-    try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, s);
+    act.setSessionWindowRequest(tokens);
 }
 
 /// The documented env var that ships plugin roots to a session without owning
@@ -1940,6 +1944,19 @@ pub fn main(init: std.process.Init) !void {
     // load so every later reader (provider routing, custom headers, the
     // credential helper, feature switches) sees the merged value.
     applySettingsEnvToProcess(&loaded_cfg.config);
+    // `DISABLE_AUTO_COMPACT` is documented as an override OF the
+    // `autoCompactEnabled` setting -- "Set to 1 to disable automatic
+    // compaction ... Overrides the autoCompactEnabled setting" -- so it has to
+    // beat a settings file that turns the key explicitly on, not merely agree
+    // with one that turns it off. Folded back into the Config once, here,
+    // rather than re-checked by each of the half-dozen readers of that field
+    // (the per-turn compaction path, the reported-usage trigger, the REPL's
+    // "Context low" footer, /context, the /config bridge): one decision means
+    // none of them can disagree. Deliberately AFTER
+    // `applySettingsEnvToProcess`, so a settings `env` block that sets the
+    // variable counts the same as one inherited from the shell.
+    loaded_cfg.config.auto_compact_enabled = @import("core/autocompact_threshold.zig")
+        .sessionAutoCompactEnabled(loaded_cfg.config.auto_compact_enabled);
     // settings.json `alwaysThinkingEnabled` is a parameter of the Messages
     // body, so it is handed to `core/wire_limits.zig` alongside the three
     // environment knobs that decide the same parameter rather than being read
@@ -2482,6 +2499,17 @@ pub fn main(init: std.process.Init) !void {
             if (found) |resolved| {
                 var spec = resolved;
                 defer spec.deinit(allocator);
+                // bench-r16: an agent that carries its own prompt is the
+                // second documented way the session's system prompt stops
+                // being zcode's, and a `-p` run that way "starts without the
+                // git status snapshot". Recorded on the Config here, where the
+                // spec is already in hand, because the agent is not activated
+                // until a session object exists -- which is after the first
+                // request's context blocks have been assembled. See
+                // `Config.session_agent_own_system_prompt`.
+                if (std.mem.trim(u8, spec.system_prompt, " \t\r\n").len > 0) {
+                    loaded_cfg.config.session_agent_own_system_prompt = true;
+                }
                 if (spec.mcp_servers.len > 0) {
                     const servers = spec.mcp_servers;
                     spec.mcp_servers = &.{};
