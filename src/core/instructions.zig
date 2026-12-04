@@ -457,6 +457,34 @@ const local_candidates = [_]Candidate{
     .{ .name = "GEMINI.local.md", .precedence = 75, .family = .foreign },
 };
 
+/// Every instruction-file name this table knows, root-level spellings first
+/// and the `.local.md` variants after, for a caller that needs to NAME the
+/// locations rather than read them -- `/memory`, whose documented job is to
+/// list "your CLAUDE.md, CLAUDE.local.md, and other memory file locations
+/// across user and project scopes".
+///
+/// Derived from the same `candidates` / `local_candidates` tables the
+/// discovery walk uses, so a filename added to the walk is listed without a
+/// second edit. `.claude/`-subdirectory spellings are deliberately left out:
+/// they are the same four names one directory down, and listing them twice
+/// would bury the two the documentation names.
+pub fn memoryFileNames() []const []const u8 {
+    const names = comptime blk: {
+        var out: [candidates.len + local_candidates.len][]const u8 = undefined;
+        var i: usize = 0;
+        for (candidates) |c| {
+            out[i] = c.name;
+            i += 1;
+        }
+        for (local_candidates) |c| {
+            out[i] = c.name;
+            i += 1;
+        }
+        break :blk out;
+    };
+    return &names;
+}
+
 /// Whether instruction-file discovery is switched off for this run by the
 /// environment. Enabled by default. Priority chain (first defined wins), in
 /// the same shape as `core/memory_gate.zig`'s `isAutoMemoryEnabled`:

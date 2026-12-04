@@ -3847,6 +3847,11 @@ fn sanitizePromptText(input: []const u8, out: []u8) []const u8 {
     return repl_spinner_mod.sanitizePromptText(input, out);
 }
 
+/// How many of a workspace's persisted prompts the recall ring is seeded
+/// with. The ring is walked one entry per keypress, so this is a generous
+/// bound on "how far back Up can reach", not a working-set size.
+const PROMPT_HISTORY_SEED_LIMIT: usize = 500;
+
 const PromptHistoryState = struct {
     entries: std.array_list.Managed([]u8),
     browse_index: usize = 0,
@@ -3868,6 +3873,54 @@ const PromptHistoryState = struct {
         if (self.draft) |draft| allocator.free(draft);
         self.draft = null;
         self.browse_index = 0;
+    }
+
+    /// True while Up/Down are walking recalled entries rather than a draft
+    /// the user is composing.
+    ///
+    /// This is what keeps recall from being trapped by the command menu.
+    /// A recalled entry may itself be a slash command -- zcode records its
+    /// own commands in history, and so does the reference -- and showing the
+    /// command list for it used to move the prompt into the suggestions
+    /// context, where Up selects the previous SUGGESTION instead of the
+    /// previous PROMPT. The first Up then recalled `/clear` and every
+    /// further Up was eaten by the menu, so an earlier prompt was
+    /// unreachable: "Up/Down arrows | Navigate command history" has to keep
+    /// meaning that for as long as the user is navigating it.
+    fn browsing(self: *const PromptHistoryState) bool {
+        return self.browse_index > 0;
+    }
+
+    /// Seed the ring from the workspace's persisted history, oldest first,
+    /// before any of this session's own prompts are appended.
+    ///
+    /// The order is the documented one: "Running /clear starts a new
+    /// session: recall then lists the new session's prompts first, with
+    /// earlier sessions' prompts after them." `recallPrev` walks `entries`
+    /// backwards, so "first" means last in the ring -- this session's
+    /// prompts, appended as they are submitted -- and the earlier sessions
+    /// sit in front of them, most recent of those nearest.
+    ///
+    /// Until this existed the ring started empty every time and the
+    /// persisted log that `repl_history.appendPrompt` writes one line after
+    /// every submit was only ever read back by the Ctrl+R search, so recall
+    /// could not reach a single prompt from a previous session.
+    fn seedFromWorkspace(
+        self: *PromptHistoryState,
+        allocator: std.mem.Allocator,
+        workspace: []const u8,
+    ) void {
+        if (workspace.len == 0) return;
+        if (self.entries.items.len != 0) return;
+        const persisted = repl_history_mod.loadWorkspacePrompts(allocator, workspace, PROMPT_HISTORY_SEED_LIMIT) catch return;
+        defer repl_history_mod.freeSearchItems(allocator, persisted);
+        // `loadWorkspacePrompts` returns most-recent first; the ring wants
+        // oldest first, so walk it backwards.
+        var i = persisted.len;
+        while (i > 0) {
+            i -= 1;
+            self.append(allocator, persisted[i].prompt) catch return;
+        }
     }
 
     fn append(self: *PromptHistoryState, allocator: std.mem.Allocator, prompt: []const u8) !void {
@@ -6875,6 +6928,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     defer input_buf.deinit();
     var prompt_history = PromptHistoryState.init(allocator);
     defer prompt_history.deinit(allocator);
+    // Input history outlives a session: "Running /clear starts a new session:
+    // recall then lists the new session's prompts first, with earlier
+    // sessions' prompts after them."
+    prompt_history.seedFromWorkspace(allocator, options.status_workspace);
     var prompt_undo = PromptUndoState.init(allocator);
     defer prompt_undo.deinit(allocator);
     var kill_ring: KillRing = .{};
@@ -7304,7 +7361,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             };
                         }
                     }
-                    if (slash_suggestion_count > 0 or reference_suggestion_count > 0 or starter_suggestions.count > 0) {
+                    // A recalled history entry is not a draft being
+                    // composed, so the suggestion list must not own Up/Down
+                    // while recall is walking the ring -- see
+                    // `PromptHistoryState.browsing`.
+                    if (!prompt_history.browsing() and
+                        (slash_suggestion_count > 0 or reference_suggestion_count > 0 or starter_suggestions.count > 0))
+                    {
                         break :blk .PromptSuggestions;
                     }
                     break :blk null;
@@ -7475,6 +7538,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             .show_hint => setHint(&input_hint_buf, &input_hint_len, "Esc again to clear"),
                             .clear_input => {
                                 try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                                // "Esc + Esc ... when the prompt input
+                                // contains text, double Esc clears it and
+                                // saves the draft to history so Up recalls
+                                // it." The save is half the documented
+                                // behaviour and was missing, so a cleared
+                                // draft was simply gone.
+                                try prompt_history.append(allocator, input_buf.items());
                                 input_buf.clearRetainingCapacity();
                                 input_cursor = 0;
                                 syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
@@ -10867,6 +10937,73 @@ test "prompt history recalls previous prompts and restores the draft" {
     try testing.expectEqualStrings("draft text", input_buf.items());
     try testing.expectEqual(@as(usize, 0), history.browse_index);
     try testing.expect(history.draft == null);
+}
+
+// Bench tui `up-arrow-recalls-a-prompt-from-before-slash-clear`: zcode
+// records its own slash commands in history, so the first Up after `/clear`
+// recalls `/clear` itself -- and while that text is in the prompt the command
+// menu used to take over Up, so no further press could reach the prompt
+// behind it. `browsing()` is what keeps recall in charge of Up/Down for as
+// long as it is walking the ring.
+test "prompt history reports browsing from the first recall until the draft is back" {
+    var history = PromptHistoryState.init(testing.allocator);
+    defer history.deinit(testing.allocator);
+    var attachments = repl_attachments_mod.Store.init(testing.allocator);
+    defer attachments.deinit(testing.allocator);
+
+    try history.append(testing.allocator, "Note BENCHTUI-HISTORY-KEPT-17 for me.");
+    try history.append(testing.allocator, "/clear");
+
+    var input_buf = std_io.StringBuilder.init(testing.allocator);
+    defer input_buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expect(!history.browsing());
+
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("/clear", input_buf.items());
+    try testing.expect(history.browsing());
+
+    // The second press has to get past the recalled command.
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("Note BENCHTUI-HISTORY-KEPT-17 for me.", input_buf.items());
+    try testing.expect(history.browsing());
+
+    // A third press clamps at the oldest entry rather than wrapping.
+    try testing.expect(!(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments)));
+    try testing.expectEqualStrings("Note BENCHTUI-HISTORY-KEPT-17 for me.", input_buf.items());
+
+    try testing.expect(try history.recallNext(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expect(try history.recallNext(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expect(!history.browsing());
+}
+
+// The documented order: "recall then lists the new session's prompts first,
+// with earlier sessions' prompts after them." `recallPrev` walks backwards,
+// so the seeded entries have to sit IN FRONT of this session's own.
+test "a seeded ring recalls this session's prompts before earlier sessions'" {
+    var history = PromptHistoryState.init(testing.allocator);
+    defer history.deinit(testing.allocator);
+    var attachments = repl_attachments_mod.Store.init(testing.allocator);
+    defer attachments.deinit(testing.allocator);
+
+    // What `loadWorkspacePrompts` hands back is most-recent first, and
+    // `seedFromWorkspace` reverses it; stand in for that here.
+    try history.append(testing.allocator, "older session, earlier");
+    try history.append(testing.allocator, "older session, later");
+    // Then this session submits one.
+    try history.append(testing.allocator, "this session");
+
+    var input_buf = std_io.StringBuilder.init(testing.allocator);
+    defer input_buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("this session", input_buf.items());
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("older session, later", input_buf.items());
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("older session, earlier", input_buf.items());
 }
 
 test "prompt history recall materializes pasted attachment mentions into structured tokens" {

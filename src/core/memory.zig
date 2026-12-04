@@ -665,6 +665,79 @@ pub fn list(allocator: std.mem.Allocator) ![]u8 {
     return listWithWorkspace(allocator, null);
 }
 
+/// The instruction-file locations `/memory` names, in the two documented
+/// scopes: "/memory lists your CLAUDE.md, CLAUDE.local.md, and other memory
+/// file locations across user and project scopes"
+/// (code.claude.com/docs/en/memory).
+///
+/// The listing used to be zcode's own `~/.zcode/memory/*.md` store and
+/// nothing else, so the two files the documentation names by hand appeared
+/// nowhere in it -- a user asking "where do my project instructions live?"
+/// was shown a different feature's directory. `instructions.memoryFileNames`
+/// is the same table the system prompt is built from, so the two cannot
+/// drift: a filename added there shows up here.
+/// Only the files that are actually there are listed by path, one per line,
+/// and the names that were looked for go on a single trailing line. Listing
+/// all eight names in both scopes came to sixteen lines, which a terminal
+/// transcript clips from the top -- so the answer scrolled off the screen
+/// and the listing was no more useful than before.
+fn appendMemoryFileLocations(
+    allocator: std.mem.Allocator,
+    out: *std_io.StringBuilder,
+    workspace_cwd: ?[]const u8,
+) !void {
+    const instructions = @import("instructions.zig");
+    try out.writer().writeAll("memory files:\n");
+
+    const user_home = paths.claudeHomeDir(allocator) catch null;
+    defer if (user_home) |h| allocator.free(h);
+
+    var found: usize = 0;
+    if (user_home) |home| {
+        found += try appendPresentIn(allocator, out, "user", home, instructions.memoryFileNames());
+    }
+    if (workspace_cwd) |cwd| {
+        if (cwd.len > 0) {
+            found += try appendPresentIn(allocator, out, "project", cwd, instructions.memoryFileNames());
+        }
+    }
+    if (found == 0) try out.writer().writeAll("  (none found)\n");
+
+    try out.writer().writeAll("  looked for CLAUDE.md, CLAUDE.local.md, ZCODE.md, ZCODE.local.md, AGENTS.md and GEMINI.md\n" ++
+        "  in the user scope and in the workspace (and under each .claude/ directory)\n");
+}
+
+/// Print every name in `names` that exists directly in `dir` or in its
+/// `.claude/` subdirectory, prefixed with the scope label. Returns how many
+/// were printed.
+fn appendPresentIn(
+    allocator: std.mem.Allocator,
+    out: *std_io.StringBuilder,
+    scope_label: []const u8,
+    dir: []const u8,
+    names: []const []const u8,
+) !usize {
+    var printed: usize = 0;
+    const subdirs = [_][]const u8{ "", ".claude" };
+    for (subdirs) |sub| {
+        for (names) |name| {
+            const path = if (sub.len == 0)
+                std.fs.path.join(allocator, &.{ dir, name }) catch continue
+            else
+                std.fs.path.join(allocator, &.{ dir, sub, name }) catch continue;
+            defer allocator.free(path);
+            if (!fileExists(path)) continue;
+            try out.writer().print("  {s}: {s}\n", .{ scope_label, path });
+            printed += 1;
+        }
+    }
+    return printed;
+}
+
+fn fileExists(path: []const u8) bool {
+    if (std.Io.Dir.cwd().statFile(rt.io, path, .{})) |_| return true else |_| return false;
+}
+
 pub fn listWithWorkspace(allocator: std.mem.Allocator, workspace_cwd: ?[]const u8) ![]u8 {
     const entries = try loadAllWithWorkspace(allocator, workspace_cwd);
     defer {
@@ -675,20 +748,28 @@ pub fn listWithWorkspace(allocator: std.mem.Allocator, workspace_cwd: ?[]const u
         allocator.free(entries);
     }
 
-    if (entries.len == 0) {
-        return allocator.dupe(u8, "no memories saved\n\nuse /memory save <category> <name> <content> to save a memory\ncategories: rule (always enforced), feedback (always enforced), user, project, reference\n\nmemory scopes:\n  global:    ~/.zcode/memory/*.md\n  workspace: ./.zcode/memory/*.md\n");
-    }
-
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
 
-    try out.writer().print("memories ({d}):\n", .{entries.len});
-    for (entries) |entry| {
-        const preview_len = @min(entry.content.len, 80);
-        const preview = entry.content[0..preview_len];
-        const scope_label = if (entry.scope == .workspace) "workspace" else "global";
-        try out.writer().print("  [{s}/{s}] {s} - {s}...\n", .{ scope_label, entry.category, entry.name, preview });
+    if (entries.len == 0) {
+        try out.writer().writeAll("no memories saved in ~/.zcode/memory/*.md or ./.zcode/memory/*.md\n" ++
+            "save one with /memory save <category> <name> <content>\n" ++
+            "categories: rule and feedback (always enforced), user, project, reference\n");
+    } else {
+        try out.writer().print("memories ({d}):\n", .{entries.len});
+        for (entries) |entry| {
+            const preview_len = @min(entry.content.len, 80);
+            const preview = entry.content[0..preview_len];
+            const scope_label = if (entry.scope == .workspace) "workspace" else "global";
+            try out.writer().print("  [{s}/{s}] {s} - {s}...\n", .{ scope_label, entry.category, entry.name, preview });
+        }
     }
+
+    // Last, not first: the transcript clips from the top, so the half of the
+    // answer the documentation names by hand has to be the half that stays
+    // on the screen.
+    try out.writer().writeAll("\n");
+    try appendMemoryFileLocations(allocator, &out, workspace_cwd);
 
     return out.toOwnedSlice();
 }
@@ -814,6 +895,53 @@ const containsIgnoreCase = @import("parse_helpers.zig").containsIgnoreCase;
 const eqlIgnoreCase = @import("parse_helpers.zig").eqlIgnoreCase;
 
 const testing = std.testing;
+
+// Bench tui `slash-memory-lists-the-project-instructions-file`. Documented:
+// "/memory lists your CLAUDE.md, CLAUDE.local.md, and other memory file
+// locations across user and project scopes." The listing used to show only
+// zcode's own `~/.zcode/memory` store, so neither file the documentation
+// names appeared anywhere in it.
+test "appendMemoryFileLocations names a project CLAUDE.md that exists" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const work = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(work);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "project rule\n" });
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try appendMemoryFileLocations(allocator, &out, work);
+
+    const text = out.items();
+    try testing.expect(std.mem.indexOf(u8, text, "CLAUDE.md") != null);
+    try testing.expect(std.mem.indexOf(u8, text, work) != null);
+    try testing.expect(std.mem.indexOf(u8, text, "(none found)") == null);
+    // The documented pair is named even when only one of them is on disk.
+    try testing.expect(std.mem.indexOf(u8, text, "CLAUDE.local.md") != null);
+}
+
+test "appendMemoryFileLocations still names the files it looked for when none exist" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const work = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(work);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try appendMemoryFileLocations(allocator, &out, work);
+
+    const text = out.items();
+    try testing.expect(std.mem.indexOf(u8, text, "CLAUDE.md") != null);
+    // The project dir is empty, so no project path is listed -- but the
+    // user scope may legitimately have one on a developer machine, so this
+    // only asserts the workspace path is absent.
+    try testing.expect(std.mem.indexOf(u8, text, work) == null);
+}
 
 test "parseMemoryFile extracts frontmatter" {
     const raw = "---\nname: test preference\ncategory: feedback\n---\n\nAlways use tabs.";
