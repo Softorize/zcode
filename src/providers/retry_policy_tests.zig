@@ -64,6 +64,10 @@ const RetryStandIn = struct {
     /// thread cannot close the same socket twice (which would shut an fd this
     /// process has since reused for something else). Guarded by `mutex`.
     listener_closed: bool = false,
+    /// Set by `stop()` before it wakes the serving thread, so the connection
+    /// that wake-up costs is dropped instead of being recorded and answered.
+    /// Guarded by `mutex`.
+    stopping: bool = false,
 
     /// Request bodies, in arrival order. Owned by the stand-in.
     bodies: std.ArrayList([]u8) = .empty,
@@ -91,18 +95,51 @@ const RetryStandIn = struct {
         self.server.deinit(rt.io);
     }
 
+    /// Whether `stop()` has asked the serving thread to return.
+    fn isStopping(self: *RetryStandIn) bool {
+        self.mutex.lockUncancelable(rt.io);
+        defer self.mutex.unlock(rt.io);
+        return self.stopping;
+    }
+
+    /// Wake a serving thread parked in `accept` by giving it one connection to
+    /// accept, which `serve` then drops because `stopping` is set.
+    ///
+    /// Closing the listener out from under a blocked `accept` is NOT a portable
+    /// way to wake it: on macOS the blocked call returns an error, but on Linux
+    /// `close(2)` on an fd another thread is parked in leaves that thread
+    /// parked -- which is exactly how the ubuntu `zig build test` job hung here
+    /// for 16 minutes until the runner cancelled it. A real connection is the
+    /// one wake-up both kernels agree on. A `connect` that fails means nothing
+    /// is listening any more (a `listen_until` script, or `max_requests`
+    /// reached and the thread already returned), so the join is immediate
+    /// either way and the error is the answer, not a problem.
+    fn wakeServingThread(self: *RetryStandIn) void {
+        const loopback: std.Io.net.IpAddress = .{
+            .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port },
+        };
+        const poke = loopback.connect(rt.io, .{ .mode = .stream }) catch return;
+        poke.close(rt.io);
+    }
+
     fn stop(self: *RetryStandIn) void {
         // The serving thread blocks in `accept` until `max_requests` have
-        // arrived, so it is woken by closing the listener first and joined
-        // after. Done the other way round, a test that made fewer requests
-        // than the cap would hang forever in `join`. (A `listen_until` script
-        // has already closed it from the serving thread; `closeListener` is
-        // idempotent, and that thread has returned, so the join is immediate.)
-        self.closeListener();
+        // arrived, so a test that made fewer requests than the cap has to wake
+        // it before joining. It is woken with a connection rather than by
+        // closing the listener, for the portability reason spelt out on
+        // `wakeServingThread`, and the listener is closed only once that
+        // thread -- which is the one that owns it -- has returned.
+        self.mutex.lockUncancelable(rt.io);
+        self.stopping = true;
+        self.mutex.unlock(rt.io);
+
+        self.wakeServingThread();
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
+        self.closeListener();
+
         self.mutex.lockUncancelable(rt.io);
         defer self.mutex.unlock(rt.io);
         for (self.bodies.items) |b| testing.allocator.free(b);
@@ -115,6 +152,11 @@ const RetryStandIn = struct {
         while (served < self.max_requests) : (served += 1) {
             const conn = self.server.accept(rt.io) catch return;
             defer conn.close(rt.io);
+
+            // The wake-up connection `stop()` makes is not a request: drop it
+            // without recording a body or scripting a reply, so a test's
+            // `requestCount` counts only what the client actually sent.
+            if (self.isStopping()) return;
 
             // Read until the headers are complete, then until content-length
             // bytes of body have arrived. curl sends the body right behind the
@@ -563,6 +605,10 @@ const BodyValidatingStandIn = struct {
     thread: ?std.Thread = null,
     rejected: ?[]u8 = null,
     accepted: usize = 0,
+    /// Set by `stop()` before it wakes the serving thread; see
+    /// `RetryStandIn.wakeServingThread` for why the wake-up is a connection
+    /// and not a close.
+    stopping: std.atomic.Value(bool) = .init(false),
 
     fn start(self: *BodyValidatingStandIn) !void {
         const loopback_any_port: std.Io.net.IpAddress = .{
@@ -575,11 +621,19 @@ const BodyValidatingStandIn = struct {
     }
 
     fn stop(self: *BodyValidatingStandIn) void {
-        self.server.deinit(rt.io);
+        // Wake, join, then close -- the serving thread owns the listener while
+        // it runs, and a close is not a portable wake-up for a blocked
+        // `accept`.
+        self.stopping.store(true, .release);
+        const loopback: std.Io.net.IpAddress = .{
+            .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = self.port },
+        };
+        if (loopback.connect(rt.io, .{ .mode = .stream })) |poke| poke.close(rt.io) else |_| {}
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
+        self.server.deinit(rt.io);
         if (self.rejected) |r| testing.allocator.free(r);
         self.rejected = null;
     }
@@ -587,6 +641,9 @@ const BodyValidatingStandIn = struct {
     fn serveOne(self: *BodyValidatingStandIn) void {
         const conn = self.server.accept(rt.io) catch return;
         defer conn.close(rt.io);
+        // `stop()`'s wake-up connection is not a request, so it must not be
+        // validated or counted.
+        if (self.stopping.load(.acquire)) return;
 
         var buf: [1 << 20]u8 = undefined;
         var len: usize = 0;

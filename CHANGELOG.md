@@ -426,6 +426,19 @@ or documentation file.
 - .github/workflows/ci.yml -- bench/tui/selftest.py is now a gate of its own in
   the parity-bench-tui job.
 
+#### Integration
+
+- `src/providers/retry_policy_tests.zig`: both loopback stand-ins now wake
+  their serving thread with a connection before joining it, and close the
+  listener only afterwards. Closing a listening socket is not a portable way
+  to wake a thread parked in `accept`: on macOS the blocked call returns an
+  error, but on Linux `close(2)` on an fd another thread is parked in leaves
+  that thread parked, so `zig build test` hung in `stop()` right after the
+  first new test's 400 and the ubuntu-latest job was cancelled 16 minutes
+  later. The wake-up connection is dropped without being recorded, validated
+  or answered, so no test's request count or body assertions change. No
+  production code was involved -- this was the test harness's own teardown.
+
 ### Parity benchmark, round 15 (0.12.94)
 
 Round 15 of the parity loop, six lanes. The scripted suite gains one scenario
