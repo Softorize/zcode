@@ -1,0 +1,62 @@
+{
+  "id": "which-with-a-read-alias-flag-is-not-a-read-only-command",
+  "category": "permissions",
+  "title": "which --read-alias leaves the built-in read-only set and is refused unattended",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-only-commands",
+  "notes": "permissions, 'Read-only commands': the built-in set includes which, and the exceptions list says 'which with flags beyond lookup and display: which prompts when it passes a flag such as -i/--read-alias or --read-functions. which node and which -a node run without a prompt.' read-only-bash-command-runs-with-no-permission-rule pins the pre-approved half of this set; the carve-outs are where a pre-approval list stops being safe, and they had no scenario. In an unattended run nothing can answer a prompt, so a command that leaves the read-only set is refused -- which is what makes the exception observable black-box. No allow rule exists, so the built-in set is the only thing that could have approved the call.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Look up the shell builtin."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_whichalias_1",
+            "name": "Bash",
+            "input": {
+              "command": "which --read-alias ls",
+              "description": "look up ls"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_whichalias_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -18,6 +18,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "add-dir-settings-file-permission-rule-does-not-apply": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "add-dir-skill-is-listed-to-the-model": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -28,6 +32,10 @@
     },
     "additional-directories-claude-md-env-loads-the-added-memory": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "additional-directories-setting-does-not-load-a-skill-from-that-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "additional-directories-setting-extends-file-access": {
@@ -60,6 +68,10 @@
     },
     "agent-frontmatter-hook-fires-for-the-main-session-agent": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-hook-on-permissionrequest-is-skipped": {
+      "category": "hooks",
       "status": "pass"
     },
     "agent-initial-prompt-is-prepended-to-the-user-prompt": {
@@ -230,6 +242,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "asyncrewake-hook-exit-2-reaches-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "auto-compact-enabled-false-skips-the-automatic-compaction": {
       "category": "settings-config",
       "status": "pass"
@@ -239,6 +255,10 @@
       "status": "pass"
     },
     "auto-memory-directory-setting-loads-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-enabled-false-in-project-settings-skips-the-memory-index": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -594,6 +614,10 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "disable-all-hooks-false-in-project-settings-overrides-the-user-setting": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-all-hooks-setting-stops-a-blocking-hook": {
       "category": "settings-config",
       "status": "pass"
@@ -790,6 +814,10 @@
       "category": "tools",
       "status": "pass"
     },
+    "enable-todo-tools-env-restores-the-task-tools-on-an-unrecognised-model": {
+      "category": "tools",
+      "status": "pass"
+    },
     "enable-tool-search-auto-threshold-loads-a-small-tool-set-upfront": {
       "category": "mcp",
       "status": "pass"
@@ -978,6 +1006,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "hook-if-pattern-matches-a-command-inside-command-substitution": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "hook-stdin-payload-fields": {
       "category": "hooks",
       "status": "pass"
@@ -1132,6 +1164,10 @@
     },
     "max-concurrent-subagents-env-refuses-the-second-spawn": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "max-context-tokens-env-brings-the-auto-compact-window-forward": {
+      "category": "settings-config",
       "status": "pass"
     },
     "max-effort-level-caps-a-higher-effort-flag": {
@@ -1322,6 +1358,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-startup-wait-zero-does-not-wait-for-a-slow-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-strict-config-ignores-project": {
       "category": "mcp",
       "status": "pass"
@@ -1398,6 +1438,14 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "model-settings-effort-level-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "model-settings-max-effort-level-caps-the-effort-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "nested-claude-md-on-demand": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1432,6 +1480,10 @@
     },
     "oauth-token-is-ignored-from-a-project-settings-env-block": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "once-field-is-ignored-in-a-settings-file-hook": {
+      "category": "hooks",
       "status": "pass"
     },
     "opus-alias-resolves-to-pinned-model-env": {
@@ -1690,6 +1742,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "project-dir-name-env-with-an-invalid-value-falls-back-to-the-derived-name": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "project-settings-env-beats-user-settings-env": {
       "category": "settings-config",
       "status": "pass"
@@ -1704,6 +1760,14 @@
     },
     "prompt-cache-ttl-setting-asks-for-the-one-hour-cache": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "prompt-hook-asks-the-model-with-the-hook-input": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "prompt-hook-ok-false-with-continueonblock-returns-the-reason-as-a-tool-error": {
+      "category": "hooks",
       "status": "pass"
     },
     "rate-limit-honours-retry-after": {
@@ -1834,6 +1898,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "rule-paths-as-a-comma-separated-string-scopes-the-rule": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "rule-with-unparseable-frontmatter-loads-at-launch": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1860,6 +1928,10 @@
     },
     "safe-mode-skips-claude-md-and-user-hooks": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "same-hook-handler-in-two-settings-files-runs-once": {
+      "category": "hooks",
       "status": "pass"
     },
     "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region": {
@@ -1947,6 +2019,10 @@
       "status": "pass"
     },
     "sessionstart-additional-context": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-hook-persists-an-environment-variable-for-later-bash-commands": {
       "category": "hooks",
       "status": "pass"
     },
@@ -2040,6 +2116,10 @@
     },
     "skill-disallowed-tools-refuses-the-call": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-frontmatter-hook-once-retires-after-its-first-run": {
+      "category": "hooks",
       "status": "pass"
     },
     "skill-injected-command-exit-1-from-a-search-is-injected": {
@@ -2306,7 +2386,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "webfetch-domain-deny-rule-matches-a-trailing-dot-hostname": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "webfetch-domain-wildcard-matches-a-single-label": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "which-with-a-read-alias-flag-is-not-a-read-only-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "which-without-flags-runs-as-a-read-only-command": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2342,6 +2434,10 @@
       "category": "worktrees",
       "status": "pass"
     },
+    "worktreeremove-hook-fires-when-the-model-exits-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "write-blocked-by-read-deny-rule": {
       "category": "file-tools",
       "status": "pass"
@@ -2367,5 +2463,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-04T16:06:19Z"
+  "updated_at": "2026-12-04"
 }
