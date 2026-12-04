@@ -248,12 +248,38 @@ pub fn extractAnthropicThinking(allocator: std.mem.Allocator, raw: []const u8) !
     return .{ .thinking = owned_text, .signature = owned_sig };
 }
 
-/// Concatenate `delta.reasoning_content` (SSE) or
-/// `choices[0].message.reasoning_content` / `message.reasoning_content`
-/// (non-streaming) into a single string. Returns an empty owned slice
-/// when no reasoning is present. The agent loop reads this to tell
-/// apart "model returned literally nothing" (auto-retry) from "model
-/// reasoned but produced no content" (don't auto-retry).
+/// The reasoning text one `delta` or `message` object carries, under whichever
+/// spelling the dialect in front of us uses, or null when it carries none.
+///
+/// `reasoning_content` is the OpenAI-compatible spelling (DeepSeek-R1,
+/// kimi-k2.6, most vLLM builds). The bare `reasoning` is what OpenRouter and
+/// some vLLM builds send instead, and its absence here was not cosmetic: the
+/// agent loop reads `reasoning_text` to tell "the model returned literally
+/// nothing" (auto-retry) apart from "the model reasoned but produced no
+/// visible answer" (report it and stop). With the bare spelling unread, a
+/// round that streamed `delta.reasoning` and then stopped on a tool-call stop
+/// token with zero content looked like the former, so the loop ran its
+/// empty-response retry cascade instead of the accurate diagnostic.
+///
+/// The first non-empty spelling wins rather than both being concatenated: a
+/// gateway that mirrors one field into the other would otherwise make the
+/// monologue appear twice.
+fn reasoningTextOf(value: std.json.Value) ?[]const u8 {
+    if (value != .object) return null;
+    inline for (.{ "reasoning_content", "reasoning" }) |key| {
+        if (value.object.get(key)) |field| {
+            if (field == .string and field.string.len > 0) return field.string;
+        }
+    }
+    return null;
+}
+
+/// Concatenate `delta.reasoning_content` / `delta.reasoning` (SSE) or the same
+/// two spellings on `choices[0].message` / `message` (non-streaming) into a
+/// single string. Returns an empty owned slice when no reasoning is present.
+/// The agent loop reads this to tell apart "model returned literally nothing"
+/// (auto-retry) from "model reasoned but produced no content" (don't
+/// auto-retry). See `reasoningTextOf` for why both spellings are read.
 pub fn extractReasoningText(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
@@ -274,13 +300,7 @@ pub fn extractReasoningText(allocator: std.mem.Allocator, raw: []const u8) ![]u8
             if (parsed.value.object.get("choices")) |choices| {
                 if (choices == .array and choices.array.items.len > 0 and choices.array.items[0] == .object) {
                     if (choices.array.items[0].object.get("delta")) |delta| {
-                        if (delta == .object) {
-                            if (delta.object.get("reasoning_content")) |rc| {
-                                if (rc == .string and rc.string.len > 0) {
-                                    try out.writer().writeAll(rc.string);
-                                }
-                            }
-                        }
+                        if (reasoningTextOf(delta)) |rc| try out.writer().writeAll(rc);
                     }
                 }
             }
@@ -295,24 +315,12 @@ pub fn extractReasoningText(allocator: std.mem.Allocator, raw: []const u8) ![]u8
     if (parsed.value.object.get("choices")) |choices| {
         if (choices == .array and choices.array.items.len > 0 and choices.array.items[0] == .object) {
             if (choices.array.items[0].object.get("message")) |m| {
-                if (m == .object) {
-                    if (m.object.get("reasoning_content")) |rc| {
-                        if (rc == .string and rc.string.len > 0) {
-                            try out.writer().writeAll(rc.string);
-                        }
-                    }
-                }
+                if (reasoningTextOf(m)) |rc| try out.writer().writeAll(rc);
             }
         }
     }
     if (parsed.value.object.get("message")) |m| {
-        if (m == .object) {
-            if (m.object.get("reasoning_content")) |rc| {
-                if (rc == .string and rc.string.len > 0) {
-                    try out.writer().writeAll(rc.string);
-                }
-            }
-        }
+        if (reasoningTextOf(m)) |rc| try out.writer().writeAll(rc);
     }
     return out.toOwnedSlice();
 }
@@ -801,8 +809,9 @@ pub fn extractStreamingTextPiece(allocator: std.mem.Allocator, data: []const u8)
                     if (delta.object.get("content")) |c| {
                         if (c == .string) return allocator.dupe(u8, c.string) catch null;
                     }
-                    // delta.reasoning_content (kimi-k2.6, DeepSeek-R1,
-                    // Qwen3-thinking) is intentionally NOT surfaced.
+                    // delta.reasoning_content / delta.reasoning (kimi-k2.6,
+                    // DeepSeek-R1, Qwen3-thinking) is intentionally NOT
+                    // surfaced.
                     // Surfacing it spams the transcript with the
                     // model's internal monologue. The non-streaming
                     // extractor (extractOpenAI below) still falls
@@ -840,9 +849,7 @@ pub fn extractStreamingTextPiece(allocator: std.mem.Allocator, data: []const u8)
             if (m.object.get("thinking")) |t| {
                 if (t == .string and t.string.len > 0) return allocator.dupe(u8, t.string) catch null;
             }
-            if (m.object.get("reasoning_content")) |rc| {
-                if (rc == .string and rc.string.len > 0) return allocator.dupe(u8, rc.string) catch null;
-            }
+            if (reasoningTextOf(m)) |rc| return allocator.dupe(u8, rc) catch null;
         }
     }
 
@@ -911,11 +918,7 @@ fn extractOpenAI(obj: std.json.ObjectMap) ?[]const u8 {
             }
         }
     }
-    if (message.object.get("reasoning_content")) |reasoning| {
-        if (reasoning == .string and reasoning.string.len > 0) {
-            return reasoning.string;
-        }
-    }
+    if (reasoningTextOf(message)) |reasoning| return reasoning;
 
     // Everything below here is "a well-formed chat completion whose
     // message carries no text". That is an empty answer, and the only
@@ -2065,4 +2068,69 @@ test "writeJsonEscapedString escapes C0 control bytes so the result reparses" {
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, doc, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(raw, parsed.value.object.get("v").?.string);
+}
+
+test "bench-r15: extractReasoningText reads the bare `reasoning` spelling from an SSE delta" {
+    // The vLLM build observed live streams `delta.reasoning` and then stops on
+    // a tool-call stop token with zero content. Only `reasoning_content` was
+    // read, so `reasoning_text` came back empty and the agent loop could not
+    // tell this round apart from one that produced literally nothing -- it ran
+    // the empty-response retry cascade instead of reporting a reasoning-only
+    // round.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Now use Grep to find \"}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\"rule_417 in rules.py.\"}}]}\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n" ++
+        "data: [DONE]\n";
+
+    const reasoning = try extractReasoningText(allocator, raw);
+    defer allocator.free(reasoning);
+
+    try testing.expectEqualStrings("Now use Grep to find rule_417 in rules.py.", reasoning);
+}
+
+test "bench-r15: extractReasoningText reads the bare `reasoning` spelling from a non-streaming message" {
+    const allocator = testing.allocator;
+    const raw =
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+        "{\"role\":\"assistant\",\"content\":null,\"reasoning\":\"Thinking it over.\"}," ++
+        "\"finish_reason\":\"stop\"}]}";
+
+    const reasoning = try extractReasoningText(allocator, raw);
+    defer allocator.free(reasoning);
+
+    try testing.expectEqualStrings("Thinking it over.", reasoning);
+}
+
+test "bench-r15: a gateway that mirrors reasoning into both fields is not counted twice" {
+    // Some proxies copy `reasoning` into `reasoning_content` (or the reverse).
+    // Concatenating both spellings would hand the "reasoned but no visible
+    // answer" diagnostic a doubled monologue.
+    const allocator = testing.allocator;
+    const raw =
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"once.\"," ++
+        "\"reasoning\":\"once.\"}}]}\n" ++
+        "data: [DONE]\n";
+
+    const reasoning = try extractReasoningText(allocator, raw);
+    defer allocator.free(reasoning);
+
+    try testing.expectEqualStrings("once.", reasoning);
+}
+
+test "bench-r15: a non-string `reasoning` value is ignored rather than mistaken for text" {
+    // The Responses-API dialect spells `reasoning` as an OBJECT of request
+    // options, and a server that echoes the request shape back would otherwise
+    // be read as having produced reasoning text. Skip it and report none.
+    const allocator = testing.allocator;
+    const raw =
+        "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":" ++
+        "{\"role\":\"assistant\",\"content\":\"hi\",\"reasoning\":{\"effort\":\"high\"}}," ++
+        "\"finish_reason\":\"stop\"}]}";
+
+    const reasoning = try extractReasoningText(allocator, raw);
+    defer allocator.free(reasoning);
+
+    try testing.expectEqualStrings("", reasoning);
 }
