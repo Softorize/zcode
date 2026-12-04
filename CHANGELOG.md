@@ -348,6 +348,17 @@ benchmark, CI or documentation file.
   `AgentToolsAdmission.unmatched` doc updated; three regression tests including
   an end-to-end load of an agent .md through `agents.findByName`.
 
+#### Integration
+
+- `src/core/temp_dir.zig`: the two new test fixtures chmod by path with
+  `Dir.setFilePermissions` (fchmodat) instead of `openDir` +
+  `Dir.setPermissions`. `openDir` with `iterate: false` sets `O_PATH` wherever
+  the flag exists, `fchmod` on an `O_PATH` descriptor returns EBADF, and Zig
+  0.17 panics on that rather than returning it -- so the fd form passed on
+  macOS and aborted the whole `zig build test` binary on ubuntu-latest. No
+  production code was involved: `ensurePrivateDir` creates with
+  `createDirPathStatus` and never chmods an open directory.
+
 ### Parity benchmark, round 14 (0.12.93)
 
 Round 14 of the parity loop, six lanes. The scripted suite gains one scenario
