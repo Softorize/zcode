@@ -415,8 +415,8 @@ pub fn forceCompaction(
     // conversation so far" (code.claude.com/docs/en/commands). The summary
     // REPLACES the conversation; it does not sit beside it.
     //
-    // This step was missing, and its absence made the whole operation a
-    // no-op on the wire: the snapshot was swapped and a boundary marker was
+    // This step was missing, and its absence made the MANUAL command a no-op
+    // on the wire: the snapshot was swapped and a boundary marker was
     // appended while `history` was left exactly as it was, so the next
     // request carried the summary AND every turn the summary had just
     // replaced. Nothing was freed, and a prompt the user had explicitly
@@ -427,16 +427,33 @@ pub fn forceCompaction(
     // the conversation to a summary, so the model loses the actual content
     // of files it recently read", which can only be true if it does.
     //
-    // The summary itself survives in `snapshot.handoff_summary` (set by
+    // MANUAL ONLY, because `.auto` is a different operation on a different
+    // conversation. `forceCompactionWithTrigger("auto")` fires at the top of
+    // a request build and on the `.compact` control action, both INSIDE the
+    // round loop (agent_runtime.zig), where history already holds the
+    // in-flight turn: the user's own prompt, the assistant turns that called
+    // tools, and the `.tool` results. Discarding that would take the question
+    // the model is mid-way through answering away from it, leaving a boundary
+    // marker and a keyword-extracted summary in its place. The auto path
+    // frees its context on the wire through the per-request
+    // `compaction.maybeCompact` inside `prompt_engine.build` instead, which
+    // is a transform of the rendered request rather than of the record.
+    //
+    // The summary survives in `snapshot.handoff_summary` (set by
     // `maybeCompact` to the same text as `conversation_summary`), which
     // every request renders into its WORKING_CONTEXT -- so the conversation
-    // after a compaction is the summary, which is the whole contract.
+    // after a manual compaction is the summary, which is the whole contract.
+    // Asserted rather than assumed: a `did_compact` result always carries a
+    // non-empty one (an empty one belongs to `withoutCompaction`, which
+    // returned above), and nothing is discarded without it.
     //
     // In-memory only. The on-disk transcript stays append-only and keeps
     // every turn: it is the record a `--resume` replays, and the boundary
     // marker appended just below is what tells the loader where the
     // compaction fell.
-    history.truncateFrom(0);
+    if (trigger == .manual and snapshot.handoff_summary.len > 0) {
+        history.truncateFrom(0);
+    }
 
     // Phase 8 (compaction-14): append a structured compact-boundary marker
     // instead of the bare "Conversation compacted by control action." note. The
@@ -5082,6 +5099,61 @@ test "forceCompaction replaces the in-memory conversation and keeps the transcri
         if (std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") != null) saw_original = true;
     }
     try testing.expect(saw_original);
+}
+
+// `/compact` is a thing the user asks for between turns. An AUTO compaction
+// is something else: `forceCompactionWithTrigger("auto")` fires at the top of
+// a request build and on the `.compact` control action, both INSIDE the round
+// loop, with the user's own prompt and the turn's tool_use/tool result turns
+// already in history (agent_runtime.zig). Discarding the conversation there
+// would drop the verbatim turns of the turn still being served -- the
+// question the model is mid-way through answering -- and leave it the summary
+// alone. The auto path has its own per-request history transform in
+// `prompt_engine.build`; it does not need, and must not get, the in-memory
+// replacement that the documented `/compact` contract asks for.
+test "an auto compaction keeps the in-flight turn verbatim" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "auto-compact-keeps-the-turn";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    // The shape of a turn that trips the window at round N: the user's
+    // prompt, the assistant turn that called a tool, and the tool result.
+    try history.append(session_id, .user, "Find BENCHTUI-INFLIGHT-PROMPT-41 in the tree.");
+    try history.append(session_id, .assistant, "calling a tool");
+    try history.append(session_id, .tool, "tool=Bash\nargs=rg BENCHTUI-INFLIGHT-PROMPT-41\noutput=src/x.zig:1");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .auto);
+    try testing.expect(compacted);
+
+    // The boundary marker is appended either way -- that is what tells a
+    // resume and `/context` where the compaction fell -- but the turns the
+    // round loop is still serving are all still there.
+    try testing.expectEqual(@as(usize, 4), history.len());
+    try testing.expect(std.mem.startsWith(u8, history.at(3).content, compaction.COMPACT_BOUNDARY_PREFIX));
+    var saw_prompt = false;
+    var saw_tool_result = false;
+    for (history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "BENCHTUI-INFLIGHT-PROMPT-41") != null) {
+            if (turn.role == .user) saw_prompt = true;
+            if (turn.role == .tool) saw_tool_result = true;
+        }
+    }
+    try testing.expect(saw_prompt);
+    try testing.expect(saw_tool_result);
 }
 
 test "History.append mints distinct non-empty uuids and truncateFrom frees them" {
