@@ -184,6 +184,65 @@ pub const ResultSubtype = enum {
     }
 };
 
+/// The documented `SDKStartupFailureReason` value set: "why Claude Code
+/// refused to start, so your application can offer the fix instead of a
+/// retry. Claude Code sets it on the `error_during_execution` result it
+/// writes before exiting on a known startup failure."
+///
+/// The whole set is spelled out, not just the refusals zcode can currently
+/// reach, because the field's value is a closed vocabulary a host switches
+/// on: a reason zcode learns to report later must use the documented spelling
+/// rather than invent one, and a reader of this enum can see which refusals
+/// are still unreported. Today exactly one has a call site --
+/// `temp_dir_unusable`, from `main.refuseOnUnusableTempDir` -- so a host
+/// switching on any other value sees no result for it rather than a guess.
+pub const StartupFailureReason = enum {
+    org_pin_api_key_conflict,
+    provider_not_allowed,
+    org_verify_failed,
+    org_pin_mismatch,
+    managed_settings_invalid,
+    remote_settings_required_unavailable,
+    gateway_signin_required,
+    gateway_access_denied,
+    proxy_invalid,
+    temp_dir_unusable,
+    cwd_unavailable,
+    shell_tool_missing,
+    session_held_by_background,
+    worktree_resume_refused,
+    worktree_unverified,
+    cli_version_too_old,
+    bypass_root,
+    initialize_not_first,
+    org_config_required_unavailable,
+    org_config_refused,
+    sandbox_required_unavailable,
+    config_file_invalid,
+    sideload_flags_disabled,
+
+    /// The wire spelling, which is the enum tag name for every value --
+    /// asserted by a test so a future rename cannot silently change the
+    /// contract.
+    pub fn toString(self: StartupFailureReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// The documented `SDKSessionStateChangedMessage.state` values: "`running`:
+/// the session is working. `idle`: Claude Code is waiting for your next
+/// prompt. `requires_action`: the session is blocked on an answer to a
+/// request it sent your host, such as a permission prompt."
+pub const SessionState = enum {
+    running,
+    idle,
+    requires_action,
+
+    pub fn toString(self: SessionState) []const u8 {
+        return @tagName(self);
+    }
+};
+
 /// Token usage carried in the `result.usage` object (the documented
 /// `NonNullableUsage`, which is the Messages API's own snake_case usage block).
 /// `cache_creation_input_tokens` / `cache_read_input_tokens` default to
@@ -362,6 +421,19 @@ pub const Result = struct {
     /// message; the field exists for a caller that genuinely accumulated
     /// several.
     errors: []const []const u8 = &.{},
+    /// Why zcode refused to start, on the one result a startup refusal
+    /// writes. Documented: "Claude Code sets it on the
+    /// `error_during_execution` result it writes before exiting on a known
+    /// startup failure. That result carries zeroed totals, and its `errors`
+    /// array carries the failure message. The field is absent on every other
+    /// result."
+    ///
+    /// Null on every ordinary turn, which is what keeps the "absent on every
+    /// other result" half true: a host that reads the key at all is reading
+    /// it to decide between offering a fix and retrying, so a zero-value
+    /// default spelled onto a normal failure would send it down the wrong
+    /// branch. Only `serializeStartupFailureResult` sets it.
+    startup_failure_reason: ?StartupFailureReason = null,
 };
 
 /// One entry in `result.permission_denials`. Mirrors SDKPermissionDenialSchema.
@@ -484,6 +556,12 @@ pub fn serializeResult(
             try writeJsonString(w, result.result_text);
         }
         try w.writeAll("]");
+        // Only ever on this arm, and only when a startup refusal set it: the
+        // documented field is "absent on every other result".
+        if (result.startup_failure_reason) |reason| {
+            try w.writeAll(",\"startup_failure_reason\":");
+            try writeJsonString(w, reason.toString());
+        }
     }
 
     if (result.session_id.len > 0) {
@@ -499,6 +577,74 @@ pub fn serializeResult(
     // empty (hand-built test fixtures).
     try w.writeAll(",\"uuid\":");
     try writeJsonString(w, result.uuid);
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// Serialize the one `result` line a startup refusal writes before exiting:
+/// the documented `error_during_execution` arm with `startup_failure_reason`
+/// set, zeroed totals, and the refusal message in `errors`.
+///
+/// Why this exists as its own entry point rather than a hand-built `Result`
+/// at each refusal site: the three things the docs pin about this line are
+/// exactly the three a refusal site is likely to get wrong. The totals must
+/// be ZERO (a refused session billed nothing and ran no turn, and a host
+/// summing `total_cost_usd` across results must not pick up a guess), the
+/// subtype must be `error_during_execution` whatever the reason is, and the
+/// message must appear in `errors` and not only on stderr -- the whole point
+/// of `CLAUDE_CODE_STARTUP_FAILURE_RESULTS` being that a pipeline no longer
+/// has to scrape stderr text. Routing through `serializeResult` keeps the
+/// line shape-identical to every other result a consumer already parses.
+///
+/// `session_id` is whatever id the refused session had been assigned, or
+/// empty when the refusal came before one existed -- never invented.
+pub fn serializeStartupFailureResult(
+    allocator: std.mem.Allocator,
+    reason: StartupFailureReason,
+    message: []const u8,
+    session_id: []const u8,
+    uuid: []const u8,
+) ![]u8 {
+    const errors = [_][]const u8{message};
+    return serializeResult(allocator, .{
+        .subtype = .error_during_execution,
+        .session_id = session_id,
+        .result_text = message,
+        .errors = errors[0..],
+        .startup_failure_reason = reason,
+        .uuid = uuid,
+        // Everything else stays at its zero value on purpose: num_turns,
+        // total_cost_usd, the two durations and the whole usage block.
+    }, &.{});
+}
+
+/// Serialize a `system`/`session_state_changed` message
+/// (`SDKSessionStateChangedMessage`): "Emitted when Claude Code reports the
+/// session's state. ... Claude Code can report the same state more than once,
+/// so read a message as the session's current state rather than as a
+/// transition."
+///
+/// This is the signal a host uses to tell "still working" from "waiting for
+/// you" without parsing partial message deltas. Caller owns the returned
+/// newline-terminated slice.
+pub fn serializeSessionStateChanged(
+    allocator: std.mem.Allocator,
+    state: SessionState,
+    session_id: []const u8,
+    uuid: []const u8,
+) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"session_state_changed\",\"state\":");
+    try writeJsonString(w, state.toString());
+    try w.writeAll(",\"session_id\":");
+    try writeJsonString(w, session_id);
+    try w.writeAll(",\"uuid\":");
+    try writeJsonString(w, uuid);
     try w.writeAll("}");
 
     try out.append('\n');
@@ -2671,4 +2817,100 @@ test "serializeInit: plugin_errors is omitted entirely when nothing failed, and 
     const first = parsed.value.object.get("plugin_errors").?.array.items[0].object;
     try testing.expectEqualStrings("", first.get("message").?.string);
     try testing.expect(first.get("path") == null);
+}
+
+test "bench-r15 startup failure: the documented error_during_execution result" {
+    const allocator = testing.allocator;
+    const message = "Temp directory /tmp/claude-501 is not a directory (may be an attacker-planted symlink). Refusing to use it.";
+    const line = try serializeStartupFailureResult(
+        allocator,
+        .temp_dir_unusable,
+        message,
+        "",
+        "u-startup",
+    );
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("result", obj.get("type").?.string);
+    try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("temp_dir_unusable", obj.get("startup_failure_reason").?.string);
+
+    // "That result carries zeroed totals, and its `errors` array carries the
+    // failure message."
+    try testing.expectEqual(@as(i64, 0), obj.get("num_turns").?.integer);
+    try testing.expectEqual(@as(f64, 0), switch (obj.get("total_cost_usd").?) {
+        .integer => |i| @as(f64, @floatFromInt(i)),
+        .float => |f| f,
+        else => unreachable,
+    });
+    try testing.expectEqual(@as(i64, 0), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 0), obj.get("usage").?.object.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 0), obj.get("usage").?.object.get("output_tokens").?.integer);
+    const errors = obj.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings(message, errors[0].string);
+}
+
+// "The field is absent on every other result" -- a host branches on the key's
+// presence to decide between offering a fix and retrying, so a normal failure
+// must not carry one.
+test "bench-r15 startup failure: startup_failure_reason is absent on an ordinary result" {
+    const allocator = testing.allocator;
+
+    const ok = try serializeResult(allocator, .{ .subtype = .success, .result_text = "done" }, &.{});
+    defer allocator.free(ok);
+    try testing.expect(std.mem.indexOf(u8, ok, "startup_failure_reason") == null);
+
+    const failed = try serializeResult(
+        allocator,
+        .{ .subtype = .error_max_turns, .result_text = "out of turns" },
+        &.{},
+    );
+    defer allocator.free(failed);
+    try testing.expect(std.mem.indexOf(u8, failed, "startup_failure_reason") == null);
+}
+
+// The wire spelling of every documented SDKStartupFailureReason value is its
+// tag name, so a rename cannot silently change the contract a host switches
+// on.
+test "bench-r15 startup failure: every reason spells itself on the wire" {
+    const info = @typeInfo(StartupFailureReason).@"enum";
+    inline for (info.field_names, 0..) |name, idx| {
+        const value: StartupFailureReason = @fromBackingInt(@intCast(idx));
+        try testing.expectEqualStrings(name, value.toString());
+    }
+    try testing.expectEqualStrings("temp_dir_unusable", StartupFailureReason.temp_dir_unusable.toString());
+    try testing.expectEqualStrings("config_file_invalid", StartupFailureReason.config_file_invalid.toString());
+}
+
+test "bench-r15 session state: the documented SDKSessionStateChangedMessage shape" {
+    const allocator = testing.allocator;
+    const line = try serializeSessionStateChanged(allocator, .idle, "sess-state", "u-state");
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("session_state_changed", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("idle", obj.get("state").?.string);
+    try testing.expectEqualStrings("sess-state", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-state", obj.get("uuid").?.string);
+    try testing.expect(std.mem.endsWith(u8, line, "\n"));
+}
+
+test "bench-r15 session state: the three documented state values" {
+    const allocator = testing.allocator;
+    for ([_]SessionState{ .running, .idle, .requires_action }) |state| {
+        const line = try serializeSessionStateChanged(allocator, state, "s", "u");
+        defer allocator.free(line);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(state.toString(), parsed.value.object.get("state").?.string);
+    }
+    try testing.expectEqualStrings("requires_action", SessionState.requires_action.toString());
 }

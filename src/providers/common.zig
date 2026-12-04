@@ -685,7 +685,7 @@ fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 fn uniqueTempPath(allocator: std.mem.Allocator, prefix: []const u8, suffix: []const u8) ![]u8 {
     // /tmp is 0755 on macOS/Linux but our file is 0600 so only the owner
     // (our UID) can read it — same as a tempfile in $TMPDIR.
-    const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
+    const tmp_dir = @import("../core/temp_dir.zig").root();
     const pid = @import("../core/env.zig").getenv("PPID"); // informational; real uniqueness comes from rand+nanos
     _ = pid;
     var rand_buf: [8]u8 = undefined;

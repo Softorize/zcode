@@ -1790,7 +1790,9 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
 
-    const tmp_root = @import("core/env.zig").getenv("TMPDIR") orelse "/tmp";
+    // `CLAUDE_CODE_TMPDIR` governs "Claude Code's own temp files", which
+    // this download directory is one of -- see `core/temp_dir.zig`.
+    const tmp_root = @import("core/temp_dir.zig").root();
 
     // Symlink-attack hardening: the previous implementation built a
     // predictable file name like `zcode-share-<nanos>.json` directly in

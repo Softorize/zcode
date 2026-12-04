@@ -53,7 +53,7 @@ pub fn pasteClipboardImageToTempFile(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn imagePasteDir(allocator: std.mem.Allocator) ![]u8 {
-    return std.fs.path.join(allocator, &.{ @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp", "zcode-pasted-images" });
+    return std.fs.path.join(allocator, &.{ @import("../core/temp_dir.zig").root(), "zcode-pasted-images" });
 }
 
 fn saveMacClipboardImage(allocator: std.mem.Allocator, path: []const u8) !bool {

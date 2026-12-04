@@ -36,6 +36,7 @@ const session_mgmt = @import("session_mgmt.zig");
 const provider_login = @import("provider_login.zig");
 const sdk_headless = @import("sdk/headless.zig");
 const sdk_output = @import("sdk/output.zig");
+const structured_io = @import("sdk/structured_io.zig");
 const sdk_stdout_guard = @import("sdk/stdout_guard.zig");
 const api_server = @import("api_server.zig");
 const update = @import("update.zig");
@@ -1223,6 +1224,105 @@ fn maybeGateManagedDangerousSettings(
     managed_security.writeCachedFingerprint(allocator, cache_path, fp) catch {};
 }
 
+/// The documented env gate that turns a startup refusal into a machine-
+/// readable `result` line: "`CLAUDE_CODE_STARTUP_FAILURE_RESULTS` | Set to
+/// `1` to have a session started with `--output-format stream-json` write a
+/// result message naming why Claude Code refused to start ... for startup
+/// failures that otherwise end with stderr alone."
+const STARTUP_FAILURE_RESULTS_ENV = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS";
+
+/// Does this run want a startup refusal on stdout as well as on stderr?
+///
+/// Both halves of the documented sentence are required: the variable, and a
+/// `--output-format stream-json` run to write the line into. The `json`
+/// format is deliberately excluded -- that format's contract is one JSON
+/// object for the run, and a startup refusal there has no turn to attach to.
+fn startupFailureResultsEnabled(opts: *const cli.CliOptions) bool {
+    if (!@import("core/env.zig").isEnvTruthy(STARTUP_FAILURE_RESULTS_ENV)) return false;
+    const fmt = opts.output_format orelse return false;
+    const parsed = sdk_output.OutputFormat.parse(fmt) catch return false;
+    return parsed == .stream_json;
+}
+
+/// Refuse the run when a known startup failure has happened, printing the
+/// message on stderr and -- when the host asked for it -- the documented
+/// `error_during_execution` result line carrying `startup_failure_reason`.
+///
+/// Both outputs carry the SAME message, which is the point of the variable: a
+/// pipeline that previously had to scrape stderr text now reads `errors[0]`
+/// and branches on the reason code instead.
+fn exitOnStartupFailure(
+    allocator: std.mem.Allocator,
+    opts: *const cli.CliOptions,
+    reason: sdk_output.StartupFailureReason,
+    message: []const u8,
+) noreturn {
+    std_io.stderrWriter().print("{s}\n", .{message}) catch {};
+
+    if (startupFailureResultsEnabled(opts)) {
+        emit: {
+            const line_uuid = @import("core/uuid.zig").allocV4(allocator) catch break :emit;
+            defer allocator.free(line_uuid);
+            // No session was started, so there is no session id to report.
+            // An invented one would be worse than an empty string: a host
+            // keying its own state off it would create an entry for a
+            // session that never existed.
+            const line = sdk_output.serializeStartupFailureResult(
+                allocator,
+                reason,
+                message,
+                "",
+                line_uuid,
+            ) catch break :emit;
+            defer allocator.free(line);
+            // `std_io.stdoutWriter()` writes straight to the fd, so the line
+            // is on the wire before the exit below -- there is no buffer that
+            // a `std.process.exit` could discard.
+            std_io.stdoutWriter().writeAll(line) catch break :emit;
+        }
+    }
+
+    // The documented status for this family of refusals: "prints the failure
+    // to stderr and exits with code 1 rather than start the session".
+    std.process.exit(1);
+}
+
+/// Must this non-interactive run be refused because its prompt is nothing but
+/// whitespace?
+///
+/// Pure, so the rule can be tested without a process to exit: it is read by
+/// the one place in `dispatch` every headless entry passes through. See that
+/// call site for the documented behaviour it enforces, and for why
+/// `--input-format stream-json` is excluded.
+fn promptIsWhitespaceOnly(opts: *const cli.CliOptions) bool {
+    if (opts.command != .run and opts.command != .exec) return false;
+    if (opts.input_format) |f| {
+        if ((structured_io.InputFormat.parse(f) catch .text) == .stream_json) return false;
+    }
+    const prompt = opts.prompt orelse return false;
+    // Every whitespace character the docs name ("spaces, tabs, or newlines")
+    // plus the two remaining ASCII blanks, so a prompt built from a stray
+    // vertical tab is refused on the same terms rather than sent.
+    return std.mem.trim(u8, prompt, " \t\r\n\x0b\x0c").len == 0;
+}
+
+/// Run the documented temp-directory safety check, and refuse the session
+/// when it fails. A no-op on Windows and whenever the directory is fine,
+/// which is every ordinary run.
+fn refuseOnUnusableTempDir(allocator: std.mem.Allocator, opts: *const cli.CliOptions) void {
+    const temp_dir = @import("core/temp_dir.zig");
+    // The only error `ensureUsable` can return is an allocation failure while
+    // building the path, and a process that cannot allocate has worse
+    // problems than its temp directory. Letting the ordinary startup path
+    // report that is honest; claiming the temp directory is at fault would
+    // not be. Every real verdict about the directory comes back as a
+    // `Refusal`, not as an error.
+    var refusal = (temp_dir.ensureUsable(allocator) catch return) orelse return;
+    defer refusal.deinit(allocator);
+
+    exitOnStartupFailure(allocator, opts, .temp_dir_unusable, refusal.message);
+}
+
 pub fn main(init: std.process.Init) !void {
     // Make io + gpa available to the core shims (clock, rng, std_io)
     // and to any module-level helper that doesn't yet thread io
@@ -1624,6 +1724,40 @@ pub fn main(init: std.process.Init) !void {
     // settings read, is what makes the flag reach any of them. Must precede
     // `config_mod.load`, which is the first such read.
     @import("core/settings_sources.zig").installFlagSource(opts.settings_path);
+
+    // ...and refuse the run when that value cannot be honoured, BEFORE
+    // `config_mod.load` below performs the first read of it.
+    //
+    // An unusable `--settings` must never degrade to `{}`. `/dev/zero` was
+    // the live case: a character device stats as size 0, so the bounded read
+    // came back empty, the whitespace-only branch substituted an empty
+    // object, and the session started permissively and exited 0 -- with the
+    // operator's level-2 settings silently absent. The errors page documents
+    // the refusal ("a device, FIFO, or socket reports `Error: Cannot use
+    // settings file (Not a regular file (device, FIFO, or socket))` followed
+    // by the path") and exit code 1. `ensureFlagSourceReadable` prints the
+    // path and the reason; the only thing left here is the status.
+    @import("core/settings_sources.zig").ensureFlagSourceReadable(allocator, opts.settings_path) catch {
+        std.process.exit(1);
+    };
+
+    // The documented temp-directory safety check. `core/temp_dir.zig` owns
+    // both the `CLAUDE_CODE_TMPDIR`-aware root and the checks; this site owns
+    // what a refusal looks like from outside the process: the message on
+    // stderr, the `startup_failure_reason` result line when a stream-json
+    // host asked for one, and exit 1.
+    //
+    // It runs here, among the other startup gates and before any model
+    // request, because the whole value of a startup refusal is that nothing
+    // was billed and nothing was written: "prints the failure to stderr and
+    // exits with code 1 rather than start the session".
+    //
+    // That placement also puts it after the `version` / `help` / `list_env`
+    // early returns above, which is the right side of them: those three print
+    // and exit without starting a session or writing a temp file, so a broken
+    // temp directory is not their problem and `zcode version` must keep
+    // answering while the operator is diagnosing one.
+    refuseOnUnusableTempDir(allocator, &opts);
 
     // `--setting-sources user,project,local` gated zcode's own TOML layers
     // only, so a scope the operator left out still contributed its
@@ -2551,6 +2685,38 @@ fn dispatch(
     // rest of the process, like the parsed prompt it replaces.
     const merged_prompt = try cli.mergePipedStdinIntoPrompt(allocator, opts);
     defer if (merged_prompt) |p| allocator.free(p);
+
+    // A whitespace-only prompt is refused instead of being sent.
+    //
+    // Documented (errors, "Input contained only whitespace"): "In
+    // non-interactive mode, Claude Code refuses a prompt made up entirely of
+    // spaces, tabs, or newlines instead of sending it, because the API
+    // rejects messages with no visible text", and for a prompt argument
+    // "`claude` exits with `Error: Input contained only whitespace. Provide a
+    // prompt with text through stdin or as a prompt argument when using
+    // --print`". The version note says what it replaces: "Before v2.1.229,
+    // Claude Code sent the whitespace-only message to the API, which rejected
+    // the request with a 400 error."
+    //
+    // So the ABSENT REQUEST is as much the contract as the exit status: a
+    // script whose prompt variable came out empty must not be billed for a
+    // 400, and must not be billed for one on a side channel either -- which
+    // is why this sits here, in the one place every headless entry passes
+    // through, rather than inside `runHeadlessDispatch` or `runOneShot`. It
+    // is also deliberately AFTER `mergePipedStdinIntoPrompt`: piped stdin can
+    // be the whole prompt, so the text this checks has to be the final one.
+    //
+    // `--input-format stream-json` is excluded because its blank-message
+    // behaviour is a different documented one: there, "Claude Code ends the
+    // turn without calling the model and the session stays usable", which
+    // belongs to the message loop and not to startup.
+    if (promptIsWhitespaceOnly(opts)) {
+        try std_io.stderrWriter().writeAll(
+            "Error: Input contained only whitespace. " ++
+                "Provide a prompt with text through stdin or as a prompt argument when using --print\n",
+        );
+        std.process.exit(1);
+    }
 
     switch (opts.command) {
         .version => {
@@ -4899,4 +5065,58 @@ test "bench-r7: neither plugin-dir source set leaves the loader's transport unto
     try env_mod.setOverride(env_code_plugin_dirs, "rel/one");
     try applyPluginDirSources(allocator, &opts);
     try testing.expect(env_mod.getOverride(plugins_env) == null);
+}
+
+test "bench-r15 blank prompt: a whitespace-only non-interactive prompt is refused" {
+    // "In non-interactive mode, Claude Code refuses a prompt made up entirely
+    // of spaces, tabs, or newlines instead of sending it, because the API
+    // rejects messages with no visible text." The absent request is as much
+    // the contract as the exit status: before this check the blank prompt
+    // reached the provider and was billed a 400.
+    for ([_][]const u8{ "", " ", "   \t  ", "\n\n", " \r\n\t ", "\x0b" }) |blank| {
+        try testing.expect(promptIsWhitespaceOnly(&.{ .command = .run, .prompt = blank }));
+        try testing.expect(promptIsWhitespaceOnly(&.{ .command = .exec, .prompt = blank }));
+    }
+
+    // Visible text anywhere in the prompt is a prompt.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run, .prompt = "  hi  " }));
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run, .prompt = "." }));
+
+    // A missing prompt is a different, already-handled error (it may arrive
+    // over stdin), not this one.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run }));
+
+    // The interactive REPL and every other subcommand are untouched.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .repl, .prompt = "   " }));
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .version, .prompt = "   " }));
+
+    // `--input-format stream-json` has its own documented behaviour for a
+    // blank message ("ends the turn without calling the model and the session
+    // stays usable"), which belongs to the message loop, not to startup.
+    try testing.expect(!promptIsWhitespaceOnly(&.{
+        .command = .run,
+        .prompt = "   ",
+        .input_format = "stream-json",
+    }));
+}
+
+test "bench-r15 startup failure results: both halves of the documented gate" {
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    // Unset is the default, and nothing is written to stdout.
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+
+    try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "1");
+    try testing.expect(startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+
+    // "a session started with --output-format stream-json": the `json`
+    // format's contract is one JSON object for the run, and `text` has no
+    // message stream, so neither receives the line.
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "json" }));
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "text" }));
+    try testing.expect(!startupFailureResultsEnabled(&.{}));
+
+    try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "0");
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
 }

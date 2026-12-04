@@ -329,6 +329,18 @@ pub const TerminalReason = enum {
     /// before this reason existed such a turn exited 0 with raw
     /// `<tool_call>...` markup standing in for the answer.
     output_contract_violation,
+    /// The loop GAVE UP: it stopped itself before the round budget because
+    /// the turn was going nowhere -- the model re-issued an identical tool
+    /// call, so re-running it could only reproduce the same result.
+    ///
+    /// This is a stop, not a completion, and the difference is the exit code.
+    /// The guard used to set `.completed`, so a turn that the loop abandoned
+    /// mid-task reported `subtype: "success"`, `is_error: false` and exit 0,
+    /// with whatever text the model happened to repeat standing in for an
+    /// answer. Exit 0 is the one signal an automated caller trusts, which
+    /// makes "the loop gave up" the worst possible thing to report it for --
+    /// the same reasoning `output_contract_violation` above records.
+    no_progress,
 };
 
 pub const TurnResult = struct {
@@ -4438,7 +4450,10 @@ pub const AgentRuntime = struct {
                     {
                         self.allocator.free(round_sig);
                         emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
-                        terminal_reason = .completed;
+                        // `.no_progress`, NOT `.completed`: the loop is
+                        // abandoning the turn, so a headless caller must not
+                        // be told it succeeded. See that reason's doc comment.
+                        terminal_reason = .no_progress;
                         break;
                     }
                     self.allocator.free(last_round_sig);
@@ -5415,7 +5430,20 @@ pub const AgentRuntime = struct {
             // when an earlier terminal break (USD cap / structured-output cap)
             // did not already claim the turn -- a turn that hit its budget but
             // also exhausted its rounds should report the budget reason.
-            if (terminal_reason == .completed) terminal_reason = .max_turns;
+            //
+            // `.no_progress` is promoted here as well, and that direction is
+            // deliberate: the guard that sets it fires one statement before
+            // this `while` condition would have ended the same turn, so a
+            // `--max-turns N` run whose last response repeats a tool call
+            // reaches here having already been claimed by it. Both are
+            // errors, so neither reading can report a success -- but "ran out
+            // of rounds" is the more specific diagnosis and the one whose
+            // remedy ("increase max_tool_rounds") the message below actually
+            // gives, so the cap outranks the stall. The USD and
+            // structured-output caps still outrank both.
+            if (terminal_reason == .completed or terminal_reason == .no_progress) {
+                terminal_reason = .max_turns;
+            }
             const max_rounds_msg = "Stopped after reaching max tool rounds before the task produced a final answer. Increase max_tool_rounds or simplify the request, then retry.";
             try self.appendHistoryTurn(.assistant, max_rounds_msg);
             const next_final_text = try self.allocator.dupe(u8, max_rounds_msg);

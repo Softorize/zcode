@@ -15,7 +15,7 @@ pub const EditResult = struct {
 };
 
 pub fn editPromptInExternalEditor(allocator: std.mem.Allocator, initial_text: []const u8) !EditResult {
-    const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
+    const tmp_dir = @import("../core/temp_dir.zig").root();
     const editor = pickEditor();
 
     var path: ?[]u8 = null;
