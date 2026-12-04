@@ -78,6 +78,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-skills-field-does-not-preload-a-skill-hidden-from-the-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-skills-field-preloads-the-skill-body-into-the-subagent": {
       "category": "skills-commands-agents",
       "status": "pass"

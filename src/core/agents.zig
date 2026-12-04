@@ -491,7 +491,8 @@ pub fn hooksSettingsJson(allocator: std.mem.Allocator, spec: *const AgentSpec) !
 
 pub fn allowsAllTools(agent: *const AgentSpec) bool {
     if (agent.tools.len == 0) return false;
-    for (agent.tools) |tool| {
+    for (agent.tools) |raw| {
+        const tool = toolEntryHead(raw);
         if (std.mem.eql(u8, tool, "*") or eqlIgnoreCase(tool, "all")) return true;
     }
     return false;
@@ -516,22 +517,46 @@ pub fn restrictsTools(agent: *const AgentSpec) bool {
     return agent.tools.len > 0 and !allowsAllTools(agent);
 }
 
-/// The tool-position head of a `disallowedTools` entry: everything before an
-/// optional `(<specifier>)` tail, trimmed.
+/// The tool NAME one `tools:` or `disallowedTools:` entry is about, with a
+/// well-formed `(<specifier>)` tail dropped.
 ///
-/// "`disallowedTools` | Tools to deny, removed from inherited or specified
-/// list. Same format as `tools`. An entry with a specifier, such as `Bash(git
-/// push *)`, still **removes the whole tool**." An agent's deny list is a
-/// SET-SUBTRACTION on its tool set, not a permission rule: the narrow
-/// `Bash(git push *)` grammar belongs to `permissions.deny`, where it refuses
-/// one call and leaves the tool advertised.
+/// `tools` and `disallowedTools` share one grammar -- "`disallowedTools` |
+/// Tools to deny, removed from inherited or specified list. Same format as
+/// `tools`. An entry with a specifier, such as `Bash(git push *)`, still
+/// **removes the whole tool**" -- so an entry in EITHER list names its tool.
+/// An agent's lists are set operations on its tool set, not permission rules:
+/// the narrow `Bash(git push *)` grammar belongs to `permissions.deny`, where
+/// it refuses one call and leaves the tool advertised.
 ///
-/// Both seams that read the list -- the advertised set
-/// (`agent_tools.filterAgentSchemas`, which asks about the BARE tool name) and
-/// the dispatch gate -- therefore have to read the entry the same way, or one
-/// of them silently disagrees: an entry written with a specifier matched
-/// neither, so `Bash` stayed in the subagent's request and every `Bash` call
-/// it made was permitted.
+/// This is the one head-extraction predicate for both lists, so every seam
+/// that reads either of them reads one spelling the same way. In particular it
+/// is the same closing-paren-required shape as
+/// `agent_tools.agentToolEntryName`, which is what the zero-tools ADMISSION
+/// gate measures `tools:` entries with: a definition that passes admission and
+/// then matches nothing in `allowsTool` launches a subagent with an empty
+/// advertised tool set and no refusal, which is exactly what `tools: Bash(git
+/// log *)` used to do.
+pub fn toolEntryHead(entry: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ')') {
+        if (std.mem.indexOfScalar(u8, trimmed, '(')) |open| {
+            if (open > 0) return std.mem.trim(u8, trimmed[0..open], " \t");
+        }
+    }
+    return trimmed;
+}
+
+/// The head of a `disallowedTools` entry. Deliberately WIDER than
+/// `toolEntryHead`: it cuts at the first `(` whether or not the entry closes
+/// it, so a malformed `Bash(git push *` still subtracts `Bash`.
+///
+/// The asymmetry is the fail-closed direction. On the allow side a head that
+/// does not resolve is caught by the admission gate, which refuses the spawn
+/// outright (`zeroToolsSpawnRefusal`) rather than silently granting a tool; on
+/// the deny side there is nothing below to catch it, and reading a typo as
+/// "deny nothing" is how `Bash` stays in a subagent's request. For every
+/// well-formed entry the two agree, so this is only ever a superset: see the
+/// test "a deny head is never narrower than an allow head".
 fn disallowedToolHead(entry: []const u8) []const u8 {
     const head = if (std.mem.indexOfScalar(u8, entry, '(')) |idx| entry[0..idx] else entry;
     return std.mem.trim(u8, head, " \t\r\n");
@@ -556,8 +581,12 @@ pub fn allowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
         if (eqlIgnoreCase(disallowedToolHead(tool), tool_name)) return false;
     }
     if (agent.tools.len == 0 or allowsAllTools(agent)) return true;
+    // The allow half reads the entry through the same head extraction as the
+    // deny half: `tools` and `disallowedTools` are documented as one grammar,
+    // so `tools: Bash(git log *)` names `Bash` here exactly as it does in the
+    // admission gate that already let the spawn through.
     for (agent.tools) |tool| {
-        if (eqlIgnoreCase(tool, tool_name)) return true;
+        if (eqlIgnoreCase(toolEntryHead(tool), tool_name)) return true;
     }
     return false;
 }
@@ -2665,6 +2694,80 @@ test "bench-r16: a disallowedTools entry with a specifier removes the whole tool
     // An agent with ONLY a deny list still restricts, or the advertised-set
     // filter never runs and the tool stays in the request.
     try testing.expect(restrictsTools(&agent));
+}
+
+test "bench-r16-r2: a tools entry with a specifier names its tool on the ALLOW side too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `disallowedTools` is "Same format as `tools`", so the same grammar has
+    // to mean the same thing in both lists. The regression: the deny loop
+    // read the entry's head while the allow loop compared the raw text, so
+    // `tools: Bash(git log *)` resolved through the zero-tools ADMISSION gate
+    // (which strips the specifier) and then matched nothing in `allowsTool` --
+    // the subagent launched with an empty advertised tool set and no refusal.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "logger.md",
+        .data = "---\nname: logger\ndescription: Reads history.\ntools: Bash(git log *), Read\n---\nYou are the logger.\n",
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "logger.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "logger.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    // Stored verbatim, as the deny side is: `agents show` round-trips the file.
+    try testing.expectEqual(@as(usize, 2), agent.tools.len);
+    try testing.expectEqualStrings("Bash(git log *)", agent.tools[0]);
+
+    try testing.expect(allowsTool(&agent, "Bash"));
+    try testing.expect(allowsTool(&agent, "bash"));
+    try testing.expect(allowsTool(&agent, "Read"));
+    // Non-vacuous: the list is still an ALLOWLIST, not a pass-through.
+    try testing.expect(!allowsTool(&agent, "Write"));
+    try testing.expect(restrictsTools(&agent));
+
+    // ...and the head extraction is shared with `allowsAllTools`, so a
+    // wildcard entry written with a specifier is still a wildcard.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "star.md",
+        .data = "---\nname: star\ndescription: d\ntools: \"*(anything)\"\n---\nbody\n",
+    });
+    const star_path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "star.md");
+    defer testing.allocator.free(star_path);
+    var star = try loadMarkdownFile(testing.allocator, star_path, "star.md", .workspace);
+    defer star.deinit(testing.allocator);
+    try testing.expect(allowsAllTools(&star));
+}
+
+test "bench-r16-r2: a deny head is never narrower than an allow head" {
+    // The one asymmetry left between the two lists, pinned so it can only be
+    // the fail-closed direction: whenever `toolEntryHead` strips a specifier
+    // the two agree, and where it does not the deny side strips MORE, so a
+    // malformed entry subtracts its tool instead of silently keeping it.
+    const entries = [_][]const u8{
+        "Bash",
+        "Bash(git push *)",
+        " Bash(git push *) ",
+        "Bash(git push *", // unterminated: the fail-closed case
+        "mcp__reports__run(x)",
+        "(leading)",
+        "*",
+    };
+    for (entries) |entry| {
+        const allow_head = toolEntryHead(entry);
+        const deny_head = disallowedToolHead(entry);
+        if (std.mem.indexOfScalar(u8, allow_head, '(') == null) {
+            // A head a tool name could equal: both lists read it the same way.
+            try testing.expectEqualStrings(allow_head, deny_head);
+        } else {
+            // The allow side kept a specifier, so it can match no tool name at
+            // all -- and the deny side must still have found the tool.
+            try testing.expect(deny_head.len < allow_head.len);
+            try testing.expect(std.mem.indexOfScalar(u8, deny_head, '(') == null);
+        }
+    }
 }
 
 test "bench-r16: restrictsTools covers both halves of a definition" {

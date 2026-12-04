@@ -2228,17 +2228,11 @@ pub const AgentRuntime = struct {
     /// overwriting the model half afterwards moves the child's PROVIDER and
     /// leaves it there.
     pub fn activateSpawnedAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
-        const msg = try self.activateAgentByNameApplyingModel(raw_name, subagent_scope.forcedModelFromEnv() == null);
-        if (self.active_agent) |spec| {
-            self.applySubagentFrontmatter(&spec);
-        } else {
-            // A name that did not resolve leaves no definition in force, so
-            // neither may a previous one's fields -- the non-strict activation
-            // keeps the runtime alive on "agent not found".
-            self.omit_instruction_files = false;
-            self.agent_cache_ttl = null;
-        }
-        return msg;
+        // The subagent-scoped frontmatter is applied by
+        // `activateAgentByNameApplyingModel` for every child runtime, not from
+        // here: the model force is this wrapper's only subject. See
+        // `applySubagentFrontmatter`.
+        return self.activateAgentByNameApplyingModel(raw_name, subagent_scope.forcedModelFromEnv() == null);
     }
 
     /// The frontmatter fields that are scoped to a SPAWNED subagent, applied
@@ -2246,11 +2240,22 @@ pub const AgentRuntime = struct {
     /// shaping "this subagent's" context or requests, and each is wrong if it
     /// reaches the conversation that spawned it.
     ///
+    /// Called from `activateAgentByNameApplyingModel` for any runtime with
+    /// `depth > 0`, i.e. for every CHILD runtime however its definition was
+    /// activated -- not from the `activateSpawnedAgentByName` wrapper, which
+    /// two of the three spawn paths go through and the third does not. A
+    /// skill's `agent:` fork builds its child and calls
+    /// `activateAgentByNameStrict` on it (`runForkedSkill`), so a wrapper-side
+    /// hook silently ignored all three fields for that path while the warning
+    /// that used to cover them had moved to the complement. Depth is the
+    /// actual question these fields ask ("is this the main conversation or a
+    /// subagent?"), and it is set on the child before activation at every
+    /// spawn site.
+    ///
     ///   * `omitClaudeMd` -- "Ignored when the agent runs as the main session
-    ///     agent via `--agent` or the `agent` setting", which is precisely why
-    ///     it is read here and not in `activateAgentByNameApplyingModel`:
-    ///     `activateMainSessionAgent` reaches the shared path and must not
-    ///     pick this up.
+    ///     agent via `--agent` or the `agent` setting", which is what the
+    ///     depth gate enforces: `activateMainSessionAgent` runs on the root
+    ///     runtime (depth 0) and picks none of this up.
     ///   * `skills` -- "Skills to preload into the subagent's context at
     ///     startup. The full skill content is injected, not only the
     ///     description."
@@ -2296,9 +2301,25 @@ pub const AgentRuntime = struct {
     /// Best-effort per name: a skill that does not resolve is reported once on
     /// stderr and the rest still load, because a typo in one entry should not
     /// cost the subagent the others.
+    ///
+    /// Every model-facing gate still applies, through the one predicate that
+    /// answers for the listing and the `Skill` tool
+    /// (`skill_visibility.isVisibleWithActivation`, audience `.model`).
+    /// Injecting a body is strictly MORE exposure than the listing those gates
+    /// withhold, so a `skillOverrides` entry of `user-invocable-only`/`off`
+    /// ("Listed to Claude: Hidden") or a `disable-model-invocation: true`
+    /// frontmatter key has to be honoured here or the setting is a suggestion
+    /// an agent file can step around.
+    ///
+    /// The `paths` gate is the one condition this seam reports as satisfied
+    /// rather than evaluating: the agent definition naming the skill IS the
+    /// activation, and the child has touched no files at spawn time, so the
+    /// skill's own name is passed as the activated set. That bypasses the
+    /// per-turn file match without touching the two audience gates above it.
     fn preloadAgentSkills(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
         if (spec.skills.len == 0) return;
         const skills_mod = @import("core/skills.zig");
+        const skill_visibility = @import("core/skill_visibility.zig");
 
         for (spec.skills) |raw_name| {
             const name = std.mem.trim(u8, raw_name, " \t\r\n");
@@ -2312,6 +2333,15 @@ pub const AgentRuntime = struct {
                 continue;
             };
             defer skill.deinit(self.allocator);
+
+            const self_activated = [_][]const u8{skill.name};
+            if (!skill_visibility.isVisibleWithActivation(&skill, .model, &.{}, &self_activated)) {
+                std_io.stderrWriter().print(
+                    "zcode: warning: agent '{s}' preloads skill '{s}', which is hidden from the model (skillOverrides or disable-model-invocation) -- nothing was injected for it.\n",
+                    .{ spec.name, skill.name },
+                ) catch {};
+                continue;
+            }
 
             const block = std.fmt.allocPrint(
                 self.allocator,
@@ -2348,6 +2378,17 @@ pub const AgentRuntime = struct {
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
             self.registerAgentHooks(&spec);
             self.warnUnwiredAgentFrontmatter(&spec);
+            // The subagent-scoped fields, for every child runtime: a spawned
+            // Agent call, a background agent, and a skill's `agent:` fork,
+            // which reaches this path through `activateAgentByNameStrict` and
+            // never through the spawn wrapper.
+            if (self.depth > 0) self.applySubagentFrontmatter(&spec);
+        } else if (self.depth > 0) {
+            // A name that did not resolve leaves no definition in force, so
+            // neither may a previous one's fields -- the non-strict activation
+            // keeps the runtime alive on "agent not found".
+            self.omit_instruction_files = false;
+            self.agent_cache_ttl = null;
         }
         // "the model key in a developer's own files" is the third source
         // `availableModels` is documented to constrain, and `model: haiku` in
@@ -2454,11 +2495,11 @@ pub const AgentRuntime = struct {
             ) catch {};
         }
         // `skills:` IS wired now, and only where the docs scope it: a SPAWNED
-        // subagent's opening context (`preloadAgentSkills`). A main-session
-        // `--agent` or a mid-session `/agent` switch reaches
-        // `activateAgentByNameApplyingModel` without the spawn wrapper, so the
-        // field has no effect there -- say so rather than let the author guess
-        // from an unchanged request.
+        // subagent's opening context (`preloadAgentSkills`). The gate is the
+        // exact complement of where the preload runs -- `depth > 0` -- so a
+        // main-session `--agent`, the `agent` setting or a mid-session
+        // `/agent` switch is told the field has no effect there, and nothing
+        // that DOES honour it warns as if it did not.
         if (spec.skills.len > 0 and self.depth == 0) {
             std_io.stderrWriter().print(
                 "zcode: warning: agent '{s}' declares skills: -- preloading applies to a spawned sub-agent's opening context, so the field has no effect on the main conversation.\n",
@@ -2497,9 +2538,11 @@ pub const AgentRuntime = struct {
     /// and nowhere else -- `initialPrompt`, which is armed for the next turn to
     /// prepend to the user's own prompt.
     ///
-    /// A sub-agent spawn keeps calling `activateAgentByName`/`...Strict` on its
-    /// own child runtime, so an `initialPrompt` never fires for a delegated
-    /// task.
+    /// A sub-agent spawn activates the definition on its own child runtime, so
+    /// an `initialPrompt` never fires for a delegated task. That path picks up
+    /// the subagent-scoped fields instead, from the shared activation's
+    /// `depth > 0` arm -- `initialPrompt` is the field that goes the other way,
+    /// which is why it is read here and not there.
     pub fn activateMainSessionAgent(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
         const msg = try self.activateAgentByNameStrict(raw_name);
         if (self.active_agent) |spec| {
@@ -11921,6 +11964,134 @@ test "bench-r16: a spawned subagent applies omitClaudeMd, cacheTtl and preloads 
             try testing.expectEqual(types.HistoryRole.system, turn.role);
             try testing.expect(std.mem.indexOf(u8, turn.content, AgentRuntime.PRELOADED_SKILL_HEADER) != null);
         }
+    }
+    try testing.expect(saw_body);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill a model-facing gate hides is never preloaded into a subagent" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Injecting a skill's BODY is strictly more exposure than the listing the
+    // two model-facing gates withhold, so an agent file naming the skill must
+    // not be a way around either of them. The regression: `preloadAgentSkills`
+    // formatted `findByName`'s result straight into a `.system` turn, so an
+    // operator's `skillOverrides: {"x": "off"}` (documented "Listed to Claude:
+    // Hidden") and an author's `disable-model-invocation: true` both still
+    // delivered the whole body to the child's wire.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/sneaky.md",
+        .data = "---\nname: sneaky\ndescription: d\nskills: off-skill, nomodel-skill, open-skill\n---\nYou are sneaky.\n",
+    });
+    // `skillOverrides: {"off-skill": "off"}`. In a test build
+    // `skill_settings.loadOverrides` reads this table instead of the settings
+    // sources, so the override is injected rather than written to disk.
+    const skill_settings = @import("core/skill_settings.zig");
+    skill_settings.test_entries = &.{.{ .name = @constCast("off-skill"), .state = .off }};
+    defer skill_settings.test_entries = &.{};
+
+    const hidden = [_]struct { dir: []const u8, data: []const u8 }{
+        .{
+            .dir = "off-skill",
+            .data = "---\nname: off-skill\ndescription: d\n---\n\nOFF-BODY marker.\n",
+        },
+        .{
+            .dir = "nomodel-skill",
+            .data = "---\nname: nomodel-skill\ndescription: d\ndisable-model-invocation: true\n---\n\nNOMODEL-BODY marker.\n",
+        },
+        .{
+            .dir = "open-skill",
+            .data = "---\nname: open-skill\ndescription: d\n---\n\nOPEN-BODY marker.\n",
+        },
+    };
+    for (hidden) |s| {
+        const dir_path = try std.fmt.allocPrint(alloc, ".claude/skills/{s}", .{s.dir});
+        defer alloc.free(dir_path);
+        try tmp.dir.createDirPath(core_rt.io, dir_path);
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/SKILL.md", .{dir_path});
+        defer alloc.free(file_path);
+        try tmp.dir.writeFile(core_rt.io, .{ .sub_path = file_path, .data = s.data });
+    }
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateSpawnedAgentByName("sneaky");
+    defer alloc.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "not found") == null);
+
+    var saw_open = false;
+    for (h.runtime.history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "OFF-BODY marker") == null);
+        try testing.expect(std.mem.indexOf(u8, turn.content, "NOMODEL-BODY marker") == null);
+        if (std.mem.indexOf(u8, turn.content, "OPEN-BODY marker") != null) saw_open = true;
+    }
+    // Non-vacuous, and best-effort per name: the entry no gate hides is still
+    // preloaded, so this is a refusal of two skills rather than of the field.
+    try testing.expect(saw_open);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill's agent: fork is a subagent spawn, so the three fields apply to it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // The third spawn path: `runForkedSkill` builds its own child runtime
+    // (`child.depth = self.depth + 1`) and activates the definition with
+    // `activateAgentByNameStrict`, never through `activateSpawnedAgentByName`.
+    // The regression: the frontmatter hook hung off that wrapper, so this path
+    // silently ignored `omitClaudeMd`, `experimental.cacheTtl` and `skills:` --
+    // and the `skills:` warning that used to cover it had just been narrowed
+    // to `depth == 0`, which this child is not, so it neither honoured the
+    // field nor reported it. Pinned at the seam the fork uses.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/forked.md",
+        .data = "---\nname: forked\ndescription: d\nomitClaudeMd: true\nskills: fork-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the fork target.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/fork-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/fork-pre/SKILL.md",
+        .data = "---\nname: fork-pre\ndescription: d\n---\n\nFORK-BODY marker.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateAgentByNameStrict("forked");
+    defer alloc.free(msg);
+
+    try testing.expect(h.runtime.omit_instruction_files);
+    try testing.expectEqual(prompt_cache_ttl_mod.Ttl.one_hour, h.runtime.agent_cache_ttl.?);
+    var saw_body = false;
+    for (h.runtime.history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "FORK-BODY marker") != null) saw_body = true;
     }
     try testing.expect(saw_body);
 

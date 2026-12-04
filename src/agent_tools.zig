@@ -1074,7 +1074,14 @@ pub fn resolveSearchTools(
     // (4) the active subagent's own `tools:` allowlist, which has to leave
     // `Bash` out for the restore to apply.
     if (active_agent) |agent| {
-        if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
+        // `restrictsTools`, the same predicate the advertised-set filter and
+        // the dispatch gate ask: an agent that narrows its set with ONLY a
+        // `disallowedTools: [Bash]` entry has dropped Bash just as surely as
+        // one that left it off a `tools:` list, so the restore applies to it
+        // too. The old `tools.len > 0 and !allowsAllTools` shape answered
+        // "no narrowing" for that definition and left the child with neither
+        // Bash nor the search tools.
+        if (agents_mod.restrictsTools(&agent) and
             !agents_mod.allowsTool(&agent, "Bash"))
         {
             if (agents_mod.allowsTool(&agent, "Glob")) out.glob = true;
@@ -1182,7 +1189,14 @@ pub const ToolVisibility = struct {
     pub fn allows(self: ToolVisibility, tool_name: []const u8) bool {
         if (self.read_only_tools and !isReadOnlyTool(tool_name)) return false;
         if (self.active_agent) |agent| {
-            if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent) and
+            // `restrictsTools`, not the old `tools.len > 0 and
+            // !allowsAllTools` shape: this predicate is what filters the
+            // DEFERRED half of the tool set (the names in the MCP system
+            // reminder) and what `ToolSearch` asks before serving a schema,
+            // so an agent that declares only `disallowedTools` -- or `tools:
+            // ["*"]` plus a deny entry -- had a denied MCP tool advertised by
+            // name and its schema served on request.
+            if (agents_mod.restrictsTools(&agent) and
                 !agents_mod.allowsTool(&agent, tool_name)) return false;
         }
         if (self.has_cli_filters and isToolBlockedByCliFlags(self.cfg, tool_name)) return false;
@@ -1365,14 +1379,13 @@ fn agentMcpEntryAwaitsConfiguredServer(entry: []const u8, mcp: ?*mcp_client.Clie
 /// whole tool" -- so a specifier in either list names its tool, and
 /// `tools: Bash(git log:*)` must resolve to `Bash` rather than be reported as
 /// a misspelling of nothing.
+///
+/// One definition, shared with the rule that MATCHES those entries
+/// (`agents.allowsTool`): this gate deciding an entry resolves while the
+/// matcher read the raw text is how `tools: Bash(git log *)` passed admission
+/// and then advertised no tools at all.
 fn agentToolEntryName(entry: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, entry, " \t\r\n");
-    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ')') {
-        if (std.mem.indexOfScalar(u8, trimmed, '(')) |open| {
-            if (open > 0) return std.mem.trim(u8, trimmed[0..open], " \t");
-        }
-    }
-    return trimmed;
+    return agents_mod.toolEntryHead(entry);
 }
 
 /// Does one entry resolve against any of `names`?
@@ -12535,6 +12548,81 @@ test "bench-r9 mcp-tool-advertisement: a deferred MCP name obeys the switches th
         try testing.expectEqual(@as(usize, 1), kept.len);
         try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
     }
+}
+
+test "bench-r16-r2: the name-only seams honour a definition that narrows with disallowedTools alone" {
+    // The regression: `ToolVisibility.allows` kept the pre-`restrictsTools`
+    // gate (`tools.len > 0 and !allowsAllTools`), so for the two shapes that
+    // predicate reads as "no narrowing" -- a definition with ONLY
+    // `disallowedTools`, and `tools: ["*"]` plus a deny entry -- the DEFERRED
+    // half of the tool set was not filtered at all: the denied MCP tool was
+    // still named to the model in the MCP system reminder, and `ToolSearch`
+    // still served its schema on request.
+    const config_mod = @import("core/config.zig");
+    const names = [_][]const u8{ "mcp__bench__echo", "mcp__bench__fetch" };
+
+    const cases = [_]struct {
+        tools: []const []const u8,
+        disallowed: []const []const u8,
+    }{
+        // A deny list and nothing else.
+        .{ .tools = &.{}, .disallowed = &.{"mcp__bench__echo"} },
+        // The same hole from the other direction: a wildcard plus a deny.
+        .{ .tools = &.{"*"}, .disallowed = &.{"mcp__bench__echo"} },
+        // "Same format as `tools`", and a specifier "still removes the whole
+        // tool" -- so this spelling has to reach the name list too.
+        .{ .tools = &.{}, .disallowed = &.{"mcp__bench__echo(x)"} },
+    };
+
+    for (cases) |c| {
+        var cfg = try config_mod.Config.init(testing.allocator);
+        defer cfg.deinit(testing.allocator);
+
+        var agent = try searchToolTestAgent(c.tools);
+        defer agent.deinit(testing.allocator);
+        testing.allocator.free(agent.disallowed_tools);
+        const deny = try testing.allocator.alloc([]u8, c.disallowed.len);
+        for (c.disallowed, 0..) |entry, i| deny[i] = try testing.allocator.dupe(u8, entry);
+        agent.disallowed_tools = deny;
+
+        const visibility = ToolVisibility.resolve(&cfg, null, "/repo", agent, false);
+
+        // What `ToolSearch` asks before it serves a schema
+        // (`dispatchFilter` -> this predicate).
+        try testing.expect(!visibility.allows("mcp__bench__echo"));
+        // Non-vacuous: the sibling the definition says nothing about is still
+        // advertised, so this is a subtraction and not an empty tool set.
+        try testing.expect(visibility.allows("mcp__bench__fetch"));
+
+        // ...and the deferred NAME list the MCP system reminder carries.
+        const kept = try filterToolNames(testing.allocator, &names, visibility);
+        defer tool_registry.freeToolNames(testing.allocator, kept);
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expectEqualStrings("mcp__bench__fetch", kept[0]);
+    }
+}
+
+test "bench-r16-r2: a definition that drops Bash with disallowedTools alone restores the search tools" {
+    // Arm (4) of the search-tool restore carried the same stale predicate, so
+    // a subagent that removed Bash through `disallowedTools` -- rather than by
+    // leaving it off a `tools:` list -- was left with neither Bash nor the
+    // search tools it stands in for.
+    if (!tool_registry.search_tools_out_of_default_set) return error.SkipZigTest;
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var agent = try searchToolTestAgent(&.{});
+    defer agent.deinit(testing.allocator);
+    testing.allocator.free(agent.disallowed_tools);
+    const deny = try testing.allocator.alloc([]u8, 1);
+    deny[0] = try testing.allocator.dupe(u8, "Bash(git push *)");
+    agent.disallowed_tools = deny;
+
+    try testing.expect(!agents_mod.allowsTool(&agent, "Bash"));
+    const search = resolveSearchTools(&cfg, null, "/repo", agent, false, &.{});
+    try testing.expect(search.glob);
+    try testing.expect(search.grep);
 }
 
 /// An `AgentSpec` whose `tools:` list is `tools`, allocated from
