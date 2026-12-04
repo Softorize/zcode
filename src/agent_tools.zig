@@ -1232,8 +1232,11 @@ pub const AgentToolsAdmission = struct {
     unrecognized: []const []const u8,
     /// Pattern entries that are well formed but matched nothing in this
     /// session: the documented "Matched no tools in this session" group
-    /// (`mcp__github__*` with no GitHub MCP server connected). Borrowed from
-    /// the spec.
+    /// (`mcp__github__*` with no GitHub MCP server connected). A server this
+    /// session has CONFIGURED but not listed yet does not land here -- see
+    /// `agentMcpEntryAwaitsConfiguredServer`, which is where zcode's lazy
+    /// connection is reconciled with the documented group. Borrowed from the
+    /// spec.
     unmatched: []const []const u8,
 
     /// Must this spawn be refused? True only when the spec declared a
@@ -1249,7 +1252,74 @@ pub const AgentToolsAdmission = struct {
 /// plain builtin names) from paying for a tool collection per spawn.
 fn agentToolEntryNeedsSessionLookup(entry: []const u8) bool {
     if (std.mem.indexOfAny(u8, entry, "*?") != null) return true;
+    return agentToolEntryIsMcp(entry);
+}
+
+fn agentToolEntryIsMcp(entry: []const u8) bool {
     return entry.len >= 5 and std.ascii.eqlIgnoreCase(entry[0..5], "mcp__");
+}
+
+/// Is this `mcp__…` entry about `server`?
+///
+/// `mcp__<server>` on its own names the whole server -- that is how an MCP
+/// permission rule spells "every tool on this server", and the error's own
+/// advice contrasts it with the longer form: "With the shorter
+/// `mcp__reports`, which names a server called `reports`, the subagent gets
+/// none of the `reports__v2` tools". Anything under `mcp__<server>__` is one
+/// of that server's tools, or a glob over them.
+///
+/// A server name may itself contain `__` -- the documented example is
+/// `reports__v2` in `mcp__reports__v2__get_totals` -- so the server is
+/// matched whole rather than read off as the segment before the first `__`.
+fn agentMcpEntryTargetsServer(entry: []const u8, server: []const u8) bool {
+    if (!agentToolEntryIsMcp(entry)) return false;
+    const rest = entry[5..];
+    // `mcp__<server>`, including a glob that covers it (`mcp__*`, `mcp__git*`).
+    if (permission_rules_mod.globMatchCase(rest, server, true)) return true;
+    // `mcp__<server>__<anything>`.
+    if (rest.len <= server.len + 2) return false;
+    if (!std.ascii.eqlIgnoreCase(rest[0..server.len], server)) return false;
+    return std.mem.eql(u8, rest[server.len .. server.len + 2], "__");
+}
+
+/// bench-r15 fix-up: is this entry about an MCP server this session has
+/// CONFIGURED but whose tool names it does not know yet?
+///
+/// zcode connects MCP servers lazily. A server in `.mcp.json` or
+/// `~/.claude.json` has no session and no cached `tools/list` until something
+/// calls one of its tools: `mcp/client.loadsToolsUpfront` connects only an
+/// `alwaysLoad` server and one this invocation passed with `--mcp-config`,
+/// and even that startup phase "leaves the remaining servers for on-demand
+/// connection" once its budget runs out. `tool_schemas` then drops such a
+/// server from the collected set entirely (`cachedToolList(…) orelse
+/// continue`), so on a cold session it contributes NO `mcp__<server>__…`
+/// names -- and an agent whose `tools:` list names only its tools would be
+/// refused outright, for being early rather than for being wrong.
+///
+/// The reference has no such state: it connects every configured server at
+/// session start, so the documented "Matched no tools in this session ...
+/// such as `mcp__github__*` with no GitHub MCP server connected" is about a
+/// server that is not there, not one that is merely idle. Hence the line
+/// drawn here: a configured server whose tools are still unknown RESOLVES,
+/// and only an entry naming a server this session has never heard of is
+/// reported as matching nothing. That is also the side of the ambiguity this
+/// gate promises to land on (see `AgentToolsAdmission`) -- it may never
+/// refuse something that would have worked.
+///
+/// A server whose tools this session DOES know (a live session, or a cached
+/// `tools/list`) is skipped: its real names are already in the collected set,
+/// so a miss against them is a real miss and reports as documented.
+fn agentMcpEntryAwaitsConfiguredServer(entry: []const u8, mcp: ?*mcp_client.Client) bool {
+    const client = mcp orelse return false;
+    if (!agentToolEntryIsMcp(entry)) return false;
+    const servers = client.list() catch return false;
+    defer mcp_client.freeServers(client.allocator, servers);
+    for (servers) |server| {
+        if (client.isConnected(server.name)) continue;
+        if (client.cachedToolList(server.name) != null) continue;
+        if (agentMcpEntryTargetsServer(entry, server.name)) return true;
+    }
+    return false;
 }
 
 /// The tool NAME one `tools:`/`disallowedTools:` entry is about, with any
@@ -1270,9 +1340,21 @@ fn agentToolEntryName(entry: []const u8) []const u8 {
     return trimmed;
 }
 
+/// Does one entry resolve against any of `names`?
+///
+/// A name glob, plus the one MCP shorthand the error's own advice relies on:
+/// `mcp__<server>` with no wildcard "names a server called `reports`", whose
+/// tools are spelled `mcp__reports__…`, so a bare server entry resolves
+/// against that server's tools even though it globs none of them. Widening
+/// here can only ever ADMIT, which is the only direction this gate is allowed
+/// to be wrong in.
 fn agentToolEntryMatchesAny(entry: []const u8, names: []const []const u8) bool {
     for (names) |candidate| {
         if (permission_rules_mod.globMatchCase(entry, candidate, true)) return true;
+        if (agentToolEntryIsMcp(entry) and
+            candidate.len > entry.len + 2 and
+            std.ascii.eqlIgnoreCase(candidate[0..entry.len], entry) and
+            std.mem.eql(u8, candidate[entry.len .. entry.len + 2], "__")) return true;
     }
     return false;
 }
@@ -1342,6 +1424,9 @@ pub fn admitAgentTools(
     for (unresolved.items) |entry| {
         if (agentToolEntryNeedsSessionLookup(entry)) {
             if (agentToolEntryMatchesAny(entry, session_names)) return none;
+            // ...and a configured server this session has not listed yet
+            // counts as resolved: see `agentMcpEntryAwaitsConfiguredServer`.
+            if (agentMcpEntryAwaitsConfiguredServer(entry, mcp)) return none;
             try unmatched.append(entry);
         } else {
             try unrecognized.append(entry);
@@ -13622,4 +13707,151 @@ test "bench-r15: an entry with a call-shape specifier resolves to its tool" {
     const msg = (try zeroToolsVerdict(&.{"Grpe(x:*)"}, &.{})) orelse
         return error.TestExpectedRefusal;
     testing.allocator.free(msg);
+}
+
+test "bench-r15: the gate reads an agent FILE's tools list, in every YAML spelling" {
+    // The gate is only as good as the entries the frontmatter parser hands
+    // it, and nothing above exercises that path: these specs are built
+    // in-memory with already-clean names. `tools` is documented as "a
+    // comma-separated string such as `Read, Grep, Bash` or a YAML list", so
+    // an agent FILE written either way has to be admitted -- a parse that
+    // yields `[Read` / `Grep]` turns a legitimate definition into an agent
+    // that can never be launched, and names the author's own `Read` as the
+    // misspelling.
+    const cases = [_][]const u8{
+        "tools: Read, Grep\n",
+        "tools: [Read, Grep]\n",
+        "tools: [\"Read\", \"Grep\"]\n",
+        "tools:\n  - Read\n  - Grep\n",
+        // The comma-separated form is a plain YAML string, so it may be
+        // written as a quoted one.
+        "tools: \"Read, Grep\"\n",
+    };
+    const rt = @import("zcode_runtime");
+    for (cases) |tools_line| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, ".claude/agents");
+        const body = try std.fmt.allocPrint(
+            testing.allocator,
+            "---\nname: bench-r15-flow\ndescription: d\n{s}---\nBody.\n",
+            .{tools_line},
+        );
+        defer testing.allocator.free(body);
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = ".claude/agents/bench-r15-flow.md",
+            .data = body,
+        });
+
+        const cwd = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+        defer testing.allocator.free(cwd);
+
+        var agent = (try agents_mod.findByName(testing.allocator, cwd, "bench-r15-flow")) orelse
+            return error.TestAgentNotFound;
+        defer agent.deinit(testing.allocator);
+
+        try testing.expectEqual(@as(usize, 2), agent.tools.len);
+        if (try zeroToolsRefusal(testing.allocator, &agent, null, null)) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ tools_line, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+}
+
+test "bench-r15: an MCP server configured but not yet connected resolves its entries" {
+    // zcode connects MCP servers lazily, so on a cold session a server from
+    // `.mcp.json` has no session and no cached `tools/list` and contributes
+    // no names at all. Refusing the agent for that would be refusing it for
+    // being early: the tool is reachable the moment the first call connects
+    // the server. The reference has no such state -- it connects every
+    // configured server at session start -- so the documented "no GitHub MCP
+    // server connected" is a server that is not configured, which is the
+    // line `agentMcpEntryAwaitsConfiguredServer` draws.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const registry_path = try std.fs.path.join(testing.allocator, &.{ root, "registry.json" });
+    defer testing.allocator.free(registry_path);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry_path);
+    defer client.deinit();
+    // Configured, never connected: no session, no cached tool list.
+    try client.add("github", "node gh.js");
+    try client.add("reports__v2", "node reports.js");
+    try testing.expect(!client.isConnected("github"));
+
+    const admitted = [_][]const u8{
+        // The documented wildcard spelling, and the one the error text's own
+        // advice tells the user to write.
+        "mcp__github__*",
+        // A named tool on it: unknowable until the server is listed.
+        "mcp__github__create_issue",
+        // "For that server, write `mcp__reports__v2__*`" -- a server name
+        // that itself contains `__`, so the server cannot be read off as the
+        // segment before the first `__`.
+        "mcp__reports__v2__get_totals",
+        "mcp__reports__v2__*",
+    };
+    for (admitted) |entry| {
+        var agent = try zeroToolsTestAgent(&.{entry}, &.{});
+        defer agent.deinit(testing.allocator);
+        if (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) |msg| {
+            defer testing.allocator.free(msg);
+            std.debug.print("unexpected refusal for '{s}': {s}\n", .{ entry, msg });
+            return error.TestUnexpectedRefusal;
+        }
+    }
+
+    // A server this session has never heard of is still the documented
+    // "matched no tools in this session": fail-closed is not the question
+    // here, but a gate that admits every `mcp__…` entry would report nothing
+    // at all, and the user would never learn the server is missing.
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__gitlab__*"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const msg = (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) orelse
+            return error.TestExpectedRefusal;
+        defer testing.allocator.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "mcp__gitlab__*") != null);
+    }
+}
+
+test "bench-r15: once a server's tools ARE known, a miss against them is still a miss" {
+    // The admit-while-unknown arm above must not become "any mcp__ entry
+    // passes". A server whose `tools/list` this session has seen contributes
+    // its real names, so an entry that misses them misses for real and is
+    // reported as documented.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const registry_path = try std.fs.path.join(testing.allocator, &.{ root, "registry.json" });
+    defer testing.allocator.free(registry_path);
+
+    var client = try mcp_client.Client.init(testing.allocator, registry_path);
+    defer client.deinit();
+    try client.add("github", "node gh.js");
+    const tools = try mcp_client.parseToolsResponse(testing.allocator,
+        \\{"result":{"tools":[{"name":"create_issue","inputSchema":{"type":"object"}}]}}
+    );
+    defer mcp_client.freeToolInfos(testing.allocator, tools);
+    client.cacheToolList("github", tools);
+
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__github__create_issue"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const none = try zeroToolsRefusal(testing.allocator, &agent, &client, null);
+        try testing.expect(none == null);
+    }
+    {
+        var agent = try zeroToolsTestAgent(&.{"mcp__github__create_isue"}, &.{});
+        defer agent.deinit(testing.allocator);
+        const msg = (try zeroToolsRefusal(testing.allocator, &agent, &client, null)) orelse
+            return error.TestExpectedRefusal;
+        defer testing.allocator.free(msg);
+        try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
+    }
 }
