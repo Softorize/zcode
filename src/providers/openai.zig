@@ -816,7 +816,7 @@ test "a listing deadline is honoured verbatim and never raised to the generation
     // Same on the cloud flavor, which has no floor of its own.
     var cloud = try create(testing.allocator, .{
         .name = "openai",
-        .api_key = "k",
+        .api_key = "k", // sast: allow -- test fixture, not a real key
         .base_url = null,
         .timeout_ms = 600_000,
         .retry_count = 2,

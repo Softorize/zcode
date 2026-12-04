@@ -4,6 +4,301 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 17 (0.12.96)
+
+Round 17 of the parity loop, seven lanes. The scripted suite is 591 ids after a
+sixteenth completeness pass (reference 2.1.333 passing every one) and the round
+closes all 14 open failures, taking it to 591/591. The interactive tier
+(`bench/tui/`) goes from 51/66 to 65/66 -- 60 of the 61 scored scenarios. Every
+item below is a zcode behaviour change unless its bullet names a benchmark, CI
+or documentation file.
+
+#### Turn termination and the error contract
+
+- The no-progress stall guard no longer ends a turn that is making progress.
+  Its round signature now folds in what the previous round's tool calls
+  actually returned, so re-issuing a byte-identical command whose result
+  changed -- the shape of every "run the check, fix what it reports, run it
+  again until it is green" loop -- is no longer judged a repeat. Before this,
+  the guard fired on the round the check started passing and the run exited 1
+  over work that had just succeeded.
+- The stall guard now requires a streak of identical rounds rather than a
+  single repeat, so a model that re-states its plan before acting on it, or
+  retries a call whose result changed in a way the digest cannot see, is given
+  room. A genuine stall still ends the turn well short of the round budget.
+- A turn the loop abandons as a stall now reports a diagnosis naming the stall,
+  not whatever the model happened to say last. The guard used to break with the
+  model's own text still in the answer slot, and the result envelope copies
+  that text into `result`, `error` and `errors[]` on a failed run -- so a
+  caller reading `error` to find out why the run failed got a fragment of the
+  model's narration.
+- The result envelope's `errors: string[]` is now derived from the turn's typed
+  terminal reason in every result builder (`--print --output-format json`, the
+  stream-json session, and the resumed-turn path) instead of falling back to
+  the answer text. Each entry leads with the reason's own name
+  (`no_progress: ...`, `max_turns: ...`, `api_error: ...`), so a pipeline can
+  match on it without parsing prose.
+
+#### The interactive surface
+
+- interactive: Ctrl+A, Ctrl+E, Ctrl+K, Ctrl+Y and Ctrl+Z now do what the
+  keyboard table documents. Ctrl+A/Ctrl+E move to the start and end of the
+  line, Ctrl+K deletes to the end of it, Ctrl+U/Ctrl+W/Ctrl+K store what they
+  removed and Ctrl+Y pastes it back, and Ctrl+Z suspends the session to your
+  shell and retakes the terminal on resume. zcode's transcript viewer moves
+  from Ctrl+E to Ctrl+X Ctrl+T.
+- interactive: raw mode now clears IEXTEN, so Ctrl+O and Ctrl+V reach zcode
+  instead of being eaten by the terminal driver.
+- interactive: Ctrl+O shows the detailed tool output the compact card offers
+  ("... +42 lines"), and a second press collapses it again.
+- interactive: Ctrl+B moves a running Bash tool call to the background; the
+  session answers new prompts while it finishes, and the result tells the model
+  where its output is going.
+- interactive: backspace and the arrow keys move and delete one character
+  rather than one byte, so emoji and CJK text are no longer torn.
+- interactive: the `editorMode` setting is read, so `"editorMode": "vim"` turns
+  vim-style prompt editing on.
+- interactive: vim NORMAL mode works -- it was dispatching the wrong key for
+  every keystroke and so appeared to ignore the keyboard.
+- interactive: Up-arrow recall reaches prompts from earlier sessions, is no
+  longer trapped by the command menu after recalling a slash command, and
+  brings back a draft cleared with double Esc.
+- `/memory` lists your CLAUDE.md and CLAUDE.local.md locations in both scopes;
+  `/permissions` shows the configured rules without a subcommand.
+- checkpoints: `/rewind` can restore code in a repository with no commits yet
+  -- every checkpoint there used to delete itself silently.
+- display: a `Write` tool call shows the content it wrote, like an `Edit` does.
+- `/compact` now frees the context it summarised: the summary replaces the
+  conversation instead of being sent alongside it.
+- fix(repl): Ctrl+O collapses the detail it appended, on a full transcript too
+  -- `UiTranscript` gains lifetime line positions and a consumed `LineSpan`;
+  `truncateTail` removed; the expansion is dropped when a turn starts writing,
+  in both render modes.
+- fix(compaction): only `/compact` discards the conversation; an in-turn
+  auto-compaction keeps the in-flight turn verbatim, and an unrecognised
+  trigger falls back to keeping it.
+- fix(repl): Ctrl+Z cannot park the session when nothing stopped it -- the wait
+  also ends on a keypress at the handed-back terminal, which it consumes, and
+  the session reports that it has no job control.
+- test(repl): `repl_suspend.zig`'s tests reach the test binary at all -- they
+  were silently uncollected because the module is only referenced from inside
+  `runRepl`.
+
+#### The hook output contract
+
+- hooks: a `PostToolUse` hook's `updatedToolOutput` now replaces the tool
+  result the model reads, instead of being dropped unparsed.
+  `updatedMCPToolOutput` was parsed but had no consumer at all; it is now
+  applied too, for MCP tools only, as its own documentation scopes it. A
+  replacement value that does not match a documented output shape replaces
+  nothing rather than being handed to the model as a JSON blob.
+- hooks: a `SessionStart` hook's `initialUserMessage` now becomes the first
+  turn of a `--print` run, with a typed prompt following as the next turn. It
+  was never parsed, and the headless driver ran exactly one turn.
+- hooks: a hook's `systemMessage` no longer reaches the model. It leaked twice
+  -- a hook whose only output was `{"systemMessage":"..."}` had that raw JSON
+  appended to the tool result, and every lifecycle hook's message was appended
+  to history as a system turn. It now reaches the operator, as documented, on
+  `--output-format stream-json` as a `system`/`info` line. A background hook's
+  `systemMessage` still goes to Claude on the next turn, which is the
+  documented reverse, and now actually does.
+- hooks: `--include-hook-events` no longer emits a `hook_started` event for
+  `Notification`, `SessionEnd`, `PreCompact` or `PostCompact`, the four events
+  documented never to produce one. `hook_progress` is unaffected.
+- hooks: an async hook's `additionalContext` now reaches the model in a
+  headless run. A `-p` run is one turn, so a hook spawned by a tool call in
+  round 1 had no delivery point before the run ended; background hooks are now
+  drained at every round boundary. Underneath it, a background hook that
+  printed its JSON and exited was not detected as finished on the poll that
+  read its output, so a short run finalized it as cancelled and delivered
+  nothing.
+- hooks: a session that ran any background hook no longer leaks the
+  pending-hook registry's backing store at exit.
+- `src/core/hook_notice.zig`: `Emitter` gains a `fallback` listener defaulting
+  to `writeToStderr`, so a hook's `systemMessage` is delivered in every front
+  end rather than only under `--output-format stream-json`; `discard` added for
+  tests and `resetForTest` parks the fallback on it; module header rewritten to
+  say why this channel must not drop an unsubscribed note where
+  `permission_events`/`hook_events` may.
+- `src/core/async_hook_registry.zig`: `drainStdout` checks the runaway cap
+  (`>=`, counting prefetched bytes) BEFORE each read instead of after a
+  successful one, so an over-cap entry that goes silent returns `.overflow` at
+  once instead of burning its whole `timeout_ns`; `childLikelyDone`/`collect`
+  doc comments corrected to describe the real handling.
+- `src/sdk/headless.zig`: `runTurn` remembers the resolved expansion in
+  `grant_from` and arms `tools_grant`/`skill_mark` after a `SessionStart`
+  hook's `initialUserMessage` turn has run, so the hook's turn is outside the
+  command's allowed-tools grant; a command that expands to nothing but
+  frontmatter arms nothing; `uninstallNoticeListener` and the install site
+  documented as handing delivery to the stderr fallback.
+- `src/agent_runtime.zig`: `ToolTrace` gains `audit_output` (owned, freed by
+  `deinit`) holding the tool's own output when a hook replaced the
+  model-facing text; `fireLifecycleHook`'s `systemMessage` comment corrected.
+- `src/agent_tools.zig`: new `auditOutputOf` accessor used by both the fast and
+  the telemetry-filtered `tool_invocation` payload builders; the `PostToolUse`
+  replacement site now dupes `gate_output` into `trace.audit_output` and the
+  false comment about what the trace/audit keep is corrected; the
+  `PermissionRequest` test harness generalised with a `hook_event` field.
+- `src/core/hooks_runtime_wire_test.zig`: the `PostToolUse` `systemMessage`
+  test parks the notice fallback so the suite's stderr stays clean.
+
+#### Settings keys, effort and the prompt cache
+
+- `settings.json` `effortLevel` is read, so the level an administrator commits
+  for a fleet reaches the request. `--effort` still overrides it for one
+  session and `CLAUDE_CODE_EFFORT_LEVEL` overrides both. The key had no reader
+  at all: zcode only parsed the TOML `reasoning_effort` spelling, so a
+  camelCase value was validated and discarded and no `output_config.effort` key
+  was written.
+- `settings.json` `subagentPromptCacheTtl` is read, giving subagents, workflows
+  and background requests the one-hour prompt cache without the main
+  conversation paying the higher cache-write rate on every turn. It is rung 3
+  of the documented chain -- below `FORCE_PROMPT_CACHING_5M` and
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, above a subagent's own
+  `experimental.cacheTtl` and `ENABLE_PROMPT_CACHING_1H` -- which previously
+  skipped straight from the environment variable to the frontmatter.
+- `settings.json` `agent` is read, so a session starts as the named subagent
+  with its system prompt, tool restrictions and model. `--agent` overrides it
+  for one session. In an untrusted checkout a project or local file cannot set
+  it: the name selects a definition that replaces the session's system prompt
+  and can pin its model, so it waits for `zcode trust allow`.
+- `CLAUDE_CODE_SUBAGENT_EFFORT` sets the effort level for subagents and
+  workflow agents, leaving the main conversation at the level it was given. An
+  agent definition's own `effort` field outranks it, a `maxEffortLevel` cap
+  still binds, and forks and forked skills are exempt.
+- `MAX_THINKING_TOKENS=0` now sends the Messages API's
+  `thinking: {"type":"disabled"}` rather than omitting the parameter, which is
+  what "disable thinking on the Anthropic API" asks for -- previously the
+  variable's documented off switch left thinking enabled at the API's default.
+  On Opus 5.5, Sonnet 5.5, Haiku 5.5 and the Fable models, where thinking
+  cannot be turned off, both it and `alwaysThinkingEnabled: false` correctly
+  send no `thinking` key at all. `CLAUDE_CODE_DISABLE_THINKING` still removes
+  the parameter entirely for gateways that reject it.
+- With thinking turned off, an effort level above `high` is sent as `high` on
+  the models that reject the combination, instead of letting the API refuse the
+  request. `/effort xhigh` plus `MAX_THINKING_TOKENS=0` on Opus 5 used to fail
+  every turn.
+- A session that has chosen no effort level now sends the model's own default
+  effort (`high` on Opus 5, `medium` on the 5.5 models, `xhigh` on Opus 4.7)
+  instead of no parameter -- the last step of the documented resolution order,
+  which was unreachable. To send no effort level at all, export
+  `CLAUDE_CODE_EFFORT_LEVEL=auto` (or `unset`); `/effort status` now says which
+  of the two is happening.
+
+#### Four documented gates
+
+- fix(skills): an agent's or skill's `hooks:` frontmatter is read in the
+  documented indented-YAML spelling, not only as a one-line JSON object.
+  Written the documented way, the block parsed to nothing, so the hooks
+  silently never fired even though the registration path (and its trust gate)
+  was fully wired.
+- fix(skills): a failed injected `` !`cmd` `` now aborts the entire invocation
+  instead of leaving `[zcode: ... exited N]` where its output should have been.
+  The body never reaches the model, the run makes no request and reports zero
+  turns, and the abort names the command and carries its output. A timeout or a
+  failure to spawn aborts the same way. A command one of zcode's own gates
+  refused is unchanged -- it never ran, so it stays a bracketed note.
+- fix(skills): exit code 1 from a search or comparison command stays a normal
+  result whose output is injected, while exit 2 or higher fails even for those.
+  The carveout list now holds all ten documented commands -- `grep`, `rg`,
+  `egrep`, `fgrep`, `find`, `diff`, `test`, `[`, `git diff`, `git grep` --
+  which also widens the Bash tool's own exit-code interpretation, previously
+  missing four of them. `cmp`, `pgrep` and `jq -e` are excluded, as documented.
+- fix(cli): `--bg` combined with `--print` is refused instead of silently
+  ignored. `--bg` starts a background session to attach to later and `--print`
+  never starts one, so the pair used to drop the flag, run the turn and exit 0.
+- feat(mcp): `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1` spawns stdio MCP servers with
+  only a safe baseline environment (PATH, HOME, USER, SHELL, temp dir, locale,
+  TERM) plus the server's own configured `env` and the CLAUDECODE/MCP markers,
+  instead of handing them the whole shell environment. Inheritance remains the
+  default; an unrecognised value keeps it, and the allowlist never degrades to
+  inheritance on an error.
+- `src/core/commands.zig`: add `renderRunFailable` -- the by-NAME overload three
+  front ends needed (`zcode commands run`, the Command tool's `run`,
+  `/command <name> <args>`); `renderRun` delegates with a null slot.
+- `src/core/command_shell_refs.zig`: add
+  `abortFallbackMessage(allocator, kind, name)` as the single home for the
+  fallback abort wording, so eight call sites cannot drift into eight
+  spellings; the three already-wired sites were moved onto it.
+- `src/tools/misc.zig`: `commandAction` ("run") now renders through the failure
+  slot and returns the abort as the TOOL RESULT. It previously handed the model
+  `tool execution error: InjectedCommandFailed` -- the outcome the comment
+  above `skillAction` says must not happen.
+- `src/session_cmds.zig`: new `renderCommandForOneShot` /
+  `renderSkillForOneShot` print the documented
+  `Shell command failed for pattern "..."` line (with the command's own output)
+  to an injected `err_writer` and re-raise, so the reason is testable without
+  capturing process stderr.
+- `src/main.zig`: `commands_run` and `skills_run` map
+  `error.InjectedCommandFailed` to exit 1 instead of letting it reach
+  `main(init) !void`, which printed the error NAME and a stack trace over the
+  documented refusal.
+- `src/repl_commands.zig`: new `RenderedBody` union plus `renderCommandBody` /
+  `renderSkillBody`; `/command <name> <args>` and `/security-review` now show
+  the abort reason instead of unwinding past the whole `/`-command handler, and
+  record no skill usage on an abort.
+- `src/agent_runtime.zig`: `runForkedSkill` takes a `shell_failure` slot and
+  uses `renderRunFailable`, so a `context: fork` skill's abort reads
+  identically to its inline twin's instead of
+  `skill fork failed: InjectedCommandFailed`; the fork arm keeps its generic
+  fallback for every other child-runtime failure.
+- `src/core/slash_expansion.zig`: the two pre-existing `.aborted` arms now use
+  the shared fallback helper.
+
+#### Request weight and the context window
+
+- fix(tools): the task-tracking tools (`TaskCreate`, `TaskGet`, `TaskUpdate`,
+  `TaskList`, `TodoWrite`) are no longer advertised on a model the docs
+  exclude. They are provided by default only on Opus 4.7, Sonnet 4.6, Haiku 4.5
+  and earlier; on a newer model, and on a model id Claude Code cannot place
+  (every gateway or self-hosted deployment name), they are left out. Opt back
+  in with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, by naming one of them in
+  `--allowedTools`, or by listing them in `--tools`.
+- perf(prompt): a `-p` turn on a model with no task-tracking tools sends 2,906
+  fewer bytes of fixed preamble (47,317 -> 44,411 B, ~753 tokens), of which
+  2,818 B is the four Task tool schemas that used to go out on every round.
+- fix(prompt): the `# Using your tools` checklist bullet no longer names
+  `TaskCreate` in a session whose request does not carry it, and the
+  deferred-tool advisory's worked `ToolSearch` example is now the first name in
+  its own list instead of a hardcoded `TaskCreate`.
+- fix(context): the context window a model is ACTUALLY served with (vLLM's
+  `max_model_len`, llama.cpp's `context_length`) is now discovered once at
+  startup, not only on an interactive `/model` switch. A headless run against a
+  262,144-token endpoint reported `contextWindow: 200000` and auto-compacted
+  ~24% early. Only the providers whose `/v1/models` can report a served window
+  are probed (no hosted-API run makes the call), the answer is disk-cached for
+  an hour, and `ZCODE_DISABLE_CONTEXT_WINDOW_DISCOVERY=1` turns the probe off.
+- fix(context-window): the startup `/v1/models` probe no longer calls six
+  providers whose adapters cannot report a served window (`local`, `ollama`,
+  `azure`, `azure-openai`, `groq`, `deepseek`). For those, the listing arrives
+  with the authority bit clear, which `appendCatalogModel` refuses to let
+  displace the configured number -- so the call provably could not change
+  `cfg.model_context_window` and only added blocking startup latency.
+- fix(context-window): the probe now carries its own 5-second deadline
+  (`context_window.PROBE_TIMEOUT_MS`, travelling as
+  `types.ProviderConfig.list_models_timeout_ms`) instead of inheriting the
+  600,000 ms timeout floor that `providers/local.zig` and `openai.zig`'s
+  compatible flavor put on a GENERATION. A host that silently drops packets
+  could stall startup for ten minutes before the first turn; a `/v1/models` GET
+  loads no weights and never needed that floor. `/model` and `zcode models` are
+  unchanged -- they are user-initiated and may wait as long as a turn.
+- docs(context-window): `providerReportsServedWindow`'s doc comment no longer
+  claims the gate keeps discovery off every hosted-API run, which was false for
+  `openai`, `groq` and `deepseek`. It now states the real rule (the adapters
+  that can answer `.discovered_authoritative`) and why `openai` belongs on it.
+
+#### Benchmark, build and CI
+
+- `build.zig.zon`: version 0.12.95 -> 0.12.96.
+- `bench/baseline.json` ratcheted from 567 to 591 ids and
+  `bench/tui/baseline.json` from 51 to 65; nothing was removed from either.
+- `scripts/ci/cli_smoke.sh`: the `--restricted` tool-set narrowing assertion
+  pins one recognised model on both arms. The plain and locked arms
+  deliberately resolve different models (the locked one must not honour the
+  hostile project file's `pwned-model-id`), and with the task-tracking tools
+  now model-gated an unplaceable id advertises four fewer tools, which hid the
+  narrowing the assertion is about.
+
 ### Parity benchmark, round 16 (0.12.95)
 
 Round 16 of the parity loop, seven lanes. The scripted suite gains two

@@ -1451,12 +1451,25 @@ check "--restricted: the advertised tool set no longer carries the Bash tool" \
   bash -c "restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
     names=\$(restr_tool_names '$tmp/restr_locked_model.json')
     [ -n \"\$names\" ] && ! printf '%s' \"\$names\" | grep -q '\"Bash\"'"
+#
+# The size comparison needs its OWN pair of runs with the model pinned on the
+# command line, because the two arms above deliberately resolve DIFFERENT
+# models: the plain arm honours the hostile project file's `pwned-model-id`
+# and the locked arm must not, which is the point of the assertion before
+# this one. Since bench-r17 the advertised set has a model dimension -- the
+# task-tracking tools are left out on a model id Claude Code cannot place, and
+# `pwned-model-id` is exactly such an id -- so counting across the two arms
+# compares a 9-tool unplaceable model against a 13-tool recognised one and the
+# narrowing is invisible. Pinning one recognised model in both arms leaves
+# `--restricted` as the only variable, which is what the assertion is about.
+restr_run "$tmp/restr_plain_tools.json" --model claude-sonnet-4-5-20250929 prompt inspect --json
+restr_run "$tmp/restr_locked_tools.json" --restricted --model claude-sonnet-4-5-20250929 prompt inspect --json
 check "--restricted: the advertised tool set is smaller than an ordinary run's" \
   bash -c "
     restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
     count() { restr_tool_names \"\$1\" | tr ',' '\n' | grep -v '\"Glob\"' | grep -v '\"Grep\"' | grep -c '\"'; }
-    plain=\$(count '$tmp/restr_plain_model.json')
-    locked=\$(count '$tmp/restr_locked_model.json')
+    plain=\$(count '$tmp/restr_plain_tools.json')
+    locked=\$(count '$tmp/restr_locked_tools.json')
     [ \"\$plain\" -gt 0 ] && [ \"\$locked\" -lt \"\$plain\" ]"
 
 # The hostile tree has to still BE there between arms. Every assertion below

@@ -418,37 +418,45 @@ picker's chosen session has to carry the earlier session's own planted prompt
 into the next request. For the other five, each scenario's `notes` records
 which discriminator was looked for and why it does not exist.
 
-**Current: 46 / 61 = 75%** (zcode 0.12.94, reference `claude` 2.1.333), with
+**Current: 60 / 61 = 98%** (zcode 0.12.96, reference `claude` 2.1.333), with
 five more scenarios passing outside the denominator because they are
-`scored: false`. The reference passes all 66; zcode passes 51 of them.
+`scored: false`. The reference passes all 66; zcode passes 65 of them.
 
-The previous round reported 54 / 66 = 82% for the same binary. The number went
-down because the benchmark got sharper, not because zcode did: five
-slash-command scenarios left the denominator for discriminating nothing, and
-`ctrl-b-…`, `ctrl-o-…` and `ctrl-z-…` each gained the oracle they had been
-missing and now fail. All three had passed with the keystroke under test
-deleted from the step list — verified, which is how they were caught — so they
-were counted as passes while measuring nothing about Ctrl-B, Ctrl-O or Ctrl-Z.
+The round before this one reported 46 / 61 = 75% (51/66) for binary 0.12.94.
+Round 17 of the parity loop closed fourteen of the fifteen open failures at the
+root. Six causes, two of which were not what the gaps table above had
+predicted: the documented chords `Ctrl+A`, `Ctrl+E`, `Ctrl+K`, `Ctrl+Y` and
+`Ctrl+Z` had no bindings at all and nothing in the tree stored what `Ctrl+U`,
+`Ctrl+W` or `Ctrl+K` removed, so there was no kill ring for `Ctrl+Y` to read;
+raw mode left `IEXTEN` set, and `IEXTEN` is what makes the line discipline act
+on `VDISCARD` (`Ctrl+O`) and `VLNEXT` (`Ctrl+V`), so neither byte reached the
+process and no binding could have helped; `Ctrl+Z` needed every piece of the
+kernel's job control done by hand, because `ISIG` is off at the prompt and a
+stop signal sent to an orphaned process group -- which every `pty.fork()` child
+is -- is discarded, so the resume has to be waited for on `SIGCONT` itself;
+`Ctrl+B` had no route to take, since the only keyboard reader during a tool
+call is the spinner's poll and nothing could move a running command along;
+vim mode was not merely unreachable (`editorMode` had no reader) but broken,
+dispatching whatever character the prompt buffer happened to hold at the cursor
+instead of the key that was typed, so NORMAL mode looked like it had stopped
+reading the keyboard; and backspace and the arrows stepped one byte rather than
+one grapheme cluster. Alongside those, `git rev-parse HEAD` exits 128 in a
+repository with no commits yet, which made `writeBundle`'s publish-or-remove
+delete every checkpoint, a `Write` was the one file-changing tool whose effect
+never reached the screen, recall never read the persisted per-workspace log and
+the command menu stole Up/Down after a recalled slash command, and `/memory`
+and `/permissions` answered a different question from the documented one.
+
+One failure is left, on purpose:
 
 | scenario | observed on zcode | the reference |
 | --- | --- | --- |
-| `ctrl-b-backgrounds-a-running-bash-command` | Ctrl-B is a no-op: the session stays blocked until the 45-second command finishes in the foreground, so the prompt only comes back after the done marker is already on disk, and the prompt submitted next never reaches the model (two main requests where at least three are due) | backgrounds the command, takes a third turn while it runs, and reports its result afterwards |
-| `ctrl-o-toggles-the-transcript-and-returns` | the compact view collapses the tool output to three lines and offers `... +42 lines (ctrl+o to expand)`, but Ctrl-O expands nothing: the marker forty lines down never reaches the screen, before or after the keypress | shows the full tool output in the detailed view and collapses it again on the second press |
-| `ctrl-z-suspends-and-sigcont-restores-the-session` | Ctrl-Z never leaves raw mode: echo, canonical mode and signal generation are all still off afterwards, so a real shell would be left unusable | restores the line discipline, reports itself suspended, and takes the terminal back on SIGCONT |
-| `slash-compact-replaces-the-history-with-a-summary` | `/compact` asks the model for nothing at all — two requests where three are due — and the compacted prompt is still in the history sent afterwards, so no context was freed | summarises, and the next request carries the summary instead of the prompt |
-| `slash-memory-lists-the-project-instructions-file` | `/memory` manages a separate store (`~/.zcode/memory/*.md`) and never names `CLAUDE.md` or any instructions file | lists the instructions files across user and project scope |
-| `slash-permissions-lists-a-configured-rule` | bare `/permissions` prints its own subcommand usage; the project's `Bash(benchtuirule:*)` rule is nowhere on the screen | shows the configured rule |
-| `rewind-restores-a-file-the-model-edited` | the menu opens and offers the restore, then answers `no checkpoint found to restore code from; rewound the conversation only` — the model's edit stays on disk | puts the file back as it was before the turn |
-| `up-arrow-recalls-a-prompt-from-before-slash-clear` | after `/clear`, Up reaches only the new session's own entries; the earlier prompt is never recalled, and a further Up plus Enter re-ran `/clear` | recalls the prompt from before the clear and resends it |
-| `esc-esc-clears-the-draft-and-up-recalls-it` | Esc-Esc clears the draft, but Up does not bring it back: the input stays empty and nothing is sent | recalls the cleared draft whole |
-| `ctrl-u-then-ctrl-y-restores-the-deleted-line` | Ctrl-U clears the line and Ctrl-Y pastes nothing back; the prompt stays empty and no request is made | pastes the deleted line back |
-| `ctrl-k-deletes-to-the-end-of-the-line` | Ctrl-K deletes nothing; the whole line, including the text after the cursor, is sent | deletes from the cursor to the end of the line |
-| `ctrl-a-and-ctrl-e-move-within-the-line` | neither key moves the cursor: `0x01` is dropped as a lone control byte and `0x05` is bound to the transcript viewer, so the overlay opens and swallows the Enter — zero requests | moves to the start and the end of the line |
-| `backspace-deletes-wide-and-emoji-characters-one-at-a-time` | a backspace over a three-byte CJK character removes one **byte**: the prompt that reached the model was `BENCHTUIWIDE🙂漢<U+FFFD>ENCHTUIOK` | removes one character per press |
-| `vim-mode-normal-mode-insert-goes-to-the-line-start` | `editorMode: vim` is ignored: Esc does not enter NORMAL mode and `I` is swallowed, so the head text lands at the end of the line | enters NORMAL mode and inserts at the line start |
-| `vim-mode-dd-deletes-the-line-so-nothing-is-sent` | same cause: `dd` deletes nothing and the line goes to the model | deletes the line, so Enter sends nothing |
+| `slash-compact-replaces-the-history-with-a-summary` | `/compact` now frees the context it summarised, but its summarisation request is not turn-shaped: it carries no system prompt and no tools and asks for text-only in prose where the API has `tool_choice: none`, so `mockapi.py` classifies it `side` and the scenario's own summary never arrives | summarises, and the next request carries the summary instead of the prompt |
 
-All fifteen are left failing on purpose.
+Making that request turn-shaped needs the session's advertised tool set at the
+manual `/compact` call site, which would also reclassify every *auto*-compaction
+request as `main` in the scripted tier, where several scenarios pin
+`main_loop.require_tools`. It wants its own change rather than a lane's corner.
 
 Three divergences found while calibrating the first round have **no scenario**,
 because each one is either a design choice the public docs do not speak to, or
@@ -493,8 +501,8 @@ The second round added one more of the same kind:
 any of them now fails. CI runs it **non-blocking** (the `parity-bench-tui` job
 in `.github/workflows/ci.yml`), for two reasons: the tier is new, and it is
 timing-sensitive in a way the scripted tier is not. Three consecutive local
-runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (51/66, the
-same fifteen failures each time), which is the bar the tier is held to;
+runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (65/66, the
+same single failure each time), which is the bar the tier is held to;
 `baseline.json` is the intersection of those three runs rather than the result
 of any single one, so a scenario that passes only sometimes never enters the
 ratchet. The Linux leg has not been measured locally and only CI on a PR can

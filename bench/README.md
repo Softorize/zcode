@@ -64,7 +64,7 @@ and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
 deterministic against the same scripted mock, with its own
 `reference_status.json` and `baseline.json` ratchet and its own
 **non-blocking** CI job. 66 scenarios; the reference passes all 66 and zcode
-passes 51, which is 46 of the 61 that are scored (five discriminate nothing
+passes 65, which is 60 of the 61 that are scored (five discriminate nothing
 and declare `scored: false`). See `bench/tui/README.md` for the gaps and for
 why a screen model, a behavioural readiness barrier and a process-group kill
 are all load-bearing.
@@ -115,9 +115,9 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 567 / 567 = 100%** (zcode 0.12.95, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **46 / 61 = 75%** of its scored
-scenarios separately (51 of its 66 pass; five are `scored: false`).
+**Current score: 591 / 591 = 100%** (zcode 0.12.96, reference `claude` 2.1.333).
+The interactive tier (`bench/tui/`) scores **60 / 61 = 98%** of its scored
+scenarios separately (65 of its 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -549,6 +549,46 @@ slash-command scenarios that discriminated nothing left the denominator as
 missing and now fail, so the tier reports 46/61 = 75% of its scored scenarios
 (51/66 overall) for a binary that the previous round scored 54/66. See the
 0.12.95 section of `CHANGELOG.md`.
+
+A sixteenth completeness pass then added 24 more scenarios, taking the suite to
+591 and the score to 577/591. Round 17 closed all 14 across six lanes, taking
+the score to **591/591 = 100%**; the ratchet went from 567 to 591 ids and
+nothing was removed. The 14 findings clustered in six places: the no-progress
+stall guard judged a round by the model's request alone, so re-issuing a
+byte-identical command whose *result* had changed -- the shape of every "run
+the check, fix what it reports, run it again" loop -- ended the turn with exit
+1 on the round the check went green, and the abort left the model's own
+narration in `result`/`error`/`errors[]` instead of a diagnosis; a `PostToolUse`
+hook's `updatedToolOutput` was never parsed, a `SessionStart` hook's
+`initialUserMessage` had no turn to become, a hook's `systemMessage` leaked to
+the model twice instead of reaching the operator, `hook_started` fired for the
+four events documented never to produce one, and an async hook's
+`additionalContext` could not be delivered in a one-turn `-p` run because the
+registry reported a finished child as still running; five documented
+`settings.json` keys and env vars had no reader (`effortLevel`,
+`subagentPromptCacheTtl`, `agent`, `CLAUDE_CODE_SUBAGENT_EFFORT`) and
+`MAX_THINKING_TOKENS=0` left thinking on at the API default rather than sending
+`thinking: {"type":"disabled"}`; four documented gates did not hold (an agent's
+or skill's `hooks:` frontmatter parsed to nothing in the indented-YAML spelling
+the docs show, a failed injected `` !`cmd` `` left a bracketed note where its
+output belonged instead of aborting the invocation, `--bg` with `--print` was
+silently dropped, and `CLAUDE_CODE_MCP_ALLOWLIST_ENV` had no implementation);
+the task-tracking tools were advertised on every model including the ones the
+docs exclude, which cost a `-p` turn 2,906 bytes of fixed preamble per round;
+and the served context window (`max_model_len`, `context_length`) was
+discovered only on an interactive `/model` switch, so a headless run against a
+262,144-token endpoint auto-compacted ~24% early. The interactive tier went
+from 51/66 to 65/66 (60/61 scored) in a seventh lane: the documented chords
+`Ctrl+A/E/K/Y/Z` had no bindings and no kill ring, raw mode left `IEXTEN` set
+so `Ctrl+O` and `Ctrl+V` never reached the process at all, `Ctrl+B` had no
+route to background a running Bash call, vim NORMAL mode dispatched the wrong
+key for every keystroke (and `editorMode` had no reader), backspace and the
+arrows moved one byte rather than one grapheme, `/rewind` deleted every
+checkpoint in a repository with no commits yet, and `/compact` sent its summary
+alongside the conversation it summarised. One tier scenario remains open
+(`slash-compact-replaces-the-history-with-a-summary`, which needs zcode's
+summarisation request to be tool-shaped). See the 0.12.96 section of
+`CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
