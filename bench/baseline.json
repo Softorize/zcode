@@ -535,6 +535,7 @@
     "system-prompt-flag-replaces-the-system-prompt",
     "system-prompt-replaces-default",
     "task-tracking-tools-advertised-by-default",
+    "task-tracking-tools-left-out-on-an-unrecognised-model",
     "taskcompleted-hook-exit2-keeps-the-task-open",
     "taskcompleted-hook-fires-when-a-task-is-marked-completed",
     "taskcreated-hook-exit2-blocks-the-task",

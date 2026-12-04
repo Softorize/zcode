@@ -733,6 +733,19 @@ pub const ProviderConfig = struct {
     api_key: ?[]const u8,
     base_url: ?[]const u8,
     timeout_ms: u32 = 60_000,
+    /// A deadline for the MODEL LISTING alone, when the caller needs one
+    /// shorter than `timeout_ms`. Null -- the normal case -- means a listing
+    /// shares the generation timeout.
+    ///
+    /// It exists because the two self-hosted adapters floor `timeout_ms` at
+    /// 600_000 ms (a local model loads weights on the first request, and
+    /// generates on hardware nobody sized for latency), and that floor is
+    /// wrong for a `/v1/models` GET: it loads nothing. A user-initiated
+    /// listing -- `/model`, `zcode models` -- may still wait as long as a
+    /// turn, so only a caller that runs BEFORE the user asks for anything
+    /// sets this. Today that is the startup context-window probe
+    /// (`core/context_window.zig`, `PROBE_TIMEOUT_MS`).
+    list_models_timeout_ms: ?u32 = null,
     retry_count: u8 = 2,
     auth_scheme: AuthScheme = .api_key,
 };

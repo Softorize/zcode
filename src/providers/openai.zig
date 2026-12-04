@@ -64,8 +64,20 @@ const OpenAIAdapter = struct {
     api_key: ?[]u8,
     base_url: []u8,
     timeout_ms: u32,
+    list_models_timeout_ms: ?u32,
     retry_count: u8,
     cb: circuit_breaker.CircuitBreaker,
+
+    /// The deadline for a `/v1/models` GET.
+    ///
+    /// Normally the generation timeout -- a user asking `/model` or
+    /// `zcode models` is willing to wait as long as a turn takes. A caller
+    /// that is NOT being waited on (the startup context-window probe) hands
+    /// down a shorter one, and it is honoured verbatim: the `.compatible`
+    /// floor below exists for weight loading, which a listing never does.
+    fn listTimeoutMs(self: *const OpenAIAdapter) u32 {
+        return self.list_models_timeout_ms orelse self.timeout_ms;
+    }
 
     /// The credential for the Authorization header, or
     /// `error.MissingApiKey` when this flavor requires one and has none.
@@ -115,6 +127,8 @@ pub fn createWithFlavor(allocator: std.mem.Allocator, cfg: types.ProviderConfig,
             // floor the `local` provider uses, for the same reason.
             .compatible => @max(cfg.timeout_ms, 600_000),
         },
+        // Deliberately outside the floor above: a listing loads no weights.
+        .list_models_timeout_ms = cfg.list_models_timeout_ms,
         .retry_count = cfg.retry_count,
         .cb = circuit_breaker.CircuitBreaker.init(5, 30),
     };
@@ -179,7 +193,7 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/models", .{self.base_url});
     defer allocator.free(endpoint);
 
-    const raw = common.callHttpWithPolicy(allocator, .GET, endpoint, &.{auth}, null, self.timeout_ms, self.flavor.egressPolicy()) catch |err| {
+    const raw = common.callHttpWithPolicy(allocator, .GET, endpoint, &.{auth}, null, self.listTimeoutMs(), self.flavor.egressPolicy()) catch |err| {
         std.log.warn("{s}: model discovery failed: {s}", .{ self.flavor.providerName(), @errorName(err) });
         return staticModels(allocator, self.flavor);
     };
@@ -776,6 +790,42 @@ test "the compatible flavor's timeout floor survives a short configured timeout"
     defer adapter.deinit(testing.allocator);
     const self: *OpenAIAdapter = @ptrCast(@alignCast(adapter.ctx));
     try testing.expect(self.timeout_ms >= 600_000);
+    // Unset, a listing shares the generation timeout -- `/model` and
+    // `zcode models` are user-initiated and may wait as long as a turn.
+    try testing.expectEqual(self.timeout_ms, self.listTimeoutMs());
+}
+
+test "a listing deadline is honoured verbatim and never raised to the generation floor" {
+    // The startup context-window probe (`core/context_window.zig`) is the
+    // caller that needs this: it runs before the first turn, so it cannot
+    // inherit the 600_000 ms floor a self-hosted GENERATION needs. A
+    // `/v1/models` GET loads no weights.
+    var compatible = try createCompatible(testing.allocator, .{
+        .name = "openai-compatible",
+        .api_key = null,
+        .base_url = "http://127.0.0.1:8000",
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+        .list_models_timeout_ms = 5_000,
+    });
+    defer compatible.deinit(testing.allocator);
+    const compat_self: *OpenAIAdapter = @ptrCast(@alignCast(compatible.ctx));
+    try testing.expect(compat_self.timeout_ms >= 600_000);
+    try testing.expectEqual(@as(u32, 5_000), compat_self.listTimeoutMs());
+
+    // Same on the cloud flavor, which has no floor of its own.
+    var cloud = try create(testing.allocator, .{
+        .name = "openai",
+        .api_key = "k",
+        .base_url = null,
+        .timeout_ms = 600_000,
+        .retry_count = 2,
+        .list_models_timeout_ms = 5_000,
+    });
+    defer cloud.deinit(testing.allocator);
+    const cloud_self: *OpenAIAdapter = @ptrCast(@alignCast(cloud.ctx));
+    try testing.expectEqual(@as(u32, 600_000), cloud_self.timeout_ms);
+    try testing.expectEqual(@as(u32, 5_000), cloud_self.listTimeoutMs());
 }
 
 test "isLikelyChatModel accepts gpt" {

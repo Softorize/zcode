@@ -98,6 +98,7 @@ const tool_error_mod = @import("tools/tool_error.zig");
 // Extracted sub-modules
 const agent_tools = @import("agent_tools.zig");
 const agent_history = @import("agent_history.zig");
+const context_window_mod = @import("core/context_window.zig");
 const sdk_control = @import("sdk/control.zig");
 const common = @import("providers/common.zig");
 const repl_spinner_mod = @import("cli/repl_spinner.zig");
@@ -2079,6 +2080,83 @@ pub const AgentRuntime = struct {
         } else |_| {}
     }
 
+    /// bench-r17: has the startup context-window probe already run in this
+    /// process? The probe is a per-PROCESS startup step, not a per-runtime
+    /// one: a session spawns a runtime per subagent and per forked skill, all
+    /// against the same `cfg`, and the answer cannot differ between them.
+    var startup_context_window_probed: bool = false;
+
+    /// Discover the window the session's model is ACTUALLY SERVED with, once
+    /// per process, and write it into `cfg.model_context_window`.
+    ///
+    /// bench-r17: the discovery machinery was already complete --
+    /// `providers/openai.zig` reads vLLM's `max_model_len`, `model_cache`
+    /// round-trips the authority bit through a 1-hour disk cache, and
+    /// `context_window.appendCatalogModel` has the tier that outranks the
+    /// operator's configured number -- but the only thing that ever ran it
+    /// was the interactive `/model <id>` switch handler. So every headless
+    /// run reported the 200,000-token config default as `contextWindow` and
+    /// keyed its compaction threshold off it, on an endpoint serving 262,144.
+    ///
+    /// This is the only thing in the process that touches the network before
+    /// the first turn, so four things bound what it can cost: it runs once;
+    /// only for the two providers whose listing can report a served window at
+    /// all (`context_window.providerReportsServedWindow` -- for anyone else
+    /// the call provably cannot change the answer); `listModelsCached` serves
+    /// it from disk for an hour; and it hands the adapter its OWN deadline,
+    /// `context_window.PROBE_TIMEOUT_MS`, rather than the generation timeout
+    /// -- which `openai-compatible` floors at 600_000 ms for weight loading,
+    /// so a host that silently drops packets would otherwise have stalled
+    /// startup for ten minutes. Every failure is swallowed: an endpoint with
+    /// no `/v1/models` route keeps the configured window, which is the
+    /// behaviour this had before.
+    fn probeServedContextWindow(allocator: std.mem.Allocator, cfg: *const config_mod.Config) void {
+        if (startup_context_window_probed) return;
+        startup_context_window_probed = true;
+        if (context_window_mod.discoveryDisabled()) return;
+        if (!context_window_mod.providerReportsServedWindow(cfg.default_provider)) return;
+        if (cfg.default_model.len == 0) return;
+
+        const providers = @import("providers/mod.zig");
+        var overrides = agent_history.providerAdapterOverrides(cfg, cfg.default_provider, false);
+        // The session's credentials and base URL, but not its patience.
+        overrides.list_models_timeout_ms = context_window_mod.PROBE_TIMEOUT_MS;
+        var adapter = providers.createAdapterWithOverrides(
+            allocator,
+            cfg.default_provider,
+            overrides,
+        ) catch return;
+        defer adapter.deinit(allocator);
+        const discovered = providers.listModelsCached(allocator, &adapter, cfg.default_provider) catch return;
+        defer providers.freeModelInfos(allocator, discovered);
+
+        var catalog = std.array_list.Managed(context_window_mod.CatalogItem).init(allocator);
+        defer {
+            for (catalog.items) |item| allocator.free(item.id);
+            catalog.deinit();
+        }
+        // The configured number first, so the authority tier in
+        // `appendCatalogModel` is what decides -- exactly as it does on the
+        // `/model` path.
+        context_window_mod.appendCatalogModel(
+            allocator,
+            &catalog,
+            cfg.default_model,
+            cfg.model_context_window,
+            .configured,
+        ) catch return;
+        for (discovered) |model| {
+            context_window_mod.appendCatalogModel(
+                allocator,
+                &catalog,
+                model.id,
+                model.context_window,
+                if (model.window_is_authoritative) .discovered_authoritative else .discovered,
+            ) catch continue;
+        }
+        context_window_mod.applyToConfig(@constCast(cfg), cfg.default_model, catalog.items);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         cwd: []const u8,
@@ -2142,6 +2220,15 @@ pub const AgentRuntime = struct {
                 return error.UnknownOutputStyle;
             }
         }
+        // bench-r17: the one startup step that decides the session's context
+        // window, before anything reads `cfg.model_context_window` -- the
+        // compaction threshold (`core/autocompact_threshold.zig`) and the
+        // headless `contextWindow` line (`sdk/output.zig`) both do. Behind
+        // the same `is_test` guard as every other disk/network read in this
+        // constructor so unit tests stay hermetic; the arithmetic it drives
+        // is tested directly in `core/context_window.zig`.
+        if (!@import("builtin").is_test) probeServedContextWindow(allocator, cfg);
+
         var permission_rules = permission_rules_mod.Store.init(allocator);
         errdefer permission_rules.deinit();
         const permission_rules_path = try resolvePermissionRulesPath(allocator);
@@ -4262,6 +4349,13 @@ pub const AgentRuntime = struct {
                             // tool listed there, so a disclosure that never
                             // reaches it bought the model nothing.
                             .disclosed = &self.disclosed_tools,
+                            // bench-r17: whether this session has the
+                            // task-tracking tools at all -- a function of the
+                            // ACTIVE model, so it is recomputed per round
+                            // next to the mode for the same reason: a
+                            // session that switches model with `/model` gets
+                            // a different answer on the next round's request.
+                            .task_tools = self.sessionTaskTools(),
                         },
                     };
                     const tool_set = try tool_registry.collectToolSet(
@@ -7026,6 +7120,15 @@ pub const AgentRuntime = struct {
             read_only_tools,
             self.skillToolSurfaces(&surfaces),
         );
+    }
+
+    /// bench-r17: does the next round carry the task-tracking tools at all?
+    /// From the one resolver both the request's tool list and `prompt inspect`
+    /// ask, against `active_model` rather than `cfg.default_model` -- a
+    /// `/model` switch to a gateway deployment id has to move the tool set on
+    /// the next round, and nothing writes a model switch back to `cfg`.
+    fn sessionTaskTools(self: *AgentRuntime) bool {
+        return agent_tools.resolveTaskTrackingTools(self.cfg, self.active_model);
     }
 
     /// bench-r15: the same answer, in the form the Bash tool's "use Grep/Glob
@@ -12097,6 +12200,9 @@ pub const AgentRuntime = struct {
                 // reports the tools a turn would really carry after a
                 // `ToolSearch`.
                 .disclosed = &self.disclosed_tools,
+                // bench-r17: and the same task-tracking arm, resolved from
+                // the active model.
+                .task_tools = self.sessionTaskTools(),
             },
         };
         var tool_schemas: []types.ToolSchema = blk: {

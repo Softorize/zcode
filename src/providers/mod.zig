@@ -28,6 +28,11 @@ pub const AdapterOverrides = struct {
     api_key: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     timeout_ms: ?u32 = null,
+    /// A shorter deadline for the model listing alone; see
+    /// `types.ProviderConfig.list_models_timeout_ms`. Unlike `timeout_ms`
+    /// this has no default: unset means "a listing may take as long as a
+    /// turn", which is right for every caller the user is waiting on.
+    list_models_timeout_ms: ?u32 = null,
     retry_count: ?u8 = null,
 };
 
@@ -125,6 +130,7 @@ const ProviderConfigOwned = struct {
     api_key: ?[]u8,
     base_url: ?[]u8,
     timeout_ms: u32,
+    list_models_timeout_ms: ?u32 = null,
     retry_count: u8,
     auth_scheme: types.AuthScheme = .api_key,
 
@@ -140,6 +146,7 @@ const ProviderConfigOwned = struct {
             .api_key = if (self.api_key) |v| v else null,
             .base_url = if (self.base_url) |v| v else null,
             .timeout_ms = self.timeout_ms,
+            .list_models_timeout_ms = self.list_models_timeout_ms,
             .retry_count = self.retry_count,
             .auth_scheme = self.auth_scheme,
         };
@@ -255,6 +262,8 @@ fn makeProviderConfig(allocator: std.mem.Allocator, provider_name: []const u8, o
         .api_key = api_key,
         .base_url = base_url,
         .timeout_ms = overrides.timeout_ms orelse 60_000,
+        // No default: see `AdapterOverrides.list_models_timeout_ms`.
+        .list_models_timeout_ms = overrides.list_models_timeout_ms,
         .retry_count = overrides.retry_count orelse 2,
         // An explicit override replaces the credential, so it also replaces the
         // scheme: an injected key is an API key, not the bearer token
@@ -290,4 +299,23 @@ test "openai-compatible builds the compatible flavor, not the cloud one" {
     var cloud = try createAdapter(testing.allocator, "openai", null);
     defer cloud.deinit(testing.allocator);
     try testing.expectEqualStrings("openai", cloud.name);
+}
+
+test "a listing deadline override reaches the adapter config, and stays unset otherwise" {
+    // The startup context-window probe (`core/context_window.zig`) is the one
+    // caller that sets it: it runs before the first turn and must not inherit
+    // the 600_000 ms floor the self-hosted adapters put on a GENERATION.
+    var probe = try makeProviderConfig(testing.allocator, "openai-compatible", .{
+        .timeout_ms = 60_000,
+        .list_models_timeout_ms = 5_000,
+    });
+    defer probe.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 60_000), probe.timeout_ms);
+    try testing.expectEqual(@as(?u32, 5_000), probe.toTypes().list_models_timeout_ms);
+
+    // Every other caller leaves it unset, so `/model` and `zcode models` keep
+    // the adapter's own timeout: those are user-initiated and may wait.
+    var plain = try makeProviderConfig(testing.allocator, "openai-compatible", .{});
+    defer plain.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u32, null), plain.toTypes().list_models_timeout_ms);
 }

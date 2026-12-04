@@ -4740,102 +4740,22 @@ const copyToClipboard = @import("core/clipboard.zig").copyText;
 
 // --- Model catalog helpers ---
 
-const ModelCatalogItem = struct {
-    id: []u8,
-    context_window: usize,
-};
-
-fn freeModelCatalog(allocator: std.mem.Allocator, items: []ModelCatalogItem) void {
-    for (items) |item| allocator.free(item.id);
-    allocator.free(items);
-}
-
-/// Resolve the context window for `model`, layering the `[1m]` long-context
-/// suffix over the catalog (reference getContextWindowForModel,
-/// utils/context.ts:51-98). The `[1m]` suffix wins over the catalog/hardcoded
-/// default and yields 1,000,000 tokens; it honors the
-/// CLAUDE_CODE_DISABLE_1M_CONTEXT switch via model_alias.has1mContext. Otherwise
-/// the catalog entry's context_window is used; if the model is absent from the
-/// catalog (or its entry is 0) the current window is preserved.
-fn resolveContextWindowForModel(model: []const u8, catalog: []const ModelCatalogItem, current_window: usize) usize {
-    if (model_alias.has1mContext(model)) return 1_000_000;
-    for (catalog) |entry| {
-        if (std.mem.eql(u8, entry.id, model)) {
-            if (entry.context_window > 0) return entry.context_window;
-            return current_window;
-        }
-    }
-    // Model not found in catalog -- keep existing context_window.
-    return current_window;
-}
+/// bench-r17: the catalog's context-window arithmetic now lives in
+/// `core/context_window.zig`, which is also what a startup discovery pass
+/// calls. It used to live here, which is why the only thing that ever wrote
+/// `cfg.model_context_window` was the interactive `/model` switch below.
+const context_window_mod = @import("core/context_window.zig");
+const ModelCatalogItem = context_window_mod.CatalogItem;
+const CatalogSource = context_window_mod.Source;
+const freeModelCatalog = context_window_mod.freeCatalog;
+const resolveContextWindowForModel = context_window_mod.resolveForModel;
+const appendCatalogModel = context_window_mod.appendCatalogModel;
 
 /// After a model switch, look up the new model's context_window from
 /// the catalog and update cfg.model_context_window. This ensures
 /// budget/compaction uses the correct size for the active model.
 fn updateContextWindowForModel(_: std.mem.Allocator, runtime: *AgentRuntime, catalog: []const ModelCatalogItem) void {
-    const mutable_cfg: *config_mod.Config = @constCast(runtime.cfg);
-    mutable_cfg.model_context_window = resolveContextWindowForModel(
-        runtime.active_model,
-        catalog,
-        mutable_cfg.model_context_window,
-    );
-}
-
-/// Where a catalog entry's context window came from, which is what
-/// decides who wins when the same model id arrives twice.
-const CatalogSource = enum {
-    /// `model_context_window` from config: one global number attached to
-    /// every id the configuration happens to name.
-    configured,
-    /// The provider's own `/v1/models` (or `/api/tags`) answer, but the
-    /// window on it is the ADAPTER's fallback: no server field carried
-    /// one. Every adapter has to write something (the Anthropic one
-    /// reports 200_000 for every model, the OpenAI one 128_000), and
-    /// that guess is not better information than the number the operator
-    /// configured, so it does not displace it.
-    discovered,
-    /// Discovery, and the window came from a field the server reported
-    /// for that model: vLLM's `max_model_len`, llama.cpp's
-    /// `context_length`. This is the window the model is actually served
-    /// with -- routinely smaller than the family's nominal one (a
-    /// 262144-token model served with `--max-model-len 32768`) and
-    /// routinely larger than the config default (a self-hosted 262144).
-    /// It is the one case that outranks `.configured`.
-    discovered_authoritative,
-};
-
-fn appendCatalogModel(
-    allocator: std.mem.Allocator,
-    list: *std.array_list.Managed(ModelCatalogItem),
-    model_id_raw: []const u8,
-    context_window: usize,
-    source: CatalogSource,
-) !void {
-    const model_id = std.mem.trim(u8, model_id_raw, " \t\r\n");
-    if (model_id.len == 0) return;
-    for (list.items) |*existing| {
-        if (!std.mem.eql(u8, existing.id, model_id)) continue;
-        // The active model is seeded from config before discovery runs,
-        // so without this the server's own window was always dropped as
-        // a duplicate and every discovered model reported the config
-        // default instead.
-        //
-        // Only a window the server actually stated gets that privilege.
-        // `updateContextWindowForModel` writes whatever wins here
-        // straight back into `cfg.model_context_window`, which drives
-        // the compaction budget, so letting an adapter's hardcoded
-        // fallback win would silently shrink `model_context_window = …`
-        // to 200000 (anthropic) or 128000 (openai) for any configured id
-        // that also shows up in discovery.
-        if (source == .discovered_authoritative and context_window > 0) existing.context_window = context_window;
-        return;
-    }
-    try list.ensureUnusedCapacity(1);
-    const dup_id = try allocator.dupe(u8, model_id);
-    list.appendAssumeCapacity(.{
-        .id = dup_id,
-        .context_window = context_window,
-    });
+    context_window_mod.applyToConfig(@constCast(runtime.cfg), runtime.active_model, catalog);
 }
 
 fn trimQuotes(raw: []const u8) []const u8 {

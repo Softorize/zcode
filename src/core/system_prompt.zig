@@ -246,29 +246,54 @@ const reserve_bash_bullet: []const u8 =
 const search_route_note: []const u8 =
     "  - Searching is the exception to the bullet above: with no dedicated search tool loaded, a `find` or `grep` run through the Bash tool IS the dedicated route, not a fallback.\n";
 
-const using_your_tools_tail: []const u8 =
-    " - Break down and manage your work with the TaskCreate tool. These tools are helpful for planning your work and helping the user track your progress. Mark each task as completed as soon as you are done with the task. Do not batch up multiple tasks before marking them as completed.\n" ++
+/// The task-checklist bullet, for a session that HAS the task-tracking tools.
+///
+/// bench-r17: it names `TaskCreate`, so it may only go out in a request that
+/// carries it. "The task-tracking tools ... are available by default only on
+/// Opus 4.7, Sonnet 4.6, Haiku 4.5, and earlier models ... On every other
+/// model, Claude Code leaves the tools out unless you opt in" -- and the
+/// documented reason is the one this bullet would fight: "On newer models,
+/// Claude keeps track of multi-step work without a written checklist."
+const task_checklist_bullet: []const u8 =
+    " - Break down and manage your work with the TaskCreate tool. These tools are helpful for planning your work and helping the user track your progress. Mark each task as completed as soon as you are done with the task. Do not batch up multiple tasks before marking them as completed.\n";
+
+/// The same instruction for a session with no task-tracking tools: keep the
+/// work broken down, drop the tool. Saying nothing at all would read as
+/// licence to charge at a multi-step job in one go, which is not what the
+/// withdrawal is for -- the docs say the model "keeps track of multi-step work
+/// without a written checklist", not that it stops tracking.
+const task_checklist_bullet_absent: []const u8 =
+    " - Break your work down into steps and keep track of them as you go. This session has no task-tracking tool, so hold the remaining steps yourself and do not end the turn with one of them silently dropped.\n";
+
+const using_your_tools_tail_parallel: []const u8 =
     " - You can call multiple tools in a single response. If you intend to call multiple tools and there are no dependencies between them, make all independent tool calls in parallel. Maximize use of parallel tool calls where possible to increase efficiency. However, if some tool calls depend on previous calls to inform dependent values, do NOT call these tools in parallel and instead call them sequentially. For instance, if one operation must complete before another starts, run these operations sequentially instead.\n";
 
-/// `# Using your tools` for a session that has both search tools -- the
-/// section as it was before the search bullets became conditional, kept
-/// under its old name so the Windows arm and every restored session read the
-/// identical bytes.
-pub const using_your_tools_section: []const u8 =
-    using_your_tools_head ++ glob_bullet_present ++ grep_bullet_present ++
-    reserve_bash_bullet ++ using_your_tools_tail;
+/// Which pair of search bullets a session reads, as one comptime-selectable
+/// arm. Exists so the section's two independent axes -- the search pair and
+/// the task-checklist bullet -- compose into one set of comptime-concatenated
+/// constants instead of a hand-written constant per combination.
+const SearchArm = enum { both, no_glob, no_grep, neither };
 
-const using_your_tools_section_no_glob: []const u8 =
-    using_your_tools_head ++ glob_bullet_absent ++ grep_bullet_present ++
-    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+fn searchBullets(comptime arm: SearchArm) []const u8 {
+    return switch (arm) {
+        .both => glob_bullet_present ++ grep_bullet_present ++ reserve_bash_bullet,
+        .no_glob => glob_bullet_absent ++ grep_bullet_present ++ reserve_bash_bullet ++ search_route_note,
+        .no_grep => glob_bullet_present ++ grep_bullet_absent ++ reserve_bash_bullet ++ search_route_note,
+        .neither => glob_bullet_absent ++ grep_bullet_absent ++ reserve_bash_bullet ++ search_route_note,
+    };
+}
 
-const using_your_tools_section_no_grep: []const u8 =
-    using_your_tools_head ++ glob_bullet_present ++ grep_bullet_absent ++
-    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+fn builtUsingYourToolsSection(comptime arm: SearchArm, comptime task_tools: bool) []const u8 {
+    const bullets = comptime searchBullets(arm);
+    const checklist = comptime if (task_tools) task_checklist_bullet else task_checklist_bullet_absent;
+    return using_your_tools_head ++ bullets ++ checklist ++ using_your_tools_tail_parallel;
+}
 
-const using_your_tools_section_no_search: []const u8 =
-    using_your_tools_head ++ glob_bullet_absent ++ grep_bullet_absent ++
-    reserve_bash_bullet ++ search_route_note ++ using_your_tools_tail;
+/// `# Using your tools` for a session that has both search tools and the
+/// task-tracking tools -- the section as it was before either bullet became
+/// conditional, kept under its old name so the Windows arm and every restored
+/// session read the identical bytes.
+pub const using_your_tools_section: []const u8 = builtUsingYourToolsSection(.both, true);
 
 /// bench-r14: the `# Using your tools` section for a session that has
 /// `search.glob` / `search.grep` and nothing else about it.
@@ -279,11 +304,26 @@ const using_your_tools_section_no_search: []const u8 =
 /// in the request, and told NOT to use the one route that was. All four
 /// variants are comptime-concatenated, so this is a pointer choice and the
 /// static prefix stays byte-for-byte stable for a given session.
-pub fn usingYourToolsSection(search: tool_schemas.SearchToolSet) []const u8 {
-    if (search.glob and search.grep) return using_your_tools_section;
-    if (search.grep) return using_your_tools_section_no_glob;
-    if (search.glob) return using_your_tools_section_no_grep;
-    return using_your_tools_section_no_search;
+///
+/// bench-r17: `task_tools` is the second axis, for the same reason -- the
+/// checklist bullet names `TaskCreate`, and a model the docs exclude from the
+/// task-tracking tools does not carry that schema. Eight comptime variants,
+/// still a pointer choice.
+pub fn usingYourToolsSection(search: tool_schemas.SearchToolSet, task_tools: bool) []const u8 {
+    const arm: SearchArm = if (search.glob and search.grep)
+        .both
+    else if (search.grep)
+        .no_glob
+    else if (search.glob)
+        .no_grep
+    else
+        .neither;
+    return switch (arm) {
+        inline else => |a| if (task_tools)
+            builtUsingYourToolsSection(a, true)
+        else
+            builtUsingYourToolsSection(a, false),
+    };
 }
 
 pub const tone_and_style_section: []const u8 =
@@ -365,12 +405,16 @@ pub const writing_for_user_section: []const u8 =
 /// it is hashed into the prefix fingerprint alongside them and a `-p` run never
 /// reads a REPL's cached prefix, or the reverse. Defaults to true, the shape
 /// this function described before the flag existed.
+/// bench-r17: `task_tools` is the fourth, and the one that decides which
+/// spelling of the task-checklist bullet goes out -- see
+/// `usingYourToolsSection`. Same contract as the three above: it changes the
+/// produced bytes, so the fingerprint varies with it.
 pub fn renderStaticPrefix(
     allocator: std.mem.Allocator,
     keep_coding: bool,
     search: tool_schemas.SearchToolSet,
 ) ![]u8 {
-    return renderStaticPrefixForShape(allocator, keep_coding, search, true);
+    return renderStaticPrefixForShape(allocator, keep_coding, search, true, true);
 }
 
 pub fn renderStaticPrefixForShape(
@@ -378,8 +422,9 @@ pub fn renderStaticPrefixForShape(
     keep_coding: bool,
     search: tool_schemas.SearchToolSet,
     interactive: bool,
+    task_tools: bool,
 ) ![]u8 {
-    const using_tools = usingYourToolsSection(search);
+    const using_tools = usingYourToolsSection(search, task_tools);
     const doing_tasks_section = doingTasksSection(interactive);
     // Coordinator mode swaps the engineering persona for the orchestrator
     // persona (remote-server-01). Gated on CLAUDE_CODE_COORDINATOR_MODE so the
@@ -487,10 +532,53 @@ test "bench-r14: no prompt variant names a search tool the session lacks" {
         .{ .glob = false, .grep = true },
         .{ .glob = false, .grep = false },
     }) |search| {
-        const section = usingYourToolsSection(search);
-        try testing.expectEqual(search.glob, tool_schemas.namesToolIdentifier(section, "Glob"));
-        try testing.expectEqual(search.grep, tool_schemas.namesToolIdentifier(section, "Grep"));
+        for ([_]bool{ true, false }) |task_tools| {
+            const section = usingYourToolsSection(search, task_tools);
+            try testing.expectEqual(search.glob, tool_schemas.namesToolIdentifier(section, "Glob"));
+            try testing.expectEqual(search.grep, tool_schemas.namesToolIdentifier(section, "Grep"));
+        }
     }
+}
+
+test "bench-r17: no prompt variant names a task tool the session lacks" {
+    // The same invariant on the second axis. `TaskCreate` is named in exactly
+    // the variants that have it, and the withdrawn variant still tells the
+    // model to break the work down -- the docs' reason for the withdrawal is
+    // that the model tracks multi-step work "without a written checklist",
+    // not that it stops tracking.
+    for ([_]tool_schemas.SearchToolSet{ .both, .{ .glob = false, .grep = false } }) |search| {
+        const with_tasks = usingYourToolsSection(search, true);
+        const without_tasks = usingYourToolsSection(search, false);
+        try testing.expect(tool_schemas.namesToolIdentifier(with_tasks, "TaskCreate"));
+        try testing.expect(!tool_schemas.namesToolIdentifier(without_tasks, "TaskCreate"));
+        for (tool_schemas.TASK_TRACKING_TOOL_NAMES) |name| {
+            try testing.expect(!tool_schemas.namesToolIdentifier(without_tasks, name));
+        }
+        try testing.expect(!tool_schemas.namesToolIdentifier(
+            without_tasks,
+            tool_schemas.LEGACY_TASK_TRACKING_TOOL_NAME,
+        ));
+        // Not a silent drop: both spellings still carry the "break the work
+        // down" instruction and the parallel-tool-call paragraph.
+        try testing.expect(std.mem.indexOf(u8, with_tasks, "Break down and manage your work") != null);
+        try testing.expect(std.mem.indexOf(u8, without_tasks, "Break your work down into steps") != null);
+        try testing.expect(std.mem.indexOf(u8, without_tasks, "make all independent tool calls in parallel") != null);
+    }
+}
+
+test "bench-r17: the static prefix varies with the task-tracking arm" {
+    const with_tasks = try renderStaticPrefixForShape(testing.allocator, true, .both, true, true);
+    defer testing.allocator.free(with_tasks);
+    const without_tasks = try renderStaticPrefixForShape(testing.allocator, true, .both, true, false);
+    defer testing.allocator.free(without_tasks);
+    try testing.expect(!std.mem.eql(u8, with_tasks, without_tasks));
+    try testing.expect(tool_schemas.namesToolIdentifier(with_tasks, "TaskCreate"));
+    try testing.expect(!tool_schemas.namesToolIdentifier(without_tasks, "TaskCreate"));
+    // `renderStaticPrefix`'s back-compat arm is the one that has the tools --
+    // the shape this file described before the model dimension existed.
+    const legacy = try renderStaticPrefix(testing.allocator, true, .both);
+    defer testing.allocator.free(legacy);
+    try testing.expectEqualStrings(with_tasks, legacy);
 }
 
 test "renderStaticPrefix begins with the Claude Code intro" {
