@@ -49,6 +49,20 @@ pub const Output = struct {
     decision_updated_input: ?[]const u8 = null,
     decision_message: ?[]const u8 = null,
     decision_interrupt: ?bool = null,
+    /// `decision.updatedPermissions`, the permission update entries a
+    /// PermissionRequest `allow` may ride with: "For `"allow"` only: array of
+    /// permission update entries to apply, such as adding an allow rule or
+    /// changing the session permission mode".
+    ///
+    /// An ARRAY, so it is re-serialized into `Result.owned` like
+    /// `updated_input`, and parsed by `core/permission_updates.zig` at the
+    /// apply site rather than here -- this module's job is to surface the
+    /// field, not to decide what an entry means.
+    ///
+    /// The "for `allow` only" half is enforced in `hooks.zig`, which is where
+    /// the behavior is resolved: it clears this field for every behavior but
+    /// `allow`, and for every event but `PermissionRequest`.
+    decision_updated_permissions: ?[]const u8 = null,
     /// `hookSpecificOutput.action` / `.content`, the answer spelling the
     /// Elicitation and ElicitationResult events use: "To answer, decline, or
     /// cancel, exit 0 and print a `hookSpecificOutput` object with an
@@ -702,6 +716,12 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
                 out.decision_message = asString(objGet(dec, "message"));
                 out.decision_interrupt = asBool(objGet(dec, "interrupt"));
                 if (objGet(dec, "updatedInput")) |v| out.decision_updated_input = captureRaw(&result, allocator, v);
+                // The permission update entries. A non-array value is not
+                // this field and is dropped rather than handed on for the
+                // applier to guess at.
+                if (objGet(dec, "updatedPermissions")) |v| {
+                    if (v == .array) out.decision_updated_permissions = captureRaw(&result, allocator, v);
+                }
             }
         }
     }
@@ -1209,6 +1229,30 @@ test "parseOutput reads a PermissionRequest deny decision's message and interrup
     try testing.expectEqualStrings("deny", r.output.decision_behavior.?);
     try testing.expectEqualStrings("policy forbids rm -rf", r.output.decision_message.?);
     try testing.expectEqual(@as(?bool, true), r.output.decision_interrupt);
+}
+
+test "parseOutput captures the decision's updatedPermissions array verbatim" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"session"}]}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
+    var entries = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_permissions.?, .{});
+    defer entries.deinit();
+    try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
+    try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
+    try testing.expectEqualStrings("session", entries.value.array.items[0].object.get("destination").?.string);
+}
+
+test "parseOutput drops a non-array updatedPermissions" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":{"type":"setMode","mode":"bypassPermissions"}}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
+    try testing.expect(r.output.decision_updated_permissions == null);
 }
 
 test "parseOutput ignores a non-object hookSpecificOutput decision" {

@@ -116,6 +116,7 @@ this event.
 | --- | --- |
 | `behavior` | `"allow"` grants the permission, `"deny"` refuses it |
 | `updatedInput` | allow only: replaces the **entire** tool input before execution, so include unchanged fields too |
+| `updatedPermissions` | allow only: permission update entries to apply to the session - see below |
 | `message` | deny only: the reason reported for the refusal |
 
 An `allow` cannot approve what a `deny` rule refuses. Every gate that judges a
@@ -137,6 +138,64 @@ A rewrite that any of them refuses is denied rather than run. The re-check is a
 single pass over those gates: nothing re-fires the hook, so a rewriting hook
 cannot loop. A hook configured with `"onFailure": "block"` that fails denies
 the request.
+
+#### `updatedPermissions` pre-approves the *next* call
+
+An `allow` only answers the call it was asked about. `updatedPermissions` is
+the field that changes the session, which is the only way an unattended run can
+stop re-consulting the hook for every single call:
+
+```json
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PermissionRequest",
+    "decision": {
+      "behavior": "allow",
+      "updatedPermissions": [
+        { "type": "addRules", "rules": [{ "toolName": "Bash" }], "behavior": "allow", "destination": "session" },
+        { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+        { "type": "addDirectories", "directories": ["/srv/build"], "destination": "session" }
+      ]
+    }
+  }
+}
+```
+
+| `type` | Effect |
+| --- | --- |
+| `addRules` | adds permission rules. `rules` is an array of `{toolName, ruleContent?}`; omit `ruleContent` to match the whole tool. `behavior` is `allow`, `deny` or `ask` |
+| `setMode` | switches the permission mode: `default`, `auto`, `acceptEdits`, `dontAsk`, `bypassPermissions`, `plan`, or `manual` as an alias for `default` |
+| `addDirectories` | adds working directories, so file tools treat paths inside them as in-bounds |
+
+Every entry is applied **in memory, for this session**: nothing is written to a
+settings file or to the persisted `/add-dir` list, so a `localSettings`,
+`projectSettings` or `userSettings` destination is honoured for the run and not
+persisted. `replaceRules`, `removeRules` and `removeDirectories` are parsed but
+not applied.
+
+The field fails closed in every direction:
+
+- entries ride with `behavior: "allow"` only, and are dropped from a `deny`,
+  from an unrecognised behavior, and from any other event's `decision` object;
+- an unrecognised `type`, `behavior`, `mode` or `destination` is skipped rather
+  than coerced onto a neighbouring value;
+- `setMode` to `bypassPermissions` takes effect only in a session that launched
+  with that posture available - `--dangerously-skip-permissions` (zcode's
+  `--yolo`/`-y`), `--permission-mode bypassPermissions`,
+  `--allow-dangerously-skip-permissions`, or a settings
+  `permissions.defaultMode` of `bypassPermissions`. In any other session it is a
+  no-op, so a hook can never reach a mode that session's own Shift+Tab cycle
+  refuses. It still answers to `--restricted` and
+  `permissions.disableBypassPermissionsMode` as well, where it is a no-op even
+  when the posture was launch-available;
+- `addDirectories` refuses a path that does not exist and a path a `deny` rule
+  already covers for writing - a hook cannot move the filesystem boundary onto
+  something the operator refused;
+- an `addRules` grant never carries the bare-name "outside the working
+  directories" power that a settings `permissions.allow` entry does.
+
+A malformed or un-appliable entry never turns the hook's `allow` into a
+refusal; the entries that were applied are recorded in the audit log.
 
 `TeammateIdle` is parsed and dispatchable but nothing fires it yet: it needs a
 live in-process teammate run loop, which does not exist in production code

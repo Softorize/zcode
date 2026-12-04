@@ -188,6 +188,7 @@ comptime {
     _ = @import("core/permission_reason.zig");
     _ = @import("core/permission_rule_string.zig");
     _ = @import("core/permission_rules.zig");
+    _ = @import("core/permission_updates.zig");
     _ = @import("core/shadow_detection.zig");
     _ = @import("core/denial_tracking.zig");
     _ = @import("core/path_safety.zig");

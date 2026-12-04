@@ -25,6 +25,7 @@ const security_mod = @import("core/security.zig");
 const agents_mod = @import("core/agents.zig");
 const skills_types = @import("core/skill_types.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
+const permission_updates_mod = @import("core/permission_updates.zig");
 const env_mod = @import("core/env.zig");
 const bash_segment_permission = @import("core/bash_segment_permission.zig");
 const command_prefix = @import("core/command_prefix.zig");
@@ -2000,6 +2001,23 @@ pub const ToolExecContext = struct {
     /// runtime. When null (the default), the gate uses `cfg.approval_mode`
     /// byte-for-byte so legacy tiered-auto/manual/strict behavior is unchanged.
     permission_mode_override: ?permission_decision.Mode = null,
+    /// Where a `PermissionRequest` hook's `updatedPermissions` entries are
+    /// applied: "For `"allow"` only: array of permission update entries to
+    /// apply, such as adding an allow rule or changing the session permission
+    /// mode".
+    ///
+    /// A sink rather than the three mutable carriers themselves, because two
+    /// of the three changes are SESSION state this context only borrows a
+    /// snapshot of (`permission_mode_override` is a value copy;
+    /// `additional_directories` is a borrowed slice), and applying them means
+    /// going back to the session that owns them -- the same appliers
+    /// `/add-dir` and `set_permission_mode` use, rather than a second copy of
+    /// each that can drift.
+    ///
+    /// Null at every call site with no session behind it (tests, the API
+    /// server), where such an entry is then counted as skipped and the hook's
+    /// `allow` for the call it answered still stands.
+    permission_updates: ?permission_updates_mod.Sink = null,
     /// bash-shell-02: absolute path to the session's shell environment
     /// snapshot, or null. Threaded into the Bash tool request so the model's
     /// shell commands source the user's captured aliases/functions. Borrowed
@@ -4281,16 +4299,58 @@ fn permissionRequestVerdict(
             return .{ .deny = reason };
         },
         .allow => {
-            const rewritten = result.?.updated_input orelse return .{ .allow = null };
+            const rewritten = result.?.updated_input orelse {
+                applyHookPermissionUpdates(ctx, result.?);
+                return .{ .allow = null };
+            };
             // Re-run the argument-dependent gates on the REWRITTEN input. A
             // hook may not smuggle past any of them by rewriting the
             // arguments -- see `rewrittenArgsRefusal` for which gates and why.
             if (try rewrittenArgsRefusal(ctx, tool_name, mcp_target, args, rewritten)) |reason| {
+                // Refused: the hook approved arguments that do not clear a
+                // gate, so this is not an `allow` any more and its session
+                // updates do not travel with it.
                 return .{ .deny = reason };
             }
+            applyHookPermissionUpdates(ctx, result.?);
             return .{ .allow = rewritten };
         },
     }
+}
+
+/// Apply the `updatedPermissions` entries a `PermissionRequest` hook attached
+/// to the `allow` it just gave: "For `"allow"` only: array of permission
+/// update entries to apply, such as adding an allow rule or changing the
+/// session permission mode".
+///
+/// This is the only thing in the whole contract that can pre-approve a
+/// FOLLOWING call, which is what makes it the one field an unattended run
+/// cannot do without: without it a hook has to be re-consulted for every
+/// single call, and a hook written to answer once denies the second.
+///
+/// Called only on the `allow` arm, and only after `rewrittenArgsRefusal` has
+/// passed, so the entries ride with a verdict that really is an approval.
+/// `hooks.foldPermissionRequestDecision` has already dropped the field for any
+/// other behavior and any other event, so the "for `allow` only" rule is
+/// enforced twice over.
+///
+/// Best-effort and deliberately silent about failure: a malformed or
+/// un-appliable entry must not turn the hook's approval into a refusal. The
+/// entries that WERE applied are recorded in the audit log, because a
+/// session-wide permission change nobody can see afterwards is its own
+/// defect.
+fn applyHookPermissionUpdates(ctx: ToolExecContext, result: hooks_mod.HookRunResult) void {
+    const raw = result.permission_updates orelse return;
+    const sink = ctx.permission_updates orelse return;
+    const applied = permission_updates_mod.apply(ctx.allocator, raw, sink);
+    if (!applied.any()) return;
+    const note = std.fmt.allocPrint(
+        ctx.allocator,
+        "PermissionRequest hook updatedPermissions applied: {d} rule(s), {d} mode change(s), {d} directory(ies), {d} skipped",
+        .{ applied.rules, applied.modes, applied.directories, applied.skipped },
+    ) catch return;
+    defer ctx.allocator.free(note);
+    ctx.audit.log("permission_update", note) catch {};
 }
 
 /// What the APPROVER's own `updatedInput` resolves to for a call it just
@@ -9216,6 +9276,151 @@ test "the worktree command gate refuses a git redirect and a computed program, i
     // A tool that carries no command text, and one the check does not cover.
     try testing.expect(try worktreeCommandGate(&ctx, "Bash", "pattern=x", clock.nowSeconds()) == null);
     try testing.expect(try worktreeCommandGate(&ctx, "PowerShell", "command=git -C /repo status", clock.nowSeconds()) == null);
+}
+
+/// A `permission_updates.Sink` that only counts, for the two tests below.
+const PermissionUpdateCounter = struct {
+    rules: usize = 0,
+    modes: usize = 0,
+    dirs: usize = 0,
+
+    fn addRule(
+        c: *anyopaque,
+        behavior: permission_updates_mod.Behavior,
+        rule_string: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = behavior;
+        _ = rule_string;
+        _ = dest;
+        const self: *PermissionUpdateCounter = @ptrCast(@alignCast(c));
+        self.rules += 1;
+        return true;
+    }
+
+    fn setMode(c: *anyopaque, mode: []const u8, dest: permission_updates_mod.Destination) anyerror!bool {
+        _ = mode;
+        _ = dest;
+        const self: *PermissionUpdateCounter = @ptrCast(@alignCast(c));
+        self.modes += 1;
+        return true;
+    }
+
+    fn addDirectory(c: *anyopaque, path: []const u8, dest: permission_updates_mod.Destination) anyerror!bool {
+        _ = path;
+        _ = dest;
+        const self: *PermissionUpdateCounter = @ptrCast(@alignCast(c));
+        self.dirs += 1;
+        return true;
+    }
+
+    fn sink(self: *PermissionUpdateCounter) permission_updates_mod.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .add_rule = addRule,
+            .set_mode = setMode,
+            .add_directory = addDirectory,
+        };
+    }
+
+    fn total(self: PermissionUpdateCounter) usize {
+        return self.rules + self.modes + self.dirs;
+    }
+};
+
+test "a PermissionRequest allow applies its updatedPermissions, and a refused rewrite does not" {
+    // The two halves of the apply site. The update entries exist precisely to
+    // change the session for the NEXT call, so they must land on a plain
+    // `allow` -- and must NOT land when the hook's own `updatedInput` is
+    // refused, because that verdict is a denial, not an approval.
+    const test_helpers = @import("core/test_helpers.zig");
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const log_dir = try std.fs.path.join(alloc, &.{ root, "logs" });
+    defer alloc.free(log_dir);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try audit_logger.AuditLogger.init(alloc, log_dir);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    var counter: PermissionUpdateCounter = .{};
+    var ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .permission_updates = counter.sink(),
+    };
+
+    const entries =
+        \\[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"session"},
+        \\ {"type":"setMode","mode":"acceptEdits","destination":"session"}]
+    ;
+
+    // A plain allow: both entries are applied.
+    {
+        const result = hooks_mod.HookRunResult{
+            .ran = true,
+            .blocked = false,
+            .output = @constCast(""),
+            .permission = .allow,
+            .permission_updates = @constCast(entries),
+        };
+        const verdict = try permissionRequestVerdict(ctx, result, "Write", null, "file_path=a.txt;content=x");
+        try testing.expect(verdict == .allow);
+        try testing.expectEqual(@as(usize, 1), counter.rules);
+        try testing.expectEqual(@as(usize, 1), counter.modes);
+    }
+
+    // An allow whose `updatedInput` a deny rule refuses: the call is denied
+    // and NOTHING of the session update travels with it.
+    {
+        counter = .{};
+        ctx.permission_updates = counter.sink();
+        try rules.addSettingsFileRuleString(.deny, .global, "Write(secret.txt)", "", "user");
+        const rewritten = try alloc.dupe(u8, "file_path=secret.txt;content=x");
+        defer alloc.free(rewritten);
+        const result = hooks_mod.HookRunResult{
+            .ran = true,
+            .blocked = false,
+            .output = @constCast(""),
+            .permission = .allow,
+            .updated_input = rewritten,
+            .permission_updates = @constCast(entries),
+        };
+        const verdict = try permissionRequestVerdict(ctx, result, "Write", null, "file_path=a.txt;content=x");
+        try testing.expect(verdict == .deny);
+        try testing.expectEqual(@as(usize, 0), counter.total());
+    }
 }
 
 test "permission_mode_override drives the gate through evaluate (acceptEdits)" {

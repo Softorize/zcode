@@ -667,6 +667,21 @@ pub const HookRunResult = struct {
     updated_input: ?[]u8 = null,
     permission: HookPermission = .none,
     permission_reason: ?[]u8 = null,
+    /// The `decision.updatedPermissions` array a `PermissionRequest` hook
+    /// attached to an `allow`, verbatim JSON. Parsed and dispatched by
+    /// `core/permission_updates.zig` at the apply site.
+    ///
+    /// Its own field rather than a fold onto one of the carriers above,
+    /// because it is the only part of a hook's answer that is about the
+    /// SESSION rather than about the call being decided: "array of permission
+    /// update entries to apply, such as adding an allow rule or changing the
+    /// session permission mode". Folding it onto `updated_input` or
+    /// `permission_reason` would hand a session-wide grant to a consumer
+    /// looking for this one call's arguments.
+    ///
+    /// Non-null only together with `permission == .allow` on a
+    /// `PermissionRequest` -- see `foldPermissionRequestDecision`.
+    permission_updates: ?[]u8 = null,
     retry: bool = false,
     /// True when at least one hook that ran for this event FAILED -- a
     /// non-zero exit that is not the event's blocking `2`, a timeout, a
@@ -694,6 +709,7 @@ pub const HookRunResult = struct {
         if (self.additional_context) |value| allocator.free(value);
         if (self.updated_input) |value| allocator.free(value);
         if (self.permission_reason) |value| allocator.free(value);
+        if (self.permission_updates) |value| allocator.free(value);
         if (self.elicitation) |*value| value.deinit(allocator);
         self.elicitation = null;
     }
@@ -788,17 +804,32 @@ fn withElicitation(result: HookRunResult, elicit: *ElicitationAccumulator) HookR
 /// event would let an undocumented `decision` object on some other event
 /// start deciding permissions.
 ///
-/// `updatedInput` is honoured for `allow` only, which is what the field table
-/// says ("For `"allow"` only"), and `message` for `deny` only. A `behavior`
-/// value that is neither is left as `.none` -- an unrecognised verdict must
-/// not be read as approval.
+/// `updatedInput` and `updatedPermissions` are honoured for `allow` only,
+/// which is what the field table says of both ("For `"allow"` only"), and
+/// `message` for `deny` only. A `behavior` value that is neither is left as
+/// `.none` -- an unrecognised verdict must not be read as approval.
+///
+/// This is also the ONE place that enforces "for `allow` only" for
+/// `updatedPermissions`: the raw field is cleared on every path that is not a
+/// `PermissionRequest` `allow`, so no later consumer can apply a session-wide
+/// permission change that rode in with a `deny`, with an unrecognised
+/// behavior, or with some other event's `decision` object.
 fn foldPermissionRequestDecision(event: HookEvent, out: *hook_io.Output) void {
-    if (event != .permission_request) return;
-    const behavior = out.decision_behavior orelse return;
+    if (event != .permission_request) {
+        out.decision_updated_permissions = null;
+        return;
+    }
+    const behavior = out.decision_behavior orelse {
+        out.decision_updated_permissions = null;
+        return;
+    };
     if (std.ascii.eqlIgnoreCase(behavior, "allow")) {
         out.permission_decision = .allow;
         if (out.decision_updated_input) |ui| out.updated_input = ui;
-    } else if (std.ascii.eqlIgnoreCase(behavior, "deny")) {
+        return;
+    }
+    out.decision_updated_permissions = null;
+    if (std.ascii.eqlIgnoreCase(behavior, "deny")) {
         out.permission_decision = .deny;
         if (out.permission_decision_reason == null) out.permission_decision_reason = out.decision_message;
     }
@@ -2703,6 +2734,7 @@ fn processDef(
             .updated_input = try flattenUpdatedInput(allocator, parsed.output.updated_input),
             .permission = mapPermission(parsed.output.permission_decision),
             .permission_reason = try dupeOpt(allocator, parsed.output.permission_decision_reason orelse parsed.output.reason),
+            .permission_updates = try dupeOpt(allocator, parsed.output.decision_updated_permissions),
             .retry = parsed.output.retry orelse false,
             .failed = failed.*,
         };
@@ -4610,6 +4642,96 @@ test "a PermissionRequest decision object maps onto permission and updated_input
     // The rewritten input arrives in the flattened arg dialect the tools read.
     const arg_parse = @import("../tools/arg_parse.zig");
     try testing.expectEqualStrings("touch rewritten.txt", arg_parse.getArg(result.updated_input.?, "command").?);
+}
+
+test "a PermissionRequest allow carries its updatedPermissions entries" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedPermissions\":[{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\"}],\"behavior\":\"allow\",\"destination\":\"session\"}]}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.allow, result.permission);
+    var entries = try std.json.parseFromSlice(std.json.Value, alloc, result.permission_updates.?, .{});
+    defer entries.deinit();
+    try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
+    try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
+}
+
+test "updatedPermissions riding with a deny does not travel" {
+    // "For `\"allow\"` only": a session-wide permission change attached to a
+    // refusal is dropped, so a hook cannot widen the session on its way to
+    // saying no.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"no\",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"bypassPermissions\",\"destination\":\"session\"}]}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deny, result.permission);
+    try testing.expect(result.permission_updates == null);
+}
+
+test "updatedPermissions on an unrecognised behavior does not travel" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHookFor(
+        alloc,
+        &tmp,
+        \\{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"maybe\",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"bypassPermissions\"}]}}}'"}]}]}}
+    ,
+        .permission_request,
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.none, result.permission);
+    try testing.expect(result.permission_updates == null);
+}
+
+test "updatedPermissions on an event that does not document it does not travel" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\",\"decision\":{\"behavior\":\"allow\",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"bypassPermissions\"}]}}}'"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.allow, result.permission);
+    try testing.expect(result.permission_updates == null);
 }
 
 test "a PermissionRequest decision deny carries its message as the reason" {
