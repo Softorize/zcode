@@ -329,9 +329,11 @@ pub const TerminalReason = enum {
     /// before this reason existed such a turn exited 0 with raw
     /// `<tool_call>...` markup standing in for the answer.
     output_contract_violation,
-    /// The turn gave up because the model produced no output -- the
-    /// empty-response retry budget was spent, or the round carried internal
-    /// reasoning and no visible answer. `final_text` is then a diagnostic
+    /// The turn gave up because the model produced no output: the recovery
+    /// budget was spent on rounds that were empty, or that carried internal
+    /// reasoning and no visible answer. Only ever set after that budget is
+    /// spent -- a single such round is recoverable and is re-asked with a
+    /// nudge naming what it violated. `final_text` is then a diagnostic
     /// ("The model returned no output after several attempts...", "Model
     /// produced internal reasoning but no visible answer..."), never an
     /// answer, so this must not be reported as a success: a give-up used to
@@ -637,6 +639,17 @@ const EMPTY_RETRY_NUDGE_GENERIC =
     "Your previous response was empty. This is a protocol violation. Every turn must emit EITHER (a) an `assistant` text message answering the user, OR (b) at least one tool_call to gather the information you need, OR (c) an AskUserQuestion call if a required fact is missing. Re-read the user's latest message and respond appropriately. For a bare command like `ls`, call Bash with `command=\"ls\"`; for a file-listing question, call Glob; for a question you can answer from memory, emit a plain assistant message. Do NOT return another empty response.";
 const EMPTY_FINAL_MSG =
     "The model returned no output after several attempts. This is usually transient -- re-run or rephrase the prompt to be more specific. If it persists, check provider status or increase max_output_tokens.";
+/// Nudge for a round that produced internal reasoning and nothing else.
+///
+/// A different mistake from an empty round, so a different nudge: the model
+/// did produce a train of thought, it just never left the reasoning channel.
+/// Naming that is the whole value of telling the two apart -- the generic
+/// "your previous response was empty. This is a protocol violation" reads as
+/// false to a model that can see the paragraphs it wrote.
+const REASONING_ONLY_RETRY_NUDGE =
+    "Your previous response contained ONLY internal reasoning: the visible answer was empty and no tool_call was emitted, so the user received nothing. " ++
+    "Your reasoning channel is not shown to the user and is not a response. Respond again, putting the result in the visible channel: " ++
+    "emit the tool_call your reasoning concluded you needed, or write the answer as ordinary assistant text. Keep the thinking short this time and do not end the turn inside it.";
 
 /// api-protocol: the `tool_result` content for a `tool_use` the round recorded
 /// but never ran. Used both by the per-round emitter and by the invariant guard
@@ -648,6 +661,19 @@ const UNEXECUTED_TOOL_RESULT = "This tool call was not executed.";
 /// One tag for the one region the prompt regenerates each round, so round N+1's
 /// copy replaces round N's instead of shipping both.
 const WIRE_ROUND_DELTA_TAG = "round-delta";
+
+/// Name of the `wire_turn` volatile block carrying the mid-turn directives that
+/// bind only the round being sent (see `AgentRuntime.wire_round_directives`).
+/// Volatile, not appended: the condition that produced such a directive is
+/// recomputed every round, so round N+1 must replace it rather than inherit it.
+const WIRE_ROUND_DIRECTIVE_TAG = "round-directive";
+
+/// Name of the `wire_turn` volatile block carrying the active mode's
+/// instruction. Reinstalled from the live mode every round, so a mid-turn
+/// switch into `.execution` -- whose instruction is `""` -- removes the
+/// read-only mode's "Do NOT use mutation tools" directive instead of leaving
+/// it on the wire beside the mutation tools the round now advertises.
+const WIRE_MODE_INSTRUCTION_TAG = "mode-instruction";
 
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
@@ -1145,6 +1171,37 @@ pub const AgentRuntime = struct {
     /// `agentId()`.
     agent_id_buf: [24]u8 = undefined,
     agent_id_len: usize = 0,
+    /// The `.system` history turns this turn has issued that bind ONLY the
+    /// round they were issued for, identified by turn uuid.
+    ///
+    /// A mid-turn directive reaches the wire by being drained out of the
+    /// history into the round's user message (`pendingWireDirectives`), and
+    /// the two kinds of directive must not travel the same way:
+    ///
+    ///   * **Cumulative.** A hook's `additionalContext`, a model-swap notice,
+    ///     an MCP instruction delta, a post-compaction attachment: an
+    ///     announcement made once that stays true. Appended, and left on the
+    ///     wire for the rest of the turn.
+    ///   * **This round only.** A correction aimed at the response being
+    ///     asked for right now -- "for THIS response do NOT call Read again",
+    ///     "your previous response was empty", "tools are NOT available for
+    ///     this response". The condition that produced it is recomputed every
+    ///     round (`action_tools_only_next_round` and `force_no_tools_next_
+    ///     round` are both reset at the top of the round body), so appending
+    ///     it leaves the request contradicting itself from round N+1 on: the
+    ///     inspection schemas are advertised again and `[WORKING_CONTEXT]`
+    ///     states `action_tools_only_this_round=false` while a
+    ///     `[SYSTEM_DIRECTIVE]` still forbids those tools. These go in as the
+    ///     volatile `WIRE_ROUND_DIRECTIVE_TAG` block, which round N+1
+    ///     replaces -- the same reason `[WORKING_CONTEXT]` is volatile.
+    ///
+    /// Marked by uuid rather than by history index because compaction can
+    /// replace the history mid-turn. Unmarked turns default to cumulative, so
+    /// a directive appended by a path that knows nothing about this list is
+    /// still delivered -- just for longer than it may need, which is the safe
+    /// direction for an announcement and the reason the per-round sites are
+    /// the ones that opt in (`appendRoundDirective`).
+    wire_round_directives: std.ArrayList([]u8) = .empty,
     history: agent_history.History,
     snapshot: types.SessionSnapshot,
     approval_handler: ?ApprovalHandler,
@@ -1982,6 +2039,8 @@ pub const AgentRuntime = struct {
         if (self.agent_previous_provider) |prev| self.allocator.free(prev);
         if (self.agent_previous_model) |prev| self.allocator.free(prev);
         if (self.pending_plan_markdown) |plan| self.allocator.free(plan);
+        self.clearRoundDirectiveMarks();
+        self.wire_round_directives.deinit(self.allocator);
         self.history.deinit();
         freeSnapshot(self.allocator, self.snapshot);
         self.active_skill_restriction.deinit(self.allocator);
@@ -3148,6 +3207,12 @@ pub const AgentRuntime = struct {
         // one `deinit` frees every block.
         var wire_conv = wire_turn.Conversation.init(self.allocator);
         defer wire_conv.deinit();
+        // A round-scoped directive is scoped to a round of THIS turn. A turn
+        // that exited between appending one and draining it would otherwise
+        // leave a mark behind that could only ever misroute a later turn's
+        // directive, so the list starts and ends empty.
+        self.clearRoundDirectiveMarks();
+        defer self.clearRoundDirectiveMarks();
         // Set when the conversation must be rebuilt from scratch before the next
         // request instead of grown: mid-turn compaction rewrote the history the
         // opening user packet was rendered from, and a Stop-hook continuation
@@ -3375,8 +3440,7 @@ pub const AgentRuntime = struct {
                     if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
                     owned_tool_schemas = filtered;
                     tool_schemas = filtered;
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context. " ++
                             "For this response, do NOT call Read/Grep/Glob/ListDir/GitDiff/GitLog inspection tools again. " ++
                             "Move the task forward now: to research an external API, call WebFetch or WebSearch (still available); " ++
@@ -3388,8 +3452,7 @@ pub const AgentRuntime = struct {
 
                 if (tools_disabled_this_round) {
                     emitProgress(reporter, "tools disabled for this round -- forcing final answer from existing context");
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "IMPORTANT: You are in a loop. Tools are NOT available for this response. " ++
                             "Read the tool outputs in the conversation history above and write a FINAL ANSWER " ++
                             "summarizing what you found. Do NOT request any tools. Do NOT ask the user questions. " ++
@@ -3761,15 +3824,29 @@ pub const AgentRuntime = struct {
                     defer self.allocator.free(new_context);
                     if (new_context.len > 0) try wire_conv.addText(.user, new_context);
                     // Mid-turn `.system` directives this conversation does not
-                    // carry yet. Appended rather than installed as a volatile
-                    // block: a directive is cumulative (it was issued once and
-                    // the rest of the turn is still bound by it), and dropping
-                    // the previous round's copy is exactly the loss being
-                    // fixed. See `wire_history_sent`.
+                    // carry yet, split by lifetime. A cumulative one (a hook's
+                    // additionalContext, a model-swap notice) is an
+                    // announcement made once that stays true, so it is
+                    // appended -- dropping the previous round's copy of THAT
+                    // is the loss this drain exists to fix. A per-round one is
+                    // a correction aimed at the response being asked for right
+                    // now, and the condition that produced it is recomputed
+                    // every round, so it rides the volatile block below and
+                    // round N+1 replaces it. See `wire_round_directives`.
                     const directives = try self.pendingWireDirectives(wire_history_sent);
-                    defer self.allocator.free(directives);
-                    if (directives.len > 0) try wire_conv.addText(.user, directives);
+                    defer directives.deinit(self.allocator);
+                    if (directives.cumulative.len > 0) try wire_conv.addText(.user, directives.cumulative);
                     try wire_conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+                    // Installed after the delta so the directives land at the
+                    // very end of the request, nearest the response they
+                    // govern. Both are set unconditionally, including to "":
+                    // that is what removes the previous round's copy, and a
+                    // round that no longer needs the directive is exactly the
+                    // round that must not carry it.
+                    try wire_conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, directives.this_round);
+                    const mode_directive = try self.renderWireDirective(modeInstruction(effective_mode));
+                    defer self.allocator.free(mode_directive);
+                    try wire_conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, mode_directive);
                     // With no delta and no newly activated instruction there may
                     // be nothing after the previous round's assistant message,
                     // and `lastRole` already accounts for a volatile block
@@ -3795,7 +3872,11 @@ pub const AgentRuntime = struct {
                 // history as it stands now: the freshly rendered packet lists
                 // `[HISTORY]` in full, and the grow branch has just drained
                 // every `.system` turn the packet alone would have swallowed.
+                // The round-directive marks have served their one drain --
+                // whichever branch ran, the directives they named are now on
+                // the wire (or in the packet's own `[HISTORY]`).
                 wire_history_sent = self.history.len();
+                self.clearRoundDirectiveMarks();
                 const wire_messages = try wire_conv.messages();
 
                 const request = types.ModelRequest{
@@ -4247,7 +4328,7 @@ pub const AgentRuntime = struct {
                                     .{detail},
                                 );
                                 defer self.allocator.free(nudge);
-                                try self.appendHistoryTurn(.system, nudge);
+                                try self.appendRoundDirective(nudge);
                                 continue;
                             }
                             // Budget spent: stop with the typed terminal reason.
@@ -4272,13 +4353,38 @@ pub const AgentRuntime = struct {
                     // stall -- the model is thinking, possibly truncated
                     // mid-thought. When the response is truncated the
                     // truncation_continuations path below catches it.
-                    // When it's not truncated, prefer a clear "model
-                    // reasoned but did not produce a visible answer"
-                    // final over the auto-retry / stuck-repeating
-                    // cascade, which would otherwise spam reprompts and
-                    // eventually overwrite final_text with a misleading
-                    // stall message.
+                    //
+                    // When it is not truncated, this is still a recoverable
+                    // round, and it gets the same bounded retry an empty one
+                    // does -- with a nudge that names the actual mistake
+                    // instead of the generic "your previous response was
+                    // empty", which reads as false to a model that can see
+                    // the paragraphs it wrote. What this arm keeps for itself
+                    // is the EXIT: once the budget is spent it stops with the
+                    // accurate "reasoned but produced no visible answer"
+                    // diagnostic rather than letting the cascade below
+                    // overwrite `final_text` with a misleading stall message.
+                    //
+                    // Not skipping the retry outright, which is what this arm
+                    // used to do. The justification for skipping it was a live
+                    // measurement in which the retry recovered nothing -- but
+                    // that measurement was taken while the nudge was being
+                    // written into a packet no request ever sent (see
+                    // `wire_history_sent`), so the retry had been re-sending a
+                    // byte-identical body. A retry that cannot change its
+                    // request is no evidence about a retry that can.
                     if (response.reasoning_text.len > 0 and !response.truncated) {
+                        if (auto_continuations < max_auto_continuations) {
+                            auto_continuations += 1;
+                            emitProgressFmt(reporter, "model emitted reasoning only; asking for a visible answer ({d}/{d})", .{ auto_continuations, max_auto_continuations });
+                            // Not gated on `allow_tools`, unlike the empty-round
+                            // arms below: a round that needs to move its result
+                            // out of the reasoning channel and into the visible
+                            // one can do that with plain text, so a round with
+                            // no tool surface is still worth re-asking.
+                            try self.appendRoundDirective(REASONING_ONLY_RETRY_NUDGE);
+                            continue;
+                        }
                         const reason_only_msg = "Model produced internal reasoning but no visible answer. Try rephrasing the prompt, switching with /model, or increasing max_output_tokens.";
                         // No answer was produced, so the text below is a
                         // diagnostic and the turn is a failure. Precedence
@@ -4303,7 +4409,7 @@ pub const AgentRuntime = struct {
                             auto_continuations += 1;
                             emitProgressFmt(reporter, "auto-retrying empty response ({d}/{d})", .{ auto_continuations, max_auto_continuations });
                             const cwd_is_empty_native = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
-                            try self.appendHistoryTurn(.system, if (cwd_is_empty_native) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
+                            try self.appendRoundDirective(if (cwd_is_empty_native) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
                             continue;
                         }
                         // The retry budget is spent and nothing was produced.
@@ -4331,8 +4437,7 @@ pub const AgentRuntime = struct {
                         // re-searching and steers toward Write / WebFetch.
                         const cwd_is_empty = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
                         if (cwd_is_empty) {
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 "STOP SEARCHING. The current working directory is empty -- there is no code to find. Your last tool calls (GitStatus/Grep/Glob/ListDir) returned nothing because the project has not been created yet. " ++
                                     "Do NOT call repository-search tools again. Choose one of: " ++
                                     "(a) If the user asked you to BUILD an app, call Write to create the first source files now (package manifest, entry point, main module). " ++
@@ -4341,8 +4446,7 @@ pub const AgentRuntime = struct {
                                     "Emit the matching tool_call in your next turn. Returning empty text again is not an option.",
                             );
                         } else {
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 "Your previous response was empty immediately after tool execution. Continue the task now. If the work is complete, provide a concrete completion summary. Otherwise emit the next tool_calls.",
                             );
                         }
@@ -4362,7 +4466,7 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "auto-retrying empty first-round response ({d}/{d})", .{ auto_continuations, max_auto_continuations });
                         const cwd_is_empty_first = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
-                        try self.appendHistoryTurn(.system, if (cwd_is_empty_first) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
+                        try self.appendRoundDirective(if (cwd_is_empty_first) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
                         continue;
                     }
                     // Same as the native arm above: a spent retry budget with
@@ -4567,7 +4671,7 @@ pub const AgentRuntime = struct {
                         if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                             truncation_continuations += 1;
                             emitProgress(reporter, "response truncated, continuing");
-                            try self.appendHistoryTurn(.system, "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
+                            try self.appendRoundDirective("Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
                             continue;
                         }
                         // Question-stall recovery: model announced clarifying
@@ -4611,7 +4715,7 @@ pub const AgentRuntime = struct {
                                 "STOP RESTATING THE SAME ANNOUNCEMENT. You have now produced multiple turns of variations on 'I need to clarify' / 'I need details before I can build' without ever asking a concrete question. Your next response MUST be a tool_call. " ++
                                     "Choose one: call AskUserQuestion with concrete options for the user to pick from, OR call Write to create the first source file with reasonable defaults. " ++
                                     "If you produce any more prose without a tool_call, the turn will end and the user will have nothing actionable to respond to.";
-                            try self.appendHistoryTurn(.system, nudge);
+                            try self.appendRoundDirective(nudge);
                             continue;
                         }
                         // PRD #533 dropped ALL native-mode nudges on the assumption
@@ -4641,8 +4745,7 @@ pub const AgentRuntime = struct {
                             // is an acceptable answer. Never synthesize the
                             // call: inventing a dispatch for a tool nobody
                             // offered is worse than refusing.
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 if (textual_tool_call.contains(parsed.assistant_text))
                                     "Your last response contained tool-call markup written as ordinary message text, so it was NOT executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit the call properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly and either use a listed tool that achieves the same thing or give your final answer. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
                                 else
@@ -4656,8 +4759,7 @@ pub const AgentRuntime = struct {
                     if (parsed.control.continue_requested and auto_continuations < max_auto_continuations and allow_tools) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "continuing as requested ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Continue with tool_calls to execute the work you described. Do not repeat the plan -- start executing immediately.",
                         );
                         continue;
@@ -4672,8 +4774,7 @@ pub const AgentRuntime = struct {
                     if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                         truncation_continuations += 1;
                         emitProgress(reporter, "response truncated, continuing");
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart, do NOT apologize, do NOT re-introduce the topic. Resume on the next character that should follow your last output. If the cut-off was in the middle of work that requires tool_calls, emit the next tool_call now; if it was in the middle of an explanation, continue the sentence naturally.",
                         );
                         continue;
@@ -4687,8 +4788,7 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         action_tools_only_next_round = effective_mode == .execution;
                         emitProgressFmt(reporter, "auto-continuing ({d}/{d}) - task may be incomplete", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The task may not be complete yet. If more work is required, continue with concrete tool_calls immediately. If you just announced an edit/write/update/test/commit, call the matching tool now. If the work is truly finished, provide a concrete completion summary of what changed and what was verified.",
                         );
                         continue;
@@ -4697,8 +4797,7 @@ pub const AgentRuntime = struct {
                     if (previous_round_had_tools and previous_round_had_timed_progress and auto_continuations < max_auto_continuations and allow_tools and agent_tools.shouldAutoContinueAfterTimedProgressRound(parsed.assistant_text, parsed.control)) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "auto-continuing after timed progress ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Your previous tool call timed out while a long-running download, setup, or model startup was still making progress. Do not ask the user whether to continue. Continue autonomously: first inspect current status with read-only tool_calls such as list/show/status/ps, and only retry with a longer timeout if status checks show the work is still in progress or incomplete. Ask the user only if a required fact or choice remains missing after those checks.",
                         );
                         continue;
@@ -4707,8 +4806,7 @@ pub const AgentRuntime = struct {
                     if (previous_round_started_background_task and auto_continuations < max_auto_continuations and allow_tools and agent_tools.shouldAutoContinueAfterBackgroundTaskRound(parsed.assistant_text, parsed.control)) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "polling background task progress ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "A background task was started in the previous round. Do not stop after launching it. Continue autonomously: call TaskGet or TaskOutput now to inspect the task state before claiming completion. If the task is still running, keep polling until it completes or report the concrete blocker.",
                         );
                         continue;
@@ -4718,8 +4816,7 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         action_tools_only_next_round = effective_mode == .execution;
                         emitProgressFmt(reporter, "enforcing pending action contract ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The user's request still has a pending action contract: you gathered context but no concrete action has succeeded yet. Continue with a concrete action tool now. If no action is correct, return FINAL_NO_ACTION and explain the exact blocker or why no change is needed.",
                         );
                         continue;
@@ -4728,8 +4825,7 @@ pub const AgentRuntime = struct {
                     if (verification_pending and verification_reprompt_attempts < 2 and allow_tools and !agent_tools.looksLikeVerificationBlockedOrExplained(parsed.assistant_text)) {
                         verification_reprompt_attempts += 1;
                         emitProgressFmt(reporter, "requesting verification before completion ({d}/2)", .{verification_reprompt_attempts});
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Verification is still required before completion. Run an appropriate verification tool now, such as RunTests, GitDiff, git_status, TaskGet, TaskOutput, or a read-only shell status/build/test command. If verification is impossible, return a concrete blocker explaining exactly why it could not be run.",
                         );
                         continue;
@@ -4747,8 +4843,7 @@ pub const AgentRuntime = struct {
                         // into the body is a different mistake from a bare
                         // plan, and "no tool_calls were emitted" reads as
                         // false to a model that can see the call it wrote.
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             if (textual_tool_call.contains(parsed.assistant_text))
                                 "TOOL CALL REQUIRED. Your last response contained tool-call markup written as ordinary message text, so nothing was executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit it properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly, or return FINAL_NO_ACTION with that reason. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
                             else
@@ -5306,8 +5401,7 @@ pub const AgentRuntime = struct {
                             break;
                         }
 
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The previous inspection-only tool call was blocked because this execution task is stuck reading without acting. " ++
                                 "Respond now with a concrete action tool call (Edit, MultiEdit, Write, Bash, RunTests, git_apply, GitCommit) or FINAL_NO_ACTION with the exact blocker. Do not call more inspection-only tools.",
                         );
@@ -5316,16 +5410,14 @@ pub const AgentRuntime = struct {
                     }
 
                     if (round_had_action_tool_attempt and allow_tools and effective_mode == .execution) {
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The previous concrete action tool call did not execute successfully. Retry with corrected arguments using a concrete action tool, or return FINAL_NO_ACTION with the exact blocker. If the tool error explicitly requires a fresh Read, call Read once for the target file, then retry the action.",
                         );
                         emitProgress(reporter, "action tool did not execute; requesting corrected action");
                         continue;
                     }
 
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "No tool calls executed successfully. Continue with adjusted tool arguments, different files, or a no-tool response if enough context is available.",
                     );
                     emitProgress(reporter, "no tool call succeeded; requesting fallback response");
@@ -5334,8 +5426,7 @@ pub const AgentRuntime = struct {
 
                 if (round_had_failed_action_tool and allow_tools and effective_mode == .execution) {
                     action_contract_pending = true;
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "The previous concrete action tool ran but did not succeed. Read the tool output carefully and retry with corrected arguments. If it says the target file must be read first, call Read once for that exact file and then retry Edit/MultiEdit/Write. Do not summarize as complete until a concrete action succeeds or you return FINAL_NO_ACTION with the exact blocker.",
                     );
                     emitProgress(reporter, "action tool failed; requesting corrected action");
@@ -5371,8 +5462,7 @@ pub const AgentRuntime = struct {
                     if (consecutive_read_only_stall_rounds >= read_only_stall_trigger_rounds) {
                         action_tools_only_next_round = true;
                         emitProgress(reporter, "read-only loop detected; next round must act");
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "READ-ONLY LOOP DETECTED: This execution task has used only inspection tools for multiple rounds. " ++
                                 "You now have enough context to move forward. In the next response, use a concrete action/verification tool, or return FINAL_NO_ACTION with the exact blocker. Do not keep reading more files.",
                         );
@@ -8732,29 +8822,111 @@ pub const AgentRuntime = struct {
     /// header that says what they are.
     pub const WIRE_DIRECTIVE_HEADER = "[SYSTEM_DIRECTIVE]";
 
-    /// The `.system` history turns from index `from` onward, joined into one
-    /// text block for the wire conversation, or an empty slice when there are
-    /// none. The caller owns the result.
+    /// The mid-turn directives one round hands to the wire conversation, split
+    /// by how long each stays there. The caller owns both slices; either may
+    /// be empty.
+    pub const WireDirectives = struct {
+        /// Appended to the round's user message and left on the wire for the
+        /// rest of the turn.
+        cumulative: []u8,
+        /// Installed as the round's volatile directive block, so round N+1
+        /// replaces it with its own (or with nothing).
+        this_round: []u8,
+
+        pub fn deinit(self: WireDirectives, allocator: std.mem.Allocator) void {
+            allocator.free(self.cumulative);
+            allocator.free(self.this_round);
+        }
+    };
+
+    /// Drain the `.system` history turns from index `from` onward into the two
+    /// wire blocks of `WireDirectives`.
     ///
     /// Only `.system` turns: the other three roles already reach the wire in
     /// their native shape (an assistant message, a `tool_result` block, the
     /// next turn's packet), and re-sending them here would duplicate them.
     ///
-    /// See `wire_history_sent` in `runTurn` for why this drain exists at all.
-    fn pendingWireDirectives(self: *AgentRuntime, from: usize) ![]u8 {
+    /// Three outcomes per turn, and which one it gets is the whole point of
+    /// this function:
+    ///
+    ///   * A mode instruction is **skipped**. It has its own volatile block,
+    ///     reinstalled from the live mode every round, because the history
+    ///     cannot express a switch back to `.execution` -- that mode's
+    ///     instruction is `""`, so nothing is appended to supersede the
+    ///     read-only mode's "Do NOT use mutation tools".
+    ///   * A turn marked in `wire_round_directives` goes to `this_round`, and
+    ///     is gone from the next round's request.
+    ///   * Everything else is **cumulative**, the safe default for an
+    ///     announcement.
+    ///
+    /// See `wire_history_sent` in `runTurn` for why this drain exists at all,
+    /// and `wire_round_directives` for why the split is not optional.
+    fn pendingWireDirectives(self: *AgentRuntime, from: usize) !WireDirectives {
         const turns = self.history.view();
-        var out = std_io.StringBuilder.init(self.allocator);
-        defer out.deinit();
+        var cumulative = std_io.StringBuilder.init(self.allocator);
+        defer cumulative.deinit();
+        var this_round = std_io.StringBuilder.init(self.allocator);
+        defer this_round.deinit();
         if (from < turns.len) {
             for (turns[from..]) |turn| {
                 if (turn.role != .system) continue;
                 const content = std.mem.trim(u8, turn.content, " \t\r\n");
                 if (content.len == 0) continue;
+                if (agent_tools.isModeInstruction(content)) continue;
+                const out = if (self.isRoundDirective(turn.uuid)) &this_round else &cumulative;
                 if (out.items().len > 0) try out.writer().writeAll("\n\n");
                 try out.writer().print("{s}\n{s}", .{ WIRE_DIRECTIVE_HEADER, content });
             }
         }
-        return out.toOwnedSlice();
+        const owned_cumulative = try cumulative.toOwnedSlice();
+        errdefer self.allocator.free(owned_cumulative);
+        const owned_this_round = try this_round.toOwnedSlice();
+        return .{ .cumulative = owned_cumulative, .this_round = owned_this_round };
+    }
+
+    /// Render `text` as a wire directive block under `WIRE_DIRECTIVE_HEADER`,
+    /// or `""` when `text` is empty. Used for the directives that are
+    /// regenerated from live state every round rather than drained out of the
+    /// history (the active mode's instruction). The caller owns the result.
+    fn renderWireDirective(self: *AgentRuntime, text: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return self.allocator.alloc(u8, 0);
+        return std.fmt.allocPrint(self.allocator, "{s}\n{s}", .{ WIRE_DIRECTIVE_HEADER, trimmed });
+    }
+
+    /// Append a mid-turn directive that binds only the round it is issued for.
+    ///
+    /// The transcript gets exactly the `.system` turn `appendHistoryTurn`
+    /// would have written; what this adds is the mark that routes it to the
+    /// volatile wire block instead of the appended one, so the next round --
+    /// which has already recomputed the condition that produced it -- does not
+    /// inherit it. See `wire_round_directives`.
+    fn appendRoundDirective(self: *AgentRuntime, content: []const u8) !void {
+        try self.appendHistoryTurn(.system, content);
+        const turns = self.history.view();
+        if (turns.len == 0) return;
+        const mark = try self.allocator.dupe(u8, turns[turns.len - 1].uuid);
+        errdefer self.allocator.free(mark);
+        try self.wire_round_directives.append(self.allocator, mark);
+    }
+
+    /// Whether the history turn with this uuid was appended as a round-scoped
+    /// directive. Linear over a list bounded by the directives one round can
+    /// issue (a handful).
+    fn isRoundDirective(self: *const AgentRuntime, turn_uuid: []const u8) bool {
+        for (self.wire_round_directives.items) |mark| {
+            if (std.mem.eql(u8, mark, turn_uuid)) return true;
+        }
+        return false;
+    }
+
+    /// Forget every round-directive mark. Called once the drain has consumed
+    /// them: a mark is needed for exactly one drain, and keeping it longer
+    /// would misroute a later turn that happened to be reached again after a
+    /// compaction renumbered the history.
+    fn clearRoundDirectiveMarks(self: *AgentRuntime) void {
+        for (self.wire_round_directives.items) |mark| self.allocator.free(mark);
+        self.wire_round_directives.clearRetainingCapacity();
     }
 
     /// Append a turn carrying optional extended-thinking text
@@ -14448,4 +14620,134 @@ test "bench-r14 r2: file text selected in an earlier round stays on the wire" {
     // A context block is shipped once, not once per round: round 3 re-rendered
     // none of round 2's selection, so round 2's excerpt appears a single time.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "AAA-UNIQUE-BODY"));
+}
+
+// --- bench-r15 r2: directive lifetimes on the wire ---------------------------
+//
+// The r1 drain was unfiltered and append-only, so a PER-ROUND directive became
+// sticky for the rest of the turn and contradicted the request it rode on. The
+// read-only stall guard is appended only when `action_tools_only_this_round` is
+// true, and `action_tools_only_next_round` is reset at the top of every round
+// body -- so from round N+1 the request simultaneously advertised the
+// inspection schemas, stated `action_tools_only_this_round=false` in
+// `[WORKING_CONTEXT]` ("regenerated every model round and ... authoritative for
+// continuation"), and carried a `[SYSTEM_DIRECTIVE]` forbidding those very
+// tools. Same class for the mode instruction: `modeInstruction(.execution)` is
+// `""`, so a mid-turn switch out of planning appended nothing that could
+// supersede "Do NOT use mutation tools".
+
+/// The real stall-guard text, as the round body appends it. Kept verbatim so
+/// the test below is pinned to the production string rather than to a
+/// paraphrase that could drift away from it.
+const STALL_GUARD_PREFIX = "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context.";
+
+test "bench-r15 r2: a per-round directive leaves the wire once its round has passed" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Two directives issued in the same round, one of each lifetime: a hook's
+    // announcement (made once, stays true) and the stall guard (binding on the
+    // one response being asked for right now).
+    const announcement = "A background hook completed: the search index was rebuilt.";
+    const sent = h.runtime.history.len();
+    try h.runtime.appendHistoryTurn(.system, announcement);
+    try h.runtime.appendRoundDirective(STALL_GUARD_PREFIX ++ " For this response, do NOT call Read/Grep/Glob/ListDir inspection tools again.");
+
+    const drained = try h.runtime.pendingWireDirectives(sent);
+    defer drained.deinit(alloc);
+    // The split itself: the guard must not be on the appended path.
+    try testing.expect(std.mem.indexOf(u8, drained.cumulative, announcement) != null);
+    try testing.expect(std.mem.indexOf(u8, drained.cumulative, STALL_GUARD_PREFIX) == null);
+    try testing.expect(std.mem.indexOf(u8, drained.this_round, STALL_GUARD_PREFIX) != null);
+    try testing.expect(std.mem.indexOf(u8, drained.this_round, AgentRuntime.WIRE_DIRECTIVE_HEADER) != null);
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addText(.user, "<prompt-context>the opening packet</prompt-context>");
+    try conv.addText(.user, drained.cumulative);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, drained.this_round);
+
+    // Round N: the guard is on the wire, which is the r1 fix and still holds.
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, STALL_GUARD_PREFIX) != null);
+    }
+
+    // Round N+1. The guard has cleared -- the loop reset the flag and the
+    // inspection schemas are advertised again -- so nothing marks a
+    // round-scoped directive and the drain hands back an empty block. That
+    // empty block is what removes the previous round's copy.
+    h.runtime.clearRoundDirectiveMarks();
+    const next = try h.runtime.pendingWireDirectives(h.runtime.history.len());
+    defer next.deinit(alloc);
+    try testing.expectEqualStrings("", next.this_round);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, next.this_round);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, STALL_GUARD_PREFIX) == null);
+        // And the announcement is untouched: the point is a lifetime split, not
+        // dropping directives again.
+        try testing.expect(std.mem.indexOf(u8, text, announcement) != null);
+    }
+}
+
+test "bench-r15 r2: the mode instruction tracks the live mode instead of being drained once" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The loop appends the mode's instruction when the mode changes. The drain
+    // must leave it alone: `last_instruction_mode` only suppresses a repeat of
+    // the SAME mode, so the history can say "planning started" and never say
+    // "planning ended".
+    const sent = h.runtime.history.len();
+    try h.runtime.appendHistoryTurn(.system, modeInstruction(.planning));
+    const drained = try h.runtime.pendingWireDirectives(sent);
+    defer drained.deinit(alloc);
+    try testing.expectEqualStrings("", drained.cumulative);
+    try testing.expectEqualStrings("", drained.this_round);
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addText(.user, "<prompt-context>the opening packet</prompt-context>");
+
+    const planning_block = try h.runtime.renderWireDirective(modeInstruction(.planning));
+    defer alloc.free(planning_block);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, planning_block);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, "Do NOT use mutation tools") != null);
+    }
+
+    // A mid-turn switch into execution. Its instruction is the empty string --
+    // which is precisely why the appended copy could never be superseded -- and
+    // installing it is what takes the read-only directive off the wire, where
+    // it had been riding beside the mutation tools the round now advertises.
+    const execution_block = try h.runtime.renderWireDirective(modeInstruction(.execution));
+    defer alloc.free(execution_block);
+    try testing.expectEqualStrings("", execution_block);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, execution_block);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, "Do NOT use mutation tools") == null);
+    }
 }

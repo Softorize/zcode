@@ -1741,11 +1741,111 @@ test "bench-r15 empty-round-recovery: a round that recovers still completes" {
     try testing.expect(!sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
 }
 
-test "bench-r15 empty-round-recovery: a reasoning-only round is reported, not retried" {
-    // With the bare `reasoning` spelling read (providers/extractors.zig), a
-    // round that streamed internal reasoning and no visible answer takes the
-    // accurate diagnostic branch instead of the empty-retry cascade -- one
-    // request, not five -- and still does not report success.
+test "bench-r15 r2: a per-round nudge is replaced each round, not stacked" {
+    // The r1 drain was append-only, so every round's copy of a per-round
+    // directive stayed in the message array for the rest of the turn. Four
+    // retries left four `[SYSTEM_DIRECTIVE]` blocks on the wire, each one
+    // stating a condition the request had already moved past, and a turn's
+    // shipped bytes grew with the square of the rounds. The live copy is the
+    // only meaningful one, so the wire must carry exactly one.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Every round comes back empty, so the loop issues the nudge on every
+    // retry and the final request is the one with the most history behind it.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // The retry really did run several times -- otherwise there is nothing to
+    // stack and the count below would pass for the wrong reason.
+    try testing.expect(mock_provider.requestCountForTest() > 2);
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "Your previous response was empty"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, wire, agent_runtime.AgentRuntime.WIRE_DIRECTIVE_HEADER),
+    );
+}
+
+test "bench-r15 r2: a reasoning-only round is retried once the nudge can reach the wire" {
+    // r1 moved every provider that spells the field as a bare `reasoning`
+    // (OpenRouter, some vLLM builds) straight onto an immediate hard failure:
+    // zero retries, `.empty_model_output`, exit 1. The justification was a
+    // live measurement in which the retry recovered nothing -- but that
+    // measurement was taken while the nudge was being written into a packet no
+    // request ever sent, so the retry had been re-sending a byte-identical
+    // body. Now that a mid-turn directive reaches the wire, a reasoning-only
+    // round gets the same bounded recovery an empty one does, with a nudge
+    // that names the actual mistake.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Round 1 is reasoning-only (the mock attaches `reasoning_text` to every
+    // response); round 2 puts the result in the visible channel.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}","{\"assistant\":\"RECOVERED_FROM_REASONING\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+    const thinking_z = try alloc.dupeSentinel(u8, "Now use Grep to find rule_417 in rules.py.", 0);
+    defer alloc.free(thinking_z);
+    _ = setenv("ZCODE_MOCK_THINKING", thinking_z, 1);
+    defer _ = unsetenv("ZCODE_MOCK_THINKING");
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // Recovered, and reported as the success it is.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "RECOVERED_FROM_REASONING") != null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(!sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+    // Two requests, and the second one carried the reasoning-specific nudge --
+    // not the generic "your previous response was empty", which reads as false
+    // to a model that can see the paragraphs it wrote.
+    try testing.expectEqual(@as(usize, 2), mock_provider.requestCountForTest());
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expect(std.mem.indexOf(u8, wire, "contained ONLY internal reasoning") != null);
+    try testing.expect(std.mem.indexOf(u8, wire, "Your previous response was empty") == null);
+}
+
+test "bench-r15 empty-round-recovery: a reasoning-only round that never recovers is reported, not called a success" {
+    // The exhaustion half. Once the retry budget is spent the turn still stops
+    // with the ACCURATE diagnostic -- "reasoned but no visible answer", not the
+    // generic empty-response advice -- and still must not report success.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1780,7 +1880,9 @@ test "bench-r15 empty-round-recovery: a reasoning-only round is reported, not re
 
     try testing.expect(std.mem.indexOf(u8, result.final_text, "internal reasoning but no visible answer") != null);
     try testing.expect(std.mem.indexOf(u8, result.final_text, "returned no output after several attempts") == null);
-    try testing.expectEqual(@as(usize, 1), mock_provider.requestCountForTest());
+    // Recovery was attempted -- bounded by the same `max_auto_continuations`
+    // budget the empty-round arms use -- before the turn gave up.
+    try testing.expect(mock_provider.requestCountForTest() > 1);
     try testing.expectEqual(agent_runtime.TerminalReason.empty_model_output, result.terminal_reason);
     try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
 }
