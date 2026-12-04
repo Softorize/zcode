@@ -131,6 +131,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `spinner_tips_enabled` | boolean | any |
 | `spinner_tips_custom` | string | any |
 | `spinner_tips_exclude_default` | boolean | any |
-| `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `max` |
+| `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` |
+| `max_effort_level` | string | `low`, `medium`, `high`, `xhigh`, `max` |
 
-121 keys accepted.
+122 keys accepted.

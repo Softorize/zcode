@@ -6621,7 +6621,18 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     // which is active. The left column is the circle glyph (○◐●◉
     // from figures.ts), the center is the label, the right is the
     // description. The active row is marked with a right-arrow.
-    const levels = [_]types.ReasoningEffort{ .auto, .low, .medium, .high, .max };
+    // "Levels above the cap aren't offered in the /effort picker", so the
+    // ladder is filtered rather than merely annotated -- a level the session
+    // cannot run at is not a choice.
+    const all_levels = [_]types.ReasoningEffort{ .auto, .low, .medium, .high, .xhigh, .max, .ultracode };
+    var levels_buf: [all_levels.len]types.ReasoningEffort = undefined;
+    var levels_len: usize = 0;
+    for (all_levels) |level| {
+        if (!effort_level_mod.isOfferedUnderCap(level, runtime.effort_cap)) continue;
+        levels_buf[levels_len] = level;
+        levels_len += 1;
+    }
+    const levels = levels_buf[0..levels_len];
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     try out.writer().print(
@@ -6656,7 +6667,21 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             );
         },
     }
-    try out.writer().writeAll("\nUsage: /effort <low|medium|high|max|auto>");
+    // The cap is reported for the same reason the env override above is: the
+    // ladder no longer shows the levels it removed, so without this line a
+    // user would see `max` simply missing with no stated reason.
+    if (runtime.effort_cap) |cap| {
+        try out.writer().print(
+            "\nmaxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.\n",
+            .{cap.toString()},
+        );
+    }
+    try out.writer().writeAll("\nUsage: /effort <");
+    for (levels, 0..) |level, idx| {
+        if (idx > 0) try out.writer().writeAll("|");
+        try out.writer().writeAll(level.toString());
+    }
+    try out.writer().writeAll(">");
     return out.toOwnedSlice();
 }
 
@@ -6709,10 +6734,19 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     const parsed = types.ReasoningEffort.fromString(arg) orelse {
         return std.fmt.allocPrint(
             allocator,
-            "invalid effort: {s}\nValid options: low, medium, high, max, auto",
+            "invalid effort: {s}\nValid options: low, medium, high, xhigh, max, ultracode, auto",
             .{arg},
         );
     };
+
+    // "naming a higher level with `--effort` or `/effort` runs at the cap
+    // instead" -- so a capped choice is accepted and lowered, not refused, and
+    // the report names what is running rather than what was typed. Resolved
+    // before persistence so the cap is also what gets written back: saving a
+    // level the session is not allowed to run at would reinstate it the moment
+    // the cap was lifted, which is not what the user chose.
+    const applied = effort_level_mod.applyCap(parsed, runtime.effort_cap);
+    const capped = applied != parsed;
 
     // commands-sweep-08: persist the level so it survives restart, mirroring the
     // reference's updateSettingsForSource('userSettings', { effortLevel }). The
@@ -6720,17 +6754,30 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     // key. `auto` is the "clear the override" choice, so persist "auto" too --
     // a fresh load then resolves through the env/default chain. Persistence is
     // best-effort: a write failure must not block setting the live level.
-    config_parse.persistUserConfigField(allocator, "reasoning_effort", parsed.toString()) catch |err| {
+    //
+    // A level that is not persistable (`auto` clears the override; `ultracode`
+    // has no settings spelling) still goes through here as its own name --
+    // `isPersistable` describes the message, and the stored `reasoning_effort`
+    // key accepts the whole level vocabulary.
+    config_parse.persistUserConfigField(allocator, "reasoning_effort", applied.toString()) catch |err| {
         std.log.warn("effort: failed to persist reasoning_effort: {s}", .{@errorName(err)});
     };
 
     // The env override wins at apply time, so the live runtime level reflects
-    // the resolved precedence (env > the just-chosen level), not the raw choice.
+    // the resolved precedence (env > the just-chosen level), not the raw
+    // choice -- and the cap wins over that, via `setReasoningEffort`.
     const override = effort_level_mod.envOverride();
-    runtime.reasoning_effort = effort_level_mod.resolveApplied(override, parsed);
+    _ = runtime.setReasoningEffort(effort_level_mod.resolveApplied(override, applied));
 
     const env_raw = @import("core/env.zig").getenv(effort_level_mod.ENV_VAR);
-    return effort_level_mod.buildSetMessage(allocator, parsed, override, env_raw);
+    const msg = try effort_level_mod.buildSetMessage(allocator, applied, override, env_raw);
+    if (!capped) return msg;
+    defer allocator.free(msg);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\nmaxEffortLevel caps this session at {s}, so {s} runs at {s}.",
+        .{ msg, applied.toString(), parsed.toString(), applied.toString() },
+    );
 }
 
 /// Claude Code's /clear: drop the in-memory conversation so the next
@@ -10866,6 +10913,76 @@ test "/effort auto reports session-only and clears the persisted override" {
     var loaded = try config_parse.load(allocator, h.cwd, &opts);
     defer loaded.deinit(allocator);
     try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+}
+
+test "bench-r15: a capped session runs /effort at the cap and stops offering more" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    runtime.effort_cap = .medium;
+
+    // "naming a higher level with --effort or /effort runs at the cap
+    // instead": accepted, lowered, and reported as what is running.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort max");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "max runs at medium") != null);
+        try testing.expectEqual(types.ReasoningEffort.medium, runtime.reasoning_effort);
+    }
+    // A level at or below the cap is untouched and reported plainly.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort low");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "runs at") == null);
+        try testing.expectEqual(types.ReasoningEffort.low, runtime.reasoning_effort);
+    }
+    // "Levels above the cap aren't offered in the /effort picker."
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium>") != null);
+        try testing.expect(std.mem.indexOf(u8, out.?, "xhigh") == null);
+        try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel caps this session at medium") != null);
+    }
+}
+
+test "bench-r15: an uncapped /effort picker offers every documented level" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const out = try replCommandCallback(runtime, allocator, "/effort");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium|high|xhigh|max|ultracode>") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel") == null);
 }
 
 // ============================================================================

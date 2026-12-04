@@ -465,6 +465,24 @@ pub const Config = struct {
     /// default. Default "auto".
     reasoning_effort: []u8,
 
+    /// `maxEffortLevel`: "Cap the effort level a session can use, leaving
+    /// lower levels available. Any higher level runs at the cap instead,
+    /// including one from `/effort`, the `/model` picker, `--effort`,
+    /// `CLAUDE_CODE_EFFORT_LEVEL`, a skill's or subagent's `effort`
+    /// frontmatter, or the model's own default."
+    ///
+    /// One of "low"/"medium"/"high"/"xhigh"/"max", or "" when unset. A "max"
+    /// value "sets no cap", so it is stored as written and read as no cap by
+    /// `effort_level.parseCap` -- the distinction matters because an explicit
+    /// `maxEffortLevel = "max"` is how a model is EXEMPTED from a cap set in a
+    /// lower-precedence file, which is not the same statement as saying
+    /// nothing. Default "".
+    ///
+    /// This is a cap, not a level: it never raises anything, and it is applied
+    /// after the whole precedence chain has picked a winner rather than inside
+    /// it. See `core/effort_level.zig`.
+    max_effort_level: []u8,
+
     // ── wp4-cli-flags: CLI-flag-carrier fields ──────────────────────────
     //
     // The following fields exist so a CLI flag has somewhere to land at
@@ -788,6 +806,7 @@ pub const Config = struct {
             .spinner_tips_custom = try allocator.dupe(u8, ""),
             .spinner_tips_exclude_default = false,
             .reasoning_effort = try allocator.dupe(u8, "auto"),
+            .max_effort_level = try allocator.dupe(u8, ""),
             .permission_mode = try allocator.dupe(u8, ""),
             .allowed_tools = try allocator.dupe(u8, ""),
             .disallowed_tools = try allocator.dupe(u8, ""),
@@ -863,6 +882,7 @@ pub const Config = struct {
         allocator.free(self.auto_memory_directory);
         allocator.free(self.spinner_tips_custom);
         allocator.free(self.reasoning_effort);
+        allocator.free(self.max_effort_level);
         allocator.free(self.permission_mode);
         allocator.free(self.allowed_tools);
         allocator.free(self.disallowed_tools);
