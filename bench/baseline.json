@@ -71,6 +71,7 @@
     "bash-env-does-not-persist",
     "bash-env-from-settings",
     "bash-failed-output-keeps-head-and-tail",
+    "bash-heredoc-body-is-not-a-command",
     "bash-huge-output-truncated",
     "bash-maintain-project-working-dir-env-resets-cwd",
     "bash-max-output-length-env-shrinks-the-window",

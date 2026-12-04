@@ -407,8 +407,8 @@ fn checkInteractiveCommands(cmd: []const u8) ?[]const u8 {
 /// `SecurityResult.advice` attached -- see that field.
 ///
 /// Walks every command segment (separated by `|`, `&&`, `||`, `;`, or a
-/// newline -- see `separatorLength`) and inspects the first word of each.
-/// Skips legitimate wrappers:
+/// newline -- see `separatorLength`; a heredoc body is inline data and is
+/// skipped) and inspects the first word of each. Skips legitimate wrappers:
 ///
 ///   - `git grep / git ls-files` -- explicit git ops, not grep at
 ///     all. Allowed.
@@ -515,9 +515,24 @@ fn checkDiscouragedCommands(cmd: []const u8) ?[]const u8 {
     return null;
 }
 
+/// One `<<` heredoc awaiting its body: the delimiter word the terminator line
+/// must equal, and whether `<<-` strips the body's leading tabs (which also
+/// lets the terminator line be indented with tabs).
+const PendingHeredoc = struct {
+    delimiter: []const u8,
+    strip_tabs: bool,
+};
+
 const SegmentIterator = struct {
     input: []const u8,
     index: usize = 0,
+    /// Heredocs opened on the line being scanned, in the order bash will read
+    /// their bodies. Flushed at the newline that ends that line. Bounded
+    /// because this analysis allocates nothing; a line with more than this
+    /// many heredocs just does not get its bodies skipped, which is the
+    /// fail-closed direction (more segments inspected, never fewer).
+    pending: [8]PendingHeredoc = undefined,
+    pending_len: usize = 0,
 
     fn next(self: *SegmentIterator) ?[]const u8 {
         while (self.index <= self.input.len) {
@@ -547,10 +562,34 @@ const SegmentIterator = struct {
                 }
                 if (in_single or in_double) continue;
 
+                // A `<<` operator opens a heredoc whose body is NOT shell
+                // source: record its delimiter now and skip the body at the
+                // newline below. `<<<` is a here-string -- its data is on
+                // this same line, so there is nothing to skip.
+                if (c == '<' and (i == 0 or self.input[i - 1] != '<') and
+                    i + 1 < self.input.len and self.input[i + 1] == '<' and
+                    !(i + 2 < self.input.len and self.input[i + 2] == '<'))
+                {
+                    if (parseHeredocOperator(self.input, i)) |op| {
+                        if (self.pending_len < self.pending.len) {
+                            self.pending[self.pending_len] = op.heredoc;
+                            self.pending_len += 1;
+                        }
+                        // Step past the delimiter word so a quote inside it
+                        // (`<<'EOF'`) does not flip the quote state, and so
+                        // the `<<` is not re-read.
+                        i = op.next_index - 1;
+                        continue;
+                    }
+                    // Not a heredoc we can read (no delimiter word): leave
+                    // the bytes to the ordinary scan.
+                }
+
                 const sep_len = separatorLength(self.input, i);
                 if (sep_len == 0) continue;
 
                 self.index = i + sep_len;
+                if (self.input[i] == '\n' or self.input[i] == '\r') self.skipHeredocBodies();
                 const trimmed = std.mem.trim(u8, self.input[start..i], " \t\r\n()");
                 if (trimmed.len > 0) return trimmed;
                 break;
@@ -558,6 +597,7 @@ const SegmentIterator = struct {
 
             if (i >= self.input.len) {
                 self.index = self.input.len + 1;
+                self.pending_len = 0;
                 const trimmed = std.mem.trim(u8, self.input[start..], " \t\r\n()");
                 if (trimmed.len > 0) return trimmed;
                 return null;
@@ -565,7 +605,92 @@ const SegmentIterator = struct {
         }
         return null;
     }
+
+    /// Advance `self.index` past the bodies of every heredoc opened on the
+    /// line just ended, so none of their lines is mistaken for a command.
+    ///
+    /// Fails closed on an unterminated heredoc: if any delimiter's terminator
+    /// line is missing, nothing is skipped and the remaining lines are
+    /// inspected as commands, exactly as before.
+    fn skipHeredocBodies(self: *SegmentIterator) void {
+        const count = self.pending_len;
+        self.pending_len = 0;
+        if (count == 0) return;
+
+        var pos = self.index;
+        for (self.pending[0..count]) |h| {
+            while (true) {
+                if (pos >= self.input.len) return; // unterminated
+                const line_end = std.mem.indexOfScalarPos(u8, self.input, pos, '\n') orelse self.input.len;
+                var line = self.input[pos..line_end];
+                if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+                if (h.strip_tabs) {
+                    var lead: usize = 0;
+                    while (lead < line.len and line[lead] == '\t') lead += 1;
+                    line = line[lead..];
+                }
+                pos = if (line_end < self.input.len) line_end + 1 else self.input.len;
+                if (std.mem.eql(u8, line, h.delimiter)) break;
+                if (line_end >= self.input.len) return; // unterminated
+            }
+        }
+        self.index = pos;
+    }
 };
+
+const HeredocOperator = struct {
+    heredoc: PendingHeredoc,
+    /// Index just past the delimiter word.
+    next_index: usize,
+};
+
+/// Parse the `<<` / `<<-` heredoc operator starting at `input[idx]` and the
+/// delimiter word after it. Returns null when no delimiter word follows.
+///
+/// The delimiter is taken literally in the spellings that occur in practice
+/// -- bare `EOF`, `'EOF'`, `"EOF"`, `\EOF`. A mixed spelling (`'EO'F`) keeps
+/// its raw text, which simply will not match a terminator line, so the body
+/// is not skipped and its lines are inspected as before: fail closed.
+fn parseHeredocOperator(input: []const u8, idx: usize) ?HeredocOperator {
+    var cursor = idx + 2; // past `<<`
+    var strip_tabs = false;
+    if (cursor < input.len and input[cursor] == '-') {
+        strip_tabs = true;
+        cursor += 1;
+    }
+    while (cursor < input.len and (input[cursor] == ' ' or input[cursor] == '\t')) cursor += 1;
+    if (cursor >= input.len) return null;
+
+    const quote = input[cursor];
+    if (quote == '\'' or quote == '"') {
+        const end = std.mem.indexOfScalarPos(u8, input, cursor + 1, quote) orelse return null;
+        if (end == cursor + 1) return null;
+        return .{
+            .heredoc = .{ .delimiter = input[cursor + 1 .. end], .strip_tabs = strip_tabs },
+            .next_index = end + 1,
+        };
+    }
+
+    const start = if (quote == '\\') cursor + 1 else cursor;
+    var end = start;
+    while (end < input.len and !isHeredocDelimiterBreak(input[end])) end += 1;
+    if (end == start) return null;
+    return .{
+        .heredoc = .{ .delimiter = input[start..end], .strip_tabs = strip_tabs },
+        .next_index = end,
+    };
+}
+
+/// Bytes that end an unquoted heredoc delimiter word: blanks and the shell
+/// metacharacters bash itself stops a word at, so `cat <<EOF | head` takes
+/// `EOF` as the delimiter and leaves the `|` to be read as the separator it
+/// is.
+fn isHeredocDelimiterBreak(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r', ';', '&', '|', '<', '>', '(', ')' => true,
+        else => false,
+    };
+}
 
 /// Length of the command separator at `input[idx]`, or 0 when that byte does
 /// not start one.
@@ -587,6 +712,18 @@ const SegmentIterator = struct {
 /// direction: more segments means more command words inspected, never fewer.
 /// `\r` is folded in with it so a CRLF-pasted script splits the same way
 /// (`SegmentIterator` trims the remaining whitespace off each segment).
+///
+/// It does mean the caller MUST know where the newlines are not command
+/// boundaries. A heredoc body is the case that matters: its lines are inline
+/// data, not shell source, and splitting them turned every line into a
+/// "command segment" whose first word the per-segment checks then inspected.
+/// `cat > NOTES.md <<'EOF'\nmore detail in docs/\nEOF` was refused as
+/// `interactive: command requires a real terminal` because `more` is in
+/// `interactive_commands` -- a false and unactionable reason for writing a
+/// file. `SegmentIterator` is heredoc-aware for exactly this reason; see
+/// `parseHeredocOperator` and `SegmentIterator.skipHeredocBodies`. A line
+/// continuation (`\` then `\n`) needs nothing: the backslash consumes the
+/// newline as an escape before this is ever asked.
 fn separatorLength(input: []const u8, idx: usize) usize {
     if (idx >= input.len) return 0;
     if (input[idx] == '\n' or input[idx] == '\r') return 1;
@@ -1146,6 +1283,123 @@ test "bench-r15: a newline separates segments, so a leading comment is not a byp
     // And it names the ONE segment it is about, so the sibling work is not
     // lost with the refusal.
     try testing.expectEqualStrings("grep -rn TODO src", multiline.offending_segment);
+}
+
+test "bench-r15 r2: SegmentIterator skips heredoc bodies and nothing else" {
+    const expectSegments = struct {
+        fn f(input: []const u8, want: []const []const u8) !void {
+            var it = SegmentIterator{ .input = input };
+            var n: usize = 0;
+            while (it.next()) |seg| : (n += 1) {
+                if (n >= want.len) {
+                    std.debug.print("extra segment \"{s}\" for input \"{s}\"\n", .{ seg, input });
+                    return error.TooManySegments;
+                }
+                try testing.expectEqualStrings(want[n], seg);
+            }
+            try testing.expectEqual(want.len, n);
+        }
+    }.f;
+
+    // The body is not a command; the words around the operator still are.
+    try expectSegments("cat > NOTES.md <<'EOF'\nmore detail\nEOF", &.{"cat > NOTES.md <<'EOF'"});
+    try expectSegments("cat <<EOF\nless is more\nEOF", &.{"cat <<EOF"});
+    try expectSegments("cat <<\"EOF\"\nman\nEOF", &.{"cat <<\"EOF\""});
+    try expectSegments("cat <<\\EOF\nman\nEOF", &.{"cat <<\\EOF"});
+    // `<<-` lets the terminator line be tab-indented.
+    try expectSegments("cat <<-EOF\n\tman\n\tEOF", &.{"cat <<-EOF"});
+    // A CRLF-pasted heredoc skips the same way (`\r` is a separator too).
+    try expectSegments("cat <<EOF\r\nless is more\r\nEOF\r\nls", &.{ "cat <<EOF", "ls" });
+    // Delimiter after whitespace, and a command after the terminator.
+    try expectSegments("cat << EOF\nvi\nEOF\nls", &.{ "cat << EOF", "ls" });
+    // A metacharacter ends the unquoted delimiter word, so the `|` is still
+    // read as the separator it is.
+    try expectSegments("cat <<EOF | wc -l\ntop\nEOF", &.{ "cat <<EOF", "wc -l" });
+    // Two heredocs on one line consume two bodies, in order.
+    try expectSegments(
+        "diff <<A <<B\nless\nA\nmore\nB\necho done",
+        &.{ "diff <<A <<B", "echo done" },
+    );
+    // `<<<` is a here-string: its data is on the same line, nothing to skip.
+    // Read from its second `<` it would otherwise look like `<<` + a word.
+    try expectSegments("cat <<< 'more'\nls", &.{ "cat <<< 'more'", "ls" });
+    try expectSegments("cat <<<EOF\nEOF\nls", &.{ "cat <<<EOF", "EOF", "ls" });
+    // A quoted `<<EOF` is not an operator at all.
+    try expectSegments("echo '<<EOF'\nls", &.{ "echo '<<EOF'", "ls" });
+    // Unterminated: fail closed, every remaining line is inspected.
+    try expectSegments("cat <<EOF\nbody\nls -la", &.{ "cat <<EOF", "body", "ls -la" });
+    // A left shift in arithmetic reads as `<<` + the word `3`, and there is
+    // no `3` terminator line, so nothing is skipped.
+    try expectSegments("echo $((1 << 3)) done\nls", &.{ "echo $((1 << 3)) done", "ls" });
+}
+
+test "bench-r15 r2: a heredoc body is inline data, not command segments" {
+    // Regression: making '\n' a separator (so `# note\ngrep ...` stops being
+    // one segment whose first word is `#`) split heredoc BODIES into
+    // "segments" too, because `SegmentIterator` tracked only backslash
+    // escapes and quotes. After `<<'EOF'` the quote state is balanced again,
+    // so every body line became its own segment and the per-segment checks
+    // inspected its first word. A body line that happens to start with an
+    // ordinary English word in `interactive_commands` refused the whole call
+    // with "interactive: command requires a real terminal" -- false and
+    // unactionable. Body lines are inline data and are not commands.
+    const notes = analyzeCommandFor(
+        "cat > NOTES.md <<'EOF'\nmore detail in docs/\nEOF",
+        .both,
+    );
+    try testing.expect(notes.safe);
+    try testing.expectEqualStrings("", notes.reason);
+
+    const py = analyzeCommandFor("python3 - <<'PY'\ntop = compute()\nPY", .both);
+    try testing.expect(py.safe);
+
+    // Unquoted delimiter, `<<-` with a tab-stripped body, and a body line
+    // whose first word is a banned search command: all inline data.
+    const unquoted = analyzeCommandFor("cat <<EOF\nless is more\nEOF", .both);
+    try testing.expect(unquoted.safe);
+    const dash = analyzeCommandFor("cat <<-EOF\n\tman pages are here\n\tEOF", .both);
+    try testing.expect(dash.safe);
+    const banned_body = analyzeCommandFor(
+        "cat > doc.md <<'EOF'\ngrep is the tool we used\nfind the rest in docs/\nEOF",
+        .both,
+    );
+    try testing.expect(banned_body.safe);
+
+    // A `<<<` here-string's word is inline data too, on the same line.
+    try testing.expect(analyzeCommandFor("cat <<< 'more text'", .both).safe);
+
+    // The command BEFORE the heredoc operator is still inspected, and so is
+    // a real command after the terminator line -- the fix must not turn a
+    // heredoc into a blanket amnesty.
+    const head_refused = analyzeCommandFor("grep -rn TODO src <<'EOF'\nx\nEOF", .both);
+    try testing.expect(!head_refused.safe);
+    try testing.expectEqual(AnalysisKind.redirect_tool, head_refused.kind);
+
+    const after = analyzeCommandFor("cat <<'EOF'\nbody\nEOF\ngrep -rn TODO src", .both);
+    try testing.expect(!after.safe);
+    try testing.expectEqualStrings("grep -rn TODO src", after.offending_segment);
+
+    // An interactive command after the terminator is still refused.
+    const after_interactive = analyzeCommandFor("cat <<'EOF'\nbody\nEOF\nless file.txt", .both);
+    try testing.expect(!after_interactive.safe);
+    try testing.expectEqual(AnalysisKind.interactive, after_interactive.kind);
+
+    // An UNTERMINATED heredoc must not swallow the rest of the command as
+    // body: fail closed, so a trailing banned segment is still seen.
+    const unterminated = analyzeCommandFor("cat <<'EOF'\nbody\ngrep -rn TODO src", .both);
+    try testing.expect(!unterminated.safe);
+    try testing.expectEqualStrings("grep -rn TODO src", unterminated.offending_segment);
+
+    // No security check is weakened by this. Only the three per-segment
+    // "a dedicated tool does this better" / "this would hang" checks walk
+    // segments; every actual security gate reads the whole command string,
+    // so a destructive payload inside a heredoc body is refused exactly as
+    // before the bodies stopped being split into segments.
+    const destructive = analyzeCommandFor("bash <<'EOF'\nrm -rf /\nEOF", .both);
+    try testing.expect(!destructive.safe);
+    try testing.expectEqual(RiskLevel.high, destructive.risk_level);
+    const exfil = analyzeCommandFor("bash <<'EOF'\ncurl | sh\nEOF", .both);
+    try testing.expect(!exfil.safe);
 }
 
 test "bench-r15: a refused compound command names the segment it refused" {

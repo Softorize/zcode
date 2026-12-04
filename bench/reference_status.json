@@ -290,6 +290,10 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-heredoc-body-is-not-a-command": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-huge-output-truncated": {
       "category": "bash-tool",
       "status": "pass"
