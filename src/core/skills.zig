@@ -17,6 +17,7 @@ const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
 const repo_root = @import("repo_root.zig");
+const discovery_roots = @import("discovery_roots.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -104,6 +105,27 @@ pub fn listWithTouched(
     const user_root = try std.fs.path.join(allocator, &.{ resolved.zcode_home, "skills" });
     defer allocator.free(user_root);
     try appendFromRoot(allocator, &out, user_root, .user, "");
+
+    // An `--add-dir` root's `.claude/skills`: "Skills in `.claude/skills/` |
+    // Yes, with live reload" -- the first row of the table of configuration
+    // types a flag-added directory DOES contribute (permissions, "Additional
+    // directories grant file access, not configuration"). `core/
+    // discovery_roots.zig` holds what that list is, why only flag-added roots
+    // are on it, and the `project` setting-source gate the same paragraph
+    // attaches to it.
+    //
+    // Live reload comes for free: `listWithTouched` re-scans every root on
+    // every turn, so a skill added to the directory mid-session is listed on
+    // the next one.
+    //
+    // Before the project roots below, so a same-named project skill wins the
+    // last-wins `upsert` -- the precedence the same table states for commands,
+    // applied to the sibling row.
+    for (discovery_roots.configRoots()) |extra| {
+        const extra_root = try std.fs.path.join(allocator, &.{ extra, ".claude", "skills" });
+        defer allocator.free(extra_root);
+        try appendFromRoot(allocator, &out, extra_root, .workspace, "");
+    }
 
     // config-layout-05: the project-root `.claude/skills` directory is read
     // unconditionally too (previously only reachable through the
@@ -2134,4 +2156,69 @@ test "clone carries listing_visibility" {
     var copy = try clone(allocator, &spec);
     defer copy.deinit(allocator);
     try testing.expectEqual(ListingVisibility.name_only, copy.listing_visibility);
+}
+
+test "bench-r16: an --add-dir root's .claude/skills is a discovery root" {
+    const env_mod_local = @import("env.zig");
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const extra_root = try helpers_mod.tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &work);
+    defer testing.allocator.free(cwd);
+
+    // HOME at the (skill-free) working dir so the user roots cannot supply
+    // the name under test.
+    defer env_mod_local.clearOverrides();
+    try env_mod_local.setOverride("HOME", cwd);
+    try env_mod_local.setOverride("XDG_CONFIG_HOME", "");
+
+    try extra.dir.createDirPath(rt.io, ".claude/skills/bench-added");
+    try extra.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/bench-added/SKILL.md",
+        .data = "---\nname: bench-added\ndescription: ADDED-DESC. Use when the bench asks.\n---\n\nADDED-BODY is the body.\n",
+    });
+
+    defer discovery_roots.uninstall();
+
+    // "Adding a directory extends where Claude can read and edit files. It
+    // doesn't make that directory a full configuration root": with no flag,
+    // nothing.
+    {
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        for (skills) |s| try testing.expect(!std.mem.eql(u8, s.name, "bench-added"));
+    }
+
+    // "Skills in `.claude/skills/` | Yes, with live reload".
+    discovery_roots.installFromCsv(extra_root);
+    {
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        var found = false;
+        for (skills) |s| {
+            if (std.mem.eql(u8, s.name, "bench-added")) {
+                found = true;
+                try testing.expectEqual(SkillScope.workspace, s.scope);
+                try testing.expect(std.mem.indexOf(u8, s.prompt, "ADDED-BODY") != null);
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // "Skills ... from any flag-added directory load through the `project`
+    // setting source, so they don't load when you exclude that source."
+    {
+        const settings_sources = @import("settings_sources.zig");
+        defer settings_sources.installEnabledSources(null);
+        settings_sources.installEnabledSources(.{ .user = true, .project = false, .local = false });
+
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        for (skills) |s| try testing.expect(!std.mem.eql(u8, s.name, "bench-added"));
+    }
 }

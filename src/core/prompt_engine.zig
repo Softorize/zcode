@@ -270,6 +270,16 @@ pub fn build(
     /// Callers with no live session (the benchmark, `--dump-prompt`) pass
     /// `cfg.default_model`.
     wire_model: []const u8,
+    /// True when this turn belongs to a spawned subagent whose definition set
+    /// `omitClaudeMd`: "Set to `true` to start this subagent without the user,
+    /// project, and local CLAUDE.md files in its initial context."
+    ///
+    /// Forwarded to `instructions.discover`, which holds the rule about which
+    /// of its four scans the flag switches off -- a subdirectory's CLAUDE.md
+    /// still loads when the subagent works with files there. `AgentRuntime`
+    /// resolves it per runtime (`omit_instruction_files`); callers with no
+    /// agent of their own pass false.
+    omit_instruction_files: bool,
 ) !BuildOutput {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -359,6 +369,7 @@ pub fn build(
                 // unconditional and the default stays "an --add-dir root grants
                 // file access, not configuration".
                 .additional_directories = additional_directories,
+                .omit_hierarchy = omit_instruction_files,
             },
         );
 
@@ -2918,6 +2929,7 @@ test "cli-flags-10: build() threads cfg.system_prompt_override into the envelope
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer built.envelope.deinit();
 
@@ -2988,6 +3000,7 @@ test "build() decides the per-model caching arms against the model it is told th
                 null,
                 &.{},
                 wire_model,
+                false,
             );
             defer built.envelope.deinit();
             return built.envelope.envelope.cache_hints.len;
@@ -3242,7 +3255,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
 
     // cwd inside the globbed subtree: the rule loads.
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, api_dir, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -3253,7 +3266,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
     // documented behaviour ("a src/api-scoped rule does not load at a bare
     // directory level").
     {
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &empty_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -3272,7 +3285,7 @@ test "a path-scoped .claude/rules file loads when the session is inside its subt
             .recent_tool_outcomes = &.{},
             .handoff_summary = "",
         };
-        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+        var built = try build(allocator, &cfg, &policy, "go", &.{}, &.{}, repo, &focused_snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -3411,7 +3424,7 @@ test "the history window leaves room for the rest of the prompt on a small windo
     );
     try testing.expectEqual(@as(usize, 14_336), budget.input_budget);
 
-    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
     defer built.envelope.deinit();
 
     // The whole rendered request fits the input budget. With the flat 75%
@@ -3491,7 +3504,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = true;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -3507,7 +3520,7 @@ test "auto_compact_enabled = false actually stops the per-turn auto compaction" 
         cfg.safe_mode = true;
         cfg.auto_compact_enabled = false;
 
-        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model);
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
         defer built.envelope.deinit();
         const rendered = try renderPromptText(allocator, &built.envelope.envelope);
         defer allocator.free(rendered);
@@ -3598,6 +3611,7 @@ test "prompt fixture preserves instruction precedence" {
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer built.envelope.deinit();
 
@@ -3673,6 +3687,7 @@ test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from th
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer built.envelope.deinit();
 
@@ -3760,6 +3775,7 @@ test "--bare drops CLAUDE.md/instruction-file content from the rendered prompt" 
             null,
             &.{},
             cfg.default_model,
+            false,
         );
         defer built.envelope.deinit();
 
@@ -3839,6 +3855,7 @@ test "prompt build includes configured output style and orchestration reminder" 
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer built.envelope.deinit();
 
@@ -3895,6 +3912,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer headless_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, headless_built.envelope.envelope.dynamic_policy, "operating autonomously") != null);
@@ -3921,6 +3939,7 @@ test "build threads is_headless through to the rendered dynamic policy (system-p
         null,
         &.{},
         cfg.default_model,
+        false,
     );
     defer interactive_built.envelope.deinit();
     try testing.expect(std.mem.indexOf(u8, interactive_built.envelope.envelope.dynamic_policy, "operating autonomously") == null);

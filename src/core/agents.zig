@@ -11,6 +11,7 @@ const frontmatter_nested = @import("frontmatter_nested.zig");
 const skill_types = @import("skill_types.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
+const discovery_roots = @import("discovery_roots.zig");
 
 pub const AgentScope = enum {
     builtin,
@@ -99,6 +100,32 @@ pub const AgentSpec = struct {
     /// is stored and surfaced so `agents show` round-trips what the file
     /// declared.
     color: []u8,
+    /// `omitClaudeMd`: "Set to `true` to start this subagent without the
+    /// user, project, and local CLAUDE.md files in its initial context ...
+    /// Use it for subagents that take everything they need from the
+    /// delegation prompt. Ignored when the agent runs as the main session
+    /// agent via `--agent` or the `agent` setting."
+    ///
+    /// Applied at the spawn seam (`activateSpawnedAgentByName`), which is
+    /// also where the "ignored for the main session agent" half is enforced:
+    /// `activateMainSessionAgent` goes through the other activation path and
+    /// never reads this.
+    ///
+    /// Defaulted so the builtin templates and the test fixtures keep
+    /// constructing without naming it.
+    omit_claude_md: bool = false,
+    /// `experimental.cacheTtl`: "Set its `cacheTtl` key to `5m` or `1h` to
+    /// choose the prompt cache lifetime for this subagent's requests, at the
+    /// frontmatter's place in the cache lifetime precedence."
+    ///
+    /// Stored as the raw declared spelling (`""` when absent) and parsed by
+    /// `core/prompt_cache_ttl.parse` at apply time, exactly like `effort`:
+    /// this module has no business knowing the protocol enum, and a value
+    /// outside the two-item enum has to read as "no opinion" rather than as a
+    /// new lifetime. Note the nesting -- "Write `cacheTtl` inside the
+    /// `experimental` map, not at the top level of the frontmatter" -- so a
+    /// top-level `cacheTtl:` is deliberately NOT read.
+    cache_ttl: []u8 = &.{},
 
     pub fn deinit(self: *AgentSpec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -120,6 +147,7 @@ pub const AgentSpec = struct {
         allocator.free(self.memory);
         allocator.free(self.hooks_json);
         allocator.free(self.color);
+        allocator.free(self.cache_ttl);
     }
 };
 
@@ -171,6 +199,8 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
     errdefer allocator.free(hooks_json);
     const color = try allocator.dupe(u8, spec.color);
     errdefer allocator.free(color);
+    const cache_ttl = try allocator.dupe(u8, spec.cache_ttl);
+    errdefer allocator.free(cache_ttl);
 
     return .{
         .name = name,
@@ -192,6 +222,8 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
         .memory = memory,
         .hooks_json = hooks_json,
         .color = color,
+        .omit_claude_md = spec.omit_claude_md,
+        .cache_ttl = cache_ttl,
     };
 }
 
@@ -301,6 +333,29 @@ fn appendDiscoveredAgents(
     out: *std.array_list.Managed(AgentSpec),
     cwd: []const u8,
 ) !void {
+    // An `--add-dir` root's `.claude/agents`: "Subagents in `.claude/agents/`
+    // | Yes, without live reload" in the table of configuration types a
+    // flag-added directory DOES contribute (permissions, "Additional
+    // directories grant file access, not configuration"). See
+    // `core/discovery_roots.zig` for what that list is and is not.
+    //
+    // Scanned FIRST, ahead of the project's own `.claude/agents`, because
+    // `appendFromDir` upserts last-wins: the same precedence the docs state
+    // for the commands row of that table ("When the added directory and your
+    // project both define a command with the same name, Claude Code runs your
+    // project's command"), so a name the project also defines resolves to the
+    // project's file.
+    //
+    // Scope `.workspace`, not `.user`: a directory handed to `--add-dir` is
+    // repository-supplied content like the project's own, so an agent file
+    // found here reaches the same `hooks:` trust gate in
+    // `AgentRuntime.registerAgentHooks`.
+    for (discovery_roots.configRoots()) |extra| {
+        const extra_dir = try std.fs.path.join(allocator, &.{ extra, ".claude", "agents" });
+        defer allocator.free(extra_dir);
+        try appendFromDir(allocator, out, extra_dir, .workspace);
+    }
+
     // config-layout-03: also read Claude Code's agent locations (project
     // `.claude/agents`, user `~/.claude/agents`) so a repo/machine already
     // configured for Claude Code works with zcode unchanged. `appendFromDir`
@@ -436,10 +491,75 @@ pub fn hooksSettingsJson(allocator: std.mem.Allocator, spec: *const AgentSpec) !
 
 pub fn allowsAllTools(agent: *const AgentSpec) bool {
     if (agent.tools.len == 0) return false;
-    for (agent.tools) |tool| {
+    for (agent.tools) |raw| {
+        const tool = toolEntryHead(raw);
         if (std.mem.eql(u8, tool, "*") or eqlIgnoreCase(tool, "all")) return true;
     }
     return false;
+}
+
+/// Does this agent's definition narrow the tool set at all -- i.e. is there
+/// any point running the advertised-set filter for it?
+///
+/// Both halves of the definition count, and the `disallowedTools` half is the
+/// one that was missing: the call sites asked only `tools.len > 0 and
+/// !allowsAllTools`, so an agent that declared ONLY `disallowedTools`
+/// ("`disallowedTools` | Tools to deny, removed from inherited or specified
+/// list") never had its request filtered -- the field read as a restriction
+/// everywhere except where it had to subtract. `tools: "*"` with a
+/// `disallowedTools` entry had the same hole from the other direction.
+///
+/// `allowsTool` is the rule itself and already answers both halves (a deny
+/// entry overrides a `*`), so this is purely "is the filter pass worth its
+/// allocation", and it must never be narrower than `allowsTool`.
+pub fn restrictsTools(agent: *const AgentSpec) bool {
+    if (agent.disallowed_tools.len > 0) return true;
+    return agent.tools.len > 0 and !allowsAllTools(agent);
+}
+
+/// The tool NAME one `tools:` or `disallowedTools:` entry is about, with a
+/// well-formed `(<specifier>)` tail dropped.
+///
+/// `tools` and `disallowedTools` share one grammar -- "`disallowedTools` |
+/// Tools to deny, removed from inherited or specified list. Same format as
+/// `tools`. An entry with a specifier, such as `Bash(git push *)`, still
+/// **removes the whole tool**" -- so an entry in EITHER list names its tool.
+/// An agent's lists are set operations on its tool set, not permission rules:
+/// the narrow `Bash(git push *)` grammar belongs to `permissions.deny`, where
+/// it refuses one call and leaves the tool advertised.
+///
+/// This is the one head-extraction predicate for both lists, so every seam
+/// that reads either of them reads one spelling the same way. In particular it
+/// is the same closing-paren-required shape as
+/// `agent_tools.agentToolEntryName`, which is what the zero-tools ADMISSION
+/// gate measures `tools:` entries with: a definition that passes admission and
+/// then matches nothing in `allowsTool` launches a subagent with an empty
+/// advertised tool set and no refusal, which is exactly what `tools: Bash(git
+/// log *)` used to do.
+pub fn toolEntryHead(entry: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ')') {
+        if (std.mem.indexOfScalar(u8, trimmed, '(')) |open| {
+            if (open > 0) return std.mem.trim(u8, trimmed[0..open], " \t");
+        }
+    }
+    return trimmed;
+}
+
+/// The head of a `disallowedTools` entry. Deliberately WIDER than
+/// `toolEntryHead`: it cuts at the first `(` whether or not the entry closes
+/// it, so a malformed `Bash(git push *` still subtracts `Bash`.
+///
+/// The asymmetry is the fail-closed direction. On the allow side a head that
+/// does not resolve is caught by the admission gate, which refuses the spawn
+/// outright (`zeroToolsSpawnRefusal`) rather than silently granting a tool; on
+/// the deny side there is nothing below to catch it, and reading a typo as
+/// "deny nothing" is how `Bash` stays in a subagent's request. For every
+/// well-formed entry the two agree, so this is only ever a superset: see the
+/// test "a deny head is never narrower than an allow head".
+fn disallowedToolHead(entry: []const u8) []const u8 {
+    const head = if (std.mem.indexOfScalar(u8, entry, '(')) |idx| entry[0..idx] else entry;
+    return std.mem.trim(u8, head, " \t\r\n");
 }
 
 /// The deny half of `allowsTool`, on its own: is `tool_name` on this agent's
@@ -448,7 +568,7 @@ pub fn allowsAllTools(agent: *const AgentSpec) bool {
 /// requiring that target to appear in the agent's allow-list.
 pub fn disallowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
     for (agent.disallowed_tools) |tool| {
-        if (eqlIgnoreCase(tool, tool_name)) return true;
+        if (eqlIgnoreCase(disallowedToolHead(tool), tool_name)) return true;
     }
     return false;
 }
@@ -458,11 +578,15 @@ pub fn allowsTool(agent: *const AgentSpec, tool_name: []const u8) bool {
     // `tools` (swarm-tasks-12). Mirrors the reference subtracting
     // `disallowedTools` from the effective allow-set.
     for (agent.disallowed_tools) |tool| {
-        if (eqlIgnoreCase(tool, tool_name)) return false;
+        if (eqlIgnoreCase(disallowedToolHead(tool), tool_name)) return false;
     }
     if (agent.tools.len == 0 or allowsAllTools(agent)) return true;
+    // The allow half reads the entry through the same head extraction as the
+    // deny half: `tools` and `disallowedTools` are documented as one grammar,
+    // so `tools: Bash(git log *)` names `Bash` here exactly as it does in the
+    // admission gate that already let the spawn through.
     for (agent.tools) |tool| {
-        if (eqlIgnoreCase(tool, tool_name)) return true;
+        if (eqlIgnoreCase(toolEntryHead(tool), tool_name)) return true;
     }
     return false;
 }
@@ -688,6 +812,11 @@ fn appendCliAgents(allocator: std.mem.Allocator, out: *std.array_list.Managed(Ag
             .memory = allocator.dupe(u8, "") catch continue,
             .hooks_json = allocator.dupe(u8, "") catch continue,
             .color = allocator.dupe(u8, "") catch continue,
+            // "To launch one of your own subagents without the user, project,
+            // and local CLAUDE.md files, set `omitClaudeMd: true` in its
+            // frontmatter **or `--agents` JSON**."
+            .omit_claude_md = parseJsonBool(def.get("omitClaudeMd")),
+            .cache_ttl = parseExperimentalCacheTtlJson(allocator, def.get("experimental")) catch continue,
         };
         upsert(out, allocator, spec) catch continue;
     }
@@ -934,6 +1063,8 @@ fn loadFile(allocator: std.mem.Allocator, path: []const u8, scope: AgentScope) !
         .memory = try allocator.dupe(u8, getString(obj, "memory") orelse ""),
         .hooks_json = try parseHooksJson(allocator, obj.get("hooks")),
         .color = try allocator.dupe(u8, getString(obj, "color") orelse ""),
+        .omit_claude_md = parseJsonBool(obj.get("omitClaudeMd")),
+        .cache_ttl = try parseExperimentalCacheTtlJson(allocator, obj.get("experimental")),
     };
 }
 
@@ -989,6 +1120,67 @@ fn loadMarkdownFile(
         .memory = try allocator.dupe(u8, frontmatter.getValue(fm, "memory") orelse ""),
         .hooks_json = try allocator.dupe(u8, skill_types.jsonObjectFrom(fm, "hooks")),
         .color = try allocator.dupe(u8, frontmatter.getValue(fm, "color") orelse ""),
+        .omit_claude_md = parseFmBool(getEitherFm(fm, "omitClaudeMd", "omit-claude-md")),
+        .cache_ttl = try parseExperimentalCacheTtlFrontmatter(allocator, fm),
+    };
+}
+
+/// A frontmatter flag's declared value, in the spellings YAML authors use.
+/// Absent, blank and anything unrecognised all read as "not set", because a
+/// flag that subtracts from a subagent's context has to default to the
+/// context being there.
+fn parseFmBool(value: ?[]const u8) bool {
+    const s = std.mem.trim(u8, value orelse return false, " \t\r\n\"'");
+    if (std.ascii.eqlIgnoreCase(s, "true")) return true;
+    if (std.mem.eql(u8, s, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(s, "yes")) return true;
+    return false;
+}
+
+/// `experimental.cacheTtl` from an agent file's frontmatter, as the raw
+/// declared spelling (`""` when absent).
+///
+/// "Write `cacheTtl` inside the `experimental` map, not at the top level of
+/// the frontmatter", so the key is reached through the nested block and a
+/// top-level `cacheTtl:` is not read at all. `experimental` is an indented
+/// YAML block, which is exactly the shape `frontmatter.getValue` stops short
+/// of -- `frontmatter_nested.blockToJson` is the reader that already knows it,
+/// the same one `mcpServers:` goes through.
+///
+/// A malformed block, a non-object `experimental`, or a `cacheTtl` that is not
+/// a string all yield `""` ("no opinion"): the value is a protocol enum whose
+/// only effect is what the operator is billed, and `prompt_cache_ttl.parse`
+/// drops anything outside `5m`/`1h` at apply time anyway.
+fn parseExperimentalCacheTtlFrontmatter(allocator: std.mem.Allocator, fm: []const u8) ![]u8 {
+    const json = (frontmatter_nested.blockToJson(allocator, fm, "experimental") catch null) orelse
+        return allocator.dupe(u8, "");
+    defer allocator.free(json);
+
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch
+        return allocator.dupe(u8, "");
+    defer parsed.deinit();
+    if (parsed.value != .object) return allocator.dupe(u8, "");
+    return allocator.dupe(u8, getString(parsed.value.object, "cacheTtl") orelse "");
+}
+
+/// `experimental.cacheTtl` from a JSON agent definition (`.json` on disk, or
+/// one entry of `--agents <json>`). Same field, same leniency, same reason as
+/// the frontmatter reader above.
+fn parseExperimentalCacheTtlJson(allocator: std.mem.Allocator, value: ?std.json.Value) ![]u8 {
+    const v = value orelse return allocator.dupe(u8, "");
+    if (v != .object) return allocator.dupe(u8, "");
+    return allocator.dupe(u8, getString(v.object, "cacheTtl") orelse "");
+}
+
+/// `omitClaudeMd` from a JSON agent definition. Only a real `true` counts; a
+/// string `"true"` is accepted because `--agents` JSON is hand-written on a
+/// command line.
+fn parseJsonBool(value: ?std.json.Value) bool {
+    const v = value orelse return false;
+    return switch (v) {
+        .bool => |b| b,
+        .string => |s| parseFmBool(s),
+        else => false,
     };
 }
 
@@ -2469,4 +2661,362 @@ test "a --plugin-dir plugin's agent resolves by its documented plugin:agent name
         return error.MissingBuiltinReviewer;
     defer builtin.deinit(allocator);
     try testing.expectEqual(AgentScope.builtin, builtin.scope);
+}
+
+test "bench-r16: a disallowedTools entry with a specifier removes the whole tool" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The documented shape, verbatim: "An entry with a specifier, such as
+    // `Bash(git push *)`, still removes the whole tool."
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "nopush.md",
+        .data = "---\nname: nopush\ndescription: No shell.\ndisallowedTools: Bash(git push *)\n---\nYou are the no-push agent.\n",
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "nopush.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "nopush.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    // The entry is stored verbatim -- `agents show` round-trips what the file
+    // declared -- and the MATCH reads only its tool-position head.
+    try testing.expectEqual(@as(usize, 1), agent.disallowed_tools.len);
+    try testing.expectEqualStrings("Bash(git push *)", agent.disallowed_tools[0]);
+
+    try testing.expect(disallowsTool(&agent, "Bash"));
+    try testing.expect(!allowsTool(&agent, "Bash"));
+    try testing.expect(!allowsTool(&agent, "bash"));
+    // Nothing else is touched: the agent declares no `tools`, so it inherits.
+    try testing.expect(allowsTool(&agent, "Read"));
+
+    // An agent with ONLY a deny list still restricts, or the advertised-set
+    // filter never runs and the tool stays in the request.
+    try testing.expect(restrictsTools(&agent));
+}
+
+test "bench-r16-r2: a tools entry with a specifier names its tool on the ALLOW side too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `disallowedTools` is "Same format as `tools`", so the same grammar has
+    // to mean the same thing in both lists. The regression: the deny loop
+    // read the entry's head while the allow loop compared the raw text, so
+    // `tools: Bash(git log *)` resolved through the zero-tools ADMISSION gate
+    // (which strips the specifier) and then matched nothing in `allowsTool` --
+    // the subagent launched with an empty advertised tool set and no refusal.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "logger.md",
+        .data = "---\nname: logger\ndescription: Reads history.\ntools: Bash(git log *), Read\n---\nYou are the logger.\n",
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "logger.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "logger.md", .workspace);
+    defer agent.deinit(testing.allocator);
+
+    // Stored verbatim, as the deny side is: `agents show` round-trips the file.
+    try testing.expectEqual(@as(usize, 2), agent.tools.len);
+    try testing.expectEqualStrings("Bash(git log *)", agent.tools[0]);
+
+    try testing.expect(allowsTool(&agent, "Bash"));
+    try testing.expect(allowsTool(&agent, "bash"));
+    try testing.expect(allowsTool(&agent, "Read"));
+    // Non-vacuous: the list is still an ALLOWLIST, not a pass-through.
+    try testing.expect(!allowsTool(&agent, "Write"));
+    try testing.expect(restrictsTools(&agent));
+
+    // ...and the head extraction is shared with `allowsAllTools`, so a
+    // wildcard entry written with a specifier is still a wildcard.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "star.md",
+        .data = "---\nname: star\ndescription: d\ntools: \"*(anything)\"\n---\nbody\n",
+    });
+    const star_path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "star.md");
+    defer testing.allocator.free(star_path);
+    var star = try loadMarkdownFile(testing.allocator, star_path, "star.md", .workspace);
+    defer star.deinit(testing.allocator);
+    try testing.expect(allowsAllTools(&star));
+}
+
+test "bench-r16-r2: a deny head is never narrower than an allow head" {
+    // The one asymmetry left between the two lists, pinned so it can only be
+    // the fail-closed direction: whenever `toolEntryHead` strips a specifier
+    // the two agree, and where it does not the deny side strips MORE, so a
+    // malformed entry subtracts its tool instead of silently keeping it.
+    const entries = [_][]const u8{
+        "Bash",
+        "Bash(git push *)",
+        " Bash(git push *) ",
+        "Bash(git push *", // unterminated: the fail-closed case
+        "mcp__reports__run(x)",
+        "(leading)",
+        "*",
+    };
+    for (entries) |entry| {
+        const allow_head = toolEntryHead(entry);
+        const deny_head = disallowedToolHead(entry);
+        if (std.mem.indexOfScalar(u8, allow_head, '(') == null) {
+            // A head a tool name could equal: both lists read it the same way.
+            try testing.expectEqualStrings(allow_head, deny_head);
+        } else {
+            // The allow side kept a specifier, so it can match no tool name at
+            // all -- and the deny side must still have found the tool.
+            try testing.expect(deny_head.len < allow_head.len);
+            try testing.expect(std.mem.indexOfScalar(u8, deny_head, '(') == null);
+        }
+    }
+}
+
+test "bench-r16: restrictsTools covers both halves of a definition" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plain.json",
+        .data =
+        \\{ "name": "plain", "prompt": "x" }
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wildcard.json",
+        .data =
+        \\{ "name": "wildcard", "prompt": "x", "tools": ["*"] }
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wildcard-deny.json",
+        .data =
+        \\{ "name": "wd", "prompt": "x", "tools": ["*"], "disallowedTools": ["Bash(git push *)"] }
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "allowlist.json",
+        .data =
+        \\{ "name": "al", "prompt": "x", "tools": ["Read"] }
+        ,
+    });
+
+    const helpers_mod = @import("test_helpers.zig");
+    const cases = [_]struct { file: []const u8, restricts: bool }{
+        .{ .file = "plain.json", .restricts = false },
+        .{ .file = "wildcard.json", .restricts = false },
+        // `*` plus a deny entry: the deny still has to subtract.
+        .{ .file = "wildcard-deny.json", .restricts = true },
+        .{ .file = "allowlist.json", .restricts = true },
+    };
+    for (cases) |c| {
+        const path = try helpers_mod.tmpDirPath(testing.allocator, &tmp, c.file);
+        defer testing.allocator.free(path);
+        var agent = try loadFile(testing.allocator, path, .workspace);
+        defer agent.deinit(testing.allocator);
+        try testing.expectEqual(c.restricts, restrictsTools(&agent));
+    }
+}
+
+test "bench-r16: omitClaudeMd and experimental.cacheTtl parse from frontmatter" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ttl.md",
+        .data = "---\nname: ttl\ndescription: d\nomitClaudeMd: true\nexperimental:\n  cacheTtl: 1h\n---\nbody\n",
+    });
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "ttl.md");
+    defer testing.allocator.free(path);
+
+    var agent = try loadMarkdownFile(testing.allocator, path, "ttl.md", .workspace);
+    defer agent.deinit(testing.allocator);
+    try testing.expect(agent.omit_claude_md);
+    try testing.expectEqualStrings("1h", agent.cache_ttl);
+
+    // `clone` deep-copies both (no aliasing, no double free).
+    var copy = try clone(testing.allocator, &agent);
+    defer copy.deinit(testing.allocator);
+    try testing.expect(copy.omit_claude_md);
+    try testing.expectEqualStrings("1h", copy.cache_ttl);
+}
+
+test "bench-r16: a top-level cacheTtl is not read and absent fields default off" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // "Write `cacheTtl` inside the `experimental` map, not at the top level of
+    // the frontmatter." A top-level key is the documented mistake, so it reads
+    // as nothing rather than as a lifetime.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "toplevel.md",
+        .data = "---\nname: toplevel\ncacheTtl: 1h\n---\nbody\n",
+    });
+    // The kebab spelling of the flag, and an `experimental` map with other keys.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "kebab.md",
+        .data = "---\nname: kebab\nomit-claude-md: yes\nexperimental:\n  somethingElse: 3\n---\nbody\n",
+    });
+
+    const helpers_mod = @import("test_helpers.zig");
+    const p1 = try helpers_mod.tmpDirPath(testing.allocator, &tmp, "toplevel.md");
+    defer testing.allocator.free(p1);
+    var a1 = try loadMarkdownFile(testing.allocator, p1, "toplevel.md", .workspace);
+    defer a1.deinit(testing.allocator);
+    try testing.expectEqualStrings("", a1.cache_ttl);
+    try testing.expect(!a1.omit_claude_md);
+
+    const p2 = try helpers_mod.tmpDirPath(testing.allocator, &tmp, "kebab.md");
+    defer testing.allocator.free(p2);
+    var a2 = try loadMarkdownFile(testing.allocator, p2, "kebab.md", .workspace);
+    defer a2.deinit(testing.allocator);
+    try testing.expect(a2.omit_claude_md);
+    try testing.expectEqualStrings("", a2.cache_ttl);
+}
+
+test "bench-r16: the JSON loader reads omitClaudeMd and experimental.cacheTtl" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "j.json",
+        .data =
+        \\{ "name": "j", "prompt": "x", "omitClaudeMd": true,
+        \\  "experimental": { "cacheTtl": "5m" } }
+        ,
+    });
+    const path = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "j.json");
+    defer testing.allocator.free(path);
+
+    var agent = try loadFile(testing.allocator, path, .workspace);
+    defer agent.deinit(testing.allocator);
+    try testing.expect(agent.omit_claude_md);
+    try testing.expectEqualStrings("5m", agent.cache_ttl);
+}
+
+test "bench-r16: --agents JSON carries omitClaudeMd" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(
+        ENV_CLI_AGENTS_JSON,
+        \\{"inline":{"description":"d","prompt":"p","omitClaudeMd":true}}
+        ,
+    );
+
+    var out = std.array_list.Managed(AgentSpec).init(testing.allocator);
+    defer {
+        for (out.items) |*a| a.deinit(testing.allocator);
+        out.deinit();
+    }
+    try appendCliAgents(testing.allocator, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expect(out.items[0].omit_claude_md);
+}
+
+test "bench-r16: an --add-dir root's .claude/agents is a discovery root" {
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const extra_root = try helpers_mod.tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &work);
+    defer testing.allocator.free(cwd);
+
+    // HOME pointed at the (agent-free) working dir so the user roots cannot
+    // contribute the name under test.
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try extra.dir.createDirPath(rt.io, ".claude/agents");
+    try extra.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/agents/added.md",
+        .data = "---\nname: added\ndescription: Lives in the added directory\n---\nAdded body.\n",
+    });
+
+    defer discovery_roots.uninstall();
+
+    // Without the flag an added directory contributes nothing.
+    {
+        const agents = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, agents);
+        for (agents) |a| try testing.expect(!std.mem.eql(u8, a.name, "added"));
+    }
+
+    discovery_roots.installFromCsv(extra_root);
+    {
+        const agents = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, agents);
+        var found = false;
+        for (agents) |a| {
+            if (std.mem.eql(u8, a.name, "added")) {
+                found = true;
+                // Repository-supplied content, like the project's own.
+                try testing.expectEqual(AgentScope.workspace, a.scope);
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // "Subagents ... from any flag-added directory load through the `project`
+    // setting source, so they don't load when you exclude that source."
+    {
+        const settings_sources = @import("settings_sources.zig");
+        defer settings_sources.installEnabledSources(null);
+        settings_sources.installEnabledSources(.{ .user = true, .project = false, .local = false });
+
+        const agents = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, agents);
+        for (agents) |a| try testing.expect(!std.mem.eql(u8, a.name, "added"));
+    }
+}
+
+test "bench-r16: the project's own agents dir wins over an added directory's" {
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const extra_root = try helpers_mod.tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &work);
+    defer testing.allocator.free(cwd);
+    // A HOME of its own: `~/.claude/agents` is scanned AFTER the project root
+    // and would otherwise be the same directory as one of the two under test.
+    const home_root = try helpers_mod.tmpDirCwd(testing.allocator, &home);
+    defer testing.allocator.free(home_root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try extra.dir.createDirPath(rt.io, ".claude/agents");
+    try extra.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/agents/dup.md",
+        .data = "---\nname: dup\ndescription: from the added directory\n---\nAdded.\n",
+    });
+    try work.dir.createDirPath(rt.io, ".claude/agents");
+    try work.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/agents/dup.md",
+        .data = "---\nname: dup\ndescription: from the project\n---\nProject.\n",
+    });
+
+    defer discovery_roots.uninstall();
+    discovery_roots.installFromCsv(extra_root);
+
+    const agents = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, agents);
+
+    var found: ?AgentSpec = null;
+    for (agents) |a| {
+        if (std.mem.eql(u8, a.name, "dup")) found = a;
+    }
+    const dup = found orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("from the project", dup.description);
 }

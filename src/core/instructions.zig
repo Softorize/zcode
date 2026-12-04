@@ -110,6 +110,25 @@ pub const DiscoverOptions = struct {
     /// list and the gate below decides -- the opt-in cannot be forgotten at a
     /// call site, and a root that is not opted in is never even stat'd.
     additional_directories: []const []const u8 = &.{},
+    /// A subagent whose definition sets `omitClaudeMd` (sub-agents,
+    /// "Supported frontmatter fields"): "Set to `true` to start this subagent
+    /// without the user, project, and local CLAUDE.md files in its initial
+    /// context."
+    ///
+    /// It suppresses three of the four scans below and deliberately not the
+    /// fourth: "For Explore, Plan, and subagents with `omitClaudeMd`, a
+    /// subdirectory's `CLAUDE.md` and matching path-scoped rules still load
+    /// when the subagent works with files there." So the cwd -> repo-root
+    /// walk (project + local), the `$HOME` scope (user) and the `--add-dir`
+    /// roots are off, while `scanTouchedSubdirectories` -- which is exactly
+    /// "the directory of a file this agent touched", and which never scans
+    /// cwd itself -- still runs.
+    ///
+    /// Not an env switch and not `instructionFilesDisabled`: this is a
+    /// per-AGENT decision, two runtimes in one process disagree about it
+    /// (parent and child), and a background subagent runs on its own thread,
+    /// so it travels as a per-call option rather than as process state.
+    omit_hierarchy: bool = false,
 };
 
 /// Which instruction-file family a run's discovery may open.
@@ -407,6 +426,11 @@ fn hashDecisionInputs(opts: DiscoverOptions) u64 {
     // cached entry set rather than keep serving the old family.
     h.update(&[_]u8{3});
     h.update(&[_]u8{@intCast(@backingInt(opts.instruction_files))});
+    // `omitClaudeMd` decides which SCANS run, so a runtime that flips it (a
+    // subagent activating its definition after its first turn, say) must not
+    // replay an entry set gathered under the other answer.
+    h.update(&[_]u8{4});
+    h.update(&[_]u8{if (opts.omit_hierarchy) 1 else 0});
     return h.final();
 }
 
@@ -589,7 +613,11 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     defer allocator.free(current);
     var scope_distance: u16 = 0;
 
-    while (true) {
+    // The cwd -> repo-root walk: the project and local scopes. `omitClaudeMd`
+    // turns it off entirely (see `DiscoverOptions.omit_hierarchy`), which is
+    // why the loop is conditional rather than unconditional -- the subagent
+    // still gets `scanTouchedSubdirectories` below.
+    while (!opts.omit_hierarchy) {
         try putUniqueMapKey(allocator, &scanned_dirs, current);
         try scanDirectoryCandidates(
             allocator,
@@ -659,7 +687,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     // root is its own containment root, exactly like the project's: a root
     // handed to `--add-dir` is still repository-supplied content, so an
     // `@import` or a symlink inside it may not reach outside it.
-    if (additionalDirectoryMemoryEnabled()) {
+    if (additionalDirectoryMemoryEnabled() and !opts.omit_hierarchy) {
         for (opts.additional_directories) |root| {
             if (root.len == 0) continue;
             const root_abs = toAbsolutePath(allocator, root) catch continue;
@@ -682,7 +710,11 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         }
     }
 
-    if (home) |home_path| {
+    // The `$HOME` scope: the user's own CLAUDE.md, which `omitClaudeMd` names
+    // first of the three it removes ("without the user, project, and local
+    // CLAUDE.md files").
+    const user_scope: ?[]const u8 = if (opts.omit_hierarchy) null else home;
+    if (user_scope) |home_path| {
         if (!scanned_dirs.contains(home_path)) {
             try scanDirectoryCandidates(
                 allocator,
@@ -4319,4 +4351,89 @@ test "bench-r13: an @import chain loads four hops and stops" {
             try testing.expect(std.mem.indexOf(u8, entry.content, marker) == null);
         }
     }
+}
+
+test "bench-r16: omit_hierarchy drops the project and user scopes and keeps a touched subdirectory's file" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const home_root = try helpers_mod.tmpDirCwd(testing.allocator, &home);
+    defer testing.allocator.free(home_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+
+    try env.setOverride("HOME", home_root);
+    try home.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-USER-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-PROJECT-MARKER\n" });
+    try proj.dir.createDirPath(rt.io, "src/api");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "src/api/CLAUDE.md", .data = "OMIT-SUBDIR-MARKER\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src/api/handler.zig" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const base: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .target_paths = &targets,
+    };
+
+    // Control: the ordinary subagent loads every level of the hierarchy.
+    {
+        const entries = try discover(testing.allocator, cwd, base);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "OMIT-PROJECT-MARKER"));
+        try testing.expect(entriesContainContent(entries, "OMIT-USER-MARKER"));
+        try testing.expect(entriesContainContent(entries, "OMIT-SUBDIR-MARKER"));
+    }
+
+    // `omitClaudeMd`: "without the user, project, and local CLAUDE.md files in
+    // its initial context" -- while "a subdirectory's `CLAUDE.md` and matching
+    // path-scoped rules still load when the subagent works with files there".
+    var omit = base;
+    omit.omit_hierarchy = true;
+    const entries = try discover(testing.allocator, cwd, omit);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainContent(entries, "OMIT-PROJECT-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "OMIT-USER-MARKER"));
+    try testing.expect(entriesContainContent(entries, "OMIT-SUBDIR-MARKER"));
+}
+
+test "bench-r16: omit_hierarchy is part of the discovery cache key" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-CACHE-MARKER\n" });
+
+    var cache = DiscoveryCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .cache = &cache,
+    };
+
+    // Warm the cache with the hierarchy on...
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "OMIT-CACHE-MARKER"));
+    }
+    // ...then ask with it off. No file moved, so the stat fingerprint matches;
+    // only the decision hash can tell the two answers apart.
+    opts.omit_hierarchy = true;
+    const entries = try discover(testing.allocator, cwd, opts);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainContent(entries, "OMIT-CACHE-MARKER"));
 }

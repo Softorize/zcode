@@ -1388,6 +1388,24 @@ pub const AgentRuntime = struct {
     /// the agent was activated -- the skill's included. See
     /// `session_hooks.Owner`.
     agent_hooks_generation: ?u32 = null,
+    /// `omitClaudeMd` on the definition of the agent this runtime was SPAWNED
+    /// as: "Set to `true` to start this subagent without the user, project,
+    /// and local CLAUDE.md files in its initial context."
+    ///
+    /// Per-runtime rather than per-process because parent and child disagree
+    /// about it by construction, and a background subagent reads it on its own
+    /// thread. Set by `activateSpawnedAgentByName` and read by the two
+    /// `prompt_engine.build` call sites; the main conversation leaves it
+    /// false, which is the other half of "Ignored when the agent runs as the
+    /// main session agent via `--agent` or the `agent` setting."
+    omit_instruction_files: bool = false,
+    /// `experimental.cacheTtl` on the definition of the agent this runtime was
+    /// spawned as, resolved to the protocol enum. Null when the definition
+    /// declared nothing usable.
+    ///
+    /// Consumed by `withSubagentCacheTtl`, which also owns its place in the
+    /// documented precedence chain.
+    agent_cache_ttl: ?prompt_cache_ttl_mod.Ttl = null,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
     /// Per-session reasoning effort override, set via /effort. `.auto`
@@ -2210,8 +2228,135 @@ pub const AgentRuntime = struct {
     /// overwriting the model half afterwards moves the child's PROVIDER and
     /// leaves it there.
     pub fn activateSpawnedAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
+        // The subagent-scoped frontmatter is applied by
+        // `activateAgentByNameApplyingModel` for every child runtime, not from
+        // here: the model force is this wrapper's only subject. See
+        // `applySubagentFrontmatter`.
         return self.activateAgentByNameApplyingModel(raw_name, subagent_scope.forcedModelFromEnv() == null);
     }
+
+    /// The frontmatter fields that are scoped to a SPAWNED subagent, applied
+    /// in one place because they share one rule: each is documented as
+    /// shaping "this subagent's" context or requests, and each is wrong if it
+    /// reaches the conversation that spawned it.
+    ///
+    /// Called from `activateAgentByNameApplyingModel` for any runtime with
+    /// `depth > 0`, i.e. for every CHILD runtime however its definition was
+    /// activated -- not from the `activateSpawnedAgentByName` wrapper, which
+    /// two of the three spawn paths go through and the third does not. A
+    /// skill's `agent:` fork builds its child and calls
+    /// `activateAgentByNameStrict` on it (`runForkedSkill`), so a wrapper-side
+    /// hook silently ignored all three fields for that path while the warning
+    /// that used to cover them had moved to the complement. Depth is the
+    /// actual question these fields ask ("is this the main conversation or a
+    /// subagent?"), and it is set on the child before activation at every
+    /// spawn site.
+    ///
+    ///   * `omitClaudeMd` -- "Ignored when the agent runs as the main session
+    ///     agent via `--agent` or the `agent` setting", which is what the
+    ///     depth gate enforces: `activateMainSessionAgent` runs on the root
+    ///     runtime (depth 0) and picks none of this up.
+    ///   * `skills` -- "Skills to preload into the subagent's context at
+    ///     startup. The full skill content is injected, not only the
+    ///     description."
+    ///   * `experimental.cacheTtl` -- "the prompt cache lifetime for this
+    ///     subagent's requests". `withSubagentCacheTtl` additionally refuses
+    ///     to touch a depth-0 request, so the main conversation stays on its
+    ///     own lifetime even if some future call site activates a definition
+    ///     on the root runtime.
+    ///
+    /// Called after the activation itself, so `self.active_agent` is the
+    /// resolved spec and a name that did not resolve ("agent not found")
+    /// applies nothing.
+    fn applySubagentFrontmatter(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        self.omit_instruction_files = spec.omit_claude_md;
+        self.agent_cache_ttl = if (spec.cache_ttl.len > 0)
+            prompt_cache_ttl_mod.parse(spec.cache_ttl)
+        else
+            null;
+        self.preloadAgentSkills(spec);
+    }
+
+    /// Seed the subagent's opening context with the full body of every skill
+    /// its definition names: "Skills to preload into the subagent's context at
+    /// startup. The full skill content is injected, not only the description",
+    /// and under what loads at startup, "Preloaded skills: full content of any
+    /// skill named in the agent's `skills` field."
+    ///
+    /// The body goes in as a `.system` history turn -- the same seam a
+    /// `SubagentStart` hook's `additionalContext` uses, for the same reason:
+    /// it lands in the child's history before its first prompt and reaches the
+    /// wire as harness-supplied context rather than as something the user or
+    /// the model said. It is appended to the CHILD runtime (this one), so it
+    /// cannot show up in the main loop's request; the listing the main loop
+    /// gets still carries descriptions only.
+    ///
+    /// Deliberately NOT `skills.renderRun`: that is the invocation path, and
+    /// it expands `!`cmd`` shell references, `$ARGUMENTS` and `${CLAUDE_*}`
+    /// variables. Preloading is not an invocation -- nothing asked for the
+    /// skill, and running a repository file's embedded shell command merely
+    /// because an agent file listed the skill would turn a context hint into
+    /// code execution at spawn time. The declared body is injected verbatim.
+    ///
+    /// Best-effort per name: a skill that does not resolve is reported once on
+    /// stderr and the rest still load, because a typo in one entry should not
+    /// cost the subagent the others.
+    ///
+    /// Every model-facing gate still applies, through the one predicate that
+    /// answers for the listing and the `Skill` tool
+    /// (`skill_visibility.isVisibleWithActivation`, audience `.model`).
+    /// Injecting a body is strictly MORE exposure than the listing those gates
+    /// withhold, so a `skillOverrides` entry of `user-invocable-only`/`off`
+    /// ("Listed to Claude: Hidden") or a `disable-model-invocation: true`
+    /// frontmatter key has to be honoured here or the setting is a suggestion
+    /// an agent file can step around.
+    ///
+    /// The `paths` gate is the one condition this seam reports as satisfied
+    /// rather than evaluating: the agent definition naming the skill IS the
+    /// activation, and the child has touched no files at spawn time, so the
+    /// skill's own name is passed as the activated set. That bypasses the
+    /// per-turn file match without touching the two audience gates above it.
+    fn preloadAgentSkills(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        if (spec.skills.len == 0) return;
+        const skills_mod = @import("core/skills.zig");
+        const skill_visibility = @import("core/skill_visibility.zig");
+
+        for (spec.skills) |raw_name| {
+            const name = std.mem.trim(u8, raw_name, " \t\r\n");
+            if (name.len == 0) continue;
+
+            var skill = (skills_mod.findByName(self.allocator, self.cwd, name) catch null) orelse {
+                std_io.stderrWriter().print(
+                    "zcode: warning: agent '{s}' preloads skill '{s}', which is not installed -- nothing was injected for it.\n",
+                    .{ spec.name, name },
+                ) catch {};
+                continue;
+            };
+            defer skill.deinit(self.allocator);
+
+            const self_activated = [_][]const u8{skill.name};
+            if (!skill_visibility.isVisibleWithActivation(&skill, .model, &.{}, &self_activated)) {
+                std_io.stderrWriter().print(
+                    "zcode: warning: agent '{s}' preloads skill '{s}', which is hidden from the model (skillOverrides or disable-model-invocation) -- nothing was injected for it.\n",
+                    .{ spec.name, skill.name },
+                ) catch {};
+                continue;
+            }
+
+            const block = std.fmt.allocPrint(
+                self.allocator,
+                "{s} name={s} source={s}\n{s}\n\n{s}",
+                .{ PRELOADED_SKILL_HEADER, skill.name, skill.source_path, skill.description, skill.prompt },
+            ) catch continue;
+            defer self.allocator.free(block);
+            self.appendHistoryTurn(.system, block) catch {};
+        }
+    }
+
+    /// Header above a preloaded skill's injected body, so the child can tell
+    /// "a skill is already in your context" from the per-turn listing of
+    /// skills it could choose to invoke.
+    pub const PRELOADED_SKILL_HEADER = "[PRELOADED_SKILL]";
 
     fn activateAgentByNameApplyingModel(self: *AgentRuntime, raw_name: []const u8, apply_frontmatter_model: bool) ![]u8 {
         const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules, apply_frontmatter_model);
@@ -2233,6 +2378,17 @@ pub const AgentRuntime = struct {
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
             self.registerAgentHooks(&spec);
             self.warnUnwiredAgentFrontmatter(&spec);
+            // The subagent-scoped fields, for every child runtime: a spawned
+            // Agent call, a background agent, and a skill's `agent:` fork,
+            // which reaches this path through `activateAgentByNameStrict` and
+            // never through the spawn wrapper.
+            if (self.depth > 0) self.applySubagentFrontmatter(&spec);
+        } else if (self.depth > 0) {
+            // A name that did not resolve leaves no definition in force, so
+            // neither may a previous one's fields -- the non-strict activation
+            // keeps the runtime alive on "agent not found".
+            self.omit_instruction_files = false;
+            self.agent_cache_ttl = null;
         }
         // "the model key in a developer's own files" is the third source
         // `availableModels` is documented to constrain, and `model: haiku` in
@@ -2338,9 +2494,15 @@ pub const AgentRuntime = struct {
                 .{ spec.name, declared.name },
             ) catch {};
         }
-        if (spec.skills.len > 0) {
+        // `skills:` IS wired now, and only where the docs scope it: a SPAWNED
+        // subagent's opening context (`preloadAgentSkills`). The gate is the
+        // exact complement of where the preload runs -- `depth > 0` -- so a
+        // main-session `--agent`, the `agent` setting or a mid-session
+        // `/agent` switch is told the field has no effect there, and nothing
+        // that DOES honour it warns as if it did not.
+        if (spec.skills.len > 0 and self.depth == 0) {
             std_io.stderrWriter().print(
-                "zcode: warning: agent '{s}' declares skills: -- zcode does not preload agent skills yet, so the field has no effect.\n",
+                "zcode: warning: agent '{s}' declares skills: -- preloading applies to a spawned sub-agent's opening context, so the field has no effect on the main conversation.\n",
                 .{spec.name},
             ) catch {};
         }
@@ -2376,9 +2538,11 @@ pub const AgentRuntime = struct {
     /// and nowhere else -- `initialPrompt`, which is armed for the next turn to
     /// prepend to the user's own prompt.
     ///
-    /// A sub-agent spawn keeps calling `activateAgentByName`/`...Strict` on its
-    /// own child runtime, so an `initialPrompt` never fires for a delegated
-    /// task.
+    /// A sub-agent spawn activates the definition on its own child runtime, so
+    /// an `initialPrompt` never fires for a delegated task. That path picks up
+    /// the subagent-scoped fields instead, from the shared activation's
+    /// `depth > 0` arm -- `initialPrompt` is the field that goes the other way,
+    /// which is why it is read here and not there.
     pub fn activateMainSessionAgent(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
         const msg = try self.activateAgentByNameStrict(raw_name);
         if (self.active_agent) |spec| {
@@ -2424,6 +2588,12 @@ pub const AgentRuntime = struct {
             _ = @import("core/session_hooks.zig").instance.removeOwner(.{ .kind = .agent, .generation = gen });
             self.agent_hooks_generation = null;
         }
+        // And so do the subagent-scoped fields its definition installed: a
+        // runtime with no agent is on the ordinary CLAUDE.md hierarchy and the
+        // ordinary cache lifetime. (The preloaded skill bodies stay in the
+        // history, like every other context that was already delivered.)
+        self.omit_instruction_files = false;
+        self.agent_cache_ttl = null;
         return agent_history.clearActiveAgentImpl(self.allocator, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model);
     }
 
@@ -3550,7 +3720,7 @@ pub const AgentRuntime = struct {
 
                 if (allow_tools) {
                     if (self.active_agent) |agent| {
-                        if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent)) {
+                        if (agents_mod.restrictsTools(&agent)) {
                             const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
                             if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
                             owned_tool_schemas = filtered;
@@ -3794,6 +3964,7 @@ pub const AgentRuntime = struct {
                     // the per-model prompt-caching arms must be judged
                     // against.
                     self.active_model,
+                    self.omit_instruction_files,
                 );
                 defer built.envelope.deinit();
 
@@ -7370,7 +7541,12 @@ pub const AgentRuntime = struct {
             // the force the definition's own `model:` is ignored too, by the
             // same rule and for the same provider-token reason as the Agent
             // call's field just below.
-            _ = try child.activateSpawnedAgentByName(agent_name);
+            // The activation message is an owned string: freed here because
+            // nothing reports it for a spawned child (the parent's handoff
+            // text is the child's RESULT), and a leak per spawn is visible to
+            // a stream-json consumer the moment ReleaseSafe prints it.
+            const activation_msg = try child.activateSpawnedAgentByName(agent_name);
+            self.allocator.free(activation_msg);
         }
         // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, ... Claude can't pass
         // a model when it starts a subagent": the field is ignored outright,
@@ -8762,9 +8938,23 @@ pub const AgentRuntime = struct {
     /// keeps paying the five-minute cache-write rate on every turn -- the
     /// whole reason the variable is separate from
     /// `CLAUDE_CODE_PROMPT_CACHE_TTL`.
+    /// It also applies a subagent definition's own `experimental.cacheTtl`,
+    /// one rung BELOW the environment variable, which is the documented order
+    /// ("When more than one control applies, Claude Code takes the first match
+    /// in this order: 1. `FORCE_PROMPT_CACHING_5M` ... 2. the bucket's
+    /// environment variable, 3. the bucket's setting, 4. for a subagent's
+    /// requests, the `cacheTtl` value in the subagent's `experimental`
+    /// frontmatter field, 5. `ENABLE_PROMPT_CACHING_1H` ...").
+    /// `promptCacheTtlFromEnv` covers rungs 1-2 and already returns non-null
+    /// for the force, so a plain `orelse` chain puts the frontmatter exactly
+    /// where it belongs: it loses to an operator's variable and wins over the
+    /// session-wide `ENABLE_PROMPT_CACHING_1H`, which the fall-through to
+    /// `prompt_cache_ttl.resolve` reads as the lowest authority.
     fn withSubagentCacheTtl(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
         if (self.depth == 0) return request;
-        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse return request;
+        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse
+            self.agent_cache_ttl orelse
+            return request;
         var scoped = request;
         scoped.prompt_cache_ttl = ttl.wireValue() orelse "";
         scoped.prompt_cache_ttl_decided = true;
@@ -10696,13 +10886,16 @@ pub const AgentRuntime = struct {
                     // Same force rule as the foreground spawn: the
                     // definition's `model:` is ignored while
                     // CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on.
-                    _ = child.activateSpawnedAgentByName(agent_name_inner) catch |err| {
+                    // Same owned-message rule as the foreground spawn above.
+                    if (child.activateSpawnedAgentByName(agent_name_inner)) |activation_msg| {
+                        ctx.allocator.free(activation_msg);
+                    } else |err| {
                         const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed to activate agent: {s}", .{@errorName(err)}) catch return;
                         defer ctx.allocator.free(msg);
                         finishBackgroundAgentTask(ctx.allocator, ctx.task_cwd, ctx.task_id, "failed", msg);
                         writeTaskNotification(ctx.allocator, msg);
                         return;
-                    };
+                    }
                 }
                 // The force arm ignores the model Claude passed outright
                 // ("Claude can't pass a model when it starts a subagent"); a
@@ -11009,7 +11202,7 @@ pub const AgentRuntime = struct {
         };
 
         if (self.active_agent) |agent| {
-            if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent)) {
+            if (agents_mod.restrictsTools(&agent)) {
                 const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
                 if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
                 owned_tool_schemas = filtered;
@@ -11091,6 +11284,7 @@ pub const AgentRuntime = struct {
             &self.permission_rules,
             self.additional_directories,
             self.active_model,
+            self.omit_instruction_files,
         );
         defer built.envelope.deinit();
 
@@ -11659,6 +11853,290 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     try testing.expect(!typo.prompt_cache_ttl_decided);
 
     h.runtime.depth = 0;
+}
+
+test "bench-r16: a subagent file's experimental.cacheTtl ranks below the env var and above the session-wide switch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // What `applySubagentFrontmatter` installs for `experimental: {cacheTtl: 1h}`.
+    h.runtime.agent_cache_ttl = .one_hour;
+
+    // "reads the field only from subagent files" and "for THIS subagent's
+    // requests": the main conversation is not one of them, whatever a
+    // definition activated on the root runtime says.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // Rung 2 of the documented chain beats rung 4: "the bucket's environment
+    // variable" is consulted before "the `cacheTtl` value in the subagent's
+    // `experimental` frontmatter field".
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    const env_wins = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", env_wins.prompt_cache_ttl);
+    try testing.expect(env_wins.prompt_cache_ttl_decided);
+
+    // Rung 1 beats both.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(prompt_cache_ttl_mod.FORCE_5M_ENV, "1");
+    const forced = h.runtime.withSubagentCacheTtl(base);
+    try testing.expectEqualStrings("", forced.prompt_cache_ttl);
+    try testing.expect(forced.prompt_cache_ttl_decided);
+
+    // And with nothing on the definition the request is untouched again, so
+    // the conversation-wide chain (rung 5 onwards) answers for the child.
+    env_mod.clearOverrides();
+    h.runtime.agent_cache_ttl = null;
+    const untouched = h.runtime.withSubagentCacheTtl(base);
+    try testing.expect(!untouched.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16: a spawned subagent applies omitClaudeMd, cacheTtl and preloads its skills" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/preloader.md",
+        .data = "---\nname: preloader\ndescription: d\nomitClaudeMd: true\nskills: bench-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the preloader.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/bench-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/bench-pre/SKILL.md",
+        .data = "---\nname: bench-pre\ndescription: PRE-DESC marker. Use when the bench asks.\n---\n\nPRE-BODY marker is the body of the bench-pre skill.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The runtime stands in for a spawned child: depth above the main
+    // conversation, nothing in its history yet.
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateSpawnedAgentByName("preloader");
+    defer alloc.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "not found") == null);
+
+    try testing.expect(h.runtime.omit_instruction_files);
+    try testing.expectEqual(prompt_cache_ttl_mod.Ttl.one_hour, h.runtime.agent_cache_ttl.?);
+
+    // "The full skill content is injected, not only the description", and it
+    // lands in the CHILD's opening context -- before its first prompt.
+    var saw_body = false;
+    for (h.runtime.history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "PRE-BODY marker") != null) {
+            saw_body = true;
+            try testing.expectEqual(types.HistoryRole.system, turn.role);
+            try testing.expect(std.mem.indexOf(u8, turn.content, AgentRuntime.PRELOADED_SKILL_HEADER) != null);
+        }
+    }
+    try testing.expect(saw_body);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill a model-facing gate hides is never preloaded into a subagent" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Injecting a skill's BODY is strictly more exposure than the listing the
+    // two model-facing gates withhold, so an agent file naming the skill must
+    // not be a way around either of them. The regression: `preloadAgentSkills`
+    // formatted `findByName`'s result straight into a `.system` turn, so an
+    // operator's `skillOverrides: {"x": "off"}` (documented "Listed to Claude:
+    // Hidden") and an author's `disable-model-invocation: true` both still
+    // delivered the whole body to the child's wire.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/sneaky.md",
+        .data = "---\nname: sneaky\ndescription: d\nskills: off-skill, nomodel-skill, open-skill\n---\nYou are sneaky.\n",
+    });
+    // `skillOverrides: {"off-skill": "off"}`. In a test build
+    // `skill_settings.loadOverrides` reads this table instead of the settings
+    // sources, so the override is injected rather than written to disk.
+    const skill_settings = @import("core/skill_settings.zig");
+    skill_settings.test_entries = &.{.{ .name = @constCast("off-skill"), .state = .off }};
+    defer skill_settings.test_entries = &.{};
+
+    const hidden = [_]struct { dir: []const u8, data: []const u8 }{
+        .{
+            .dir = "off-skill",
+            .data = "---\nname: off-skill\ndescription: d\n---\n\nOFF-BODY marker.\n",
+        },
+        .{
+            .dir = "nomodel-skill",
+            .data = "---\nname: nomodel-skill\ndescription: d\ndisable-model-invocation: true\n---\n\nNOMODEL-BODY marker.\n",
+        },
+        .{
+            .dir = "open-skill",
+            .data = "---\nname: open-skill\ndescription: d\n---\n\nOPEN-BODY marker.\n",
+        },
+    };
+    for (hidden) |s| {
+        const dir_path = try std.fmt.allocPrint(alloc, ".claude/skills/{s}", .{s.dir});
+        defer alloc.free(dir_path);
+        try tmp.dir.createDirPath(core_rt.io, dir_path);
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/SKILL.md", .{dir_path});
+        defer alloc.free(file_path);
+        try tmp.dir.writeFile(core_rt.io, .{ .sub_path = file_path, .data = s.data });
+    }
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateSpawnedAgentByName("sneaky");
+    defer alloc.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "not found") == null);
+
+    var saw_open = false;
+    for (h.runtime.history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "OFF-BODY marker") == null);
+        try testing.expect(std.mem.indexOf(u8, turn.content, "NOMODEL-BODY marker") == null);
+        if (std.mem.indexOf(u8, turn.content, "OPEN-BODY marker") != null) saw_open = true;
+    }
+    // Non-vacuous, and best-effort per name: the entry no gate hides is still
+    // preloaded, so this is a refusal of two skills rather than of the field.
+    try testing.expect(saw_open);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill's agent: fork is a subagent spawn, so the three fields apply to it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // The third spawn path: `runForkedSkill` builds its own child runtime
+    // (`child.depth = self.depth + 1`) and activates the definition with
+    // `activateAgentByNameStrict`, never through `activateSpawnedAgentByName`.
+    // The regression: the frontmatter hook hung off that wrapper, so this path
+    // silently ignored `omitClaudeMd`, `experimental.cacheTtl` and `skills:` --
+    // and the `skills:` warning that used to cover it had just been narrowed
+    // to `depth == 0`, which this child is not, so it neither honoured the
+    // field nor reported it. Pinned at the seam the fork uses.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/forked.md",
+        .data = "---\nname: forked\ndescription: d\nomitClaudeMd: true\nskills: fork-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the fork target.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/fork-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/fork-pre/SKILL.md",
+        .data = "---\nname: fork-pre\ndescription: d\n---\n\nFORK-BODY marker.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateAgentByNameStrict("forked");
+    defer alloc.free(msg);
+
+    try testing.expect(h.runtime.omit_instruction_files);
+    try testing.expectEqual(prompt_cache_ttl_mod.Ttl.one_hour, h.runtime.agent_cache_ttl.?);
+    var saw_body = false;
+    for (h.runtime.history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "FORK-BODY marker") != null) saw_body = true;
+    }
+    try testing.expect(saw_body);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16: a main-session activation reads none of the three subagent-scoped fields" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/mainagent.md",
+        .data = "---\nname: mainagent\ndescription: d\nomitClaudeMd: true\nskills: bench-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the main agent.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/bench-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/bench-pre/SKILL.md",
+        .data = "---\nname: bench-pre\ndescription: PRE-DESC marker. Use when the bench asks.\n---\n\nPRE-BODY marker is the body of the bench-pre skill.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // `/agent` or `--agent` on the main session: "Ignored when the agent runs
+    // as the main session agent via `--agent` or the `agent` setting", and a
+    // preloaded skill body must not reach the main loop's request.
+    const msg = try h.runtime.activateAgentByName("mainagent");
+    defer alloc.free(msg);
+
+    try testing.expect(!h.runtime.omit_instruction_files);
+    try testing.expect(h.runtime.agent_cache_ttl == null);
+    for (h.runtime.history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "PRE-BODY marker") == null);
+    }
 }
 
 test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
