@@ -16,9 +16,14 @@
 //!
 //! Deliberately NOT the `PermissionDenied` *hook* event. That is a hook a
 //! user configures to react to a denial; this is a message zcode emits on its
-//! own output stream. They fire from the same place (`agent_tools.
-//! firePermissionDeniedHook`) because that is the one site every refusal
-//! funnels through, and they are otherwise unrelated.
+//! own output stream. They are dispatched from the same place
+//! (`agent_tools.notePermissionDenial`) because that is the one site every
+//! refusal funnels through -- but they do not fire together, and that is the
+//! point of the split. This channel fires for EVERY refusal; the hook fires
+//! only for an auto-mode denial, because the docs exclude a deny rule, a
+//! `PreToolUse` block and a declined dialog from it by name. The stream-json
+//! `permission_denied` messages and the result envelope's
+//! `permission_denials` list have no such exclusions.
 //!
 //! Process-global mutable state follows the same install-once discipline as
 //! `rt.io`; tests reset it via `resetForTest()`.

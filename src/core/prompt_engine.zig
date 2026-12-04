@@ -462,9 +462,11 @@ pub fn build(
     var effective_budget = budget;
     {
         // CLI/env wins over the settings.json value: `--autocompact` is a
-        // per-run override of a persisted preference.
-        const window_override = autocompact_threshold.windowOverrideFromEnv() orelse
-            (if (cfg.auto_compact_window > 0) @as(usize, cfg.auto_compact_window) else null);
+        // per-run override of a persisted preference. That precedence lives in
+        // `autocompact_threshold.sessionWindowOverride`, which the agent
+        // loop's reported-usage trigger reads too -- the two must not disagree
+        // about which window the session is running with.
+        const window_override = autocompact_threshold.sessionWindowOverride(cfg.auto_compact_window);
         const effective_window = autocompact_threshold.effectiveContextWindow(
             cfg.model_context_window,
             cfg.reserved_output_tokens,

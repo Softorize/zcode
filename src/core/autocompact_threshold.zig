@@ -138,6 +138,55 @@ pub fn blockingOverrideFromEnv() ?usize {
     return parseUsizeEnv(ENV_BLOCKING_LIMIT_OVERRIDE);
 }
 
+/// The window override the session is actually running with, resolving the
+/// documented precedence once so every consumer agrees.
+///
+/// `--autocompact` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is a per-run override
+/// of a persisted preference, so it wins over settings.json
+/// `autoCompactWindow` ("how full the context window gets before Claude Code
+/// compacts automatically"). `settings_window` is `Config.auto_compact_window`,
+/// where 0 means "unset". Null means "no override": the model's own context
+/// window stands.
+pub fn sessionWindowOverride(settings_window: u32) ?usize {
+    if (windowOverrideFromEnv()) |env_window| return env_window;
+    if (settings_window > 0) return @as(usize, settings_window);
+    return null;
+}
+
+/// The absolute token count at which this session's auto-compaction is due,
+/// with every override the session carries already folded in.
+///
+/// This is the number a PROVIDER-REPORTED context usage is compared against.
+/// The percentage bands in `types.BudgetPlan.CompactionThresholds` gate the
+/// cheap per-turn rule-based snapshot off locally ESTIMATED history tokens;
+/// that estimate is not the context the provider says the request occupied,
+/// so a session whose reported usage is past the window would never have
+/// tripped it. Zero means "no usable threshold" (a context window smaller
+/// than the reserved summary budget), which callers must read as "do not
+/// compact" rather than as "compact always".
+pub fn sessionAutoCompactThreshold(
+    ctx_window: usize,
+    max_output_tokens_for_model: usize,
+    settings_window: u32,
+) usize {
+    const effective = effectiveContextWindow(
+        ctx_window,
+        max_output_tokens_for_model,
+        sessionWindowOverride(settings_window),
+    );
+    return autoCompactThreshold(effective, pctOverrideFromEnv());
+}
+
+/// Is `reported_context_tokens` -- the provider's own count of what the last
+/// request occupied, cache included -- at or past `threshold`?
+///
+/// A separate predicate rather than a bare `>=` at each call site so the
+/// zero-threshold guard above cannot be forgotten by one of them.
+pub fn reportedUsagePastThreshold(reported_context_tokens: usize, threshold: usize) bool {
+    if (threshold == 0) return false;
+    return reported_context_tokens >= threshold;
+}
+
 fn parseUsizeEnv(name: []const u8) ?usize {
     const raw = env.getenv(name) orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -218,6 +267,58 @@ test "warningState blocking override forces the limit" {
     try testing.expect(!below.is_at_blocking_limit);
     const at = warningState(50_000, effective, auto_thr, true, 50_000);
     try testing.expect(at.is_at_blocking_limit);
+}
+
+test "sessionWindowOverride prefers the env/CLI override over settings.json" {
+    // Hermetic: the two override env vars are pinned empty, which every
+    // *FromEnv parser reads as "unset" (trim -> len 0 -> null).
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
+    try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    defer env.clearOverrides();
+
+    // Nothing set anywhere -> no override, the model's own window stands.
+    try testing.expectEqual(@as(?usize, null), sessionWindowOverride(0));
+    // settings.json autoCompactWindow alone.
+    try testing.expectEqual(@as(?usize, 100_000), sessionWindowOverride(100_000));
+    // `--autocompact` / CLAUDE_CODE_AUTO_COMPACT_WINDOW outranks it: a per-run
+    // override of a persisted preference.
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "60000");
+    try testing.expectEqual(@as(?usize, 60_000), sessionWindowOverride(100_000));
+    try testing.expectEqual(@as(?usize, 60_000), sessionWindowOverride(0));
+}
+
+test "sessionAutoCompactThreshold folds autoCompactWindow into the buffer model" {
+    try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
+    try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    defer env.clearOverrides();
+
+    // zcode's defaults: a 200k window reserving 16,384 output tokens.
+    // 200k - 16,384 = 183,616 effective; minus the 13k auto-compact buffer.
+    try testing.expectEqual(
+        @as(usize, 183_616 - AUTOCOMPACT_BUFFER_TOKENS),
+        sessionAutoCompactThreshold(200_000, 16_384, 0),
+    );
+    // settings.json `autoCompactWindow: 100000` -- the documented minimum --
+    // clamps the window down: 100,000 - 16,384 - 13,000.
+    const windowed = sessionAutoCompactThreshold(200_000, 16_384, 100_000);
+    try testing.expectEqual(@as(usize, 100_000 - 16_384 - AUTOCOMPACT_BUFFER_TOKENS), windowed);
+    // The reported usages the compaction-hook scenarios report are both past
+    // that point, and a fresh session is not.
+    try testing.expect(reportedUsagePastThreshold(150_000, windowed));
+    try testing.expect(reportedUsagePastThreshold(400_000, windowed));
+    try testing.expect(!reportedUsagePastThreshold(0, windowed));
+    try testing.expect(!reportedUsagePastThreshold(windowed - 1, windowed));
+    try testing.expect(reportedUsagePastThreshold(windowed, windowed));
+}
+
+test "reportedUsagePastThreshold never fires on a zero threshold" {
+    // A context window smaller than the reserved summary budget saturates the
+    // effective window to 0, and `autoCompactThreshold` with it. Read as a
+    // bare `usage >= 0` that would compact on every single request.
+    const degenerate = sessionAutoCompactThreshold(10_000, 64_000, 0);
+    try testing.expectEqual(@as(usize, 0), degenerate);
+    try testing.expect(!reportedUsagePastThreshold(0, degenerate));
+    try testing.expect(!reportedUsagePastThreshold(999_999, degenerate));
 }
 
 test "warningState warning and error tiers and auto-disabled threshold" {

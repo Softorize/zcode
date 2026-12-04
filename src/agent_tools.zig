@@ -1835,10 +1835,15 @@ fn modeVetoesCall(ctx: ToolExecContext, effective_name: []const u8, risk: types.
 }
 
 /// The refusal trace for a call `modeVetoesCall` rejected. Shaped exactly like
-/// the gate's other denials (a `.denied` trace, the PermissionDenied hook
-/// fired, the attempt in the audit log) so a denied-by-mode call is reported
-/// through the same surfaces -- `result.permission_denials`, the stream-json
+/// the gate's other denials (a `.denied` trace, the refusal recorded, the
+/// attempt in the audit log) so a denied-by-mode call is reported through the
+/// same surfaces -- `result.permission_denials`, the stream-json
 /// `tool_result`, `/permissions` -- as a denied-by-rule one.
+///
+/// `.mode_verdict`: this IS the mode refusing the call on its own, ahead of
+/// any prompt. `auto` never reaches here (it does not veto an allow rule), so
+/// in practice the hook gate below declines it -- which is the right answer
+/// for a plan-mode or dontAsk refusal either way.
 fn modeVetoTrace(
     ctx: ToolExecContext,
     effective_name: []const u8,
@@ -1851,7 +1856,7 @@ fn modeVetoTrace(
         "denied by permission mode '{s}': this mode blocks the call regardless of any allow rule",
         .{effectiveApprovalMode(ctx)},
     );
-    firePermissionDeniedHook(ctx, effective_name, args, output);
+    notePermissionDenial(ctx, effective_name, args, output, .mode_verdict);
     const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
     return trace;
@@ -2667,7 +2672,9 @@ fn segmentedBashPermission(
         },
         .deny => {
             const output = try std.fmt.allocPrint(ctx.allocator, "denied by permission rule: {s}", .{verdict.reason});
-            firePermissionDeniedHook(ctx, name, args, output);
+            // A deny rule matched: one of the three cases the docs exclude
+            // from `PermissionDenied` by name.
+            notePermissionDenial(ctx, name, args, output, .excluded_by_docs);
             const trace = try buildToolTrace(ctx.allocator, name, args, risk, .denied, false, 0, output);
             logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
             return trace;
@@ -2733,7 +2740,7 @@ fn segmentedBashPermission(
             }
             if (!approval.approved) {
                 const output = try std.fmt.allocPrint(ctx.allocator, "permission rule requires approval: {s}", .{verdict.reason});
-                firePermissionDeniedHook(ctx, name, args, output);
+                notePermissionDenial(ctx, name, args, output, denialOrigin(approval));
                 const trace = try buildToolTrace(ctx.allocator, name, args, risk, approval.state, false, 0, output);
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return trace;
@@ -3062,7 +3069,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
             }
             if (!approval.approved) {
                 const output = try ctx.allocator.dupe(u8, approval.reason);
-                firePermissionDeniedHook(ctx, effective_name, args, output);
+                notePermissionDenial(ctx, effective_name, args, output, denialOrigin(approval));
                 const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return trace;
@@ -3273,11 +3280,12 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
 
     if (!approval.approved) {
         const output = try ctx.allocator.dupe(u8, approval.reason);
-        // hooks-permissions-01: mode/tier-driven denial (the generic path --
-        // no explicit rule matched, so the effective permission mode itself
-        // either refused to prompt in a non-interactive session or the user
-        // declined an interactive prompt).
-        firePermissionDeniedHook(ctx, effective_name, args, output);
+        // The generic path: no explicit rule matched, so the effective
+        // permission mode itself decided. `denialOrigin` splits the two ways
+        // that happens -- the mode refusing to prompt (its own verdict, which
+        // in `auto` mode is what `PermissionDenied` reports) and the person
+        // declining the prompt it did raise (excluded by name).
+        notePermissionDenial(ctx, effective_name, args, output, denialOrigin(approval));
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
         logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
         return trace;
@@ -3415,7 +3423,7 @@ fn requiresUserInteractionGate(
     );
     if (!approval.approved) {
         const output = try ctx.allocator.dupe(u8, approval.reason);
-        firePermissionDeniedHook(ctx, effective_name, args, output);
+        notePermissionDenial(ctx, effective_name, args, output, denialOrigin(approval));
         const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
         logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
         return trace;
@@ -3428,8 +3436,10 @@ fn requiresUserInteractionGate(
 ///
 /// Shared by `permissionRuleGate` and by every gate that has to consult the
 /// deny half of the rule store before it settles a call on its own, so the
-/// refusal a user sees -- and the `PermissionDenied` hook that observes it --
-/// is the same wherever the deny was noticed.
+/// refusal a user sees is the same wherever the deny was noticed.
+///
+/// `.excluded_by_docs`: "The hook doesn't run ... when a `deny` rule matches."
+/// This is that case, in its canonical form.
 fn permissionRuleDenyTrace(
     ctx: ToolExecContext,
     effective_name: []const u8,
@@ -3439,7 +3449,7 @@ fn permissionRuleDenyTrace(
     matched_rule: permission_rules_mod.Match,
 ) !ToolTrace {
     const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
-    firePermissionDeniedHook(ctx, effective_name, args, output);
+    notePermissionDenial(ctx, effective_name, args, output, .excluded_by_docs);
     const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
     return trace;
@@ -3547,7 +3557,7 @@ fn permissionRuleGate(
             }
             if (!approval.approved) {
                 const output = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);
-                firePermissionDeniedHook(ctx, effective_name, args, output);
+                notePermissionDenial(ctx, effective_name, args, output, denialOrigin(approval));
                 const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, approval.state, false, 0, output);
                 logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
                 return .{ .refused = trace };
@@ -4020,6 +4030,10 @@ fn runApprovedHonouringRewrite(
 
 /// The finished, already-logged refusal trace for an authorizer that approved
 /// a call with a rewrite one of the argument gates refuses.
+///
+/// `.excluded_by_docs`: a safety gate refused the rewritten arguments after an
+/// authorizer had said yes. That is a gate blocking a call, in the same family
+/// as a deny rule and a `PreToolUse` block, and nothing to do with auto mode.
 fn approverRewriteDenyTrace(
     ctx: ToolExecContext,
     name: []const u8,
@@ -4029,15 +4043,21 @@ fn approverRewriteDenyTrace(
     reason: []const u8,
 ) !ToolTrace {
     const output = try std.fmt.allocPrint(ctx.allocator, "denied by the permission authorizer: {s}", .{reason});
-    firePermissionDeniedHook(ctx, name, args, output);
+    notePermissionDenial(ctx, name, args, output, .excluded_by_docs);
     const trace = try buildToolTrace(ctx.allocator, name, args, risk, .denied, false, 0, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
     return trace;
 }
 
 /// The finished, already-logged refusal trace for a `PermissionRequest` hook's
-/// `behavior: "deny"`. `PermissionDenied` fires too: the call is denied, and
-/// that event's whole job is to observe a denial whatever produced it.
+/// `behavior: "deny"`.
+///
+/// `.excluded_by_docs`: a hook blocked the call. The docs exclude that case
+/// with `PreToolUse` as the example, and the reason generalises -- the hook
+/// that made the decision already knows it made it, so reporting it back as an
+/// auto-mode denial tells an audit log something untrue. (This used to read
+/// "`PermissionDenied` fires too: that event's whole job is to observe a
+/// denial whatever produced it", which is the assumption the docs contradict.)
 fn permissionRequestDenyTrace(
     ctx: ToolExecContext,
     name: []const u8,
@@ -4047,22 +4067,80 @@ fn permissionRequestDenyTrace(
     reason: []const u8,
 ) !ToolTrace {
     const output = try std.fmt.allocPrint(ctx.allocator, "denied by PermissionRequest hook: {s}", .{reason});
-    firePermissionDeniedHook(ctx, name, args, output);
+    notePermissionDenial(ctx, name, args, output, .excluded_by_docs);
     const trace = try buildToolTrace(ctx.allocator, name, args, risk, .denied, false, 0, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
     return trace;
 }
 
-/// hooks-permissions-01: fire the `PermissionDenied` lifecycle hook whenever a
-/// tool call's outcome resolves to denied -- by an explicit deny rule, by the
-/// user declining an interactive prompt, or by the effective permission mode
-/// refusing to prompt at all in a non-interactive session. Best-effort and
-/// side-effect only, UNLIKE `firePermissionRequestHook` -- the tool is already
-/// denied by the time this fires, so a hook here cannot change the outcome,
-/// only observe/log/notify it. `PermissionDenied` has no documented decision
-/// object of its own, which is exactly the difference: the event that fires
-/// *before* the decision can make one, the event that fires *after* it cannot.
-fn firePermissionDeniedHook(ctx: ToolExecContext, tool_name: []const u8, tool_args: []const u8, reason: []const u8) void {
+/// What produced a refusal. The one thing `PermissionDenied` turns on, and
+/// deliberately a parameter rather than something inferred from the reason
+/// text: the refusal strings are user-facing prose and change freely.
+const DenialOrigin = enum {
+    /// The effective permission MODE's own verdict: no rule matched, nobody
+    /// was asked, and the mode decided. In `auto` mode this is zcode's stand-in
+    /// for the documented "auto mode classifier denies a tool call" -- the only
+    /// origin the hook covers.
+    mode_verdict,
+    /// A deny rule matched, a hook blocked the call, or the person declined a
+    /// permission dialog. The docs name all three as cases the hook does not
+    /// run for, so the refusal is recorded without firing it.
+    excluded_by_docs,
+};
+
+/// Which origin an `approval.evaluate` refusal has.
+///
+/// `Decision.prompted` is "true only when `evaluate` actually invoked
+/// `prompt_cb` for THIS call", which is exactly the line the docs draw: a
+/// refusal that came back from a prompt is "you deny a permission dialog" and
+/// the hook must not run; a refusal with nobody asked is the mode deciding on
+/// its own. The approval STATE cannot answer this -- `.denied` covers both --
+/// which is the whole reason that field exists.
+fn denialOrigin(approval: approval_mod.Decision) DenialOrigin {
+    return if (approval.prompted) .excluded_by_docs else .mode_verdict;
+}
+
+/// Record a refused tool call: always on the stream-json/result surfaces,
+/// and -- only for an auto-mode denial -- on the `PermissionDenied` hook.
+///
+/// The hook's scope is narrow and explicit: "Runs when the auto mode
+/// classifier denies a tool call", and "The hook doesn't run when you deny a
+/// permission dialog, when a `PreToolUse` hook blocks a call, or when a `deny`
+/// rule matches." zcode used to fire it on every refusal, which told a fleet's
+/// audit log that auto mode had blocked a call its own rules blocked -- the
+/// one reading that makes the event useless for the job it exists for, since
+/// `reason` is then the only way to tell a policy verdict from a config line
+/// and nothing says it must be parseable.
+///
+/// So two gates, both required:
+///   * `origin` must be the mode's own verdict. A deny rule, a `PermissionRequest`
+///     hook's `behavior: "deny"`, an argument gate refusing an authorizer's
+///     rewrite, and a declined prompt are each one of the excluded cases.
+///   * the session's effective mode must be `auto`. zcode has no cloud
+///     classifier (see `permission_decision.Mode`), so `auto` is a documented
+///     approximation of ask-on-tier -- but it is still the mode whose refusals
+///     this event reports, and a `default`-mode refusal is not an auto-mode
+///     denial under any reading.
+///
+/// What does NOT narrow is the refusal itself. The call stays denied in every
+/// case, and `permission_events.instance.emit` fires for all of them: that is
+/// what feeds the stream-json `permission_denied` messages and the result
+/// envelope's `permission_denials` list, which are not hooks and have no such
+/// exclusions. This narrows a hook, never a refusal.
+///
+/// Best-effort and side-effect only, UNLIKE `firePermissionRequestHook` -- the
+/// tool is already denied by the time this fires, so a hook here cannot change
+/// the outcome, only observe/log/notify it. `PermissionDenied` has no
+/// documented decision object of its own beyond `retry`, which is exactly the
+/// difference: the event that fires *before* the decision can make one, the
+/// event that fires *after* it cannot.
+fn notePermissionDenial(
+    ctx: ToolExecContext,
+    tool_name: []const u8,
+    tool_args: []const u8,
+    reason: []const u8,
+    origin: DenialOrigin,
+) void {
     // Every refusal funnels through here, so this is also where the SDK
     // output layer is told about it: "With `--output-format stream-json`,
     // denials appear as `permission_denied` system messages, and the final
@@ -4080,6 +4158,8 @@ fn firePermissionDeniedHook(ctx: ToolExecContext, tool_name: []const u8, tool_ar
         .reason = reason,
         .permission_mode = effectiveApprovalMode(ctx),
     });
+    if (origin != .mode_verdict) return;
+    if (permission_decision.modeFromString(effectiveApprovalMode(ctx)) != .auto) return;
     var result = hooks_mod.run(ctx.allocator, .{
         .event = .permission_denied,
         .cwd = ctx.cwd,
@@ -9838,7 +9918,7 @@ test "permissions: an auto-approved call never picks up an authorizer rewrite" {
     try testing.expect(std.mem.indexOf(u8, trace.output, "STALE_REWRITE") == null);
 }
 
-test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks a Bash call" {
+test "PermissionDenied does not fire for a deny rule, and the call is still denied" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9863,6 +9943,12 @@ test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks 
     defer alloc.free(settings);
     tmp.dir.createDirPath(rt.io, ".zcode") catch {};
     try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+    // Docs (hooks#permissiondenied): PermissionDenied "Runs when the auto mode
+    // classifier denies a tool call", and "The hook doesn't run when you deny
+    // a permission dialog, when a `PreToolUse` hook blocks a call, or when a
+    // `deny` rule matches." This test used to assert the opposite -- that a
+    // rule deny fires it -- which told a fleet's audit log that auto mode had
+    // blocked a call its own rules blocked.
 
     const config_mod = @import("core/config.zig");
     const policy_mod = @import("policy/policy.zig");
@@ -9898,8 +9984,8 @@ test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks 
         .browser = null,
         .audit = &audit,
         .active_agent = null,
-        // Non-interactive: a rule deny still fires PermissionDenied even though
-        // there is nobody to prompt.
+        // Non-interactive: nobody to prompt, so the only thing that could have
+        // produced this refusal is the rule itself.
         .interactive = false,
         .auto_approve_high = false,
         .plan_approved = false,
@@ -9917,6 +10003,104 @@ test "hooks-permissions-01: PermissionDenied hook fires when a deny rule blocks 
     };
 
     var trace = try executeToolCall(ctx, "Bash", "command=echo hi");
+    defer trace.deinit(alloc);
+    // The narrowing is of a HOOK, never of a refusal: the call stays denied.
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "denied by permission rule") != null);
+
+    if (std.Io.Dir.cwd().access(rt.io, sentinel, .{})) |_| {
+        return error.PermissionDeniedHookRanForADenyRule;
+    } else |_| {}
+}
+
+test "PermissionDenied fires when auto mode's own verdict denies a tool call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const rt = @import("zcode_runtime");
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "denied.txt" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PermissionDenied\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"touch '{s}'\"}}]}}]}}}}",
+        .{sentinel},
+    );
+    defer alloc.free(settings);
+    tmp.dir.createDirPath(rt.io, ".zcode") catch {};
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // The one mode whose refusals this event reports. zcode has no cloud
+    // classifier, so `auto` is a documented approximation of ask-on-tier
+    // (see permission_decision.Mode) -- but it is still auto mode deciding,
+    // and in an unattended run its decision for a MEDIUM-tier call is a deny.
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    // No rules at all: nothing matches, so the mode is the only thing left to
+    // decide, which is what makes this a mode verdict rather than a rule deny.
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = cwd,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        // Nobody to prompt, so `Decision.prompted` stays false and the refusal
+        // is the mode's own -- not "you deny a permission dialog".
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = &rules,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-permdenied-auto",
+    };
+
+    // NOT a read-only command: `echo`/`cat`/`ls` are the documented built-in
+    // read-only set, which `policy.classifyTool` prices at LOW, and LOW is
+    // auto-approved "in every mode" -- so such a call never reaches a verdict
+    // at all. `touch` is MEDIUM, which is the tier auto mode has to decide.
+    var trace = try executeToolCall(ctx, "Bash", "command=touch new.txt");
     defer trace.deinit(alloc);
     try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
 
