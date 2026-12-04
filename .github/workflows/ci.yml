@@ -267,10 +267,11 @@ jobs:
     # drives a real pseudo-terminal and waits on "the output went quiet" and
     # "the screen now shows X", so its scenarios are timing-sensitive in a way
     # the scripted tier's are not. Three consecutive local runs on macOS were
-    # identical (54/66, baseline holds), which is why it is here at all; on a
-    # two-core Linux runner that has not been measured, and a slow runner must
-    # never be able to stop a PR landing. Promote it to blocking only after
-    # the Linux leg has been quiet for a few releases.
+    # identical (51/66 passing, 46/61 of the scored scenarios, baseline holds),
+    # which is why it is here at all; on a two-core Linux runner that has not
+    # been measured, and a slow runner must never be able to stop a PR landing.
+    # Promote it to blocking only after the Linux leg has been quiet for a few
+    # releases.
     #
     # Sequential on purpose (--jobs is left at its default of 1): a pty is a
     # scarcer resource than a pipe, and sequential is the shape the local

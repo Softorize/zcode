@@ -4,6 +4,428 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 16 (0.12.95)
+
+Round 16 of the parity loop, seven lanes. The scripted suite gains two
+scenarios (567 ids in `bench/reference_status.json`, reference 2.1.333 passing
+every one) and the interactive tier grows from 25 to 66. The round makes an
+agent definition's frontmatter reach the subagent it describes, makes a server
+name survive the canonical MCP tool-name transform in both directions, applies
+a `PermissionRequest` hook's `updatedPermissions`, fixes three documented
+startup precedence decisions, and -- found by running the loop against a real
+local model -- stops a tool result's stray byte from making an invalid request
+body and stops a 4xx that cannot succeed on replay from being replayed. Every
+item below is a zcode behaviour change unless its bullet names a benchmark, CI
+or documentation file.
+
+#### The agent definition surface reaches the subagent
+
+- Subagent frontmatter now takes effect on the subagent it describes:
+  `omitClaudeMd` starts a spawned subagent without the user, project and local
+  CLAUDE.md files (a subdirectory's own CLAUDE.md and path-scoped rules still
+  load when the subagent works with files there), and is still ignored for a
+  main-session `--agent`.
+- `skills:` in an agent definition now preloads each named skill's full body
+  into the spawned subagent's opening context instead of printing a warning
+  that the field has no effect. The body reaches only the child; the main
+  conversation still sees descriptions only. Preloading injects the declared
+  body verbatim and never expands a skill's `` !`cmd` `` shell references.
+- `experimental.cacheTtl` in a subagent file now chooses the 5m/1h
+  prompt-cache lifetime for that subagent's requests, at its documented place
+  in the precedence chain: below `FORCE_PROMPT_CACHING_5M` and
+  `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, above `ENABLE_PROMPT_CACHING_1H`.
+  The main conversation's requests are untouched. A top-level `cacheTtl:` is
+  still not read.
+- An agent's `disallowedTools` entry written with a specifier, such as
+  `Bash(git push *)`, now removes the whole tool, as documented. Fixed
+  alongside it: an agent that declared only `disallowedTools` -- or
+  `tools: "*"` plus a deny entry -- never had its advertised tool set filtered
+  at all, so the tool stayed in the subagent's request and every call to it was
+  permitted.
+- A directory passed with `--add-dir` is now a discovery root for
+  `.claude/skills` and `.claude/agents`, through the `project` setting source,
+  with the project's own files winning a name collision. Its CLAUDE.md,
+  `.claude/rules/`, hooks and settings still do not load, and
+  `--setting-sources` excluding the project source excludes its skills and
+  subagents too.
+- Fixed: every subagent spawn leaked the agent-activation message, which
+  ReleaseSafe printed on stderr where a stream-json consumer sees it.
+- fix(agents): a subagent's `skills:` preload now honours both model-facing
+  gates -- a skill hidden by `skillOverrides` (`off`/`user-invocable-only`) or
+  by `disable-model-invocation: true` is skipped with a named warning instead
+  of having its full body injected into the child's opening context. The
+  decision goes through `core/skill_visibility.zig` with the `.model`
+  audience, the same predicate the awareness listing and the `Skill` tool
+  already use.
+- fix(agents): `ToolVisibility.allows` asks `agents.restrictsTools`, so an
+  agent that narrows its set with only `disallowedTools` -- or with
+  `tools: ["*"]` plus a deny entry -- now has the deferred MCP tool-name list
+  filtered and `ToolSearch` refuses to serve the denied tool's schema.
+- fix(agents): the search-tool restore (arm 4 of `resolveSearchTools`) asks the
+  same predicate, so a subagent that drops Bash through `disallowedTools` gets
+  `Glob`/`Grep` back instead of neither.
+- fix(agents): a skill's `agent:` fork is a subagent spawn. `omitClaudeMd`,
+  `experimental.cacheTtl` and `skills:` are applied by the shared activation
+  path for any runtime at depth > 0, so all three spawn paths pick them up and
+  the `skills:` no-effect warning fires exactly where they do not.
+- fix(agents): `tools` and `disallowedTools` read one grammar.
+  `agents.toolEntryHead` is the single head-extraction helper for both lists
+  and for the zero-tools admission gate, so `tools: Bash(git log *)` names
+  `Bash` instead of launching the subagent with an empty advertised tool set
+  and no refusal. The deny head stays deliberately wider so a malformed entry
+  still subtracts its tool.
+- bench: add
+  `agent-skills-field-does-not-preload-a-skill-hidden-from-the-model`
+  (reference 2.1.333 passes it); baseline ratcheted to 551,
+  `reference_status.json` to 566 ids.
+
+#### An MCP server name survives the canonical tool-name transform
+
+- fix(mcp): a server whose configured name contains `__`, or a character the
+  canonical tool-name scheme rewrites (`.`, a space), is reachable again.
+  `mcp__<server>__<tool>` is built by a one-way transform, and dispatch tried
+  to invert it by splitting at the first `__`, so a server configured as
+  `reports__v2` was addressed as `reports` and one configured as `my.server`
+  as `my_server` -- neither of which is a registry key. Every call to either
+  failed with "MCP invoke failed for server <truncated>: ServerNotFound". The
+  server and tool are now resolved by running the transform forward over the
+  names the session holds (longest server claim wins), with the lexical split
+  kept only as the fallback for a name no configured server claims.
+- fix(mcp): a `__`-named or dotted server can no longer silently lose its
+  declared `inputSchema` or its `_meta["anthropic/requiresUserInteraction"]`
+  opt-in. Both were looked up under the un-invertible split name, so the schema
+  was never marshalled and the annotation -- a documented tightening -- could
+  never be found.
+- fix(permissions): `deny: ["mcp__reports"]` now REMOVES the `reports__v2`
+  server's tools from the request as well as refusing the calls. The removal
+  seam had its own full-name-glob matcher, which the documented MCP
+  server-level form is not, so the rule denied every call while leaving every
+  one of those tools advertised. The removal pass now calls the call gate's own
+  matcher, so one spelling means one thing in both halves. A glob-free
+  deny/ask pattern is also read as a namespace prefix at the `__` boundary, so
+  `mcp__reports` and `mcp__reports__v2` each cover every tool of the
+  `reports__v2` server, as documented.
+- fix(permissions): the bare `mcp__reports` and `mcp__reports__v2` no longer
+  auto-approve the `reports__v2` server's tools. The documented asymmetry is
+  that neither is an allow rule for that server (only the whole-name
+  `mcp__reports__v2__*` is), while both are deny and ask rules for it. Telling
+  the non-match from a match needs to know which server really provides the
+  tool, so the MCP server-level allow form now consults the resolved server;
+  with nothing resolved it reads the name exactly as before.
+
+#### A `PermissionRequest` hook's `updatedPermissions`
+
+- fix(hooks): a `PermissionRequest` hook's `updatedPermissions` entries are now
+  applied, so an `allow` can pre-approve the following call instead of the hook
+  being re-consulted for every one. `addRules` adds in-memory session rules,
+  `setMode` switches the live permission mode, and `addDirectories` extends the
+  session's working directories.
+- fix(hooks): `updatedPermissions` is honoured for `behavior: "allow"` only --
+  entries riding with a `deny`, with an unrecognised behavior, or on any other
+  event's `decision` object are dropped, as are entries attached to an `allow`
+  whose `updatedInput` a gate refuses.
+- fix(hooks): a hook's `setMode` to `bypassPermissions` still answers to
+  `--restricted` and `permissions.disableBypassPermissionsMode`, where the
+  documented outcome is a no-op; an unrecognised `type`, `behavior`, `mode` or
+  `destination` is skipped rather than widened, and `addDirectories` refuses a
+  path that does not exist or that a write deny rule already covers.
+- fix(permissions): an in-memory session rule (a hook's `addRules` with
+  `destination: "session"`) is never written to `permissions/rules.tsv` and is
+  no longer revoked by an unrelated slash command's turn ending --
+  `truncateEphemeral` now takes back turn-scoped `allowed-tools` grants only.
+- `src/agent_runtime.zig`: new pure
+  `bypassAvailableAtLaunch(yolo_mode, allow_dangerously_skip_permissions, initial_mode)`
+  predicate over the four documented launch conditions, with the contract
+  quoted in its doc comment.
+- `src/agent_runtime.zig`: new `AgentRuntime.bypass_available` field, latched
+  once in `initInternal` from the launch inputs;
+  `resolveInitialPermissionMode`'s call hoisted out of the constructor's struct
+  literal because the mode seed and the latch both read it.
+- `src/agent_runtime.zig`: `applySessionPermissionMode` now refuses a bypass
+  mode name unless `bypass_available`, before delegating to `setApprovalMode`
+  -- reported as skipped, not as an error.
+- `src/agent_runtime.zig`: corrected the doc comment that claimed
+  `setApprovalMode` 'already consults permission_rules.bypassBlock for all of
+  that'; it now states which of the three documented no-op conditions is
+  enforced where.
+- `src/agent_runtime.zig`: three new tests -- the fail-closed case on a plain
+  session (with the honoured-mode half asserted so the gate is not a freeze),
+  the honoured case on a bypass-available session, and the pure predicate over
+  all four conditions.
+- `src/agent_runtime.zig`: `SkillGuardHarness.init` now delegates to a new
+  `initWithYolo`, so only the bypass tests spell out the launch flag and no
+  existing call site changed.
+- `bench/scenarios/permissions/permission-request-hook-set-mode-bypass-is-a-no-op-without-launch-bypass/scenario.json`:
+  new scenario, the mirror of the lane's accept-edits one (same hook shape,
+  same two writes, only the mode differs).
+- `bench/reference_status.json`: new id recorded as passing on reference
+  2.1.333.
+- `bench/baseline.json`: new id ratcheted in (553 -> 554).
+- `docs/guides/hooks.md`: the `setMode` bullet now names the four launch
+  conditions instead of implying `--restricted` and
+  `disableBypassPermissionsMode` were the only no-op cases.
+
+#### Three startup precedence decisions
+
+- `DISABLE_AUTO_COMPACT` is now read. It is documented as an override *of* the
+  `autoCompactEnabled` setting -- "Set to 1 to disable automatic compaction ...
+  Overrides the autoCompactEnabled setting" -- so it beats a settings file that
+  turns the key explicitly on, not only one that turns it off. The decision is
+  resolved once (`autocompact_threshold.sessionAutoCompactEnabled`, folded into
+  the Config after the settings `env` block is applied) so the per-turn path,
+  the reported-usage trigger, the "Context low" footer and `/context` cannot
+  disagree; the absolute threshold collapses to its "do not compact" zero as
+  well. `/compact` and a model-requested compaction are unaffected.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` now outranks `--autocompact` and
+  `/autocompact`, which is the documented order: "the variable takes precedence
+  over the command, the flag, and the autoCompactWindow setting". The flag used
+  to ship its value by writing the in-process override map under the variable's
+  own name, and env reads consult that map before the real environment, so the
+  flag impersonated the variable and an operator's real window was
+  unreachable. The flag and the command now carry their own key one rung below
+  it, and `--autocompact auto` / `/autocompact auto` withdraw this run's
+  request instead of silencing a variable that is not the session's to reset.
+  The flag still wins over the `autoCompactWindow` setting.
+- `/autocompact` now reports the window actually in force rather than echoing
+  back a request that lost to the environment variable.
+- A `-p` session run as a custom agent that carries its own prompt now starts
+  without the git status snapshot, as documented: "if you run the session with
+  `-p` as a custom agent that has its own prompt, it also starts without the
+  git status snapshot". An agent's prompt travels separately from
+  `--system-prompt`, so the `includeGitInstructions` gate had not been counting
+  it as a replaced prompt. An interactive `--agent` REPL keeps its snapshot,
+  and `--append-system-prompt` remains the documented way to add instructions
+  and keep it.
+- A compaction no longer leaks the summarizer response's text, reasoning pair
+  and native tool-call JSON. `compaction.llmCompact` released only the raw
+  body, on a comment that claimed the text pointed into it; in a debug build
+  the leak printed a `SafeAllocator: leaked` block on the stderr a `-p`
+  pipeline reads.
+
+#### A valid request body, and a retry policy that respects the server
+
+- **A tool result's stray byte no longer makes an invalid request.** A tool's
+  output is arbitrary bytes, and nothing between a tool's stdout and the socket
+  guaranteed valid UTF-8. `std.json.fmt` does not serialise a `[]const u8` that
+  is not valid UTF-8 as a string -- it emits a JSON array of byte integers, so
+  `A\xe6B` went out as `[65,230,66]` and an OpenAI-shaped server answered
+  `1 validation error for ValidatorIterator / 0 / Input should be a valid
+  dictionary [type=dict_type, input_value=36, input_type=int]`: HTTP 400, turn
+  dead, the number in the message being the first byte of the tool result. One
+  `printf 'A\xe6B\n'` reproduces it; so does `cat -et` on a file with a
+  Japanese cell, because BSD meta-notation splits the multibyte sequence. New
+  `core/json_text.zig` is now the single JSON-text encoder for everything that
+  reaches a request body: always valid JSON, always valid UTF-8, surrounding
+  text carried through unchanged, and one visible U+FFFD per byte that cannot
+  be part of a valid scalar -- never a silent drop, so the model can see that
+  something was unrepresentable instead of reading a shortened file.
+  Truncations, UTF-8-encoded lone surrogates, over-long encodings and anything
+  above U+10FFFF are all covered; NUL and the other C0 controls are
+  deliberately not touched, because `\u0000` is legal JSON and a NUL-delimited
+  tool output has to survive. Every request-body writer goes through it: the
+  Anthropic-shaped blocks in `core/wire_protocol.zig` (which carried the
+  identical latent defect), the OpenAI-shaped renderer in
+  `providers/common.zig`, and all eight adapters.
+- **The second failure mode in the same place:**
+  `std.json.Stringify.encodeJsonStringChars`, which the hand-rolled
+  multi-block writers used, escapes the JSON specials and the C0 controls
+  correctly but passes every byte at or above 0x80 through raw -- a
+  syntactically fine JSON string whose bytes are not valid UTF-8, which
+  RFC 8259 §8.1 forbids and a strict server, a tokenizer or a chat template
+  rejects just as hard. Same fix, same place.
+- **A `tool_result` event no longer disappears from the stream-json stream.**
+  `sdk/output.zig`'s `writeJsonString` -- the one chokepoint for all 98
+  stream-json string emissions -- had the same gap, so one stray byte in a tool
+  result produced a line that is not valid UTF-8 and therefore not valid JSON.
+  `sdk/stdout_guard.zig` did its job and diverted it, and the run then reported
+  "1 line(s) were not valid NDJSON ... the stream is incomplete. This is a
+  zcode bug", exited 1, and the host lost the whole event although the tool had
+  succeeded. `core/streaming_chunks.zig` had the `std.json.fmt` variant of the
+  same bug, which matters because a provider's SSE frame can split a multibyte
+  sequence across two `text_delta`s.
+- **A 4xx that cannot succeed on replay is no longer replayed.** On the HTTP
+  400 above, zcode retried twice with a byte-identical body -- three identical
+  92 KiB POSTs -- and then died of the same 400 it started with, with the
+  server's explanation in the response body the whole time.
+  `error.HttpStatusCode` sat in `agent_history.isRetriableProviderError` beside
+  the genuinely transient classes, but it is reached only for a 4xx that is
+  nothing else: every transient 4xx already has its own class ahead of the
+  fallthrough (408, 409, 429), a 5xx is `HttpTransport`, and the two
+  recoverable 400s are peeled off and handled by *changing* the request -- a
+  prompt-too-long drives reactive compaction, a `max_tokens` overflow lowers
+  the output cap. So what was left behind that entry was exactly the class that
+  must be surfaced, and it now is, on the first response.
+- **The server's own error message now reaches the user on a vLLM-shaped 400.**
+  `apiErrorDetail` learnt the top-level `{"message": ...}` / `{"detail": ...}`
+  envelope an OpenAI-compatible server sends; it used to recognise only
+  `{"error": {"message": ...}}` and fall through to dumping the raw body,
+  leaving the one sentence that mattered buried in JSON punctuation.
+- **`retry-after` is now honoured by every provider, not just Anthropic.** The
+  seven OpenAI-shaped adapters ignored `retry-after` and
+  `anthropic-ratelimit-unified-reset` entirely, so a 429 that said "come back
+  in 4 seconds" was retried after 100ms; `local`/`ollama` was on a different
+  base schedule again (1s/2s/4s). `x-should-retry` was likewise consulted only
+  by Anthropic's loop. One shared `common.adapterRetryDelayMs` now computes
+  every adapter's wait: a wait the server asked for wins and is obeyed to the
+  millisecond, otherwise the jittered exponential schedule applies, and either
+  way it is clamped so a hostile `retry-after: 86400` cannot park the turn for
+  a day.
+- **The turn-level retry loop now jitters its backoff.** It waited
+  `attempt * 300` ms exactly, so every client that failed on the same provider
+  hiccup came back on the same millisecond -- the retry storm the backoff
+  exists to prevent. It now spreads the computed wait by up to +25%, the same
+  policy the adapter layer already used, and only ever upward, so the computed
+  schedule stays the floor. A wait the server asked for is never padded: that
+  is an instruction, not a guess.
+- fix(sdk): a tool_use block's `input` is now emitted through
+  `core/json_text.writeRawJsonUtf8` instead of being spliced raw, so a tool
+  call whose arguments carry an invalid UTF-8 byte (a provider SSE frame that
+  split a multibyte sequence across two `input_json_delta`s, or a path a
+  previous tool mangled) can no longer produce a stream-json line that
+  `sdk/stdout_guard.zig` diverts and the run fails on. The substitution stays
+  inside the string literal, so `input` remains a JSON object and a valid
+  multibyte argument is unchanged.
+- fix(providers): the inbound error-response header stash is now per transport
+  attempt, not per top-level call. An attempt that got no HTTP response at all
+  (connection refused, connection timed out, curl failed to spawn) was being
+  judged by the previous attempt's headers: a stale `x-should-retry: false`
+  aborted the retry loop on a genuinely retriable transport fault, and a stale
+  `retry-after: 60` replaced that attempt's 100-200ms backoff with the
+  one-minute ceiling. `beginAttempt` clears the headers alongside the
+  per-attempt status, which fixes all eight adapters' `send` loops and the
+  turn-level loop in `agent_history.callWithAdapter` at once.
+
+#### Input-token weight across turns
+
+- Fixed: a tool result now reaches the model once per request instead of twice.
+  `[WORKING_CONTEXT]`'s recent-tool-outcomes list re-rendered each recent tool
+  call's full output as text beside the native tool-result block carrying the
+  same bytes, and re-sent it on every later round of the turn. The list now
+  keeps each call's tool name, arguments, approval state and risk tier and
+  points at the result block for the output, except after a compaction or a
+  Stop-hook continuation, where it is the only copy left and is rendered in
+  full. Measured over three live tasks: 60% fewer bytes in that block.
+- Fixed: the `[shell_result]` line that ends every shell result no longer
+  spells out seven flags at their default value, which were 176 of its 331
+  bytes. The verdict every reader needs -- sandbox profile and status, exit
+  code, termination and the return-code interpretation -- is unchanged, and any
+  field that is not at its default is still written, including the output cap,
+  which now appears beside the truncation it explains rather than on every
+  result. 69% fewer envelope bytes.
+- Fixed: a `--print` run no longer advertises `AskUserQuestion`, which nobody
+  can answer there, and no longer carries the prompt text that told the model
+  to call it -- text that contradicted the same request's own note that the
+  user cannot answer questions mid-task. The guidance around it is kept in
+  every case, with the headless route being to state the blocker, or the
+  assumption, instead of asking. An interactive session is unchanged. 1.9 KB
+  less per round.
+- `src/agent_runtime.zig`: added
+  `AgentRuntime.wireForWorkingContext(conv, restart_pending)` -- returns null
+  when a wire restart is pending, so `[WORKING_CONTEXT]` never elides a tool
+  output against a conversation that is about to be reset.
+- `src/agent_runtime.zig:3773`: the `buildWorkingContext` call now passes
+  `.wire = wireForWorkingContext(&wire_conv, wire_restart_pending)` instead of
+  `.wire = &wire_conv`.
+- `src/agent_runtime.zig:3937`: comment at the `wire_conv.reset()` site now
+  records that the render above already subtracted the same flag.
+- `src/agent_runtime.zig`: new regression test "bench-r16: a pending wire
+  restart stops the elision before the reset runs" -- models the runtime order
+  (conversation intact, restart pending) and also asserts the elision still
+  fires when no restart is pending.
+- `src/agent_runtime.zig`: corrected the misleading comment on "bench-r16: an
+  outcome the request does NOT carry keeps its full output", which resets
+  before asking and so does not model the compaction/Stop-hook ordering it
+  claimed to cover.
+
+#### The interactive tier grows to 66 scenarios
+
+- bench/tui: the interactive parity tier grows from 25 to 66 scenarios,
+  covering the rest of the documented interactive surface: the readline editing
+  keys and the cursor (Ctrl-A/Ctrl-E, Ctrl-K, Ctrl-U with Ctrl-Y, Ctrl-W's
+  documented delete-back-to-whitespace, arrow-key editing mid-line), a wrapped
+  320-character line, backspace over emoji and wide CJK text, Ctrl-L, Ctrl-O,
+  Ctrl-B, Ctrl-Z with SIGCONT, Esc-Esc on a non-empty prompt, command history
+  across /clear, vim editing mode (NORMAL then I, and dd), the locally answered
+  commands /context /config /status /memory /permissions /agents /resume /mcp
+  /terminal-setup, the ones that ask the model /compact /init /review, /export
+  to a named file, /add-dir followed by a read outside the working directory, a
+  custom slash command with arguments, a custom status line command, a custom
+  output style, a SessionStart hook's context and a PreToolUse hook's denial
+  inside a session, an MCP server both listed and called, the rewind menu's
+  restore-code action, a prompt queued while a turn streams, 200x60 and 20x10
+  terminals, and SIGTERM and SIGHUP. Reference claude 2.1.333 passes all 66;
+  zcode passes 54, so the interactive parity score is 54/66 = 82%.
+- bench/tui/spec.py: expand {PLACEHOLDER} tokens in object KEYS as well as
+  values, which is what bench/scenario.py has always done. setup.files is keyed
+  by path, so a scenario writing {COMMANDS_DIR}/x.md names the file only in the
+  key -- and used to get a directory literally called "{COMMANDS_DIR}" under
+  the work dir, with the CLI never seeing the file. Such a scenario failed
+  against both CLIs and read as a product gap.
+- bench/tui: two more adapter-answered steps, rewind_restore_code and
+  directory_trust_allow, so a scenario says "restore the code" or "yes, add
+  it" and bench/tui/clis.py spells it per CLI. An answer sequence entry may now
+  be "type:<text>" for a numbered option list or a single-key yes/no question,
+  and an empty sequence is how a CLI that asks nothing answers one. ctrl-y
+  added to ptysession.KEYS.
+- bench/tui/baseline.json is now the intersection of three consecutive full
+  runs rather than the result of any single one, so a scenario that passes only
+  sometimes cannot enter the ratchet. Four consecutive local runs on x86_64
+  macOS were identical (54/66, the same twelve failures each time).
+- bench/tui/README.md, bench/README.md and the parity-bench-tui CI job comment:
+  refreshed for the new score and the twelve zcode gaps, with the first-draft
+  mistakes that calibration caught (an unanswered dialog, an assertion on
+  behaviour the docs do not promise, a precondition that was really the
+  subject) and the documented behaviour still uncovered (Ctrl-R, every
+  Option/Alt binding, the Tab completer, Ctrl-S, a permission prompt's "don't
+  ask again" arm, image paste).
+- Twelve interactive divergences are now pinned by a failing scenario each:
+  /compact summarises nothing and frees no context; /memory and /permissions
+  answer about something else entirely; /rewind keeps no file checkpoints, so a
+  model edit cannot be restored; Up-arrow recall does not cross /clear; an
+  Esc-Esc-cleared draft does not come back; Ctrl-K and Ctrl-Y do nothing,
+  Ctrl-A is dropped and Ctrl-E opens the transcript; backspace over a
+  three-byte CJK character removes one byte and leaves broken UTF-8; and the
+  `editorMode: vim` setting is ignored.
+- bench/tui/scenarios/ctrl-b-backgrounds-a-running-bash-command.json -- split
+  start/done markers, a real third prompt submitted while the command runs,
+  request_marker + request_count min 3, expect_no_file ordering checks.
+- bench/tui/scenarios/ctrl-o-toggles-the-transcript-and-returns.json -- a
+  41-line fixture read by Bash whose last-line marker the command text never
+  names; absent on the compact screen, present after Ctrl-O, gone after the
+  second press.
+- bench/tui/scenarios/ctrl-z-suspends-and-sigcont-restores-the-session.json --
+  expect_termios at three points (raw while live, echo/canonical/signals
+  restored while suspended, raw again after SIGCONT); notes record why state T
+  is unobservable here.
+- bench/tui/scenarios/slash-resume-picker-is-local-and-dismissible.json --
+  dismiss, reopen, pick the row, then assert the next request's message history
+  carries the earlier session's planted prompt.
+- bench/tui/scenarios/slash-{config,status,terminal-setup,agents,context}-is-answered-locally.json
+  -- declared scored:false with an unscored_reason; the notes that claimed they
+  check recognition are corrected and each records the discriminator that was
+  looked for.
+- bench/tui/spec.py -- expect_file / expect_no_file / expect_termios step ops;
+  scored + unscored_reason fields, with validate() rejecting either without the
+  other.
+- bench/tui/runner.py -- the three new step ops; parity_score excludes unscored
+  scenarios and reports them; the runner prints the unscored ids and --list
+  marks them.
+- bench/tui/selftest.py -- a case asserting every step op is both driven by the
+  runner and documented in the README (and that spec.ASSERT_TYPES and
+  checks.CHECKS agree both ways), and a case for the scored/unscored_reason
+  rule.
+- bench/tui/baseline.json -- ctrl-b, ctrl-o and ctrl-z removed: with a real
+  oracle each now fails on zcode (reason in the commit message).
+- bench/tui/reference_status.json -- regenerated from a full reference run
+  (66/66 at claude 2.1.333).
+- bench/tui/README.md -- scoring restated as 46/61 = 75% of scored scenarios
+  (51/66 overall), the three new zcode findings added to the divergence table,
+  the scored/unscored contract, the new step ops, the orphaned-process-group
+  limitation, and a new 'break the thing under test' step when adding a
+  scenario.
+- .github/workflows/ci.yml -- bench/tui/selftest.py is now a gate of its own in
+  the parity-bench-tui job.
+
 ### Parity benchmark, round 15 (0.12.94)
 
 Round 15 of the parity loop, six lanes. The scripted suite gains one scenario

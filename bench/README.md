@@ -64,9 +64,10 @@ and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
 deterministic against the same scripted mock, with its own
 `reference_status.json` and `baseline.json` ratchet and its own
 **non-blocking** CI job. 66 scenarios; the reference passes all 66 and zcode
-passes 54. See `bench/tui/README.md` for the twelve gaps and for why a screen
-model, a behavioural readiness barrier and a process-group kill are all
-load-bearing.
+passes 51, which is 46 of the 61 that are scored (five discriminate nothing
+and declare `scored: false`). See `bench/tui/README.md` for the gaps and for
+why a screen model, a behavioural readiness barrier and a process-group kill
+are all load-bearing.
 
 ---
 
@@ -114,8 +115,9 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 541 / 541 = 100%** (zcode 0.12.94, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **54 / 66 = 82%** separately.
+**Current score: 567 / 567 = 100%** (zcode 0.12.95, reference `claude` 2.1.333).
+The interactive tier (`bench/tui/`) scores **46 / 61 = 75%** of its scored
+scenarios separately (51 of its 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -504,6 +506,49 @@ every mid-turn `.system` directive -- the empty-response retry nudge among them
 byte-identical body (five 68406-byte requests, four wasted round trips), and the
 same lane stopped a turn the loop gives up on from reporting `success` and exit
 0. See the 0.12.94 section of `CHANGELOG.md`.
+
+A fifteenth completeness pass then added 24 more scenarios, taking the suite to
+565 and the score to 550/565. Round 16 closed all 15 across five code lanes and
+added two scenarios of its own
+(`skills-commands-agents/agent-skills-field-does-not-preload-a-skill-hidden-from-the-model`,
+which pins that an agent file's `skills:` preload is not a way around
+`skillOverrides: off`, and
+`permissions/permission-request-hook-set-mode-bypass-is-a-no-op-without-launch-bypass`,
+the mirror of the applied `setMode` case). The suite is now 567 and the score
+**567/567 = 100%**; the ratchet went from 555 to 567 ids and nothing was
+removed. The 15 findings clustered in five places: an agent definition's
+frontmatter never reached the subagent it describes (`omitClaudeMd`,
+`skills:`, `experimental.cacheTtl`, and a `disallowedTools` entry written with
+a specifier -- which also exposed an agent declaring only `disallowedTools`
+never having its advertised tool set filtered at all), and a `--add-dir`
+directory was not a discovery root for `.claude/skills` or `.claude/agents`;
+the canonical MCP tool name `mcp__<server>__<tool>` is built by a one-way
+transform and dispatch tried to invert it by splitting at the first `__`, so
+every call to a server named `reports__v2` or `my.server` failed
+`ServerNotFound` and its `inputSchema` and `requiresUserInteraction` opt-in
+were lost with it; a `PermissionRequest` hook's `updatedPermissions` existed in
+the tree only as a word in a comment, with no parser, carrier or applier; and
+`DISABLE_AUTO_COMPACT` had no reader, `--autocompact` outranked
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` by shipping its value under the variable's
+own name, and a `-p` session run as a custom agent with its own prompt still
+carried the git status snapshot. Two lanes carried no scripted scenario. One
+was driven by the live tier against a real local model and found that a tool
+result's stray byte made an *invalid request body* -- `std.json.fmt` serialises
+a non-UTF-8 `[]const u8` as a JSON array of byte integers -- which the retry
+loop then replayed twice byte-identically because `error.HttpStatusCode` sat
+among the transient classes; the same gap in `sdk/output.zig` was losing whole
+`tool_result` events from the stream-json stream. The other cut fixed
+per-request weight: a tool result was reaching the model twice per request
+(once as a native result block and again rendered as text inside
+`[WORKING_CONTEXT]`, re-sent every round), the `[shell_result]` envelope spelt
+out seven flags at their default value, and a `--print` run advertised
+`AskUserQuestion` nobody there can answer. The interactive tier grew from 25 to
+66 scenarios in a seventh lane and got sharper rather than kinder: five
+slash-command scenarios that discriminated nothing left the denominator as
+`scored: false`, and three keystroke scenarios gained the oracle they had been
+missing and now fail, so the tier reports 46/61 = 75% of its scored scenarios
+(51/66 overall) for a binary that the previous round scored 54/66. See the
+0.12.95 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
