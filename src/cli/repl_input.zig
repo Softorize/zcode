@@ -33,6 +33,15 @@ pub const TerminalRawMode = struct {
         raw.attrs.lflag.ECHOCTL = false;
         raw.attrs.lflag.ECHOKE = false;
         raw.attrs.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
+        // IEXTEN is what makes the line discipline act on the "extended"
+        // control characters, and two of them are chords the documented
+        // keyboard table binds: VDISCARD is Ctrl+O ("toggle transcript
+        // viewer") and VLNEXT is Ctrl+V ("paste image from clipboard"). With
+        // IEXTEN left on, the terminal driver CONSUMES those bytes -- Ctrl+O
+        // never reached the input loop at all, which is why it looked like
+        // the key was simply unbound no matter what the chord table said.
+        // `cfmakeraw` clears it for exactly this reason.
+        raw.attrs.lflag.IEXTEN = false;
         raw.attrs.iflag.IXON = false;
         raw.attrs.iflag.ICRNL = false;
         raw.attrs.cc[@backingInt(std.posix.V.MIN)] = 1;

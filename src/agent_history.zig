@@ -411,6 +411,33 @@ pub fn forceCompaction(
     freeSnapshot(allocator, snapshot.*);
     snapshot.* = new_snapshot;
 
+    // "/compact [instructions] -- Free up context by summarizing the
+    // conversation so far" (code.claude.com/docs/en/commands). The summary
+    // REPLACES the conversation; it does not sit beside it.
+    //
+    // This step was missing, and its absence made the whole operation a
+    // no-op on the wire: the snapshot was swapped and a boundary marker was
+    // appended while `history` was left exactly as it was, so the next
+    // request carried the summary AND every turn the summary had just
+    // replaced. Nothing was freed, and a prompt the user had explicitly
+    // compacted away was still on the wire. The surrounding code already
+    // assumed otherwise -- `forceKeepWindowCompaction` right below says
+    // "the in-memory history is replaced with the kept verbatim window",
+    // and `restorePostCompactFiles` exists because "a compaction collapses
+    // the conversation to a summary, so the model loses the actual content
+    // of files it recently read", which can only be true if it does.
+    //
+    // The summary itself survives in `snapshot.handoff_summary` (set by
+    // `maybeCompact` to the same text as `conversation_summary`), which
+    // every request renders into its WORKING_CONTEXT -- so the conversation
+    // after a compaction is the summary, which is the whole contract.
+    //
+    // In-memory only. The on-disk transcript stays append-only and keeps
+    // every turn: it is the record a `--resume` replays, and the boundary
+    // marker appended just below is what tells the loader where the
+    // compaction fell.
+    history.truncateFrom(0);
+
     // Phase 8 (compaction-14): append a structured compact-boundary marker
     // instead of the bare "Conversation compacted by control action." note. The
     // serialized line is human-readable, prefixed with `compact_boundary`, and
@@ -4996,6 +5023,65 @@ test "forceCompaction appends a structured compact_boundary turn that resume can
         try testing.expectEqualStrings("ToolSearch", boundary.discovered_tools[0]);
     }
     try testing.expect(found);
+}
+
+// Bench tui `slash-compact-replaces-the-history-with-a-summary`. "/compact
+// [instructions] -- Free up context by summarizing the conversation so far":
+// the summary REPLACES the conversation. `forceCompaction` used to swap the
+// snapshot and append a boundary marker while leaving `history` untouched, so
+// the next request carried the summary AND every turn it summarised --
+// nothing was freed and a prompt the user had compacted away was still on the
+// wire. The on-disk transcript is the record a `--resume` replays, so it has
+// to keep every turn either way.
+test "forceCompaction replaces the in-memory conversation and keeps the transcript on disk" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-frees-context";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    try history.append(session_id, .user, "Keep BENCHTUI-COMPACTED-AWAY-73 in mind.");
+    try history.append(session_id, .assistant, "noted");
+    try history.append(session_id, .user, "and this second prompt too");
+    try testing.expectEqual(@as(usize, 3), history.len());
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
+
+    // The in-memory conversation is now the boundary marker and nothing else:
+    // the turns it summarised are gone.
+    try testing.expectEqual(@as(usize, 1), history.len());
+    try testing.expect(std.mem.startsWith(u8, history.at(0).content, compaction.COMPACT_BOUNDARY_PREFIX));
+    for (history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") == null);
+        try testing.expect(std.mem.indexOf(u8, turn.content, "second prompt") == null);
+    }
+
+    // The summary is what the conversation became, and every request renders
+    // it from the snapshot.
+    try testing.expect(snapshot.handoff_summary.len > 0);
+
+    // Disk is append-only: the full transcript plus the marker survives, so a
+    // resume still has the real conversation to replay.
+    var loaded = try store.load(session_id);
+    defer loaded.deinit(alloc);
+    var saw_original = false;
+    for (loaded.history) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") != null) saw_original = true;
+    }
+    try testing.expect(saw_original);
 }
 
 test "History.append mints distinct non-empty uuids and truncateFrom frees them" {

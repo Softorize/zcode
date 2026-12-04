@@ -2429,6 +2429,10 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/clear") or std.mem.eql(u8, command, "/reset") or std.mem.eql(u8, command, "/new")) {
+        // The Ctrl+O detail store describes the conversation that is going
+        // away, so it goes with it rather than staying one keypress from
+        // the screen.
+        @import("cli/repl_tool_detail.zig").clear();
         return @as(?[]u8, try handleClearConversation(allocator, runtime));
     }
 

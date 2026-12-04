@@ -5,6 +5,7 @@ const clock = @import("../core/clock.zig");
 const http_common = @import("../providers/common.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const spinner_glyph = @import("../core/spinner_glyph.zig");
+const streaming_child = @import("../core/streaming_child.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
 const THINKING_INPUT_POLL_INTERVAL_NS: u64 = 8 * std.time.ns_per_ms;
@@ -75,6 +76,22 @@ pub const UiTranscript = struct {
                 const dropped = self.lines.orderedRemove(0);
                 allocator.free(dropped);
             }
+        }
+    }
+
+    /// Drop the last `count` lines (fewer if there are not that many).
+    ///
+    /// The counterpart to appending a block that a keypress can take back --
+    /// Ctrl+O's expanded tool detail. Counting from the TAIL rather than
+    /// restoring a saved length is deliberate: `appendLine` evicts from the
+    /// front once `max_lines` is reached, so a length captured before the
+    /// append can name a different line afterwards, while the number of
+    /// lines added at the end cannot drift.
+    pub fn truncateTail(self: *UiTranscript, allocator: std.mem.Allocator, count: usize) void {
+        var remaining = @min(count, self.lines.items.len);
+        while (remaining > 0) : (remaining -= 1) {
+            const dropped = self.lines.pop() orelse break;
+            allocator.free(dropped);
         }
     }
 
@@ -855,6 +872,23 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     var is_cancel_key = byte[0] == 0x03; // Ctrl+C (raw)
     const is_escape = byte[0] == 0x1b;
     var is_bare_escape = false;
+
+    // Ctrl+B: "Press Ctrl+B to move a regular Bash tool invocation to the
+    // background ... Claude Code can respond to new prompts while the command
+    // continues executing" (code.claude.com/docs/en/interactive-mode).
+    //
+    // It has to be handled HERE and nowhere else: while a tool call is in
+    // flight this poll is the only thing reading the keyboard, so a chord the
+    // prompt's own input loop owns is simply never seen. `requestBackground`
+    // is read by the `streaming_child.run` loop that is driving the command.
+    if (byte[0] == 0x02) {
+        streaming_child.requestBackground();
+        state.write_mutex.lock(rt.io) catch {};
+        const msg = "\r\x1b[2K\x1b[33m[moving the command to the background]\x1b[0m\n";
+        _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+        state.write_mutex.unlock(rt.io);
+        return;
+    }
 
     if (is_escape) {
         // Bare Escape only when the WHOLE follow-up budget stayed empty --
@@ -2005,6 +2039,37 @@ pub fn hexNibble(ch: u8) ?u8 {
 }
 
 const testing = std.testing;
+
+// Bench tui `ctrl-o-toggles-the-transcript-and-returns`: Ctrl+O appends the
+// expanded tool detail and a second press has to take back exactly what it
+// appended -- no more, and nothing that was there before.
+test "truncateTail drops only the lines it is asked for" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "kept one");
+    try t.appendLine(allocator, "kept two");
+    const before = t.lines.items.len;
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    try t.appendLine(allocator, "detail c");
+
+    t.truncateTail(allocator, t.lines.items.len - before);
+    try std.testing.expectEqual(before, t.lines.items.len);
+    try std.testing.expectEqualStrings("kept one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("kept two", t.lines.items[1]);
+}
+
+test "truncateTail asked for more than it has empties the transcript" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "only");
+    t.truncateTail(allocator, 99);
+    try std.testing.expectEqual(@as(usize, 0), t.lines.items.len);
+}
 
 test "deriveThinkingTopicTitle maps common progress text" {
     var out: [96]u8 = undefined;

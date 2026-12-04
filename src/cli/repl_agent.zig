@@ -4,6 +4,7 @@ const clock = @import("../core/clock.zig");
 const repl_spinner_mod = @import("repl_spinner.zig");
 const repl_edit_mod = @import("repl_edit.zig");
 const repl_markdown = @import("repl_markdown.zig");
+const repl_tool_detail = @import("repl_tool_detail.zig");
 
 const streaming_md_options = .{
     .color_enabled = true,
@@ -303,6 +304,19 @@ pub fn replEmitToolOutput(ctx: *anyopaque, tool_name: []const u8, tool_detail: [
     var block_buf: [8192]u8 = undefined;
     const block = formatToolOutputBlock(&block_buf, tool_name, tool_detail, output);
     if (block.len == 0) return;
+
+    // Keep the UNCLIPPED output so Ctrl+O can show it. The card below is
+    // clipped to a handful of lines and used to offer "... +N lines (ctrl+o
+    // to expand)" with nothing behind the offer: the transcript stores
+    // rendered lines, so everything the card dropped was gone.
+    {
+        var label_buf: [256]u8 = undefined;
+        const label = if (tool_detail.len > 0)
+            std.fmt.bufPrint(&label_buf, "{s}({s})", .{ tool_name, tool_detail }) catch tool_name
+        else
+            tool_name;
+        repl_tool_detail.record(label, output);
+    }
 
     // Dedupe consecutive identical tool blocks. A dead MCP server
     // returning the same "McpResponseTimeout" error N times in a row

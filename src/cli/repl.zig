@@ -46,6 +46,7 @@ pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
 pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
 const repl_suspend_mod = @import("repl_suspend.zig");
+const repl_tool_detail_mod = @import("repl_tool_detail.zig");
 pub const keybindings_mod = @import("keybindings.zig");
 pub const repl_footer_mod = @import("repl_footer.zig");
 const figures = @import("../core/figures.zig");
@@ -5199,6 +5200,10 @@ fn runBashInputCommand(
         .exited => "",
         .timed_out => "\n[bash-input timed out; the command and its children were terminated]\n",
         .cancelled => "\n[bash-input interrupted; the command and its children were terminated]\n",
+        // A `!cmd` run never opts into `allow_background_request`, so this
+        // outcome cannot reach here -- the arm exists so adding one later is
+        // a compile error rather than a silently empty suffix.
+        .backgrounded => "\n[bash-input moved to the background; it is still running]\n",
     };
     const stderr_copy = try std.fmt.allocPrint(allocator, "{s}{s}", .{ result.stderr, suffix });
     if (suffix.len > 0) bashInputEmitChunk(null, .stderr, suffix);
@@ -6936,6 +6941,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     defer prompt_undo.deinit(allocator);
     var kill_ring: KillRing = .{};
     defer kill_ring.deinit(allocator);
+    // How many transcript lines the last Ctrl+O expansion appended, so a
+    // second press can take exactly those back.
+    var expanded_detail_lines: usize = 0;
     var vim_state = VimState.init(allocator);
     defer vim_state.deinit();
     var stashed_prompt: ?StashedPrompt = null;
@@ -8519,12 +8527,49 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         continue;
                     },
                     .toggle_transcript => {
-                        options.show_transcript = !options.show_transcript;
-                        setHint(
-                            &input_hint_buf,
-                            &input_hint_len,
-                            if (options.show_transcript) "transcript restored" else "transcript hidden (Ctrl+O to expand)",
-                        );
+                        // "Ctrl+O | Toggle transcript viewer | Shows
+                        // detailed tool usage and execution." It used to
+                        // flip `show_transcript`, which HIDES the
+                        // transcript -- the opposite of the documented
+                        // meaning, and it left the card's own "... +42 lines
+                        // (ctrl+o to expand)" offer with nothing behind it.
+                        //
+                        // Ctrl+O is "show me more", in two steps: a hidden
+                        // transcript comes back first (that is what the hint
+                        // on the hidden state promises), and once it is
+                        // visible the key expands the untruncated tool
+                        // output under it and takes it away again.
+                        if (!options.show_transcript) {
+                            options.show_transcript = true;
+                            setHint(&input_hint_buf, &input_hint_len, "transcript restored");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        if (expanded_detail_lines > 0) {
+                            transcript.truncateTail(allocator, expanded_detail_lines);
+                            expanded_detail_lines = 0;
+                            scroll_offset = 0;
+                            setHint(&input_hint_buf, &input_hint_len, "tool detail hidden (Ctrl+O to expand)");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        const details = repl_tool_detail_mod.items();
+                        if (details.len == 0) {
+                            setHint(&input_hint_buf, &input_hint_len, "no tool output to expand yet");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        const before = transcript.lines.items.len;
+                        for (details) |entry| {
+                            var head_buf: [320]u8 = undefined;
+                            const head = std.fmt.bufPrint(&head_buf, "detail: {s}", .{entry.label}) catch "detail:";
+                            transcript.appendLine(allocator, head) catch {};
+                            transcript.appendText(allocator, entry.text) catch {};
+                        }
+                        const after = transcript.lines.items.len;
+                        expanded_detail_lines = if (after > before) after - before else 0;
+                        scroll_offset = 0;
+                        setHint(&input_hint_buf, &input_hint_len, "tool detail shown (Ctrl+O to collapse)");
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                         continue;
                     },
@@ -9142,6 +9187,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         if (use_fullscreen) {
             setHint(&runtime_hint_buf, &runtime_hint_len, "running: processing turn");
             scroll_offset = 0;
+            // Any Ctrl+O expansion is no longer the tail of the transcript
+            // once a new turn starts writing to it, so the count that would
+            // take it back is stale. Collapsing is then the user's to redo.
+            expanded_detail_lines = 0;
             // First-input handoff: the welcome banner (cheat-sheet,
             // safety row, starter tip) takes ~25 rows. After the
             // user has committed to a prompt we drop it so the
