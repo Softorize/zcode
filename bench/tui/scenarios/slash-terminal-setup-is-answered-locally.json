@@ -2,7 +2,9 @@
   "id": "slash-terminal-setup-is-answered-locally",
   "title": "/terminal-setup is handled locally and leaves the session usable",
   "doc_url": "https://code.claude.com/docs/en/terminal-config",
-  "notes": "/terminal-setup installs a terminal keybinding, which is documented but whose effect lands in editor or terminal configuration this isolated run does not have. So the scenario asserts only what is observable from outside and what actually breaks: the command is recognised and answered locally, nothing is sent to the model as a prompt, and the session is back at a working input prompt afterwards. It says nothing about what the command reports, because in a throwaway HOME both outcomes -- installed, or nothing to do here -- are correct.",
+  "notes": "/terminal-setup installs a terminal keybinding, which is documented but whose effect lands in editor or terminal configuration this isolated run does not have, so in a throwaway HOME both outcomes -- installed, or nothing to do here -- are correct and neither is assertable. UNSCORED: the assertions below are exactly what an UNRECOGNISED slash command already produces on both CLIs (no request, the typed line echoed, the session still running -- see slash-commands-are-answered-locally-known-and-unknown), so they cannot tell an implemented /terminal-setup from one the CLI has never heard of; with '/terminal-setup' replaced by '/benchtui-not-a-command-77' this scenario passed unchanged on the reference. An earlier version of this note claimed it checked that 'the command is recognised and answered locally'. It checks only the second half. What is still worth running: a CLI that does not recognise the command forwards the line to the model as a prompt, and the session has to be back at a working input prompt afterwards.",
+  "scored": false,
+  "unscored_reason": "The assertions match what an unrecognised slash command produces, and the command's documented effect lands in terminal configuration this isolated run does not have, so there is nothing observable to discriminate on.",
 
   "timeout_sec": 180,
 

@@ -37,6 +37,7 @@ for path in (HERE, BENCH_DIR):
 
 import asserts as scripted_checks  # noqa: E402  the scripted tier's vocabulary
 import checks  # noqa: E402
+import spec  # noqa: E402  the scenario schema these checks are reached through
 
 
 def outcome(capture, screen="", output=""):
@@ -189,6 +190,62 @@ def case_every_check_is_registered():
               "the assertion is implemented but undocumented")
 
 
+def case_every_step_op_is_driven_and_documented():
+    """A step op in ``spec.STEP_OPS`` that ``drive`` does not handle is a
+    scenario the validator accepts and the runner rejects at run time, and one
+    the README does not list is a check the next author will not know exists.
+
+    Read out of the source text rather than by importing the runner, which
+    would pull in the adapters and the mock: this file is meant to run with no
+    CLI, no pty and no network.
+    """
+    with open(os.path.join(HERE, "runner.py")) as handle:
+        runner_src = handle.read()
+    with open(os.path.join(HERE, "README.md")) as handle:
+        readme = handle.read()
+    for op in sorted(spec.STEP_OPS):
+        check("drive() handles step op %r" % op,
+              'op == "%s"' % op in runner_src or op in ("ready", "type", "submit"),
+              "spec.STEP_OPS accepts it but the runner has no branch for it")
+        check("README.md documents step op %r" % op, "`%s`" % op in readme,
+              "the step op is implemented but undocumented")
+    for name in sorted(spec.ASSERT_TYPES):
+        check("checks.CHECKS implements assertion %r" % name,
+              name in checks.CHECKS,
+              "spec.ASSERT_TYPES accepts it but there is no check for it")
+    for name in sorted(checks.CHECKS):
+        check("spec.ASSERT_TYPES accepts assertion %r" % name,
+              name in spec.ASSERT_TYPES,
+              "the check exists but no scenario may name it")
+
+
+def case_unscored_needs_a_reason():
+    """``scored: false`` keeps a scenario out of the parity denominator, so it
+    may never be set silently: a scenario whose assertions discriminate
+    nothing has to say what they cannot tell apart.
+
+    Regression: six slash-command scenarios were admitted to the score while
+    asserting only what an *unrecognised* command already produces.
+    """
+    base = {"id": "x", "title": "t", "doc_url": "https://example.invalid/d",
+            "steps": [{"op": "ready"}], "assertions": [{"type": "process_running"}]}
+    for raw, ok, label in (
+        (dict(base), True, "a plain scenario"),
+        (dict(base, scored=False, unscored_reason="nothing to discriminate on"),
+         True, "scored:false with a reason"),
+        (dict(base, scored=False), False, "scored:false with no reason"),
+        (dict(base, unscored_reason="stray"), False, "a reason without scored:false"),
+    ):
+        try:
+            spec.validate(raw, "/tmp/x.json")
+            raised = False
+        except spec.SpecError:
+            raised = True
+        check("spec.validate accepts %s" % label if ok
+              else "spec.validate rejects %s" % label,
+              raised is not ok, "validate %s" % ("raised" if raised else "passed"))
+
+
 CASES = (
     case_any_means_every_record,
     case_any_agrees_with_the_scripted_tier,
@@ -197,6 +254,8 @@ CASES = (
     case_no_marker_reads_an_unknown_path_body,
     case_marker_finds_an_unknown_path_body,
     case_every_check_is_registered,
+    case_every_step_op_is_driven_and_documented,
+    case_unscored_needs_a_reason,
 )
 
 

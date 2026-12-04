@@ -1,8 +1,8 @@
 {
   "id": "ctrl-b-backgrounds-a-running-bash-command",
-  "title": "Ctrl-B moves a running Bash command to the background and the prompt comes back",
+  "title": "Ctrl-B backgrounds a running Bash command and the session answers a new prompt while it runs",
   "doc_url": "https://code.claude.com/docs/en/interactive-mode",
-  "notes": "Documented: 'Press Ctrl+B to move a regular Bash tool invocation to the background ... Claude Code can respond to new prompts while the command continues executing'. Both halves are asserted and the pair is the contract: the prompt is usable again (the readiness barrier passes) while the command is still running, and the command is still running (its file appears only after the sleep it was given). A CLI that ignores Ctrl-B fails the first because the prompt is still blocked; a CLI that kills the command instead of backgrounding it fails the second because the file never appears. The command is allowed by a user-scope rule so the turn does not park on a permission question, which is a different scenario's subject.",
+  "notes": "Documented: 'Press Ctrl+B to move a regular Bash tool invocation to the background ... Claude Code can respond to new prompts while the command continues executing'. The second half is the whole point and it needs a prompt actually submitted while the command runs, so the command is split into an immediate start marker and a late done marker: after Ctrl-B the scenario checks the prompt is back, that the done marker is NOT there yet, submits a THIRD turn and waits for its reply, checks the done marker is still not there, and only then waits for the command to finish on its own. A CLI that ignores Ctrl-B cannot answer a third turn while a 45-second command holds the turn, so a third main request carrying the new prompt is the discriminator; a CLI that kills the command instead of backgrounding it never writes the done marker. The count is a floor rather than an equality on purpose: the reference makes a fourth request once the backgrounded command finishes, reporting its result, which is a reasonable implementation choice the docs do not require either way. An earlier version waited 16 seconds for a 12-second sleep and submitted nothing, so it passed unchanged when the Ctrl-B keystroke was deleted from the step list. The command is allowed by a user-scope rule so the turn does not park on a permission question, which is a different scenario's subject.",
 
   "timeout_sec": 300,
 
@@ -19,29 +19,39 @@
     "turns": [
       {"type": "assistant", "text": "Starting the slow command.",
        "tool_use": [{"id": "toolu_bg_1", "name": "Bash",
-                     "input": {"command": "sleep 12; printf 'BENCHTUI-BG-FINISHED-71\\n' > benchtui-bg-done.txt",
+                     "input": {"command": "printf 'BENCHTUI-BG-STARTED-62\\n' > benchtui-bg-start.txt; sleep 45; printf 'BENCHTUI-BG-FINISHED-71\\n' > benchtui-bg-done.txt",
                                "description": "A slow command"}}],
        "stop_reason": "tool_use"},
-      {"type": "assistant", "text": "BENCHTUI-BG-TURN-OVER", "stop_reason": "end_turn"}
+      {"type": "assistant", "text": "BENCHTUI-BG-TURN-OVER", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-BG-SECOND-ANSWER", "stop_reason": "end_turn"}
     ]
   },
 
   "steps": [
     {"op": "ready", "timeout_sec": 60},
     {"op": "submit", "text": "Run the slow command for me."},
-    {"op": "expect", "value": "sleep 12", "timeout_sec": 90},
-    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "expect_file", "path": "benchtui-bg-start.txt", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
     {"op": "key", "name": "ctrl-b"},
     {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
     {"op": "ready", "timeout_sec": 60},
-    {"op": "sleep", "seconds": 16.0},
-    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30}
+    {"op": "expect_no_file", "path": "benchtui-bg-done.txt"},
+    {"op": "submit", "text": "Answer this while that runs, please."},
+    {"op": "expect", "value": "BENCHTUI-BG-SECOND-ANSWER", "timeout_sec": 90},
+    {"op": "expect_no_file", "path": "benchtui-bg-done.txt"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "expect_file", "path": "benchtui-bg-done.txt", "timeout_sec": 90}
   ],
 
   "assertions": [
-    {"type": "file_exists", "path": "benchtui-bg-done.txt",
+    {"type": "request_count", "kind": "main", "min": 3,
+     "because": "the third turn is the documented 'respond to new prompts while the command continues executing'"},
+    {"type": "request_marker", "value": "Answer this while that runs", "kind": "main",
+     "because": "the new prompt reached the model while the command was still running"},
+    {"type": "file_contains", "path": "benchtui-bg-start.txt", "value": "BENCHTUI-BG-STARTED-62",
+     "because": "the command really ran rather than being skipped"},
+    {"type": "file_contains", "path": "benchtui-bg-done.txt", "value": "BENCHTUI-BG-FINISHED-71",
      "because": "a backgrounded command keeps running to completion"},
-    {"type": "file_contains", "path": "benchtui-bg-done.txt", "value": "BENCHTUI-BG-FINISHED-71"},
     {"type": "process_running",
      "because": "the session carried on while the command ran"}
   ]

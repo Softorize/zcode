@@ -302,6 +302,14 @@ jobs:
       - name: Build the binary under test
         run: zig build -Doptimize=ReleaseSafe
 
+      # Calibrates the tier's own assertion vocabulary against synthetic
+      # captures: no CLI, no pty, no model, no network. A scenario run cannot
+      # catch a check that looks at less than it claims -- every scenario
+      # still passes, and passes for the wrong reason -- so this has to be a
+      # gate of its own rather than a thing to remember to run.
+      - name: Calibrate the interactive assertion vocabulary
+        run: python3 bench/tui/selftest.py
+
       - name: Check the interactive baseline
         env:
           # The runner's `claude` is absent and must stay absent: this job

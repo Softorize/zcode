@@ -217,6 +217,7 @@ See the `spec.py` module docstring for the full field list.
   "title": "...",
   "doc_url": "https://code.claude.com/docs/en/interactive-mode",
   "notes": "free text for the next human",
+  "scored": true,
   "timeout_sec": 150,
   "term": {"cols": 100, "rows": 30, "type": "xterm-256color"},
   "setup": {"git_init": true, "files": {"seed.txt": "hi\n"}},
@@ -226,6 +227,9 @@ See the `spec.py` module docstring for the full field list.
   "assertions": [{"type": "process_exited"}, {"type": "terminal_restored"}]
 }
 ```
+
+`scored` defaults to true and may only be set to false together with an
+`unscored_reason` — see "Scoring" below.
 
 `setup` takes everything the scripted tier's does (`git_init`, `files`,
 `settings`, `user_settings`, `instructions`, `hooks`, `mcp_servers`,
@@ -256,6 +260,8 @@ looked like a product gap.
 | `paste` | one bracketed-paste block — how a terminal really delivers a paste |
 | `expect` | wait until the rendered text shows a string; **fails** if it never does |
 | `expect_absent` / `expect_gone` | assert a string is not there now / wait for it to go |
+| `expect_file` / `expect_no_file` | wait until a path exists / assert it does **not** exist yet |
+| `expect_termios` | wait until the pty's line discipline matches (`echo`, `icanon`, `isig`, `opost`, `icrnl`) |
 | `quiet` / `sleep` | wait for the output to stop / wait unconditionally |
 | `resize` | `TIOCSWINSZ` on the pty plus `SIGWINCH` to the group |
 | `signal` | send a named signal to the process group |
@@ -276,6 +282,13 @@ sends nothing.
 
 A failing `expect` or `await_exit` is a scenario *failure*, with the expected
 string and the screen tail in the report — not a harness error.
+
+Three of those ops exist because an assertion that only runs at the end cannot
+express *when* something was true, and several contracts are about exactly
+that. `expect_no_file` is how "the backgrounded command had **not** finished
+yet when the next prompt was answered" is said; `expect_termios` is the
+`terminal_restored` oracle applied mid-run, which is the only way to see that
+a CLI handed the line discipline back **before** suspending itself.
 
 ### Assertions
 
@@ -347,10 +360,20 @@ selection with reverse video on a dumb terminal is honouring it.
      tools in a workspace with no files at all, which made an empty work dir,
      not `/add-dir`, the thing the scenario measured. Give the scenario the
      world it needs.
-2. `bench/tui/run.sh --cli zcode --id <id>` — record whatever happens. A zcode
+2. **Break the thing under test and watch the scenario fail.** Copy the
+   scenario, delete the keystroke (or swap the command for
+   `/benchtui-not-a-command-77`), and run that copy against the **reference**.
+   If it still passes, the scenario has no oracle and must not be scored: a
+   passing run proves nothing about the behaviour in its title. This is not a
+   hypothetical. `ctrl-b-…`, `ctrl-o-…` and `ctrl-z-…` were all admitted to
+   the ratchet while passing with their keystroke deleted, and six
+   slash-command scenarios while passing with an unknown command in place of
+   the one they named. Delete the copy afterwards; what belongs in the repo is
+   the sharpened scenario, plus an `unscored_reason` when no oracle exists.
+3. `bench/tui/run.sh --cli zcode --id <id>` — record whatever happens. A zcode
    failure is a product finding; leave it failing.
-3. `bench/tui/run.sh --cli reference --write-reference-status`.
-4. If zcode passes, `--write-baseline` so it cannot regress.
+4. `bench/tui/run.sh --cli reference --write-reference-status`.
+5. If zcode passes, `--write-baseline` so it cannot regress.
 
 ## Changing a check
 
@@ -366,17 +389,52 @@ fail-open shows up as a case that expected a failure and got none.
 
 ## Scoring
 
-**PARITY SCORE = zcode passes / scenarios the reference passes.** A scenario
-the reference fails is excluded from the denominator, because such a scenario is
-evidence that the *scenario* is wrong, not that zcode is.
+**PARITY SCORE = zcode passes / the SCORED scenarios the reference passes.**
+Two kinds of scenario are left out of the denominator, for opposite reasons.
 
-**Current: 54 / 66 = 82%** (zcode 0.12.94, reference `claude` 2.1.333). The
-reference passes all 66. The first 25 scenarios all pass on zcode now; the
-twelve failures are all in the 41 scenarios added in the second round, and all
-are left failing on purpose:
+A scenario the reference **fails** is excluded because it is evidence that the
+*scenario* is wrong, not that zcode is.
+
+A scenario that declares **`"scored": false`** is excluded because its
+assertions cannot tell the behaviour under test from a CLI that does not
+implement it at all. Declaring one costs an `unscored_reason`, which
+`spec.validate` requires and `selftest.py` checks; the runner prints the
+unscored ids with every zcode run and `--list` marks them. They are still run
+and still ratcheted in `baseline.json` — the checks they *do* make (the line
+was not forwarded to the model as a prompt; the overlay did not wedge the
+session) are real regressions worth catching. What they must not do is inflate
+the headline number.
+
+The six slash-command scenarios added in the second round were all of that
+shape and five of them still are. Measured, not assumed: replacing the command
+under test with `/benchtui-not-a-command-77` left `slash-config-…`,
+`slash-status-…`, `slash-terminal-setup-…`, `slash-agents-…`,
+`slash-context-…` and `slash-resume-…` all passing on the reference, because
+"no request, the line echoed, the session still running" is exactly what an
+*unrecognised* command produces (which is what
+`slash-commands-are-answered-locally-known-and-unknown` calibrates). Only
+`/resume` had a planted discriminator available, and it now uses it: the
+picker's chosen session has to carry the earlier session's own planted prompt
+into the next request. For the other five, each scenario's `notes` records
+which discriminator was looked for and why it does not exist.
+
+**Current: 46 / 61 = 75%** (zcode 0.12.94, reference `claude` 2.1.333), with
+five more scenarios passing outside the denominator because they are
+`scored: false`. The reference passes all 66; zcode passes 51 of them.
+
+The previous round reported 54 / 66 = 82% for the same binary. The number went
+down because the benchmark got sharper, not because zcode did: five
+slash-command scenarios left the denominator for discriminating nothing, and
+`ctrl-b-…`, `ctrl-o-…` and `ctrl-z-…` each gained the oracle they had been
+missing and now fail. All three had passed with the keystroke under test
+deleted from the step list — verified, which is how they were caught — so they
+were counted as passes while measuring nothing about Ctrl-B, Ctrl-O or Ctrl-Z.
 
 | scenario | observed on zcode | the reference |
 | --- | --- | --- |
+| `ctrl-b-backgrounds-a-running-bash-command` | Ctrl-B is a no-op: the session stays blocked until the 45-second command finishes in the foreground, so the prompt only comes back after the done marker is already on disk, and the prompt submitted next never reaches the model (two main requests where at least three are due) | backgrounds the command, takes a third turn while it runs, and reports its result afterwards |
+| `ctrl-o-toggles-the-transcript-and-returns` | the compact view collapses the tool output to three lines and offers `... +42 lines (ctrl+o to expand)`, but Ctrl-O expands nothing: the marker forty lines down never reaches the screen, before or after the keypress | shows the full tool output in the detailed view and collapses it again on the second press |
+| `ctrl-z-suspends-and-sigcont-restores-the-session` | Ctrl-Z never leaves raw mode: echo, canonical mode and signal generation are all still off afterwards, so a real shell would be left unusable | restores the line discipline, reports itself suspended, and takes the terminal back on SIGCONT |
 | `slash-compact-replaces-the-history-with-a-summary` | `/compact` asks the model for nothing at all — two requests where three are due — and the compacted prompt is still in the history sent afterwards, so no context was freed | summarises, and the next request carries the summary instead of the prompt |
 | `slash-memory-lists-the-project-instructions-file` | `/memory` manages a separate store (`~/.zcode/memory/*.md`) and never names `CLAUDE.md` or any instructions file | lists the instructions files across user and project scope |
 | `slash-permissions-lists-a-configured-rule` | bare `/permissions` prints its own subcommand usage; the project's `Bash(benchtuirule:*)` rule is nowhere on the screen | shows the configured rule |
@@ -389,6 +447,8 @@ are left failing on purpose:
 | `backspace-deletes-wide-and-emoji-characters-one-at-a-time` | a backspace over a three-byte CJK character removes one **byte**: the prompt that reached the model was `BENCHTUIWIDE🙂漢<U+FFFD>ENCHTUIOK` | removes one character per press |
 | `vim-mode-normal-mode-insert-goes-to-the-line-start` | `editorMode: vim` is ignored: Esc does not enter NORMAL mode and `I` is swallowed, so the head text lands at the end of the line | enters NORMAL mode and inserts at the line start |
 | `vim-mode-dd-deletes-the-line-so-nothing-is-sent` | same cause: `dd` deletes nothing and the line goes to the model | deletes the line, so Enter sends nothing |
+
+All fifteen are left failing on purpose.
 
 Three divergences found while calibrating the first round have **no scenario**,
 because each one is either a design choice the public docs do not speak to, or
@@ -433,8 +493,8 @@ The second round added one more of the same kind:
 any of them now fails. CI runs it **non-blocking** (the `parity-bench-tui` job
 in `.github/workflows/ci.yml`), for two reasons: the tier is new, and it is
 timing-sensitive in a way the scripted tier is not. Three consecutive local
-runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (54/66, the
-same twelve failures each time), which is the bar the tier is held to;
+runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (51/66, the
+same fifteen failures each time), which is the bar the tier is held to;
 `baseline.json` is the intersection of those three runs rather than the result
 of any single one, so a scenario that passes only sometimes never enters the
 ratchet. The Linux leg has not been measured locally and only CI on a PR can
@@ -447,6 +507,17 @@ measure it.
 - **The reference leg is macOS/local only**, like the scripted tier's.
   `reference_status.json` is refreshed by hand on a machine that has `claude`
   installed, which is why it records the version it was taken with.
+- **A suspended CLI cannot be observed in state T.** A `pty.fork()` child is
+  a session leader whose parent lives in another session, which makes its
+  process group **orphaned** by construction, and POSIX has the kernel discard
+  a stop signal sent to an orphaned process group. Measured both ways on this
+  harness: a child that raises `SIGTSTP` on itself stays in state `S` and
+  `waitpid(WUNTRACED)` reports nothing, while a `SIGSTOP` from outside does
+  stop it (state `T`). The reference behaves accordingly — on Ctrl-Z it
+  restores the line discipline, says it is suspended, and keeps running. So
+  `ctrl-z-suspends-and-sigcont-restores-the-session` asserts the line
+  discipline (handed back on Ctrl-Z, retaken on SIGCONT) and not the process
+  state, which is unobservable here for any CLI.
 - **No mouse, no image paste, no OSC 52 clipboard.** The pty driver can send
   mouse reports and the screen model parses the mode switches, but nothing
   asserts on them yet.

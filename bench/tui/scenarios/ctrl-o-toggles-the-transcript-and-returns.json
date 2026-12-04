@@ -1,15 +1,30 @@
 {
   "id": "ctrl-o-toggles-the-transcript-and-returns",
-  "title": "Ctrl-O opens the transcript view and the session is usable again afterwards",
+  "title": "Ctrl-O shows the detailed tool output and a second press returns to the compact view",
   "doc_url": "https://code.claude.com/docs/en/interactive-mode",
-  "notes": "Documented: Ctrl+O 'Toggle transcript viewer. Shows detailed tool usage and execution'. Nothing about what the viewer draws is asserted -- that is layout, and the two CLIs lay it out differently. What is asserted is that the earlier turn is still readable through it, that it costs nothing on the wire, and that it is a TOGGLE: a second Ctrl-O has to return to an input prompt that still accepts a prompt and sends it. A viewer that cannot be left wedges the session, which is the failure this catches.",
+  "notes": "Documented: Ctrl+O 'Toggle transcript viewer. Shows detailed tool usage and execution'. The oracle is a marker that only the detailed view can show: a Bash command reads a fixture whose last line is BENCHTUI-DEEP-MARKER-83, forty filler lines down, and the command line itself never names it -- an earlier draft put the marker in the command text, where both CLIs render it in the invocation header and the assertion passed without the viewer ever opening. So the scenario checks that the marker is NOT on the compact screen, that it IS after Ctrl-O, and that it is gone again after a second Ctrl-O, which is what makes it a toggle rather than a one-way door. Nothing about how either CLI draws the viewer is asserted; the marker is the scenario's own planted text and the surface is the screen, not the scrollback. ('output' is every line the terminal ever rendered, so an output_contains assertion here would be satisfied by lines the streaming tool call had already painted -- which is exactly how the previous version of this scenario passed with the Ctrl-O keystroke deleted.) The turn count is still asserted, because toggling a view must cost nothing on the wire, and the session has to take one more prompt afterwards: a viewer that cannot be left wedges it.",
 
   "timeout_sec": 260,
 
-  "setup": {"git_init": true},
+  "setup": {
+    "git_init": true,
+    "files": {
+      "benchtui-deep.txt": "L01 BENCHTUI-FILLER\nL02 BENCHTUI-FILLER\nL03 BENCHTUI-FILLER\nL04 BENCHTUI-FILLER\nL05 BENCHTUI-FILLER\nL06 BENCHTUI-FILLER\nL07 BENCHTUI-FILLER\nL08 BENCHTUI-FILLER\nL09 BENCHTUI-FILLER\nL10 BENCHTUI-FILLER\nL11 BENCHTUI-FILLER\nL12 BENCHTUI-FILLER\nL13 BENCHTUI-FILLER\nL14 BENCHTUI-FILLER\nL15 BENCHTUI-FILLER\nL16 BENCHTUI-FILLER\nL17 BENCHTUI-FILLER\nL18 BENCHTUI-FILLER\nL19 BENCHTUI-FILLER\nL20 BENCHTUI-FILLER\nL21 BENCHTUI-FILLER\nL22 BENCHTUI-FILLER\nL23 BENCHTUI-FILLER\nL24 BENCHTUI-FILLER\nL25 BENCHTUI-FILLER\nL26 BENCHTUI-FILLER\nL27 BENCHTUI-FILLER\nL28 BENCHTUI-FILLER\nL29 BENCHTUI-FILLER\nL30 BENCHTUI-FILLER\nL31 BENCHTUI-FILLER\nL32 BENCHTUI-FILLER\nL33 BENCHTUI-FILLER\nL34 BENCHTUI-FILLER\nL35 BENCHTUI-FILLER\nL36 BENCHTUI-FILLER\nL37 BENCHTUI-FILLER\nL38 BENCHTUI-FILLER\nL39 BENCHTUI-FILLER\nL40 BENCHTUI-FILLER\nBENCHTUI-DEEP-MARKER-83\n"
+    },
+    "user_settings": {
+      "autoMemoryEnabled": false,
+      "permissions": {"allow": ["Bash"]}
+    }
+  },
 
   "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
     "turns": [
+      {"type": "assistant", "text": "Reading the fixture.",
+       "tool_use": [{"id": "toolu_tr_1", "name": "Bash",
+                     "input": {"command": "cat benchtui-deep.txt",
+                               "description": "Show the fixture"}}],
+       "stop_reason": "tool_use"},
       {"type": "assistant", "text": "BENCHTUI-TRANSCRIPT-TURN", "stop_reason": "end_turn"},
       {"type": "assistant", "text": "BENCHTUI-AFTER-TRANSCRIPT", "stop_reason": "end_turn"}
     ]
@@ -17,13 +32,16 @@
 
   "steps": [
     {"op": "ready", "timeout_sec": 60},
-    {"op": "submit", "text": "Say the marker, BENCHTUI-ASKED-TRANSCRIPT."},
-    {"op": "expect", "value": "BENCHTUI-TRANSCRIPT-TURN", "timeout_sec": 90},
-    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "Show me the fixture, please."},
+    {"op": "expect", "value": "BENCHTUI-TRANSCRIPT-TURN", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "expect_absent", "value": "BENCHTUI-DEEP-MARKER-83", "where": "screen"},
     {"op": "key", "name": "ctrl-o"},
-    {"op": "quiet", "seconds": 2.0, "timeout_sec": 45},
+    {"op": "expect", "value": "BENCHTUI-DEEP-MARKER-83", "where": "screen",
+     "timeout_sec": 30},
     {"op": "snapshot"},
     {"op": "key", "name": "ctrl-o"},
+    {"op": "expect_gone", "value": "BENCHTUI-DEEP-MARKER-83", "timeout_sec": 30},
     {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
     {"op": "ready", "timeout_sec": 60},
     {"op": "submit", "text": "One more turn."},
@@ -32,10 +50,8 @@
   ],
 
   "assertions": [
-    {"type": "request_count", "kind": "main", "equals": 2,
-     "because": "toggling a view costs no turn of its own"},
-    {"type": "output_contains", "value": "BENCHTUI-ASKED-TRANSCRIPT",
-     "because": "the prompt stays readable in the transcript"},
+    {"type": "request_count", "kind": "main", "equals": 3,
+     "because": "two requests for the tool turn and one for the turn after: toggling a view costs none of its own"},
     {"type": "output_contains", "value": "BENCHTUI-AFTER-TRANSCRIPT",
      "because": "the prompt works again once the view is toggled off"},
     {"type": "process_running"}

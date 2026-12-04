@@ -2,7 +2,9 @@
   "id": "slash-config-is-answered-locally",
   "title": "/config opens the settings interface locally and can be left again",
   "doc_url": "https://code.claude.com/docs/en/commands",
-  "notes": "/config is documented as 'Open the Settings interface to adjust preferences'. Deliberately asserts nothing about what the panel contains: every row of it is a label one of the CLIs chose. The structural contract is the part that goes wrong -- an unrecognised command is forwarded to the model as a prompt, and a modal panel that cannot be closed wedges the session -- so this checks that nothing reached the model and that a readiness barrier passes again afterwards.",
+  "notes": "/config is documented as 'Open the Settings interface to adjust preferences'. UNSCORED, and the reason is worth reading before adding another scenario of this shape: the assertions below are exactly what an UNRECOGNISED slash command already produces on both CLIs (no request, the typed line echoed, the session still running -- see slash-commands-are-answered-locally-known-and-unknown), so they cannot tell an implemented /config from one the CLI has never heard of. It was verified: with '/config' replaced by '/benchtui-not-a-command-77' the scenario passed unchanged on the reference. No discriminator was found that does not quote a CLI's prose. A setting planted in the project or user settings file does not come back verbatim -- both CLIs render a settings panel in their own labels and their own vocabulary for a value ('on', 'off', a display name), so there is no planted token to look for, and the row labels are prose one of them authored. What is still worth running: a CLI that does not recognise the command forwards the line to the model as a prompt, and a modal panel that cannot be closed wedges the session. Both are real regressions and both are caught here.",
+  "scored": false,
+  "unscored_reason": "The assertions match what an unrecognised slash command produces, so they do not discriminate an implemented /config; no field of a settings panel is both plantable by the scenario and rendered verbatim by both CLIs.",
 
   "timeout_sec": 180,
 
