@@ -28,6 +28,11 @@
 
 const std = @import("std");
 const std_io = @import("../core/std_io.zig");
+/// The one JSON-text encoder, shared with the provider request path: every
+/// string on this wire has to be valid JSON AND valid UTF-8, because
+/// `sdk/stdout_guard.zig` diverts any line that is not and the host loses the
+/// event. See `writeJsonString` below.
+const json_text = @import("../core/json_text.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 
 /// The three `--output-format` choices. `stream_json` is spelled with an
@@ -1640,25 +1645,50 @@ fn writeStringArray(w: *std.Io.Writer, key: []const u8, items: []const []const u
 /// Minimal JSON string escaper (quotes, backslash, C0 controls). Mirrors the
 /// escaper in core/sdk_message.zig so this module has no cross-dependency on
 /// it. U+2028 / U+2029 are handled by the finalizeNdjson pass, not here.
+/// Every string on the stream-json wire goes through here -- which is why it
+/// is the one place that has to guarantee valid UTF-8 as well as valid JSON.
+///
+/// It used to escape the JSON specials and the C0 controls and pass every byte
+/// >= 0x80 through raw. A tool result is arbitrary bytes, so one stray byte
+/// (`printf 'A\xe6B'`, or `cat -et` on a file with a Japanese cell, which
+/// renders the multibyte sequence in BSD meta-notation and splits the
+/// sequence) produced a line that is not valid UTF-8 and therefore, per RFC
+/// 8259 §8.1, not valid JSON. `sdk/stdout_guard.zig` then did its job and
+/// diverted that line to stderr -- so the run reported
+/// "1 line(s) were not valid NDJSON ... the stream is incomplete. This is a
+/// zcode bug", exited 1, and the host lost the whole `tool_result` event even
+/// though the tool had succeeded.
+///
+/// `core/json_text.zig` replaces each such byte with a visible U+FFFD, so the
+/// line is always emittable and the host always learns what the tool returned.
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
-        }
-    }
+    try json_text.writeChars(w, s);
     try w.writeByte('"');
+}
+
+test "writeJsonString keeps a line emittable whatever a tool returned" {
+    // The minimal live repro: one Bash call of `printf 'A\xe6B\n'`.
+    const alloc = testing.allocator;
+    const line = try serializeUserToolResult(alloc, "sess", "call_1", "A\xe6B\n", false, "u1");
+    defer alloc.free(line);
+
+    // Valid UTF-8, so the stdout guard has no reason to divert it...
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    // ...and it parses, with the substitution visible rather than silent.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    defer parsed.deinit();
+    const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("A\u{FFFD}B\n", block.object.get("content").?.string);
+
+    // And the control characters stay legal escapes rather than replacements,
+    // so a NUL-delimited or ANSI-coloured tool output survives intact.
+    const ctrl = try serializeUserToolResult(alloc, "sess", "call_2", "a\x00b\x1b[0m", false, "u2");
+    defer alloc.free(ctrl);
+    var parsed_ctrl = try std.json.parseFromSlice(std.json.Value, alloc, ctrl, .{});
+    defer parsed_ctrl.deinit();
+    const ctrl_block = parsed_ctrl.value.object.get("message").?.object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("a\x00b\x1b[0m", ctrl_block.object.get("content").?.string);
 }
 
 const testing = std.testing;

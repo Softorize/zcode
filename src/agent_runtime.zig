@@ -891,6 +891,23 @@ fn structuredOutputAttemptBudget(configured: u32) u32 {
 /// result envelope and an error page can be arbitrarily long.
 ///
 /// Caller owns the result.
+/// What the API itself said about a failed request, for the "API said: ..."
+/// line in the turn's final text. The mapped Zig error is a classification
+/// (`HttpStatusCode`, `CircuitBreakerOpen`), not a diagnosis; this is the only
+/// text that names the actual problem.
+///
+/// Three envelope shapes, because a run reaches more than one kind of server:
+///
+///   * `{"error":{"message":"..."}}` -- Anthropic and OpenAI proper.
+///   * `{"error":"..."}` -- the plain-string spelling.
+///   * `{"message":"...","type":"BadRequestError"}` -- a TOP-LEVEL message,
+///     which is what an OpenAI-compatible vLLM server sends. That shape used
+///     to fall through to "dump the whole body", so the one sentence that
+///     mattered (`1 validation error for ValidatorIterator / 0 / Input should
+///     be a valid dictionary ...`) arrived buried in JSON punctuation.
+///
+/// Anything unrecognised still falls back to the trimmed body, since a
+/// truncated raw body beats no explanation at all.
 fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -911,10 +928,61 @@ fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
                     return allocator.dupe(u8, err_val.string[0..@min(err_val.string.len, max_detail)]) catch null;
                 }
             }
+            // The top-level spelling. `detail` is FastAPI's default key and
+            // `message` is what vLLM's OpenAI-compatible layer sends, so both
+            // are read -- in that order, since a server that sends both puts
+            // the specific complaint in `detail`.
+            for ([_][]const u8{ "detail", "message" }) |key| {
+                const v = parsed.value.object.get(key) orelse continue;
+                if (v == .string and v.string.len > 0) {
+                    return allocator.dupe(u8, v.string[0..@min(v.string.len, max_detail)]) catch null;
+                }
+            }
         }
     } else |_| {}
 
     return allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_detail)]) catch null;
+}
+
+test "apiErrorDetail reads every envelope a provider might send" {
+    const alloc = std.testing.allocator;
+    const Case = struct { body: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // Anthropic / OpenAI proper.
+        .{
+            .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: unexpected role\"}}",
+            .want = "messages: unexpected role",
+        },
+        // The plain-string spelling.
+        .{ .body = "{\"error\":\"bad request\"}", .want = "bad request" },
+        // The OpenAI-compatible vLLM shape behind the live 400. Before the
+        // top-level branch existed this came back as the whole raw body.
+        .{
+            .body = "{\"object\":\"error\",\"message\":\"1 validation error for ValidatorIterator\\n0\\n" ++
+                "  Input should be a valid dictionary [type=dict_type, input_value=36, input_type=int]\"," ++
+                "\"type\":\"BadRequestError\",\"param\":null,\"code\":400}",
+            .want = "1 validation error for ValidatorIterator\n0\n" ++
+                "  Input should be a valid dictionary [type=dict_type, input_value=36, input_type=int]",
+        },
+        // FastAPI's default.
+        .{ .body = "{\"detail\":\"Not Found\"}", .want = "Not Found" },
+    };
+    for (cases) |c| {
+        const got = apiErrorDetail(alloc, c.body) orelse {
+            std.log.err("no detail extracted from {s}", .{c.body});
+            return error.TestUnexpectedResult;
+        };
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+
+    // An empty body has nothing to say, and must not invent anything.
+    try std.testing.expect(apiErrorDetail(alloc, "   \n") == null);
+
+    // An unrecognised envelope still yields the body rather than silence.
+    const raw = apiErrorDetail(alloc, "upstream connect error").?;
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings("upstream connect error", raw);
 }
 
 fn resolvePermissionRulesPath(allocator: std.mem.Allocator) ![]u8 {

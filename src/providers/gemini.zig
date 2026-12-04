@@ -3,6 +3,11 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
@@ -124,13 +129,13 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
             };
             if (content_count > 0) try w.writeAll(",");
             try w.writeAll("{\"role\":");
-            try w.print("{f}", .{std.json.fmt(role, .{})});
+            try w.print("{f}", .{json_text.fmt(role)});
             try w.writeAll(",\"parts\":[");
             if (common.hasImageSegment(turn.content)) {
                 try common.writeContentWithImagesGemini(w, turn.content);
             } else {
                 try w.writeAll("{\"text\":");
-                try w.print("{f}", .{std.json.fmt(turn.content, .{})});
+                try w.print("{f}", .{json_text.fmt(turn.content)});
                 try w.writeAll("}");
             }
             try w.writeAll("]}");
@@ -154,7 +159,7 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
             try w.writeAll("{\"role\":\"user\",\"parts\":[");
             if (relocated_context.len > 0) {
                 try w.writeAll("{\"text\":");
-                try w.print("{f}", .{std.json.fmt(relocated_context, .{})});
+                try w.print("{f}", .{json_text.fmt(relocated_context)});
                 try w.writeAll("}");
                 if (user_turn.len > 0) try w.writeAll(",");
             }
@@ -163,7 +168,7 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
                     try common.writeContentWithImagesGemini(w, user_turn);
                 } else {
                     try w.writeAll("{\"text\":");
-                    try w.print("{f}", .{std.json.fmt(user_turn, .{})});
+                    try w.print("{f}", .{json_text.fmt(user_turn)});
                     try w.writeAll("}");
                 }
             }
@@ -176,7 +181,7 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
             try common.writeContentWithImagesGemini(w, request.prompt);
         } else {
             try w.writeAll("{\"text\":");
-            try w.print("{f}", .{std.json.fmt(request.prompt, .{})});
+            try w.print("{f}", .{json_text.fmt(request.prompt)});
             try w.writeAll("}");
         }
         try w.writeAll("]}");
@@ -222,8 +227,15 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
         const raw = common.callHttpJsonForGeneration(allocator, endpoint, &headers, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).

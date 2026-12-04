@@ -106,8 +106,15 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
         const raw = common.callHttpJsonForGeneration(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -121,7 +128,11 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         // Retry on 200+error-body responses (engine overloaded etc.)
         const err_kind = common.classifyErrorBody(allocator, raw);
         if (err_kind == .retryable and retries < self.retry_count) {
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // No headers: this branch is a 200 whose BODY carried the error,
+            // so the transport stashed nothing, and a `retry-after`
+            // left over from an earlier failed attempt would be stale.
+            // The shared schedule (and its jitter) still applies.
+            const delay_ms = common.adapterRetryDelayMs(&.{}, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
