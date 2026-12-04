@@ -3770,7 +3770,13 @@ pub const AgentRuntime = struct {
                     // which is correct: this round's own results are not on the
                     // wire yet and their outcome entries do not exist yet
                     // either.
-                    .wire = &wire_conv,
+                    //
+                    // Growing it later is safe; being EMPTIED later is not, so
+                    // a pending restart has to be subtracted here -- see
+                    // `wireForWorkingContext`. This read is ~180 lines above
+                    // the one place the reset is consumed, which is the only
+                    // reason the flag has to be consulted twice.
+                    .wire = wireForWorkingContext(&wire_conv, wire_restart_pending),
                 });
                 defer self.allocator.free(working_context);
                 // skills-04: refresh the sticky conditional-skill activation set from
@@ -3928,6 +3934,11 @@ pub const AgentRuntime = struct {
                 // its way out gets an explicit result, because the API rejects
                 // an assistant turn whose calls nothing answers and there are
                 // several exits from the round body above the emitter.
+                //
+                // `[WORKING_CONTEXT]` was rendered above with this same flag
+                // subtracted (`wireForWorkingContext`), so the packet about to
+                // become message 0 does not point at a `tool_result` the reset
+                // just discarded.
                 if (wire_restart_pending) {
                     wire_conv.reset();
                     wire_restart_pending = false;
@@ -7923,6 +7934,36 @@ pub const AgentRuntime = struct {
         if (items.len > count) {
             try writer.print("  - [... {d} more omitted ...]\n", .{items.len - count});
         }
+    }
+
+    /// The conversation `[WORKING_CONTEXT]` may treat as the authority on which
+    /// tool outputs the request carries natively -- or null when it may not.
+    ///
+    /// bench-r16 fix-up. The turn loop renders `[WORKING_CONTEXT]` ~180 lines
+    /// above the one place a pending wire restart is consumed, so at the render
+    /// the conversation is still the PREVIOUS request's, and on a restart round
+    /// it is about to be emptied and rebuilt from this very packet. Eliding
+    /// against it would then put `WIRE_NATIVE_OUTPUT_POINTER` in message 0 of a
+    /// request that carries no `tool_result` at all -- the one copy of that
+    /// output traded for a pointer to nothing.
+    ///
+    /// The restart paths are the mid-turn compactions (`built.compaction_applied`,
+    /// the `compact` control action, `autoCompactDueFromReportedUsage`) and a
+    /// Stop-hook forced continuation. Only the last of them matters in practice:
+    /// a compaction swaps in a snapshot whose `recent_tool_outcomes` is empty,
+    /// so it has nothing to elide either way, while the Stop-hook continuation
+    /// re-enters the round loop with the ring still full. Depending on that
+    /// distinction would be depending on a coincidence, so the flag is
+    /// subtracted for every restart.
+    ///
+    /// Null is the documented "cannot tell, render in full" direction, which is
+    /// the safe one: a body written twice costs bytes, a body written zero times
+    /// loses evidence.
+    fn wireForWorkingContext(
+        conv: *const wire_turn.Conversation,
+        restart_pending: bool,
+    ) ?*const wire_turn.Conversation {
+        return if (restart_pending) null else conv;
     }
 
     /// What replaces a re-rendered `output=` body when the request already
@@ -15224,10 +15265,15 @@ test "bench-r16: an outcome whose result block is in the request does not re-shi
 }
 
 test "bench-r16: an outcome the request does NOT carry keeps its full output" {
-    // The safe direction, and the one a compaction or a Stop-hook restart puts
-    // the turn in: `wire_turn.Conversation.reset` empties the wire while the
-    // outcome ring still holds its ten entries, so the re-render is then the
-    // only copy of that output left and must survive intact.
+    // The safe direction: an emptied conversation carries no `tool_result`, so
+    // the re-render is the only copy of that output left and must survive
+    // intact.
+    //
+    // NOTE on ordering: this resets BEFORE asking, which is NOT the order the
+    // turn loop runs in -- there the render happens while the previous
+    // request's conversation is still intact and the reset lands ~180 lines
+    // later. That case is `wireForWorkingContext`'s, covered by the next test;
+    // this one only pins `hasToolResultContent` itself.
     const alloc = testing.allocator;
     const body = "$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
     const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
@@ -15250,6 +15296,55 @@ test "bench-r16: an outcome the request does NOT carry keeps its full output" {
     defer out2.deinit();
     try AgentRuntime.writeRecentToolOutcomes(out2.writer(), &.{outcome}, 6, 1200, null);
     try testing.expect(std.mem.indexOf(u8, out2.items(), "all tests passed") != null);
+}
+
+test "bench-r16: a pending wire restart stops the elision before the reset runs" {
+    // The runtime's real order, which the test above deliberately does not
+    // model. A Stop-hook forced continuation sets `wire_restart_pending` and
+    // re-enters the round loop; `[WORKING_CONTEXT]` is then rendered while the
+    // PREVIOUS request's conversation is still intact and still carries the
+    // `tool_result`, and only ~180 lines later is that conversation emptied and
+    // rebuilt from this packet. Eliding against the pre-reset wire would ship a
+    // pointer to a `tool_result` the request does not contain -- and unlike the
+    // compaction paths, a Stop-hook continuation leaves `recent_tool_outcomes`
+    // full, so there is a real body to lose.
+    const alloc = testing.allocator;
+    const body = "$ ./run_tests.sh\nFAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n[exit_code=1]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", body, true);
+    // No `reset()` here: the wire still carries the result, exactly as it does
+    // at the render point of the first round after the continuation.
+    try testing.expect(conv.hasToolResultContent(body));
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(
+        out.writer(),
+        &.{outcome},
+        6,
+        1200,
+        AgentRuntime.wireForWorkingContext(&conv, true),
+    );
+    try testing.expect(std.mem.indexOf(u8, out.items(), "want \"ba\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) == null);
+
+    // And with no restart pending the same conversation still elides, so the
+    // guard costs nothing on the ordinary round.
+    var out2 = std_io.StringBuilder.init(alloc);
+    defer out2.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(
+        out2.writer(),
+        &.{outcome},
+        6,
+        1200,
+        AgentRuntime.wireForWorkingContext(&conv, false),
+    );
+    try testing.expect(std.mem.indexOf(u8, out2.items(), "want \"ba\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out2.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) != null);
 }
 
 test "bench-r16: a near-miss output is not treated as the same bytes" {
