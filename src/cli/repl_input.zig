@@ -160,6 +160,18 @@ pub const InputEvent = enum {
     backspace,
     clear_line,
     delete_prev_word,
+    /// Ctrl+K. "Delete to end of line", and like the other documented
+    /// deletion shortcuts it stores what it removed for Ctrl+Y.
+    kill_to_end,
+    /// Ctrl+Y. "Pastes the text you last deleted with one of the word
+    /// or line deletion shortcuts."
+    yank,
+    /// Ctrl+Z. "Suspend Claude Code. Unix only. Suspends the process to
+    /// your shell; run fg to resume." ISIG is off while the prompt holds
+    /// the terminal, so the kernel never turns the byte into a signal:
+    /// the REPL has to restore the line discipline and raise SIGTSTP on
+    /// itself, then retake raw mode when SIGCONT arrives.
+    suspend_session,
     scroll_up,
     scroll_down,
     mouse_scroll_up,
@@ -370,14 +382,30 @@ fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "ctrl+d")) return .eof;
     if (std.mem.eql(u8, chord, "ctrl+u")) return .clear_line;
     if (std.mem.eql(u8, chord, "ctrl+w")) return .delete_prev_word;
+    // The documented cursor-motion and text-editing rows of the
+    // interactive-mode keyboard table. Each of these used to fall
+    // through to `.none`, which drops the byte: Ctrl+A and Ctrl+K were
+    // simply dead keys at the prompt, Ctrl+Y had nothing to paste
+    // because no shortcut stored anything, and Ctrl+E opened zcode's
+    // own transcript search overlay instead of moving the cursor.
+    if (std.mem.eql(u8, chord, "ctrl+a")) return .cursor_home;
+    if (std.mem.eql(u8, chord, "ctrl+e")) return .cursor_end;
+    if (std.mem.eql(u8, chord, "ctrl+k")) return .kill_to_end;
+    if (std.mem.eql(u8, chord, "ctrl+y")) return .yank;
+    if (std.mem.eql(u8, chord, "ctrl+z")) return .suspend_session;
     if (std.mem.eql(u8, chord, "alt+backspace")) return .delete_prev_word;
     if (std.mem.eql(u8, chord, "cmd+backspace")) return .clear_line;
     if (std.mem.eql(u8, chord, "ctrl+r")) return .history_search;
     if (std.mem.eql(u8, chord, "ctrl+l")) return .redraw;
-    if (std.mem.eql(u8, chord, "ctrl+e")) return .transcript_view;
     if (std.mem.eql(u8, chord, "ctrl+g")) return .external_editor;
     if (std.mem.eql(u8, chord, "ctrl+x ctrl+e")) return .external_editor;
     if (std.mem.eql(u8, chord, "ctrl+x ctrl+k")) return .kill_background_tasks;
+    // zcode's searchable transcript viewer. It used to own Ctrl+E,
+    // which the documented keyboard table gives to "move cursor to end
+    // of current line"; it keeps a chord of its own in the Ctrl+X
+    // prefix (where the other zcode-only chords live) and stays on the
+    // command palette.
+    if (std.mem.eql(u8, chord, "ctrl+x ctrl+t")) return .transcript_view;
     if (std.mem.eql(u8, chord, "ctrl+p")) return .quick_open;
     if (std.mem.eql(u8, chord, "ctrl+shift+p")) return .quick_open;
     if (std.mem.eql(u8, chord, "cmd+shift+p")) return .quick_open;
@@ -1209,7 +1237,11 @@ fn parseEscapeSequenceCursorInternal(
             if (key.codepoint == 23) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+w", .delete_prev_word);
             if (key.codepoint == 18) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+r", .history_search);
             if (key.codepoint == 12) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+l", .redraw);
-            if (key.codepoint == 5) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+e", .transcript_view);
+            if (key.codepoint == 1) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+a", .cursor_home);
+            if (key.codepoint == 5) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+e", .cursor_end);
+            if (key.codepoint == 11) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+k", .kill_to_end);
+            if (key.codepoint == 25) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+y", .yank);
+            if (key.codepoint == 26) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+z", .suspend_session);
             if (key.codepoint == 7) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+g", .external_editor);
             if (key.codepoint == 16) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+p", .quick_open);
             if (key.codepoint == 6) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+f", .global_search);

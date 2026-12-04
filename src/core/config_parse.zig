@@ -908,6 +908,36 @@ fn applySettingsJsonBridge(
             cfg.auto_memory_enabled = v;
         }
 
+        // bench tui `vim-mode-*`: "editorMode" is the documented settings key
+        // that turns vim-style prompt editing on ("Editor mode for input.
+        // Options: normal, vim"), and until this existed it had no reader at
+        // all -- vim mode was reachable only through zcode's own TOML
+        // `ui_vim_mode` key or by typing `/vim`, so a settings.json that said
+        // `"editorMode": "vim"` left the prompt in emacs mode and every
+        // documented NORMAL-mode motion was taken as a literal character.
+        //
+        // Only the two documented spellings move the field, and each moves it
+        // in its own direction: "vim" turns it on, "normal" turns it off. An
+        // unrecognised value is left alone rather than treated as "normal",
+        // so a typo in a wide scope cannot silently cancel a narrower scope's
+        // real choice -- the same leniency the string keys above apply to a
+        // blank value. "emacs" is accepted as a synonym for "normal" because
+        // that is what the mode it names actually is, and a reader who writes
+        // it plainly means "not vim".
+        //
+        // Not trust-gated: it decides how the local prompt interprets
+        // keystrokes and cannot name a program, a path or a credential.
+        if (settings_sources.getString(parsed.value, "editorMode")) |raw_mode| {
+            const trimmed = std.mem.trim(u8, raw_mode, " \t\r\n");
+            if (std.ascii.eqlIgnoreCase(trimmed, "vim")) {
+                cfg.ui_vim_mode = true;
+            } else if (std.ascii.eqlIgnoreCase(trimmed, "normal") or
+                std.ascii.eqlIgnoreCase(trimmed, "emacs"))
+            {
+                cfg.ui_vim_mode = false;
+            }
+        }
+
         // bench `bash-output-max-chars-setting-ignores-the-env-var`:
         // "bashOutputMaxChars" -> bash_output_max_chars. Documented as the
         // setting to reach for "to change how much of a valid result Claude
@@ -4612,6 +4642,96 @@ test "autoMemoryEnabled false in user settings.json bridges into auto_memory_ena
 
     try testing.expectEqual(@as(?bool, false), loaded.config.auto_memory_enabled);
     try testing.expect(!@import("memory_gate.zig").isAutoMemoryEnabled(&loaded.config));
+}
+
+// Docs, interactive mode "Vim mode": the documented way to turn vim-style
+// prompt editing on is the `editorMode` setting, and it had no reader at all
+// -- `grep -rn editorMode src/` was empty, so `ui_vim_mode` stayed false and
+// every NORMAL-mode motion was inserted as a literal character. Each of the
+// three tests below pins one arm of the switch.
+test "editorMode vim in user settings.json turns ui_vim_mode on" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"vim\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(loaded.config.ui_vim_mode);
+}
+
+test "editorMode normal in user settings.json leaves ui_vim_mode off" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"normal\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(!loaded.config.ui_vim_mode);
+}
+
+// An unrecognised spelling must not be read as "normal": flattening it that
+// way would let a typo in a wide scope cancel a narrower scope's real choice.
+test "editorMode with an unknown value leaves ui_vim_mode as the TOML set it" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"kakoune\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "ui_vim_mode = true\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(loaded.config.ui_vim_mode);
 }
 
 // The other arm of the same switch, and the reason the field is `?bool`: with
