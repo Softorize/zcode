@@ -2,6 +2,7 @@ const std = @import("std");
 const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("core/clock.zig");
+const rng = @import("core/rng.zig");
 const uuid = @import("core/uuid.zig");
 const retry_after = @import("core/retry_after.zig");
 const backoff = @import("core/backoff.zig");
@@ -1010,8 +1011,11 @@ fn callWithAdapter(
                 const headers = common.lastResponseHeaders();
                 const computed_ms = backoff.delayMs(persistent_attempt, backoff.BASE_DELAY_MS, backoff.PERSISTENT_MAX_BACKOFF_MS);
                 // Prefer a provider-supplied wait (reset / retry-after header);
-                // the parsers already clamp the reset header to 6 hr.
-                const delay_ms = retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms);
+                // the parsers already clamp the reset header to 6 hr. An
+                // unattended run riding out a capacity cascade is the case
+                // jitter matters most for, since every AFK client in the fleet
+                // is on the same schedule.
+                const delay_ms = retryWaitMs(headers, computed_ms);
                 persistent_attempt +%= 1;
                 emitPersistentRetryProgress(current_reporter, persistent_attempt, delay_ms);
                 // Same reason as the normal-mode branch below: this is a real
@@ -1066,9 +1070,10 @@ fn callWithAdapter(
                 );
                 // Same precedence as every other class: the provider's own
                 // `retry-after` / reset header outranks the computed wait, and
-                // a hostile header is clamped.
+                // a hostile header is clamped. Only OUR guess is jittered --
+                // see `retryWaitMs`.
                 const delay_ms = @min(
-                    retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms),
+                    retryWaitMs(headers, computed_ms),
                     NORMAL_MODE_MAX_DELAY_MS,
                 );
                 overload_retries += 1;
@@ -1088,11 +1093,10 @@ fn callWithAdapter(
             // headers fall back to the computed `attempt*300` delay.
             const computed_ms: u64 = @as(u64, attempt) * 300;
             const headers = common.lastResponseHeaders();
-            const header_delay = retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms);
             // Clamp the wait in normal (non-persistent) mode so a hostile
             // header cannot stall the turn unboundedly. Persistent mode (above)
             // lifts this cap in the env-gated unattended retry mode.
-            const delay_ms: u64 = @min(header_delay, NORMAL_MODE_MAX_DELAY_MS);
+            const delay_ms: u64 = @min(retryWaitMs(headers, computed_ms), NORMAL_MODE_MAX_DELAY_MS);
             // Announce the retry before sleeping, the same way every adapter's
             // own `send` retry loop does. This loop wraps BOTH branches of
             // `callWithAdapterOnce`, and the streaming branch (`streamLive`)
@@ -1198,6 +1202,34 @@ fn chunkedSleep(total_ms: u64, reporter: ?repl.ProgressReporter) error{UserCance
     // Final cancellation check after the last chunk so a cancel that arrived
     // during the very last sleep still breaks before we re-issue the request.
     try common.checkCancelled();
+}
+
+/// The wait before one retry: the server's own instruction when it gave one,
+/// otherwise this client's computed backoff spread by up to +25% of itself.
+///
+/// The split is the point. `retry-after` and
+/// `anthropic-ratelimit-unified-reset` are the server saying when to come
+/// back, so they are obeyed to the millisecond. A wait zcode COMPUTED is a
+/// guess, and an unjittered guess means every client that failed on the same
+/// provider hiccup retries on the same millisecond -- the retry storm the
+/// backoff was supposed to prevent. `backoff.withJitter` only ever adds, so
+/// the computed schedule stays the floor and "did it back off exponentially"
+/// is still an answerable question.
+fn retryWaitMs(headers: []const common.HeaderPair, computed_ms: u64) u64 {
+    if (retry_after.serverRequestedDelayMs(headers, clock.nowMillis())) |asked| return asked;
+    return backoff.withJitter(computed_ms, jitterSource());
+}
+
+/// Injectable randomness for `retryWaitMs`, so a test can pin the jitter to a
+/// known value (or to zero) and still assert the schedule exactly.
+var jitter_fn: *const fn () u64 = defaultJitter;
+
+fn defaultJitter() u64 {
+    return rng.int(u64);
+}
+
+fn jitterSource() u64 {
+    return jitter_fn();
 }
 
 /// Injectable sleep seam (milliseconds). Production routes to clock.sleepNanos;
@@ -1628,7 +1660,26 @@ pub fn isRetriableProviderError(err: anyerror) bool {
         // ServerOverloaded (529/503) is transient capacity pressure: retry it
         // at the agent level too. It used to map to HttpTransport (retriable
         // here) before the distinct error was introduced; keep that. PRD #534.
-        error.HttpTransport, error.HttpStatusCode, error.ServerOverloaded => true,
+        error.HttpTransport, error.ServerOverloaded => true,
+        // `HttpStatusCode` is NOT retriable, and used to be listed above.
+        //
+        // `providers/common.mapHttpStatusError` reaches it only for a 4xx it
+        // recognised as nothing else: every transient 4xx already has its own
+        // class before the fallthrough (408 -> ConnectionTimeout, 409 ->
+        // HttpTransport, 429 -> RateLimited), and a 5xx returns HttpTransport.
+        // So what is left is a deterministic client-side schema rejection --
+        // a 400 invalid_request, a 422 -- which cannot succeed on replay of
+        // the SAME body. The recoverable 400s are also already peeled off
+        // ahead of it and handled by CHANGING the request: RequestTooLarge
+        // drives reactive compaction, MaxTokensOverflow lowers the output cap.
+        //
+        // Retrying it anyway is how a tool result containing one stray byte
+        // (see `core/json_text.zig`) cost three identical 92 KiB POSTs and
+        // ~0.9s of backoff before the run died of the same 400 it started
+        // with, with the server's explanation of what was wrong in the body
+        // the whole time. Surfacing it on the first response is both faster
+        // and the only outcome that reaches the user as a diagnosis.
+        error.HttpStatusCode => false,
         // RateLimited propagates immediately to trigger provider fallback
         // instead of wasting minutes retrying a rate-limited endpoint.
         // RequestTooLarge (413 / prompt-too-long) is deliberately NOT retriable
@@ -3427,6 +3478,61 @@ test "callWithAdapter: an overload the server said not to retry is surfaced at o
     try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
 }
 
+test "bench-r16: an unrecognised 4xx ends the turn on the first response, unretried" {
+    // The live fault's second half. A tool result with one stray byte made the
+    // request body invalid; the 400 that came back was replayed twice with a
+    // byte-identical body (attempt 1 after 300ms, attempt 2 after 600ms --
+    // three identical 92 KiB POSTs) before the turn died of the same 400.
+    //
+    // A deterministic client-side schema rejection cannot succeed on replay,
+    // so the only correct number of requests is one. Asserted with a GENEROUS
+    // budget, so what the test pins is a decision and not an exhausted
+    // allowance -- and with the sleep recorder, so "and it waited for nothing"
+    // is pinned too.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.provider_retry_count = 10;
+    cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    var fake = FallbackTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.HttpStatusCode, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
+    // Nor does it burn a fallback swap on a client-side mistake: swapping
+    // models cannot fix a body the server rejected for its shape.
+    try testing.expect(fb_out == null);
+}
+
+test "bench-r16: the recoverable 400s still recover instead of being surfaced" {
+    // The other side of the same decision, and the reason it is not simply
+    // "never retry a 4xx": the two 400s that DO have a known recovery are
+    // peeled off ahead of the retry gate and handled by CHANGING the request,
+    // not by replaying it. `mapHttpStatusError` is where that happens, so the
+    // classification is what this asserts -- the recovery paths themselves
+    // have their own `callWithAdapter` tests above.
+    //
+    // Anthropic answers an over-budget prompt with a 400, not a 413, so
+    // reactive compaction has to trigger on the body text.
+    try testing.expect(!isRetriableProviderError(error.RequestTooLarge));
+    try testing.expect(!isRetriableProviderError(error.MaxTokensOverflow));
+
+    // And a 4xx that IS transient keeps its retries, because it never reaches
+    // the unrecognised-4xx fallthrough: 409 maps to `HttpTransport`, 408 to
+    // `ConnectionTimeout` (which the adapter's own loop retries), and 429 to
+    // `RateLimited`, the class the documented fallback chain owns.
+    try testing.expect(isRetriableProviderError(error.HttpTransport));
+    try testing.expect(isRetriableProviderError(error.ServerOverloaded));
+    try testing.expect(!isRetriableProviderError(error.HttpStatusCode));
+}
+
 test "callWithAdapter: a single overload then success does NOT trigger fallback" {
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
@@ -3456,13 +3562,19 @@ test "callWithAdapter: interleaved non-overload error resets the consecutive cou
     cfg.provider_retry_count = 10;
     cfg.interactive_streaming = false;
 
-    // 529, 529, HttpStatusCode (resets), 529 -> only 1 consecutive at the end,
+    // 529, 529, HttpTransport (resets), 529 -> only 1 consecutive at the end,
     // so the fallback (needs 3 in a row) must NOT trigger. After the script the
-    // adapter succeeds. HttpStatusCode is agent-retriable, so the loop continues.
+    // adapter succeeds. HttpTransport is agent-retriable, so the loop continues.
+    //
+    // The interleaved error used to be `HttpStatusCode`, which the retry table
+    // no longer replays: an unrecognised 4xx is a deterministic schema
+    // rejection (see `isRetriableProviderError`), so it ends the turn rather
+    // than resetting a counter. `HttpTransport` is the retriable non-overload
+    // class this test actually needs, and asserts the same thing.
     var fake = FallbackTestAdapter{ .script = &.{
         error.ServerOverloaded,
         error.ServerOverloaded,
-        error.HttpStatusCode,
+        error.HttpTransport,
         error.ServerOverloaded,
     } };
     var adapter = fake.make();
@@ -4306,10 +4418,19 @@ fn recordingSleepMs(ms: u64) void {
     }
 }
 
+/// Jitter pinned to 0 while the recorder is installed, so a test asserts the
+/// computed schedule itself. `backoff.withJitter` only ever adds, so 0 is the
+/// schedule's floor and every real wait is between it and +25%; the jitter
+/// arithmetic has its own exhaustive test in `core/backoff.zig`.
+fn zeroJitter() u64 {
+    return 0;
+}
+
 fn installSleepRecorder() void {
     test_recorded_sleeps = .empty;
     test_cancel_after_chunks = null;
     sleep_ms_fn = recordingSleepMs;
+    jitter_fn = zeroJitter;
 }
 
 fn resetSleepRecorder() void {
@@ -4317,6 +4438,7 @@ fn resetSleepRecorder() void {
     test_recorded_sleeps = .empty;
     test_cancel_after_chunks = null;
     sleep_ms_fn = defaultSleepMs;
+    jitter_fn = defaultJitter;
     setUnattendedRetryForTest(null);
     common.cancel_requested.store(false, .release);
 }

@@ -3,6 +3,11 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
@@ -201,7 +206,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     const tuning = modelTuning(request.model, request.temperature);
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
@@ -234,8 +239,15 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
         const raw = common.callHttpJsonForGenerationWithPolicy(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, self.flavor.egressPolicy()) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -259,7 +271,11 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         // doing any text extraction so we can retry transparently.
         const err_kind = common.classifyErrorBody(allocator, raw);
         if (err_kind == .retryable and retries < self.retry_count) {
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // No headers: this branch is a 200 whose BODY carried the error,
+            // so the transport stashed nothing, and a `retry-after`
+            // left over from an earlier failed attempt would be stale.
+            // The shared schedule (and its jitter) still applies.
+            const delay_ms = common.adapterRetryDelayMs(&.{}, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -315,7 +331,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     const tuning = modelTuning(request.model, request.temperature);
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
@@ -354,7 +370,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const tuning = modelTuning(request.model, request.temperature);
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});

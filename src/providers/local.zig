@@ -1,9 +1,13 @@
 const std = @import("std");
-const rng = @import("../core/rng.zig");
 const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const egress = @import("../core/egress.zig");
@@ -169,7 +173,7 @@ fn writeChatBody(
     // may include inline tool schemas when native tools aren't used).
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     // Override system_prompt in the request for the multi-turn builder
     var local_request = request;
@@ -204,11 +208,20 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     while (true) {
         if (retries > 0) try common.checkCancelled();
         const raw = common.callHttpJsonForGenerationWithPolicy(allocator, endpoint, &.{}, body_buf.items(), self.timeout_ms, local_provider_egress_policy) catch |err| {
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            // Exponential backoff with jitter: 1s, 2s, 4s + random 0-500ms
-            const base_delay_ms: u64 = @as(u64, 1000) << @intCast(@min(retries, 4));
-            const jitter_ms: u64 = @as(u64, @intCast(rng.intRangeAtMost(u16, 0, 500)));
-            const delay_ms = base_delay_ms + jitter_ms;
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`). The
+            // error we caught is a plain Zig error and cannot carry the
+            // headers, so they come from the per-request stash the transport
+            // fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            // This loop used to roll its own schedule -- 1s/2s/4s plus up to
+            // 500ms of jitter -- which was the only adapter that jittered at
+            // all and the only one on a different base. Both facts are now in
+            // the one shared helper, so an operator's `retry-after` and the
+            // jitter apply to every provider alike.
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             std.log.warn("local: request failed ({s}), retry {d}/{d} after {d}ms", .{ @errorName(err), retries + 1, self.retry_count, delay_ms });
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.

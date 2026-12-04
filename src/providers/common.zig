@@ -14,6 +14,13 @@ const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 const wire_protocol = @import("../core/wire_protocol.zig");
+/// Every string this file writes into a request body goes through `json_text`
+/// rather than `std.json.fmt` / `std.json.Stringify.encodeJsonStringChars`.
+/// Neither of those can be handed a tool result: `std.json.fmt` answers a
+/// `[]const u8` that is not valid UTF-8 with a JSON array of byte integers,
+/// and `encodeJsonStringChars` passes the bad bytes through raw. Both produce
+/// a body an OpenAI-shaped server answers with HTTP 400.
+const json_text = @import("../core/json_text.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
 /// effect on `std.log.scoped` call sites -- this file's HTTP retry trace is
 /// the shared client used by every provider, so tagging it `.api` gives the
@@ -87,15 +94,28 @@ pub var cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(f
 /// Set by `requestCancel`, cleared to `.none` by `beginNewRequest`.
 pub var cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none));
 
-/// The parsed inbound headers from the most recent HTTP error response
-/// (status >= 400). The retry path in `agent_history.callWithAdapter` consults
-/// these to honor `retry-after` / `anthropic-ratelimit-unified-reset` instead of
-/// guessing the backoff. The error path discards the headers from `HttpResult`
-/// (it returns a mapped Zig error, which cannot carry a payload), so they are
-/// stashed here right before mapping. The slice is heap-allocated with
-/// `last_response_headers_alloc`; `setLastResponseHeaders` frees the previous
-/// slice before replacing it. Single-threaded with respect to a given top-level
-/// model call (one curl in flight at a time), so no lock is needed.
+/// The parsed inbound headers from THIS ATTEMPT's HTTP error response (status
+/// >= 400), or an empty slice when this attempt got no HTTP response at all.
+/// Every adapter's `send` loop and the turn-level loop in
+/// `agent_history.callWithAdapter` consult them to honor `x-should-retry` and
+/// `retry-after` / `anthropic-ratelimit-unified-reset` instead of guessing. The
+/// error path discards the headers from `HttpResult` (it returns a mapped Zig
+/// error, which cannot carry a payload), so they are stashed here right before
+/// mapping. The slice is heap-allocated with `last_response_headers_alloc`;
+/// `setLastResponseHeaders` frees the previous slice before replacing it.
+/// Single-threaded with respect to a given top-level model call (one curl in
+/// flight at a time), so no lock is needed.
+///
+/// PER ATTEMPT, like `last_attempt_error_status` and for the same reason:
+/// `beginAttempt` clears it at the top of both transport paths. An attempt
+/// that never reached a server (ConnectionRefused / ConnectionTimeout, a curl
+/// that failed to spawn) has no headers of its own, and judging it by the
+/// PREVIOUS attempt's was two live regressions at once -- a stale
+/// `x-should-retry: false` aborted a retry loop on a genuinely retriable
+/// transport fault (the `false` carve-out covers `ServerOverloaded` /
+/// `HttpTransport`, not the connection errors the header-less table retried
+/// unconditionally), and a stale `retry-after: 60` turned that attempt's
+/// 100-200ms backoff into the one-minute ceiling.
 var last_response_headers: []const HeaderPair = &.{};
 var last_response_headers_alloc: ?std.mem.Allocator = null;
 
@@ -110,16 +130,17 @@ fn setLastResponseHeaders(allocator: std.mem.Allocator, headers: []const HeaderP
     last_response_headers_alloc = allocator;
 }
 
-/// The headers from the most recent HTTP error response, or an empty slice when
-/// none have been captured this request. Borrowed; valid until the next
-/// `setLastResponseHeaders` / `clearLastResponseHeaders` call.
+/// The headers from THIS attempt's HTTP error response, or an empty slice when
+/// the attempt got no HTTP response. Borrowed; valid until the next
+/// `setLastResponseHeaders` / `clearLastResponseHeaders` / `beginAttempt` call.
 pub fn lastResponseHeaders() []const HeaderPair {
     return last_response_headers;
 }
 
-/// Drop the cached error-response headers. Called from `beginNewRequest` at the
-/// start of each top-level model call so a stale header from an earlier turn
-/// cannot influence the next turn's retry timing, and to free the heap slice.
+/// Drop the cached error-response headers. Called from `beginAttempt` at the
+/// top of each transport attempt (so an attempt that got no response is judged
+/// on its own, empty, evidence) and from `beginNewRequest` at the start of each
+/// top-level model call, and in both cases to free the heap slice.
 pub fn clearLastResponseHeaders() void {
     if (last_response_headers_alloc) |a| {
         extractors.freeHeaderDump(a, last_response_headers);
@@ -181,8 +202,15 @@ pub fn lastErrorStatus() u16 {
 /// HTTP response"), so it needs the narrower value. 0 = no HTTP response.
 var last_attempt_error_status: u16 = 0;
 
+/// Reset everything that describes ONE transport attempt, at the top of both
+/// transport paths. The status and the inbound headers are reset together
+/// because they answer the same question -- "what did THIS attempt get back?"
+/// -- and both must read as "nothing" for an attempt that never reached a
+/// server. See `last_response_headers` for the two regressions a surviving
+/// header set caused.
 fn beginAttempt() void {
     last_attempt_error_status = 0;
+    clearLastResponseHeaders();
 }
 
 pub fn lastAttemptErrorStatus() u16 {
@@ -2059,6 +2087,48 @@ pub fn shouldRetryApiError(err: anyerror, headers: []const HeaderPair) bool {
     };
 }
 
+/// Ceiling on a single wait inside an adapter's own `send` retry loop. A
+/// `retry-after` is an instruction, but a hostile or buggy one must not be
+/// able to park a turn for hours; the turn-level loop clamps the same way.
+pub const ADAPTER_RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
+
+/// The base and cap of an adapter `send` loop's own exponential schedule:
+/// 100ms doubling to 30s. Named so the one test that asserts the schedule
+/// states the relationship instead of restating the numbers.
+pub const ADAPTER_RETRY_BASE_MS: u64 = 100;
+pub const ADAPTER_RETRY_MAX_MS: u64 = 30 * 1000;
+
+/// How long an adapter's `send` loop waits before retry number `retries`
+/// (0-based), given the failed response's headers.
+///
+/// One function for all eight adapters, because the rules are the same
+/// everywhere and every adapter that spelled them out itself got a different
+/// subset right:
+///
+///   1. A wait the SERVER asked for wins -- `retry-after`, or
+///      `anthropic-ratelimit-unified-reset`. "If the response has a
+///      `retry-after` header, the SDK waits as long as the header says." Only
+///      `anthropic.zig` honoured this; the seven OpenAI-shaped siblings
+///      retried a 429 that said "come back in 4 seconds" after 100ms, and
+///      `local.zig` was on a different base schedule again (1s/2s/4s).
+///   2. Otherwise this client's own exponential schedule, which
+///      `circuit_breaker.backoffDelayMs` already spreads by `[0, delay/4)` --
+///      the same +25% policy `backoff.withJitter` applies to the turn-level
+///      loop, which had no jitter at all. Only the COMPUTED wait is spread; a
+///      server-supplied one is an instruction, and padding it would be
+///      disobeying it.
+///   3. Clamped either way, so a hostile `retry-after: 86400` cannot park the
+///      turn for a day.
+pub fn adapterRetryDelayMs(headers: []const HeaderPair, retries: u8) u64 {
+    if (retry_after.serverRequestedDelayMs(headers, clock.nowMillis())) |asked| {
+        return @min(asked, ADAPTER_RETRY_DELAY_CEILING_MS);
+    }
+    const computed = circuit_breaker_mod.backoffDelayMs(retries, ADAPTER_RETRY_BASE_MS, ADAPTER_RETRY_MAX_MS);
+    return @min(computed, ADAPTER_RETRY_DELAY_CEILING_MS);
+}
+
+const retry_after = @import("../core/retry_after.zig");
+
 const circuit_breaker_mod = @import("circuit_breaker.zig");
 
 /// Gate a STREAMING request on the provider's circuit breaker.
@@ -3084,23 +3154,23 @@ pub fn appendToolsAndChoiceToBody(
 /// same marker). It addresses the adapter, so it is not text the model should
 /// ever read -- an adapter that splits on it drops it along the way, and every
 /// adapter that sends the prompt as one string goes through here instead of
-/// `std.json.fmt` so it drops it too.
+/// writing the prompt directly, so it drops it too.
 ///
 /// Allocation-free: the marker's two sides are escaped into one JSON string in
 /// place.
 pub fn writeSystemPromptJsonString(writer: anytype, text: []const u8) !void {
     const marker = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
     if (std.mem.indexOf(u8, text, marker) == null) {
-        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        try writer.print("{f}", .{json_text.fmt(text)});
         return;
     }
     try writer.writeAll("\"");
     var rest: usize = 0;
     while (std.mem.indexOfPos(u8, text, rest, marker)) |at| {
-        try std.json.Stringify.encodeJsonStringChars(text[rest..at], .{}, writer);
+        try json_text.writeChars(writer, text[rest..at]);
         rest = at + marker.len;
     }
-    try std.json.Stringify.encodeJsonStringChars(text[rest..], .{}, writer);
+    try json_text.writeChars(writer, text[rest..]);
     try writer.writeAll("\"");
 }
 
@@ -3184,7 +3254,7 @@ pub fn writeMultiTurnMessagesWithOptions(
         if (instructions_region.len > 0) {
             if (msg_count > 0) try writer.writeAll(",");
             try writer.writeAll("{\"role\":\"system\",\"content\":");
-            try writer.print("{f}", .{std.json.fmt(instructions_region, .{})});
+            try writer.print("{f}", .{json_text.fmt(instructions_region)});
             try writer.writeAll("}");
             msg_count += 1;
         }
@@ -3223,7 +3293,7 @@ pub fn writeMultiTurnMessagesWithOptions(
                 try writer.writeAll("]}");
             } else {
                 try writer.print("{{\"role\":\"{s}\",\"content\":", .{role});
-                try writer.print("{f}", .{std.json.fmt(turn.content, .{})});
+                try writer.print("{f}", .{json_text.fmt(turn.content)});
                 try writer.writeAll("}");
             }
             msg_count += 1;
@@ -3236,14 +3306,14 @@ pub fn writeMultiTurnMessagesWithOptions(
         if (user_turn.len > 0) {
             if (msg_count > 0) try writer.writeAll(",");
             try writer.writeAll("{\"role\":\"user\",\"content\":");
-            try writer.print("{f}", .{std.json.fmt(user_turn, .{})});
+            try writer.print("{f}", .{json_text.fmt(user_turn)});
             try writer.writeAll("}");
         }
     } else {
         // No history: send full prompt as single user message (backwards compat)
         if (msg_count > 0) try writer.writeAll(",");
         try writer.writeAll("{\"role\":\"user\",\"content\":");
-        try writer.print("{f}", .{std.json.fmt(request.prompt, .{})});
+        try writer.print("{f}", .{json_text.fmt(request.prompt)});
         try writer.writeAll("}");
     }
 
@@ -3308,18 +3378,18 @@ fn writeToolResultTextWithoutImages(writer: anytype, content: []const u8) !void 
     var wrote_any = false;
     while (nextImageSegment(remaining)) |seg| {
         if (seg.pre_text.len > 0) {
-            if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
-            try std.json.Stringify.encodeJsonStringChars(seg.pre_text, .{}, writer);
+            if (wrote_any) try json_text.writeChars(writer, "\n");
+            try json_text.writeChars(writer, seg.pre_text);
             wrote_any = true;
         }
-        if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
-        try std.json.Stringify.encodeJsonStringChars(TOOL_RESULT_IMAGE_PLACEHOLDER, .{}, writer);
+        if (wrote_any) try json_text.writeChars(writer, "\n");
+        try json_text.writeChars(writer, TOOL_RESULT_IMAGE_PLACEHOLDER);
         wrote_any = true;
         remaining = remaining[seg.consumed..];
     }
     if (remaining.len > 0) {
-        if (wrote_any) try std.json.Stringify.encodeJsonStringChars("\n", .{}, writer);
-        try std.json.Stringify.encodeJsonStringChars(remaining, .{}, writer);
+        if (wrote_any) try json_text.writeChars(writer, "\n");
+        try json_text.writeChars(writer, remaining);
     }
     try writer.writeAll("\"");
 }
@@ -3416,12 +3486,12 @@ fn writeWireMessagesAsOpenAi(
                         if (msg_count.* > 0) try writer.writeAll(",");
                         try writer.print(
                             "{{\"role\":\"tool\",\"tool_call_id\":{f},\"content\":",
-                            .{std.json.fmt(tr.tool_use_id, .{})},
+                            .{json_text.fmt(tr.tool_use_id)},
                         );
                         if (hasImageSegment(tr.content)) {
                             try writeToolResultTextWithoutImages(writer, tr.content);
                         } else {
-                            try writer.print("{f}", .{std.json.fmt(tr.content, .{})});
+                            try writer.print("{f}", .{json_text.fmt(tr.content)});
                         }
                         try writer.writeAll("}");
                         msg_count.* += 1;
@@ -3484,11 +3554,16 @@ fn writeWireMessagesAsOpenAi(
                         if (written > 0) try writer.writeAll(",");
                         try writer.print(
                             "{{\"id\":{f},\"type\":\"function\",\"function\":{{\"name\":{f},\"arguments\":",
-                            .{ std.json.fmt(tu.id, .{}), std.json.fmt(tu.name, .{}) },
+                            .{ json_text.fmt(tu.id), json_text.fmt(tu.name) },
                         );
                         switch (options.arguments) {
-                            .json_string => try writer.print("{f}", .{std.json.fmt(tu.input, .{})}),
-                            .json_object => try writer.writeAll(tu.input),
+                            // A JSON-encoded string: quote the document. A raw
+                            // object: copy it. Either way the bytes have to be
+                            // valid UTF-8 -- the model's own tool-call stream
+                            // can carry a truncated multibyte sequence just as
+                            // easily as a tool result can.
+                            .json_string => try writer.print("{f}", .{json_text.fmt(tu.input)}),
+                            .json_object => try json_text.writeRawJsonUtf8(writer, tu.input),
                         }
                         try writer.writeAll("}}");
                         written += 1;
@@ -3545,7 +3620,7 @@ fn writeWireTextContent(
         for (content) |block| {
             switch (block) {
                 .text => |t| if (t.text.len > 0) {
-                    try writer.print("{f}", .{std.json.fmt(t.text, .{})});
+                    try writer.print("{f}", .{json_text.fmt(t.text)});
                     return;
                 },
                 else => {},
@@ -3561,8 +3636,8 @@ fn writeWireTextContent(
     for (content) |block| {
         switch (block) {
             .text => |t| if (t.text.len > 0) {
-                if (written > 0) try std.json.Stringify.encodeJsonStringChars("\n\n", .{}, writer);
-                try std.json.Stringify.encodeJsonStringChars(t.text, .{}, writer);
+                if (written > 0) try json_text.writeChars(writer, "\n\n");
+                try json_text.writeChars(writer, t.text);
                 written += 1;
             },
             else => {},
@@ -3619,7 +3694,7 @@ fn writeContentWithImages(writer: anytype, content: []const u8) !void {
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
@@ -3638,7 +3713,7 @@ fn writeContentWithImages(writer: anytype, content: []const u8) !void {
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -3655,16 +3730,16 @@ pub fn writeContentWithImagesAnthropic(writer: anytype, content: []const u8) !vo
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
 
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
-        try writer.print("{f}", .{std.json.fmt(seg.media_type, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.media_type)});
         try writer.writeAll(",\"data\":");
-        try writer.print("{f}", .{std.json.fmt(seg.base64_data, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.base64_data)});
         try writer.writeAll("}}");
         first = false;
 
@@ -3674,7 +3749,7 @@ pub fn writeContentWithImagesAnthropic(writer: anytype, content: []const u8) !vo
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -3690,16 +3765,16 @@ pub fn writeContentWithImagesGemini(writer: anytype, content: []const u8) !void 
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
 
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"inline_data\":{\"mime_type\":");
-        try writer.print("{f}", .{std.json.fmt(seg.media_type, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.media_type)});
         try writer.writeAll(",\"data\":");
-        try writer.print("{f}", .{std.json.fmt(seg.base64_data, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.base64_data)});
         try writer.writeAll("}}");
         first = false;
 
@@ -3713,7 +3788,7 @@ pub fn writeContentWithImagesGemini(writer: anytype, content: []const u8) !void 
         // outright (`Unknown name "type" at 'contents[N].parts[M]'`), so the
         // whole request 400s. Same shape as the `pre_text` branch above.
         try writer.writeAll("{\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -3853,6 +3928,166 @@ test "bench-r11: a tool round goes out in the native chat-completions shape" {
     try testing.expect(tool_msg.? < budget_at);
     // And nothing claims an empty tool-call list.
     try testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\":[]") == null);
+}
+
+/// Build the OpenAI-shaped request body for one tool round whose tool result,
+/// and the user packet that re-embeds it, are `tool_output`. Returns the body;
+/// caller frees.
+fn openAiBodyForToolOutput(allocator: std.mem.Allocator, tool_output: []const u8) ![]u8 {
+    // Both carriers of the bad bytes in the live failure: the `role:"tool"`
+    // message AND the regenerated `[WORKING_CONTEXT]` user packet, which
+    // quotes the same tool output back. The captured 400 named each of them in
+    // turn depending on which message the server's validator reached first.
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "cat the file" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{\"command\":\"cat f\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = tool_output, .is_error = false } },
+            .{ .text = .{ .text = "[WORKING_CONTEXT]\nlast tool output was: " } },
+            .{ .text = .{ .text = tool_output } },
+        } },
+    };
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &msgs,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    return allocator.dupe(u8, buf.items());
+}
+
+/// Build the Anthropic-shaped `messages` array for the same round. The
+/// Anthropic path writes its blocks through `wire_protocol.ContentBlock.toJson`
+/// rather than this file's OpenAI renderer, so it needs its own check -- it
+/// carried the identical latent defect.
+fn anthropicMessagesForToolOutput(allocator: std.mem.Allocator, tool_output: []const u8) ![]u8 {
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "cat the file" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{\"command\":\"cat f\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = tool_output, .is_error = false } },
+            .{ .text = .{ .text = tool_output } },
+        } },
+    };
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try buf.writer().writeAll("[");
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try buf.writer().writeAll(",");
+        try m.toJson(buf.writer());
+    }
+    try buf.writer().writeAll("]");
+    return allocator.dupe(u8, buf.items());
+}
+
+test "bench-r16: a tool result with a stray byte still makes a valid request body" {
+    // THE live failure, minimised. `printf 'A\xe6B\n'` leaves a lone 0xE6 (a
+    // 3-byte UTF-8 lead with nothing behind it) in the Bash result -- which is
+    // also what `cat -et` does to a Japanese cell, by rendering the multibyte
+    // sequence in BSD meta-notation and splitting the sequence.
+    //
+    // `std.json.fmt` answered that slice with `[65,230,66,10]` -- a JSON ARRAY
+    // OF BYTE INTEGERS where the schema wants a string -- so the next request
+    // came back `1 validation error for ValidatorIterator / 0 / Input should
+    // be a valid dictionary [type=dict_type, input_value=36, input_type=int]`,
+    // HTTP 400, and the turn died with the model's second tool call never made.
+    const allocator = testing.allocator;
+    const body = try openAiBodyForToolOutput(allocator, "A\xe6B\n");
+    defer allocator.free(body);
+
+    // The content is a STRING with a visible replacement, not an array.
+    try testing.expect(std.mem.indexOf(u8, body, "\"content\":\"A\\ufffdB\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "[65,230,66") == null);
+
+    // And the whole body is valid JSON and valid UTF-8, which is the contract.
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    try testing.expect(std.unicode.utf8ValidateSlice(body));
+}
+
+test "bench-r16: every tricky byte class leaves both provider shapes with a valid body" {
+    // The scenario writes a file with quotes, commas, semicolons, unicode and
+    // control characters and then cats it, so the encoder has to survive all
+    // of them at once -- plus the byte classes the lane called out by name.
+    const allocator = testing.allocator;
+    const cases = [_][]const u8{
+        // Quotes, commas, semicolons, unicode: the scenario's own payload.
+        "name,\"value\";note\n\u{65E5}\u{672C}\u{8A9E},\u{1F600}\n",
+        // A truncated multibyte sequence, mid-string and at the very end.
+        "a\xe6b",
+        "trailing\xe6",
+        // A UTF-8-encoded lone surrogate (what a CESU-8 / WTF-8 producer emits).
+        "\xed\xa0\x80",
+        // An over-long encoding of '/', the classic security-filter bypass.
+        "\xc0\xaf",
+        // Unescaped control characters and a NUL -- legal JSON once escaped,
+        // so these must survive as `\u0000` / `\u001b`, not as replacements.
+        "ctrl\x00\x01\x1b\x1f",
+        // Bytes that can never lead a valid scalar.
+        "\xff\xfe\xf5",
+        // A backslash run that could be mistaken for an over-long JSON escape.
+        "\\\\u0041\\u{\\",
+    };
+    for (cases) |tool_output| {
+        for ([_]bool{ true, false }) |openai_shape| {
+            const body = if (openai_shape)
+                try openAiBodyForToolOutput(allocator, tool_output)
+            else
+                try anthropicMessagesForToolOutput(allocator, tool_output);
+            defer allocator.free(body);
+
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.log.err("body is not valid UTF-8 (openai_shape={}): {any}", .{ openai_shape, tool_output });
+                return error.TestUnexpectedResult;
+            }
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
+                std.log.err("body does not parse (openai_shape={}): {any} -> {t}", .{ openai_shape, tool_output, e });
+                return error.TestUnexpectedResult;
+            };
+            defer parsed.deinit();
+            // No byte-integer array anywhere: the one shape the servers reject.
+            try testing.expect(std.mem.indexOf(u8, body, "\"content\":[1") == null);
+        }
+    }
+}
+
+test "bench-r16: a tool call whose arguments carry a stray byte stays a valid body" {
+    // The other direction: the model's OWN tool-call stream can carry a bad
+    // byte, and `function.arguments` is a JSON document copied through rather
+    // than quoted, so a raw copy put the bad byte straight on the wire.
+    const allocator = testing.allocator;
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "c1", .name = "Write", .input = "{\"path\":\"a\xe6b\"}" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &msgs,
+    };
+
+    // Both dialects: OpenAI's JSON-encoded-string `arguments` and Ollama's
+    // raw-object spelling.
+    for ([_]ToolArgumentsShape{ .json_string, .json_object }) |shape| {
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = shape });
+        const body = buf.items();
+        try testing.expect(std.unicode.utf8ValidateSlice(body));
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+    }
 }
 
 test "bench-r11: a tool-call-only assistant turn still reaches the wire" {
@@ -4710,10 +4945,21 @@ test "every sibling adapter routes its wire model id through wireModelId" {
         .{ .name = "gemini.zig", .src = @embedFile("gemini.zig") },
         .{ .name = "azure.zig", .src = @embedFile("azure.zig") },
     };
+    // Both spellings of "write this string into the body": the request-validity
+    // lane moved every body site off `std.json.fmt` and onto `json_text.fmt`
+    // (so a tool result that is not valid UTF-8 cannot become a JSON array of
+    // byte integers), and this guard has to name the new one or it would stop
+    // catching the regression it exists for.
+    const raw_model_emissions = [_][]const u8{
+        "std.json.fmt(request.model",
+        "json_text.fmt(request.model",
+    };
     for (adapters) |a| {
-        if (std.mem.indexOf(u8, a.src, "std.json.fmt(request.model") != null) {
-            std.log.err("{s} emits request.model without wireModelId", .{a.name});
-            return error.TestUnexpectedResult;
+        for (raw_model_emissions) |needle| {
+            if (std.mem.indexOf(u8, a.src, needle) != null) {
+                std.log.err("{s} emits request.model without wireModelId", .{a.name});
+                return error.TestUnexpectedResult;
+            }
         }
         if (std.mem.indexOf(u8, a.src, "wireModelId") == null) {
             std.log.err("{s} never calls common.wireModelId", .{a.name});
@@ -4723,7 +4969,9 @@ test "every sibling adapter routes its wire model id through wireModelId" {
     // anthropic.zig is the exception: it owns `wireModel`, which strips the
     // suffix AND decides the beta header, and has its own tests for both.
     const anthropic_src = @embedFile("anthropic.zig");
-    try testing.expect(std.mem.indexOf(u8, anthropic_src, "std.json.fmt(request.model") == null);
+    for (raw_model_emissions) |needle| {
+        try testing.expect(std.mem.indexOf(u8, anthropic_src, needle) == null);
+    }
     try testing.expect(std.mem.indexOf(u8, anthropic_src, "wireModel(request.model)") != null);
 }
 
@@ -5050,6 +5298,45 @@ test "lastAttemptErrorStatus is per attempt, not per request" {
     try testing.expectEqual(@as(u16, 0), lastAttemptErrorStatus());
     // The request-scoped stash the SDK result envelope reads is untouched.
     try testing.expectEqual(@as(u16, 529), lastErrorStatus());
+}
+
+// The inbound HEADERS are per attempt for the same reason the status is, and
+// they are what the retry DECISION and the retry TIMING are read from -- so
+// inheriting them from the previous attempt was two regressions at once.
+test "the error-response header stash is per attempt, not per request" {
+    beginNewRequest();
+    defer beginNewRequest();
+
+    // Attempt 1 really did get this 408: `x-should-retry: false` is its own
+    // server's word and is obeyed (the loopback 408 row in
+    // `retry_policy_tests.zig` pins that end to end), and `retry-after: 60`
+    // is an instruction rather than a guess, so it is obeyed to the second.
+    const from_attempt_one = [_]HeaderPair{
+        .{ .name = "x-should-retry", .value = "false" },
+        .{ .name = "retry-after", .value = "60" },
+    };
+    setLastResponseHeadersForTest(&from_attempt_one);
+    try testing.expect(!shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+    try testing.expectEqual(@as(u64, 60_000), adapterRetryDelayMs(lastResponseHeaders(), 0));
+
+    // Attempt 2 never reached a server: curl could not connect, so there is no
+    // response and therefore no header to read.
+    beginAttempt();
+    try testing.expectEqual(@as(usize, 0), lastResponseHeaders().len);
+
+    // (1) It is judged on the header-less table, which retries a transport
+    // fault unconditionally. The `false` carve-out above covers only
+    // `ServerOverloaded` / `HttpTransport`, so a surviving header aborted the
+    // whole loop on a failure that had every chance of succeeding on replay.
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionRefused, lastResponseHeaders()));
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+
+    // (2) And promptly: the computed schedule's first step plus at most the
+    // documented +25% of jitter, not the minute the EARLIER response asked
+    // for. (`core/backoff.zig` owns the exhaustive test of the arithmetic.)
+    const delay = adapterRetryDelayMs(lastResponseHeaders(), 0);
+    try testing.expect(delay >= ADAPTER_RETRY_BASE_MS);
+    try testing.expect(delay <= ADAPTER_RETRY_BASE_MS * 5 / 4);
 }
 
 test "describeProviderError surfaces actionable text for RequestTooLarge" {

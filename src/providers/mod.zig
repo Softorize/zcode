@@ -16,8 +16,12 @@ const credential_helper = @import("../core/credential_helper.zig");
 // stand-in and a real curl, so they live in their own file rather than inside
 // `common.zig`; this reference is what pulls them into `zig build test`, which
 // collects tests by import graph from `src/main.zig`.
+// Test-only, same reason: the retry table and the request-body validity
+// contract are only observable from the far side of a socket -- how many
+// requests one failure cost, and whether a strict server accepts the body.
 test {
     _ = @import("transport_timeout_tests.zig");
+    _ = @import("retry_policy_tests.zig");
 }
 
 pub const AdapterOverrides = struct {

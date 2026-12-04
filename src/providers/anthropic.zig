@@ -3,6 +3,11 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
@@ -10,7 +15,6 @@ const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 const comptime_str = @import("../core/comptime_str.zig");
 const wire_protocol = @import("../core/wire_protocol.zig");
-const retry_after = @import("../core/retry_after.zig");
 const wire_limits = @import("../core/wire_limits.zig");
 const extra_body = @import("../core/extra_body.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
@@ -23,12 +27,6 @@ const effort_level = @import("../core/effort_level.zig");
 /// on the wire; without this token the API keeps the standard 200k window even
 /// when the caller believes it has a megatoken.
 const context_1m_beta = "context-1m-2025-08-07";
-
-/// Upper bound on a single header-driven retry wait. A server (or a hostile
-/// endpoint impersonating one) that answers `retry-after: 86400` must not be
-/// able to park the turn for a day; the turn fails and the caller decides.
-/// Generous enough for every real rate-limit window the API hands out.
-const RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
 
 /// How a model id reaches the wire, and whether this request wants the
 /// 1M-context beta.
@@ -426,11 +424,13 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // "do not retry" burned the whole budget.
             const response_headers = common.lastResponseHeaders();
             if (!common.shouldRetryApiError(err, response_headers) or retries >= self.retry_count) return err;
-            const computed_ms: u64 = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
-            const delay_ms: u64 = @min(
-                retry_after.effectiveDelayMs(response_headers, clock.nowMillis(), computed_ms),
-                RETRY_DELAY_CEILING_MS,
-            );
+            // The schedule, the `retry-after` precedence and the clamp are now
+            // `common.adapterRetryDelayMs`, shared with every sibling adapter
+            // -- which is also where the jitter was added, so a fleet of
+            // clients that failed on the same hiccup no longer comes back in
+            // lockstep. The class decision above stays this adapter's, because
+            // only Anthropic's loop hands an overload straight up.
+            const delay_ms: u64 = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -813,7 +813,7 @@ fn writeCacheControl(writer: anytype, ttl: []const u8) !void {
     try writer.writeAll("\"cache_control\":{\"type\":\"ephemeral\"");
     if (ttl.len > 0) {
         try writer.writeAll(",\"ttl\":");
-        try writer.print("{f}", .{std.json.fmt(ttl, .{})});
+        try writer.print("{f}", .{json_text.fmt(ttl)});
     }
     try writer.writeAll("}");
 }
@@ -862,7 +862,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // outright (the suffix becomes the `context-1m` beta token on the header
     // instead); `modelOverrides` then substitutes the provider-specific id an
     // administrator routes this model version to. See `wireModelId`.
-    try writer.print("{f}", .{std.json.fmt(wireModelId(request), .{})});
+    try writer.print("{f}", .{json_text.fmt(wireModelId(request))});
     try writer.print(",\"max_tokens\":{d}", .{wire_max_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
@@ -920,7 +920,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     if (effort_level.resolveWireEffort(request.reasoning_effort, request.effort_cap, request.model)) |eff| {
         if (eff.wireName()) |level_name| {
             try writer.writeAll(",\"output_config\":{\"effort\":");
-            try writer.print("{f}", .{std.json.fmt(level_name, .{})});
+            try writer.print("{f}", .{json_text.fmt(level_name)});
             try writer.writeAll("}");
         }
     }
@@ -950,11 +950,11 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             // the marker is absent.
             if (sp_split) |sys| {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(sys.head, .{})});
+                try writer.print("{f}", .{json_text.fmt(sys.head)});
                 try writer.writeAll(",");
                 try writeCacheControl(writer, cache_ttl);
                 try writer.writeAll("},{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(sys.tail, .{})});
+                try writer.print("{f}", .{json_text.fmt(sys.tail)});
                 try writer.writeAll("}]");
             } else {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
@@ -970,7 +970,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             try writer.writeAll(",");
             try writeCacheControl(writer, cache_ttl);
             try writer.writeAll("},{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(reprompt_buf.items()[2..], .{})});
+            try writer.print("{f}", .{json_text.fmt(reprompt_buf.items()[2..])});
             try writer.writeAll("}]");
         } else {
             // No caching: write base + any reprompt addendum as a plain string.
@@ -1016,10 +1016,10 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         if (request.tool_schemas.len > 0) {
             try writer.writeAll(",\"tool_choice\":");
             if (std.mem.eql(u8, choice, "auto") or std.mem.eql(u8, choice, "any") or std.mem.eql(u8, choice, "none")) {
-                try writer.print("{{\"type\":{f}}}", .{std.json.fmt(choice, .{})});
+                try writer.print("{{\"type\":{f}}}", .{json_text.fmt(choice)});
             } else {
                 try writer.writeAll("{\"type\":\"tool\",\"name\":");
-                try writer.print("{f}", .{std.json.fmt(choice, .{})});
+                try writer.print("{f}", .{json_text.fmt(choice)});
                 try writer.writeAll("}");
             }
         }
@@ -1030,9 +1030,9 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         for (request.tool_schemas, 0..) |schema, idx| {
             if (idx > 0) try writer.writeAll(",");
             try writer.writeAll("{\"name\":");
-            try writer.print("{f}", .{std.json.fmt(schema.name, .{})});
+            try writer.print("{f}", .{json_text.fmt(schema.name)});
             try writer.writeAll(",\"description\":");
-            try writer.print("{f}", .{std.json.fmt(schema.description, .{})});
+            try writer.print("{f}", .{json_text.fmt(schema.description)});
             try writer.writeAll(",\"input_schema\":");
             // json_schema is already a JSON object literal (string),
             // so embed it raw rather than quoting it into a string.
@@ -1100,17 +1100,17 @@ fn writeUserTextContent(
         try common.writeContentWithImagesAnthropic(writer, text);
     } else if (can_cache) {
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.stable_prefix, .{})});
+        try writer.print("{f}", .{json_text.fmt(split.stable_prefix)});
         try writer.writeAll(",");
         try writeCacheControl(writer, cache_ttl);
         try writer.writeAll("},");
 
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.volatile_suffix, .{})});
+        try writer.print("{f}", .{json_text.fmt(split.volatile_suffix)});
         try writer.writeAll("}");
     } else {
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        try writer.print("{f}", .{json_text.fmt(text)});
         try writer.writeAll("}");
     }
 }
@@ -1138,7 +1138,7 @@ fn writeWireMessages(
     try writer.writeAll("[");
     for (msgs, 0..) |msg, msg_index| {
         if (msg_index > 0) try writer.writeByte(',');
-        try writer.print("{{\"role\":{f},\"content\":[", .{std.json.fmt(msg.role, .{})});
+        try writer.print("{{\"role\":{f},\"content\":[", .{json_text.fmt(msg.role)});
         for (msg.content, 0..) |block, block_index| {
             if (block_index > 0) try writer.writeByte(',');
             switch (block) {
@@ -1162,7 +1162,7 @@ fn writeWireMessages(
                     if (common.hasImageSegment(tr.content)) {
                         try writer.print(
                             "{{\"type\":\"tool_result\",\"tool_use_id\":{f},\"content\":[",
-                            .{std.json.fmt(tr.tool_use_id, .{})},
+                            .{json_text.fmt(tr.tool_use_id)},
                         );
                         try common.writeContentWithImagesAnthropic(writer, tr.content);
                         try writer.print("],\"is_error\":{}}}", .{tr.is_error});

@@ -1,6 +1,7 @@
 const std = @import("std");
 const std_io = @import("../core/std_io.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const json_text = @import("../core/json_text.zig");
 
 pub const TokenUsage = struct {
     input_tokens: ?usize = null,
@@ -1185,32 +1186,28 @@ pub fn extractNativeToolCalls(allocator: std.mem.Allocator, response_json: []con
     return out.toOwnedSlice() catch "";
 }
 
+/// RFC 8259 requires every code point below 0x20 to be escaped, and §8.1
+/// requires the document to be valid UTF-8. Both rules were broken here
+/// before `core/json_text.zig` existed, and both broke the same two
+/// consumers:
+///
+///   * The internal `tool_calls_json` array this file builds from the MODEL'S
+///     OWN tool-call arguments, which can carry any byte. A single 0x0c made
+///     `core/parse_json.zig` reject the array, and the tool call was then
+///     silently dropped -- the turn looked like an empty or garbled response
+///     with no error anywhere.
+///   * The request bodies `providers/common.zig` writes through this function
+///     (the structured-output schema name/description and `tool_choice`),
+///     where a byte that is not part of a valid UTF-8 scalar is an invalid
+///     request body a strict server answers with HTTP 400.
+///
+/// So this is now one thin wrapper over the shared encoder: control bytes
+/// escaped, invalid UTF-8 replaced visibly with U+FFFD, everything else
+/// untouched. Error-swallowing is the long-standing contract of this helper
+/// (it writes into a caller-owned `StringBuilder` and its callers have no
+/// error path), so it is kept.
 pub fn writeJsonEscapedString(out: *std_io.StringBuilder, s: []const u8) void {
-    for (s) |ch| {
-        switch (ch) {
-            '"' => out.writer().writeAll("\\\"") catch return,
-            '\\' => out.writer().writeAll("\\\\") catch return,
-            '\n' => out.writer().writeAll("\\n") catch return,
-            '\r' => out.writer().writeAll("\\r") catch return,
-            '\t' => out.writer().writeAll("\\t") catch return,
-            // RFC 8259 requires every code point below 0x20 to be escaped.
-            // Passing them through produced a document no JSON parser
-            // accepts. The reachable path is the internal `tool_calls_json`
-            // array this file builds from the MODEL'S OWN tool-call
-            // arguments, which can carry any byte: a single 0x0c made
-            // `core/parse_json.zig` reject the array, and the tool call was
-            // then silently dropped -- the turn looked like an empty or
-            // garbled response with no error anywhere.
-            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
-                const hex = "0123456789abcdef";
-                var esc: [6]u8 = .{ '\\', 'u', '0', '0', 0, 0 };
-                esc[4] = hex[(ch >> 4) & 0x0f];
-                esc[5] = hex[ch & 0x0f];
-                out.writer().writeAll(&esc) catch return;
-            },
-            else => out.writer().writeByte(ch) catch return,
-        }
-    }
+    json_text.writeChars(out.writer(), s) catch return;
 }
 
 /// One inbound HTTP response header. Names are lowercased on parse (HTTP
