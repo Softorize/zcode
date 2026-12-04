@@ -1849,6 +1849,28 @@ pub fn main(init: std.process.Init) !void {
         ));
     }
 
+    // The `--add-dir` roots, as discovery roots for the configuration types
+    // the permissions page says a flag-added directory contributes. Consumed
+    // today by `core/skills.zig` (`.claude/skills`) and `core/agents.zig`
+    // (`.claude/agents`); the table's third row, `.claude/commands`, is still
+    // unread -- `core/commands.zig` has no consumer of this list yet, so an
+    // added directory's command files do not load.
+    //
+    // Separate from the sandbox's `additional_directories` list on purpose --
+    // see `core/discovery_roots.zig` for why `permissions.additionalDirectories`
+    // may not come this way.
+    //
+    // Installed from `opts.add_dir`, the flag carrier, rather than from
+    // `cfg.additional_directories`, which `config_mod.load` below also unions
+    // the settings array into.
+    //
+    // Deliberately AFTER `installEnabledSources`: `configRoots` consults the
+    // `project` source gate, and a `--setting-sources user` run must see the
+    // selection already installed.
+    if (opts.add_dir) |raw| {
+        @import("core/discovery_roots.zig").installFromCsv(raw);
+    }
+
     // Workspace trust needs to know which kind of run this is before anything
     // reads a repo-supplied settings file, because the documented trust table
     // is per run kind: a `-p`/SDK session "runs the hooks in a project's
@@ -4682,6 +4704,7 @@ test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" 
             null,
             &.{},
             cfg.default_model,
+            false,
         );
         defer built.envelope.deinit();
 
