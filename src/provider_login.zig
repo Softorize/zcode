@@ -452,7 +452,7 @@ fn readLineNoEcho(allocator: std.mem.Allocator, max: usize) !?[]u8 {
     const saved = termios_safe.get(fd) orelse return readLine(allocator, max);
 
     var quiet = saved;
-    quiet.lflag.ECHO = false;
+    quiet.attrs.lflag.ECHO = false;
     if (!termios_safe.set(fd, .NOW, &quiet)) return readLine(allocator, max);
     defer _ = termios_safe.set(fd, .NOW, &saved);
 

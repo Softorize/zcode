@@ -11,7 +11,7 @@ const repl_help = @import("repl_help.zig");
 
 pub const TerminalRawMode = struct {
     enabled: bool = false,
-    saved: std.posix.termios = undefined,
+    saved: termios_safe.Termios = .{ .attrs = undefined },
 
     pub fn enable(self: *TerminalRawMode) void {
         const fd = std.Io.File.stdin().handle;
@@ -25,18 +25,18 @@ pub const TerminalRawMode = struct {
         self.saved = current;
 
         var raw = current;
-        raw.lflag.ICANON = false;
-        raw.lflag.ECHO = false;
-        raw.lflag.ECHOE = false;
-        raw.lflag.ECHOK = false;
-        raw.lflag.ECHONL = false;
-        raw.lflag.ECHOCTL = false;
-        raw.lflag.ECHOKE = false;
-        raw.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
-        raw.iflag.IXON = false;
-        raw.iflag.ICRNL = false;
-        raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-        raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+        raw.attrs.lflag.ICANON = false;
+        raw.attrs.lflag.ECHO = false;
+        raw.attrs.lflag.ECHOE = false;
+        raw.attrs.lflag.ECHOK = false;
+        raw.attrs.lflag.ECHONL = false;
+        raw.attrs.lflag.ECHOCTL = false;
+        raw.attrs.lflag.ECHOKE = false;
+        raw.attrs.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
+        raw.attrs.iflag.IXON = false;
+        raw.attrs.iflag.ICRNL = false;
+        raw.attrs.cc[@backingInt(std.posix.V.MIN)] = 1;
+        raw.attrs.cc[@backingInt(std.posix.V.TIME)] = 0;
 
         if (!termios_safe.set(fd, .NOW, &raw)) return;
         self.enabled = true;

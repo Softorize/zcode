@@ -4,7 +4,7 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
-### Parity benchmark, round 14 (0.12.92)
+### Parity benchmark, round 14 (0.12.93)
 
 Round 14 of the parity loop, six lanes. The scripted suite gains one scenario
 (516 ids in `bench/reference_status.json`, reference 2.1.333 passing it) and the
@@ -341,7 +341,34 @@ documentation file.
   what is left -- setting aside the two search tools that removing the shell is
   documented to restore -- is still a strictly smaller set. The count on its own
   had stopped being a narrowing proxy for exactly the reason above.
-- build.zig.zon: 0.12.91 -> 0.12.92.
+- fix(repl): an interactive session no longer aborts at startup on Linux. Zig's
+  `std.posix.termios` on Linux is the KERNEL's `struct termios` -- `NCCS = 19`,
+  44 bytes, no `c_ispeed`/`c_ospeed` -- but zcode links libc, so the
+  `tcgetattr` it actually calls is glibc's, whose `struct termios` is the
+  userspace one: `NCCS = 32` plus the two speed fields, 60 bytes, every one of
+  which glibc fills. Handing libc a `std.posix.termios` was therefore a
+  16-byte stack buffer overflow on every call. It was invisible on macOS (whose
+  `std.c.termios` IS the libc layout) and wherever the bytes past the buffer
+  were dead; in `TerminalRawMode.enable` the stack canary sat exactly there, so
+  the overflow tripped `__stack_chk_fail` -> compiler_rt's no-message panic ->
+  `@trap()`, and the interactive session died with an illegal instruction
+  before it could put the terminal in raw mode. `bench/tui/` on ubuntu-latest
+  recorded it as all 23 of 25 scenarios that reach fullscreen failing with exit
+  134 and a trace blaming the last line of `enable` -- the frame epilogue,
+  where the canary is checked. The round-13 `termios_safe` change did not fix
+  this: `std.posix.tcgetattr` has the same overflow, so the trap simply moved
+  from the errno `unreachable` to the canary.
+- `core/termios_safe.zig` now owns a `Termios` type -- Zig's struct plus a tail
+  sized so what libc writes cannot leave the buffer -- and `get`/`set` take and
+  return it. The tail is carried, never invented: it holds `c_cc[19..32]` and
+  the `c_ispeed`/`c_ospeed` pair, so a `get` then `set` round trip hands the
+  terminal back its own line speed instead of a zeroed one. `repl_input`,
+  `term_restore` and `provider_login`'s no-echo read go through the new type;
+  two tests pin the size invariant and the round trip. Verified at the machine
+  level by cross-compiling `x86_64-linux-gnu` and disassembling both
+  `tcgetattr` call sites: before, `enable`'s buffer sat 56 bytes below a canary
+  libc writes 60 bytes past; after, 120 bytes below it.
+- build.zig.zon: 0.12.91 -> 0.12.93.
 
 ### Parity benchmark, round 13 (0.12.90)
 

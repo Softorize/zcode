@@ -28,7 +28,7 @@ var raw_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// The termios captured by the last `remember` call. Only valid while
 /// `raw_active` is set.
-var saved_termios: std.posix.termios = undefined;
+var saved_termios: termios_safe.Termios = .{ .attrs = undefined };
 
 /// The stdin fd raw mode was applied to (normally `STDIN_FILENO`).
 var raw_fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
@@ -56,7 +56,7 @@ pub const reset_sequence =
 
 /// Record the pre-raw termios so an abnormal exit can put it back. Called by
 /// `TerminalRawMode.enable` right after its own `tcsetattr` succeeds.
-pub fn remember(fd: std.posix.fd_t, saved: std.posix.termios) void {
+pub fn remember(fd: std.posix.fd_t, saved: termios_safe.Termios) void {
     saved_termios = saved;
     raw_fd.store(@intCast(fd), .release);
     raw_active.store(true, .release);
@@ -118,7 +118,7 @@ test "reset_sequence disables every mode the REPL enables" {
 
 test "remember then forget clears the raw-active flag" {
     try testing.expect(!isRawActive());
-    const current: std.posix.termios = undefined;
+    const current: termios_safe.Termios = .{ .attrs = undefined };
     remember(std.posix.STDIN_FILENO, current);
     try testing.expect(isRawActive());
     forget();

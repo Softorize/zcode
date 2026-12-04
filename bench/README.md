@@ -105,7 +105,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 516 / 516 = 100%** (zcode 0.12.92, reference `claude` 2.1.333).
+**Current score: 516 / 516 = 100%** (zcode 0.12.93, reference `claude` 2.1.333).
 The interactive tier (`bench/tui/`) scores **25 / 25 = 100%** separately.
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
@@ -462,8 +462,11 @@ turn's request bodies (the per-round `[BUDGET]`/`[WORKING_CONTEXT]` block is now
 replaced on the wire rather than appended beside its predecessor -- 15 scripted
 tool rounds ship 1.04 MB instead of 1.47 MB), and the integration pass fixed the
 last scripted gap, Grep answering an `offset` past the last match with its
-empty-result text instead of `No entries at this offset`. See the 0.12.92
-section of `CHANGELOG.md`.
+empty-result text instead of `No entries at this offset`, and the Linux-only
+startup crash this tier had been recording since it opened: handing libc a
+`std.posix.termios` on Linux overflows the buffer by 16 bytes, which tripped
+the stack canary in `TerminalRawMode.enable` and killed every scenario that
+reaches fullscreen. See the 0.12.93 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
