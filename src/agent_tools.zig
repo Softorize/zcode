@@ -31,6 +31,7 @@ const bash_segment_permission = @import("core/bash_segment_permission.zig");
 const command_prefix = @import("core/command_prefix.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
+const task_tool_models = @import("core/task_tool_models.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
 const bash_security = @import("tools/bash_security.zig");
@@ -1115,6 +1116,63 @@ pub fn resolveSearchTools(
     }
 
     return out;
+}
+
+/// bench-r17: does this session have the task-tracking tools at all?
+///
+/// "The task-tracking tools, `TaskCreate`, `TaskGet`, `TaskUpdate`,
+/// `TaskList`, and `TodoWrite`, are available by default only on Opus 4.7,
+/// Sonnet 4.6, Haiku 4.5, and earlier models. ... On every other model, Claude
+/// Code leaves the tools out unless you opt in. The same applies to a model ID
+/// Claude Code doesn't recognize, such as a custom model name served through
+/// an LLM gateway." (tools-reference, "Task tool availability".)
+///
+/// `model` is the id the round's request is really sent with
+/// (`AgentRuntime.active_model`), never `cfg.default_model`: `/model`, an
+/// `/agent` activation, an SDK `setActiveModel` and a skill or subagent
+/// `model:` override all move the active model alone, and a tool set resolved
+/// from the configured default would describe the run that was *configured*.
+///
+/// The three documented opt-ins, in the order the docs list them:
+///
+///   * `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` -- "Claude Code then provides the
+///     same tools on every model and every provider";
+///   * `--allowedTools` naming one of the tools -- "Claude Code also opts the
+///     session in";
+///   * `--tools` listing them, which also restricts the session to what it
+///     names, so the visibility filter does the narrowing and this only has to
+///     say the session is opted in.
+///
+/// Any ONE of the five names is enough for all three arms: the opt-in is about
+/// the family, and which arm of it the session gets is still
+/// `CLAUDE_CODE_ENABLE_TASKS`'s decision.
+///
+/// Deliberately NOT an opt-in: a `permissions.allow` entry in a settings file.
+/// `--allowedTools` is a flag and the docs name the flag; the same divergence
+/// the search-tool restore documents ("An allow rule in a settings file
+/// doesn't have this effect").
+pub fn resolveTaskTrackingTools(
+    cfg: *const @import("core/config.zig").Config,
+    model: []const u8,
+) bool {
+    if (task_tool_models.forcedOnByEnv()) return true;
+    if (anyTaskToolNamed(cfg.allowed_tools)) return true;
+    if (cfg.tools_flag_set) {
+        const trimmed = std.mem.trim(u8, cfg.tools_allowlist, " \t");
+        if (trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "default") and
+            anyTaskToolNamed(cfg.tools_allowlist)) return true;
+    }
+    return task_tool_models.availableByDefault(model);
+}
+
+/// Does this comma-separated tool-name list name any of the five
+/// task-tracking tools?
+fn anyTaskToolNamed(csv: []const u8) bool {
+    if (csv.len == 0) return false;
+    for (tool_registry.TASK_TRACKING_TOOL_NAMES) |name| {
+        if (toolNameListContains(csv, name)) return true;
+    }
+    return toolNameListContains(csv, tool_registry.LEGACY_TASK_TRACKING_TOOL_NAME);
 }
 
 /// Is `Bash` out of this session's tool set by one of the routes that
@@ -13071,6 +13129,93 @@ test "bench-r14: each documented arm restores the search tools it names" {
         const search = resolveSearchTools(&cfg, null, "/repo", null, true, &.{});
         try testing.expect(search.glob);
         try testing.expect(search.grep);
+    }
+}
+
+test "bench-r17: the task-tracking tools follow the active model, not the config default" {
+    // "The task-tracking tools, TaskCreate, TaskGet, TaskUpdate, TaskList, and
+    // TodoWrite, are available by default only on Opus 4.7, Sonnet 4.6, Haiku
+    // 4.5, and earlier models. ... The same applies to a model ID Claude Code
+    // doesn't recognize, such as a custom model name served through an LLM
+    // gateway." (tools-reference, "Task tool availability".)
+    const config_mod = @import("core/config.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    // The model axis, with no flag and no env var in play. `cfg.default_model`
+    // is deliberately NOT read: the argument is the active model, so a
+    // `/model` switch moves the answer on the next round.
+    try testing.expect(resolveTaskTrackingTools(&cfg, "claude-sonnet-4-5-20250929"));
+    try testing.expect(resolveTaskTrackingTools(&cfg, "claude-opus-4-6"));
+    try testing.expect(!resolveTaskTrackingTools(&cfg, "bench-gateway-model-v1"));
+    try testing.expect(!resolveTaskTrackingTools(&cfg, "claude-opus-5"));
+
+    // Opt-in 1: "Export CLAUDE_CODE_ENABLE_TODO_TOOLS=1 ... Claude Code then
+    // provides the same tools on every model and every provider."
+    try env_mod.setOverride(task_tool_models.ENABLE_TODO_TOOLS_ENV, "1");
+    try testing.expect(resolveTaskTrackingTools(&cfg, "bench-gateway-model-v1"));
+    env_mod.clearOverrides();
+    try testing.expect(!resolveTaskTrackingTools(&cfg, "bench-gateway-model-v1"));
+
+    // Opt-in 2: "Name one of the tools in --allowedTools, for example
+    // `claude --allowedTools TaskCreate`." Any one of the five is enough --
+    // which arm the session then gets is still CLAUDE_CODE_ENABLE_TASKS's
+    // decision, not this one's.
+    {
+        var allowed = try config_mod.Config.init(testing.allocator);
+        defer allowed.deinit(testing.allocator);
+        testing.allocator.free(allowed.allowed_tools);
+        allowed.allowed_tools = try testing.allocator.dupe(u8, "TaskCreate");
+        try testing.expect(resolveTaskTrackingTools(&allowed, "bench-gateway-model-v1"));
+
+        testing.allocator.free(allowed.allowed_tools);
+        allowed.allowed_tools = try testing.allocator.dupe(u8, "TodoWrite");
+        try testing.expect(resolveTaskTrackingTools(&allowed, "bench-gateway-model-v1"));
+
+        // A different tool on the same flag is not an opt-in.
+        testing.allocator.free(allowed.allowed_tools);
+        allowed.allowed_tools = try testing.allocator.dupe(u8, "Read");
+        try testing.expect(!resolveTaskTrackingTools(&allowed, "bench-gateway-model-v1"));
+    }
+
+    // Opt-in 3: "List the tools in --tools, which restricts the session's
+    // built-in tools to the ones it names."
+    {
+        var listed = try config_mod.Config.init(testing.allocator);
+        defer listed.deinit(testing.allocator);
+        testing.allocator.free(listed.tools_allowlist);
+        listed.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList");
+        listed.tools_flag_set = true;
+        try testing.expect(resolveTaskTrackingTools(&listed, "bench-gateway-model-v1"));
+
+        // `--tools` naming none of them is not an opt-in, and neither is the
+        // literal `default` -- that is the base set, which is what the model
+        // gate decides.
+        testing.allocator.free(listed.tools_allowlist);
+        listed.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Read,Write");
+        try testing.expect(!resolveTaskTrackingTools(&listed, "bench-gateway-model-v1"));
+        testing.allocator.free(listed.tools_allowlist);
+        listed.tools_allowlist = try testing.allocator.dupe(u8, "default");
+        try testing.expect(!resolveTaskTrackingTools(&listed, "bench-gateway-model-v1"));
+
+        // And an unset flag never reads whatever is left in the field.
+        listed.tools_flag_set = false;
+        testing.allocator.free(listed.tools_allowlist);
+        listed.tools_allowlist = try testing.allocator.dupe(u8, "TaskCreate");
+        try testing.expect(!resolveTaskTrackingTools(&listed, "bench-gateway-model-v1"));
+    }
+
+    // Deliberately not an opt-in: an allow rule in a settings file. The flag
+    // is what the docs name, the same divergence the search-tool restore
+    // documents.
+    {
+        var rules = permission_rules_mod.Store.init(testing.allocator);
+        defer rules.deinit();
+        try rules.addRuleString(.allow, .global, "TaskCreate", "settings.json", "project");
+        try testing.expect(!resolveTaskTrackingTools(&cfg, "bench-gateway-model-v1"));
     }
 }
 

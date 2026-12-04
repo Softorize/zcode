@@ -271,7 +271,29 @@ pub fn renderSystemPolicy(
         keep_coding,
         searchToolsInRequest(advertised_tool_schemas),
         askUserQuestionInRequest(advertised_tool_schemas),
+        taskToolsInRequest(advertised_tool_schemas),
     );
+}
+
+/// bench-r17: does this turn's `tools` array carry ANY of the five
+/// task-tracking tools?
+///
+/// Read from the built set for the same reason `searchToolsInRequest` and
+/// `askUserQuestionInRequest` are: the checklist bullet in `# Using your
+/// tools` names `TaskCreate`, and the one thing that cannot drift from the
+/// request is the request. All the arms land here together -- the model gate
+/// (`tool_schemas.SessionShape.task_tools`), `CLAUDE_CODE_ENABLE_TASKS`
+/// swapping the four Task tools for `TodoWrite`, a `--tools` list that leaves
+/// them out, an agent allowlist, a deny rule -- because every one of them has
+/// already run by the time the set reaches here.
+///
+/// Pass `&.{}` and the answer is false, which is the safe direction: the
+/// prompt then names no tool the model cannot call.
+fn taskToolsInRequest(advertised: []const types.ToolSchema) bool {
+    for (advertised) |schema| {
+        if (tool_schemas_mod.isAnyTaskTrackingToolName(schema.name)) return true;
+    }
+    return false;
 }
 
 /// Does this turn's `tools` array actually carry `AskUserQuestion`?
@@ -358,18 +380,31 @@ pub fn renderDynamicSystemPolicy(
         // request's `tools` array was built with -- otherwise the four
         // conditionally-always-loaded builtins fall between the two surfaces
         // in a `--print` run and the model never learns they exist.
+        // bench-r17: and whether the five task-tracking names are reachable
+        // at all. On a model the docs exclude they are WITHDRAWN, not
+        // deferred, so they belong in neither surface -- read from the
+        // request's own tool set, like the static prefix's bullet
+        // (`taskToolsInRequest`), so the two cannot disagree.
         const session_shape = tool_schemas.SessionShape{
             .interactive = !is_headless,
             .plan_mode = prompt_mode == .planning,
             .review_mode = prompt_mode == .review,
+            .task_tools = taskToolsInRequest(advertised_tool_schemas),
         };
         const deferred_names = tool_schemas.renderDeferredToolNamesListForShape(allocator, false, !cfg.brief, advertised_tool_schemas, session_shape) catch try allocator.dupe(u8, "");
         defer allocator.free(deferred_names);
         if (deferred_names.len > 0) {
+            // The worked example is the FIRST name in the list, not a
+            // hardcoded one. bench-r17: it used to be `TaskCreate`, which on a
+            // model with no task-tracking tools pointed the model at a name
+            // `ToolSearch` has nothing to hand it -- the one steer the
+            // withdrawal is meant to remove. Taking it from the list makes the
+            // example a tool this very request defers, by construction.
+            const example = deferred_names[0 .. std.mem.indexOfScalar(u8, deferred_names, ',') orelse deferred_names.len];
             try out.writer().print(
                 "\n# Deferred tools\n" ++
-                    "These tool names exist but their schemas are NOT loaded this turn. Call ToolSearch with the name (e.g. ToolSearch(query=\"select:TaskCreate\")) to fetch the schema before invoking the tool. List: {s}\n",
-                .{deferred_names},
+                    "These tool names exist but their schemas are NOT loaded this turn. Call ToolSearch with the name (e.g. ToolSearch(query=\"select:{s}\")) to fetch the schema before invoking the tool. List: {s}\n",
+                .{ example, deferred_names },
             );
         }
     }
@@ -1802,12 +1837,18 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     // this guard goes quietly vacuous.
     // Only the name is read (`askUserQuestionInRequest`), so a name-only entry
     // is the whole fixture.
-    const ask_schema = [_]types.ToolSchema{.{
-        .name = "AskUserQuestion",
-        .description = "",
-        .json_schema = "{}",
-    }};
-    const static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, true);
+    //
+    // bench-r17: `TaskCreate` joins it for exactly the same reason. The
+    // checklist bullet and the deferred advisory both key off the request's
+    // own tool set (`taskToolsInRequest`), so a fixture without a task tool
+    // would render the WITHDRAWN spelling and then scan it against the gate
+    // for a session that has them -- the withdrawn shape gets its own pass at
+    // the end of this test instead.
+    const ask_schema = [_]types.ToolSchema{
+        .{ .name = "AskUserQuestion", .description = "", .json_schema = "{}" },
+        .{ .name = "TaskCreate", .description = "", .json_schema = "{}" },
+    };
+    const static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, true, true);
     defer allocator.free(static_prefix);
     const planning = try renderDynamicSystemPolicy(
         allocator,
@@ -1877,7 +1918,14 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
     // A `-p` run renders its own dynamic policy (the autonomy paragraph is
     // headless-only), so the surfaces are rebuilt with `is_headless = true`
     // rather than reusing the interactive ones.
-    const headless_static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, false);
+    //
+    // bench-r17: the one-shot fixture carries `TaskCreate` and no
+    // `AskUserQuestion`, which is exactly the set a default `-p` turn on a
+    // recognised model advertises.
+    const task_only_schema = [_]types.ToolSchema{
+        .{ .name = "TaskCreate", .description = "", .json_schema = "{}" },
+    };
+    const headless_static_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, false, true);
     defer allocator.free(headless_static_prefix);
     const headless_planning = try renderDynamicSystemPolicy(
         allocator,
@@ -1890,7 +1938,7 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         "",
         .planning,
         true,
-        &.{},
+        &task_only_schema,
     );
     defer allocator.free(headless_planning);
     const headless_execution = try renderDynamicSystemPolicy(
@@ -1904,7 +1952,7 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         "",
         .execution,
         true,
-        &.{},
+        &task_only_schema,
     );
     defer allocator.free(headless_execution);
     const one_shot_surfaces = alwaysSentPromptSurfaces(
@@ -1966,6 +2014,95 @@ test "bench-r8: a prompt zcode always sends may not tell the model to call a def
         try testing.expect(std.mem.indexOf(u8, prefix, "diagnose why before switching tactics") != null);
         try testing.expect(std.mem.indexOf(u8, prefix, "not as a first response to friction") != null);
     }
+
+    // bench-r17: the THIRD shape -- a `-p` run on a model the docs exclude
+    // from the task-tracking tools, which is every gateway deployment id.
+    // There the five names are WITHDRAWN, not deferred: they are in neither
+    // the request's `tools` array nor the advisory, so no always-sent surface
+    // may name one. A request with no task tool is the fixture, which is what
+    // `tool_schemas.SessionShape{ .task_tools = false }` produces.
+    const withdrawn = tool_schemas.SessionShape{ .interactive = false, .task_tools = false };
+    const withdrawn_prefix = try system_prompt.renderStaticPrefixForShape(allocator, true, .{}, false, false);
+    defer allocator.free(withdrawn_prefix);
+    const withdrawn_planning = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .planning,
+        true,
+        &.{},
+    );
+    defer allocator.free(withdrawn_planning);
+    const withdrawn_execution = try renderDynamicSystemPolicy(
+        allocator,
+        &cfg,
+        &policy,
+        "/tmp/zcode-test",
+        "hello",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer allocator.free(withdrawn_execution);
+    const withdrawn_surfaces = alwaysSentPromptSurfaces(
+        withdrawn_prefix,
+        aroundDeferredAdvisory(withdrawn_planning),
+        aroundDeferredAdvisory(withdrawn_execution),
+        false,
+    );
+    var withdrawn_offenders: usize = 0;
+    for (withdrawn_surfaces) |text| {
+        for (tool_schemas.builtin_schemas) |schema| {
+            if (!tool_schemas.isDeferredToolFor(schema, withdrawn)) continue;
+            if (!tool_schemas.namesToolIdentifier(text, schema.name)) continue;
+            std.debug.print(
+                "always-sent prompt names `{s}`, which this shape does not carry\n",
+                .{schema.name},
+            );
+            withdrawn_offenders += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), withdrawn_offenders);
+
+    // And the withdrawal is total: none of the five appears in ANY of that
+    // shape's surfaces, including the advisory line the scan above skips --
+    // that line is the one place `TaskCreate` used to be hardcoded as the
+    // `ToolSearch` example, which is the steer the withdrawal removes.
+    for (withdrawn_surfaces) |text| {
+        for (tool_schemas.TASK_TRACKING_TOOL_NAMES) |name| {
+            try testing.expect(!tool_schemas.namesToolIdentifier(text, name));
+        }
+    }
+    for ([_][]const u8{ withdrawn_planning, withdrawn_execution }) |whole| {
+        for (tool_schemas.TASK_TRACKING_TOOL_NAMES) |name| {
+            try testing.expect(!tool_schemas.namesToolIdentifier(whole, name));
+        }
+        try testing.expect(!tool_schemas.namesToolIdentifier(
+            whole,
+            tool_schemas.LEGACY_TASK_TRACKING_TOOL_NAME,
+        ));
+    }
+
+    // Live, not vacuous: the five really are withdrawn in that shape and
+    // one arm of them really is advertised in the default one, and the
+    // one-shot surfaces above really do name `TaskCreate`.
+    for (tool_schemas.TASK_TRACKING_TOOL_NAMES) |name| {
+        const schema = for (tool_schemas.builtin_schemas) |s| {
+            if (std.mem.eql(u8, s.name, name)) break s;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(tool_schemas.isDeferredToolFor(schema, withdrawn));
+        try testing.expect(!tool_schemas.isDeferredToolFor(schema, one_shot));
+    }
+    try testing.expect(tool_schemas.namesToolIdentifier(headless_static_prefix, "TaskCreate"));
+    try testing.expect(!tool_schemas.namesToolIdentifier(withdrawn_prefix, "TaskCreate"));
 }
 
 test "renderDynamicSystemPolicy loads MEMORY.md index under its header" {

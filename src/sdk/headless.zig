@@ -1769,12 +1769,18 @@ fn loadInitPermissionRules(
 /// search-tool arm that restores `Glob`/`Grep` reads a bare `permissions.deny`
 /// entry for `Bash` -- and the init line has to name the pair the request
 /// will really carry.
+/// bench-r17: `model` is the id this run's requests are sent with, for the
+/// documented model gate on the task-tracking tools -- the init line has to
+/// name the set the request will really carry, and on a gateway deployment id
+/// that set has none of the five.
 fn initSessionShape(
     rc: RunContext,
     permission_mode: []const u8,
     rules: *const permission_rules_mod.Store,
+    model: []const u8,
 ) tool_schemas.SessionShape {
     var shape = tool_schemas.SessionShape{ .interactive = false };
+    shape.task_tools = agent_tools.resolveTaskTrackingTools(rc.cfg, model);
     if (std.mem.eql(u8, permission_mode, "plan")) shape.plan_mode = true;
     var agent_spec: ?agents_mod.AgentSpec = null;
     defer if (agent_spec) |*spec| spec.deinit(rc.allocator);
@@ -1837,7 +1843,7 @@ pub fn buildInitInfo(
     const advertised = try tool_schemas.advertisedBuiltinToolNamesFor(
         allocator,
         rc.mcp,
-        initSessionShape(rc, permission_mode, &init_rules),
+        initSessionShape(rc, permission_mode, &init_rules, model),
     );
     defer allocator.free(advertised);
 

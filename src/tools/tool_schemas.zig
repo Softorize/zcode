@@ -794,6 +794,18 @@ pub fn isTaskTrackingToolName(name: []const u8) bool {
     return false;
 }
 
+/// All FIVE task-tracking names -- the four Task tools and the legacy
+/// `TodoWrite` -- as one predicate. The two arms above are mutually exclusive
+/// *within* a session that has the tools; the documented model gate
+/// (`SessionShape.task_tools`) is about the five together, because the docs
+/// name them together: "The task-tracking tools, `TaskCreate`, `TaskGet`,
+/// `TaskUpdate`, `TaskList`, and `TodoWrite`, are available by default only
+/// on ...".
+pub fn isAnyTaskTrackingToolName(name: []const u8) bool {
+    return isTaskTrackingToolName(name) or
+        std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME);
+}
+
 /// Which task-tracking arm this session gets. Default on; only an explicitly
 /// falsy `CLAUDE_CODE_ENABLE_TASKS` (0/false/no/off) turns it off, so an
 /// unset or unrecognised value keeps the documented default. Read per call
@@ -989,6 +1001,31 @@ pub const SessionShape = struct {
     /// non-interactive review run, which is the one place its schema's own
     /// "only when the active code-review instructions tell you to" applies.
     review_mode: bool = false,
+    /// bench-r17: does this session have the task-tracking tools AT ALL?
+    ///
+    /// "The task-tracking tools, `TaskCreate`, `TaskGet`, `TaskUpdate`,
+    /// `TaskList`, and `TodoWrite`, are available by default only on Opus 4.7,
+    /// Sonnet 4.6, Haiku 4.5, and earlier models. ... On every other model,
+    /// Claude Code leaves the tools out unless you opt in. The same applies to
+    /// a model ID Claude Code doesn't recognize, such as a custom model name
+    /// served through an LLM gateway." (tools-reference, "Task tool
+    /// availability".)
+    ///
+    /// This is the MODEL dimension, which the gate below had no way to
+    /// express: `taskToolsEnabled` reads `CLAUDE_CODE_ENABLE_TASKS` and so can
+    /// only pick WHICH arm a session that has the tools gets. Measured on a
+    /// kept bench capture of a default `-p` turn, the five schemas are 2,949 B
+    /// of the 17,123 B `tools` array, re-sent on every round, and on a gateway
+    /// model they advertised a checklist the docs say that model should not be
+    /// given.
+    ///
+    /// Resolved by `agent_tools.resolveTaskTrackingTools` from the active
+    /// model and the three documented opt-ins
+    /// (`CLAUDE_CODE_ENABLE_TODO_TOOLS`, `--allowedTools`, `--tools`); the
+    /// model-id half is `core/task_tool_models.zig`. The default is true --
+    /// the set this file advertised before the model dimension existed -- so a
+    /// caller with no model in reach (tests, the API server) is unaffected.
+    task_tools: bool = true,
 };
 
 pub fn isAlwaysLoadedToolName(name: []const u8) bool {
@@ -997,9 +1034,15 @@ pub fn isAlwaysLoadedToolName(name: []const u8) bool {
 
 pub fn isAlwaysLoadedToolNameFor(name: []const u8, shape: SessionShape) bool {
     // The task-tracking arms, decided at runtime and mutually exclusive: one
-    // of the five names is always loaded and the other four are deferred.
-    if (isTaskTrackingToolName(name)) return taskToolsEnabled();
-    if (std.mem.eql(u8, name, LEGACY_TASK_TRACKING_TOOL_NAME)) return !taskToolsEnabled();
+    // of the five names is always loaded and the other four are deferred --
+    // but only in a session that has the tools at all. bench-r17: on a model
+    // the docs exclude (and on a model id Claude Code cannot place, which is
+    // every gateway deployment name), NEITHER arm is loaded. See
+    // `SessionShape.task_tools`.
+    if (isAnyTaskTrackingToolName(name)) {
+        if (!shape.task_tools) return false;
+        return if (isTaskTrackingToolName(name)) taskToolsEnabled() else !taskToolsEnabled();
+    }
     for (ALWAYS_LOADED_TOOL_NAMES) |n| {
         if (!std.mem.eql(u8, n, name)) continue;
         return canFireInSession(name, shape);
@@ -1179,6 +1222,16 @@ pub fn renderDeferredToolNamesListForShape(
         // `ToolSearch` still serves it to a model that asks by name -- what
         // is removed is the steer.
         if (isSearchToolName(schema.name) and !shape.search_tools.has(schema.name)) continue;
+        // bench-r17: same distinction for the five task-tracking names on a
+        // model the docs exclude. "Claude Code leaves the tools out unless you
+        // opt in" is a withdrawal, not a deferral -- the documented reason is
+        // that the model does not need a written checklist and "the tools'
+        // definitions and reminders take up context", which naming them in the
+        // advisory would reintroduce as a ToolSearch steer. Unlike `Glob`/
+        // `Grep` there is no replacement route to point at, so the advisory
+        // says nothing at all. The documented opt-ins are how you get them
+        // back, and they move `shape.task_tools`.
+        if (!shape.task_tools and isAnyTaskTrackingToolName(schema.name)) continue;
         // cli-flags-missed-113/117: SendUserMessage is `--brief`-gated (off
         // by default) -- a model should not even be told it EXISTS (let
         // alone be able to ToolSearch its schema) unless the flag was
@@ -2063,6 +2116,62 @@ test "bench-r3 tool-set-visibility: the arm that is not loaded stays reachable v
     for (TASK_TRACKING_TOOL_NAMES) |name| {
         try testing.expect(std.mem.indexOf(u8, names, name) == null);
     }
+}
+
+test "bench-r17: a model the docs exclude gets neither task-tracking arm" {
+    // "The task-tracking tools, TaskCreate, TaskGet, TaskUpdate, TaskList, and
+    // TodoWrite, are available by default only on Opus 4.7, Sonnet 4.6, Haiku
+    // 4.5, and earlier models. ... On every other model, Claude Code leaves
+    // the tools out unless you opt in."
+    //
+    // The gate used to have no model dimension at all: `taskToolsEnabled`
+    // reads `CLAUDE_CODE_ENABLE_TASKS`, which can only pick WHICH arm a
+    // session gets. So BOTH arms are checked here -- the defect would hide in
+    // the other one.
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const withdrawn = SessionShape{ .task_tools = false };
+    for ([_]?[]const u8{ null, "0" }) |enable_tasks| {
+        env_mod.clearOverrides();
+        if (enable_tasks) |v| try env_mod.setOverride(ENABLE_TASKS_ENV, v);
+
+        for (TASK_TRACKING_TOOL_NAMES) |name| {
+            try testing.expect(!isAlwaysLoadedToolNameFor(name, withdrawn));
+        }
+        try testing.expect(!isAlwaysLoadedToolNameFor(LEGACY_TASK_TRACKING_TOOL_NAME, withdrawn));
+
+        // Not advertised...
+        const names = try advertisedBuiltinToolNamesFor(testing.allocator, null, withdrawn);
+        defer testing.allocator.free(names);
+        for (names) |name| {
+            try testing.expect(!isAnyTaskTrackingToolName(name));
+        }
+
+        // ...and not steered at through the advisory either: "Claude Code
+        // leaves the tools out" is a withdrawal, not a deferral, so unlike the
+        // arm test above there is no `ToolSearch` route to point at.
+        const deferred = try renderDeferredToolNamesListForShape(testing.allocator, true, false, &.{}, withdrawn);
+        defer testing.allocator.free(deferred);
+        for (TASK_TRACKING_TOOL_NAMES) |name| {
+            try testing.expect(std.mem.indexOf(u8, deferred, name) == null);
+        }
+        try testing.expect(std.mem.indexOf(u8, deferred, LEGACY_TASK_TRACKING_TOOL_NAME) == null);
+        // Live, not vacuous: the advisory is not empty, it just has none of
+        // the five in it.
+        try testing.expect(deferred.len > 0);
+    }
+
+    // And the default shape is untouched: one arm of the five is still
+    // advertised, which is what makes the assertions above mean something.
+    env_mod.clearOverrides();
+    const default_names = try advertisedBuiltinToolNames(testing.allocator, null);
+    defer testing.allocator.free(default_names);
+    var saw: usize = 0;
+    for (default_names) |name| {
+        if (isAnyTaskTrackingToolName(name)) saw += 1;
+    }
+    try testing.expectEqual(TASK_TRACKING_TOOL_NAMES.len, saw);
 }
 
 test "WebFetch output_schema is non-empty and parses as valid JSON" {
