@@ -8,7 +8,7 @@
 //! path fails the safety checks, Claude Code prints the failure to stderr and
 //! exits with code 1 rather than start the session."
 //!
-//! Two things live here and nothing else:
+//! Three things live here and nothing else:
 //!
 //!   - `root()` is the single answer to "which temp root do zcode's OWN temp
 //!     files go under?", honouring `CLAUDE_CODE_TMPDIR` first and `TMPDIR`
@@ -16,6 +16,13 @@
 //!     `getenv("TMPDIR") orelse "/tmp"` for itself, so the documented
 //!     override ("Claude Code's own temp files always use your override") was
 //!     read by nobody.
+//!
+//!   - `ensurePrivateDir()` is what those writers actually call. The root is
+//!     shared with every other process on the box; `<root>/claude-<uid>` is
+//!     the directory this module checks, and a writer that lands anywhere
+//!     else is a file the startup gate below has no opinion about. Keeping
+//!     the two apart was the original bug: the gate guarded `claude-<uid>`
+//!     while all four writers wrote to the shared root.
 //!
 //!   - `ensureUsable()` creates `<root>/claude-<uid>` and checks the entry
 //!     already there, if any. It returns a `Refusal` rather than printing,
@@ -41,8 +48,10 @@ pub const OVERRIDE_ENV = "CLAUDE_CODE_TMPDIR";
 /// `SDKStartupFailureReason` the docs assign to this check,
 /// `temp_dir_unusable`.
 pub const Error = error{
-    /// Something is at the path but it is not a directory (the documented
-    /// "may be an attacker-planted symlink" arm).
+    /// Something is at the path but it is not a directory -- the documented
+    /// "may be an attacker-planted symlink" arm. For `<root>/claude-<uid>`
+    /// that includes a symlink itself, whatever it points at, because
+    /// `ensureUsable` stats that entry without following links.
     TempDirNotDirectory,
     /// The directory could not be created (ENOSPC, EDQUOT, a non-directory
     /// path component, a read-only filesystem, ...).
@@ -102,6 +111,45 @@ pub fn privateDirPath(allocator: std.mem.Allocator) ![]u8 {
     var name_buf: [32]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "claude-{d}", .{currentUid()}) catch unreachable;
     return std.fs.path.join(allocator, &.{ root(), name });
+}
+
+/// The private temp directory, created at mode 0700 if it is not there yet.
+/// Caller owns the returned path.
+///
+/// **This is the entry point every temp writer in the tree uses.** The point
+/// is not convenience: `ensureUsable` safety-checks exactly this path at
+/// startup, so a writer that takes `root()` instead drops its file in the
+/// world-listable directory beside the one that was checked, and the startup
+/// gate's verdict says nothing at all about that file. The curl config in
+/// `providers/common.zig` carries the API key, so "nothing at all" is the
+/// wrong amount to say about it.
+///
+/// It creates rather than assumes, because `ensureUsable` runs from `main`
+/// only: a unit test, and any future entry point that skips the startup
+/// gates, still needs the directory to exist before it writes into it. On a
+/// gated run the directory is already there and this is one `mkdir` that
+/// reports `.existed`.
+///
+/// It does not re-run the safety checks. `ensureUsable` is the single
+/// enforcement point and it has already exited the process on a refusal by
+/// the time any writer gets here; repeating four stats per temp file would
+/// buy a narrower TOCTOU window and nothing else.
+pub fn ensurePrivateDir(allocator: std.mem.Allocator) ![]u8 {
+    const dir_path = try privateDirPath(allocator);
+    errdefer allocator.free(dir_path);
+    if (builtin.target.os.tag == .windows) {
+        std.Io.Dir.cwd().createDirPath(rt.io, dir_path) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+    } else {
+        _ = try std.Io.Dir.cwd().createDirPathStatus(
+            rt.io,
+            dir_path,
+            std.Io.Dir.Permissions.fromMode(0o700),
+        );
+    }
+    return dir_path;
 }
 
 fn currentUid() u32 {
@@ -166,6 +214,14 @@ pub fn ensureUsable(allocator: std.mem.Allocator) !?Refusal {
     // file, a device or a symlink to one is reported by the path the operator
     // actually typed instead of by the `claude-<uid>` child that could never
     // have been created under it.
+    //
+    // This one stat DOES follow symlinks, deliberately: the root is a path
+    // the operator chose, and `/tmp -> /private/tmp` on macOS makes a
+    // symlinked root the ordinary case rather than a suspicious one. So this
+    // branch is a "not a directory" verdict about the operator's own path,
+    // not symlink detection -- that happens on the `claude-<uid>` entry
+    // below, which nobody chose and anybody in a world-writable root can
+    // create.
     if (std.Io.Dir.cwd().statFile(rt.io, base, .{})) |st| {
         if (st.kind != .directory) {
             return try refuse(allocator, Error.TempDirNotDirectory, msg.not_a_directory, .{base});
@@ -178,8 +234,29 @@ pub fn ensureUsable(allocator: std.mem.Allocator) !?Refusal {
     const dir_path = try privateDirPath(allocator);
     defer allocator.free(dir_path);
 
-    const pre = std.Io.Dir.cwd().statFile(rt.io, dir_path, .{}) catch null;
+    // `follow_symlinks = false` is what makes the "attacker-planted symlink"
+    // arm able to see one. `std.Io.Dir.StatFileOptions.follow_symlinks`
+    // defaults to `true`, and a following stat reports the *target's* kind
+    // and the *target's* mode: a symlink planted at `<root>/claude-<uid>`
+    // pointing at any directory this user owns at 0700 -- `$HOME`,
+    // `~/.ssh`, `~/.gnupg` -- came back `.directory` at mode 0700, cleared
+    // both mode checks and the `openDir` probe, and zcode then wrote its
+    // temp files (the curl config with the API key among them) wherever the
+    // link pointed. Following the link only ever caught a link to a
+    // NON-directory, which is the one harmless case.
+    //
+    // Refusing every symlink here, rather than resolving it and judging the
+    // target, is the fail-closed reading: a legitimate run has no reason to
+    // reach its own private directory through a link it did not make, and
+    // an operator who wants the directory somewhere else has
+    // `CLAUDE_CODE_TMPDIR` for that.
+    //
+    // For a real directory an lstat and a stat agree, so the mode checks
+    // below are unaffected by the flag.
+    const pre = std.Io.Dir.cwd().statFile(rt.io, dir_path, .{ .follow_symlinks = false }) catch null;
     if (pre) |st| {
+        // `.sym_link` only reaches this comparison because of the flag
+        // above; that is the whole point of it.
         if (st.kind != .directory) {
             return try refuse(allocator, Error.TempDirNotDirectory, msg.not_a_directory, .{dir_path});
         }
@@ -191,13 +268,29 @@ pub fn ensureUsable(allocator: std.mem.Allocator) !?Refusal {
         ) catch |err| return try refuseCreate(allocator, dir_path, base, err);
     }
 
-    const st = std.Io.Dir.cwd().statFile(rt.io, dir_path, .{}) catch |err| {
+    // Same `follow_symlinks = false` as above, for the same reason: this is
+    // the stat the mode verdicts are read from, and a followed stat would
+    // read them off a link's target.
+    const st = std.Io.Dir.cwd().statFile(rt.io, dir_path, .{ .follow_symlinks = false }) catch |err| {
         return try refuseCreate(allocator, dir_path, base, err);
     };
     if (st.kind != .directory) {
         return try refuse(allocator, Error.TempDirNotDirectory, msg.not_a_directory, .{dir_path});
     }
 
+    // Now that every temp writer goes through `ensurePrivateDir`, this mode
+    // is the mode of the directory that actually holds zcode's temp files,
+    // so a hard refusal is the honest response rather than a gesture at a
+    // directory nothing used.
+    //
+    // It does fire on a filesystem that cannot carry POSIX modes -- a TMPDIR
+    // on a WSL2 `/mnt/c` drvfs path, an exFAT or SMB mount -- where a
+    // directory created with 0700 reads back 0777. That is not a false
+    // positive to suppress: on such a mount the curl config holding the API
+    // key really is readable by every local user, and the refusal names the
+    // way out, `CLAUDE_CODE_TMPDIR` pointed at a filesystem that keeps
+    // modes. Degrading this to a warning would mean shipping the key into a
+    // world-readable directory and mentioning it in passing.
     const mode = st.permissions.toMode() & 0o777;
     if (mode & 0o077 != 0) {
         return try refuse(allocator, Error.TempDirNotPrivate, msg.not_private, .{ dir_path, mode });
@@ -339,6 +432,79 @@ test "temp_dir ensureUsable refuses a CLAUDE_CODE_TMPDIR that is a regular file"
     try testing.expectEqual(Error.TempDirNotDirectory, refusal.err);
     try testing.expect(std.mem.containsAtLeast(u8, refusal.message, 1, "is not a directory"));
     try testing.expect(std.mem.containsAtLeast(u8, refusal.message, 1, base));
+}
+
+test "temp_dir ensureUsable refuses a symlink planted at the private dir path" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(tmp_cwd);
+
+    const base = try std.fs.path.join(alloc, &.{ tmp_cwd, "planted-root" });
+    defer alloc.free(base);
+    try env.setOverride("CLAUDE_CODE_TMPDIR", base);
+    try std.Io.Dir.cwd().createDirPath(rt.io, base);
+
+    // The target is a directory this user owns at mode 0700 -- the shape of
+    // the attack worth catching (`$HOME`, `~/.ssh`, `~/.gnupg`), and the one
+    // a follow-symlinks stat is blind to: it reports the target's kind and
+    // the target's mode, so every check downstream of it passes.
+    const target = try std.fs.path.join(alloc, &.{ tmp_cwd, "victim" });
+    defer alloc.free(target);
+    try std.Io.Dir.cwd().createDirPath(rt.io, target);
+    {
+        var victim = try std.Io.Dir.cwd().openDir(rt.io, target, .{});
+        defer victim.close(rt.io);
+        try victim.setPermissions(rt.io, std.Io.Dir.Permissions.fromMode(0o700));
+    }
+
+    const dir_path = try privateDirPath(alloc);
+    defer alloc.free(dir_path);
+    std.Io.Dir.cwd().symLink(rt.io, target, dir_path, .{}) catch return error.SkipZigTest;
+
+    var refusal = (try ensureUsable(alloc)) orelse return error.TestExpectedRefusal;
+    defer refusal.deinit(alloc);
+    try testing.expectEqual(Error.TempDirNotDirectory, refusal.err);
+    try testing.expect(std.mem.containsAtLeast(u8, refusal.message, 1, "symlink"));
+    try testing.expect(std.mem.containsAtLeast(u8, refusal.message, 1, dir_path));
+}
+
+test "temp_dir ensurePrivateDir creates the checked directory at 0700" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(tmp_cwd);
+    const base = try std.fs.path.join(alloc, &.{ tmp_cwd, "writer-root" });
+    defer alloc.free(base);
+    try env.setOverride("CLAUDE_CODE_TMPDIR", base);
+
+    const dir = try ensurePrivateDir(alloc);
+    defer alloc.free(dir);
+
+    // The directory a writer gets handed is the directory `ensureUsable`
+    // checks -- not the shared root beside it.
+    const checked = try privateDirPath(alloc);
+    defer alloc.free(checked);
+    try testing.expectEqualStrings(checked, dir);
+
+    const st = try std.Io.Dir.cwd().statFile(rt.io, dir, .{});
+    try testing.expectEqual(std.Io.File.Kind.directory, st.kind);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+
+    // Idempotent: a second writer in the same process must not fail on the
+    // directory the first one made.
+    const again = try ensurePrivateDir(alloc);
+    alloc.free(again);
 }
 
 test "temp_dir ensureUsable refuses a pre-created private dir other users can reach" {

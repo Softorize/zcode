@@ -53,7 +53,12 @@ pub fn pasteClipboardImageToTempFile(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn imagePasteDir(allocator: std.mem.Allocator) ![]u8 {
-    return std.fs.path.join(allocator, &.{ @import("../core/temp_dir.zig").root(), "zcode-pasted-images" });
+    // Under `claude-<uid>`, not the shared root: that is the directory the
+    // startup gate in `core/temp_dir.zig` safety-checks, and a clipboard
+    // image is a screenshot of whatever the user had on screen.
+    const private = try @import("../core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(private);
+    return std.fs.path.join(allocator, &.{ private, "zcode-pasted-images" });
 }
 
 fn saveMacClipboardImage(allocator: std.mem.Allocator, path: []const u8) !bool {
@@ -127,4 +132,29 @@ test "escapeAppleScriptString escapes quotes and backslashes" {
     defer testing.allocator.free(escaped);
 
     try testing.expectEqualStrings("/tmp/a\\\"b\\\\c.png", escaped);
+}
+
+test "pasted images land in the temp directory startup checked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("../core/temp_dir.zig");
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const dir = try imagePasteDir(allocator);
+    defer allocator.free(dir);
+
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, dir, checked));
+    // `repl_attachments.classify` keys an attachment as an image off this
+    // segment, so it has to survive the move under `claude-<uid>`.
+    try testing.expect(std.mem.containsAtLeast(u8, dir, 1, "zcode-pasted-images"));
 }

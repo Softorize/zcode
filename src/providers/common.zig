@@ -683,11 +683,15 @@ fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn uniqueTempPath(allocator: std.mem.Allocator, prefix: []const u8, suffix: []const u8) ![]u8 {
-    // /tmp is 0755 on macOS/Linux but our file is 0600 so only the owner
-    // (our UID) can read it — same as a tempfile in $TMPDIR.
-    const tmp_dir = @import("../core/temp_dir.zig").root();
-    const pid = @import("../core/env.zig").getenv("PPID"); // informational; real uniqueness comes from rand+nanos
-    _ = pid;
+    // The file itself is 0600, but the directory holding it matters too: a
+    // 0600 file in a world-listable directory still leaks its name, its size
+    // and its mtime, and it is the only thing standing between another local
+    // user and the API key in the curl config. `ensurePrivateDir` is the
+    // `claude-<uid>` directory the startup gate in `core/temp_dir.zig`
+    // actually checks (0700, not a symlink, enterable), so the verdict that
+    // gate reached at startup is a verdict about this path.
+    const tmp_dir = try @import("../core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(tmp_dir);
     var rand_buf: [8]u8 = undefined;
     rng.bytes(&rand_buf);
     const trimmed_dir = std.mem.trimEnd(u8, tmp_dir, "/");
@@ -3714,6 +3718,35 @@ fn extractCurrentUserTurn(prompt: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+
+test "the curl config carrying the API key lands in the temp dir startup checked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("../core/temp_dir.zig");
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env_mod.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const path = try uniqueTempPath(allocator, "zcode-http-conf", ".conf");
+    defer allocator.free(path);
+
+    // The startup gate checks `<root>/claude-<uid>`, so that -- not the
+    // world-listable root beside it -- is where a file holding the API key
+    // has to go for the gate's verdict to mean anything about it.
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, path, checked));
+    try testing.expect(std.mem.endsWith(u8, path, ".conf"));
+
+    const st = try std.Io.Dir.cwd().statFile(rt.io, checked, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+}
 
 test "extractCurrentUserTurn finds USER section" {
     const prompt = "[TOOLS]\nsome tools\n[HISTORY]\nuser: hi\n[CONTEXT]\ngit status\n[USER]\nhello world\n";

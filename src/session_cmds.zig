@@ -1114,6 +1114,29 @@ fn isRemoteBundleRef(value: []const u8) bool {
 
 const testing = std.testing;
 
+test "a downloaded share bundle lands in the temp directory startup checked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("core/temp_dir.zig");
+    const env_mod = @import("core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env_mod.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const dir = try shareDownloadDirPath(allocator, 0xdeadbeef);
+    defer allocator.free(dir);
+
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, dir, checked));
+    try testing.expectEqualStrings("zcode-share-deadbeef", std.fs.path.basename(dir));
+}
+
 test "isRemoteBundleRef detects URLs" {
     try testing.expect(isRemoteBundleRef("http://example.com/bundle.json"));
     try testing.expect(isRemoteBundleRef("https://example.com/bundle.json"));
@@ -1778,6 +1801,22 @@ pub fn cmdSkillsRun(
 
 // --- Helpers ---
 
+/// `<claude-<uid>>/zcode-share-<nonce>` -- the per-download directory one
+/// share bundle lands in.
+///
+/// `CLAUDE_CODE_TMPDIR` governs "Claude Code's own temp files", which this
+/// download is one of, and the private `claude-<uid>` directory under it is
+/// the one `core/temp_dir.zig` safety-checks at startup. Going through the
+/// shared root instead put the download outside everything that check
+/// established, which left the 0700 chmod below as the only protection.
+fn shareDownloadDirPath(allocator: std.mem.Allocator, nonce: u64) ![]u8 {
+    const tmp_root = try @import("core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(tmp_root);
+    const dir_name = try std.fmt.allocPrint(allocator, "zcode-share-{x}", .{nonce});
+    defer allocator.free(dir_name);
+    return std.fs.path.join(allocator, &.{ tmp_root, dir_name });
+}
+
 fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     // Route through the central egress chokepoint before we touch
     // tmp dirs or curl. The previous policy was --proto =http,https
@@ -1790,10 +1829,6 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
 
-    // `CLAUDE_CODE_TMPDIR` governs "Claude Code's own temp files", which
-    // this download directory is one of -- see `core/temp_dir.zig`.
-    const tmp_root = @import("core/temp_dir.zig").root();
-
     // Symlink-attack hardening: the previous implementation built a
     // predictable file name like `zcode-share-<nanos>.json` directly in
     // $TMPDIR and passed it to `curl -o`. On a shared host, any other
@@ -1805,10 +1840,7 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     // atomic and fails if the directory already exists, so an attacker
     // cannot race to create it first. The 0o700 mode means they
     // cannot plant a symlink inside it after creation either.
-    const nonce = rng.int(u64);
-    const dir_name = try std.fmt.allocPrint(allocator, "zcode-share-{x}", .{nonce});
-    defer allocator.free(dir_name);
-    const tmp_dir = try std.fs.path.join(allocator, &.{ tmp_root, dir_name });
+    const tmp_dir = try shareDownloadDirPath(allocator, rng.int(u64));
     // `tmp_dir` is owned by this function for its entire lifetime. A
     // previous version freed it halfway through and left two errdefers
     // (free + deleteTree) referencing the now-dangling pointer, so any
