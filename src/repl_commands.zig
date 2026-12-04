@@ -3266,6 +3266,11 @@ fn narrowOutcome(allocator: std.mem.Allocator, resolved: slash_expansion.Outcome
     switch (outcome) {
         .none => return .none,
         .message => |m| return .{ .message = m },
+        // An aborted invocation has nothing to dispatch, so for the REPL it
+        // is the same shape as any other "this did not run, here is why"
+        // line. The headless path keeps the two apart, because only there
+        // does the difference change what goes on the wire.
+        .aborted => |m| return .{ .message = m },
         .expanded => |*exp| {
             const prompt = exp.prompt;
             const allowed = exp.allowed_tools;

@@ -30,7 +30,22 @@ pub fn skillAction(allocator: std.mem.Allocator, cwd: []const u8, action: []cons
         // above has to be on this path and not only on that intercept. This
         // fallback has no session plumbing, so ${CLAUDE_SESSION_ID} renders
         // empty here (skills-03).
-        return skills_mod.renderRun(allocator, cwd, skill_name, args orelse "", "");
+        //
+        // A failed injected `!`cmd`` aborts the invocation -- "Claude never
+        // sees the skill content for that invocation" -- so the abort message
+        // becomes the tool result. Letting the error through instead would
+        // reach the model as a bare `tool execution error:
+        // InjectedCommandFailed`, which says nothing about which command
+        // failed or why.
+        var shell_failure: ?[]u8 = null;
+        return skills_mod.renderRunFailable(allocator, cwd, skill_name, args orelse "", "", &shell_failure) catch |err| switch (err) {
+            error.InjectedCommandFailed => shell_failure orelse try std.fmt.allocPrint(
+                allocator,
+                "Shell command failed in skill '{s}'.",
+                .{skill_name},
+            ),
+            else => return err,
+        };
     }
 
     return allocator.dupe(u8, "unsupported skill action (use list|read|run)");

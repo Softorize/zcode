@@ -6967,11 +6967,32 @@ pub const AgentRuntime = struct {
             self.setActiveSkillRestriction(&spec);
         }
 
+        // A failed injected `!`cmd`` in the skill body aborts the invocation:
+        // "Claude never sees the skill content for that invocation." On the
+        // MODEL's path that means the tool result carries the failure instead
+        // of the body -- not that the error escapes into the agent loop and
+        // takes the whole turn down with it, which is what a bare `try` here
+        // would do. Same shape the fork arm beside it already uses.
+        var shell_failure: ?[]u8 = null;
         const output: []u8 = if (fork)
             self.runForkedSkill(&spec, skill_name, skill_args) catch |err|
                 try std.fmt.allocPrint(self.allocator, "skill fork failed: {s}", .{@errorName(err)})
         else
-            try skills_mod.renderRun(self.allocator, self.cwd, skill_name, skill_args, self.session_id);
+            skills_mod.renderRunFailable(
+                self.allocator,
+                self.cwd,
+                skill_name,
+                skill_args,
+                self.session_id,
+                &shell_failure,
+            ) catch |err| switch (err) {
+                error.InjectedCommandFailed => shell_failure orelse try std.fmt.allocPrint(
+                    self.allocator,
+                    "Shell command failed in skill '{s}'.",
+                    .{skill_name},
+                ),
+                else => return err,
+            };
 
         const dur: i64 = if (timer) |*t| @intCast(@divFloor(t.read(), std.time.ns_per_ms)) else 0;
         return ToolTrace{

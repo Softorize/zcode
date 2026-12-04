@@ -59,6 +59,18 @@ pub const Outcome = union(enum) {
     /// A direct one-line message for the user (a skill that exists but is not
     /// user-invocable). Owned slice.
     message: []u8,
+    /// The invocation resolved, but an injected `` !`cmd` `` in its body FAILED,
+    /// so there is no body to send.
+    ///
+    /// Docs, "When an injected command fails": "A failed command aborts the
+    /// entire skill invocation, not just its own placeholder. Claude never sees
+    /// the skill content for that invocation." That is why this is its own
+    /// variant rather than a `.message`: the two look alike to a human reading
+    /// the terminal, but a front end must be able to tell "nothing ran, report
+    /// this and send NOTHING" from "here is a line of text", and the
+    /// distinction is the whole contract -- an abort that still sends the turn
+    /// is exactly the bug this closes. Owned reason text.
+    aborted: []u8,
 };
 
 /// Split `/deploy staging` into the name `deploy` and the args `staging`.
@@ -95,7 +107,15 @@ pub fn resolve(
     if (commands_mod.findSpecByName(allocator, cwd, inv.name)) |found| {
         var spec = found;
         defer spec.deinit(allocator);
-        const prompt = try commands_mod.renderSpec(allocator, cwd, &spec, inv.args);
+        var shell_failure: ?[]u8 = null;
+        errdefer if (shell_failure) |m| allocator.free(m);
+        const prompt = commands_mod.renderSpecFailable(allocator, cwd, &spec, inv.args, &shell_failure) catch |err| switch (err) {
+            // "A failed command aborts the entire skill invocation ... Claude
+            // never sees the skill content for that invocation."
+            error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+                try std.fmt.allocPrint(allocator, "Shell command failed in /{s}.", .{inv.name}) },
+            else => return err,
+        };
         errdefer allocator.free(prompt);
         const allowed = try dupeStrList(allocator, spec.allowed_tools);
         errdefer skill_types.freeStrList(allocator, allowed);
@@ -158,7 +178,17 @@ pub fn resolveSkill(
             .{skill.name},
         ) };
     }
-    const prompt = try skills_mod.renderRun(allocator, cwd, name, args, session_id);
+    var shell_failure: ?[]u8 = null;
+    errdefer if (shell_failure) |m| allocator.free(m);
+    const prompt = skills_mod.renderRunFailable(allocator, cwd, name, args, session_id, &shell_failure) catch |err| switch (err) {
+        // "A failed command aborts the entire skill invocation, not just its
+        // own placeholder. Claude never sees the skill content for that
+        // invocation." Nothing below this line runs: no tool grant, no
+        // restriction, no usage record, and above all no prompt.
+        error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+            try std.fmt.allocPrint(allocator, "Shell command failed in skill '{s}'.", .{skill.name}) },
+        else => return err,
+    };
     errdefer allocator.free(prompt);
     // skills-03: the rules go out with ${CLAUDE_SKILL_DIR} / ${CLAUDE_PROJECT_DIR}
     // expanded, exactly as `renderRun` just expanded them in the body. A raw
@@ -237,7 +267,7 @@ test "resolve expands a project command's body, its $ARGUMENTS and its allowed-t
     var outcome = try resolve(allocator, cwd, "/brief ticket-1 urgent", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
@@ -270,7 +300,7 @@ test "resolve finds a command in a commands subdirectory as /dir:name" {
     var outcome = try resolve(allocator, cwd, "/frontend:component", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
@@ -312,7 +342,7 @@ test "resolve carries a skill's disallowed-tools alongside its allowed-tools" {
     var outcome = try resolve(allocator, cwd, "/notools", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
@@ -355,7 +385,7 @@ test "bench-r10: resolve hands back allowed-tools with CLAUDE_SKILL_DIR already 
     var outcome = try resolve(allocator, cwd, "/bundled", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
@@ -395,11 +425,84 @@ test "resolve leaves disallowed_tools empty for a custom slash command" {
     var outcome = try resolve(allocator, cwd, "/plain", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
         .expanded => |e| try testing.expectEqual(@as(usize, 0), e.disallowed_tools.len),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve aborts the invocation when an injected command fails" {
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    const env_mod = @import("env.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // HOME == cwd makes `<cwd>/.zcode/commands` the USER-scope root, so the
+    // file is user-installed and the workspace content-trust gate is not what
+    // this test is measuring.
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", cwd);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/failinject.md",
+        .data =
+        \\---
+        \\description: injects a failing command
+        \\allowed-tools: Bash(cat:*)
+        \\---
+        \\BODY-MARKER value is !`cat no-such-file.txt`.
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/okinject.md",
+        .data =
+        \\---
+        \\description: injects a working command
+        \\allowed-tools: Bash(echo:*)
+        \\---
+        \\BODY-MARKER value is !`echo INJECTED`.
+        ,
+    });
+
+    // "A failed command aborts the entire skill invocation, not just its own
+    // placeholder. Claude never sees the skill content for that invocation."
+    var outcome = try resolve(allocator, cwd, "/failinject", "");
+    defer switch (outcome) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .aborted => |reason| {
+            try testing.expect(std.mem.indexOf(u8, reason, "Shell command failed for pattern") != null);
+            // The body is nowhere in the outcome -- not in a prompt, and not
+            // smuggled into the reason text either.
+            try testing.expect(std.mem.indexOf(u8, reason, "BODY-MARKER") == null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // The same fixture with a command that SUCCEEDS still expands, so the
+    // abort is pinned to the failure and not to the injection itself.
+    var ok = try resolve(allocator, cwd, "/okinject", "");
+    defer switch (ok) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (ok) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "BODY-MARKER") != null);
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "INJECTED") != null);
+        },
         else => return error.TestUnexpectedResult,
     }
 }
@@ -431,7 +534,7 @@ test "resolve refuses a /name whose skill skillOverrides turned off" {
     var outcome = try resolve(allocator, cwd, "/hidden", "");
     defer switch (outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (outcome) {
@@ -448,7 +551,7 @@ test "resolve refuses a /name whose skill skillOverrides turned off" {
     var open_outcome = try resolve(allocator, cwd, "/hidden", "");
     defer switch (open_outcome) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     switch (open_outcome) {

@@ -342,6 +342,20 @@ pub fn findSpecByName(allocator: std.mem.Allocator, cwd: []const u8, name: []con
 
 /// The body `/name args` expands to, for an already-resolved command.
 pub fn renderSpec(allocator: std.mem.Allocator, cwd: []const u8, command_in: *const CommandSpec, args: []const u8) ![]u8 {
+    return renderSpecFailable(allocator, cwd, command_in, args, null);
+}
+
+/// `renderSpec`, plus a slot for the abort message when an injected
+/// `` !`cmd` `` in the body fails. Same contract, and same reason for existing,
+/// as `skills.renderRunFailable`: a failed command aborts the whole invocation,
+/// and the caller that can report why passes somewhere to put it.
+pub fn renderSpecFailable(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    command_in: *const CommandSpec,
+    args: []const u8,
+    shell_failure: ?*?[]u8,
+) ![]u8 {
     const command = command_in.*;
 
     // Substitute on the frontmatter-stripped prompt so YAML never leaks into the
@@ -367,6 +381,7 @@ pub fn renderSpec(allocator: std.mem.Allocator, cwd: []const u8, command_in: *co
             .source = command.name,
             .origin = if (command.scope == .workspace) .workspace else .user_installed,
             .source_path = command.path,
+            .failure = shell_failure,
         })
     else
         try allocator.dupe(u8, command.prompt);
