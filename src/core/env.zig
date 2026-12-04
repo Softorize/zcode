@@ -169,6 +169,73 @@ pub fn parentEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
     return map;
 }
 
+/// The variables a safe-baseline child environment carries, and nothing else.
+///
+/// Each of these is something a spawned program needs in order to behave like
+/// a program at all -- find its own binaries, find a home and a scratch
+/// directory, format text, draw to a terminal. Anything beyond that is the
+/// developer's own shell: API keys, cloud credentials, tokens a wrapper
+/// exported, project variables. That is the set the allowlist exists to hold
+/// back, so the list is a FIXED enumeration rather than a prefix match -- a
+/// `CLAUDE_*`/`ANTHROPIC_*` wildcard would re-admit the session's own
+/// credentials, which is the opposite of the point.
+///
+/// Order is irrelevant; a name that is unset in the parent is simply absent
+/// from the result rather than present-and-empty, because "unset" and "set to
+/// the empty string" are different things to a program that branches on one.
+pub const SAFE_BASELINE_ENV_NAMES = [_][]const u8{
+    // Where to find programs, and who/where we are.
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    // Scratch space. All three spellings, because which one a runtime reads
+    // is platform- and language-dependent and a missing temp dir is a
+    // crash, not a degradation.
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    // Text and terminal handling. Without a locale, a Python or Node child
+    // can refuse to decode its own non-ASCII output.
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    // Windows equivalents of the above; harmless no-ops elsewhere.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+};
+
+/// A child environment built from `SAFE_BASELINE_ENV_NAMES` only, instead of
+/// a copy of the whole parent environment.
+///
+/// env-vars: "CLAUDE_CODE_MCP_ALLOWLIST_ENV | Set to 1 to spawn stdio MCP
+/// servers with only a safe baseline environment plus the server's configured
+/// env, instead of inheriting your shell environment." This builds the
+/// baseline half; the caller layers its own markers and the per-server `env`
+/// on top, because the documented behaviour is baseline PLUS the server's own
+/// env, not an empty environment.
+///
+/// Note what this deliberately does NOT do: fall back to `parentEnvMap` on
+/// any failure. An allowlist that degrades to inheritance when something goes
+/// wrong is an allowlist that leaks exactly when it matters, so an error
+/// propagates and the spawn fails instead.
+pub fn safeBaselineEnvMap(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var map = std.process.Environ.Map.init(allocator);
+    errdefer map.deinit();
+    for (SAFE_BASELINE_ENV_NAMES) |name| {
+        const value = getenv(name) orelse continue;
+        try map.put(name, value);
+    }
+    return map;
+}
+
 /// The documented "an agent spawned me" marker. From the published env-var
 /// table: `CLAUDECODE` is set to `1` in the subprocesses the CLI spawns --
 /// Bash/PowerShell tool children, tmux sessions, hook commands, status-line
@@ -267,6 +334,38 @@ test "parentEnvMap snapshots the live process environment (PATH present)" {
     // PATH is essentially always set in any shell-spawned test process; use
     // it as a sentinel that the snapshot actually read the real environ.
     try testing.expect(map.get("PATH") != null);
+}
+
+test "safeBaselineEnvMap carries the baseline and nothing the shell added" {
+    const alloc = testing.allocator;
+
+    var baseline = try safeBaselineEnvMap(alloc);
+    defer baseline.deinit();
+    // The point of the baseline is that a spawned program still works: PATH
+    // is the one variable without which it cannot even find its own tools.
+    try testing.expect(baseline.get("PATH") != null);
+
+    // Everything the parent has that is NOT on the list must be gone. Read
+    // the real environment rather than naming a variable, so the assertion
+    // cannot quietly become vacuous on a machine where that one happens to
+    // be unset.
+    var parent = try parentEnvMap(alloc);
+    defer parent.deinit();
+    var checked: usize = 0;
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        var allowed = false;
+        for (SAFE_BASELINE_ENV_NAMES) |n| {
+            if (std.mem.eql(u8, n, name)) allowed = true;
+        }
+        if (allowed) continue;
+        checked += 1;
+        try testing.expect(baseline.get(name) == null);
+    }
+    // A process environment always holds something off the list; if it did
+    // not, the loop above would have proved nothing.
+    try testing.expect(checked > 0);
 }
 
 test "setOverride shadows getenv and clearOverrides restores the real value" {
