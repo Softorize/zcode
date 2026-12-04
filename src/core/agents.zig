@@ -1118,7 +1118,7 @@ fn loadMarkdownFile(
         .permission_mode = try allocator.dupe(u8, getEitherFm(fm, "permissionMode", "permission-mode") orelse ""),
         .max_turns = parseMaxTurnsStr(getEitherFm(fm, "maxTurns", "max-turns")),
         .memory = try allocator.dupe(u8, frontmatter.getValue(fm, "memory") orelse ""),
-        .hooks_json = try allocator.dupe(u8, skill_types.jsonObjectFrom(fm, "hooks")),
+        .hooks_json = try skill_types.jsonObjectAlloc(allocator, fm, "hooks"),
         .color = try allocator.dupe(u8, frontmatter.getValue(fm, "color") orelse ""),
         .omit_claude_md = parseFmBool(getEitherFm(fm, "omitClaudeMd", "omit-claude-md")),
         .cache_ttl = try parseExperimentalCacheTtlFrontmatter(allocator, fm),
@@ -2213,6 +2213,70 @@ test "Task 12: rich frontmatter parses into a fully populated AgentSpec" {
     try testing.expectEqual(@as(?usize, null), a3.max_turns);
     try testing.expectEqualStrings("", a3.memory);
     try testing.expectEqualStrings("", a3.hooks_json);
+}
+
+test "an agent file's nested YAML hooks block reaches the hook engine" {
+    const alloc = testing.allocator;
+    const hook_config = @import("hook_config.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // sub-agents, "Hooks in subagent frontmatter": "Define hooks directly in
+    // the subagent's markdown file ... Frontmatter hooks fire when the agent
+    // is spawned as a subagent through the Agent tool or an @-mention, and
+    // when the agent runs as the main session via --agent".
+    //
+    // The documented spelling is an indented YAML block. zcode read only the
+    // inline-JSON one, so `hooks_json` came out empty for every agent file
+    // written the documented way and the registration path -- which is
+    // otherwise fully wired -- returned at its first `orelse`.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fmhook.md",
+        .data =
+        \\---
+        \\name: fmhook
+        \\description: d
+        \\tools: Bash
+        \\hooks:
+        \\  PreToolUse:
+        \\    - matcher: "Bash"
+        \\      hooks:
+        \\        - type: command
+        \\          command: ./hook.sh
+        \\---
+        \\
+        \\body
+        \\
+        ,
+    });
+
+    const path = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "fmhook.md");
+    defer alloc.free(path);
+    var agent = try loadMarkdownFile(alloc, path, "fmhook.md", .user);
+    defer agent.deinit(alloc);
+
+    try testing.expect(agent.hooks_json.len > 0);
+    const settings = (try hooksSettingsJson(alloc, &agent)).?;
+    defer alloc.free(settings);
+    var parsed = try hook_config.parse(alloc, settings);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.defs.len);
+    try testing.expectEqualStrings("Bash", parsed.defs[0].matcher);
+    try testing.expectEqualStrings("./hook.sh", parsed.defs[0].body);
+
+    // The inline-JSON spelling still works -- this adds a reader, it does not
+    // replace one.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "inline.md",
+        .data = "---\nname: inline\ndescription: d\n" ++
+            "hooks: {\"PreToolUse\":[{\"matcher\":\"Read\",\"hooks\":[{\"type\":\"command\",\"command\":\"./i.sh\"}]}]}\n" ++
+            "---\nbody\n",
+    });
+    const p2 = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "inline.md");
+    defer alloc.free(p2);
+    var inline_agent = try loadMarkdownFile(alloc, p2, "inline.md", .user);
+    defer inline_agent.deinit(alloc);
+    try testing.expect(std.mem.indexOf(u8, inline_agent.hooks_json, "Read") != null);
 }
 
 test "Task 12: disallowedTools overrides a wildcard tools allow-list" {

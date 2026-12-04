@@ -10,6 +10,7 @@ const egress = @import("core/egress.zig");
 const config_mod = @import("core/config.zig");
 const agents_mod = @import("core/agents.zig");
 const commands_mod = @import("core/commands.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const hooks_mod = @import("core/hooks.zig");
 const logger_mod = @import("core/logger.zig");
 const marketplace_mod = @import("core/marketplace.zig");
@@ -1383,6 +1384,81 @@ test "plugins enable refuses a sideloaded plugin an org policy blocks under its 
     try testing.expectEqual(@as(usize, 0), out.items().len);
 }
 
+test "the one-shot command/skill verbs report an injected command's failure, not the error name" {
+    // `zcode commands run` and `zcode skills run` both propagate their render
+    // error to `pub fn main(init: std.process.Init) !void`. Before these two
+    // helpers existed, a body whose `!`cmd`` failed sent
+    // `error.InjectedCommandFailed` there, so the user got the error NAME plus
+    // a stack trace -- indistinguishable from a zcode crash, and naming
+    // neither the command nor the reason. The documented abort line has to
+    // reach stderr instead: "The abort shows `Shell command failed for pattern
+    // "..."`. The error message includes the command's output."
+    const allocator = testing.allocator;
+    const helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data = "---\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-CLI: !`echo WHY-IT-DIED >&2; exit 4`\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/doomed-skill");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/doomed-skill/SKILL.md",
+        .data = "---\nname: doomed-skill\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-CLI: !`exit 5`\n",
+    });
+    const cwd = try helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Workspace-scope files, so they need the content-fingerprint grant before
+    // anything in their body runs. HOME points at a separate directory so they
+    // stay `.workspace` instead of resolving as the user's own files.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    for ([_][]const u8{ ".zcode/commands/doomed.md", ".zcode/skills/doomed-skill/SKILL.md" }) |rel| {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, rel });
+        defer allocator.free(abs);
+        const msg = try security_mod.allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
+
+    {
+        var err_out = std_io.StringBuilder.init(allocator);
+        defer err_out.deinit();
+        try testing.expectError(
+            error.InjectedCommandFailed,
+            renderCommandForOneShot(allocator, cwd, "doomed", "", err_out.writer()),
+        );
+        const reported = err_out.items();
+        try testing.expect(std.mem.indexOf(u8, reported, "Shell command failed for pattern") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "exited 4") != null);
+        // "The error message includes the command's output."
+        try testing.expect(std.mem.indexOf(u8, reported, "WHY-IT-DIED") != null);
+        // Neither the error name nor any part of the body reaches the user.
+        try testing.expect(std.mem.indexOf(u8, reported, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, reported, "BODY-MARKER-CLI") == null);
+    }
+    {
+        var err_out = std_io.StringBuilder.init(allocator);
+        defer err_out.deinit();
+        try testing.expectError(
+            error.InjectedCommandFailed,
+            renderSkillForOneShot(allocator, cwd, "doomed-skill", "", err_out.writer()),
+        );
+        const reported = err_out.items();
+        try testing.expect(std.mem.indexOf(u8, reported, "Shell command failed for pattern") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "exited 5") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, reported, "BODY-MARKER-CLI") == null);
+    }
+}
+
 // --- Marketplace commands ---
 
 pub fn cmdMarketplaceSources(allocator: std.mem.Allocator, writer: anytype) !void {
@@ -1717,6 +1793,69 @@ pub fn cmdCommandsUpdate(allocator: std.mem.Allocator, cwd: []const u8, subject:
     try writer.print("{s}\n", .{rendered});
 }
 
+/// Render a named custom command's body for the one-shot `zcode commands run`,
+/// reporting a failed injected `` !`cmd` `` as the documented abort line on
+/// `err_writer` rather than letting the bare error escape.
+///
+/// Docs, "When an injected command fails": "A failed command aborts the entire
+/// skill invocation, not just its own placeholder ... The abort shows `Shell
+/// command failed for pattern "..."`. The error message includes the command's
+/// output."
+///
+/// The abort stays an ERROR return, because the run must not continue and the
+/// process must not exit 0 -- `main` turns it into exit 1, the same way it
+/// already does for `error.CommandNotFound`. What changes is what the user
+/// reads: this path used to propagate `error.InjectedCommandFailed` all the way
+/// to `pub fn main(init: std.process.Init) !void`, which prints the error NAME
+/// and a stack trace. That looks like a zcode crash and names neither the
+/// command nor the reason.
+///
+/// `err_writer` is a parameter rather than `std_io.stderrWriter()` inline so
+/// the reported line is testable without capturing the process's stderr.
+fn renderCommandForOneShot(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    err_writer: anytype,
+) ![]u8 {
+    var shell_failure: ?[]u8 = null;
+    return commands_mod.renderRunFailable(allocator, cwd, name, args, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => {
+            const reason = shell_failure orelse
+                try shell_refs_mod.abortFallbackMessage(allocator, "command", name);
+            defer allocator.free(reason);
+            try err_writer.print("error: commands run: {s}\n", .{reason});
+            return error.InjectedCommandFailed;
+        },
+        else => return err,
+    };
+}
+
+/// `renderCommandForOneShot` for `zcode skills run`. Same contract, same
+/// reason, and the same documented abort -- a skill body and a command body
+/// run their `` !`cmd` `` references through the same expander, so a failure
+/// in either has to reach the user as a line and not as a stack trace.
+fn renderSkillForOneShot(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    err_writer: anytype,
+) ![]u8 {
+    var shell_failure: ?[]u8 = null;
+    return skills_mod.renderRunFailable(allocator, cwd, name, args, "", &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => {
+            const reason = shell_failure orelse
+                try shell_refs_mod.abortFallbackMessage(allocator, "skill", name);
+            defer allocator.free(reason);
+            try err_writer.print("error: skills run: {s}\n", .{reason});
+            return error.InjectedCommandFailed;
+        },
+        else => return err,
+    };
+}
+
 pub fn cmdCommandsRun(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1735,7 +1874,7 @@ pub fn cmdCommandsRun(
     initial_agent: ?[]const u8,
 ) !void {
     const name = subject orelse return error.MissingToolArg;
-    const rendered = commands_mod.renderRun(allocator, cwd, name, args orelse "") catch |err| switch (err) {
+    const rendered = renderCommandForOneShot(allocator, cwd, name, args orelse "", std_io.stderrWriter()) catch |err| switch (err) {
         error.CommandNotFound => {
             try std_io.stderrWriter().print(
                 "error: commands run: command '{s}' is not installed.\n  - Run `zcode commands list` to see available commands.\n",
@@ -1789,7 +1928,7 @@ pub fn cmdSkillsRun(
     const name = subject orelse return error.MissingToolArg;
     // One-shot CLI skill run: no live session id is available before runOneShot
     // creates its own, so ${CLAUDE_SESSION_ID} renders empty here (skills-03).
-    const rendered = try skills_mod.renderRun(allocator, cwd, name, args orelse "", "");
+    const rendered = try renderSkillForOneShot(allocator, cwd, name, args orelse "", std_io.stderrWriter());
     defer allocator.free(rendered);
 
     const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);

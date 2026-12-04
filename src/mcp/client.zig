@@ -574,12 +574,26 @@ fn terminateChild(child: *std.process.Child) void {
 /// overrides parent, matching the reference's `{ ...subprocessEnv(),
 /// ...serverRef.env }` at `client.ts:944-958`), and finally inject the auth
 /// token. Caller owns the returned map and must `deinit` it.
+///
+/// env-vars: "CLAUDE_CODE_MCP_ALLOWLIST_ENV | Set to 1 to spawn stdio MCP
+/// servers with only a safe baseline environment plus the server's configured
+/// env, instead of inheriting your shell environment." When that is set, the
+/// starting point becomes `env.safeBaselineEnvMap` instead of the whole
+/// parent environment -- everything layered after it is unchanged, which is
+/// what makes the result "baseline PLUS the server's configured env" rather
+/// than an empty environment. Inheritance stays the default, including for an
+/// unrecognised value, because that is what the table documents; what the
+/// allowlist must never do is fall back to inheritance on an *error*, so the
+/// baseline builder's failure propagates.
 fn buildStdioEnvMap(
     allocator: std.mem.Allocator,
     server_env: []const mcp_config.EnvEntry,
     auth_token: ?[]const u8,
 ) !std.process.Environ.Map {
-    var env_map = try env.parentEnvMap(allocator);
+    var env_map = if (env.isEnvTruthy("CLAUDE_CODE_MCP_ALLOWLIST_ENV"))
+        try env.safeBaselineEnvMap(allocator)
+    else
+        try env.parentEnvMap(allocator);
     errdefer env_map.deinit();
     // "CLAUDECODE | Set to 1 in subprocesses Claude Code spawns (Bash and
     // PowerShell tools, tmux sessions, hook commands, status line commands,
@@ -6599,6 +6613,67 @@ test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {
     var custom = try buildStdioEnvMap(allocator, &overridden, null);
     defer custom.deinit();
     try testing.expectEqualStrings("0", custom.get("CLAUDECODE").?);
+}
+
+test "CLAUDE_CODE_MCP_ALLOWLIST_ENV swaps inheritance for a safe baseline plus the server's env" {
+    const allocator = testing.allocator;
+    defer env.clearOverrides();
+
+    // Pick a real parent variable that is NOT on the baseline list, so the
+    // assertion below cannot pass just because the variable was never set.
+    var parent = try env.parentEnvMap(allocator);
+    defer parent.deinit();
+    var leaky: ?[]const u8 = null;
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        var on_list = false;
+        for (env.SAFE_BASELINE_ENV_NAMES) |n| {
+            if (std.mem.eql(u8, n, name)) on_list = true;
+        }
+        if (!on_list) {
+            leaky = name;
+            break;
+        }
+    }
+    try testing.expect(leaky != null);
+
+    // Default: inherit. That is what the env-vars table documents, so the
+    // switch being off has to leave the old behaviour exactly as it was.
+    {
+        var inherited = try buildStdioEnvMap(allocator, &.{}, null);
+        defer inherited.deinit();
+        try testing.expect(inherited.get(leaky.?) != null);
+    }
+
+    // env-vars: "Set to 1 to spawn stdio MCP servers with only a safe
+    // baseline environment plus the server's configured env, instead of
+    // inheriting your shell environment."
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "1");
+    var key = [_]u8{ 'B', 'E', 'N', 'C', 'H', '_', 'C', 'F', 'G' };
+    var value = [_]u8{ 'k', 'e', 'p', 't' };
+    const server_env = [_]mcp_config.EnvEntry{.{ .key = &key, .value = &value }};
+    var gated = try buildStdioEnvMap(allocator, &server_env, "tok");
+    defer gated.deinit();
+
+    // The shell variable is gone...
+    try testing.expect(gated.get(leaky.?) == null);
+    // ...and the three things the docs say must still be there are: the
+    // baseline, the server's OWN env, and the markers zcode layers on. The
+    // middle one is the half that keeps this from being satisfied by handing
+    // the server no environment at all.
+    try testing.expect(gated.get("PATH") != null);
+    try testing.expectEqualStrings("kept", gated.get("BENCH_CFG").?);
+    try testing.expectEqualStrings("1", gated.get("CLAUDECODE").?);
+    try testing.expectEqualStrings("tok", gated.get("MCP_AUTH_TOKEN").?);
+
+    // An unrecognised value is not a request for the allowlist: the
+    // documented default is inheritance, and a typo must not silently change
+    // which environment a server runs with.
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "banana");
+    var typo = try buildStdioEnvMap(allocator, &.{}, null);
+    defer typo.deinit();
+    try testing.expect(typo.get(leaky.?) != null);
 }
 
 test "three consecutive terminal errors force-close the session" {

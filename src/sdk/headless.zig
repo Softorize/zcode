@@ -1484,7 +1484,7 @@ fn runTurn(
         try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
     defer switch (expansion) {
         .none => {},
-        .message => |m| allocator.free(m),
+        .message, .aborted => |m| allocator.free(m),
         .expanded => |*e| e.deinit(allocator),
     };
     // `allowed-tools` on the command/skill grants its tools for the turn that
@@ -1554,6 +1554,17 @@ fn runTurn(
             if (hook_outcome.reason) |r| allocator.free(r);
             grant_from = e;
             break :blk e.prompt;
+        },
+        // An injected `!`cmd`` failed, so the invocation is over before it
+        // began: "A failed command aborts the entire skill invocation, not
+        // just its own placeholder. Claude never sees the skill content for
+        // that invocation." It rides the same `expansion_blocked` channel a
+        // UserPromptExpansion block uses, because the observable contract is
+        // identical -- the reason is reported as the turn's result, zero
+        // requests go out, and `num_turns` is zero.
+        .aborted => |reason| blk: {
+            expansion_blocked = try allocator.dupe(u8, reason);
+            break :blk prompt;
         },
         else => prompt,
     };

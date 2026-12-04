@@ -34,6 +34,7 @@ const git_fs = @import("core/git_fs.zig");
 const git_extra = @import("tools/git_extra.zig");
 const skill_usage_mod = @import("core/skill_usage.zig");
 const slash_expansion = @import("core/slash_expansion.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const skill_types = @import("core/skill_types.zig");
 const arg_sub = @import("core/argument_substitution.zig");
 const trust_mod = @import("core/trust.zig");
@@ -980,7 +981,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (std.mem.indexOfScalar(u8, requested, ' ')) |space_idx| {
             const name = std.mem.trim(u8, requested[0..space_idx], " \t");
             const args = std.mem.trim(u8, requested[space_idx + 1 ..], " \t");
-            const prompt = try commands_mod.renderRun(allocator, runtime.cwd, name, args);
+            // A failed injected `!`cmd`` in the body aborts the invocation, so
+            // the reason is what the user sees -- and nothing below it runs:
+            // no usage record, and above all no prompt.
+            const rendered = try renderCommandBody(allocator, runtime.cwd, name, args);
+            const prompt = switch (rendered) {
+                .aborted => |reason| return @as(?[]u8, reason),
+                .prompt => |p| p,
+            };
             defer allocator.free(prompt);
             // Record the invocation for usage-frequency ranking (misc-utils-15).
             skill_usage_mod.recordSkill(allocator, name);
@@ -2056,7 +2064,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             std.mem.trim(u8, command["/security_review ".len..], " \t")
         else
             "";
-        const prompt = try skills_mod.renderRun(allocator, runtime.cwd, "security-review", args, runtime.session_id);
+        // Same abort contract as `/command` above: the skill body can carry
+        // `!`cmd`` references, and a failed one means the user gets the reason
+        // rather than a review turn built on a body that never rendered.
+        const rendered = try renderSkillBody(allocator, runtime.cwd, "security-review", args, runtime.session_id);
+        const prompt = switch (rendered) {
+            .aborted => |reason| return @as(?[]u8, reason),
+            .prompt => |p| p,
+        };
         defer allocator.free(prompt);
         skill_usage_mod.recordSkill(allocator, "security-review");
         return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .review));
@@ -3264,12 +3279,73 @@ pub fn resolveSkillByName(
     return narrowOutcome(allocator, try slash_expansion.resolveSkill(allocator, cwd, name, args, session_id));
 }
 
+/// The two things rendering ONE named command or skill body can produce for a
+/// REPL built-in: the prompt to dispatch, or the documented abort reason to
+/// show instead of it.
+///
+/// `resolveCustomOrSkill` above goes through `slash_expansion` and gets the
+/// richer `Outcome`, whose `.aborted` arm `narrowOutcome` already handles. Two
+/// built-ins cannot use that path: `/command <name> <args>` must resolve a
+/// COMMAND and never fall through to a skill of the same name, and
+/// `/security-review` names one bundled skill outright. They still need the
+/// abort -- "A failed command aborts the entire skill invocation, not just its
+/// own placeholder. Claude never sees the skill content for that invocation" --
+/// so they share this narrower shape instead of each catching the error on its
+/// own. With a bare `try`, the reason never reached the user at all: the error
+/// unwound past the whole `/`-command handler.
+pub const RenderedBody = union(enum) {
+    /// The rendered body to send. Owned by the caller.
+    prompt: []u8,
+    /// The line to show instead, already naming the failing command and
+    /// carrying its output. Owned by the caller.
+    aborted: []u8,
+};
+
+/// Render a named CUSTOM COMMAND's body for `/command <name> <args>`.
+pub fn renderCommandBody(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+) !RenderedBody {
+    var shell_failure: ?[]u8 = null;
+    const prompt = commands_mod.renderRunFailable(allocator, cwd, name, args, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+            try shell_refs_mod.abortFallbackMessage(allocator, "command", name) },
+        else => return err,
+    };
+    return .{ .prompt = prompt };
+}
+
+/// Render a named SKILL's body for a built-in that routes through one
+/// (`/security-review`).
+pub fn renderSkillBody(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+) !RenderedBody {
+    var shell_failure: ?[]u8 = null;
+    const prompt = skills_mod.renderRunFailable(allocator, cwd, name, args, session_id, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+            try shell_refs_mod.abortFallbackMessage(allocator, "skill", name) },
+        else => return err,
+    };
+    return .{ .prompt = prompt };
+}
+
 /// Move an expansion's owned fields into the REPL's narrower `Resolved` shape.
 fn narrowOutcome(allocator: std.mem.Allocator, resolved: slash_expansion.Outcome) !ResolveOutcome {
     var outcome = resolved;
     switch (outcome) {
         .none => return .none,
         .message => |m| return .{ .message = m },
+        // An aborted invocation has nothing to dispatch, so for the REPL it
+        // is the same shape as any other "this did not run, here is why"
+        // line. The headless path keeps the two apart, because only there
+        // does the difference change what goes on the wire.
+        .aborted => |m| return .{ .message = m },
         .expanded => |*exp| {
             const prompt = exp.prompt;
             const allowed = exp.allowed_tools;
@@ -12335,4 +12411,93 @@ test "provider-4/5: a recorded response hands every surface the counter it needs
     try testing.expectEqual(@as(usize, 0), next.last_cache_creation_tokens);
     try testing.expectEqual(@as(usize, 298_000), next.total_cache_read_tokens);
     try testing.expectEqual(@as(usize, 150_400), contextOccupiedTokens(next));
+}
+
+test "the /command and /security-review bodies abort with a reason when an injected command fails" {
+    // These two built-ins render a body directly instead of going through
+    // `slash_expansion`, so they never reached `narrowOutcome`'s `.aborted` ->
+    // `.message` arm. With a bare `try` the abort unwound past the whole
+    // `/`-command handler and the user learned nothing: "A failed command
+    // aborts the entire skill invocation, not just its own placeholder. Claude
+    // never sees the skill content for that invocation. The abort shows `Shell
+    // command failed for pattern "..."`."
+    const allocator = testing.allocator;
+    const helpers = @import("core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data = "---\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-REPL: !`exit 3`\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/doomed-skill");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/doomed-skill/SKILL.md",
+        .data = "---\nname: doomed-skill\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-REPL: !`exit 6`\n",
+    });
+    const cwd = try helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Workspace-scope files need the content-fingerprint grant before their
+    // bodies run at all; HOME elsewhere keeps them `.workspace`, not `.user`.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    for ([_][]const u8{ ".zcode/commands/doomed.md", ".zcode/skills/doomed-skill/SKILL.md" }) |rel| {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, rel });
+        defer allocator.free(abs);
+        const msg = try security_mod.allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
+
+    {
+        const rendered = try renderCommandBody(allocator, cwd, "doomed", "");
+        switch (rendered) {
+            .prompt => |p| {
+                allocator.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .aborted => |reason| {
+                defer allocator.free(reason);
+                try testing.expect(std.mem.indexOf(u8, reason, "Shell command failed for pattern \"exit 3\"") != null);
+                try testing.expect(std.mem.indexOf(u8, reason, "BODY-MARKER-REPL") == null);
+                try testing.expect(std.mem.indexOf(u8, reason, "InjectedCommandFailed") == null);
+            },
+        }
+    }
+    {
+        const rendered = try renderSkillBody(allocator, cwd, "doomed-skill", "", "sess-1");
+        switch (rendered) {
+            .prompt => |p| {
+                allocator.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .aborted => |reason| {
+                defer allocator.free(reason);
+                try testing.expect(std.mem.indexOf(u8, reason, "Shell command failed for pattern \"exit 6\"") != null);
+                try testing.expect(std.mem.indexOf(u8, reason, "BODY-MARKER-REPL") == null);
+            },
+        }
+    }
+    // The same two helpers still hand back a BODY when nothing fails, so the
+    // assertions above pin the abort and not a broken fixture.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/fine.md",
+        .data = "---\ndescription: no injection at all\n---\nGOOD-BODY-REPL\n",
+    });
+    const ok = try renderCommandBody(allocator, cwd, "fine", "");
+    switch (ok) {
+        .aborted => |reason| {
+            allocator.free(reason);
+            return error.TestUnexpectedResult;
+        },
+        .prompt => |p| {
+            defer allocator.free(p);
+            try testing.expect(std.mem.indexOf(u8, p, "GOOD-BODY-REPL") != null);
+        },
+    }
 }

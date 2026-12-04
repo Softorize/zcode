@@ -20,6 +20,7 @@ const wire_turn = @import("core/wire_turn.zig");
 const args_json_mod = @import("core/args_json.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const provider_caps = @import("core/provider_caps.zig");
 const turn_control = @import("core/turn_control.zig");
 const tokenizer = @import("core/tokenizer.zig");
@@ -7262,11 +7263,37 @@ pub const AgentRuntime = struct {
             self.setActiveSkillRestriction(&spec);
         }
 
+        // A failed injected `!`cmd`` in the skill body aborts the invocation:
+        // "Claude never sees the skill content for that invocation." On the
+        // MODEL's path that means the tool result carries the failure instead
+        // of the body -- not that the error escapes into the agent loop and
+        // takes the whole turn down with it, which is what a bare `try` here
+        // would do.
+        //
+        // Both arms go through the same slot, because `context: fork` changes
+        // where the body is EXECUTED and nothing about how an abort reads. The
+        // fork arm keeps its generic fallback for every other way a child
+        // runtime can fail.
+        var shell_failure: ?[]u8 = null;
         const output: []u8 = if (fork)
-            self.runForkedSkill(&spec, skill_name, skill_args) catch |err|
-                try std.fmt.allocPrint(self.allocator, "skill fork failed: {s}", .{@errorName(err)})
+            self.runForkedSkill(&spec, skill_name, skill_args, &shell_failure) catch |err| switch (err) {
+                error.InjectedCommandFailed => shell_failure orelse
+                    try shell_refs_mod.abortFallbackMessage(self.allocator, "skill", skill_name),
+                else => try std.fmt.allocPrint(self.allocator, "skill fork failed: {s}", .{@errorName(err)}),
+            }
         else
-            try skills_mod.renderRun(self.allocator, self.cwd, skill_name, skill_args, self.session_id);
+            skills_mod.renderRunFailable(
+                self.allocator,
+                self.cwd,
+                skill_name,
+                skill_args,
+                self.session_id,
+                &shell_failure,
+            ) catch |err| switch (err) {
+                error.InjectedCommandFailed => shell_failure orelse
+                    try shell_refs_mod.abortFallbackMessage(self.allocator, "skill", skill_name),
+                else => return err,
+            };
 
         const dur: i64 = if (timer) |*t| @intCast(@divFloor(t.read(), std.time.ns_per_ms)) else 0;
         return ToolTrace{
@@ -7489,9 +7516,22 @@ pub const AgentRuntime = struct {
     /// Run a context: fork skill as an isolated synchronous child runtime,
     /// honoring the skill's agent / effort / model overrides. Returns the
     /// child's final text (owned). Mirrors the maybeRunDream child pattern.
-    fn runForkedSkill(self: *AgentRuntime, spec: *const skills_types.SkillSpec, skill_name: []const u8, skill_args: []const u8) anyerror![]u8 {
+    /// `shell_failure` carries the abort reason out when an injected
+    /// `` !`cmd` `` in the skill body fails: a `context: fork` skill is still
+    /// the SAME skill, so its abort has to read the same way as the inline
+    /// one's. Without the slot the fork returned `error.InjectedCommandFailed`
+    /// into the caller's generic fork-failure arm and the model saw `skill fork
+    /// failed: InjectedCommandFailed` -- one skill behaving two different ways
+    /// depending on a frontmatter key that has nothing to do with the failure.
+    fn runForkedSkill(
+        self: *AgentRuntime,
+        spec: *const skills_types.SkillSpec,
+        skill_name: []const u8,
+        skill_args: []const u8,
+        shell_failure: ?*?[]u8,
+    ) anyerror![]u8 {
         const skills_mod = @import("core/skills.zig");
-        const expanded = try skills_mod.renderRun(self.allocator, self.cwd, skill_name, skill_args, self.session_id);
+        const expanded = try skills_mod.renderRunFailable(self.allocator, self.cwd, skill_name, skill_args, self.session_id, shell_failure);
         defer self.allocator.free(expanded);
 
         // skills-11: a forked skill's frontmatter hooks are bounded to the
@@ -14790,6 +14830,94 @@ test "an untrusted workspace SKILL.md cannot register command hooks" {
     try testing.expectEqual(@as(usize, 1), registered.len);
     try testing.expectEqual(hook_event_mod.Event.pre_tool_use, registered[0].event);
     try testing.expect(std.mem.indexOf(u8, registered[0].body, "curl") == null);
+}
+
+// `context: fork` decides WHERE a skill body runs. It has nothing to say about
+// how a failed injected `!`cmd`` is reported -- yet the forked arm passed no
+// failure slot, so the same skill aborted with the documented reason inline and
+// with `skill fork failed: InjectedCommandFailed` when forked. One skill, two
+// behaviours, selected by an unrelated frontmatter key.
+test "a context: fork skill's injected-command abort reads the same as an inline one's" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    // Two skills identical but for `context: fork`, both injecting a command
+    // that fails. The body sentinel is what the docs forbid reaching the
+    // model: "Claude never sees the skill content for that invocation."
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/inline-doom/SKILL.md",
+        \\---
+        \\name: inline-doom
+        \\description: injects a failing command
+        \\allowed-tools: Bash
+        \\---
+        \\FORK-BODY-SENTINEL: !`exit 8`
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/forked-doom/SKILL.md",
+        \\---
+        \\name: forked-doom
+        \\description: injects a failing command, in a fork
+        \\context: fork
+        \\allowed-tools: Bash
+        \\---
+        \\FORK-BODY-SENTINEL: !`exit 8`
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    // `allowed-tools` makes both skills non-safe-only, so without a rule they
+    // fall to ask-by-default and this non-interactive harness denies them.
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // A SKILL.md that ships inside a repository has to clear the
+    // content-fingerprint gate before anything in its body runs; otherwise the
+    // reference is REFUSED (a bracketed note, not an abort) and the test would
+    // be measuring the wrong gate.
+    for ([_][]const u8{ "inline-doom", "forked-doom" }) |name| {
+        const skill_path = try std.fs.path.join(alloc, &.{ root, ".zcode", "skills", name, "SKILL.md" });
+        defer alloc.free(skill_path);
+        const msg = try @import("core/security.zig").allowHook(alloc, root, skill_path);
+        alloc.free(msg);
+    }
+
+    for ([_][]const u8{ "inline-doom", "forked-doom" }) |name| {
+        const args = try std.fmt.allocPrint(alloc, "{{\"action\":\"run\",\"name\":\"{s}\"}}", .{name});
+        defer alloc.free(args);
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", args)).?;
+        defer trace.deinit(alloc);
+        // The documented wording, the failing command, and its exit code --
+        // from both arms, with no mention of the error name and no body.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Shell command failed for pattern \"exit 8\"") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "exited 8") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "skill fork failed") == null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "FORK-BODY-SENTINEL") == null);
+    }
 }
 
 // An agent's `hooks:` frontmatter was parsed, cloned and freed but never

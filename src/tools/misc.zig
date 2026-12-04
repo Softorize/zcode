@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const commands_mod = @import("../core/commands.zig");
 const skills_mod = @import("../core/skills.zig");
+const shell_refs = @import("../core/command_shell_refs.zig");
 const tool_error = @import("tool_error.zig");
 
 pub fn askUserQuestion(allocator: std.mem.Allocator, question: []const u8, choices: []const u8) ![]u8 {
@@ -30,7 +31,19 @@ pub fn skillAction(allocator: std.mem.Allocator, cwd: []const u8, action: []cons
         // above has to be on this path and not only on that intercept. This
         // fallback has no session plumbing, so ${CLAUDE_SESSION_ID} renders
         // empty here (skills-03).
-        return skills_mod.renderRun(allocator, cwd, skill_name, args orelse "", "");
+        //
+        // A failed injected `!`cmd`` aborts the invocation -- "Claude never
+        // sees the skill content for that invocation" -- so the abort message
+        // becomes the tool result. Letting the error through instead would
+        // reach the model as a bare `tool execution error:
+        // InjectedCommandFailed`, which says nothing about which command
+        // failed or why.
+        var shell_failure: ?[]u8 = null;
+        return skills_mod.renderRunFailable(allocator, cwd, skill_name, args orelse "", "", &shell_failure) catch |err| switch (err) {
+            error.InjectedCommandFailed => shell_failure orelse
+                try shell_refs.abortFallbackMessage(allocator, "skill", skill_name),
+            else => return err,
+        };
     }
 
     return allocator.dupe(u8, "unsupported skill action (use list|read|run)");
@@ -94,7 +107,18 @@ pub fn commandAction(allocator: std.mem.Allocator, cwd: []const u8, action: []co
     }
     if (std.mem.eql(u8, action, "run")) {
         const command_name = name orelse return allocator.dupe(u8, "missing command name");
-        return commands_mod.renderRun(allocator, cwd, command_name, args orelse "");
+        // Same contract as `skillAction`'s `run` above, for the same reason: a
+        // failed injected `!`cmd`` aborts the invocation, so the abort message
+        // becomes the tool result. A bare `try` here reached the model as
+        // `tool execution error: InjectedCommandFailed` -- exactly the outcome
+        // the skill path's comment says must not happen, on the other half of
+        // the same door.
+        var shell_failure: ?[]u8 = null;
+        return commands_mod.renderRunFailable(allocator, cwd, command_name, args orelse "", &shell_failure) catch |err| switch (err) {
+            error.InjectedCommandFailed => shell_failure orelse
+                try shell_refs.abortFallbackMessage(allocator, "command", command_name),
+            else => return err,
+        };
     }
     return allocator.dupe(u8, "unsupported command action (use list|read|run)");
 }
@@ -115,6 +139,52 @@ test "askUserQuestion formats" {
     const r = try askUserQuestion(alloc, "Q?", "a,b");
     defer alloc.free(r);
     try testing.expect(std.mem.indexOf(u8, r, "Q?") != null);
+}
+
+test "commandAction run reports an injected command's failure instead of raising it at the model" {
+    // The Command tool's `run` action is the model's door to a custom command,
+    // and the body it renders can carry `!`cmd`` references. "A failed command
+    // aborts the entire skill invocation ... Claude never sees the skill
+    // content for that invocation." The abort therefore has to arrive as a
+    // tool RESULT naming the failing command -- not as the error name, which
+    // the model reads as `tool execution error: InjectedCommandFailed` and
+    // cannot act on.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data = "---\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-MISC status: !`exit 9`\n",
+    });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Workspace-scope file: trust it so the content gate is not what stops the
+    // command, with HOME pointed at a separate dir so the file stays
+    // `.workspace` rather than becoming `.user`.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try @import("../core/test_helpers.zig").tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    const env_mod = @import("../core/env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    {
+        const abs = try std.fs.path.join(alloc, &.{ cwd, ".zcode/commands/doomed.md" });
+        defer alloc.free(abs);
+        const msg = try @import("../core/security.zig").allowHook(alloc, cwd, abs);
+        alloc.free(msg);
+    }
+
+    const out = try commandAction(alloc, cwd, "run", "doomed", "");
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "Shell command failed for pattern \"exit 9\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "exited 9") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "InjectedCommandFailed") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "BODY-MARKER-MISC") == null);
 }
 
 test "skillAction list delegates to skills module" {

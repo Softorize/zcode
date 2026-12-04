@@ -398,6 +398,27 @@ fn writeToolList(out: *std_io.StringBuilder, allocator: std.mem.Allocator, label
 }
 
 pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []const u8, args: []const u8, session_id: []const u8) ![]u8 {
+    return renderRunFailable(allocator, cwd, raw_name, args, session_id, null);
+}
+
+/// `renderRun`, plus a slot for the abort message when an injected
+/// `` !`cmd` `` in the body fails.
+///
+/// Docs, "When an injected command fails": "A failed command aborts the entire
+/// skill invocation, not just its own placeholder. Claude never sees the skill
+/// content for that invocation." The abort itself is `expand`'s
+/// `error.InjectedCommandFailed`, which every caller of `renderRun` already
+/// propagates; this overload exists for the callers that have somewhere to SHOW
+/// the reason -- `slash_expansion`, which turns it into an aborted invocation
+/// the front ends report without sending anything to the model.
+pub fn renderRunFailable(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    raw_name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+    shell_failure: ?*?[]u8,
+) ![]u8 {
     var skill = (try findByName(allocator, cwd, raw_name)) orelse return error.SkillNotFound;
     defer skill.deinit(allocator);
 
@@ -461,6 +482,7 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
             .source = skill.name,
             .origin = if (skill.scope == .workspace) .workspace else .user_installed,
             .source_path = skill.source_path,
+            .failure = shell_failure,
         })
     else
         try allocator.dupe(u8, skill.prompt);

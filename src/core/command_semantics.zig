@@ -33,7 +33,32 @@ pub fn interpret(command: []const u8, exit_code: i32) Result {
     const base = extractBaseCommand(command);
     if (base.len == 0) return defaultSemantic(exit_code);
 
-    if (eql(base, "grep") or eql(base, "rg")) {
+    // tools-reference, "Output limits": "A command that exits 1 counts as a
+    // valid result for the Bash tool only when Claude Code recognizes exit
+    // code 1 as a benign outcome for that command: `grep`, `rg`, `egrep`,
+    // `fgrep`, `find`, `diff`, `test`, and `[`, plus `git diff` and `git
+    // grep`." That is the authoritative list, and it is deliberately NARROWER
+    // than intuition: the same sentence goes on to name three commands whose
+    // exit 1 is just as informational and still counts as a failure -- "no
+    // matches for `pgrep` and `jq -e`, files that differ for `cmp`" -- so
+    // those must NOT be added here on the grounds that they look alike.
+    if (eql(base, "git")) {
+        const sub = subcommandOf(command);
+        if (eql(sub, "diff")) {
+            return .{
+                .is_error = exit_code >= 2,
+                .message = if (exit_code == 1) "files differ" else null,
+            };
+        }
+        if (eql(sub, "grep")) {
+            return .{
+                .is_error = exit_code >= 2,
+                .message = if (exit_code == 1) "no matches found" else null,
+            };
+        }
+        return defaultSemantic(exit_code);
+    }
+    if (eql(base, "grep") or eql(base, "rg") or eql(base, "egrep") or eql(base, "fgrep")) {
         return .{
             .is_error = exit_code >= 2,
             .message = if (exit_code == 1) "no matches found" else null,
@@ -133,13 +158,41 @@ pub fn extractBaseCommand(command: []const u8) []const u8 {
         }
     }
 
-    // Skip leading whitespace and pull the first word.
-    var start = last_break;
-    while (start < command.len and (command[start] == ' ' or command[start] == '\t')) : (start += 1) {}
-    var end = start;
-    while (end < command.len and command[end] != ' ' and command[end] != '\t' and command[end] != '\n') : (end += 1) {}
-    if (end <= start) return "";
-    return command[start..end];
+    return nthWord(command[last_break..], 0);
+}
+
+/// The word after the base command in the final segment -- `git diff` -> `diff`
+/// -- so a two-word carveout entry can be recognised. `""` when the segment
+/// has no second word.
+///
+/// This deliberately does NOT skip flags: `git -C /repo diff` yields `-C`, not
+/// `diff`, so it falls out of the carveout and a non-zero exit is treated as a
+/// failure. Fail-closed is the right direction here, because the consequence of
+/// a wrong "benign" verdict is a failed command being passed off as output.
+pub fn subcommandOf(command: []const u8) []const u8 {
+    if (command.len == 0) return "";
+    const base = extractBaseCommand(command);
+    if (base.len == 0) return "";
+    // `base` is a slice of `command`, so the rest of its segment starts
+    // immediately after it.
+    const offset = (@intFromPtr(base.ptr) - @intFromPtr(command.ptr)) + base.len;
+    return nthWord(command[offset..], 0);
+}
+
+/// Word `n` (0-based) of `text`, skipping runs of spaces and tabs. `""` when
+/// there is no such word.
+fn nthWord(text: []const u8, n: usize) []const u8 {
+    var start: usize = 0;
+    var seen: usize = 0;
+    while (true) {
+        while (start < text.len and (text[start] == ' ' or text[start] == '\t')) : (start += 1) {}
+        var end = start;
+        while (end < text.len and text[end] != ' ' and text[end] != '\t' and text[end] != '\n') : (end += 1) {}
+        if (end <= start) return "";
+        if (seen == n) return text[start..end];
+        seen += 1;
+        start = end;
+    }
 }
 
 const testing = std.testing;
@@ -187,6 +240,48 @@ test "interpret grep exit 2 IS an error" {
     const r = interpret("grep foo missing.txt", 2);
     try testing.expect(r.is_error);
     try testing.expect(r.message == null);
+}
+
+test "interpret: the documented carveout list, in full" {
+    // tools-reference, "Output limits": "`grep`, `rg`, `egrep`, `fgrep`,
+    // `find`, `diff`, `test`, and `[`, plus `git diff` and `git grep`."
+    // Exit 1 from each is a result, not a failure.
+    const carved = [_][]const u8{
+        "grep x f",
+        "rg x",
+        "egrep 'a|b' f",
+        "fgrep x f",
+        "find . -x",
+        "diff a b",
+        "test -f f",
+        "[ -f f ]",
+        "git diff",
+        "git grep x",
+        "git diff --staged HEAD",
+    };
+    for (carved) |cmd| {
+        try testing.expect(!interpret(cmd, 1).is_error);
+        // "Exit codes of 2 or higher fail even for those commands."
+        try testing.expect(interpret(cmd, 2).is_error);
+    }
+}
+
+test "interpret: commands the docs deliberately leave OUT of the carveout" {
+    // Same sentence, naming what still counts as a failure even though its
+    // exit 1 is informational: "no matches for `pgrep` and `jq -e`, files
+    // that differ for `cmp`". A carveout that "looks right" is how this list
+    // drifts, so the exclusions are pinned too.
+    const excluded = [_][]const u8{ "pgrep zcode", "jq -e .x f.json", "cmp a b", "git status", "git log" };
+    for (excluded) |cmd| try testing.expect(interpret(cmd, 1).is_error);
+}
+
+test "subcommandOf reads the word after the base command" {
+    try testing.expectEqualStrings("diff", subcommandOf("git diff"));
+    try testing.expectEqualStrings("grep", subcommandOf("git grep -n x"));
+    try testing.expectEqualStrings("", subcommandOf("git"));
+    try testing.expectEqualStrings("", subcommandOf(""));
+    // Follows the pipeline to the final segment, same as extractBaseCommand.
+    try testing.expectEqualStrings("diff", subcommandOf("ls && git diff a b"));
 }
 
 test "interpret diff exit 1 means files differ" {
