@@ -630,6 +630,12 @@ pub fn runHeadlessResult(
     const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
     var subtype: sdk_output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
+    // The error arm's `errors: string[]`, derived from the typed terminal
+    // reason instead of falling back to the answer slot -- see
+    // `sdk_headless.terminalReasonErrors`. Re-assigned with the subtype below
+    // so the two never disagree. Static strings: nothing for
+    // `freeHeadlessResult` to free.
+    var errors: []const []const u8 = sdk_headless.terminalReasonErrors(result.terminal_reason);
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -658,12 +664,14 @@ pub fn runHeadlessResult(
             if (est_cost > budget) {
                 subtype = .error_max_budget_usd;
                 stop_reason = "max_budget_usd";
+                errors = sdk_headless.terminalReasonErrors(.max_budget_usd);
             }
         }
     }
 
     return .{
         .subtype = subtype,
+        .errors = errors,
         .session_id = try allocator.dupe(u8, runtime.session_id),
         .result_text = try allocator.dupe(u8, result.final_text),
         .num_turns = result.rounds,
@@ -771,6 +779,9 @@ pub fn runHeadlessResumeResult(
     const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
     return .{
         .subtype = seeded.subtype,
+        // Same reason-derived error arm as `runHeadlessResult` -- see
+        // `sdk_headless.terminalReasonErrors`.
+        .errors = sdk_headless.terminalReasonErrors(result.terminal_reason),
         .session_id = try allocator.dupe(u8, runtime.session_id),
         .result_text = try allocator.dupe(u8, result.final_text),
         .num_turns = result.rounds,

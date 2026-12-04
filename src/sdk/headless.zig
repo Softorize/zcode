@@ -669,6 +669,44 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
     };
 }
 
+/// The error arm's documented `errors: string[]` for a turn that ended for
+/// `reason` -- one stable sentence naming WHY the run failed.
+///
+/// `sdk/output.serializeResult` falls back to `result_text` when this is
+/// empty, which is the whole problem this closes. `result_text` is whatever
+/// the turn left in `final_text`, and the loop does not uniformly guarantee
+/// that that is a diagnosis: every break that forgot to replace it (the stall
+/// guard most of all, before this round) left the model's own prose there, and
+/// `serializeResult` then copied that prose into `result`, `error` AND
+/// `errors[]`. A consumer reading `errors[0]` to find out what went wrong got
+/// a sentence fragment of narration -- "...I'll create both." -- as the
+/// failure reason, with nothing in the envelope to tell it apart from a real
+/// diagnosis.
+///
+/// Deriving the array from the typed terminal reason instead makes the field
+/// independent of the answer slot by construction: no future break can
+/// regress it by forgetting to write a diagnosis, and the strings are stable
+/// enough for a pipeline to match on. `result`/`error` still carry the
+/// turn's human-readable text, which is the documented behaviour ("Claude
+/// Code prints the failure as the result on stdout") and is where the
+/// specifics -- which tool, which schema, how many rounds -- live.
+///
+/// Returns an empty slice for `.completed`: the success arm has no `errors`
+/// field at all. The returned slices are static, so nothing frees them.
+pub fn terminalReasonErrors(reason: agent_runtime.TerminalReason) []const []const u8 {
+    return switch (reason) {
+        .completed => &.{},
+        .max_turns => &.{"max_turns: the turn reached its agentic-turn budget before producing a final answer."},
+        .max_budget_usd => &.{"max_budget_usd: the turn reached its cost ceiling before producing a final answer."},
+        .max_structured_output_retries => &.{"max_structured_output_retries: the model never produced output valid against --json-schema within the attempt budget."},
+        .aborted => &.{"aborted: the turn was interrupted before producing a final answer."},
+        .api_error => &.{"api_error: the request to the model provider failed."},
+        .output_contract_violation => &.{"output_contract_violation: the model ended its turn by writing a tool call as message text, so nothing ran and no answer was produced."},
+        .no_progress => &.{"no_progress: the loop abandoned the turn because the model kept repeating the same tool call and getting the same result back."},
+        .empty_model_output => &.{"empty_model_output: the model produced no visible answer within the recovery budget."},
+    };
+}
+
 /// The full outcome of one headless turn: the SDK `result` shape plus the
 /// per-tool-call events a stream-json caller replays as `tool_use`/
 /// `tool_result` message pairs before the final result line.
@@ -1446,6 +1484,11 @@ fn runTurn(
     const seeded = mapTerminalReason(result.terminal_reason);
     var subtype: output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
+    // The error arm's `errors: string[]`, derived from the typed reason rather
+    // than from the answer slot -- see `terminalReasonErrors`. Re-assigned
+    // below if the post-turn cost ceiling overrides the subtype, so the array
+    // never disagrees with the subtype it ships next to.
+    var errors: []const []const u8 = terminalReasonErrors(result.terminal_reason);
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -1474,6 +1517,7 @@ fn runTurn(
             if (est_cost > budget) {
                 subtype = .error_max_budget_usd;
                 stop_reason = "max_budget_usd";
+                errors = terminalReasonErrors(.max_budget_usd);
             }
         }
     }
@@ -1489,6 +1533,7 @@ fn runTurn(
     return .{
         .result = .{
             .subtype = subtype,
+            .errors = errors,
             .session_id = try allocator.dupe(u8, runtime.session_id),
             .result_text = try allocator.dupe(u8, result.final_text),
             .num_turns = result.rounds,
@@ -2972,6 +3017,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             const seeded = mapTerminalReason(tr.terminal_reason);
             const subtype: output.ResultSubtype = seeded.subtype;
             const stop_reason: []const u8 = seeded.stop_reason;
+            // Same reason-derived error arm as `runTurn` -- see
+            // `terminalReasonErrors`. Static strings, so nothing to free
+            // alongside `last_text`/`last_thinking` below.
+            const errors: []const []const u8 = terminalReasonErrors(tr.terminal_reason);
             const usage = blk: {
                 runtime.token_status_lock.lock(rt.io) catch {};
                 defer runtime.token_status_lock.unlock(rt.io);
@@ -3013,6 +3062,7 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 &.{};
             return .{
                 .subtype = subtype,
+                .errors = errors,
                 .session_id = runtime.session_id,
                 .result_text = self.last_text,
                 .num_turns = tr.rounds,
@@ -4454,6 +4504,31 @@ test "bench-r15: a turn the loop gave up on is not reported as a success" {
         const is_success = mapTerminalReason(reason).subtype == .success;
         try testing.expectEqual(std.mem.eql(u8, name, "completed"), is_success);
     }
+}
+
+test "bench-r17: the error arm's errors[] names the reason, never the model's prose" {
+    // `serializeResult` falls back to `result_text` for `errors[]` when the
+    // array is empty, so an empty array on a failed turn put whatever the
+    // model last said into the field a consumer reads to learn why the run
+    // failed. Every error reason therefore has to supply its own sentence.
+    inline for (@typeInfo(agent_runtime.TerminalReason).@"enum".field_names, 0..) |name, idx| {
+        const reason: agent_runtime.TerminalReason = @fromBackingInt(@intCast(idx));
+        const errors = terminalReasonErrors(reason);
+        if (mapTerminalReason(reason).subtype.isError()) {
+            try testing.expectEqual(@as(usize, 1), errors.len);
+            try testing.expect(errors[0].len > 0);
+            // The sentence leads with the typed reason's own name, so a
+            // pipeline can match on it without parsing prose.
+            try testing.expect(std.mem.startsWith(u8, errors[0], name));
+        } else {
+            // The success arm has no `errors` field at all.
+            try testing.expectEqual(@as(usize, 0), errors.len);
+        }
+    }
+
+    // The stall reason in particular: before this, a `no_progress` run's
+    // `error`/`errors[0]` carried the model's own narration.
+    try testing.expect(std.mem.indexOf(u8, terminalReasonErrors(.no_progress)[0], "same tool call") != null);
 }
 
 test "cli-headless-07: the hook-event channel serializes a real observation" {

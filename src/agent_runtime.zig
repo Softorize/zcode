@@ -436,16 +436,88 @@ fn stopFailureStatusEvidence() hook_event_module.HttpStatusEvidence {
     };
 }
 
+/// api-protocol: one round's answer for one of its `tool_use` blocks -- the
+/// `tool_result` content that went back to the model, and whether that result
+/// was an error. Named at module scope (the turn loop aliases it as
+/// `RoundResult`) so `buildToolResultSignature` can take it and be tested on
+/// its own.
+const RoundToolResult = struct { content: []const u8, is_error: bool };
+
+/// How many CONSECUTIVE repeats of a round the no-progress guard tolerates
+/// before it abandons the turn. 2 means three identical rounds in a row --
+/// the first round, then two repeats of it.
+///
+/// It was effectively 1 (a single repeat ended the turn), which left no
+/// tolerance at all for a model that re-states a plan before acting on it, or
+/// that retries a call whose result changed in a way the digest below cannot
+/// see. The stall this guard exists for (a small model locked onto one tool
+/// call for the rest of the turn) is not a two-round phenomenon: it runs to
+/// the round budget, so costing it one extra round buys the tolerance for
+/// free.
+const NO_PROGRESS_REPEAT_LIMIT: usize = 2;
+
+/// Digest of what one round's tool calls actually RETURNED: per call, in the
+/// order the model asked, `K`/`E` for a non-error/error result followed by a
+/// 64-bit hash of the result content, unit-separated (0x1f). A call that
+/// reached no branch and produced no outcome digests as `U`.
+///
+/// Hashed rather than carried verbatim because the content is only needed for
+/// equality against the previous round's and is capped per call at
+/// `TOOL_OUTPUT_HISTORY_CAP`, which a cross-round signature should not be
+/// holding two copies of. Caller owns the returned slice.
+fn buildToolResultSignature(
+    allocator: std.mem.Allocator,
+    results: []const ?RoundToolResult,
+) ![]u8 {
+    const hex_digits = "0123456789abcdef";
+    var sig = std.array_list.Managed(u8).init(allocator);
+    errdefer sig.deinit();
+    for (results, 0..) |maybe_result, idx| {
+        if (idx != 0) try sig.append(0x1f);
+        const result = maybe_result orelse {
+            try sig.append('U');
+            continue;
+        };
+        try sig.append(if (result.is_error) 'E' else 'K');
+        var hash = std.hash.Wyhash.hash(0, result.content);
+        var hex: [16]u8 = undefined;
+        var i: usize = hex.len;
+        while (i > 0) : (i -= 1) {
+            hex[i - 1] = hex_digits[@as(usize, @intCast(hash & 0xf))];
+            hash >>= 4;
+        }
+        try sig.appendSlice(&hex);
+    }
+    return sig.toOwnedSlice();
+}
+
 /// Build a no-progress signature for one model round: the trimmed assistant
-/// text, then each tool call's name and args, unit-separated (0x1f). Two
-/// consecutive rounds with an identical, non-empty signature mean the model
-/// produced the same text and would re-run the same tool call with the same
-/// args -- i.e. no progress -- so the turn loop ends instead of repeating until
-/// the round budget is exhausted. Caller owns the returned slice.
+/// text, then each tool call's name and args, unit-separated (0x1f), then --
+/// record-separated (0x1e) -- `prev_results_sig`, the digest of what the
+/// PREVIOUS round's tool calls returned. An empty round (no text, no calls)
+/// has an empty signature and never counts as a repeat, so the results part
+/// is only appended when there is something to append it to.
+///
+/// Why the previous round's RESULTS belong in this round's signature: the
+/// guard compares round N's signature against round N-1's, and round N-1's
+/// carries the digest of round N-2's results. Two equal signatures therefore
+/// mean both "the model said and asked for exactly the same thing" AND "the
+/// last two executions of those calls came back with the same thing".
+///
+/// Without that second half the guard's premise -- re-running the same tool
+/// with the same args yields the same result -- is simply false of a stateful
+/// command, and false in the single most common shape of real work: "run
+/// ./verify.sh, fix what it reports, run it again until it is green" issues
+/// byte-identical `Bash {command: "./verify.sh"}` calls whose whole point is
+/// that the second one comes back different. The guard used to abort that
+/// turn, as a hard error, on the round where the script started passing.
+///
+/// Caller owns the returned slice.
 fn buildRoundSignature(
     allocator: std.mem.Allocator,
     assistant_text: []const u8,
     tool_calls: []const parse_helpers.ToolCall,
+    prev_results_sig: []const u8,
 ) ![]u8 {
     var sig = std.array_list.Managed(u8).init(allocator);
     errdefer sig.deinit();
@@ -455,6 +527,10 @@ fn buildRoundSignature(
         try sig.appendSlice(tc.name);
         try sig.append(0x1f);
         try sig.appendSlice(tc.args);
+    }
+    if (sig.items.len > 0) {
+        try sig.append(0x1e);
+        try sig.appendSlice(prev_results_sig);
     }
     return sig.toOwnedSlice();
 }
@@ -470,9 +546,9 @@ test "buildRoundSignature is stable and distinguishes text and tool calls" {
         a.free(call1[0].name);
         a.free(call1[0].args);
     }
-    const s1 = try buildRoundSignature(a, "  same text  ", &call1);
+    const s1 = try buildRoundSignature(a, "  same text  ", &call1, "");
     defer a.free(s1);
-    const s2 = try buildRoundSignature(a, "same text", &call1);
+    const s2 = try buildRoundSignature(a, "same text", &call1, "");
     defer a.free(s2);
     try std.testing.expect(std.mem.eql(u8, s1, s2)); // whitespace-trimmed, equal.
 
@@ -485,14 +561,102 @@ test "buildRoundSignature is stable and distinguishes text and tool calls" {
         a.free(call2[0].name);
         a.free(call2[0].args);
     }
-    const s3 = try buildRoundSignature(a, "same text", &call2);
+    const s3 = try buildRoundSignature(a, "same text", &call2, "");
     defer a.free(s3);
     try std.testing.expect(!std.mem.eql(u8, s1, s3));
 
     // Empty round -> empty signature (never counts as a repeat).
-    const s4 = try buildRoundSignature(a, "   ", &.{});
+    const s4 = try buildRoundSignature(a, "   ", &.{}, "");
     defer a.free(s4);
     try std.testing.expectEqual(@as(usize, 0), s4.len);
+
+    // An empty round stays empty even with a non-empty previous-results
+    // digest to fold in: the guard's "non-empty signature" precondition must
+    // not become satisfiable by the results part alone.
+    const s5 = try buildRoundSignature(a, "", &.{}, "Kdeadbeefdeadbeef");
+    defer a.free(s5);
+    try std.testing.expectEqual(@as(usize, 0), s5.len);
+}
+
+test "buildToolResultSignature separates a failing result from a passing one" {
+    const a = std.testing.allocator;
+
+    // The fix-and-re-verify shape: the same script, red then green. The
+    // content differs AND the is_error flag flips, so the digests differ.
+    const red = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = true }};
+    const green = [_]?RoundToolResult{.{ .content = "OK: all tests passed", .is_error = false }};
+    const red_sig = try buildToolResultSignature(a, &red);
+    defer a.free(red_sig);
+    const green_sig = try buildToolResultSignature(a, &green);
+    defer a.free(green_sig);
+    try std.testing.expect(!std.mem.eql(u8, red_sig, green_sig));
+
+    // Same content, same error flag -> identical digest (a genuine repeat).
+    const red_again = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = true }};
+    const red_again_sig = try buildToolResultSignature(a, &red_again);
+    defer a.free(red_again_sig);
+    try std.testing.expect(std.mem.eql(u8, red_sig, red_again_sig));
+
+    // Same content but a flipped error flag is still progress: a command that
+    // starts exiting 0 has changed even when it prints the same bytes.
+    const same_text_ok = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = false }};
+    const same_text_ok_sig = try buildToolResultSignature(a, &same_text_ok);
+    defer a.free(same_text_ok_sig);
+    try std.testing.expect(!std.mem.eql(u8, red_sig, same_text_ok_sig));
+
+    // A call that produced no outcome is distinguishable from one that did.
+    const unanswered = [_]?RoundToolResult{null};
+    const unanswered_sig = try buildToolResultSignature(a, &unanswered);
+    defer a.free(unanswered_sig);
+    try std.testing.expectEqualStrings("U", unanswered_sig);
+
+    // No calls at all -> empty digest, which is what the first round folds in.
+    const none_sig = try buildToolResultSignature(a, &.{});
+    defer a.free(none_sig);
+    try std.testing.expectEqual(@as(usize, 0), none_sig.len);
+}
+
+test "a repeated tool call whose result changed is not a no-progress repeat" {
+    const a = std.testing.allocator;
+    // Byte-identical round: same narration, same `Bash ./verify.sh` call.
+    var verify = [_]parse_helpers.ToolCall{.{
+        .name = try a.dupe(u8, "Bash"),
+        .args = try a.dupe(u8, "{\"command\":\"./verify.sh\"}"),
+    }};
+    defer {
+        a.free(verify[0].name);
+        a.free(verify[0].args);
+    }
+
+    const red = [_]?RoundToolResult{.{ .content = "FAIL", .is_error = true }};
+    const green = [_]?RoundToolResult{.{ .content = "PASS", .is_error = false }};
+    const red_sig = try buildToolResultSignature(a, &red);
+    defer a.free(red_sig);
+    const green_sig = try buildToolResultSignature(a, &green);
+    defer a.free(green_sig);
+
+    // Round N ran after a red verify; round N+1 ran after a green one. The
+    // model repeated itself verbatim, but the workspace answered differently,
+    // so the two round signatures must NOT compare equal -- this is the exact
+    // comparison the stall guard makes, and judging it a stall aborted a turn
+    // on the round its hidden check started passing.
+    const after_red = try buildRoundSignature(a, "Let me re-run the check.", &verify, red_sig);
+    defer a.free(after_red);
+    const after_green = try buildRoundSignature(a, "Let me re-run the check.", &verify, green_sig);
+    defer a.free(after_green);
+    try std.testing.expect(!std.mem.eql(u8, after_red, after_green));
+
+    // Two rounds that both ran after the SAME result are a real repeat.
+    const after_red_again = try buildRoundSignature(a, "Let me re-run the check.", &verify, red_sig);
+    defer a.free(after_red_again);
+    try std.testing.expect(std.mem.eql(u8, after_red, after_red_again));
+}
+
+test "the no-progress guard tolerates more than a single repeat" {
+    // One repeat must never end a turn; the guard needs a streak. Pinned as a
+    // constant check because the threshold is the whole difference between
+    // "the model re-stated its plan once" and "the model is stuck".
+    try std.testing.expect(NO_PROGRESS_REPEAT_LIMIT > 1);
 }
 
 pub const OneShotOutput = struct {
@@ -3668,6 +3832,16 @@ pub const AgentRuntime = struct {
         // call until the round budget is exhausted.
         var last_round_sig: []u8 = try self.allocator.dupe(u8, "");
         defer self.allocator.free(last_round_sig);
+        // The digest of what the PREVIOUS round's tool calls returned, folded
+        // into the next round's signature (see `buildRoundSignature`). This is
+        // what keeps "the model re-ran the same command" apart from "the model
+        // re-ran the same command and got the same answer back": only the
+        // second is no progress.
+        var last_round_results_sig: []u8 = try self.allocator.dupe(u8, "");
+        defer self.allocator.free(last_round_results_sig);
+        // Consecutive repeats of the round signature seen so far. Reset by any
+        // round that differs; compared against `NO_PROGRESS_REPEAT_LIMIT`.
+        var identical_round_streak: usize = 0;
         var truncation_continuations: u8 = 0;
         // Phase 22 (agent-loop-deep-04): single-shot max-output-tokens cap
         // escalation. When a response is cut off by the request's
@@ -5251,42 +5425,69 @@ pub const AgentRuntime = struct {
                 }
 
                 // No-progress stall guard. Build a signature of this round's
-                // output (trimmed assistant text + each tool call's name/args)
-                // and compare it to the previous round's. An identical, non-empty
-                // signature means the model repeated itself with no new
-                // information -- re-running its tool calls would just reproduce
-                // the same result -- so end the turn now. This breaks BEFORE the
-                // tool-execution / nudge branches below, keeping the model's own
-                // text (already saved into final_text above) as the answer.
+                // output -- trimmed assistant text, each tool call's name/args,
+                // and the digest of what the PREVIOUS round's calls returned --
+                // and compare it to the previous round's signature. Identical,
+                // non-empty signatures `NO_PROGRESS_REPEAT_LIMIT` times running
+                // mean the model repeated itself with no new information AND the
+                // tools kept answering the same way, so end the turn.
+                //
+                // This breaks BEFORE the tool-execution / nudge branches below.
+                // `final_text` still holds the model's own last text at that
+                // point, which is NOT an answer to anything -- the turn was
+                // abandoned mid-task -- so it is replaced with a diagnosis
+                // before the break, the same way the schema-attempt cap above
+                // and the output-contract backstop below do it. Leaving the
+                // prose in place put it in the result envelope's `result`,
+                // `error` AND `errors[]` (sdk/output.serializeResult copies
+                // `result_text` into all three on an error subtype), so a
+                // caller that grepped `error` for why the run failed was
+                // handed a fragment of the model's narration instead.
                 {
-                    const round_sig = try buildRoundSignature(self.allocator, parsed.assistant_text, parsed.tool_calls);
+                    const round_sig = try buildRoundSignature(
+                        self.allocator,
+                        parsed.assistant_text,
+                        parsed.tool_calls,
+                        last_round_results_sig,
+                    );
                     // Only treat an identical signature as no-progress when this
-                    // round actually re-issues TOOL CALLS. Re-running the same
-                    // tool with the same args yields the same result -- genuine
-                    // no progress (the DeepHat "hi -> git_status forever" loop).
-                    // A pure-text repeat (no tool calls) is deliberately NOT
-                    // caught here: the bounded nudge branches below turn that
-                    // into a forced tool call, which is a legitimate recovery.
+                    // round actually re-issues TOOL CALLS. A pure-text repeat
+                    // (no tool calls) is deliberately NOT caught here: the
+                    // bounded nudge branches below turn that into a forced tool
+                    // call, which is a legitimate recovery.
                     //
                     // `isSchemaAnswerRound` is excluded for the reason that
                     // predicate documents: a repeated `StructuredOutput` call
                     // is the one repeat that HAS a documented ceiling of its
                     // own, charged just above, and whose ceiling fails the run
                     // where this guard would complete it.
-                    if (parsed.tool_calls.len > 0 and round_sig.len > 0 and
+                    const repeats_previous_round = parsed.tool_calls.len > 0 and round_sig.len > 0 and
                         !isSchemaAnswerRound(self.pending_response_schema, parsed.tool_calls) and
-                        last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig))
-                    {
-                        self.allocator.free(round_sig);
+                        last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig);
+                    if (repeats_previous_round) {
+                        identical_round_streak +|= 1;
+                    } else {
+                        identical_round_streak = 0;
+                    }
+                    self.allocator.free(last_round_sig);
+                    last_round_sig = round_sig;
+                    if (identical_round_streak >= NO_PROGRESS_REPEAT_LIMIT) {
                         emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
                         // `.no_progress`, NOT `.completed`: the loop is
                         // abandoning the turn, so a headless caller must not
                         // be told it succeeded. See that reason's doc comment.
                         terminal_reason = .no_progress;
+                        const stall_msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Stopped: the model repeated the same response and the same tool call arguments for {d} rounds running, and those calls returned the same results each time, so the turn was making no progress and no answer was produced. Retry, simplify the request, or switch to a different model.",
+                            .{identical_round_streak + 1},
+                        );
+                        errdefer self.allocator.free(stall_msg);
+                        try self.appendHistoryTurn(.assistant, stall_msg);
+                        self.allocator.free(final_text);
+                        final_text = stall_msg;
                         break;
                     }
-                    self.allocator.free(last_round_sig);
-                    last_round_sig = round_sig;
                 }
 
                 if (parsed.control.compact) {
@@ -5614,7 +5815,7 @@ pub const AgentRuntime = struct {
                 // The arena holds only this round's result text; it is freed
                 // on the way out of the round, after `wire_conv` has taken its
                 // own copies.
-                const RoundResult = struct { content: []const u8, is_error: bool };
+                const RoundResult = RoundToolResult;
                 var round_result_arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer round_result_arena.deinit();
                 const round_alloc = round_result_arena.allocator();
@@ -6036,6 +6237,21 @@ pub const AgentRuntime = struct {
                     } else {
                         try wire_conv.addToolResult(call.id, UNEXECUTED_TOOL_RESULT, true);
                     }
+                }
+
+                // Refresh the stall guard's view of what this round's calls
+                // answered with, for the NEXT round's signature to fold in.
+                // Placed here -- after every outcome has landed in
+                // `round_results`, before any of the round-level
+                // `continue`/`break` decisions below -- so the digest is
+                // current on every path that sends the turn back to the model.
+                // A fix-and-re-verify loop moves this digest, which is what
+                // stops a byte-identical re-run of `./verify.sh` from being
+                // judged a stall on the round it finally goes green.
+                {
+                    const results_sig = try buildToolResultSignature(self.allocator, round_results);
+                    self.allocator.free(last_round_results_sig);
+                    last_round_results_sig = results_sig;
                 }
 
                 // hooks-permissions-04: PostToolBatch fires exactly once here,
