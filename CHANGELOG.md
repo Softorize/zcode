@@ -4,6 +4,345 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 14 (0.12.92)
+
+Round 14 of the parity loop, six lanes. The scripted suite gains one scenario
+(516 ids in `bench/reference_status.json`, reference 2.1.333 passing it) and the
+interactive tier (`bench/tui/`) goes from 19/25 to 25/25. Alongside the parity
+work this round removes the quadratic growth of a long turn's request bodies,
+closes five documented Read/Write/NotebookEdit guards, takes the search tools out
+of the default tool set as the tools reference documents, and fixes the
+`<name>@inline` plugin id and the scoped name of a plugin's agents. Every item
+below is a zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+#### The per-round guidance block is replaced on the wire, not appended
+
+- Perf: a turn's per-round guidance block (`[BUDGET]` plus
+  `[WORKING_CONTEXT]`) is now replaced on the wire each round instead of being
+  appended beside the previous round's copy, so a long turn's request bodies
+  grow linearly rather than quadratically in tool rounds. Measured over 15
+  scripted tool rounds: the final request falls from 142,393 to 75,274 bytes,
+  steady-state growth from +6,492 to +688 bytes per round, and the whole turn
+  ships 1.04 MB instead of 1.47 MB. On endpoints without prompt caching that
+  prefill is wall-clock time.
+- Internal: `core/wire_turn.Conversation` gains `setVolatileText(tag, text)` for
+  a named block whose newest value supersedes its predecessor, held outside the
+  message list and spliced onto the trailing user message by `messages()`.
+  Instruction entries that activate mid-turn (a subdirectory `CLAUDE.md`, a
+  `paths:`-scoped rule) remain cumulative and are unaffected.
+- src/core/prompt_engine.zig: added `RoundDeltaSplit` + `splitRoundDelta`, which
+  cut `roundDelta` at the line-start `[CONTEXT]` header into the
+  regenerate-and-replace half and the content half.
+- src/core/prompt_engine.zig: added `newContextBlocks(allocator, previous,
+  current)` and its `findContextRecordStart` helper -- record-level dedup of the
+  `[CONTEXT]` region against the previous round's copy, mirroring
+  `newInstructionEntries`.
+- src/core/prompt_engine.zig: `roundDelta`'s docstring now points message-array
+  callers at `splitRoundDelta`.
+- src/agent_runtime.zig: the round loop sends `delta.volatile_region` through
+  `setVolatileText` and appends `newContextBlocks(...)` output via `addText`;
+  new `wire_context_sent` local tracks the region, updated in both the
+  opening-packet and delta branches.
+- src/core/wire_turn.zig: corrected the module header and the `setVolatileText`
+  docstring -- they no longer claim the whole per-round region is
+  newest-copy-authoritative, and no longer list the selected context blocks as
+  droppable; they now name the two categories that must stay on `addText`
+  (cumulative announcements, content).
+- src/core/prompt_engine.zig: 7 new tests covering the split, the
+  planted-header case, dedup, change detection, revert re-shipping and the
+  empty/short-circuit cases.
+- src/agent_runtime.zig: new test "bench-r14 r2: file text selected in an
+  earlier round stays on the wire" drives the production wiring over three
+  rounds and asserts both that round 2's excerpt survives and that only one live
+  copy of the self-superseding block is on the wire.
+
+#### Read, Write, Edit, MultiEdit and NotebookEdit guards
+
+- Read: an `offset` past the last line now returns a notice giving the file's
+  line count instead of a result the wire marks `is_error`, so the model
+  corrects the offset and reads again instead of abandoning the tool for a shell
+  command.
+- Read: the documented `allow_large: true` parameter reads a whole file, or a
+  long line range, past the 256 KB and 25,000-token defaults -- sized against
+  the room left in the session's context window. Images, PDFs and notebooks keep
+  their own limits, and `ZCODE_FILE_READ_ALLOW_LARGE_MAX_BYTES` pins the ceiling
+  for an operator who wants one.
+- Edit, Write, MultiEdit and NotebookEdit refuse a file that is not valid UTF-8
+  and carries no little-endian UTF-16 byte-order mark. Writing through a
+  Windows-1252 or Shift-JIS file did not edit it: it replaced the file's own
+  encoding with UTF-8 and reported success. A file whose bytes cannot be read is
+  refused too, never overwritten.
+- Viewing a file with `cat`, `nl`, `bat`, `batcat`, `head`, `tail`, `sed -n`,
+  `grep`, `egrep`, `fgrep` or `rg` -- one file, no pipes or redirects, and
+  output that actually printed -- now satisfies read-before-write, as the docs
+  describe. A file zcode had just `cat`-ed in full was previously still "not
+  read yet in this session".
+- `CLAUDE_CODE_PERFORCE_MODE=1` makes Edit, Write, MultiEdit and NotebookEdit
+  refuse a read-only file and tell the model to run `p4 edit` first, instead of
+  forcing the write and clearing a checkout state the depot still believes in.
+- NotebookEdit refuses an `insert` that names no `cell_type`, and any
+  `cell_type` that is neither `code` nor `markdown`, leaving the notebook
+  byte-identical. A `replace` that omits `cell_type` now keeps the overwritten
+  cell's own type and shape instead of turning a markdown cell into a code cell
+  holding prose.
+- fix(file-tools): a Bash command that summarises a file instead of printing it
+  no longer satisfies read-before-write. `grep -c`/`-l`/`-L`/`-q`, `rg
+  -c`/`-l`/`-q` and a `sed -n` whose script never prints all exit 0 and print
+  something -- a count, a filename -- while showing the model zero bytes of the
+  file, so the tracker recorded a full read and the next Write, Edit or
+  MultiEdit overwrote a file nobody had looked at. The summarising flags are now
+  listed per command in `bash_file_access`'s `reject_letters`, and `sed -n` must
+  prove its script is a print form; `tail -c`, `bat -l`, `rg -L` and `grep -C`
+  keep their own meanings and stay credited.
+
+#### The interactive tier: permission default, Esc, Ctrl+D, paste, memory
+
+- The interactive permission default is now `default`, the documented baseline,
+  instead of zcode's own `tiered-auto`. A session started with no
+  `--permission-mode` asks before the first use of a tool above the read-only
+  tier rather than running it: "`default` | File reads inside your working
+  directories and other actions that need no approval"
+  (code.claude.com/docs/en/permission-modes). `tiered-auto` is still available
+  by name -- `--approval-mode tiered-auto`, `approval_mode` in config.toml,
+  `/permissions mode tiered-auto` -- and one Shift+Tab reaches `acceptEdits`.
+- A `--print` run still narrows an explicitly configured `tiered-auto` to
+  `default`: that mode never asks above the read-only tier, and a headless run
+  has nobody to ask, so a mode that never asks is a mode that never refuses.
+- `/permissions mode default` and the `Config` tool's `approval_mode` setting
+  now accept `default`, so a session that switched to `acceptEdits` can be told
+  to go back to where it started.
+- Shift+Tab at the composer now cycles the documented permission modes starting
+  from `default` (`default` -> `acceptEdits` -> `plan`), instead of falling
+  through to zcode's own planning session mode. zcode's legacy `tiered-auto` /
+  `manual` / `strict` keep the execution/planning toggle, which `/mode <name>`
+  also reaches.
+- One Esc now interrupts a streaming reply. It used to take two presses, so the
+  first only printed a hint and the reply it was told to abandon still arrived,
+  was still billed and still landed in the transcript. The interrupt tears down
+  the in-flight request, so nothing after it reaches the client.
+- Ctrl+D is its own key again: at an empty prompt a second press within 800ms
+  exits the session, and with text in the prompt it deletes the character after
+  the cursor. It shared Ctrl+C's event, so an empty prompt needed three presses
+  and an interactive session effectively would not exit. Ctrl+C's own behaviour
+  is unchanged.
+- A large pasted block now reaches the model. A paste of eight or more lines is
+  spooled outside the workspace and shown as a chip, and the `@`-mention
+  workspace rule then dropped it, so the whole paste arrived as nothing at all;
+  the submit path now inlines the spooled text. The workspace rule itself is
+  unchanged.
+- A submitted prompt is no longer silently truncated at 16 KiB.
+- A default install no longer spends a second full model request on every
+  interactive turn: turn-end auto-memory extraction runs once every ten eligible
+  turns instead of every turn. Auto memory stays on by default, so the MEMORY.md
+  index still loads at session start, and asking Claude to remember something
+  still writes it inside the turn.
+- src/agent_tools.zig: new `ToolExecContext.approval_delegate`;
+  `effectiveApproval`, `effectiveInteractive` and `rewritingApprover` all honour
+  it in the same position they honour `sdk_relay` (`noApprovalSurface` still
+  wins, a host relay still wins over it).
+- src/agent_runtime.zig: new `AgentRuntime.approval_delegate`,
+  `delegableApprover` (mirrors `effectiveApproval`'s precedence, passes the
+  chain along on a nested spawn), `maintenanceForkMode` (`acceptEdits` for the
+  three unattended forks, only from the default/auto baseline),
+  `pendingStampTarget` (stamps the real `tool_name`/input onto a relay a child
+  reaches via the delegate).
+- src/agent_runtime.zig: the Task-subagent and forked-skill spawns set
+  `approval_delegate`; the dream, auto-memory and session-notes spawns set
+  `permission_mode_override` from `maintenanceForkMode`; the background-agent
+  spawn documents why it gets neither.
+- src/agent_runtime.zig: `SkillGuardHarness` stops pinning `cfg.approval_mode =
+  "tiered-auto"` and installs the approver a child really has, so the skill
+  tests run under the built-in default.
+- src/cli/repl_spinner.zig: `ESC_FOLLOWUP_ROUND_MS` / `ESC_FOLLOWUP_ROUNDS`,
+  `bareEscapeConfirmed(ctx, poll_once)` and `pollStdinReadable` replace the
+  single 30 ms bare-Escape poll.
+- src/cli/args.zig: `printUsage`'s `--approval-mode` value list is built from
+  `config.default_approval_mode`; the `zcode policy` help aside gains `default`.
+- src/core/config_schema.zig: `approval_modes` lists all nine canonical
+  spellings `Config.isKnownApprovalMode` accepts (was four).
+- scripts/ci/cli_smoke.sh: the invalid `--approval-mode` assertion expects the
+  message main.zig actually prints.
+- docs/man/zcode.1 regenerated; docs/guides/permissions-and-sandbox.md gains a
+  table of what a subagent, a background agent and a maintenance fork each run
+  under.
+
+#### The headless contract: SDK `is_error`, and the piped-stdin wait
+
+- src/sdk/headless.zig: `buildToolEvents` now takes `ToolEvent.is_error` from
+  `agent_tools.traceIsError` -- the same predicate the model-facing
+  `tool_result` block uses -- instead of re-deriving `denied or !executed or
+  tool_error`, which was that predicate with three arms missing. A tool that ran
+  and reported failure (an `Edit` refused with "has not been read yet in this
+  session", a `[tool_error=true]` marker from a rejected Grep pattern, a `Read`
+  on a missing path) was published to the `--output-format json`/`stream-json`
+  stream as `"is_error":false` while the request body answering the same call
+  said `true`, so a stream consumer could not tell a failed Edit from a
+  successful one. Both emission sites (one-shot and streaming) read the same
+  `ToolEvent`, so one call fixes both.
+- src/cli/args.zig: split the piped-stdin wait into two budgets, because the
+  first byte and the ones after it are different questions. The first-byte wait
+  no longer runs to ten minutes: an empty pipe is byte-identical whether a
+  producer is starting up or whether nobody will ever write, so a headless run
+  handed an inherited idle pipe blocked for the full ten minutes -- no requests,
+  no output -- after printing a diagnostic that promised a bound. The new
+  `stdin_idle_wait_default_ms` (after a byte has arrived) keeps the 10 minutes,
+  since a producer then demonstrably exists and clipping that wait truncates a
+  log into a prefix that silently becomes the whole prompt.
+  `ZCODE_STDIN_WAIT_MS` still sets both phases, so `=0` and `=-1` mean what they
+  say; `stdinWaitBudget`/`parseStdinWait` become
+  `stdinWaitPlan`/`parseStdinWaitPlan` over the new `StdinWaitPlan`, and
+  `drainPipedStdin` takes the plan.
+- src/cli/args.zig: added `StdinRole` (`extra_context` / `sole_prompt`) and
+  `stdinRole(opts)`, which mirrors main.zig's `opts.prompt orelse { ...exit(2)
+  }` condition exactly.
+- src/cli/args.zig: replaced the global `stdin_wait_default_ms = 5 * 1000` with
+  two per-shape first-byte defaults -- `stdin_first_byte_wait_default_ms = 60 *
+  1000` (a prompt is already in argv) and `stdin_sole_prompt_wait_default_ms =
+  10 * 60 * 1000` (stdin is the only possible prompt).
+  `stdin_idle_wait_default_ms` stays at 10 minutes for both shapes.
+- src/cli/args.zig: `StdinWaitPlan.default` became `StdinWaitPlan.defaultFor(role)`;
+  `stdinWaitPlan` and `parseStdinWaitPlan` now take a `StdinRole`. An explicit
+  `ZCODE_STDIN_WAIT_MS` still produces a uniform plan, so `=0` and `=-1` reach
+  both phases of both shapes.
+- src/cli/args.zig: `mergePipedStdinIntoPrompt` derives the role once and passes
+  it to both the budget and the announcer.
+- src/cli/args.zig: `drainPipedStdin`'s `announce: bool` became `announce:
+  ?StdinRole`, and the `nothing was piped` line is now shape-correct -- the
+  no-prompt wording says there is nothing to run instead of promising to
+  continue "with the prompt as given" before exiting 2.
+- src/cli/args.zig: new test "bench-r14-r2: a promptless pipeline whose producer
+  buffers past the prompted bound keeps its input" -- end-to-end drain of a real
+  `sleep 6` producer in the sole-prompt shape; fails on the branch with
+  `expected .eof, found .nothing_piped`.
+- src/cli/args.zig: new test "bench-r14-r2: a run whose only prompt is stdin
+  keeps the long first-byte wait" -- pins the sole-prompt bound at >= 5 min,
+  strictly longer than the prompted one, still not `forever`, and the idle leg
+  role-independent.
+- src/cli/args.zig: new test "bench-r14-r2: the first-byte budget is chosen by
+  whether argv already carries a prompt" -- `stdinRole` for both shapes, both
+  shapes still read stdin, and the env knob still overriding both.
+- src/cli/args.zig: the round-14 constants test now asserts the prompted bound
+  is >= 30s as well as <= 2 min, so neither the original ten-minute wedge nor
+  the five-second overreach can come back.
+- src/cli/args.zig: retitled "an idle pipe is abandoned in seconds under the
+  DEFAULT plan" to "...on the FIRST-BYTE leg, not the mid-stream one" and gave
+  it an explicit 3s first-byte leg beside the real ten-minute idle leg, so it
+  still proves which leg phase one spends without adding a minute to every `zig
+  build test`.
+- src/core/env_registry.zig: `ZCODE_STDIN_WAIT_MS`'s description names both
+  first-byte defaults and says that setting it applies to every phase.
+- bench: new scenario
+  `headless-output/stream-json-tool-result-is-error-for-a-failed-tool` asserts
+  `is_error: true` on BOTH sides of one failed call -- the stdout stream-json
+  `tool_result` event and the request body that answers it. The 213 existing
+  scenarios that mention `is_error` all assert only the request side, which is
+  why none of them caught the SDK-stream bug. Registered in `baseline.json` and
+  `reference_status.json` (516 ids, reference 2.1.333 passes it).
+
+#### The search tools are out of the default tool set
+
+- tools: Glob and Grep are out of the default tool set on macOS, Linux and WSL,
+  as the tools reference documents. They come back when `--tools` names one (you
+  get the ones you list), when `--allowedTools` names either (both come back),
+  when a deny rule, `--disallowedTools` or `--restricted` removes Bash, or when
+  a subagent's own `tools:` list names one and leaves Bash out. An allow rule in
+  a settings file does not restore them. This takes ~2.7 KB off the tools array
+  of every request on those platforms; a withdrawn tool keeps its schema, stays
+  dispatchable and is still servable by ToolSearch.
+- prompt: the search guidance follows the session's search tools. The `# Using
+  your tools` bullets, the tool-protocol reminder, the empty-workspace reminder,
+  the plan-mode block, the memory search section and Read's, Bash's, Agent's and
+  ToolSearch's own prose no longer name a search tool the request does not
+  carry; a session without them is pointed at find and grep through Bash
+  instead.
+- src/agent_tools.zig: new pub `SkillToolSurface`, a borrowed view of one
+  skill's allowed-tools/disallowed-tools whose `blocks()` calls the dispatch
+  gate's own `skills_types.isToolBlockedBySkillRestriction`, so the two cannot
+  disagree.
+- src/agent_tools.zig: `resolveSearchTools` takes a sixth parameter,
+  `skill_surfaces`, and gains arm (5): when a surface refuses Bash, the search
+  tools that surface permits are restored.
+- src/agent_tools.zig: arm (5) restores only the tools the skill names,
+  mirroring arm (4)'s "the listed tools come back"; no arm subtracts, which is
+  documented in the function's comment against the
+  skill-disallowed-tools-refuses-the-call calibration.
+- src/agent_runtime.zig: new `AgentRuntime.skillToolSurfaces` composes the
+  turn-scoped and session-scoped restrictions into caller-owned storage, in the
+  order `blockedBySkillRestriction` composes them.
+- src/agent_runtime.zig: new `AgentRuntime.sessionSearchTools` is now the single
+  seam the request builder and the prompt inspect oracle both ask, replacing two
+  separate `resolveSearchTools` call sites.
+- src/sdk/headless.zig: `initSessionShape` passes an empty surface list, because
+  no skill restriction is installed when `system:init` is emitted.
+- three new tests: the skill arm from the bundled skills' real frontmatter, the
+  no-subtraction direction, and a runtime-level test proving the restriction the
+  gate reads and the restriction the tool-set builder reads are the same one.
+
+#### Plugin origin, and a plugin's agents
+
+- fix(plugins): a plugin loaded with `--plugin-dir` or
+  `CLAUDE_CODE_PLUGIN_DIRS` now has the documented `<name>@inline` id, so
+  `"<name>@inline": false` under `enabledPlugins` switches it off. It used to be
+  keyed `@local` like an installed plugin, so no settings key matched it and
+  there was no way to turn one off short of dropping the flag.
+- fix(plugins): `zcode plugins show <name>` prints the plugin's
+  `<name>@<origin>` id, which is the key an `enabledPlugins` entry needs and is
+  not guessable from the name.
+- fix(agents): an agent a plugin ships under `agents/` now loads under its
+  documented scoped name -- the plugin name, each subfolder name and the agent's
+  own name joined with colons -- so `--agent <plugin>:<agent>` resolves instead
+  of exiting 2, and `agents/review/security.md` in `my-plugin` is
+  `my-plugin:review:security`.
+- fix(agents): a plugin's agent no longer silently replaces a same-named
+  builtin, user or workspace agent. Loading a plugin that happened to ship
+  `agents/reviewer.md` used to change what `--agent reviewer` ran.
+- fix(plugins): a pre-existing `"<name>@local": false` settings entry keeps
+  disabling a plugin loaded with `--plugin-dir`/`CLAUDE_CODE_PLUGIN_DIRS`. The
+  `<name>@inline` id is the documented key and stays authoritative, but the
+  legacy key -- the only one `zcode plugins disable` and `zcode plugins
+  disable-all` ever wrote for a sideloaded plugin -- is now read as a fallback,
+  so upgrading cannot silently re-enable a plugin and re-arm its manifest
+  `hooks` matchers, its `hooks/hooks.json`, its `commands/` shell preambles and
+  its MCP servers.
+- fix(plugins): an org-policy force-disable survives the plugin arriving by a
+  different route. `policy_plugins.json` `"<name>@local": false` now also blocks
+  the same plugin when it is sideloaded as `<name>@inline`, closing the
+  copy-the-directory-and-pass-`--plugin-dir` bypass and making the
+  force-disable half of the policy mechanism as origin-agnostic as the half that
+  protects a managed plugin from being disabled by the user. Policy fails
+  closed: a `true` entry on one id does not lift a `false` on the other.
+- fix(plugins): `zcode plugins enable <name>` no longer reports success for a
+  sideloaded plugin that org policy blocks under its legacy id -- it refuses,
+  writing nothing, instead of printing "enabled" for a plugin the session keeps
+  off.
+
+#### Found during the round-14 integration pass
+
+- Grep: an `offset` that points past the last match of a pattern that DOES
+  match now answers `No entries at this offset` instead of the empty-result
+  text. Paginating with an over-large offset produced an empty page, and an
+  empty page read exactly like "nothing matched", so the model concluded the
+  string was absent and stopped looking when every match sat before its
+  window. The new `pageEntries` asks "did the SEARCH have entries?" rather
+  than "does the PAGE have entries?", so a pattern that really is absent keeps
+  its own text. Both the ripgrep and the builtin-fallback paths go through it,
+  partial-walk results included; `head_limit` alone can never raise the notice,
+  because any positive limit keeps the first line.
+- `zcode prompt inspect --json` gains `tool_names`, the advertised tool set by
+  name beside the existing `tool_count`. A count cannot answer "is tool X in
+  this round's request?", which is the question a lockdown flag has to be
+  checked against -- and since the search tools now leave and re-enter the
+  default set, a count can come out level across a change that swaps the shell
+  for two read-only search tools.
+- scripts/ci/cli_smoke.sh: the `--restricted` narrowing gate is asserted on the
+  advertised tool NAMES rather than on `tool_count`, in three checks instead of
+  one: an ordinary run advertises `Bash`, a `--restricted` run does not, and
+  what is left -- setting aside the two search tools that removing the shell is
+  documented to restore -- is still a strictly smaller set. The count on its own
+  had stopped being a narrowing proxy for exactly the reason above.
+- build.zig.zon: 0.12.91 -> 0.12.92.
+
 ### Parity benchmark, round 13 (0.12.90)
 
 Round 13 of the parity loop, seven lanes. A twelfth completeness pass had taken

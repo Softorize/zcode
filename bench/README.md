@@ -105,8 +105,8 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 491 / 491 = 100%** (zcode 0.12.89, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **19 / 25 = 76%** separately.
+**Current score: 516 / 516 = 100%** (zcode 0.12.92, reference `claude` 2.1.333).
+The interactive tier (`bench/tui/`) scores **25 / 25 = 100%** separately.
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -440,6 +440,30 @@ fixed three places where a tool's description contradicted its own schema. A
 seventh lane fixed `zcode version` reporting a stale commit hash after an
 incremental rebuild — Zig 0.17 caches the configure phase, where the stamp used
 to be computed. See the 0.12.89 section of `CHANGELOG.md`.
+
+A thirteenth completeness pass then added 24 more scenarios, taking the suite
+to 515 and the score to 506/515. Round 14 closed the remaining gaps across six
+lanes and added one scenario of its own
+(`headless-output/stream-json-tool-result-is-error-for-a-failed-tool`, which
+asserts `is_error` on BOTH sides of one failed call -- the stdout stream-json
+event and the request body answering it; the 213 existing scenarios that mention
+`is_error` all assert only the request side, which is why none of them caught the
+SDK-stream bug). The suite is now 516 and the score **516/516 = 100%**; the
+ratchet went from 508 to 516 ids and nothing was removed. The interactive tier
+went 19/25 -> **25/25** in the same round: its six open findings were the
+built-in `approval_mode` being zcode's own `tiered-auto` rather than the
+documented `default`, Shift+Tab cycling out of the documented modes, a bare Esc
+taking two presses to interrupt a reply that was still billed, Ctrl+D sharing
+Ctrl+C's event so an empty prompt needed three presses to exit, a large paste
+being spooled and then dropped by the `@`-mention workspace rule, and a second
+full model request per turn from unthrottled auto-memory extraction. Two lanes
+carried no scenario of their own: one removed the quadratic growth of a long
+turn's request bodies (the per-round `[BUDGET]`/`[WORKING_CONTEXT]` block is now
+replaced on the wire rather than appended beside its predecessor -- 15 scripted
+tool rounds ship 1.04 MB instead of 1.47 MB), and the integration pass fixed the
+last scripted gap, Grep answering an `offset` past the last match with its
+empty-result text instead of `No entries at this offset`. See the 0.12.92
+section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,

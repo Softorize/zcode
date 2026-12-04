@@ -791,7 +791,7 @@ fn grepUnsanitized(
                 const paged = if (head_limit == 0 and offset == 0)
                     try allocator.dupe(u8, result.stdout)
                 else
-                    try paginateLines(allocator, result.stdout, offset, head_limit);
+                    try pageEntries(allocator, result.stdout, offset, head_limit);
                 defer allocator.free(paged);
                 const rows = try withCountTotal(allocator, paged, output_mode);
                 defer allocator.free(rows);
@@ -812,7 +812,7 @@ fn grepUnsanitized(
         result.stdout
     else blk: {
         defer allocator.free(result.stdout);
-        break :blk try paginateLines(allocator, result.stdout, offset, head_limit);
+        break :blk try pageEntries(allocator, result.stdout, offset, head_limit);
     };
     defer allocator.free(paged);
     return withCountTotal(allocator, paged, output_mode);
@@ -889,7 +889,7 @@ fn grepWithoutRipgrep(
             const paged = if (head_limit == 0 and offset == 0)
                 try allocator.dupe(u8, rows)
             else
-                try paginateLines(allocator, rows, offset, head_limit);
+                try pageEntries(allocator, rows, offset, head_limit);
             defer allocator.free(paged);
             const totalled = try withCountTotal(allocator, paged, output_mode);
             defer allocator.free(totalled);
@@ -1035,6 +1035,38 @@ fn withCountTotal(allocator: std.mem.Allocator, rows: []const u8, output_mode: O
     );
 }
 
+/// bench-r14: the documented answer to an `offset` that points past the last
+/// entry of a search that DID find something.
+///
+/// tools-reference, "Grep tool behavior": when the `offset` parameter points
+/// past the last match for a pattern that has matches, Grep returns
+/// `No entries at this offset`, so the model widens or resets the offset
+/// instead of concluding the pattern does not match.
+///
+/// The distinction is the whole point. `paginateLines` answers an over-large
+/// offset with an empty page, and an empty page reads exactly like the
+/// empty-result text -- so the model learned that the needle is absent and
+/// stopped looking, when in fact every match sat before its window.
+const offset_past_end_notice = "No entries at this offset";
+
+/// `paginateLines`, plus the notice above when `offset` ran past the last
+/// entry of a result that HAD entries.
+///
+/// `text` is the engine's unpaginated output, so "had entries" is asked of the
+/// search rather than of the page -- which is what separates "your window is
+/// too far along" from "nothing matched". The notice replaces the page rather
+/// than being appended to it: there is nothing on that page to show beside it,
+/// and both callers' count-mode totaller leaves a row-less result alone.
+fn pageEntries(allocator: std.mem.Allocator, text: []const u8, offset: usize, head_limit: usize) ![]u8 {
+    const paged = try paginateLines(allocator, text, offset, head_limit);
+    // Only an offset can empty a non-empty result: `head_limit == 0` means
+    // unlimited, and any positive limit keeps at least the first line.
+    if (paged.len > 0 or offset == 0) return paged;
+    if (std.mem.trim(u8, text, " \t\r\n").len == 0) return paged;
+    allocator.free(paged);
+    return allocator.dupe(u8, offset_past_end_notice);
+}
+
 /// tools-20: skip `offset` lines, then keep at most `head_limit` of the
 /// remaining ones (0 = unlimited). Operates on the raw newline-delimited
 /// rg output regardless of output_mode -- each mode already emits one
@@ -1098,6 +1130,58 @@ test "tools-20: head_limit and offset paginate the combined output" {
     defer testing.allocator.free(skipped);
     try testing.expect(std.mem.indexOf(u8, skipped, "match 1") == null);
     try testing.expect(std.mem.indexOf(u8, skipped, "match 4") != null);
+}
+
+test "bench-r14: an offset past the last match says so instead of reporting no match" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "one.txt", .data = "NEEDLE here\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // The needle exists exactly once and the window starts at 50. Answering
+    // that with the empty-result text teaches the model the string is absent.
+    const past = try grep(testing.allocator, cwd, "NEEDLE", "one.txt", 10, false, false, 0, "", "", .content, 0, 0, 0, 50);
+    defer testing.allocator.free(past);
+    try testing.expect(std.mem.indexOf(u8, past, offset_past_end_notice) != null);
+    try testing.expect(std.mem.indexOf(u8, past, "no matches") == null);
+
+    // A pattern that really is absent keeps the empty-result text: the notice
+    // must not become the answer to every fruitless search.
+    const absent = try grep(testing.allocator, cwd, "HAYSTACK", "one.txt", 10, false, false, 0, "", "", .content, 0, 0, 0, 50);
+    defer testing.allocator.free(absent);
+    try testing.expect(std.mem.indexOf(u8, absent, offset_past_end_notice) == null);
+    try testing.expect(std.mem.indexOf(u8, absent, "no matches") != null);
+
+    // And an offset inside the result still pages normally.
+    const inside = try grep(testing.allocator, cwd, "NEEDLE", "one.txt", 10, false, false, 0, "", "", .content, 0, 0, 0, 0);
+    defer testing.allocator.free(inside);
+    try testing.expect(std.mem.indexOf(u8, inside, offset_past_end_notice) == null);
+    try testing.expect(std.mem.indexOf(u8, inside, "NEEDLE") != null);
+}
+
+test "bench-r14: pageEntries separates an over-large offset from an empty result" {
+    // head_limit alone never empties a non-empty result, so it never raises
+    // the notice -- the page it keeps is the first line.
+    const limited = try pageEntries(testing.allocator, "a\nb\n", 0, 1);
+    defer testing.allocator.free(limited);
+    try testing.expectEqualStrings("a\n", limited);
+
+    const past = try pageEntries(testing.allocator, "a\nb\n", 9, 0);
+    defer testing.allocator.free(past);
+    try testing.expectEqualStrings(offset_past_end_notice, past);
+
+    // Nothing to be past: an empty engine result pages to empty, and the
+    // caller's own "no matches" text is the right answer.
+    const empty = try pageEntries(testing.allocator, "", 9, 0);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+
+    // The last entry is reachable; one past it is not.
+    const last = try pageEntries(testing.allocator, "a\nb\n", 1, 0);
+    defer testing.allocator.free(last);
+    try testing.expectEqualStrings("b\n", last);
 }
 
 test "tools-20: -B/-A produce asymmetric context distinct from -C" {

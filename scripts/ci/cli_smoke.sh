@@ -1432,12 +1432,32 @@ check "--restricted: a project settings.json model key does not apply" \
   bash -c "! grep -qF -- 'pwned-model-id' '$tmp/restr_locked_model.json'"
 
 # The tool set still narrows, which is the documented half of the flag and the
-# thing a lockdown that quietly stopped working would lose first.
+# thing a lockdown that quietly stopped working would lose first. Asserted on
+# the advertised NAMES rather than on `tool_count`, because since bench-r14 the
+# count is not a narrowing proxy: `--restricted` removes the shell, and removing
+# the shell is one of the documented cases that brings `Glob` and `Grep` back
+# into the tool set (`agent_tools.resolveSearchTools` arm 3). So the flag swaps
+# one shell for two read-only search tools and the count can come out level
+# while the session really did lose its only route to arbitrary commands.
+#
+# Two assertions, both stricter than the count was: the shell is gone by name,
+# and what is left -- setting aside the two search tools the no-shell state is
+# documented to restore -- is still a strictly smaller set.
+check "restricted control: an ordinary run advertises the Bash tool" \
+  bash -c "restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    names=\$(restr_tool_names '$tmp/restr_plain_model.json')
+    [ -n \"\$names\" ] && printf '%s' \"\$names\" | grep -q '\"Bash\"'"
+check "--restricted: the advertised tool set no longer carries the Bash tool" \
+  bash -c "restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    names=\$(restr_tool_names '$tmp/restr_locked_model.json')
+    [ -n \"\$names\" ] && ! printf '%s' \"\$names\" | grep -q '\"Bash\"'"
 check "--restricted: the advertised tool set is smaller than an ordinary run's" \
   bash -c "
-    plain=\$(tr ',' '\n' <'$tmp/restr_plain_model.json' | sed -n 's/.*\"tool_count\":\([0-9]*\).*/\1/p' | head -1)
-    locked=\$(tr ',' '\n' <'$tmp/restr_locked_model.json' | sed -n 's/.*\"tool_count\":\([0-9]*\).*/\1/p' | head -1)
-    [ -n \"\$plain\" ] && [ -n \"\$locked\" ] && [ \"\$locked\" -lt \"\$plain\" ]"
+    restr_tool_names() { sed -n 's/.*\"tool_names\":\[\([^]]*\)\].*/\1/p' \"\$1\" | head -1; }
+    count() { restr_tool_names \"\$1\" | tr ',' '\n' | grep -v '\"Glob\"' | grep -v '\"Grep\"' | grep -c '\"'; }
+    plain=\$(count '$tmp/restr_plain_model.json')
+    locked=\$(count '$tmp/restr_locked_model.json')
+    [ \"\$plain\" -gt 0 ] && [ \"\$locked\" -lt \"\$plain\" ]"
 
 # The hostile tree has to still BE there between arms. Every assertion below
 # reads it, and a `cd` into a directory that has vanished makes the LOCKED arm
