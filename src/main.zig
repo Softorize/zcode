@@ -344,6 +344,10 @@ comptime {
     // cli-flags-08: `-w/--worktree`/`--tmux` launch-time git worktree
     // creation. Register so its tests run.
     _ = @import("cli/worktree_launch.zig");
+    // bench-r18: the session's worktree binding (path + who created it),
+    // which is what `ExitWorktree` exits and what decides whether the
+    // `WorktreeRemove` hook or git removes it. Register so its tests run.
+    _ = @import("core/session_worktree.zig");
     // wp1b-commands-new: new-in-2.1.261 commands (background/list-agents/
     // subtask/goal/team-onboarding/fewer-permission-prompts/auto-mode-setup/
     // bug/import/skill-doctor/reload-skills) + the codex/gemini config
@@ -1727,6 +1731,18 @@ pub fn main(init: std.process.Init) !void {
         const wt_path = wt.path;
         opts.cwd = wt_path;
         worktree_owned_cwd = wt_path;
+
+        // bench-r18: remember WHAT we are in and WHO made it, because
+        // `ExitWorktree` carries neither. Its documented input is
+        // `{action, discard_changes?}` -- no path -- and a hook-created
+        // worktree is released through the `WorktreeRemove` hook with "the
+        // path returned by WorktreeCreate" rather than through git, which
+        // never registered it. Installed before the `--tmux` branch below
+        // because `opts.cwd` is the worktree on both arms.
+        @import("core/session_worktree.zig").install(
+            wt_path,
+            if (wt.from_hook) .hook else .git,
+        );
 
         // "A session becomes isolated when you start it with `--worktree` but
         // not `--tmux`" -- with --tmux the worktree is just where the new

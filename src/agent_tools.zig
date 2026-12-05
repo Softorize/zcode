@@ -593,16 +593,30 @@ fn isSendUserMessageToolName(tool_name: []const u8) bool {
 /// but only the part before the first `(` is compared -- argument-scoped
 /// pattern matching is a permission-engine concern, not a schema-visibility
 /// one, so `Bash(git *)` behaves like a plain `Bash` entry here.
+///
+/// bench-r18: the parse itself lives in `tool_registry.toolNameListNamesTool`,
+/// because the schema layer has to answer the same question for the `--tools`
+/// PROMOTION (`SessionShape.named_tools`) that this layer answers for the
+/// subtraction, and two copies of the tokenizer is how one of them drifts.
 fn toolNameListContains(csv: []const u8, tool_name: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, csv, ", \t\r\n");
-    while (it.next()) |raw| {
-        var entry = raw;
-        if (std.mem.indexOfScalar(u8, entry, '(')) |paren_idx| entry = entry[0..paren_idx];
-        entry = std.mem.trim(u8, entry, " \t");
-        if (entry.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(entry, tool_name)) return true;
-    }
-    return false;
+    return tool_registry.toolNameListNamesTool(csv, tool_name);
+}
+
+/// bench-r18: the `--tools` allowlist as `tool_registry.SessionShape` wants
+/// it -- the raw CSV when the flag NARROWS the session, null when it leaves
+/// the base tool set alone.
+///
+/// The three arms are the ones `isToolBlockedByCliFlags` already distinguishes
+/// and `resolveSearchTools` repeats: a flag that was not passed, and the
+/// literal value `default`, both mean "the base set"; `--tools ""` means "no
+/// tools", which is a pure subtraction with nothing to promote. Only a
+/// non-empty list promotes, and it promotes exactly the names on it.
+pub fn resolveNamedTools(cfg: *const @import("core/config.zig").Config) ?[]const u8 {
+    if (!cfg.tools_flag_set) return null;
+    const trimmed = std.mem.trim(u8, cfg.tools_allowlist, " \t");
+    if (trimmed.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(trimmed, "default")) return null;
+    return cfg.tools_allowlist;
 }
 
 /// cli-flags-04: apply `--allowedTools`/`--disallowedTools`/`--tools` (their
@@ -13387,6 +13401,60 @@ test "bench-r17: the task-tracking tools follow the active model, not the config
         try rules.addRuleString(.allow, .global, "TaskCreate", "settings.json", "project");
         try testing.expect(!resolveTaskTrackingTools(&cfg, "bench-gateway-model-v1"));
     }
+}
+
+test "bench-r18: resolveNamedTools reports the --tools allowlist only when it narrows" {
+    // The three arms `isToolBlockedByCliFlags` already distinguishes, now
+    // asked from the PROMOTION side as well: only a non-empty, non-`default`
+    // list has names to promote into the advertised set. The other arms leave
+    // the base set alone (not passed, `default`) or empty it outright
+    // (`--tools ""`), and neither has anything to add.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    // Not passed: nothing to promote, whatever is left in the field.
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,ExitWorktree");
+    cfg.tools_flag_set = false;
+    try testing.expect(resolveNamedTools(&cfg) == null);
+
+    // Passed with a narrowing list: that list, verbatim.
+    cfg.tools_flag_set = true;
+    try testing.expectEqualStrings("Bash,ExitWorktree", resolveNamedTools(&cfg).?);
+
+    // `default` is the base set.
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "default");
+    try testing.expect(resolveNamedTools(&cfg) == null);
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "DEFAULT");
+    try testing.expect(resolveNamedTools(&cfg) == null);
+
+    // `--tools ""` disables every tool: a pure subtraction, nothing promoted.
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "  ");
+    try testing.expect(resolveNamedTools(&cfg) == null);
+}
+
+test "bench-r18: --tools keeps subtracting while it promotes" {
+    // The promotion is additive ONLY. Every other flag still removes, so a
+    // name in both `--tools` and `--disallowedTools` ends up with no tool --
+    // the "nothing more" half of the flag's contract, unchanged.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "Bash,Read,ExitWorktree");
+    cfg.tools_flag_set = true;
+
+    try testing.expect(!isToolBlockedByCliFlags(&cfg, "ExitWorktree"));
+    // A tool the list leaves out is still removed.
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "EnterWorktree"));
+
+    testing.allocator.free(cfg.disallowed_tools);
+    cfg.disallowed_tools = try testing.allocator.dupe(u8, "ExitWorktree");
+    try testing.expect(isToolBlockedByCliFlags(&cfg, "ExitWorktree"));
 }
 
 test "bench-r14: a skill restriction that drops Bash restores the search tools it names" {

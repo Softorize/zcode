@@ -99,6 +99,58 @@ fn connectionTimeoutMs() u32 {
     return parseTimeoutMs(env.getenv("MCP_TIMEOUT"), DEFAULT_MCP_CONNECTION_TIMEOUT_MS);
 }
 
+/// bench-r18: the operator's own first-turn wait. "How long in milliseconds
+/// the first turn of a non-interactive session waits for MCP servers that are
+/// still connecting, IN PLACE OF the default first-turn wait ... Set to `0` to
+/// skip the wait for every other server." (env-vars reference.)
+pub const MCP_STARTUP_WAIT_ENV = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS";
+
+/// The WHOLE-PHASE budget `connectUpfrontServers` spends, in ms.
+///
+/// `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` when it is set to a parseable value,
+/// otherwise the documented default this variable replaces: "When you pass
+/// `--mcp-config` with `-p`, Claude Code waits for still-pending servers
+/// before running the first turn, up to the `MCP_TIMEOUT` startup timeout, 30
+/// seconds by default." (headless.)
+///
+/// Why this cannot go through `parseTimeoutMs`: that reader folds `0` into
+/// the default, mirroring the reference's `parseInt(env) || default` for
+/// `MCP_TIMEOUT`. Here `0` is the documented POINT of the variable -- a CI job
+/// whose one slow server must not hold every run for half a minute -- so it
+/// has to survive to the caller. Only a missing, empty or unparseable value
+/// falls back.
+///
+/// It replaces the startup wait ONLY. `MCP_TIMEOUT` keeps its other job as
+/// the per-RPC connect/handshake read budget (`rpcTimeoutMsForMethod`), which
+/// is what bounds the on-demand connection a server gets on its first tool
+/// call after the startup phase declined to wait for it.
+///
+/// NOT modelled: the documented floors that "apply whatever value you set,
+/// including `0`" -- a `permissionPromptToolName` server (zcode has no such
+/// option), an in-process SDK server (zcode has no in-process transport), and
+/// a still-connecting NAMED server, which keeps "at least up to 2 seconds".
+/// The last one needs the documented notion of a named server (one whose
+/// tools an `allowedTools` entry, a `permissions.allow` rule or an `mcp_tool`
+/// hook names), which nothing in this file has yet; a 2-second floor applied
+/// to every server instead would be the wrong behaviour for the servers the
+/// variable exists to skip.
+fn startupWaitMs() u32 {
+    return explicitStartupWaitMs() orelse connectionTimeoutMs();
+}
+
+/// The first-turn wait the operator asked for, or null when they asked for
+/// none (the variable is unset, empty or unparseable). Distinguishing the two
+/// is what lets a run that said nothing about the wait keep every pre-r18
+/// behaviour, including `system:init`'s per-server status probe -- see
+/// `Client.startupWaitRemainingMs`.
+fn explicitStartupWaitMs() ?u32 {
+    const raw = env.getenv(MCP_STARTUP_WAIT_ENV) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const parsed = std.fmt.parseInt(u64, trimmed, 10) catch return null;
+    return std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+}
+
 /// Tool-call (`tools/call`) timeout in ms. Reads `MCP_TOOL_TIMEOUT`, default
 /// 100_000_000 (~27.8h, effectively no timeout).
 fn toolTimeoutMs() u32 {
@@ -1101,6 +1153,30 @@ pub const Client = struct {
     /// reconnected on the next round, or its tools silently vanish from the
     /// tool set for the rest of the turn. Owned keys; freed in `deinit`.
     upfront_failed: std.StringHashMapUnmanaged(void) = .{},
+
+    /// bench-r18: when the first-turn MCP wait started, in `clock.nowMillis`
+    /// terms, and how many ms of it there are. Null until
+    /// `connectUpfrontServers` runs.
+    ///
+    /// The wait is ONE budget for the whole first turn, not one per place
+    /// that happens to block on a server. `system:init`'s own status probe is
+    /// the second such place -- it connects a server that has no session yet,
+    /// so that the line can say "connected"/"failed" instead of "pending" for
+    /// everything -- and with the budget kept only in `connectUpfrontServers`
+    /// locals that probe paid a fresh `MCP_TIMEOUT` of its own. A
+    /// `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=0` run therefore still waited the
+    /// full handshake of every slow server, one line after the phase that
+    /// was told to skip them. `startupWaitRemainingMs` is what both now ask.
+    startup_wait_started_ms: ?i64 = null,
+    startup_wait_budget_ms: i64 = 0,
+    /// True when that budget came from `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`
+    /// rather than from the `MCP_TIMEOUT` default. Only an EXPLICIT wait
+    /// bounds the other first-turn blockers: a run that said nothing about
+    /// the wait keeps every pre-r18 behaviour, including `system:init`'s own
+    /// per-server status probe, which is the one thing that can tell a
+    /// healthy lazily-configured server from an unreachable one and whose
+    /// documented cost is `MCP_TIMEOUT` per unconnected server.
+    startup_wait_explicit: bool = false,
 
     /// The last `tools/list` result per server, kept so a tool call can read
     /// the called tool's `inputSchema` (to marshal its arguments) without
@@ -2239,7 +2315,19 @@ pub const Client = struct {
         const servers = self.list() catch return;
         defer freeServers(self.allocator, servers);
         const started_ms = clock.nowMillis();
-        const budget_ms: i64 = connectionTimeoutMs();
+        // bench-r18: `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` when the operator set
+        // it, `MCP_TIMEOUT` otherwise -- the variable is documented as the
+        // wait "in place of the default first-turn wait". A budget of 0 makes
+        // the check below break before the first handshake, so the run
+        // reaches its first turn with every still-connecting server pending,
+        // which is what "skip the wait for every other server" means.
+        const explicit = explicitStartupWaitMs();
+        const budget_ms: i64 = explicit orelse connectionTimeoutMs();
+        // Published so every other first-turn blocker spends the SAME budget
+        // (see `startupWaitRemainingMs`), not one of its own.
+        self.startup_wait_started_ms = started_ms;
+        self.startup_wait_budget_ms = budget_ms;
+        self.startup_wait_explicit = explicit != null;
         for (servers) |server| {
             if (self.isConnected(server.name)) continue;
             if (!self.loadsToolsUpfront(server.name)) continue;
@@ -2267,6 +2355,68 @@ pub const Client = struct {
             };
             freeToolInfos(self.allocator, tools);
         }
+    }
+
+    /// bench-r18: how many ms of this session's first-turn MCP wait are left.
+    ///
+    /// Zero means nothing else may block on a still-connecting server before
+    /// the first turn: "A server that's still connecting when the first turn
+    /// starts shows a `pending` status in the init message. It keeps
+    /// connecting in the background, and Claude can use the server's tools
+    /// once it connects." (agent-sdk/mcp, Connection timing.) That is the
+    /// documented outcome of `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=0`, and the
+    /// init line reporting a status it had to spend 12 seconds to learn is
+    /// not it.
+    ///
+    /// Null when the operator set NO first-turn wait, which is every run that
+    /// does not pass `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, and also any moment
+    /// before `connectUpfrontServers` has run (there is no phase to be
+    /// inside). A null answer means "unbounded, as before": the caller keeps
+    /// its pre-r18 behaviour. Only an explicit wait is a budget other
+    /// first-turn blockers have to live inside, which is the narrowest reading
+    /// of the variable that still makes `0` mean what it says.
+    pub fn startupWaitRemainingMs(self: *Client) ?i64 {
+        if (!self.startup_wait_explicit) return null;
+        const started = self.startup_wait_started_ms orelse return null;
+        const spent = clock.nowMillis() - started;
+        if (spent >= self.startup_wait_budget_ms) return 0;
+        return self.startup_wait_budget_ms - spent;
+    }
+
+    /// bench-r18 fix-up: must a listing that runs on every prompt build leave
+    /// a still-unconnected server out instead of connecting it on demand?
+    ///
+    /// Two conditions, and BOTH are needed, because the thing being protected
+    /// is one specific moment: a `-p`/SDK run whose operator set an explicit
+    /// first-turn wait that is already spent. There, "A server that's still
+    /// connecting when the first turn starts shows a `pending` status in the
+    /// init message" (agent-sdk/mcp, Connection timing) is the documented
+    /// answer, and paying a 12-second handshake inside a listing one line
+    /// after `connectUpfrontServers` was told to skip the wait contradicts
+    /// it.
+    ///
+    ///   * `startupWaitRemainingMs()` is non-null and spent. Null means the
+    ///     operator set no wait at all, which is almost every run, and there
+    ///     is no budget to be outside of.
+    ///   * the run is NON-INTERACTIVE. An interactive REPL is the case this
+    ///     must never fire for: `main` calls `setConnectUpfront(false)` there
+    ///     (the input loop stays off MCP I/O), so `loadsToolsUpfront` answers
+    ///     true only for `alwaysLoad: true`, and a plain `.mcp.json` server
+    ///     never gets a session from `connectUpfrontServers`. Skipping it in
+    ///     a listing would make its prompts invisible for the whole session
+    ///     -- permanently, for a prompts-only server with no tools capability
+    ///     that nothing else ever connects.
+    pub fn firstTurnWaitSpent(self: *Client) bool {
+        if (self.consent.interactive) return false;
+        const remaining = self.startupWaitRemainingMs() orelse return false;
+        return remaining <= 0;
+    }
+
+    /// Did this session's startup connect already try `server_name` and fail?
+    /// Lets a caller report "failed" rather than "pending" without paying a
+    /// second handshake for an answer the startup phase already has.
+    pub fn upfrontConnectFailed(self: *Client, server_name: []const u8) bool {
+        return self.upfront_failed.contains(server_name);
     }
 
     fn noteUpfrontFailure(self: *Client, server_name: []const u8) void {
@@ -6422,6 +6572,121 @@ test "connectionTimeoutMs and toolTimeoutMs read their env vars with sane defaul
     defer _ = unsetenv("MCP_TOOL_TIMEOUT");
     try testing.expectEqual(@as(u32, 5000), connectionTimeoutMs());
     try testing.expectEqual(@as(u32, 120_000), toolTimeoutMs());
+}
+
+test "bench-r18: CLAUDE_CODE_MCP_STARTUP_WAIT_MS replaces the first-turn wait, and 0 means 0" {
+    _ = unsetenv("MCP_TIMEOUT");
+    _ = unsetenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS");
+    // Unset -> the documented default the variable replaces: "up to the
+    // `MCP_TIMEOUT` startup timeout, 30 seconds by default".
+    try testing.expectEqual(@as(u32, 30_000), startupWaitMs());
+
+    // ... and MCP_TIMEOUT itself still sets that default.
+    _ = setenv("MCP_TIMEOUT", "7000", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+
+    // The variable takes over for the startup phase ONLY -- MCP_TIMEOUT keeps
+    // its per-RPC connect job.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "1500", 1);
+    try testing.expectEqual(@as(u32, 1500), startupWaitMs());
+    try testing.expectEqual(@as(u32, 7000), connectionTimeoutMs());
+
+    // "Set to 0 to skip the wait for every other server." Unlike
+    // `MCP_TIMEOUT`, zero must NOT fold into the default -- it is the whole
+    // point of the variable.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "0", 1);
+    try testing.expectEqual(@as(u32, 0), startupWaitMs());
+    try testing.expectEqual(@as(u32, 7000), connectionTimeoutMs());
+
+    // An empty or unparseable value falls back rather than skipping the wait.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "soon", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+
+    _ = unsetenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS");
+    _ = unsetenv("MCP_TIMEOUT");
+}
+
+test "bench-r18: a spent startup budget leaves nothing for a second first-turn blocker" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const made = try testClient(testing.allocator, &tmp);
+    defer testing.allocator.free(made.registry_path);
+    var client = made.client;
+    defer client.deinit();
+
+    // No startup phase has run: there is no budget to be inside, so every
+    // caller keeps its pre-r18 behaviour.
+    _ = unsetenv("MCP_TIMEOUT");
+    try testing.expect(client.startupWaitRemainingMs() == null);
+
+    // Neither does a phase that ran without an explicit wait: `MCP_TIMEOUT`
+    // is the per-server connect budget, not a cap on the init status probe.
+    client.startup_wait_started_ms = clock.nowMillis() - 60_000;
+    client.startup_wait_budget_ms = 30_000;
+    client.startup_wait_explicit = false;
+    try testing.expect(client.startupWaitRemainingMs() == null);
+
+    // An explicit zero is spent the instant it starts, so `system:init`'s
+    // status probe may not open a window of its own.
+    client.startup_wait_explicit = true;
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 0;
+    try testing.expectEqual(@as(i64, 0), client.startupWaitRemainingMs().?);
+
+    // An explicit budget that started in the past is spent too.
+    client.startup_wait_started_ms = clock.nowMillis() - 5_000;
+    client.startup_wait_budget_ms = 2_000;
+    try testing.expectEqual(@as(i64, 0), client.startupWaitRemainingMs().?);
+
+    // A live budget reports what is left of it.
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 30_000;
+    try testing.expect(client.startupWaitRemainingMs().? > 20_000);
+}
+
+test "bench-r18-r2: only a non-interactive run with a spent explicit wait skips a pending server" {
+    // `firstTurnWaitSpent` is what keeps the skill-awareness listing from
+    // connecting a server on demand, and bench-r18's first version had no
+    // such predicate at all -- it skipped EVERY unconnected server, which in
+    // the REPL (where `setConnectUpfront(false)` means a `.mcp.json` server
+    // never connects upfront) made that server's prompts permanently
+    // invisible. All four corners are pinned here.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const made = try testClient(testing.allocator, &tmp);
+    defer testing.allocator.free(made.registry_path);
+    var client = made.client;
+    defer client.deinit();
+
+    // Interactive, no wait recorded: connect on demand.
+    client.setRunMode(.interactive);
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Interactive with a spent explicit wait: STILL connect on demand. The
+    // REPL is the session whose prompts would otherwise never be listed.
+    client.startup_wait_explicit = true;
+    client.startup_wait_started_ms = clock.nowMillis() - 5_000;
+    client.startup_wait_budget_ms = 0;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with a spent explicit wait: this one, and only this
+    // one, reports the documented `pending` instead of blocking.
+    client.setRunMode(.non_interactive);
+    try testing.expect(client.firstTurnWaitSpent());
+
+    // Non-interactive with budget left: there is still a wait to spend.
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 30_000;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with no explicit wait at all (every run that does not
+    // set `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`): pre-r18 behaviour.
+    client.startup_wait_explicit = false;
+    client.startup_wait_started_ms = clock.nowMillis() - 60_000;
+    client.startup_wait_budget_ms = 1;
+    try testing.expect(!client.firstTurnWaitSpent());
 }
 
 // -- mcp-13 reconnect / terminal-error tests --

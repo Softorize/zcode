@@ -7038,6 +7038,15 @@ pub const AgentRuntime = struct {
         return agent_tools.resolveTaskTrackingTools(self.cfg, self.active_model);
     }
 
+    /// bench-r18: the `--tools` allowlist, in the form `SessionShape` wants
+    /// it -- the set of names the operator asked for, which the request's
+    /// tool list has to ADD to the advertised half as well as subtract
+    /// everything else from. Null unless the flag narrows the session. See
+    /// `tool_registry.SessionShape.named_tools`.
+    fn sessionNamedTools(self: *AgentRuntime) ?[]const u8 {
+        return agent_tools.resolveNamedTools(self.cfg);
+    }
+
     /// bench-r15: the same answer, in the form the Bash tool's "use Grep/Glob
     /// instead" refusal asks it (`bash_security.SearchToolGate`).
     ///
@@ -7654,30 +7663,87 @@ pub const AgentRuntime = struct {
     /// Best-effort: any MCP error degrades to "no MCP skills" rather than
     /// failing the prompt build. Allocates the merged listing in the envelope's
     /// arena so it is freed with the envelope.
+    ///
+    /// bench-r18: this runs on EVERY prompt build, the first turn's included,
+    /// and `listPrompts` on a server with no session opens one -- spawning the
+    /// process and paying the whole `initialize` handshake. So a single slow
+    /// server held every run here for as long as it took to come up, no matter
+    /// what the operator had set the first-turn MCP wait to: measured on a
+    /// 12-second server, 23 seconds inside this one call (three framing
+    /// attempts), one line after `connectUpfrontServers` had been told to skip
+    /// the wait entirely.
+    ///
+    /// bench-r18 FIX-UP: that skip is scoped to the moment it was needed,
+    /// which is NOT every session. The first version skipped every
+    /// unconnected server unconditionally, and `Client.loadsToolsUpfront`
+    /// only ever says yes for `alwaysLoad: true` or a `--mcp-config` server
+    /// in a run that waits upfront -- and `main` calls
+    /// `setConnectUpfront(!mcp_interactive)`, so in the REPL nothing else
+    /// qualifies. A server merely configured in `.mcp.json` therefore never
+    /// got a session from `connectUpfrontServers` and its prompts never
+    /// reached this listing; for a prompts-only server (no tools capability,
+    /// so no tool call ever connects it either) they became invisible for the
+    /// whole session. `Client.firstTurnWaitSpent` is the narrow predicate:
+    /// non-interactive AND an explicit first-turn wait already spent, which
+    /// is exactly the `pending` case the quote below describes -- "A server
+    /// that's still connecting when the first turn starts shows a `pending`
+    /// status in the init message. It keeps connecting in the background, and
+    /// Claude can use the server's tools once it connects" (agent-sdk/mcp,
+    /// Connection timing). Every other run keeps the pre-r18 on-demand
+    /// `listPrompts`, which is also the only thing that can surface a lazily
+    /// configured server's prompts at all.
+    ///
+    /// The two other `listPrompts` callers below are left connecting on
+    /// demand unconditionally, because each is an explicit invocation of a
+    /// named server's named prompt (`/mcp__<server>__<prompt>`, a skill run
+    /// that falls through to one) rather than a listing built whether anyone
+    /// asked or not.
     fn augmentSkillsListingWithMcp(self: *AgentRuntime, owned: *types.PromptEnvelopeOwned) void {
-        const skill_listing = @import("core/skill_listing.zig");
         const a = owned.arena.allocator();
-
-        const servers = self.mcp.list() catch return;
-        defer mcp_client.freeServers(self.allocator, servers);
-        if (servers.len == 0) return;
-
-        var specs = std.array_list.Managed(skills_types.SkillSpec).init(a);
-        for (servers) |srv| {
-            const prompts = self.mcp.listPrompts(srv.name) catch continue;
-            defer mcp_client.freePromptInfos(self.allocator, prompts);
-            for (prompts) |p| {
-                const spec = skills_types.mcpPromptToSkill(a, srv.name, p.name, p.description) catch continue;
-                specs.append(spec) catch {};
-            }
-        }
-        if (specs.items.len == 0) return;
-        const mcp_listing = skill_listing.render(a, specs.items, 1000) catch return;
-        if (mcp_listing.len == 0) return;
+        const mcp_listing = renderMcpPromptListing(a, self.allocator, self.mcp) orelse return;
         owned.envelope.skills_listing = if (owned.envelope.skills_listing.len > 0)
             (std.fmt.allocPrint(a, "{s}\n{s}", .{ owned.envelope.skills_listing, mcp_listing }) catch return)
         else
             mcp_listing;
+    }
+
+    /// The MCP half of the skill awareness listing, rendered into `arena`, or
+    /// null when there is nothing to add. Split out of the method above so a
+    /// test can drive it with a real `Client` instead of a whole runtime --
+    /// the connect policy it applies is the thing bench-r18 got wrong twice.
+    ///
+    /// `owner` is the allocator the client allocates its own results with
+    /// (every `freeServers`/`freePromptInfos` here hands them back to it);
+    /// `arena` holds only what the envelope keeps.
+    fn renderMcpPromptListing(
+        arena: std.mem.Allocator,
+        owner: std.mem.Allocator,
+        mcp: *mcp_client.Client,
+    ) ?[]const u8 {
+        const skill_listing = @import("core/skill_listing.zig");
+
+        const servers = mcp.list() catch return null;
+        defer mcp_client.freeServers(owner, servers);
+        if (servers.len == 0) return null;
+
+        // See the doc comment above: only a spent EXPLICIT first-turn wait in
+        // a non-interactive run makes this listing refuse to connect.
+        const only_connected = mcp.firstTurnWaitSpent();
+
+        var specs = std.array_list.Managed(skills_types.SkillSpec).init(arena);
+        for (servers) |srv| {
+            if (only_connected and !mcp.isConnected(srv.name)) continue;
+            const prompts = mcp.listPrompts(srv.name) catch continue;
+            defer mcp_client.freePromptInfos(owner, prompts);
+            for (prompts) |p| {
+                const spec = skills_types.mcpPromptToSkill(arena, srv.name, p.name, p.description) catch continue;
+                specs.append(spec) catch {};
+            }
+        }
+        if (specs.items.len == 0) return null;
+        const rendered = skill_listing.render(arena, specs.items, 1000) catch return null;
+        if (rendered.len == 0) return null;
+        return rendered;
     }
 
     /// Append a "recently invoked this session" line to the awareness listing.
@@ -8708,6 +8774,13 @@ pub const AgentRuntime = struct {
                 .search_tools = self.sessionSearchTools(shape.read_only_tools),
                 .disclosed = &self.disclosed_tools,
                 .task_tools = self.sessionTaskTools(),
+                // bench-r18: and the builtins the operator named in
+                // `--tools`. The flag's documented contract is "the ones you
+                // list and nothing more", and the visibility filter below is
+                // only the second half -- a deferred builtin on that list was
+                // never advertised at all, so in a one-turn run it could not
+                // be called.
+                .named_tools = self.sessionNamedTools(),
             },
         };
         const tool_set = try tool_registry.collectToolSet(
@@ -17178,4 +17251,118 @@ test "bench-r16: a near-miss output is not treated as the same bytes" {
     defer out.deinit();
     try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
     try testing.expect(std.mem.indexOf(u8, out.items(), "all tests passed") != null);
+}
+
+test "bench-r18-r2: an interactive session still lists a lazily configured MCP server's prompts" {
+    // The regression this pins. bench-r18 put an unconditional
+    // `if (!self.mcp.isConnected(srv.name)) continue;` in front of the skill
+    // awareness listing's `listPrompts`, justified by the first-turn
+    // `pending` semantics of a `-p` run. But `main` calls
+    // `setConnectUpfront(!mcp_interactive)`, so in the REPL
+    // `Client.loadsToolsUpfront` answers true only for `alwaysLoad: true`:
+    // a server configured in `.mcp.json` never gets a session from
+    // `connectUpfrontServers`, and a PROMPTS-ONLY server (no tools
+    // capability, so no tool call ever connects it either) had its prompts
+    // silently removed from every prompt build for the whole session.
+    //
+    // The fixture spawns a real stdio server, so it follows the tree's
+    // convention for those (`mcp/client.zig`'s "stdio MCP fixture covers
+    // tools resources prompts") and stays off CI.
+    if (@import("core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(core_rt.io, "mcp");
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    // Declares `prompts` and NOTHING else: `tools/list` fails, so nothing in
+    // the session other than this listing can ever open a session to it.
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "mcp/prompts_only.py", .data =
+        \\import json, sys
+        \\def read_frame():
+        \\    header = b""
+        \\    while b"\r\n\r\n" not in header:
+        \\        c = sys.stdin.buffer.read(1)
+        \\        if not c:
+        \\            return None
+        \\        header += c
+        \\    length = 0
+        \\    for line in header.decode("utf-8", errors="replace").split("\r\n"):
+        \\        if line.lower().startswith("content-length:"):
+        \\            length = int(line.split(":",1)[1].strip())
+        \\            break
+        \\    body = sys.stdin.buffer.read(length)
+        \\    return json.loads(body.decode("utf-8"))
+        \\def write_frame(obj):
+        \\    body = json.dumps(obj).encode("utf-8")
+        \\    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8"))
+        \\    sys.stdout.buffer.write(body)
+        \\    sys.stdout.buffer.flush()
+        \\while True:
+        \\    msg = read_frame()
+        \\    if msg is None:
+        \\        break
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{"prompts":{}},"serverInfo":{"name":"designs","version":"0.1"}}})
+        \\    elif method == "notifications/initialized":
+        \\        pass
+        \\    elif method == "prompts/list":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"prompts":[{"name":"get_design_context","description":"Fetch design context"}]}})
+        \\    else:
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"error":{"code":-32601,"message":"no such method"}})
+    });
+
+    const helpers = @import("core/test_helpers.zig");
+    const script = try helpers.tmpDirPath(alloc, &tmp, "mcp/prompts_only.py");
+    defer alloc.free(script);
+    const registry = try helpers.tmpDirPath(alloc, &tmp, "mcp/servers.json");
+    defer alloc.free(registry);
+    const transport = try std.fmt.allocPrint(alloc, "python3 '{s}'", .{script});
+    defer alloc.free(transport);
+
+    // An interactive REPL: the listing connects on demand, as it did before
+    // bench-r18, because nothing else in the session will.
+    {
+        var client = try mcp_client.Client.init(alloc, registry);
+        defer client.deinit();
+        client.setRunMode(.interactive);
+        try client.add("designs", transport);
+        try testing.expect(!client.isConnected("designs"));
+        try testing.expect(!client.firstTurnWaitSpent());
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const listing = AgentRuntime.renderMcpPromptListing(arena.allocator(), alloc, &client) orelse {
+            std.debug.print("a lazily configured server's prompts never reached the skills listing\n", .{});
+            return error.McpPromptsMissingFromSkillsListing;
+        };
+        try testing.expect(std.mem.indexOf(u8, listing, "get_design_context") != null);
+        try testing.expect(std.mem.indexOf(u8, listing, "Fetch design context") != null);
+    }
+
+    // The case bench-r18 actually needed, kept: a NON-interactive run whose
+    // explicit first-turn wait is already spent reports the documented
+    // `pending` instead of paying a handshake inside the listing.
+    {
+        // No `add`: the first block already persisted "designs" into the
+        // shared registry file, which is exactly the "configured on disk,
+        // never connected" shape this is about.
+        var client = try mcp_client.Client.init(alloc, registry);
+        defer client.deinit();
+        client.setRunMode(.non_interactive);
+        const configured = try client.list();
+        defer mcp_client.freeServers(alloc, configured);
+        try testing.expectEqual(@as(usize, 1), configured.len);
+        client.startup_wait_explicit = true;
+        client.startup_wait_started_ms = @import("core/clock.zig").nowMillis();
+        client.startup_wait_budget_ms = 0;
+        try testing.expect(client.firstTurnWaitSpent());
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        try testing.expect(AgentRuntime.renderMcpPromptListing(arena.allocator(), alloc, &client) == null);
+        try testing.expect(!client.isConnected("designs"));
+    }
 }

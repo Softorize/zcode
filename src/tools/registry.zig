@@ -22,6 +22,7 @@ pub const SessionShape = tool_schemas.SessionShape;
 pub const SearchToolSet = tool_schemas.SearchToolSet;
 pub const DisclosedToolSet = tool_schemas.DisclosedToolSet;
 pub const isSearchToolName = tool_schemas.isSearchToolName;
+pub const toolNameListNamesTool = tool_schemas.toolNameListNamesTool;
 pub const TASK_TRACKING_TOOL_NAMES = tool_schemas.TASK_TRACKING_TOOL_NAMES;
 pub const LEGACY_TASK_TRACKING_TOOL_NAME = tool_schemas.LEGACY_TASK_TRACKING_TOOL_NAME;
 pub const isAnyTaskTrackingToolName = tool_schemas.isAnyTaskTrackingToolName;

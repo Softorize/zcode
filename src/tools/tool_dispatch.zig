@@ -31,6 +31,7 @@ const test_runner = @import("test_runner.zig");
 const args = @import("arg_parse.zig");
 const http_common = @import("../providers/common.zig");
 const hooks_mod = @import("../core/hooks.zig");
+const session_worktree = @import("../core/session_worktree.zig");
 const detached_commands = @import("../core/detached_commands.zig");
 const bash_security = @import("bash_security.zig");
 
@@ -1606,6 +1607,21 @@ fn handleEnterWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         // effort/fire-and-forget, like every other observability-only event
         // in this file's dispatch layer.
         fireWorktreeCreateHook(allocator, req.cwd, name_arg orelse std.fs.path.basename(path));
+        // bench-r18: "A session becomes isolated when you start it with
+        // `--worktree` but not `--tmux`, or Claude moves it with
+        // `EnterWorktree`" -- so this is the second route that leaves a
+        // worktree for `ExitWorktree` to exit, and its documented input
+        // carries no path. Recorded ABSOLUTE: `path` may be the derived
+        // `../<name>`, and `ExitWorktree` can be called from a different
+        // working directory. Origin is `.git` because git made it: a
+        // `WorktreeCreate` hook on this route is an observer, not the
+        // creator, so `WorktreeRemove` is not its release route.
+        if (std.fs.path.resolve(allocator, &.{ req.cwd, path })) |abs| {
+            defer allocator.free(abs);
+            session_worktree.install(abs, .git);
+        } else |_| {
+            session_worktree.install(path, .git);
+        }
         return result.stdout;
     }
     defer allocator.free(result.stdout);
@@ -1623,40 +1639,410 @@ fn fireWorktreeCreateHook(allocator: std.mem.Allocator, cwd: []const u8, name: [
 }
 
 /// hooks-permissions-03: see `handleExitWorktree`'s call site.
-fn fireWorktreeRemoveHook(allocator: std.mem.Allocator, cwd: []const u8, worktree_path: []const u8) void {
+///
+/// bench-r18: the outcome now MATTERS, so it is reported rather than
+/// discarded. "Hook exits 0: if the worktree's directory is still there,
+/// remove it yourself, because Claude Code doesn't fall back to git." "Hook
+/// exits non-zero: the removal fails if the directory at `worktree_path`
+/// still exists afterward, and the worktree stays on disk with no git
+/// fallback. A hook that deleted the directory before exiting non-zero counts
+/// as removed." (hooks, WorktreeRemove.) Both sentences are decided by the
+/// same two facts -- did a hook run, and is the directory gone now -- so this
+/// returns them and lets the caller phrase the answer.
+const WorktreeRemoveHookOutcome = struct {
+    /// A `WorktreeRemove` hook was configured and ran. False means the
+    /// documented "No WorktreeRemove hook" arm: Claude Code falls back to
+    /// git.
+    ran: bool,
+    /// The hook ended badly: a non-zero exit, a timeout, a spawn error, or a
+    /// hook that blocked the event.
+    failed: bool,
+};
+
+fn fireWorktreeRemoveHook(allocator: std.mem.Allocator, cwd: []const u8, worktree_path: []const u8) WorktreeRemoveHookOutcome {
     var result = hooks_mod.runEvent(allocator, .{
         .event = .worktree_remove,
         .cwd = cwd,
         .worktree_path = worktree_path,
-    }) catch return;
-    result.deinit(allocator);
+    }) catch return .{ .ran = false, .failed = false };
+    defer result.deinit(allocator);
+    return .{ .ran = result.ran, .failed = result.failed or result.blocked };
 }
 
+/// Is `path` a directory that still exists? The one question both
+/// `WorktreeRemove` arms turn on -- the hook is judged by whether the
+/// directory is gone afterward, not by its exit code alone.
+fn worktreeDirStillThere(path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{}) catch return false;
+    dir.close(rt.io);
+    return true;
+}
+
+/// bench-r18 fix-up: the one spelling of a directory that two different
+/// spellings of it both reduce to.
+///
+/// `std.fs.path.resolve` handles `.`, `..`, repeated and trailing separators
+/// and makes the result absolute against `base`. The realpath on top is what
+/// catches a symlinked prefix -- on macOS the session's worktree under
+/// `/var/folders/...` and the `/tmp/...` the model names are the same
+/// directory through a symlink, and a string compare of the two says
+/// otherwise. A directory that cannot be realpath'd (already gone, or
+/// unreadable) keeps the resolved spelling, which is still better than the
+/// raw argument.
+fn canonicalDirPath(allocator: std.mem.Allocator, base: []const u8, path: []const u8) ![]u8 {
+    const resolved = try std.fs.path.resolve(allocator, &.{ base, path });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    // `resolve` does not make a relative result absolute (it only simulates
+    // the `.`/`..` walk), so which realpath entry point applies depends on
+    // what came out.
+    const n = if (std.fs.path.isAbsolute(resolved))
+        std.Io.Dir.realPathFileAbsolute(rt.io, resolved, &buf) catch return resolved
+    else
+        std.Io.Dir.cwd().realPathFile(rt.io, resolved, &buf) catch return resolved;
+    if (n == 0) return resolved;
+    allocator.free(resolved);
+    return allocator.dupe(u8, buf[0..n]);
+}
+
+/// bench-r18: does this worktree hold work that `discard_changes` has to
+/// consent to throwing away?
+///
+/// "`discard_changes` must be `true` when removing a worktree that has
+/// uncommitted files or unmerged commits." (agent-sdk/typescript,
+/// ExitWorktree.) Both halves are asked of git, and the documented LIMIT is
+/// that git is the only thing asked: "Claude Code uses git to look for
+/// changed or untracked files, so it finds none in a worktree that isn't a
+/// git checkout or inside one, even when the directory holds uncommitted
+/// work." (hooks, WorktreeRemove.)
+///
+/// bench-r18 FIX-UP: that limit is about what git CAN SEE, not about what
+/// happens when git cannot be asked at all, and the first version collapsed
+/// the two into a single `return false`. The sharp edge was the capture
+/// limit: `std.process.run` with `.stdout_limit` returns
+/// `error.StreamTooLong` and DISCARDS the whole capture the instant the
+/// output passes it (the same trap `tools/shell.zig` documents at its
+/// `capture_ceiling`), so a worktree dirty enough for `git status
+/// --porcelain` to exceed the limit reported itself clean -- and the
+/// hook-origin fallback arm then ran `git worktree remove --force` on it. So
+/// the three answers are now distinct, and only a clean git answer or the
+/// documented non-checkout case means "nothing to consent to".
+const WorktreeWork = enum {
+    /// git answered, and there is nothing uncommitted or unmerged. Also the
+    /// documented non-git-checkout case: git ran and said "not a repository",
+    /// which is a real answer and the one a `WorktreeCreate` hook's
+    /// non-git directory must get, or releasing it would be impossible.
+    none,
+    /// git answered, and there is work removal would destroy.
+    some,
+    /// git could not be asked: it failed to spawn, was killed, or produced
+    /// more output than the capture allowed. NOT an answer, so the caller
+    /// must not read it as "clean".
+    unknown,
+};
+
+/// How much `git status --porcelain` output is captured before
+/// `std.process.run` gives up with `error.StreamTooLong`. Generous, because a
+/// clean worktree prints nothing at all and only a dirty one can get near it
+/// -- and passing it is now reported as `unknown` rather than silently
+/// becoming "clean".
+///
+/// A `var` purely so the test below can exercise the `unknown` arm without
+/// building a worktree with sixteen thousand untracked files in it. Nothing
+/// in the program writes it.
+var worktree_status_capture_limit: usize = 4 * 1024 * 1024;
+
+fn worktreeWork(allocator: std.mem.Allocator, path: []const u8) WorktreeWork {
+    // "changed or untracked files" -- the porcelain format is empty when
+    // there are none and non-empty when there are.
+    const status = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "status", "--porcelain" },
+        .stdout_limit = .limited(worktree_status_capture_limit),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(status.stdout);
+    defer allocator.free(status.stderr);
+    // A signal (or any non-exit term) is git not answering; a non-zero EXIT
+    // is git answering "this is not a git checkout", which is the documented
+    // limit above and a real "no work found".
+    if (status.term != .exited) return .unknown;
+    if (status.term.exited != 0) return .none;
+    if (std.mem.trim(u8, status.stdout, " \t\r\n").len > 0) return .some;
+
+    // "unmerged commits": commits in this worktree's HEAD that the checkout
+    // it was branched from cannot reach. The main checkout is found from the
+    // worktree itself (`--git-common-dir` is the MAIN checkout's git
+    // directory for a linked worktree), so this works for any worktree the
+    // call names, not only the one the session was launched into.
+    const main_checkout = gitMainCheckout(allocator, path) orelse return .none;
+    defer allocator.free(main_checkout);
+    const base = gitHeadSha(allocator, main_checkout) orelse return .none;
+    defer allocator.free(base);
+    var range_buf: [96]u8 = undefined;
+    const range = std.fmt.bufPrint(&range_buf, "{s}..HEAD", .{base}) catch return .unknown;
+    const ahead = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "rev-list", "--count", range },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(ahead.stdout);
+    defer allocator.free(ahead.stderr);
+    if (ahead.term != .exited) return .unknown;
+    if (ahead.term.exited != 0) return .none;
+    const count = std.fmt.parseInt(usize, std.mem.trim(u8, ahead.stdout, " \t\r\n"), 10) catch return .unknown;
+    return if (count > 0) .some else .none;
+}
+
+/// The main checkout a linked worktree belongs to, from the worktree itself:
+/// `--git-common-dir` is the main checkout's `.git` directory (and the
+/// repository's own for the main checkout), so its parent is the checkout
+/// root. Null when git cannot answer.
+fn gitMainCheckout(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir" },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const git_dir = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (git_dir.len == 0) return null;
+    const parent = std.fs.path.dirname(git_dir) orelse return null;
+    if (parent.len == 0) return null;
+    return allocator.dupe(u8, parent) catch null;
+}
+
+/// `git -C <dir> rev-parse HEAD`, or null when there is no commit to name
+/// (an unborn branch) or git cannot answer.
+fn gitHeadSha(allocator: std.mem.Allocator, dir: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", dir, "rev-parse", "HEAD" },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const sha = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (sha.len == 0) return null;
+    return allocator.dupe(u8, sha) catch null;
+}
+
+/// `ExitWorktree`: leave the session's worktree, keeping or removing it.
+///
+/// bench-r18: the documented input is `{action: "keep"|"remove",
+/// discard_changes?: boolean}` -- "Exits the CURRENT git worktree and returns
+/// to the original working directory" (agent-sdk/typescript, ExitWorktree) --
+/// so there is no `path` in it, and demanding one made the whole tool
+/// uncallable in the shape the model is documented to call it in. The session
+/// worktree comes from `core/session_worktree.zig`, which `--worktree` and
+/// `EnterWorktree` both install; `path` stays accepted as an explicit
+/// override for a worktree other than the session's own.
+///
+/// Which route removes it is decided by WHO MADE IT, not by what git will
+/// accept:
+///
+///   * hook-created -- "Configuring a WorktreeCreate hook replaces that
+///     default git behavior", and the paired `WorktreeRemove` hook is how it
+///     is released: "Hook exits 0: if the worktree's directory is still
+///     there, remove it yourself, because Claude Code doesn't fall back to
+///     git." Shelling out to `git worktree remove` on such a path is the one
+///     thing the docs say Claude Code does not do, and git refuses a
+///     directory it never registered anyway -- which is how a hook-created
+///     worktree used to end a run still on disk, with its create hook's
+///     branch/container/lease never released.
+///   * git-created -- `git worktree remove` does the removal, and the hook
+///     runs afterwards only as a notification (hooks-permissions-03's
+///     behaviour, kept). The documented event is about a hook-created
+///     worktree -- "runs when Claude Code cleans up a worktree that your
+///     `WorktreeCreate` hook created" -- so on this arm it is an observer
+///     whose exit code decides nothing, not the removal mechanism.
+///
+/// The "No WorktreeRemove hook" arm of a hook-created worktree is the
+/// documented git fallback: "Claude Code removes the path your WorktreeCreate
+/// hook returned as `git worktree remove --force` would, so a worktree git
+/// recognizes is removed. A worktree git doesn't recognize ... stays on disk."
 fn handleExitWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
-    const path = getArg(req.args, "path") orelse return missingArg(allocator, "path");
-    // tools-missed-71: `action` (keep|remove) -- the reference's deferred
-    // one-liner is "ExitWorktree (action keep|remove)". `keep` (the default
-    // was previously "always remove") leaves the worktree directory and its
-    // branch untouched; `remove` deletes the linked worktree as before.
+    const explicit_path = getArg(req.args, "path");
+    const session_path = session_worktree.path();
+    const path = explicit_path orelse session_path orelse
+        return allocator.dupe(u8, "no active worktree session to exit: this session was not started with --worktree and has not entered a worktree with EnterWorktree. Pass `path` to exit a specific worktree.");
+
+    // The git queries and the directory check below run with THIS process's
+    // working directory, not `req.cwd`, so they need the path resolved. The
+    // session's own worktree is already absolute; only the zcode-only
+    // explicit `path` can be relative, and `git worktree remove` keeps
+    // receiving it as given because that one runs with `cwd = req.cwd`.
+    const abs_path = canonicalDirPath(allocator, req.cwd, path) catch
+        try allocator.dupe(u8, path);
+    defer allocator.free(abs_path);
+
+    // Only the SESSION's own worktree carries a remembered origin. An
+    // explicit `path` naming some other directory is judged by git, which is
+    // the pre-r18 behaviour and the only thing knowable about it.
+    //
+    // bench-r18 FIX-UP: compared RESOLVED, not as typed. The first version
+    // compared the raw `path` argument string to the remembered session
+    // path, so every other spelling of the same directory -- `.` from inside
+    // the worktree, a trailing slash, a relative `../<name>`, a symlinked
+    // prefix (`/tmp` on macOS) -- answered "not the session's worktree". A
+    // hook-created worktree was then sent to `git worktree remove`, the one
+    // thing the docs say Claude Code does not do for it: git refuses a
+    // directory it never registered, the `WorktreeRemove` hook never fires,
+    // and the create hook's branch/container/lease leaks. The same string
+    // compare also left the binding installed after a successful removal
+    // through an explicit path, so `session_worktree` kept naming a deleted
+    // directory.
+    const is_session_worktree = blk: {
+        const sp = session_path orelse break :blk false;
+        if (explicit_path == null) break :blk true;
+        const abs_session = canonicalDirPath(allocator, req.cwd, sp) catch
+            break :blk std.mem.eql(u8, explicit_path.?, sp);
+        defer allocator.free(abs_session);
+        break :blk std.mem.eql(u8, abs_path, abs_session);
+    };
+    const hook_created = is_session_worktree and session_worktree.origin() == .hook;
+
+    // tools-missed-71: `action` (keep|remove) -- the reference's input type is
+    // `{action: "keep" | "remove", discard_changes?: boolean}`. `keep` leaves
+    // the worktree directory and its branch untouched; `remove` deletes it.
     const action = getArg(req.args, "action") orelse "remove";
-    if (std.mem.eql(u8, action, "keep")) {
+    if (std.ascii.eqlIgnoreCase(action, "keep")) {
+        if (is_session_worktree) session_worktree.clear();
         return std.fmt.allocPrint(allocator, "worktree kept: {s} (not removed; branch and files remain for later use)", .{path});
     }
+    if (!std.ascii.eqlIgnoreCase(action, "remove")) {
+        return std.fmt.allocPrint(allocator, "invalid action: {s} (expected \"keep\" or \"remove\")", .{action});
+    }
+
+    // "`discard_changes` must be `true` when removing a worktree that has
+    // uncommitted files or unmerged commits." Refusing rather than deleting
+    // is the point: the work is only in the worktree, and removal "deletes
+    // the worktree directory and its branch, along with all the work in
+    // them".
+    const discard_changes = if (getArg(req.args, "discard_changes")) |v| parseBool(v) else false;
+    if (!discard_changes) switch (worktreeWork(allocator, abs_path)) {
+        .some => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: {s} has uncommitted files or unmerged commits. Removing it would delete that work. Call again with discard_changes=true to remove it anyway, or action=keep to leave it on disk.",
+            .{path},
+        ),
+        // bench-r18 FIX-UP: git could not be asked, so nothing here knows
+        // the worktree is safe to delete. Fail closed -- the consent the
+        // docs require for "uncommitted files or unmerged commits" cannot be
+        // satisfied by an answer nobody got.
+        .unknown => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: could not determine whether {s} holds uncommitted files or unmerged commits (git did not answer). Removing it might delete that work. Call again with discard_changes=true to remove it anyway, or action=keep to leave it on disk.",
+            .{path},
+        ),
+        .none => {},
+    };
+
+    if (hook_created) {
+        const outcome = fireWorktreeRemoveHook(allocator, req.cwd, path);
+        if (outcome.ran) {
+            const still_there = worktreeDirStillThere(abs_path);
+            // "A hook that deleted the directory before exiting non-zero
+            // counts as removed", so the directory -- not the exit code --
+            // is the verdict.
+            if (!still_there) {
+                session_worktree.clear();
+                return std.fmt.allocPrint(allocator, "worktree removed: {s} (released by the WorktreeRemove hook)", .{path});
+            }
+            if (outcome.failed) {
+                return std.fmt.allocPrint(
+                    allocator,
+                    "worktree remove failed: the WorktreeRemove hook exited non-zero and {s} still exists. The worktree stays on disk; Claude Code does not fall back to git for a hook-created worktree.",
+                    .{path},
+                );
+            }
+            // Exit 0 with the directory still there. Documented as the
+            // hook's own job ("remove it yourself, because Claude Code
+            // doesn't fall back to git"), so the session has left the
+            // worktree either way.
+            session_worktree.clear();
+            return std.fmt.allocPrint(
+                allocator,
+                "worktree exited: {s} (the WorktreeRemove hook exited 0 but the directory is still there; Claude Code does not fall back to git for a hook-created worktree, so the hook must remove it)",
+                .{path},
+            );
+        }
+        // "No WorktreeRemove hook: Claude Code falls back to git for a
+        // removal ... through `ExitWorktree`" -- so a worktree git recognises
+        // is removed and one it does not stays. Nothing to notify afterwards:
+        // there is no hook.
+        //
+        // bench-r18 FIX-UP: `discard_changes`, not a hardcoded `true`. The
+        // docs phrase the fallback as "as `git worktree remove --force`
+        // would", and for every path that REACHES this line the two are the
+        // same thing -- the gate above already established either that there
+        // is nothing to lose (and a clean worktree needs no `--force`) or
+        // that the model consented. Passing the consent rather than a
+        // constant means a gate that ever fails open again cannot turn into a
+        // silent `--force` over somebody's uncommitted work; the only
+        // behaviour it gives up is forcing past a non-dirtiness refusal such
+        // as a locked worktree, which git's own message explains and a
+        // `discard_changes=true` retry fixes.
+        return removeWorktreeWithGit(allocator, req.cwd, path, is_session_worktree, discard_changes, false);
+    }
+
+    // A worktree git made: git removes it, and the `WorktreeRemove` hook is
+    // fired afterwards as the notification half of the documented pairing
+    // (hooks-permissions-03's behaviour, unchanged). Note which half moved in
+    // bench-r18 and which did not: the hook is no longer the thing that has
+    // to make the removal HAPPEN on this arm -- git already did -- whereas on
+    // the hook-created arm above it is the only thing that can.
+    //
+    // `--force` exactly when the model consented to losing the work:
+    // `discard_changes` is the documented consent, and plain `git worktree
+    // remove` refuses a worktree with modified or untracked files, so without
+    // this the consent the model gave would be overridden by git's own
+    // refusal.
+    return removeWorktreeWithGit(allocator, req.cwd, path, is_session_worktree, discard_changes, true);
+}
+
+/// `git worktree remove` for the arms that go through git. `force` is the
+/// documented "as `git worktree remove --force` would" of the hook-created,
+/// no-hook-configured arm; the git-created arm keeps the plain removal zcode
+/// always did. `notify_hook` fires `WorktreeRemove` after a successful
+/// removal, which only the git-created arm wants -- the hook-created arm has
+/// already run it as the removal itself.
+fn removeWorktreeWithGit(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    is_session_worktree: bool,
+    force: bool,
+    notify_hook: bool,
+) ![]u8 {
+    var argv_buf: [5][]const u8 = undefined;
+    var argv: [][]const u8 = argv_buf[0..4];
+    argv_buf[0] = "git";
+    argv_buf[1] = "worktree";
+    argv_buf[2] = "remove";
+    if (force) {
+        argv_buf[3] = "--force";
+        argv_buf[4] = path;
+        argv = argv_buf[0..5];
+    } else {
+        argv_buf[3] = path;
+    }
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "worktree", "remove", path },
-        .cwd = .{ .path = req.cwd },
+        .argv = argv,
+        .cwd = .{ .path = cwd },
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
     }) catch |err| {
         return std.fmt.allocPrint(allocator, "worktree remove error: {s}", .{@errorName(err)});
     };
     defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
     if (result.term == .exited and result.term.exited == 0) {
-        defer allocator.free(result.stdout);
-        fireWorktreeRemoveHook(allocator, req.cwd, path);
+        if (is_session_worktree) session_worktree.clear();
+        if (notify_hook) _ = fireWorktreeRemoveHook(allocator, cwd, path);
         return std.fmt.allocPrint(allocator, "worktree removed: {s}", .{path});
     }
-    defer allocator.free(result.stdout);
     return std.fmt.allocPrint(allocator, "worktree remove failed: {s}", .{std.mem.trim(u8, result.stderr, " \t\r\n")});
 }
 
@@ -3880,6 +4266,509 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
     var remove_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
     defer remove_parsed.deinit();
     try testing.expectEqualStrings("../feature-y", remove_parsed.value.object.get("worktree_path").?.string);
+}
+
+test "bench-r18: ExitWorktree takes the documented {action, discard_changes} with no path" {
+    // The failure this pins: the handler's first line was
+    // `getArg(req.args, "path") orelse return missingArg(...)`, but the
+    // documented input is `{action: "keep"|"remove", discard_changes?:
+    // boolean}` with no path in it -- "Exits the current git worktree and
+    // returns to the original working directory". So the one call shape the
+    // model is documented to make was refused for omitting a field it is
+    // documented never to send.
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    // With no worktree bound, the path-less call explains itself rather than
+    // reporting a missing argument.
+    const none = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = ".",
+    });
+    defer testing.allocator.free(none);
+    try testing.expect(std.mem.indexOf(u8, none, "no active worktree session") != null);
+    try testing.expect(std.mem.indexOf(u8, none, "missing") == null);
+
+    // `keep` on the session's worktree needs no path either, and it releases
+    // the binding without touching the directory.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "kept-wt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+
+    session_worktree.install(wt, .git);
+    const kept = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"keep\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(kept);
+    try testing.expect(std.mem.indexOf(u8, kept, "worktree kept") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "kept-wt") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+    // One session, one worktree: `keep` stops tracking it, so a second call
+    // has nothing left to exit.
+    try testing.expect(!session_worktree.active());
+
+    // An action that is neither word is reported rather than silently
+    // treated as a removal.
+    session_worktree.install(wt, .git);
+    const bogus = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"delete\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(bogus);
+    try testing.expect(std.mem.indexOf(u8, bogus, "invalid action") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+}
+
+test "bench-r18: a hook-created worktree is released through WorktreeRemove, not git" {
+    // Docs (hooks, WorktreeRemove): the event "runs when Claude Code cleans
+    // up a worktree that your WorktreeCreate hook created", Claude Code
+    // "passes the path returned by WorktreeCreate as `worktree_path` in the
+    // hook input", and "Hook exits 0: if the worktree's directory is still
+    // there, remove it yourself, because Claude Code doesn't fall back to
+    // git."
+    //
+    // The failure this pins: the handler shelled out to `git worktree
+    // remove` unconditionally and fired the hook only on a ZERO exit. git
+    // never registered a hook-created directory, so it refused, the hook
+    // never ran, and whatever the create hook had allocated was leaked --
+    // with the directory still on disk at the end of the run.
+    const env_mod = @import("../core/env.zig");
+    const paths_mod = @import("../core/paths.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+
+    // Same HOME override as the hooks-permissions-03 case above, so a
+    // `settings.json` under `parent/.zcode` is the trusted USER scope.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(testing.allocator, &.{ parent, ".zcode" });
+    defer testing.allocator.free(zcode_home);
+    try paths_mod.ensureDir(zcode_home);
+
+    // A directory no git repository knows about -- which is exactly what a
+    // `WorktreeCreate` hook hands back ("a directory with no git metadata at
+    // all, such as one your WorktreeCreate hook creates").
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "hookwt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+
+    const payload = try std.fs.path.join(testing.allocator, &.{ parent, "wt_remove_payload.json" });
+    defer testing.allocator.free(payload);
+    // The two statements are wrapped in a subshell on purpose: a command
+    // hook's payload reaches it as `<body> < '<temp file>'`
+    // (`hooks.zig`'s `runCommandHookAsync`/`runCommandHook`), and in `a; b`
+    // that redirect binds to `b` alone -- so an unwrapped body would hand
+    // `cat` an empty stdin and write a zero-byte payload file.
+    const settings = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"hooks\":{{\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"(cat > '{s}'; rm -rf '{s}')\"}}]}}]}}}}",
+        .{ payload, wt },
+    );
+    defer testing.allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    session_worktree.install(wt, .hook);
+    const removed = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = wt,
+    });
+    defer testing.allocator.free(removed);
+    try testing.expect(std.mem.indexOf(u8, removed, "worktree removed") != null);
+    try testing.expect(std.mem.indexOf(u8, removed, "WorktreeRemove hook") != null);
+
+    // The hook ran, and it was handed the path WorktreeCreate returned.
+    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, payload, testing.allocator, .limited(8192)) catch |err| {
+        std.debug.print("WorktreeRemove hook did not fire for a hook-created worktree: {any}\n", .{err});
+        return error.WorktreeRemoveHookDidNotRun;
+    };
+    defer testing.allocator.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings(wt, parsed.value.object.get("worktree_path").?.string);
+
+    // The hook deleted it, and the session is no longer in a worktree.
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, wt, .{}));
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18: removing a worktree with uncommitted work needs discard_changes" {
+    // "`discard_changes` must be `true` when removing a worktree that has
+    // uncommitted files or unmerged commits" (agent-sdk/typescript,
+    // ExitWorktree) -- and removal "deletes the worktree directory and its
+    // branch, along with all the work in them", so the refusal is the point.
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const repo = try std.fs.path.join(testing.allocator, &.{ parent, "repo" });
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(rt.io, repo);
+
+    const git_available = blk: {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = repo } }) catch break :blk false;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        break :blk r.term == .exited and r.term.exited == 0;
+    };
+    if (!git_available) return error.SkipZigTest;
+    {
+        const r = try std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "init" }, .cwd = .{ .path = repo } });
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+
+    const enter = try dispatch(testing.allocator, null, .{ .name = "EnterWorktree", .args = "\"name\":\"dirty\"", .cwd = repo });
+    defer testing.allocator.free(enter);
+    try testing.expect(std.mem.indexOf(u8, enter, "worktree failed") == null);
+    // `EnterWorktree` bound the session to what it created, absolute, so the
+    // exit call needs no path.
+    try testing.expect(session_worktree.active());
+
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "dirty" });
+    defer testing.allocator.free(wt);
+    const scratch = try std.fs.path.join(testing.allocator, &.{ wt, "scratch.txt" });
+    defer testing.allocator.free(scratch);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = scratch, .data = "work\n" });
+
+    const refused = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"remove\"", .cwd = repo });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "uncommitted files or unmerged commits") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "discard_changes") != null);
+    // Refused means NOT removed.
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+    try testing.expect(session_worktree.active());
+
+    const forced = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"remove\",\"discard_changes\":true", .cwd = repo });
+    defer testing.allocator.free(forced);
+    try testing.expect(std.mem.indexOf(u8, forced, "worktree removed") != null);
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18-r2: a relative path to the session's own hook worktree still fires WorktreeRemove" {
+    // The regression this pins. `is_session_worktree` compared the RAW `path`
+    // argument string to the remembered session path, so any other spelling
+    // of the same directory -- the `../<name>` the model is most likely to
+    // write, a trailing slash, `.` from inside the worktree -- answered "not
+    // the session's worktree". `hook_created` went false with it, and a
+    // hook-created worktree was sent to `git worktree remove`: the one thing
+    // the docs say Claude Code does not do for it ("Claude Code doesn't fall
+    // back to git"). git refuses a directory it never registered, so the
+    // `WorktreeRemove` hook never fired and the create hook's
+    // branch/container/lease leaked with the directory still on disk.
+    const env_mod = @import("../core/env.zig");
+    const paths_mod = @import("../core/paths.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+
+    // Same HOME override as the cases above, so `parent/.zcode/settings.json`
+    // is the trusted USER scope.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(testing.allocator, &.{ parent, ".zcode" });
+    defer testing.allocator.free(zcode_home);
+    try paths_mod.ensureDir(zcode_home);
+
+    // A hook-created worktree: a directory no git repository knows about.
+    // `here` is a sibling the call is made FROM, so `../hookwt` is a real
+    // relative spelling of it rather than a no-op.
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "hookwt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+    const here = try std.fs.path.join(testing.allocator, &.{ parent, "here" });
+    defer testing.allocator.free(here);
+    try std.Io.Dir.cwd().createDirPath(rt.io, here);
+
+    const payload = try std.fs.path.join(testing.allocator, &.{ parent, "wt_remove_rel.json" });
+    defer testing.allocator.free(payload);
+    // Subshell for the same reason as the case above: a command hook's body
+    // is run as `<body> < '<temp file>'`, so in `a; b` the redirect would
+    // bind to `b` alone and `cat` would read an empty stdin.
+    const settings = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"hooks\":{{\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"(cat > '{s}'; rm -rf '{s}')\"}}]}}]}}}}",
+        .{ payload, wt },
+    );
+    defer testing.allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    session_worktree.install(wt, .hook);
+    // `discard_changes` for the same reason the lane's own hook case passes
+    // it: the tmp dir sits inside the project's checkout, so `git status` in
+    // a bare directory there answers about the ENCLOSING repository. The
+    // path spelling is what this case is about, and the consent gate has its
+    // own test below.
+    const removed = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"path\":\"../hookwt\",\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = here,
+    });
+    defer testing.allocator.free(removed);
+    try testing.expect(std.mem.indexOf(u8, removed, "WorktreeRemove hook") != null);
+    try testing.expect(std.mem.indexOf(u8, removed, "worktree remove failed") == null);
+
+    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, payload, testing.allocator, .limited(8192)) catch |err| {
+        std.debug.print("WorktreeRemove hook did not fire for a relative path to the session worktree: {any}\n", .{err});
+        return error.WorktreeRemoveHookDidNotRun;
+    };
+    defer testing.allocator.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
+
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, wt, .{}));
+    // And the binding is released, rather than left naming a deleted
+    // directory for the rest of the process.
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18-r2: other spellings of the session worktree resolve to it" {
+    // The same compare, exercised without a hook: `keep` clears the binding
+    // only for the SESSION's worktree, so it reports whether the resolve
+    // matched. A trailing separator, `.` from inside the directory and an
+    // unnormalised `<dir>/sub/..` are all the session's own worktree; a real
+    // sibling is not.
+    defer session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "sess" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+    const sibling = try std.fs.path.join(testing.allocator, &.{ parent, "other" });
+    defer testing.allocator.free(sibling);
+    try std.Io.Dir.cwd().createDirPath(rt.io, sibling);
+
+    const spellings = [_][]const u8{ "\"path\":\"../sess\",\"action\":\"keep\"", "\"path\":\"../sess/\",\"action\":\"keep\"", "\"path\":\".\",\"action\":\"keep\"", "\"path\":\"../sess/./\",\"action\":\"keep\"" };
+    for (spellings) |spelling| {
+        session_worktree.reset();
+        session_worktree.install(wt, .git);
+        const out = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = spelling, .cwd = wt });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "worktree kept") != null);
+        if (session_worktree.active()) {
+            std.debug.print("spelling {s} was not recognised as the session worktree\n", .{spelling});
+            return error.SessionWorktreeNotRecognised;
+        }
+    }
+
+    // A different directory is still a different directory.
+    session_worktree.reset();
+    session_worktree.install(wt, .git);
+    const other = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"path\":\"../other\",\"action\":\"keep\"",
+        .cwd = wt,
+    });
+    defer testing.allocator.free(other);
+    try testing.expect(std.mem.indexOf(u8, other, "worktree kept") != null);
+    try testing.expect(session_worktree.active());
+}
+
+test "bench-r18-r2: git failing to answer is not an answer of clean" {
+    // The regression this pins. `worktreeHasWork` answered `false` on EVERY
+    // git failure, and `std.process.run` with a `stdout_limit` returns
+    // `error.StreamTooLong` and discards the whole capture the instant the
+    // output passes it. So a worktree dirty enough for `git status
+    // --porcelain` to exceed the limit reported itself clean, and the
+    // hook-origin/no-hook-configured arm then ran a hardcoded `git worktree
+    // remove --force` over it. "`discard_changes` must be `true` when
+    // removing a worktree that has uncommitted files or unmerged commits"
+    // cannot be satisfied by an answer nobody got, so the three cases are
+    // now distinct and only a real git answer means clean.
+    //
+    // The overflow is driven by shrinking the capture limit rather than by
+    // building a worktree with sixteen thousand untracked files in it. It is
+    // the same `error.StreamTooLong` out of the same `std.process.run` call
+    // either way, and the point of the case is what the handler does with
+    // it.
+    const env_mod = @import("../core/env.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const repo = try std.fs.path.join(testing.allocator, &.{ parent, "repo" });
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(rt.io, repo);
+
+    // HOME to the tmp dir so the dispatches below resolve hook settings from
+    // an empty tree rather than from whatever the developer running the
+    // suite has configured.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+
+    const git_available = blk: {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = repo } }) catch break :blk false;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        break :blk r.term == .exited and r.term.exited == 0;
+    };
+    if (!git_available) return error.SkipZigTest;
+
+    // A clean git checkout: git answers, and the answer is "no work".
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, repo));
+    // Dirty: git answers "work".
+    const scratch = try std.fs.path.join(testing.allocator, &.{ repo, "scratch.txt" });
+    defer testing.allocator.free(scratch);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = scratch, .data = "work\n" });
+    try testing.expectEqual(WorktreeWork.some, worktreeWork(testing.allocator, repo));
+
+    // git RUNS and REFUSES (a non-zero exit). That is the documented limit
+    // -- "it finds none in a worktree that isn't a git checkout or inside
+    // one" -- and a real "no work": a `WorktreeCreate` hook's non-git
+    // directory answers this way, and reporting `unknown` for it would
+    // strand it on disk forever. A bare directory will not do as the
+    // fixture, because `testing.tmpDir` lives under the project's own
+    // checkout, so git answers about the ENCLOSING repository instead.
+    const plain = try std.fs.path.join(testing.allocator, &.{ parent, "plain" });
+    defer testing.allocator.free(plain);
+    try std.Io.Dir.cwd().createDirPath(rt.io, plain);
+    const bogus_gitfile = try std.fs.path.join(testing.allocator, &.{ plain, ".git" });
+    defer testing.allocator.free(bogus_gitfile);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = bogus_gitfile, .data = "not a gitfile\n" });
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, plain));
+
+    // THE defect. git ran and found work, but the capture gave up before it
+    // could be read, so there is no answer here -- and the old code read
+    // that as "clean". A clean worktree still answers `none` under the same
+    // limit, because an empty capture never reaches it: only a DIRTY
+    // worktree can be lost this way, which is exactly the wrong one to lose.
+    const prev_limit = worktree_status_capture_limit;
+    defer worktree_status_capture_limit = prev_limit;
+    worktree_status_capture_limit = 4;
+    try testing.expectEqual(WorktreeWork.unknown, worktreeWork(testing.allocator, repo));
+
+    const clean = try std.fs.path.join(testing.allocator, &.{ parent, "clean" });
+    defer testing.allocator.free(clean);
+    try std.Io.Dir.cwd().createDirPath(rt.io, clean);
+    {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = clean } }) catch return error.SkipZigTest;
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, clean));
+
+    // And the handler refuses rather than deleting. This is the arm that
+    // used to reach a hardcoded `git worktree remove --force`.
+    session_worktree.install(repo, .hook);
+    const refused = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "could not determine") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "discard_changes") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, repo, .{});
+    try testing.expect(session_worktree.active());
+
+    // The documented consent still gets through the gate.
+    const consented = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(consented);
+    try testing.expect(std.mem.indexOf(u8, consented, "could not determine") == null);
 }
 
 test "tools-13: ReadMcpResourceDirTool lists only direct children of a directory URI" {
