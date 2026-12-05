@@ -140,6 +140,18 @@ pub const Config = struct {
     profile: []u8,
     approval_mode: []u8,
     sandbox: []u8,
+    /// Did the operator name the `sandbox` profile above themselves -- a
+    /// `sandbox = "..."` key in a config file, or `--sandbox <profile>` -- as
+    /// opposed to inheriting the built-in default?
+    ///
+    /// Not a settable key (nothing in `config_schema.zig` writes it); it is
+    /// recorded by the two places that accept the value, and `main` hands it
+    /// to `sandbox_settings.installNativeProfileExplicit`. The OS shell
+    /// sandbox is opt-in, per the documented default ("The sandbox is off by
+    /// default"), and this is what keeps that change confined to the default:
+    /// an operator who asked for `read-only` by name still gets a confined
+    /// shell, because asking by name is exactly what this records.
+    sandbox_explicit: bool,
     interactive_streaming: bool,
     intent_reprompt_enabled: bool,
     ui_fullscreen: bool,
@@ -873,6 +885,7 @@ pub const Config = struct {
             .profile = try allocator.dupe(u8, "default"),
             .approval_mode = try allocator.dupe(u8, default_approval_mode),
             .sandbox = try allocator.dupe(u8, "workspace-write"),
+            .sandbox_explicit = false,
             .interactive_streaming = true,
             .intent_reprompt_enabled = true,
             .ui_fullscreen = true,

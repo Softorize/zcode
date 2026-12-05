@@ -123,6 +123,13 @@ be handed its way past.
 `--sandbox <profile>`, or `sandbox` in `config.toml`. Default
 `workspace-write`.
 
+The table below is the **in-process** boundary: zcode's own authorizer, which
+judges every tool call before it runs and does not depend on the OS. It is
+always in force. The **OS sandbox** -- wrapping each Bash child in
+`sandbox-exec` (macOS) or `bwrap` (Linux) so the kernel enforces the
+filesystem and network halves too -- is a second layer and it is **opt-in**;
+see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
+
 | Profile | Filesystem | Network |
 | --- | --- | --- |
 | `read-only` | Paths outside the workspace are blocked; mutating tools (`Write`, `Edit`, `Move`, `Delete`, `GitCommit`, task/team tools, ...) and mutating shell commands are refused | direct network shell calls blocked |
@@ -141,6 +148,39 @@ unknown-profile branch and every tool call is refused. Use
 
 `--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
 further directories tools may reach.
+
+### Turning the OS sandbox on
+
+The sandbox is off by default. Two things turn it on, and either is enough:
+
+* `"sandbox": {"enabled": true}` in a `settings.json` -- the documented
+  switch, and the one that also brings the keys below that only apply to a
+  sandboxed command (`autoAllowBashIfSandboxed`, `excludedCommands`, the
+  `filesystem.*` entries) into play. The `credentials.*` entries apply either
+  way;
+* naming zcode's own profile yourself: `--sandbox workspace-write` on the
+  command line, or `sandbox = "..."` in a `config.toml`. Asking for a profile
+  by name is asking for the confinement, so an operator who had
+  `sandbox = "read-only"` keeps a confined shell with no settings.json at all.
+  Inheriting the `workspace-write` default is nobody asking.
+
+While it is off, Bash children run as `/bin/sh -c <command>` with no wrapper,
+and the `[shell_result]` contract reports `"sandbox_status":"not_enabled"` so
+the model is not told about a confinement that was not there. The permission
+layer -- rules, modes, hooks -- is what gates each Bash call either way, and it
+is unchanged. So is the in-process authorizer above, and so is the credential
+floor below: those names are removed from a Bash child's environment whether or
+not the wrapper is running.
+
+Why off by default rather than on: `/bin/ps` is set-uid root on macOS, and
+Seatbelt refuses to exec a set-uid binary categorically -- no `(allow
+process-exec)` rule reaches it. With the sandbox always on, `ps aux`, a command
+the documented read-only command set runs without a prompt, failed
+with `/bin/ps: Operation not permitted` and exit 126, reported to the model as
+the command's own failure. Turn the sandbox on for defence in depth; know that
+a tool incompatible with the sandbox is then a tool that does not run.
+
+`zcode doctor enterprise` prints which of the two states a session is in.
 
 ### The `sandbox` settings.json family
 
@@ -170,7 +210,7 @@ and is read from every settings scope the session loads:
 
 | Key | Effect |
 | --- | --- |
-| `enabled` | Turns the family on. zcode sandboxes Bash either way (the profile decides that), so this gates the two keys that only mean something while the sandbox is running: `autoAllowBashIfSandboxed` and `excludedCommands` |
+| `enabled` | Turns the OS sandbox on -- "The sandbox is off by default." It is therefore also what makes the two keys that only mean something while the sandbox is running (`autoAllowBashIfSandboxed`, `excludedCommands`) mean anything. Naming zcode's own profile has the same effect; see [Turning the OS sandbox on](#turning-the-os-sandbox-on) |
 | `autoAllowBashIfSandboxed` | A Bash call that will really run behind the sandbox needs no permission prompt. Deny rules, content-scoped ask rules such as `Bash(git push *)`, the permission mode's veto, a `PreToolUse` hook and a `PermissionRequest` hook / `--permission-prompt-tool` all still decide the call; only a **bare** `Bash` ask rule and the interactive prompt are skipped |
 | `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
 | `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
@@ -217,12 +257,17 @@ Four deliberate narrowings:
 ### What a Bash child inherits
 
 This depends on the profile, because the two hardened profiles exist to hand a
-command the narrowest environment zcode can build.
+command the narrowest environment zcode can build. It does **not** depend on
+whether the OS sandbox is running: the two always-on floors below are applied
+to the child's environment either way, because withholding zcode's own keys and
+the well-known third-party tokens from a model-chosen command is not something
+a kernel wrapper was doing for us.
 
 Under `read-only` and `no-network` the child gets an **allowlist** and nothing
 else: `PATH`, `HOME`, `SHELL`, `USER`, `TERM`, the locale and terminal
 variables, and no credential at all. No setting and no environment variable
-widens it.
+widens it. Naming either profile is itself one of the two ways of turning the
+OS sandbox on, so a session under one of them is always a wrapped session.
 
 Under `workspace-write` (the default) the child gets the parent environment,
 minus four things:
@@ -329,10 +374,10 @@ are inert in the same way, and warn in the same way.
 
 ### Shell isolation fails closed
 
-`read-only`, `workspace-write` and `no-network` require a real isolation
-backend for shell execution: **`sandbox-exec` on macOS** or **`bwrap`
-(bubblewrap) on Linux**. With no supported backend available, shell execution
-in those profiles is refused:
+Once the OS sandbox is on, `read-only`, `workspace-write` and `no-network`
+require a real isolation backend for shell execution: **`sandbox-exec` on
+macOS** or **`bwrap` (bubblewrap) on Linux**. With no supported backend
+available, shell execution in those profiles is refused:
 
 ```
 sandbox requires an enforced shell isolation backend (sandbox-exec on macOS
@@ -344,6 +389,11 @@ That is deliberate: the alternative is a profile that claims isolation and does
 not have it. `ZCODE_ALLOW_UNISOLATED_SHELL=1` re-enables the legacy unisolated
 path for manual compatibility testing only, and `zcode doctor` reports a
 warning for as long as it is set.
+
+A session that never turned the sandbox on is not this case, and is not
+refused: there is no isolation to be missing. That is the point of the sandbox
+being opt-in -- a host without `sandbox-exec`/`bwrap` is a host where Bash
+works and is gated by the permission layer, not a host where Bash is broken.
 
 On Linux, install bubblewrap (`apt-get install bubblewrap`). On macOS,
 `sandbox-exec` ships with the OS.

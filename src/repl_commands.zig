@@ -71,6 +71,7 @@ const permission_decision_mod = @import("core/permission_decision.zig");
 const which_mod = @import("core/which.zig");
 const ripgrep_status = @import("core/ripgrep_status.zig");
 const sandbox_mod = @import("core/sandbox.zig");
+const sandbox_settings_mod = @import("core/sandbox_settings.zig");
 const keychain_mod = @import("core/keychain.zig");
 const feature_gates_mod = @import("core/feature_gates.zig");
 const autocompact_threshold_mod = @import("core/autocompact_threshold.zig");
@@ -4223,7 +4224,7 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
 
     if (std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
         try writeDoctorCheck(out, &summary, .warn, "sandbox", "danger-full-access disables isolation", "Use workspace-write or read-only for normal enterprise operation.");
-    } else if (sandbox_mod.allowLegacyUnisolatedShell() and sandbox_mod.requiresEnforcedShellSandbox(runtime.cfg.sandbox) and !sandbox_mod.hasShellSandboxBackend(runtime.cfg.sandbox)) {
+    } else if (sandbox_mod.allowLegacyUnisolatedShell() and sandbox_mod.shellSandboxActive(runtime.cfg.sandbox) and !sandbox_mod.hasShellSandboxBackend(runtime.cfg.sandbox)) {
         try writeDoctorCheck(out, &summary, .warn, "shell sandbox", "legacy unisolated fallback enabled", "Unset ZCODE_ALLOW_UNISOLATED_SHELL after installing a real shell sandbox backend.");
     }
 
@@ -4268,7 +4269,15 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
     if (git_ok) try writeDoctorCheck(out, &summary, .pass, "git", "available", "");
     if (rg_ok) try writeDoctorCheck(out, &summary, .pass, "ripgrep", "working", "");
     if (curl_ok) try writeDoctorCheck(out, &summary, .pass, "curl", "available", "");
-    if (shell_sandbox_ok and !std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) try writeDoctorCheck(out, &summary, .pass, "shell sandbox", "ready", "");
+    if (shell_sandbox_ok and !std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
+        // "ready" means the Bash children of this session really are wrapped.
+        // When nothing asked for the sandbox it is off, and saying "ready"
+        // would read as "your shell is isolated", which it is not.
+        try writeDoctorCheck(out, &summary, .pass, "shell sandbox", if (sandbox_mod.shellSandboxActive(runtime.cfg.sandbox))
+            "ready"
+        else
+            "off (opt in with sandbox.enabled in settings.json, or --sandbox <profile>)", "");
+    }
     if (runtime.cfg.tool_output_artifact_threshold_bytes > 0) try writeDoctorCheck(out, &summary, .pass, "tool artifacts", "enabled", "");
     if (runtime.permission_rules.rules.items.len > 0) try writeDoctorCheck(out, &summary, .pass, "permissions", "persistent rules configured", "");
     if (runtime.cfg.session_retention_days > 0) try writeDoctorCheck(out, &summary, .pass, "retention", "session cleanup configured", "");
@@ -4297,10 +4306,15 @@ fn writeDoctorCheck(
     try out.writer().writeByte('\n');
 }
 
+/// Is there anything to report as broken about this session's shell sandbox?
+///
+/// Only a session that ASKED for the OS sandbox and cannot have it is broken.
+/// The sandbox is opt-in, so a host with no `sandbox-exec`/`bwrap` and nothing
+/// asking for isolation is a perfectly healthy host -- reporting a FAIL there
+/// would send the reader to install a backend for a sandbox that was never
+/// going to run.
 fn shellSandboxReady(profile: []const u8) bool {
-    if (std.mem.eql(u8, profile, "danger-full-access")) return true;
-    if (!sandbox_mod.requiresEnforcedShellSandbox(profile)) return true;
-    return sandbox_mod.hasShellSandboxBackend(profile);
+    return !sandbox_mod.shellSandboxUnavailable(profile);
 }
 
 fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -8602,6 +8616,13 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
                 .{ ht.head, @errorName(err) },
             )),
         };
+        // `applyKeyValue` records that the operator named the `sandbox`
+        // profile; what turns that into a running sandbox is the installed
+        // policy, which `main` sets once at startup. A live `/config set
+        // sandbox read-only` has to re-install it, or the session would take
+        // the profile's in-process refusals and leave its Bash children
+        // unwrapped until the next run.
+        sandbox_settings_mod.installNativeProfileExplicit(mutable_cfg.sandbox_explicit);
         // hooks-permissions-03: ConfigChange fires on a live `/config set`
         // (reference source enum "user_settings" -- the closest fit for a
         // session-scoped user-initiated override; this write never touches

@@ -445,9 +445,11 @@ If encryption is enabled and no valid key is provided, zcode fails fast instead 
 
 ### Shell isolation
 
-- Sandbox profiles now require a real shell isolation backend for shell tool execution: `sandbox-exec` on macOS or `bwrap` on Linux.
-- When no supported backend is available, shell execution in `read-only`, `workspace-write`, and `no-network` fails closed by default.
+- The OS shell sandbox is **opt-in**: turn it on with `"sandbox": {"enabled": true}` in a `settings.json`, or by naming a profile yourself (`--sandbox <profile>`, or `sandbox = "..."` in `config.toml`). Inheriting the `workspace-write` default leaves it off, which is the documented Claude Code default. The permission rules and modes gate every Bash call either way.
+- Once it is on, sandbox profiles require a real shell isolation backend for shell tool execution: `sandbox-exec` on macOS or `bwrap` on Linux.
+- When the sandbox is on and no supported backend is available, shell execution in `read-only`, `workspace-write`, and `no-network` fails closed by default.
 - `ZCODE_ALLOW_UNISOLATED_SHELL=1` enables the legacy unsafe fallback only for manual compatibility testing.
+- The credential floor is independent of the sandbox: zcode's own provider keys, everything under `ZCODE_`, the dynamic-loader overrides and the well-known third-party tokens are withheld from every Bash child whether or not the wrapper is running.
 
 ### Trusted repos, plugins, and reusable commands
 

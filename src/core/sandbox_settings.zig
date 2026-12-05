@@ -133,10 +133,26 @@ pub const FsEntry = struct {
 /// configured", which is what every caller gets before `install` runs and in
 /// a test that never installs one.
 pub const Policy = struct {
-    /// `sandbox.enabled`. zcode's Bash tool is sandboxed either way (the
-    /// profile decides that), so this key does NOT turn isolation on or off.
-    /// It gates the two keys that only mean something "while the sandbox is
-    /// running": `autoAllowBashIfSandboxed` and `excludedCommands`.
+    /// `sandbox.enabled`, verbatim: "The sandbox is off by default. To turn
+    /// it on, run `/sandbox` in a session ... or set `sandbox.enabled` to
+    /// `true` in a settings file such as `~/.claude/settings.json`."
+    ///
+    /// This key TURNS ISOLATION ON. It used to only gate the two keys that
+    /// mean something "while the sandbox is running"
+    /// (`autoAllowBashIfSandboxed` and `excludedCommands`) while zcode wrapped
+    /// every Bash child in Seatbelt/bwrap regardless -- a documented-versus-
+    /// actual divergence with a visible cost, not just a cosmetic one. The
+    /// read-only command set the permission docs promise runs without a
+    /// prompt includes `ps aux`, and `/bin/ps` is set-uid root on macOS, which
+    /// Seatbelt refuses to exec CATEGORICALLY (`forbidden-exec-sugid`, no
+    /// `(allow process-exec)` rule reaches it). So an always-on sandbox made a
+    /// documented-allowed command impossible to run at all, with the failure
+    /// reported to the model as the command's own.
+    ///
+    /// Read it through `shellIsolationRequested()`, never directly, for the
+    /// same reason `filesystem_disabled` is read through
+    /// `filesystemDisabled()`: the answer is "did ANYTHING ask for isolation",
+    /// and zcode's own `sandbox` profile is the second thing that can.
     enabled: bool = false,
     /// `sandbox.autoAllowBashIfSandboxed`.
     auto_allow_bash: bool = false,
@@ -201,6 +217,27 @@ pub const Policy = struct {
     /// which takes it out of filesystem confinement -- the two keys in this
     /// family that are routes out of the isolation the lock exists to pin.
     managed_locked: bool = false,
+    /// Did the operator explicitly choose zcode's OWN `sandbox` PROFILE -- the
+    /// flat TOML key / `--sandbox` flag this module's header contrasts with
+    /// the settings.json object of the same name?
+    ///
+    /// Not part of the documented family, and installed separately by
+    /// `installNativeProfileExplicit` for exactly the reason `managed_locked`
+    /// is: it comes from the TOML `Config`, which `main` loads after this
+    /// family.
+    ///
+    /// It exists so that making the sandbox opt-in (`enabled`, above) changes
+    /// only the DEFAULT and never an operator's own decision. `sandbox =
+    /// "read-only"` in `config.toml`, or `--sandbox no-network` on the command
+    /// line, is a person asking for Bash to be confined; the documented
+    /// default being "off" is nobody asking. Without this field the two are
+    /// indistinguishable and the change would quietly drop write confinement
+    /// from every session that had asked for it by name.
+    ///
+    /// Only the zcode-native key sets it, and the key is a
+    /// `isRestrictedWorkspaceKey` one, so a `config.toml` that arrived with a
+    /// `git clone` cannot reach it in either direction.
+    native_profile_explicit: bool = false,
 
     /// Is anything configured at all? Lets a hot path skip the whole family.
     pub fn isEmpty(self: Policy) bool {
@@ -659,18 +696,21 @@ var installed_loaded: ?Loaded = null;
 /// `--settings` and `--setting-sources` flags are already in effect. A failed
 /// load installs nothing and leaves the empty policy in place.
 pub fn install(cwd: []const u8) void {
-    // Survives the reload: it comes from the TOML config, not from a settings
-    // file, so a reinstall of the settings family must not drop it.
+    // Both survive the reload: they come from the TOML config, not from a
+    // settings file, so a reinstall of the settings family must not drop them.
     const locked = installed.managed_locked;
+    const native_explicit = installed.native_profile_explicit;
     clear();
     // Ownership moves into `installed_loaded`; `installed` then borrows the
     // slices out of that arena, which lives as long as the process.
     installed_loaded = load(rt.gpa, cwd, null) catch {
         installed.managed_locked = locked;
+        installed.native_profile_explicit = native_explicit;
         return;
     };
     installed = installed_loaded.?.policy;
     installed.managed_locked = locked;
+    installed.native_profile_explicit = native_explicit;
 }
 
 /// Record whether an admin locked the `sandbox` key through managed settings.
@@ -684,6 +724,36 @@ pub fn install(cwd: []const u8) void {
 pub fn installManagedLock(locked: bool) void {
     installed.managed_locked = locked;
     if (installed_loaded) |*l| l.policy.managed_locked = locked;
+}
+
+/// Record whether the operator explicitly chose zcode's own `sandbox` profile
+/// (the TOML key or `--sandbox`). Same seam, same reason and same idempotence
+/// as `installManagedLock`: the fact lives in the TOML `Config`, which `main`
+/// loads after this family.
+pub fn installNativeProfileExplicit(explicit: bool) void {
+    installed.native_profile_explicit = explicit;
+    if (installed_loaded) |*l| l.policy.native_profile_explicit = explicit;
+}
+
+/// Did ANYTHING ask for this session's Bash children to run inside the OS
+/// sandbox?
+///
+/// The documented switch is `sandbox.enabled` and the documented default is
+/// off -- "The sandbox is off by default." zcode's own `sandbox` PROFILE is
+/// the second asker: a person who wrote `sandbox = "read-only"` or passed
+/// `--sandbox no-network` asked for confinement by name, and the default
+/// (`workspace-write`, which nobody typed) is the only case this returns false
+/// for.
+///
+/// What it does NOT decide: the profile-driven tool authorizer in
+/// `core/sandbox.zig` -- workspace path containment, the `read-only` mutation
+/// refusals, the `no-network` network-tool refusals. Those are zcode's own
+/// permission boundary, they are enforced in-process rather than by the OS,
+/// and they stay exactly as they were whatever this answers. The one thing
+/// that follows this flag is whether the Bash child is wrapped in
+/// Seatbelt/bwrap.
+pub fn shellIsolationRequested() bool {
+    return installed.enabled or installed.native_profile_explicit;
 }
 
 /// The installed policy. Empty until `install` runs.
@@ -1119,6 +1189,46 @@ test "installManagedLock survives a settings reinstall" {
     defer testing.allocator.free(cwd);
     install(cwd);
     try testing.expect(current().managed_locked);
+}
+
+test "shellIsolationRequested answers off until a settings key or the native profile asks" {
+    defer resetForTesting();
+    resetForTesting();
+
+    // "The sandbox is off by default."
+    try testing.expect(!shellIsolationRequested());
+
+    // The documented switch.
+    installForTesting(.{ .enabled = true });
+    try testing.expect(shellIsolationRequested());
+
+    // The zcode-native profile, named by the operator. Neither key needs the
+    // other: `sandbox.enabled` alone is the documented route, and a
+    // `sandbox = "read-only"` config alone is an operator asking by name.
+    installForTesting(.{ .native_profile_explicit = true });
+    try testing.expect(shellIsolationRequested());
+
+    resetForTesting();
+    try testing.expect(!shellIsolationRequested());
+}
+
+test "installNativeProfileExplicit survives a settings reinstall" {
+    defer resetForTesting();
+    installForTesting(.{});
+    installNativeProfileExplicit(true);
+    try testing.expect(current().native_profile_explicit);
+    try testing.expect(shellIsolationRequested());
+
+    // Same seam as the managed lock: it comes from the TOML config, so a
+    // reload of the settings family must not drop it and leave an operator's
+    // confined session silently unconfined.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    install(cwd);
+    try testing.expect(current().native_profile_explicit);
+    try testing.expect(shellIsolationRequested());
 }
 
 test "installForTesting and resetForTesting round-trip" {

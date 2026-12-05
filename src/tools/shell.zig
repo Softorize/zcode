@@ -1376,6 +1376,13 @@ pub fn statusFromOutput(allocator: std.mem.Allocator, text: []const u8) RunStatu
 fn sandboxStatus(sandbox_profile: []const u8) []const u8 {
     if (std.mem.eql(u8, sandbox_profile, "danger-full-access")) return "disabled";
     if (!sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) return "not_required";
+    // The profile describes an isolated shell but nothing switched the sandbox
+    // on, so this command ran unwrapped. Its own status value rather than
+    // "disabled" or "not_required": those two mean "the profile does not ask
+    // for isolation", and this one means "it does, and the sandbox is off".
+    // Reporting "enforced" here would be a false statement to the model about
+    // the command it just ran -- the same reason `excluded` exists.
+    if (!sandbox_mod.shellSandboxActive(sandbox_profile)) return "not_enabled";
     if (sandbox_mod.hasShellSandboxBackend(sandbox_profile)) return "enforced";
     if (sandbox_mod.allowLegacyUnisolatedShell()) return "legacy_unisolated";
     return "unavailable";
@@ -1840,8 +1847,20 @@ fn buildExecutionPlan(
     const exec_command = try wrapWithShellPrefix(allocator, sourced_command);
     defer allocator.free(exec_command);
 
-    if (!sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) {
-        return buildDirectPlan(allocator, cwd, exec_command, child_env);
+    // `shellSandboxActive`, not `requiresEnforcedShellSandbox`: the profile
+    // describing an isolated shell is half the question, and the other half is
+    // whether anybody asked for the isolation. "The sandbox is off by
+    // default. To turn it on, run `/sandbox` in a session ... or set
+    // `sandbox.enabled` to `true`" -- so with nothing asking, the child runs
+    // directly, exactly as it does under `none`.
+    if (!sandbox_mod.shellSandboxActive(sandbox_profile)) {
+        // The credential floor travels with the plan, not with the wrapper: a
+        // profile that asks for isolation owes its child the floor whether or
+        // not the sandbox that usually carries it is running. `none` and
+        // `danger-full-access` ask for neither and keep inheriting.
+        const floor_profile: ?[]const u8 =
+            if (sandbox_mod.requiresEnforcedShellSandbox(sandbox_profile)) sandbox_profile else null;
+        return buildDirectPlan(allocator, cwd, exec_command, child_env, floor_profile);
     }
 
     // `sandbox.excludedCommands`: "name commands that Claude Code runs outside
@@ -1857,20 +1876,22 @@ fn buildExecutionPlan(
     // .resolveBashSandboxProfile`, which is where `allowUnsandboxedCommands`
     // decides whether the parameter is honoured at all.
     if (sandbox_settings.current().excludesCommand(allocator, command)) {
-        var plan = try buildDirectPlan(allocator, cwd, exec_command, child_env);
+        var plan = try buildDirectPlan(allocator, cwd, exec_command, child_env, null);
         plan.excluded_from_sandbox = true;
         return plan;
     }
 
     if (!sandbox_mod.hasShellSandboxBackend(sandbox_profile)) {
         if (sandbox_mod.allowLegacyUnisolatedShell()) {
-            return buildDirectPlan(allocator, cwd, exec_command, child_env);
+            // Isolation WAS asked for and this host cannot deliver it, so the
+            // floor is the only part of the posture still reachable. Keep it.
+            return buildDirectPlan(allocator, cwd, exec_command, child_env, sandbox_profile);
         }
         return error.SandboxBackendUnavailable;
     }
 
     return switch (activeShellBackend()) {
-        .direct => buildDirectPlan(allocator, cwd, exec_command, child_env),
+        .direct => buildDirectPlan(allocator, cwd, exec_command, child_env, sandbox_profile),
         .macos_seatbelt => buildMacosSeatbeltPlan(allocator, cwd, exec_command, sandbox_profile, child_env, kind),
         .linux_bwrap => buildLinuxBwrapPlan(allocator, cwd, exec_command, sandbox_profile, child_env, kind),
     };
@@ -2037,11 +2058,35 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, chi
     tmux_socket.applyToEnvMap(allocator, &plan.env_map.?);
 }
 
+/// A plan with no sandbox wrapper at all: `/bin/sh -c <command>` in `cwd`.
+///
+/// `floor_profile` is the sandbox profile whose CREDENTIAL FLOOR this child
+/// still owes, or null when it owes none. The floor is the pair of
+/// unconditional removals `buildSandboxedEnvMap` applies before anything
+/// optional -- zcode's own provider credentials and the loader overrides
+/// (`removeEnvFloorNames`) and the named third-party credential list
+/// (`removeNamedCredentialEnvVars`) -- and it is not about OS isolation at
+/// all. It is about not handing a model-chosen command the developer's GitHub
+/// token, npm token and AWS keys, which is what the `workspace-write`
+/// paragraph on `sandbox_named_credential_floor` spells out.
+///
+/// So it has to travel with the PLAN rather than with the wrapper. The sandbox
+/// is off by default, so a `workspace-write` session now runs its commands
+/// here instead of under Seatbelt/bwrap, and a child that lost the floor along
+/// with the wrapper would make the default posture weaker than it was before
+/// the sandbox became opt-in.
+///
+/// So it is non-null exactly when the session's profile asks for isolation,
+/// whether or not the wrapper materialised. The two null cases are the ones an
+/// operator chose for themselves: `none` / `danger-full-access` (an
+/// unrestricted session) and a `sandbox.excludedCommands` entry (this command
+/// by name, which the docs put "outside the sandbox").
 fn buildDirectPlan(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     command: []const u8,
     child_env: ChildEnv,
+    floor_profile: ?[]const u8,
 ) !ExecutionPlan {
     // Build the argv array directly here instead of via
     // directShellArgv's `&.{...}` literal -- that anon slice is
@@ -2071,6 +2116,11 @@ fn buildDirectPlan(
     // on an otherwise-unconfined command breaks `git push`, proxies and every
     // activated toolchain while buying no isolation.
     if (subprocessEnvScrubEnabled()) plan.env_map = try buildScrubbedParentEnvMap(allocator);
+    // The floor goes on before the operator's own deny list and before the
+    // session env, so the order matches the sandboxed path exactly: an
+    // operator who puts a name back with `/env set` still wins, and a
+    // `credentials.envVars` entry still gets the last word.
+    if (floor_profile) |profile| try applyCredentialFloorToPlan(allocator, &plan, profile);
     // A `sandbox.credentials.envVars` entry applies here too, in either mode.
     // The documented sentence is about "sandboxed commands", and an excluded
     // command is by definition not one -- but the entry names a credential
@@ -2080,6 +2130,24 @@ fn buildDirectPlan(
     try applyCredentialPolicyToPlan(allocator, &plan);
     try applySessionEnvToPlan(allocator, &plan, child_env);
     return plan;
+}
+
+/// Apply the two UNCONDITIONAL credential removals to a plan that may not have
+/// an env map yet -- the same pair, in the same order and with the same
+/// documented exception, that `buildSandboxedEnvMap` runs as its steps (1) and
+/// (2) for an enforced non-hardened profile.
+///
+/// Builds a map from the parent environment when there is none, for the reason
+/// `applyCredentialPolicyToPlan` gives: an absent map means "inherit
+/// everything", which is the one shape a removal cannot be expressed in.
+fn applyCredentialFloorToPlan(
+    allocator: std.mem.Allocator,
+    plan: *ExecutionPlan,
+    sandbox_profile: []const u8,
+) !void {
+    if (plan.env_map == null) plan.env_map = try env_mod.parentEnvMap(allocator);
+    removeEnvFloorNames(&plan.env_map.?);
+    removeNamedCredentialEnvVars(&plan.env_map.?, sandboxHonoursScrubException(sandbox_profile));
 }
 
 /// Apply the credential env policy to a plan that may not have an env map
@@ -4230,6 +4298,13 @@ test "workspace-write macos shell sandbox allows workspace write" {
 test "read-only macos shell sandbox blocks workspace write" {
     if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("read-only")) return error.SkipZigTest;
 
+    // The OS sandbox is opt-in, so the Seatbelt denial this asserts needs it
+    // switched on. A live session reaches the same state by naming the profile
+    // (`--sandbox read-only`), which is the other half of
+    // `sandbox_settings.shellIsolationRequested`.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4246,6 +4321,11 @@ test "read-only macos shell sandbox blocks workspace write" {
 
 test "workspace-write macos shell sandbox blocks writes outside workspace" {
     if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    // Opt-in sandbox: the containment this asserts is what the wrapper does,
+    // so the wrapper has to be switched on.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4517,6 +4597,11 @@ test "a backgrounded sandboxed command grants no scratch dir the plan has alread
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
 
+    // A rendered SANDBOXED plan is the subject, so the opt-in sandbox has to
+    // be on for there to be a wrapper (and a scratch dir) to get wrong.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
@@ -4540,6 +4625,11 @@ test "the scratch policy decides whether a plan owns a directory, and deinit rem
     // exactly why a rendered-then-dropped plan may not ask for one.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    // The scratch directory belongs to a WRAPPED plan, so the sandbox has to
+    // be switched on for there to be one: it is opt-in.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4620,6 +4710,13 @@ test "a sandboxed Bash command can write to /dev/null on this platform" {
         );
         return error.SkipZigTest;
     }
+
+    // The subject is a SANDBOXED command, and the sandbox is opt-in, so switch
+    // it on the way a session that named its profile does. The
+    // `"sandbox_status":"enforced"` assertion at the end is what would
+    // otherwise pass for the wrong reason.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5159,6 +5256,124 @@ test "a denyRead on a FILE is covered with an empty node, not a tmpfs that bwrap
     try testing.expect(argvIndexOf(items, "--bind-try") == null);
 }
 
+test "the Bash child is unwrapped until sandbox.enabled switches the sandbox on" {
+    // The posture fix for `permissions/ps-with-an-e-option-is-not-a-read-only
+    // -command`. `ps aux` is in the documented read-only set that "runs
+    // without a prompt", and it reached the shell -- then died with
+    // `/bin/sh: /bin/ps: Operation not permitted`, exit 126, because
+    // `/bin/ps` is set-uid root and Seatbelt refuses `forbidden-exec-sugid`
+    // whatever the profile says. The sandbox had never been asked for: the
+    // documented default is off.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    sandbox_settings.resetForTesting();
+    defer sandbox_settings.resetForTesting();
+
+    // Nothing asked: the direct plan, and the contract says so rather than
+    // claiming an enforcement that did not happen.
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, .foreground_stopped);
+        defer plan.deinit(testing.allocator);
+        try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
+        try testing.expect(!plan.excluded_from_sandbox);
+        try testing.expectEqualStrings("not_enabled", sandboxStatus("workspace-write"));
+    }
+
+    // `sandbox.enabled` switches it on, and the same call is wrapped.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, .foreground_stopped);
+        defer plan.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, plan.argv[0], "sandbox-exec") != null or
+            std.mem.indexOf(u8, plan.argv[0], "bwrap") != null);
+        try testing.expectEqualStrings("enforced", sandboxStatus("workspace-write"));
+    }
+
+    // So does the operator naming zcode's own profile, which is what keeps a
+    // `sandbox = "read-only"` session confined.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "read-only", null, .{}, .foreground_stopped);
+        defer plan.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, plan.argv[0], "sandbox-exec") != null or
+            std.mem.indexOf(u8, plan.argv[0], "bwrap") != null);
+        try testing.expectEqualStrings("enforced", sandboxStatus("read-only"));
+    }
+
+    // A profile with no isolation to switch on still reports its own state,
+    // not the new one.
+    try testing.expectEqualStrings("disabled", sandboxStatus("danger-full-access"));
+    try testing.expectEqualStrings("not_required", sandboxStatus("none"));
+}
+
+test "switching the sandbox off does not lift the credential floor" {
+    // The sandbox being opt-in may not make the DEFAULT posture weaker. The
+    // floor (`removeEnvFloorNames` + `removeNamedCredentialEnvVars`) is not
+    // about OS isolation: `workspace-write` permits network, so a command the
+    // model chose can read and exfiltrate anything in its environment. It used
+    // to ride along on the sandboxed env map, so a direct plan that dropped it
+    // would be `git clone` + one model-chosen `curl` walking off with the
+    // developer's GitHub token.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The documented `GITHUB_TOKEN` exception is spelled against the opt-in
+    // scrub, so a host that already has it set would be answering a different
+    // question than this test asks.
+    if (subprocessEnvScrubEnabled()) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // One name from each floor: zcode's own provider credential and a named
+    // third-party token. Plus one that is neither, which must survive -- a
+    // floor that took everything would break every build.
+    _ = setenv("ANTHROPIC_API_KEY", "zcode-own-key-3f10", 1);
+    defer _ = unsetenv("ANTHROPIC_API_KEY");
+    _ = setenv("GITHUB_TOKEN", "third-party-token-3f10", 1);
+    defer _ = unsetenv("GITHUB_TOKEN");
+    _ = setenv("ZBENCH_FLOOR_KEPT", "kept-3f10", 1);
+    defer _ = unsetenv("ZBENCH_FLOOR_KEPT");
+
+    sandbox_settings.resetForTesting();
+    defer sandbox_settings.resetForTesting();
+
+    // The sandbox is off, so this is the direct plan -- and it still carries
+    // the floor.
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "workspace-write", null, .{}, .foreground_stopped);
+        defer plan.deinit(testing.allocator);
+        try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
+        const map = plan.env_map orelse return error.MissingEnvMap;
+        try testing.expect(map.get("ANTHROPIC_API_KEY") == null);
+        try testing.expect(map.get("GITHUB_TOKEN") == null);
+        try testing.expectEqualStrings("kept-3f10", map.get("ZBENCH_FLOOR_KEPT").?);
+    }
+
+    // `none` is the operator asking for an unrestricted session, which is the
+    // one unsandboxed shape that was always allowed to inherit. Unchanged.
+    {
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "none", null, .{}, .foreground_stopped);
+        defer plan.deinit(testing.allocator);
+        try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
+        if (plan.env_map) |map| {
+            try testing.expect(map.get("GITHUB_TOKEN") != null);
+        }
+    }
+}
+
 test "an excludedCommands entry selects the direct plan and reports it" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
@@ -5231,7 +5446,7 @@ test "a credential deny reaches the unsandboxed plan an exclusion selected" {
     // the one shape a deny cannot be expressed in -- so the plan builder has
     // to materialise one. Reading the deny as "sandboxed commands only" would
     // hand the credential to the least confined command in the session.
-    var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{});
+    var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{}, null);
     defer plan.deinit(testing.allocator);
     try testing.expect(plan.env_map != null);
     try testing.expect(plan.env_map.?.get("ZBENCH_EXCLUDED_DENIED") == null);
@@ -5770,6 +5985,11 @@ test "the named credential floor withholds third-party credentials by default" {
     // `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` unset, never sees the developer's
     // forge, registry, cloud or database credentials. `workspace-write`
     // permits network, so a leak here is also an exfiltration.
+    //
+    // This case pins the env-map layer. Since the OS sandbox became opt-in the
+    // DEFAULT profile reaches that invariant through the direct plan instead,
+    // which `applyCredentialFloorToPlan` is for and "switching the sandbox off
+    // does not lift the credential floor" covers end to end.
     const planted = [_][2][:0]const u8{
         .{ "GITHUB_TOKEN", "gh-bench" },
         .{ "GH_TOKEN", "gh-cli-bench" },
@@ -6217,7 +6437,7 @@ test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
     // majority of commands take and the one that used to build no env map at
     // all -- so `printenv CLAUDECODE` printed nothing.
     {
-        var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{});
+        var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{}, null);
         defer plan.deinit(testing.allocator);
         try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
     }
@@ -6531,7 +6751,7 @@ test "the unsandboxed scrub removes credentials instead of replacing the environ
     _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
     defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
-    var plan = try buildDirectPlan(testing.allocator, ".", "true", .{});
+    var plan = try buildDirectPlan(testing.allocator, ".", "true", .{}, null);
     defer plan.deinit(testing.allocator);
     try testing.expect(plan.env_map != null);
     const map = &plan.env_map.?;
@@ -6641,7 +6861,7 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB scrubs an unsandboxed command too" {
     // (a `/env set`, an `[env]` entry, merely having tmux installed). The
     // scrub is now a property of the command, not of the profile.
     {
-        var plan = try buildDirectPlan(testing.allocator, ".", "true", .{});
+        var plan = try buildDirectPlan(testing.allocator, ".", "true", .{}, null);
         defer plan.deinit(testing.allocator);
         // Unset: unchanged behaviour. Either no map at all (raw inherit) or a
         // parent-seeded copy, but in neither case does the token disappear.
@@ -6652,7 +6872,7 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB scrubs an unsandboxed command too" {
     defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
 
     {
-        var plan = try buildDirectPlan(testing.allocator, ".", "true", .{ .session_id = "sess-1" });
+        var plan = try buildDirectPlan(testing.allocator, ".", "true", .{ .session_id = "sess-1" }, null);
         defer plan.deinit(testing.allocator);
         try testing.expect(plan.env_map != null);
         try testing.expect(plan.env_map.?.get("NPM_TOKEN") == null);
