@@ -405,6 +405,8 @@ sandbox. What reaches `results/` is only:
 - `final_text` — the agent's closing message, truncated to 1200 characters
 - `check_detail` — the check's own one-line reason
 - `stderr_tail` — the last 600 characters of stderr, on a failure only
+- `prompt_sizes` — **counts only**, and **for the zcode leg only**. See
+  [Prompt size](#prompt-size-round-trips-or-request-size) below.
 
 `results/` is gitignored and nothing in it is ever committed. The final answer
 text is model output from our own requests, which the endpoint owner's rules say
@@ -563,6 +565,42 @@ legs passed anyway, but an unstated rule that can fail a task is a defect in
 the task, so the prompt now spells it out. The figures above are from the
 prompt without that sentence; adding it can only make the task easier to pass.
 
+### Prompt size: round trips, or request size?
+
+Wall time is the number that moves on this tier, and two very different things
+move it: **how many model round trips** the harness needs, and **how much each
+round trip costs to send**. Turn counts answered the first. Nothing answered
+the second, so every reading of a wall-time gap had to guess — and the two
+guesses point at opposite fixes.
+
+`prompt_sizes` measures it, for the **zcode leg only**. zcode's own stream-json
+transcript carries a per-step `usage` on each `assistant` event (that step's
+real outbound prompt tokens, keyed by `message_id` so several events from one
+response count once) and a `tool_result` block for each completed call. The
+reduction keeps:
+
+| key | what it answers |
+| --- | --- |
+| `per_turn` | outbound prompt tokens for each request, in order |
+| `first` | the **prefill floor**: system prompt + advertised tool schemas + the user prompt, before any result exists. A gap here is a schema-weight problem |
+| `growth` | `last - first` — what the turn's own results added to every later request. A gap here is a result-**volume** problem |
+| `result_bytes`, `result_bytes_by_tool` | how big zcode's own tool results were, and which tool's output is doing the inflating |
+
+So a big `first` with flat `growth` is prefill; a small `first` with steep
+`growth` is volume. Each row prints one line of this, pass or fail, and the leg
+summary totals it.
+
+**Why only zcode.** Sizing zcode's own traffic is measuring our own harness.
+The reference's request bodies, system prompt and tool descriptions are
+off-limits whether they are stored or merely weighed, so the reference leg
+reports no number at all rather than a number taken from its wire.
+`runner.measure_prompt_sizes` is the single gate, and it is the one line to
+audit.
+
+**Still counts only.** Integers, plus the tool names the reduction already
+collected. No byte of any request or result body is read into the reduction or
+written to `results/`.
+
 ### Reading a failure
 
 Each failed task records enough to classify it without a transcript:
@@ -574,6 +612,9 @@ Each failed task records enough to classify it without a transcript:
   and "said it could not" are different failures.
 - **`exit_code`** / **`timed_out`** / **`stderr_tail`** separate a harness crash
   from a model giving up.
+- **`prompt_sizes`** separates "it did more work" from "each request was
+  bigger" on a task that passed slowly as well as one that failed — see
+  [Prompt size](#prompt-size-round-trips-or-request-size).
 
 ---
 

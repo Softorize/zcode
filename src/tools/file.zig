@@ -1106,7 +1106,12 @@ pub fn readRangeOpts(
         allowLargeTokenCap(readTokenCap())
     else
         readTokenCap();
-    return readRangeInner(allocator, cwd, path, max_bytes, offset, limit, token_cap);
+    // `allow_large` is "the whole file, in one call", so it lifts the
+    // whole-file LINE page too -- otherwise a caller who asked for all of a
+    // 9,000-line file would get page one of it and the parameter would mean
+    // nothing. The byte and token budgets above still bound the result.
+    const line_cap = if (allow_large) std.math.maxInt(usize) else readLineCap();
+    return readRangeInner(allocator, cwd, path, max_bytes, offset, limit, token_cap, line_cap);
 }
 
 fn readRangeInner(
@@ -1117,6 +1122,9 @@ fn readRangeInner(
     offset: usize,
     limit: usize,
     token_cap: usize,
+    /// Lines a WHOLE-file read (offset == 0 and limit == 0) delivers before
+    /// it asks the model to page. See `readLineCap`.
+    line_cap: usize,
 ) ![]u8 {
     // Image files: base64-encode for vision-capable models instead
     // of rejecting as binary. Returns a tagged block that providers
@@ -1416,25 +1424,52 @@ fn readRangeInner(
     }
 
     if (offset == 0 and limit == 0) {
+        // The advertised page size for a whole-file Read (`line_cap`, 2000
+        // lines by default -- see `FILE_READ_MAX_LINES_DEFAULT`). Applied
+        // BEFORE numbering so neither the token budget nor the byte footer
+        // has to stand in for it.
+        const total_lines = countTotalLines(text);
+        const line_truncated = total_lines > line_cap;
+        const shown: []const u8 = if (line_truncated)
+            text[0..prefixLenForLines(text, line_cap)]
+        else
+            text;
+
         if (!was_truncated) {
             // Full file: wrap with cat -n style line numbers starting at 1,
             // held to the token budget.
-            const bounded = try numberedReadOutputBounded(allocator, path, text, 1, token_cap);
-            errdefer allocator.free(bounded.text);
-            // The whole file is on its way to the model. This is the only
-            // delivery that may be answered with the unchanged-file stub
-            // later on -- and only when the token budget did not cut it,
-            // because a partial delivery must not be stubbed out.
-            if (!bounded.token_truncated) trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
-            return bounded.text;
+            const bounded = try numberedReadOutputBounded(allocator, path, shown, 1, token_cap);
+            // No `errdefer` on `bounded.text`: the only fallible call below
+            // is the footer's `allocPrint`, and the `defer` on the path that
+            // reaches it already owns the buffer. An errdefer here as well
+            // would free it twice when that allocation failed.
+            //
+            // The token budget cut this window short, so its own footer is
+            // the governing one: it already names the offset to resume from,
+            // and a second footer naming a different one would contradict it.
+            if (bounded.token_truncated) return bounded.text;
+            if (!line_truncated) {
+                // The whole file is on its way to the model. This is the only
+                // delivery that may be answered with the unchanged-file stub
+                // later on -- and only when neither budget cut it, because a
+                // partial delivery must not be stubbed out.
+                trackerRecordCompleteDelivery(abs, raw.len, max_bytes);
+                return bounded.text;
+            }
+            defer allocator.free(bounded.text);
+            return std.fmt.allocPrint(
+                allocator,
+                "{s}\n\n[PARTIAL view of '{s}': it has {d} lines and a whole-file Read returns the first {d}, so lines {d}-{d} were NOT delivered. Re-issue Read with offset={d} (1-indexed line number) to page on, or with allow_large=true to take the whole file in one call. Do not assume anything about the lines you have not seen.]",
+                .{ bounded.text, path, total_lines, line_cap, line_cap + 1, total_lines, line_cap + 1 },
+            );
         }
         // Append a footer telling the model the content is truncated.
-        const numbered = try numberedReadOutput(allocator, text, 1);
+        const numbered = try numberedReadOutput(allocator, shown, 1);
         defer allocator.free(numbered);
         return std.fmt.allocPrint(
             allocator,
-            "{s}\n\n[file '{s}' is {d} bytes, showing first {d} bytes only. Re-issue Read with offset={d} (1-indexed line number) to page through the rest, or bump ZCODE_FILE_READ_MAX_BYTES.]",
-            .{ numbered, path, original_size, text.len, countTotalLines(text) + 1 },
+            "{s}\n\n[PARTIAL view of '{s}': the file is {d} bytes, showing first {d} bytes only. Re-issue Read with offset={d} (1-indexed line number) to page through the rest, or bump ZCODE_FILE_READ_MAX_BYTES.]",
+            .{ numbered, path, original_size, shown.len, countTotalLines(shown) + 1 },
         );
     }
 
@@ -1525,6 +1560,45 @@ fn readTokenCap() usize {
         return parsed;
     }
     return FILE_READ_MAX_TOKENS_DEFAULT;
+}
+
+/// Lines a whole-file Read delivers before it asks the model to page.
+///
+/// The Read tool's own advertised description has promised this all along --
+/// "By default, reads up to 2000 lines from the beginning ... Use `offset`
+/// (1-indexed line number) + `limit` (max lines) to page through large files"
+/// (`tools/tool_descriptions.zig` FILE_READ) -- and so does the over-256-KB
+/// refusal, which tells the model to "Read with offset=1, limit=2000 ... and
+/// walk forward". Nothing enforced it: a whole-file read numbered the entire
+/// text and stopped only at the 256 KB byte cap or the 25,000-token budget,
+/// so a 3,000-line / 47 KB source file came back whole. That is a contract
+/// the tool advertises on every request and then breaks, and the cost is paid
+/// twice: once in the oversized result, and again in every later request of
+/// the turn, which carries it in the prompt.
+///
+/// `allow_large` lifts this (see `readRangeOpts`), a WINDOWED read is not
+/// subject to it at all (`offset`/`limit` is the paging the cap points at),
+/// and the cut is always announced in a footer naming the file's real line
+/// count -- a silent cap would just move the wrong belief from "I read the
+/// whole file" to "the file ends at line 2000".
+pub const FILE_READ_MAX_LINES_DEFAULT: usize = 2000;
+
+/// The env name that sets the whole-file Read line page. zcode-only: the
+/// reference documents no operator knob for it, so there is no compat alias
+/// to mirror (unlike the byte and token caps, which have both spellings).
+pub const FILE_READ_MAX_LINES_ENV_NAME = "ZCODE_FILE_READ_MAX_LINES";
+
+/// `FILE_READ_MAX_LINES_DEFAULT` with the operator override applied. Parsed
+/// at call time so an env change takes effect without a restart.
+pub fn readLineCap() usize {
+    const raw = @import("../core/env.zig").getenv(FILE_READ_MAX_LINES_ENV_NAME) orelse
+        return FILE_READ_MAX_LINES_DEFAULT;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return FILE_READ_MAX_LINES_DEFAULT;
+    const parsed = std.fmt.parseInt(usize, trimmed, 10) catch
+        return FILE_READ_MAX_LINES_DEFAULT;
+    if (parsed == 0) return FILE_READ_MAX_LINES_DEFAULT;
+    return parsed;
 }
 
 /// Bytes a whole-file Read delivers before it asks the model to page.
@@ -4488,6 +4562,49 @@ test "bench-r18: a refusal that could not deliver the file records no read" {
     try testing.expectEqualStrings(big, after);
 }
 
+test "bench-r21: the read-before-edit refusal shares the whole-file line page" {
+    // The refusal's snapshot goes through `readRange`, so it is sized by the
+    // SAME caps the Read the model would otherwise have issued -- the line
+    // page included. Otherwise the refusal and that Read would disagree about
+    // what "the whole file" is, and the refusal would be the cheaper way to
+    // get an uncapped file.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "3");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 10);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "unread.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const refused = try edit(testing.allocator, cwd, "unread.txt", "L0001", "FIRST", false);
+    defer testing.allocator.free(refused);
+
+    // Still a refusal that nonetheless delivers and records the read, so the
+    // identical Edit can be re-sent without a separate Read call.
+    try testing.expect(std.mem.startsWith(u8, refused, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "recorded as read") != null);
+    // Capped at the line page, and saying so rather than implying the file
+    // ends at line 3.
+    try testing.expect(std.mem.indexOf(u8, refused, "L0003") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "L0004") == null);
+    try testing.expect(std.mem.indexOf(u8, refused, "PARTIAL view") != null);
+
+    const retried = try edit(testing.allocator, cwd, "unread.txt", "L0001", "FIRST", false);
+    defer testing.allocator.free(retried);
+    try testing.expect(std.mem.indexOf(u8, retried, "edit ok") != null);
+}
+
 /// Create a named pipe at `sub_path` inside `dir_abs`. Returns the absolute
 /// path (caller owns) or null when the host refused to make one.
 fn makeFifoForTesting(allocator: std.mem.Allocator, dir_abs: []const u8, sub_path: []const u8) !?[]u8 {
@@ -5310,16 +5427,24 @@ test "readRange enforces token cap on oversized content" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // Build a file that's well under the byte cap but over the
-    // token cap. Our tokenizer charges ~1 token per word-ish run
-    // plus newlines, so ~30k short words will comfortably exceed
-    // the 25000-token default. We use short words ("a ") so the
-    // byte count stays low.
+    // Build a file that's well under the byte cap but over the token cap.
+    // Our tokenizer charges ~1 token per word-ish run plus newlines.
+    //
+    // bench-r21: the lines are deliberately LONG. This used to be 30,000
+    // lines of "a b c d e", which exceeded the 25,000-token default only by
+    // being long in LINES -- and the whole-file line page (2,000 lines, see
+    // `FILE_READ_MAX_LINES_DEFAULT`) now cuts such a file first, so the read
+    // came back inside the token budget and this test stopped exercising it.
+    // 40 words a line puts the first 2,000 lines alone over the budget, so
+    // the budget is what cuts the read and its footer is the governing one,
+    // which is the thing under test. A file that is merely long in lines is
+    // covered by "bench-r21: a whole-file read stops at the advertised
+    // 2000-line default".
     var body = std_io.StringBuilder.init(testing.allocator);
     defer body.deinit();
     var i: usize = 0;
-    while (i < 30000) : (i += 1) {
-        try body.writer().writeAll("a b c d e\n");
+    while (i < 3000) : (i += 1) {
+        try body.writer().writeAll("a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 a b c d\n");
     }
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "verbose.txt", .data = body.items() });
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
@@ -5336,9 +5461,13 @@ test "readRange enforces token cap on oversized content" {
     // open with a failure marker.
     try testing.expect(std.mem.indexOf(u8, result, "     1\xe2\x86\x92a b c d e") != null);
     try testing.expect(!std.mem.startsWith(u8, result, "error:"));
-    // And it really is a PREFIX: the last line of a 30,000-line file cannot
+    // And it really is a PREFIX: the last line of a 3,000-line file cannot
     // have survived a 25,000-token budget.
-    try testing.expect(std.mem.indexOf(u8, result, " 30000\xe2\x86\x92a b c d e") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "  3000\xe2\x86\x92a b c d e") == null);
+    // Exactly ONE footer. The token budget cut this window, so its footer --
+    // which already names the offset to resume from -- is the only one; a
+    // line-page footer naming a different offset would contradict it.
+    try testing.expect(std.mem.indexOf(u8, result, "PARTIAL view") == null);
 }
 
 test "readRange passes through content well under the token cap" {
@@ -5517,6 +5646,272 @@ test "bench-r15: the Read token budget reads both env spellings" {
     try testing.expectEqual(@as(usize, 4096), readTokenCap());
     try env.setOverride("ZCODE_FILE_READ_MAX_TOKENS", "lots");
     try testing.expectEqual(@as(usize, 4096), readTokenCap());
+}
+
+/// `count` lines of the form `L0001\n`, so a test can name any single line of
+/// a long file by a string that appears nowhere else in the rendered output.
+fn writeNumberedLines(builder: *std_io.StringBuilder, count: usize) !void {
+    var i: usize = 1;
+    while (i <= count) : (i += 1) {
+        try builder.writer().print("L{d:0>4}\n", .{i});
+    }
+}
+
+test "bench-r21: a whole-file read stops at the advertised 2000-line default" {
+    // The Read tool's own description promises "By default, reads up to ~2000
+    // lines from the beginning" and the over-256-KB refusal tells the model to
+    // page with "offset=1, limit=2000". Nothing enforced either: a whole-file
+    // read numbered the entire text and stopped only at the byte cap or the
+    // 25,000-token budget, so a 3,000-line source file arrived whole and then
+    // rode along in every later request of the turn.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 2500);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "long.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Well inside the 256 KB byte cap and the 25,000-token budget, so the
+    // line page is the only thing that can cut this.
+    const result = try readRange(testing.allocator, cwd, "long.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(result);
+
+    try testing.expect(!std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "L0001") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "L2000") != null);
+    // The page ends AT the cap, not past it.
+    try testing.expect(std.mem.indexOf(u8, result, "L2001") == null);
+    try testing.expect(std.mem.indexOf(u8, result, "L2500") == null);
+    // And it says so, with the file's real line count and the offset to
+    // resume from -- a silent cap would only move the wrong belief from "I
+    // read the whole file" to "the file ends at line 2000".
+    try testing.expect(std.mem.indexOf(u8, result, "PARTIAL view") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "2500 lines") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "offset=2001") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "allow_large=true") != null);
+}
+
+test "bench-r21: the page after the line cap is reachable with offset" {
+    // The cap is only honest if the rest is one call away. The footer names
+    // offset=2001; that read must deliver line 2001 onward.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 2500);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "long.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const page2 = try readRange(testing.allocator, cwd, "long.txt", 256 * 1024, 2001, 2000);
+    defer testing.allocator.free(page2);
+    try testing.expect(std.mem.indexOf(u8, page2, "L2001") != null);
+    try testing.expect(std.mem.indexOf(u8, page2, "L2500") != null);
+    try testing.expect(std.mem.indexOf(u8, page2, "L2000") == null);
+}
+
+test "bench-r21: a file exactly at the line cap is delivered whole" {
+    // Boundary: 2000 lines is AT the advertised default, not over it, so it
+    // arrives complete, carries no PARTIAL footer, and is credited as a
+    // complete delivery (the unchanged-file stub may answer the next read).
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, FILE_READ_MAX_LINES_DEFAULT);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "exact.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "exact.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "L0001") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "L2000") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "PARTIAL view") == null);
+
+    const second = try readRange(testing.allocator, cwd, "exact.txt", 256 * 1024, 0, 0);
+    defer testing.allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "unchanged since your earlier Read") != null);
+}
+
+test "bench-r21: a line-truncated whole-file read is not credited as a complete delivery" {
+    // Same rule the token budget already obeys: the unchanged-file stub
+    // stands in for "you have already seen all of this", and a read the line
+    // page cut short has not delivered all of it. Otherwise lines 2001+ would
+    // be unreachable for the rest of the session.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "3");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 10);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ten.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const first = try readRange(testing.allocator, cwd, "ten.txt", 4096, 0, 0);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "L0003") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "L0004") == null);
+    try testing.expect(std.mem.indexOf(u8, first, "PARTIAL view") != null);
+
+    const second = try readRange(testing.allocator, cwd, "ten.txt", 4096, 0, 0);
+    defer testing.allocator.free(second);
+    try testing.expect(std.mem.indexOf(u8, second, "unchanged since your earlier Read") == null);
+    try testing.expect(std.mem.indexOf(u8, second, "L0001") != null);
+}
+
+test "bench-r21: allow_large lifts the whole-file line page" {
+    // "it can instead read the whole file ... in one call by setting
+    // allow_large: true". A parameter that still handed back page one would
+    // mean nothing, so it lifts the line page as well as the byte and token
+    // budgets. read-allow-large-reads-a-file-over-256-kb asserts on the
+    // file's LAST line for exactly this reason.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "3");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 10);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ten.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try readRangeOpts(
+        testing.allocator,
+        cwd,
+        "ten.txt",
+        4096,
+        0,
+        0,
+        .{ .allow_large = true },
+    );
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "L0001") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "L0010") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "PARTIAL view") == null);
+}
+
+test "bench-r21: an explicit offset/limit window is not subject to the line page" {
+    // The cap is the DEFAULT for a whole-file read, and the paging parameters
+    // are what it points the model at -- so a caller that named a window gets
+    // the window it asked for. `limit=0` from an explicit offset means "to
+    // EOF", which is the documented way to take the rest in one call.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "3");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 10);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "ten.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const to_eof = try readRange(testing.allocator, cwd, "ten.txt", 4096, 1, 0);
+    defer testing.allocator.free(to_eof);
+    try testing.expect(std.mem.indexOf(u8, to_eof, "L0001") != null);
+    try testing.expect(std.mem.indexOf(u8, to_eof, "L0010") != null);
+
+    const window = try readRange(testing.allocator, cwd, "ten.txt", 4096, 4, 5);
+    defer testing.allocator.free(window);
+    try testing.expect(std.mem.indexOf(u8, window, "L0004") != null);
+    try testing.expect(std.mem.indexOf(u8, window, "L0008") != null);
+    try testing.expect(std.mem.indexOf(u8, window, "L0003") == null);
+    try testing.expect(std.mem.indexOf(u8, window, "L0009") == null);
+}
+
+test "bench-r21: the over-byte-cap whole-file refusal still wins over the line page" {
+    // Ordering guard: the 256 KB refusal is decided from `statFile` before
+    // any content is rendered, so a file over the byte cap is still an ERROR
+    // with no content rather than a capped page that looks like a success.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    const env = @import("../core/env.zig");
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "3");
+    defer env.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try writeNumberedLines(&body, 200);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = body.items() });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try readRange(testing.allocator, cwd, "big.txt", 512, 0, 0);
+    defer testing.allocator.free(result);
+    try testing.expect(std.mem.startsWith(u8, result, "error:"));
+    try testing.expect(std.mem.indexOf(u8, result, "L0001") == null);
+}
+
+test "bench-r21: the whole-file line page reads its operator override" {
+    const env = @import("../core/env.zig");
+    if (env.getenv(FILE_READ_MAX_LINES_ENV_NAME) != null) return error.SkipZigTest;
+    try testing.expectEqual(FILE_READ_MAX_LINES_DEFAULT, readLineCap());
+
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "500");
+    defer env.clearOverrides();
+    try testing.expectEqual(@as(usize, 500), readLineCap());
+
+    // Junk and zero fall back to the default rather than disabling the page.
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "0");
+    try testing.expectEqual(FILE_READ_MAX_LINES_DEFAULT, readLineCap());
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "plenty");
+    try testing.expectEqual(FILE_READ_MAX_LINES_DEFAULT, readLineCap());
+    try env.setOverride(FILE_READ_MAX_LINES_ENV_NAME, "  ");
+    try testing.expectEqual(FILE_READ_MAX_LINES_DEFAULT, readLineCap());
 }
 
 test "readRange returns an explicit marker for empty files" {

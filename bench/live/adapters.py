@@ -26,6 +26,12 @@ request body is ever written to disk.  The raw JSONL transcript a CLI prints is
 read from a file in the sandbox, reduced to (final answer text, tool-name list,
 turn count, exit code), and deleted with the sandbox.  Only that reduction is
 written under ``bench/live/results/``, which is gitignored.
+
+For the ZCODE leg the reduction also carries prompt-size COUNTS -- per-request
+outbound prompt tokens and the size of zcode's own tool results, integers only
+(see ``runner.measure_prompt_sizes``).  The reference leg is not weighed: its
+request bodies, system prompt and tool descriptions are off-limits whether they
+would be stored or merely measured.
 """
 
 import json
