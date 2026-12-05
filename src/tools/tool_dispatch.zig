@@ -835,7 +835,7 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
-    return file_tool.multiEdit(allocator, req.cwd, path, edits_json);
+    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved);
 }
 
 fn handleGitStatus(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
