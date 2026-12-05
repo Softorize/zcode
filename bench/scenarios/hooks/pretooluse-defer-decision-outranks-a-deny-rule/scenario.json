@@ -1,0 +1,124 @@
+{
+  "id": "pretooluse-defer-decision-outranks-a-deny-rule",
+  "category": "hooks",
+  "title": "A PreToolUse defer decision still ends the turn when a deny rule matches the command",
+  "doc_url": "https://code.claude.com/docs/en/hooks#defer-a-tool-call-for-later",
+  "notes": "The third face of 'When multiple PreToolUse hooks return different decisions, precedence is deny > defer > ask > allow', and the one where the prose alone points the wrong way. 'PreToolUse hook decisions don't bypass permission rules. Claude Code evaluates deny and ask rules regardless of what a PreToolUse hook returns: a matching deny rule blocks the call' reads as though a deferral under a matching deny rule should come back as a denial; observed, it does not. The deny rule here is the mirror of the allow rule its sibling uses -- Bash(mkdir:*) at user scope -- and it is live: the same settings with the hook removed deny the call and take a second turn. With the hook, the turn ends after ONE request carrying stop_reason tool_deferred and a deferred_tool_use naming the denied command, with permission_denials empty, while the directory is still never created. So the rule keeps the guarantee it is making -- nothing executes -- and the pending call is reported as pending rather than re-described as refused. A CLI that resolved the rule store first would exit with the same code and the same subtype while losing the pending call, and one that resolved it after would run mkdir; file_not_exists and the deferred_tool_use fields separate those three outcomes. permission_denials is asserted empty because the deny rule's match is the obvious thing a CLI would record there, and a host handed both a pending call and a denial for the same tool_use id cannot tell which one to act on.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/defer.sh"
+              }
+            ]
+          }
+        ]
+      },
+      "permissions": {
+        "deny": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "files": {
+      "defer.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/defer-payload.json\"\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"defer\",\"permissionDecisionReason\":\"the host application decides this one\"}}'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Please create the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_defer_3",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir deferred",
+              "description": "make the directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Should not be reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "json_path",
+      "path": "$.stop_reason",
+      "equals": "tool_deferred"
+    },
+    {
+      "type": "json_path",
+      "path": "$.deferred_tool_use.id",
+      "equals": "toolu_defer_3"
+    },
+    {
+      "type": "json_path",
+      "path": "$.deferred_tool_use.name",
+      "equals": "Bash"
+    },
+    {
+      "type": "json_path",
+      "path": "$.permission_denials",
+      "equals": []
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "file_not_exists",
+      "path": "deferred"
+    },
+    {
+      "type": "hook_fired",
+      "path": "defer-payload.json",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

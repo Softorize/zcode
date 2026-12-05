@@ -10339,6 +10339,12 @@ pub const AgentRuntime = struct {
             .allocator = self.allocator,
             .wire_call_id = self.active_wire_call_id,
             .round_tool_calls = self.active_round_tool_calls,
+            // Is the turn this call belongs to the one the HOST is waiting on?
+            // Only the root runtime's turn ends the run; a child's ends inside
+            // the parent's and its traces are freed without being merged, so a
+            // whole-turn outcome decided there reaches nobody. Read by
+            // `deferDecisionHonoured` -- see `ToolExecContext.is_root_turn`.
+            .is_root_turn = self.depth == 0,
             .cwd = self.shell_cwd,
             .cfg = self.cfg,
             .policy = self.policy,
@@ -16481,6 +16487,33 @@ test "bench-r21: a deferred turn is a success, and the pending call is findable"
     // trace that merely failed to get approval never ends a turn this way.
     try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(traces[0..1]));
     try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(&.{}));
+}
+
+test "bench-r21: only the root runtime's turn is a root turn to the permission gate" {
+    // The wiring behind `agent_tools.ToolExecContext.is_root_turn`, which
+    // `deferDecisionHonoured` reads. It matters because ending a turn is only
+    // an answer to the host when the turn being ended is the run's own: a
+    // child's `.tool_deferred` ends the child's loop, and `spawnSubagent`
+    // frees the child's traces without merging them, so `firstDeferredTraceIndex`
+    // on the parent never sees it and no `deferred_tool_use` is emitted.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 0;
+    try testing.expect(h.runtime.buildToolExecContext().is_root_turn);
+    // An Agent/Task subagent, a forked skill, a background agent: every child
+    // runtime is spawned with `child.depth = self.depth + 1`.
+    h.runtime.depth = 1;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
+    h.runtime.depth = 3;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
 }
 
 test "bench-r1 headless-contract: findStructuredOutputCall recognizes the tool and its dispatch synonym" {
