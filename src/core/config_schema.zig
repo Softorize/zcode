@@ -352,6 +352,12 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "maxEffortLevel", .shapes = &shape_string },
     .{ .name = "model", .shapes = &shape_string },
     .{ .name = "modelOverrides", .shapes = &shape_object },
+    // "An object mapping a model name to an object with any of these fields":
+    // the per-model saved `effortLevel` and per-model `maxEffortLevel`. Only
+    // the outer shape is checked here, like `modelOverrides` and `env`; a
+    // per-model entry of the wrong type, or a level spelling the cap
+    // vocabulary does not have, is dropped by the bridge's own validation.
+    .{ .name = "modelSettings", .shapes = &shape_object },
     .{ .name = "outputStyle", .shapes = &shape_string },
     .{ .name = "permissions", .shapes = &shape_object },
     .{ .name = "promptCacheTtl", .shapes = &shape_string },

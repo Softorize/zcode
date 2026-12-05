@@ -39,6 +39,12 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 /// user instead of zcode's own execution/planning session-mode toggle.
 pub const default_approval_mode = "default";
 
+/// The `reasoning_effort` a fresh `Config` carries: "auto" means "no persisted
+/// override", so the runtime falls through to the model's own default. Named
+/// because `config_parse.resolveModelSettings` has to recognise the untouched
+/// field to tell whether any layer has set a level at all.
+pub const default_reasoning_effort = "auto";
+
 /// A single settings-sourced environment variable (settings-02). Both
 /// `name` and `value` are owned by `Config`; freed in `Config.deinit`.
 pub const EnvPair = struct {
@@ -51,6 +57,39 @@ pub const EnvPair = struct {
 /// `Config.deinit` frees both halves of each, and `cfg.model_overrides.items`
 /// is handed to a request as-is, with no copy and no second lifetime to track.
 pub const ModelOverrideList = std.array_list.Managed(types.ModelOverride);
+
+/// One model's entry in the settings.json `modelSettings` map: "Save an effort
+/// level for each model you use ... an object mapping a model name to an object
+/// with any of these fields."
+///
+/// The map is kept RAW (per model, as written) rather than resolved at parse
+/// time because it is keyed by model and the active model is not settled until
+/// every layer and flag has merged -- see `config_parse.resolveModelSettings`,
+/// which is the one place it is folded into `reasoning_effort` /
+/// `max_effort_level`. Every string is owned by `Config` and freed in
+/// `Config.deinit`.
+pub const ModelSetting = struct {
+    /// The model name this entry is keyed by, as the settings file spells it.
+    model: []u8,
+    /// That model's saved `effortLevel`, or "" when no scope set one for it.
+    /// A model's own level "takes precedence over the top-level effortLevel in
+    /// the same settings file".
+    effort_level: []u8,
+    /// That model's own `maxEffortLevel`, or "" when no scope set one for it:
+    /// "To cap one model's effort rather than set its level, add a
+    /// maxEffortLevel field to that model's entry." Merged lowest-wins across
+    /// scopes by `config_parse.mergeEffortCapField`, like the top-level cap.
+    max_effort_level: []u8,
+    /// Rank in `settings_sources.sourceOrder()` of the scope that contributed
+    /// `effort_level`. Kept so the resolution pass can tell a per-model level
+    /// from a LOW scope apart from a top-level `effortLevel` in a HIGHER one,
+    /// which still outranks it; within one scope the per-model level wins.
+    effort_level_rank: usize = 0,
+};
+
+/// The settings.json `modelSettings` map, one entry per model named by any
+/// scope. See `ModelSetting`.
+pub const ModelSettingsList = std.array_list.Managed(ModelSetting);
 
 pub const Config = struct {
     default_provider: []u8,
@@ -506,6 +545,26 @@ pub const Config = struct {
     /// default. Default "auto".
     reasoning_effort: []u8,
 
+    /// PROVENANCE for the field above, not a config key: true once a
+    /// zcode-native layer -- any `config.toml` scope, the managed policy file,
+    /// or `/config set` -- has written `reasoning_effort` through
+    /// `config_parse.applyKeyValue`. False while the field holds only its
+    /// built-in default or a value the settings.json bridge put there.
+    ///
+    /// It exists because `config_parse.resolveModelSettings` runs at the very
+    /// end of `load()` (the per-model `modelSettings` map is keyed by model,
+    /// and the model is not settled until every layer has merged) and has to
+    /// know whether one of those later layers claimed this field. Asking the
+    /// VALUE cannot answer that, and the two ways it got the answer wrong were
+    /// both silent: a later layer writing the same canonical spelling the
+    /// bridge had already left looked like silence, and an explicit
+    /// `reasoning_effort = "auto"` is byte-identical to the untouched default.
+    /// So this is tracked at the one door those layers go through instead.
+    ///
+    /// Deliberately NOT set by the settings.json bridge: the bridge is the
+    /// layer the per-model map is allowed to beat.
+    reasoning_effort_native: bool,
+
     /// `maxEffortLevel`: "Cap the effort level a session can use, leaving
     /// lower levels available. Any higher level runs at the cap instead,
     /// including one from `/effort`, the `/model` picker, `--effort`,
@@ -527,6 +586,14 @@ pub const Config = struct {
     /// the effort parameter is written rather than to the session level. See
     /// `core/effort_level.zig`.
     max_effort_level: []u8,
+
+    /// settings.json `modelSettings`: the per-model saved effort level and
+    /// per-model cap, kept raw because the map is keyed by model and the
+    /// active model is not settled until every layer and flag has merged.
+    /// Folded into `reasoning_effort` / `max_effort_level` for the session's
+    /// model by `config_parse.resolveModelSettings` at the end of `load()`.
+    /// Empty by default.
+    model_settings: ModelSettingsList,
 
     // ── wp4-cli-flags: CLI-flag-carrier fields ──────────────────────────
     //
@@ -850,7 +917,8 @@ pub const Config = struct {
             .spinner_tips_enabled = true,
             .spinner_tips_custom = try allocator.dupe(u8, ""),
             .spinner_tips_exclude_default = false,
-            .reasoning_effort = try allocator.dupe(u8, "auto"),
+            .reasoning_effort = try allocator.dupe(u8, default_reasoning_effort),
+            .reasoning_effort_native = false,
             .max_effort_level = try allocator.dupe(u8, ""),
             .permission_mode = try allocator.dupe(u8, ""),
             .allowed_tools = try allocator.dupe(u8, ""),
@@ -877,6 +945,7 @@ pub const Config = struct {
             .subagent_prompt_cache_ttl = try allocator.dupe(u8, ""),
             .session_agent = try allocator.dupe(u8, ""),
             .model_overrides = ModelOverrideList.init(allocator),
+            .model_settings = ModelSettingsList.init(allocator),
         };
     }
 
@@ -951,6 +1020,12 @@ pub const Config = struct {
             allocator.free(entry.provider_model_id);
         }
         self.model_overrides.deinit();
+        for (self.model_settings.items) |entry| {
+            allocator.free(entry.model);
+            allocator.free(entry.effort_level);
+            allocator.free(entry.max_effort_level);
+        }
+        self.model_settings.deinit();
     }
 
     /// Upsert a settings-sourced env var (settings-02). A later config layer
@@ -1003,6 +1078,45 @@ pub const Config = struct {
             .model_id = id_copy,
             .provider_model_id = target_copy,
         });
+    }
+
+    /// Find, or create empty, this model's `modelSettings` entry and return a
+    /// pointer to it, so a settings scope can merge its own fields into the
+    /// entry the scopes below it already started. Merging per model is what
+    /// lets a user-scope map and a project-scope one that name different
+    /// models both apply, the same way `upsertModelOverride` merges that map.
+    ///
+    /// The pointer is invalidated by the next call (the backing list may
+    /// reallocate), so callers write through it before asking for another.
+    pub fn modelSettingEntry(
+        self: *Config,
+        allocator: std.mem.Allocator,
+        model: []const u8,
+    ) !*ModelSetting {
+        for (self.model_settings.items) |*entry| {
+            if (std.mem.eql(u8, entry.model, model)) return entry;
+        }
+        const model_copy = try allocator.dupe(u8, model);
+        errdefer allocator.free(model_copy);
+        const effort_copy = try allocator.dupe(u8, "");
+        errdefer allocator.free(effort_copy);
+        const cap_copy = try allocator.dupe(u8, "");
+        errdefer allocator.free(cap_copy);
+        try self.model_settings.append(.{
+            .model = model_copy,
+            .effort_level = effort_copy,
+            .max_effort_level = cap_copy,
+        });
+        return &self.model_settings.items[self.model_settings.items.len - 1];
+    }
+
+    /// This model's `modelSettings` entry, or null when no scope named it.
+    /// Borrowed; owned by `Config`.
+    pub fn modelSetting(self: *const Config, model: []const u8) ?*const ModelSetting {
+        for (self.model_settings.items) |*entry| {
+            if (std.mem.eql(u8, entry.model, model)) return entry;
+        }
+        return null;
     }
 
     /// Look up a settings-sourced env var value by name. Returns null when
@@ -1389,6 +1503,24 @@ pub const Config = struct {
                         try buf.appendSlice(allocator, entry.model_id);
                         try buf.appendSlice(allocator, " -> ");
                         try buf.appendSlice(allocator, entry.provider_model_id);
+                    }
+                    return try buf.toOwnedSlice(allocator);
+                } else if (ftype == ModelSettingsList) {
+                    // `modelSettings`: render each model's saved level and cap
+                    // as `<model>: level=<l> max=<m>`, or "(empty)" when no
+                    // scope named one, so `/config` shows which per-model
+                    // level and cap are in force rather than a pointer.
+                    const list = @field(self, fname);
+                    if (list.items.len == 0) return try allocator.dupe(u8, "(empty)");
+                    var buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    for (list.items, 0..) |entry, i| {
+                        if (i != 0) try buf.appendSlice(allocator, ", ");
+                        try buf.appendSlice(allocator, entry.model);
+                        try buf.appendSlice(allocator, ": level=");
+                        try buf.appendSlice(allocator, if (entry.effort_level.len == 0) "(unset)" else entry.effort_level);
+                        try buf.appendSlice(allocator, " max=");
+                        try buf.appendSlice(allocator, if (entry.max_effort_level.len == 0) "(unset)" else entry.max_effort_level);
                     }
                     return try buf.toOwnedSlice(allocator);
                 } else {
