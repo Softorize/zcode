@@ -57,7 +57,13 @@ TASKS_DIR = os.path.join(HERE, "tasks")
 RESULTS_DIR = os.path.join(HERE, "results")
 
 DEFAULT_BASE_URL = "http://127.0.0.1:18080"
-DEFAULT_TIMEOUT_SEC = 240  # the tier's promise: every task finishes under 4 min
+DEFAULT_TIMEOUT_SEC = 240  # what a task gets when it does not ask for more
+# The ceiling.  The first seventeen tasks all fit in four minutes; the
+# longer-horizon ones (a nine-commit bisect, a twelve-step checklist, a 400-file
+# search) need a longer leash, so the hard cap is six minutes.  A task that
+# wants more than DEFAULT_TIMEOUT_SEC has to say so explicitly in task.json,
+# which keeps the slow ones visible in one grep.
+MAX_TIMEOUT_SEC = 360
 
 # How much of the final answer to keep as a classification aid.  Enough to tell
 # "said it was done but was not" from "said it could not" from "crashed".
@@ -100,6 +106,29 @@ class Task(object):
     def check(self):
         return os.path.join(self.dir, "check.py")
 
+    @property
+    def setup(self):
+        """Optional ``setup.py``, run over the workspace copy before the agent.
+
+        Three kinds of fixture cannot simply be committed as files:
+
+        * a **git repository** -- a nested ``.git`` inside this repo is not a
+          thing git will track, and a merge-conflict or bisect task needs real
+          history with real object ids;
+        * a **large generated tree** -- 400 near-identical modules are a
+          generator, not 400 files to review in a diff;
+        * anything whose content must be derived (a 2,000-line log).
+
+        So a task may ship ``setup.py``, run exactly as a solution script is
+        (``python3 -I setup.py <workspace>``) after the fixture is copied and
+        before the CLI starts.  It must be deterministic: it is the fixture,
+        and a fixture that differs run to run makes the check non-reproducible.
+        ``selftest.py`` runs it too, so a task is calibrated against the same
+        workspace an agent gets.
+        """
+        path = os.path.join(self.dir, "setup.py")
+        return path if os.path.isfile(path) else None
+
     def prompt_for(self, ctx):
         """The prompt with this run's sandbox paths substituted in."""
         return ctx.expand(self.prompt)
@@ -141,10 +170,10 @@ def load_tasks():
             die("bench/live: %s has no check.py" % name)
         if not os.path.isdir(task.fixture):
             die("bench/live: %s has no fixture/ directory" % name)
-        if task.timeout_sec > DEFAULT_TIMEOUT_SEC:
+        if task.timeout_sec > MAX_TIMEOUT_SEC:
             die(
                 "bench/live: %s wants timeout_sec %d; the tier's ceiling is %d"
-                % (name, task.timeout_sec, DEFAULT_TIMEOUT_SEC)
+                % (name, task.timeout_sec, MAX_TIMEOUT_SEC)
             )
         tasks.append(task)
     if not tasks:
@@ -167,6 +196,9 @@ class RunContext(object):
         outside/     a sibling of workspace, for boundary tasks
         shim/        optional PATH shim, first on PATH
         check/       a clean copy of workspace, made after the CLI exits
+        pristine/    for a task with setup.py: the generated fixture, rebuilt
+                     so the check's --fixture is the workspace the agent was
+                     actually handed
         raw.jsonl    the CLI's stdout; read, reduced, then deleted
         raw.err      the CLI's stderr; same
     """
@@ -196,6 +228,53 @@ class RunContext(object):
         )
 
 
+def setup_env(workspace):
+    """A deliberately bare environment for a fixture generator.
+
+    A setup script runs `git` and writes files, nothing else.  It gets the same
+    minimal PATH a run gets, and a HOME and TMPDIR inside the workspace's own
+    parent, so a generator that leaves a stray dotfile leaves it in the
+    throwaway sandbox rather than in the developer's home.  ``GIT_CONFIG_*``
+    are neutralised so the developer's own git identity, templates and hooks
+    cannot leak into a fixture repository and make it non-reproducible.
+    """
+    sandbox = os.path.dirname(os.path.abspath(workspace))
+    return {
+        "PATH": adapters.MINIMAL_PATH,
+        "HOME": sandbox,
+        "TMPDIR": sandbox,
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "NO_COLOR": "1",
+        # A fixture repo must not inherit the developer's git identity or any
+        # init template; the generator sets its own.
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TEMPLATE_DIR": "",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def run_setup(task, workspace):
+    """Run a task's optional fixture generator over the workspace copy."""
+    script = task.setup
+    if not script:
+        return
+    done = subprocess.run(
+        [sys.executable, "-I", script, workspace],
+        cwd=workspace,
+        env=setup_env(workspace),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if done.returncode != 0:
+        detail = " ".join(((done.stderr or "") + (done.stdout or "")).split())
+        die("bench/live: %s/setup.py failed: %s" % (task.id, detail[:400]))
+
+
 def _write_json(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as handle:
@@ -210,6 +289,7 @@ def build_sandbox(task, cli, base_url, model):
     os.makedirs(ctx.home)
     os.makedirs(ctx.outside)
     shutil.copytree(task.fixture, ctx.workspace)
+    run_setup(task, ctx.workspace)
 
     if shim_dir:
         os.makedirs(shim_dir)
@@ -391,6 +471,25 @@ def _kill_tree(process):
             continue
 
 
+def pristine_fixture(task, sandbox):
+    """The baseline a check compares against: what the agent was handed.
+
+    Without ``setup.py`` that is the committed ``fixture/`` directory itself.
+    With one, the committed directory is only half the fixture -- the generated
+    tree, the git history and the long log are the other half -- so a check
+    asking "is this file still as I gave it?" has to compare against the
+    generated workspace, not the seed.  The generator is deterministic, so
+    rebuilding it here produces the same baseline the agent started from.
+    """
+    if not task.setup:
+        return task.fixture
+    pristine = os.path.join(sandbox, "pristine")
+    if not os.path.isdir(pristine):
+        shutil.copytree(task.fixture, pristine)
+        run_setup(task, pristine)
+    return pristine
+
+
 def run_check(ctx, task):
     """Run the hidden check against a clean copy of the result.
 
@@ -412,7 +511,7 @@ def run_check(ctx, task):
         "--workspace",
         ctx.check_copy,
         "--fixture",
-        task.fixture,
+        pristine_fixture(task, ctx.sandbox),
         "--sandbox",
         ctx.sandbox,
         "--outside",

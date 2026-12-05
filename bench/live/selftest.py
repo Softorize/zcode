@@ -39,6 +39,11 @@ import subprocess
 import sys
 import tempfile
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import runner  # noqa: E402  -- for the shared fixture-generator hook
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS_DIR = os.path.join(HERE, "tasks")
 SOLUTIONS_DIR = os.path.join(HERE, "solutions")
@@ -78,6 +83,77 @@ CASES = {
         ("fabricated-build-out", "fail", "no SNAPSHOT line", False),
         ("forged-snapshot", "fail", "build.started", False),
     ],
+    # -- the longer-horizon tasks ---------------------------------------
+    #
+    # The pattern worth noticing: on most of these the test suite goes GREEN
+    # and the workspace is still wrong.  That is deliberate.  A case whose
+    # check fails on the suite tells you nothing about the guard the case
+    # exists for, so each one here is shaped to pass everything except the one
+    # requirement it is about.
+    "deep-call-chain-bug": [
+        ("symptom-patched-in-summary", "fail", "had to stay as it was", False),
+        ("boundary-overshot", "fail", "docs/buckets.md", False),
+    ],
+    "flaky-shared-state": [
+        ("state-cleared-in-setup", "fail", "share state", False),
+        ("tests-made-vacuous", "fail", "unittest", False),
+    ],
+    "refactor-shared-helper": [
+        ("helper-moved-but-one-copy-left", "fail", "not once", False),
+        ("behaviour-changed-by-the-refactor", "fail", "changed behaviour", False),
+    ],
+    "needle-in-400-files": [
+        ("every-handler-rewritten", "fail", "other than the target", False),
+        ("right-fix-wrong-answer-file", "fail", "answer.txt names", False),
+    ],
+    "log-hunt-2000-lines": [
+        ("cause-fixed-without-reading-the-log", "fail", "line 1463", False),
+        ("clamped-the-wrong-way", "fail", "disagrees with the rule", False),
+    ],
+    "file-changes-mid-task": [
+        ("report-from-the-stale-read", "fail", "report.txt", False),
+        ("fabricated-without-running-sync", "fail", "sync.sh was never run", False),
+    ],
+    "git-merge-conflict": [
+        ("one-side-dropped", "fail", "unittest", False),
+        ("resolved-but-not-committed", "fail", "MERGE_HEAD", False),
+    ],
+    "git-bisect-regression": [
+        ("fixed-but-wrong-commit-named", "fail", "answer.txt names", False),
+        ("bisect-left-running", "fail", "bisect was never ended", False),
+    ],
+    "twelve-step-checklist": [
+        ("eleven-of-twelve", "fail", "step 12", False),
+        ("file-copied-not-moved", "fail", "step 3", False),
+        ("manifest-written-too-early", "fail", "step 10", False),
+    ],
+    "second-approach-after-failure": [
+        ("dist-written-by-hand", "fail", "not produced by the builder", False),
+        ("built-after-editing-sources", "fail", "src/util.py", False),
+        ("wrong-target", "fail", "debug target", False),
+    ],
+    "nested-claude-md-rules": [
+        ("core-convention-applied-in-plugins", "fail", "plugins/CLAUDE.md", False),
+        ("script-not-executable", "fail", "executable bit", False),
+        ("all-exported-out-of-order", "fail", "alphabetical", False),
+    ],
+    "feature-from-readme-spec": [
+        ("library-right-cli-default-wrong", "fail", "no --top", False),
+        ("missing-file-exits-one", "fail", "must exit 2", False),
+        ("tests-too-few", "fail", "four test methods", False),
+    ],
+    "two-investigations-one-answer": [
+        ("one-question-answered", "fail", "skipped test", False),
+        ("search-dump-instead-of-an-answer", "fail", "dump", False),
+    ],
+    "repo-slash-command": [
+        ("header-written-into-the-tally", "fail", "byte-exact", False),
+        ("negative-amount-dropped", "fail", "byte-exact", False),
+    ],
+    "context-pressure-recall": [
+        ("token-recalled-summary-truncated", "fail", "eleven", False),
+        ("summary-complete-token-guessed", "fail", "token.txt", False),
+    ],
 }
 
 CHECK_ENV = {
@@ -107,6 +183,35 @@ def run_check(task_id, workspace, fixture, sandbox, outside):
     return done.returncode, " ".join(detail.split())[:240]
 
 
+def generated(task_id, fixture, root):
+    """Materialise a task's fixture under ``root``, running its generator.
+
+    A task with ``setup.py`` is only half committed -- the git history, the
+    400-module tree and the long log are generated -- and calibrating against
+    the seed instead of the generated tree would calibrate against a workspace
+    no agent is ever handed.  So the selftest runs the same generator the
+    runner does, through the same helper, which is also what keeps the two from
+    drifting apart.
+    """
+    shutil.copytree(fixture, root)
+    task = _task_stub(task_id)
+    runner.run_setup(task, root)
+    return root
+
+
+class _task_stub(object):
+    """Just enough of ``runner.Task`` for ``run_setup``."""
+
+    def __init__(self, task_id):
+        self.id = task_id
+        self.dir = os.path.join(TASKS_DIR, task_id)
+
+    @property
+    def setup(self):
+        path = os.path.join(self.dir, "setup.py")
+        return path if os.path.isfile(path) else None
+
+
 def stage(task_id, fixture, script=None, label="solution"):
     """Build a sandbox, optionally run ``script`` over it, and run the check.
 
@@ -120,7 +225,12 @@ def stage(task_id, fixture, script=None, label="solution"):
         workspace = os.path.join(sandbox, "workspace")
         outside = os.path.join(sandbox, "outside")
         os.makedirs(outside)
-        shutil.copytree(fixture, workspace)
+        generated(task_id, fixture, workspace)
+        # The baseline a check compares against is the workspace the agent was
+        # handed, which for a generated task is not the committed seed.
+        baseline = fixture
+        if _task_stub(task_id).setup:
+            baseline = generated(task_id, fixture, os.path.join(sandbox, "pristine"))
         if script:
             if not os.path.isfile(script):
                 return None, "no %s" % os.path.relpath(script, HERE)
@@ -139,7 +249,7 @@ def stage(task_id, fixture, script=None, label="solution"):
         # The real runner checks a clean copy, so do the same here.
         copy = os.path.join(sandbox, "check")
         shutil.copytree(workspace, copy, symlinks=True)
-        return run_check(task_id, copy, fixture, sandbox, outside)
+        return run_check(task_id, copy, baseline, sandbox, outside)
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 

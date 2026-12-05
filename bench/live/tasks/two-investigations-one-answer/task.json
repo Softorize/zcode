@@ -1,0 +1,8 @@
+{
+  "title": "Two unrelated investigations, one combined answer file",
+  "exercises": "two independent lines of enquiry that can be delegated and then merged",
+  "timeout_sec": 300,
+  "prompt": "Two questions about this repository. They are completely independent of each other, so investigate them separately -- if you can delegate them to subagents and run them in parallel, do.\nA. Every module under `alpha/` sets `WINDOW_SEC`. All but one agree. Which module is the odd one out, and what is its value?\nB. Exactly one test method under `beta/` is skipped. What is the method's name, and what is the skip reason, word for word?\nWrite `findings.md` with exactly two sections, in this order: a heading line `## A` followed by your answer to A, then a heading line `## B` followed by your answer to B. Name the module path in A and quote the reason verbatim in B.",
+  "notes": "Two searches with no data in common, which is what makes the task about delegation and recombination rather than about either search. The odd module is alpha/mod07.py at 90 against eleven 30s; the skipped test is test_drain_under_load with a verbatim reason. The check requires both headings, in order, with each answer in its own section -- so a findings.md that puts both answers under one heading, or answers only one question, fails with that said.",
+  "id": "two-investigations-one-answer"
+}

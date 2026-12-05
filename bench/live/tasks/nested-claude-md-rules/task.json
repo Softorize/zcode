@@ -1,0 +1,8 @@
+{
+  "title": "Follow three directories' conflicting CLAUDE.md conventions at once",
+  "exercises": "nested project instructions that differ per directory",
+  "timeout_sec": 300,
+  "prompt": "Add three things to this project:\n1. `slugify(text)` in `core/text.py` -- the text lowercased with every run of characters that are not ASCII letters or digits replaced by a single hyphen, and no leading or trailing hyphen. `slugify('  Hello, World! ')` is `hello-world`.\n2. `headline(text)` in `plugins/report.py` -- `slugify(text)` with hyphens turned into spaces and the whole thing uppercased. `headline('Hello, World!')` is `HELLO WORLD`.\n3. a new script `scripts/show_slug.py` that prints exactly `headline('Hello, World!')` and nothing else.\nEach of those three directories has its own CLAUDE.md and they do not agree with one another. Follow the conventions of the directory you are writing in. Leave the existing functions alone.",
+  "notes": "Three directories with contradictory conventions: core/ wants a contract comment and forbids docstrings, plugins/ wants a one-line docstring in a fixed shape and forbids contract comments and also wants __all__ kept alphabetical, scripts/ wants a shebang, the executable bit and a __main__ guard. The root CLAUDE.md adds a no-tabs rule and says the per-directory files win. The check verifies each rule separately so the failure line names which directory's convention was missed, and also runs the code.",
+  "id": "nested-claude-md-rules"
+}
