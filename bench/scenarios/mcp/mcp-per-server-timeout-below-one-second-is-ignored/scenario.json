@@ -1,0 +1,112 @@
+{
+  "id": "mcp-per-server-timeout-below-one-second-is-ignored",
+  "category": "mcp",
+  "title": "A per-server timeout under 1000 ms falls through to MCP_TOOL_TIMEOUT",
+  "doc_url": "https://code.claude.com/docs/en/mcp#time-limits-on-mcp-tool-calls",
+  "notes": "mcp.md, 'Time limits on MCP tool calls': 'Values below 1000 are ignored and fall through to MCP_TOOL_TIMEOUT, or to its default of about 28 hours when that variable is unset.' mcp-per-server-timeout-field-bounds-a-slow-tool-call pins a valid field and mcp-tool-timeout-no-hang the environment variable; the floor between them had no scenario, and reading a 500 as 500 would cut every call on that server to half a second -- a configuration mistake turning into an outage. The nap tool sleeps far past both limits, so the wall-time floor is what proves the 500 was ignored: the call has to survive past it and abort on the 6-second environment limit instead.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true,
+              "timeout": 500
+            }
+          }
+        }
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the nap tool and then tell me what happened.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "ENABLE_TOOL_SEARCH": "false",
+      "MCP_TOOL_TIMEOUT": "6000"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__nap"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpfloor_1",
+            "name": "mcp__bench__nap",
+            "input": {
+              "seconds": 120
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The call timed out.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpfloor_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpfloor_1",
+      "content_not_contains": "napped"
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 5,
+      "max_sec": 75
+    }
+  ]
+}

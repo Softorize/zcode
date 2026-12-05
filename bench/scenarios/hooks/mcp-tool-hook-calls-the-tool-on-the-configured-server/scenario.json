@@ -1,0 +1,116 @@
+{
+  "id": "mcp-tool-hook-calls-the-tool-on-the-configured-server",
+  "category": "hooks",
+  "title": "An mcp_tool hook calls that tool on the named MCP server with substituted input",
+  "doc_url": "https://code.claude.com/docs/en/hooks#mcp-tool-hook-fields",
+  "notes": "Docs, hook handler types: 'MCP tool hooks (type: \"mcp_tool\"): call a tool on a configured MCP server', with the fields table naming 'server', 'tool' and 'input' whose 'String values support ${path} substitution from the hook's JSON input, such as \"${tool_input.file_path}\"'. The fixture server's write_probe tool writes the note it is given to the path it is given, so the call is visible on disk and the substituted value is visible in the file -- no assertion reads any text the reference authored.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "PostToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "mcp_tool",
+                "server": "bench",
+                "tool": "write_probe",
+                "input": {
+                  "path": "{WORKDIR}/mcp-hook.txt",
+                  "note": "${tool_input.file_path}"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create note.txt.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcphook_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/note.txt",
+              "content": "ok\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "note.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "mcp-hook.txt",
+      "contains": "note.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

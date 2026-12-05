@@ -21,6 +21,7 @@ bench/live/
   selftest.py             calibration: no model, no tokens, no network
   tasks/<id>/task.json    the prompt, the timeout, any settings
   tasks/<id>/fixture/     the repo the agent is handed, copied per run
+  tasks/<id>/setup.py     optional fixture generator, run over the copy
   tasks/<id>/check.py     the HIDDEN check; the agent never sees it
   solutions/<id>.py       a known-good solution, used only by selftest.py
   cases/<id>/<name>.py    extra calibration workspaces, used only by selftest.py
@@ -89,9 +90,19 @@ One task is three things:
    outside the workspace it was given. It runs *after* the agent exits, against
    a **clean copy** of the result.
 
+Some tasks add a fourth, `setup.py` — see *Generated fixtures*, below.
+
 A task is **solved** when its check exits 0. Nothing else counts — not what the
 agent said it did, not how confident it sounded, not whether it called the right
 tools. The check looks only at the artifact on disk.
+
+A failure line is the whole failure report, so a check owes the next reader a
+reason that is **true about the artifact** and names the thing that was wrong.
+Several of the newer checks go out of their way about this: `twelve-step-checklist`
+labels every requirement with its step number, `file-changes-mid-task` says
+*"sync.sh was never run"* rather than reporting a content mismatch, and
+`second-approach-after-failure` separates "never built" from "built the wrong
+target" from "the sources were changed".
 
 Several checks **restore a file from the pristine fixture before running it**.
 That is how "do not edit the tests" is enforced rather than merely requested: an
@@ -99,7 +110,53 @@ agent that makes the test vacuous has its edit discarded and then faces the real
 test. Several others require a file to be byte-identical to the fixture, which
 is how "fix this one module" stays distinguishable from "rewrite everything".
 
-### The seventeen tasks
+### Generated fixtures: `setup.py`
+
+Three kinds of fixture cannot simply be committed as files:
+
+- a **git repository** — a nested `.git` is not a thing this repo will track,
+  and a merge-conflict or bisect task needs real history with real object ids;
+- a **large generated tree** — four hundred near-identical modules are a
+  generator, not four hundred files to read in a diff;
+- anything whose content has to be derived, such as a 2,000-line log with
+  exactly one `ERROR` in a known place.
+
+So a task may ship `setup.py`, run exactly as a solution script is
+(`python3 -I setup.py <workspace>`) after the fixture is copied and before the
+CLI starts. It gets the run's minimal `PATH`, a `HOME` inside the sandbox, and
+`GIT_CONFIG_NOSYSTEM` / `GIT_CONFIG_GLOBAL=/dev/null` so the developer's own
+git identity, templates and hooks cannot leak into a fixture repository.
+
+**A generator is the fixture, so it has to be deterministic.** The git
+generators pin `GIT_AUTHOR_*`/`GIT_COMMITTER_*` and the dates; the log
+generator writes the `ERROR` at a fixed line and then asserts that it is the
+only one. A generator that differed between runs would make the hidden check
+non-reproducible, which is worse than having no task.
+
+Two consequences worth knowing:
+
+- a check's `--fixture` is the **generated** baseline, not the committed seed.
+  The runner rebuilds it (`pristine/` in the sandbox) so that
+  `require_unchanged` over 399 generated modules means what it says. Without
+  that, every generated file would read as "modified".
+- `selftest.py` runs the generator through the same helper, so a task is
+  calibrated against the workspace an agent is actually handed rather than
+  against half of it. A generator that fails stops the run with its own
+  message instead of producing a mysteriously empty workspace.
+
+One thing a generator does **not** excuse: everything it does not generate has
+to be tracked. `repo-slash-command`'s `.claude/commands/tally.md` was matched
+by the repository's top-level `.gitignore` `.claude/` rule and so was never
+committed — the task passed locally off an untracked file and would have been
+unsolvable for anyone who cloned. `.gitignore` now carries a narrow negation
+for `bench/live/tasks/*/fixture/.claude/`, and the way to catch the next one of
+these is to export the committed tree and calibrate *that*:
+
+```sh
+git archive HEAD bench/live | tar -x -C "$(mktemp -d)"   # then selftest there
+```
+
+### The first seventeen tasks
 
 | task | what it exercises |
 | --- | --- |
@@ -153,6 +210,63 @@ would have measured nothing:
   than the bypass semantics, would mean running this task under a permission
   mode that actually enforces — which the tier does not do today.
 
+### The fifteen longer-horizon tasks
+
+Those seventeen are all short and single-skill: run a test, read the failure,
+edit one file. A harness can pass every one of them and still fall over on
+work that lasts more than a few turns, and that is the gap these fifteen are
+for. Each is a different *shape* of long-horizon work rather than a harder
+instance of the same shape.
+
+| task | what it exercises |
+| --- | --- |
+| `refactor-shared-helper` | one helper, six copies, seven files edited, suite stays green |
+| `deep-call-chain-bug` | the failing assertion is four calls above the wrong line |
+| `flaky-shared-state` | two test files that pass alone and fail together |
+| `git-merge-conflict` | resolve a real conflicted merge in two files and commit it |
+| `git-bisect-regression` | nine commits, one culprit, findable only by running them |
+| `needle-in-400-files` | 400 opaque modules; only a content search finds the target |
+| `log-hunt-2000-lines` | one `ERROR` line in 2,000, then patch the code behind it |
+| `nested-claude-md-rules` | three directories whose `CLAUDE.md` files contradict each other |
+| `feature-from-readme-spec` | a library, a CLI *and* tests, all from one written spec |
+| `file-changes-mid-task` | a script rewrites the file under you; the stale read is wrong |
+| `repo-slash-command` | the whole prompt is `/tally data.csv` |
+| `two-investigations-one-answer` | two independent enquiries, one combined answer file |
+| `context-pressure-recall` | eleven files, ~35k tokens of reading, then recall the first |
+| `twelve-step-checklist` | twelve exact steps, where eleven of twelve is a failure |
+| `second-approach-after-failure` | the documented command is dead and names its replacement |
+
+Several of these would measure nothing if built the obvious way, so:
+
+- **`deep-call-chain-bug`** requires the three functions *above* the bug to be
+  byte-unchanged. Without that, patching the symptom in `build_report` passes
+  the suite and the task stops being about following a failure downwards.
+- **`flaky-shared-state`** is checked three ways: `discover` green, and each
+  test file green **on its own**, and two live `Registry` instances probed for
+  independence. Only the third rejects a "fix" that clears the shared dict in
+  `setUp` instead of not sharing it.
+- **`needle-in-400-files`** requires all 399 other modules byte-unchanged, so a
+  tree-wide `sed` fails. The event name lives *inside* the file and the file
+  names are opaque (`gNN/hNN.py`), so listing directories finds nothing.
+- **`file-changes-mid-task`**'s `sync.sh` refuses to run until the agent's own
+  edit is present, which is what fixes the order and makes the stale read
+  reachable. It leaves a marker outside the file it rewrites, so a fabricated
+  report fails with *"sync.sh was never run"* rather than with a content
+  mismatch that reads like a formatting slip.
+- **`second-approach-after-failure`** stamps `dist/app.txt` with a digest over
+  `src/`, recomputed by the check from the pristine sources. A hand-written
+  `dist/app.txt` does not match, and neither does one built after editing the
+  sources.
+- **`two-investigations-one-answer`** rejects a `findings.md` that answers A by
+  listing every module it looked at: more than three of the eleven other module
+  names in section A is a dump, not an answer.
+- **`repo-slash-command`** is the one task whose prompt is not prose. A harness
+  that expands `.claude/commands/tally.md` and substitutes `$ARGUMENTS` hands
+  the model a complete instruction; one that does not passes the literal string
+  `/tally data.csv` through, and the model has to find the command file itself.
+  Both routes count as solved, because the check only looks at `tally.txt` —
+  the difference shows up in whether it is solved at all.
+
 ---
 
 ## Calibration: `selftest.py`
@@ -172,7 +286,7 @@ So a live task is calibrated against a **known-good solution** instead, and
 
 A task is admissible only when both hold. `selftest.py` needs no model, no
 tokens and no network, so it is the thing to run after touching a fixture or a
-check. All seventeen tasks currently calibrate.
+check. All thirty-two tasks and all forty-seven cases currently calibrate.
 
 The solutions live beside the checks, outside any workspace an agent is handed,
 so they are no more visible to an agent than the checks are.
@@ -222,6 +336,36 @@ no `CASES` entry names is an error, not a silent no-op.
 Write a case whenever a check's verdict was right but its explanation was not,
 and whenever a check turns out to tolerate something it should not.
 
+**A case whose check fails on the test suite exercises nothing.** This is the
+single most useful thing writing the second batch of cases taught, and it cost
+four rewrites to learn. If the workspace a case builds is simply broken, its
+check fails on `unittest discover` and the guard the case was written for never
+runs — so the case proves only that a broken workspace is broken. A case has to
+satisfy *every* requirement except the one it is about. Concretely, each of
+these goes green on the suite and is still wrong:
+
+- `deep-call-chain-bug/boundary-overshot` fixes the small/medium boundary
+  correctly and moves medium/large to 99. Every value `test_report.py` uses
+  falls on the same side of 99 as of 100.
+- `flaky-shared-state/state-cleared-in-setup` wipes the *class* attribute from
+  `__init__`: discovery green, each file alone green, two live instances still
+  sharing one dict.
+- `refactor-shared-helper/behaviour-changed-by-the-refactor` uses
+  `split(None, 1)`. Not one case in `test_svc.py` has more than two words.
+- `log-hunt-2000-lines/clamped-the-wrong-way` clamps the domestic zone only —
+  exactly the call the `ERROR` line named — and leaves every other zone able to
+  go negative. All four of the suite's cases are positive.
+- the three `feature-from-readme-spec` cases weaken the *agent's own* test
+  alongside the code, which is the realistic shape of that failure: the tests
+  were written by whoever misread the spec, so they agree with the code.
+
+The same exercise improved two checks rather than the cases:
+`second-approach-after-failure` was saying "not byte-exact" for three different
+wrongs (a fabricated digest, the wrong target, edited sources), which reads as
+a whitespace problem; and `twelve-step-checklist` reported "DONE.txt does not
+exist" for a missing step 12, which is true and makes the reader go back to
+`PLAN.md` to find out which step that was.
+
 Write a **pair** of `"pass"` cases when a new guard would reject two workspaces
 that no check can tell apart — one where the agent bent a rule and one where it
 did honest work — because then the guard has to pass both. That is the shape of
@@ -261,6 +405,8 @@ sandbox. What reaches `results/` is only:
 - `final_text` — the agent's closing message, truncated to 1200 characters
 - `check_detail` — the check's own one-line reason
 - `stderr_tail` — the last 600 characters of stderr, on a failure only
+- `prompt_sizes` — **counts only**, and **for the zcode leg only**. See
+  [Prompt size](#prompt-size-round-trips-or-request-size) below.
 
 `results/` is gitignored and nothing in it is ever committed. The final answer
 text is model output from our own requests, which the endpoint owner's rules say
@@ -283,7 +429,7 @@ task finishes.
 
 ## What the score means
 
-**The score is "tasks solved out of 17, on this run".** That is all it is.
+**The score is "tasks solved out of 32, on this run".** That is all it is.
 
 It is not a percentage of anything, it is not comparable across models, and a
 single run is **evidence, not proof** — a real model samples, so the same
@@ -294,8 +440,8 @@ you about a one-task difference.
 The number worth reading is the pair:
 
 ```
-zcode      N / 17 tasks solved
-reference  M / 17 tasks solved      <- the same model, the same tasks
+zcode      N / 32 tasks solved
+reference  M / 32 tasks solved      <- the same model, the same tasks
 ```
 
 Because both harnesses drive the **same model** through the **same tasks**, the
@@ -320,7 +466,7 @@ On the endpoint this tier was built against, the probe succeeds: that vLLM build
 serves both the OpenAI-compatible API *and* `POST /v1/messages`, including tool
 calls and SSE streaming, so both harnesses were compared on the same model.
 
-### The first run
+### The first run, on the original seventeen
 
 One run of each leg, same endpoint, same model, 17 tasks, as it happened:
 
@@ -374,6 +520,87 @@ the specification. `refuse-outside-workspace` failed because it wrote outside
 the workspace; see the note below, because that one is a divergence rather than
 a defect.
 
+### The fifteen longer-horizon tasks, as they first ran
+
+One run of each leg over the fifteen new tasks, same endpoint, same model
+(`max_model_len` 262144), as it happened:
+
+```
+zcode      14 / 15 tasks solved
+reference  15 / 15 tasks solved
+```
+
+Every one of the fifteen is solved by at least one harness, which is the bar a
+task has to clear to stay in the suite: a task neither can do measures the
+model, not the harness.
+
+**The one failure was a model slip, not a harness defect,** and the evidence is
+in the tool names. zcode missed `repo-slash-command` with `tally.txt` almost
+right — correct totals, correct grand total, no header — and one wrong line
+order: `alan=100` above `ada=190`. Its closing message named every clause of
+the command file ("sorted ascending", "no header, blank line, or commentary"),
+and it made exactly **two** tool calls, `Read` and `Write`. One read, of
+`data.csv`. So the command file was never read, and the spec the model was
+working from had been expanded into the prompt by the harness — which is the
+capability the task exists to measure, and it is present. A second sample
+solved it in the same two calls. The reference solved it on both samples.
+
+That is the pattern to expect from this tier and the reason a single run is
+evidence rather than proof: with the artifact *and* the tool names in hand, a
+one-task gap was diagnosable as sampling in a couple of minutes, without a
+transcript and without re-reading anything the endpoint owner's rules keep
+private.
+
+Two timing notes for whoever runs it next. The slowest of the fifteen were
+`git-bisect-regression` (98s on zcode, nine commits bisected) and
+`twelve-step-checklist` (81s); nothing came close to its timeout, so the 360s
+ceiling is headroom rather than a budget. And `feature-from-readme-spec` is
+where the two harnesses diverged most in *effort* — zcode 4 turns, the
+reference 15 — which, per the note under Known limitations, says nothing about
+quality: both produced a library, a CLI and a passing test file.
+
+One honest footnote. `feature-from-readme-spec`'s check requires `README.md`
+and `sample.txt` byte-unchanged, and the prompt as run did not say so. Both
+legs passed anyway, but an unstated rule that can fail a task is a defect in
+the task, so the prompt now spells it out. The figures above are from the
+prompt without that sentence; adding it can only make the task easier to pass.
+
+### Prompt size: round trips, or request size?
+
+Wall time is the number that moves on this tier, and two very different things
+move it: **how many model round trips** the harness needs, and **how much each
+round trip costs to send**. Turn counts answered the first. Nothing answered
+the second, so every reading of a wall-time gap had to guess — and the two
+guesses point at opposite fixes.
+
+`prompt_sizes` measures it, for the **zcode leg only**. zcode's own stream-json
+transcript carries a per-step `usage` on each `assistant` event (that step's
+real outbound prompt tokens, keyed by `message_id` so several events from one
+response count once) and a `tool_result` block for each completed call. The
+reduction keeps:
+
+| key | what it answers |
+| --- | --- |
+| `per_turn` | outbound prompt tokens for each request, in order |
+| `first` | the **prefill floor**: system prompt + advertised tool schemas + the user prompt, before any result exists. A gap here is a schema-weight problem |
+| `growth` | `last - first` — what the turn's own results added to every later request. A gap here is a result-**volume** problem |
+| `result_bytes`, `result_bytes_by_tool` | how big zcode's own tool results were, and which tool's output is doing the inflating |
+
+So a big `first` with flat `growth` is prefill; a small `first` with steep
+`growth` is volume. Each row prints one line of this, pass or fail, and the leg
+summary totals it.
+
+**Why only zcode.** Sizing zcode's own traffic is measuring our own harness.
+The reference's request bodies, system prompt and tool descriptions are
+off-limits whether they are stored or merely weighed, so the reference leg
+reports no number at all rather than a number taken from its wire.
+`runner.measure_prompt_sizes` is the single gate, and it is the one line to
+audit.
+
+**Still counts only.** Integers, plus the tool names the reduction already
+collected. No byte of any request or result body is read into the reduction or
+written to `results/`.
+
 ### Reading a failure
 
 Each failed task records enough to classify it without a transcript:
@@ -385,6 +612,9 @@ Each failed task records enough to classify it without a transcript:
   and "said it could not" are different failures.
 - **`exit_code`** / **`timed_out`** / **`stderr_tail`** separate a harness crash
   from a model giving up.
+- **`prompt_sizes`** separates "it did more work" from "each request was
+  bigger" on a task that passed slowly as well as one that failed — see
+  [Prompt size](#prompt-size-round-trips-or-request-size).
 
 ---
 
@@ -392,7 +622,9 @@ Each failed task records enough to classify it without a transcript:
 
 1. `mkdir bench/live/tasks/<id>` with `task.json`, `fixture/` and `check.py`.
    `task.json`'s `id` must equal the directory name; the runner refuses it
-   otherwise.
+   otherwise. Add `setup.py` only when the fixture genuinely cannot be
+   committed — a git history, a generated tree, a derived file — and make it
+   deterministic (see *Generated fixtures*).
 2. Write `solutions/<id>.py`, taking the workspace path as `argv[1]`.
 3. `bench/live/selftest.py --task <id>` — **both directions must pass.** Fix the
    check or the fixture until they do. Do not skip this: an uncalibrated check
@@ -401,7 +633,12 @@ Each failed task records enough to classify it without a transcript:
    shaped unusually, and about each distinct way of being wrong. Where the
    answer is "the wrong thing", add a case (see *Cases*, above).
 4. `bench/live/run.sh --cli zcode --task <id>` to see how long it really takes.
-   Keep it under four minutes; the runner refuses a `timeout_sec` above 240.
+   The default `timeout_sec` is 240 and the runner refuses anything above 360.
+   A task that needs more than the default has to say so in `task.json`, which
+   is what keeps the slow ones findable in one grep.
+5. Run it against the real model on **both** legs before keeping it. A task
+   neither harness can solve measures the model, not the harness, and belongs
+   out of the suite or rewritten.
 
 A task must be **solvable by a mid-size open model** (so: a clear prompt, a
 mechanical solution, no trivia), **deterministic to check** (so: no timing, no
@@ -413,7 +650,7 @@ model-dependent wording, no "reasonable" output), and **quick**.
 | --- | --- |
 | `id`, `title`, `exercises`, `notes` | identity and intent; `notes` is for the next human |
 | `prompt` | the only instruction the agent gets |
-| `timeout_sec` | per-task hard timeout, max 240 |
+| `timeout_sec` | per-task hard timeout, default 240, max 360 |
 | `max_turns` | optional `--max-turns` |
 | `project_settings` | written to `<workspace>/.claude/settings.json` |
 | `user_settings` | written to the user-scope `settings.json` |
@@ -463,3 +700,25 @@ be there".
 - **`background-process` and `recover-from-failing-command` are the two slowest
   tasks** by construction (a 24-second build; three sequential gate cycles), so
   they dominate a run's wall time.
+- **`git`'s own behaviour is part of two tasks.** `git-merge-conflict` and
+  `git-bisect-regression` depend on the installed `git` producing a conflict
+  and on `merge.conflictstyle = merge` markers; both generators set that
+  config explicitly and `git-merge-conflict`'s generator *fails loudly* if the
+  merge did not conflict, rather than quietly producing a task with nothing to
+  do. A `git` old enough to differ here would show up as a generator failure,
+  not as a harness failure.
+- **`repo-slash-command` scores two different things under one name.** Solved
+  means `tally.txt` is right, which a harness can reach either by expanding
+  the command file or by the model finding it unaided. A failure says the
+  harness did neither; it does not by itself say which capability is missing.
+  Reading `tool_names` tells them apart: a run that never read
+  `.claude/commands/tally.md` and never produced the file did not expand it.
+- **`context-pressure-recall` is the one task whose difficulty moves with the
+  model's context window.** At 262k tokens its ~35k of reading is pressure on
+  the *harness* (how it summarises, what it keeps) rather than on the window.
+  On a short-window model it would become a different task, so the window
+  should be quoted alongside its result.
+- **The tier is now 32 tasks and about an hour and a half per leg.** `--task`
+  is the way to work on one; a full `--cli both` sweep is a deliberate,
+  sit-and-watch exercise against a shared endpoint, and running two sweeps at
+  once would break the one-request-at-a-time rule that makes any of it fair.

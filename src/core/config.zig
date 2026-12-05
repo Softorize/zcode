@@ -14,10 +14,44 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 
 /// zcode's built-in `approval_mode`, used by `Config.init` and named here so
 /// a caller can ask "is this still the built-in default?" without hard-coding
-/// the spelling. `config_parse.applyHeadlessManualDefault` is that caller: a
-/// `--print` run must fail closed, and the ONLY value it is allowed to
-/// replace is this one.
-pub const default_approval_mode = "tiered-auto";
+/// the spelling. `config_parse.applyHeadlessManualDefault` is one such caller.
+///
+/// This is the baseline `default` mode, which is what the documented
+/// permission-mode table describes: "`default` | File reads inside your
+/// working directories and other actions that need no approval ... | Sensitive
+/// work, unfamiliar code" (code.claude.com/docs/en/permission-modes). A tool
+/// call above the read-only tier therefore reaches an approver on its first
+/// use instead of running unasked.
+///
+/// It used to be `tiered-auto`, zcode's own legacy mode, which auto-approves
+/// the whole LOW *and MEDIUM* tier with no approver consulted at all
+/// (`core/approval.zig`). That made a flagless interactive session write files
+/// without ever asking, against the documented posture, and it is the one
+/// place the whole permission grammar could be bypassed by simply not passing
+/// a flag. `tiered-auto` is still a mode a user may ask for by name
+/// (`--approval-mode tiered-auto`, `approval_mode` in config.toml,
+/// `/permissions mode tiered-auto`); it is no longer what they get by
+/// accident.
+///
+/// Changing this also makes `permission_decision.isDecidableModeName` true for
+/// a flagless session, which is what puts the documented Shift+Tab permission
+/// cycle (`default` -> `acceptEdits` -> `plan` -> ...) in front of a default
+/// user instead of zcode's own execution/planning session-mode toggle.
+pub const default_approval_mode = "default";
+
+/// settings.json `skillListingBudgetFraction`'s documented default: "`0.01`,
+/// which reserves 1% of the context window". Named because three places need
+/// to agree on it -- the `Config` field's own default, the settings.json
+/// bridge's out-of-range fallback, and `prompt_engine.getCharBudget`, which
+/// must compute the stock budget for a `Config` that never went through the
+/// bridge at all.
+pub const default_skill_listing_budget_fraction: f64 = 0.01;
+
+/// The `reasoning_effort` a fresh `Config` carries: "auto" means "no persisted
+/// override", so the runtime falls through to the model's own default. Named
+/// because `config_parse.resolveModelSettings` has to recognise the untouched
+/// field to tell whether any layer has set a level at all.
+pub const default_reasoning_effort = "auto";
 
 /// A single settings-sourced environment variable (settings-02). Both
 /// `name` and `value` are owned by `Config`; freed in `Config.deinit`.
@@ -32,11 +66,64 @@ pub const EnvPair = struct {
 /// is handed to a request as-is, with no copy and no second lifetime to track.
 pub const ModelOverrideList = std.array_list.Managed(types.ModelOverride);
 
+/// One model's entry in the settings.json `modelSettings` map: "Save an effort
+/// level for each model you use ... an object mapping a model name to an object
+/// with any of these fields."
+///
+/// The map is kept RAW (per model, as written) rather than resolved at parse
+/// time because it is keyed by model and the active model is not settled until
+/// every layer and flag has merged -- see `config_parse.resolveModelSettings`,
+/// which is the one place it is folded into `reasoning_effort` /
+/// `max_effort_level`. Every string is owned by `Config` and freed in
+/// `Config.deinit`.
+pub const ModelSetting = struct {
+    /// The model name this entry is keyed by, as the settings file spells it.
+    model: []u8,
+    /// That model's saved `effortLevel`, or "" when no scope set one for it.
+    /// A model's own level "takes precedence over the top-level effortLevel in
+    /// the same settings file".
+    effort_level: []u8,
+    /// That model's own `maxEffortLevel`, or "" when no scope set one for it:
+    /// "To cap one model's effort rather than set its level, add a
+    /// maxEffortLevel field to that model's entry." Merged lowest-wins across
+    /// scopes by `config_parse.mergeEffortCapField`, like the top-level cap.
+    max_effort_level: []u8,
+    /// Rank in `settings_sources.sourceOrder()` of the scope that contributed
+    /// `effort_level`. Kept so the resolution pass can tell a per-model level
+    /// from a LOW scope apart from a top-level `effortLevel` in a HIGHER one,
+    /// which still outranks it; within one scope the per-model level wins.
+    effort_level_rank: usize = 0,
+};
+
+/// The settings.json `modelSettings` map, one entry per model named by any
+/// scope. See `ModelSetting`.
+pub const ModelSettingsList = std.array_list.Managed(ModelSetting);
+
 pub const Config = struct {
     default_provider: []u8,
     default_model: []u8,
     available_models: []u8,
+    /// `enforceAvailableModels` / `enforce_available_models`: the key that
+    /// closes the gap `availableModels` leaves open on its own. The list
+    /// constrains every model SELECTION either way (see
+    /// `core/model_allowlist.zig`); with this on, the pre-call gate in
+    /// `agent_history.callModel` also narrows a model that reached it anyway
+    /// rather than refusing the call -- so a session cannot escape the policy
+    /// by resolving a default to something unlisted. It also closes the one
+    /// route no selection gate can see, `modelOverrides`: the map is applied
+    /// by the provider adapter AFTER the pre-call gate, so with this key on
+    /// `config_parse.constrainModelOverridesToAllowlist` drops an entry whose
+    /// mapped id the list does not permit. Between the three, nothing outside
+    /// the list is put on a request. Off by default, because a bare
+    /// `availableModels` is documented not to touch those paths.
+    enforce_available_models: bool,
     fallback_provider: []u8,
+    /// The fallback model *chain*, comma-separated and already resolved to
+    /// concrete model ids: "Configure one or more fallback models and Claude
+    /// Code tries them in order". One scalar field so it has one owner and one
+    /// free; `core/fallback_model.zig` owns the comma spelling's semantics, and
+    /// every reader iterates it from there rather than reading the field as a
+    /// single model id. Empty means no fallback is configured.
     fallback_model: []u8,
     /// Small/fast model used for cheap secondary passes (e.g. the WebFetch
     /// `prompt`-summarization pass). When the active provider is Anthropic the
@@ -53,6 +140,18 @@ pub const Config = struct {
     profile: []u8,
     approval_mode: []u8,
     sandbox: []u8,
+    /// Did the operator name the `sandbox` profile above themselves -- a
+    /// `sandbox = "..."` key in a config file, or `--sandbox <profile>` -- as
+    /// opposed to inheriting the built-in default?
+    ///
+    /// Not a settable key (nothing in `config_schema.zig` writes it); it is
+    /// recorded by the two places that accept the value, and `main` hands it
+    /// to `sandbox_settings.installNativeProfileExplicit`. The OS shell
+    /// sandbox is opt-in, per the documented default ("The sandbox is off by
+    /// default"), and this is what keeps that change confined to the default:
+    /// an operator who asked for `read-only` by name still gets a confined
+    /// shell, because asking by name is exactly what this records.
+    sandbox_explicit: bool,
     interactive_streaming: bool,
     intent_reprompt_enabled: bool,
     ui_fullscreen: bool,
@@ -137,11 +236,33 @@ pub const Config = struct {
     /// 0 means unset/disabled. Placeholder only (see above).
     egress_socks_proxy_port: u16,
     model_context_window: usize,
+    /// Did a human WRITE `model_context_window`, or is this the 200,000
+    /// default above?
+    ///
+    /// bench-r19: the two cases have to be told apart because discovery
+    /// outranks one and not the other. The window a server reports on
+    /// `/v1/models` (vLLM's `max_model_len`) is better information than
+    /// the built-in default -- that is the whole point of the startup
+    /// probe, and without it a session on a 262,144-token endpoint
+    /// compacted at the 200,000 default. It is NOT better information
+    /// than a number the operator typed: someone who sets
+    /// `model_context_window = 32000` for a server that advertises
+    /// 262,144 is usually saying something discovery cannot see (a
+    /// proxy's own ceiling, a KV-cache budget, a deliberate margin), and
+    /// the documented contract for the equivalent environment variable
+    /// is the same -- an explicit declaration wins. Defaults to false so
+    /// every `Config` built in code keeps the discoverable behaviour;
+    /// `config_parse` sets it when the key is actually present.
+    model_context_window_explicit: bool = false,
     reserved_output_tokens: usize,
     reserved_reasoning_tokens: usize,
     instruction_file_cap_bytes: usize,
     instruction_total_cap_bytes: usize,
     instruction_imports_enabled: bool,
+    /// How many HOPS of `@path` imports an instruction file may pull in.
+    /// Documented as four; see `core/instructions.zig`'s `DiscoverOptions
+    /// .import_max_depth`, which this overrides and whose comment explains
+    /// why four hops is the value `4` rather than `5`.
     instruction_import_max_depth: u8,
     prompt_cache_hints_enabled: bool,
     feature_kill_switches: []u8,
@@ -191,15 +312,74 @@ pub const Config = struct {
     /// Gap (minutes) since the last assistant turn before the time-based
     /// microcompaction fires. 60 matches the server's 1h cache TTL.
     time_based_mc_gap_minutes: usize = 60,
-    /// config-layout-17: settings.json `alwaysThinkingEnabled` -- forces
-    /// extended thinking on for every turn regardless of the model's default
-    /// reasoning-effort heuristic (reference: "reserved reasoning budget
-    /// on"). Round-trippable via `/config` and the settings.json bridge
-    /// (`applySettingsJsonBridge`); not yet threaded into the request-
-    /// building pipeline that would actually force thinking on for a live
-    /// turn (a separate, larger wiring through prompt_engine.zig/
-    /// agent_history.zig).
-    always_thinking_enabled: bool = false,
+    /// settings.json `skillListingMaxDescChars` -- "Cap each skill's
+    /// description length in the skill listing". The per-turn awareness listing
+    /// shows each skill's `description`/`when_to_use` text; this caps how many
+    /// characters of that text one entry may contribute. Longer text is CUT at
+    /// the cap -- the skill is never dropped and its name is always listed,
+    /// because the whole point of the key is to free listing budget without
+    /// losing the fact that a skill exists.
+    ///
+    /// 0 means unset: `skill_listing.MAX_ENTRY_CHARS` applies. Honoured by
+    /// `prompt_engine.build`, which hands it to
+    /// `skills.renderModelListing`. Orthogonal to the whole-listing
+    /// character budget (`skill_listing_budget_fraction` below, or
+    /// `SLASH_COMMAND_TOOL_CHAR_BUDGET`), which still gets the last word on
+    /// how much of the capped listing fits.
+    skill_listing_max_desc_chars: u32 = 0,
+    /// settings.json `skillListingBudgetFraction` -- "Reserve more or less
+    /// context for the skill listing". The per-turn awareness listing is
+    /// capped at this share of the model's context window; over the cap,
+    /// "Claude Code keeps every skill's name but drops the descriptions of
+    /// the least-used skills".
+    ///
+    /// Documented type: "a fraction greater than `0` and at most `1`";
+    /// documented default: "`0.01`, which reserves 1% of the context window",
+    /// which is the value carried here so an absent key and the key written
+    /// as its own default behave identically. A value outside that range
+    /// leaves this default in place rather than reserving zero (or more than
+    /// all) of the window; a value of the wrong JSON SHAPE is additionally
+    /// named on stderr by `config_schema.reportInvalidSettingsValues`, since
+    /// the lenient accessor cannot tell `"0.02"` from an absent key.
+    ///
+    /// Read by `prompt_engine.getCharBudget`. The
+    /// `SLASH_COMMAND_TOOL_CHAR_BUDGET` env variable still wins over it --
+    /// the docs offer both and a fixed character count is the more specific
+    /// instruction. Orthogonal to `skill_listing_max_desc_chars`, which caps
+    /// one ENTRY; this caps the whole listing.
+    ///
+    /// It is a CEILING on the listing, not a reserve taken off the request:
+    /// `prompt_engine.build` renders the listing before it sizes the history
+    /// window and charges the rendered length, and
+    /// `prompt_engine.listingCharBudget` clamps the ceiling to the room the
+    /// request actually has left. Raising the key therefore widens the
+    /// listing without evicting conversation turns or context blocks.
+    ///
+    /// Trust-gated in the settings bridge, unlike
+    /// `skill_listing_max_desc_chars`: it moves how much of the window the
+    /// listing may occupy, and in a clone the listing's content is the
+    /// clone's own `.claude/skills`. See the `repo_restricted` note in
+    /// `config_parse.applySettingsJsonBridge`.
+    skill_listing_budget_fraction: f64 = default_skill_listing_budget_fraction,
+    /// settings.json `alwaysThinkingEnabled`: "Turn extended thinking off for
+    /// every session by setting this to `false`. Thinking is on by default, so
+    /// `true` changes nothing."
+    ///
+    /// Tri-state, and it has to be: the documented meaning of the key is
+    /// carried entirely by the `false` arm, so "absent" and "false" are
+    /// different wire outcomes. With a plain `bool` defaulting to false the
+    /// two were indistinguishable, which is why the key could only ever be
+    /// parsed and dropped -- honouring it would have turned thinking off for
+    /// every run that never wrote it.
+    ///
+    /// Reaches the wire through `wire_limits.installAlwaysThinkingSetting`
+    /// (installed from `main.zig` once the settings layers are folded in) and
+    /// `wire_limits.resolveThinkingParam`: `false` sends the Messages API's
+    /// `thinking.type = "disabled"` with no budget, which is NOT the same
+    /// shape as `CLAUDE_CODE_DISABLE_THINKING`'s "omit the parameter". The
+    /// install is process-wide so subagent turns and the compaction summary
+    /// honour it too, not just the main loop.
+    always_thinking_enabled: ?bool = null,
     /// config-layout-17: settings.json `autoCompactWindow` -- an explicit
     /// token-count auto-compaction target ("auto", or a raw/shorthand count
     /// like "500k" / 200000), overriding the percentage-based default
@@ -224,6 +404,23 @@ pub const Config = struct {
     /// compact control action, or the reactive 413 recovery -- none of those
     /// are "auto-compaction" in the sense this setting names.
     auto_compact_enabled: bool = true,
+    /// bench-r16: this session is running as a custom agent that carries its
+    /// own system prompt (`--agent <name>` resolving to an agent file with a
+    /// prompt body). Not a settings key -- `main` sets it where it resolves
+    /// the `--agent` spec.
+    ///
+    /// Exists because the documented no-git-status-snapshot rule covers two
+    /// ways of supplying the prompt and `system_prompt_override` only carries
+    /// one: "If you replace the system prompt in non-interactive mode or the
+    /// Agent SDK, the session starts without the snapshot", and "if you run
+    /// the session with `-p` as a custom agent that has its own prompt, it
+    /// also starts without the git status snapshot". An agent's prompt travels
+    /// as the separate `session_system_prompt` build parameter, so without
+    /// this flag `prompt_engine.gitInstructionGate` saw an unreplaced prompt
+    /// and shipped the snapshot. Consumed only there, via
+    /// `git_instructions.SessionShape.system_prompt_replaced`, whose other
+    /// half (`non_interactive`) keeps an interactive `--agent` REPL's snapshot.
+    session_agent_own_system_prompt: bool = false,
     /// config-layout-17: settings.json `includeCoAuthoredBy` (default true).
     /// Gates the `Co-Authored-By: zcode <noreply@zcode.dev>` trailer
     /// instruction the `/commit` slash command's prompt template tells the
@@ -248,6 +445,30 @@ pub const Config = struct {
     /// `core/prompt_cache_ttl.zig`, which owns the four-step precedence chain
     /// this key sits third in.
     prompt_cache_ttl: []u8,
+    /// settings.json `subagentPromptCacheTtl`: how long the prompt cache holds
+    /// "the requests Claude Code makes outside the main conversation", `"5m"`
+    /// or `"1h"`. `""` (the default) is "unset, so each of these requests gets
+    /// its default lifetime".
+    ///
+    /// Deliberately a SEPARATE field from `prompt_cache_ttl` rather than a
+    /// fallback for it: "this key covers the requests `promptCacheTtl`
+    /// doesn't", and the point of the pair is to buy the hour-long cache write
+    /// where the work is repetitive without paying the premium on every
+    /// main-loop turn. It sits third in its own chain
+    /// (`FORCE_PROMPT_CACHING_5M`, then
+    /// `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, then this key, then a
+    /// subagent's `experimental.cacheTtl`, then `ENABLE_PROMPT_CACHING_1H`),
+    /// applied per nested request by `AgentRuntime.withSubagentCacheTtl`.
+    subagent_prompt_cache_ttl: []u8,
+    /// settings.json `agent`: "Run the main thread as a named subagent, so
+    /// Claude Code applies that subagent's system prompt, tool restrictions,
+    /// and model to your session." `""` (the default) is unset.
+    ///
+    /// This is the settings spelling of `--agent`, which "takes precedence
+    /// over this key for one session" -- so main.zig defaults the flag from
+    /// this field rather than the other way round, and everything downstream
+    /// keeps reading the one `opts.agent` it always read.
+    session_agent: []u8,
     /// settings.json `modelOverrides`: Anthropic model id -> provider-specific
     /// model id, applied to the `model` field of a request body and nowhere
     /// else. Empty by default. See `core/model_overrides.zig`.
@@ -397,6 +618,56 @@ pub const Config = struct {
     /// default. Default "auto".
     reasoning_effort: []u8,
 
+    /// PROVENANCE for the field above, not a config key: true once a
+    /// zcode-native layer -- any `config.toml` scope, the managed policy file,
+    /// or `/config set` -- has written `reasoning_effort` through
+    /// `config_parse.applyKeyValue`. False while the field holds only its
+    /// built-in default or a value the settings.json bridge put there.
+    ///
+    /// It exists because `config_parse.resolveModelSettings` runs at the very
+    /// end of `load()` (the per-model `modelSettings` map is keyed by model,
+    /// and the model is not settled until every layer has merged) and has to
+    /// know whether one of those later layers claimed this field. Asking the
+    /// VALUE cannot answer that, and the two ways it got the answer wrong were
+    /// both silent: a later layer writing the same canonical spelling the
+    /// bridge had already left looked like silence, and an explicit
+    /// `reasoning_effort = "auto"` is byte-identical to the untouched default.
+    /// So this is tracked at the one door those layers go through instead.
+    ///
+    /// Deliberately NOT set by the settings.json bridge: the bridge is the
+    /// layer the per-model map is allowed to beat.
+    reasoning_effort_native: bool,
+
+    /// `maxEffortLevel`: "Cap the effort level a session can use, leaving
+    /// lower levels available. Any higher level runs at the cap instead,
+    /// including one from `/effort`, the `/model` picker, `--effort`,
+    /// `CLAUDE_CODE_EFFORT_LEVEL`, a skill's or subagent's `effort`
+    /// frontmatter, or the model's own default."
+    ///
+    /// One of "low"/"medium"/"high"/"xhigh"/"max", or "" when unset. A "max"
+    /// value "sets no cap", so it is stored as written and read as no cap by
+    /// `effort_level.parseCap` -- stored rather than dropped because saying
+    /// "max" is a statement ("this scope asks for no cap") and saying nothing
+    /// is not. It is NOT a way to lift a cap another scope set: "when several
+    /// scopes set a cap, the lowest applies", so every write to this field
+    /// goes through `config_parse.mergeEffortCap`, which keeps the lowest and
+    /// lets "max" through only while no real cap is in force. Default "".
+    ///
+    /// This is a cap, not a level: it never raises anything. It is applied
+    /// after the whole precedence chain has picked a winner rather than inside
+    /// it -- and, for a session that picked no level at all, per request where
+    /// the effort parameter is written rather than to the session level. See
+    /// `core/effort_level.zig`.
+    max_effort_level: []u8,
+
+    /// settings.json `modelSettings`: the per-model saved effort level and
+    /// per-model cap, kept raw because the map is keyed by model and the
+    /// active model is not settled until every layer and flag has merged.
+    /// Folded into `reasoning_effort` / `max_effort_level` for the session's
+    /// model by `config_parse.resolveModelSettings` at the end of `load()`.
+    /// Empty by default.
+    model_settings: ModelSettingsList,
+
     // ── wp4-cli-flags: CLI-flag-carrier fields ──────────────────────────
     //
     // The following fields exist so a CLI flag has somewhere to land at
@@ -531,9 +802,14 @@ pub const Config = struct {
     /// `~/.claude/settings.json` applies exactly as it does without the flag.
     ///
     /// This field is the in-process carrier for the callers that already hold
-    /// a `Config`: `core/prompt_engine.zig` (skips instruction-file discovery
-    /// and the skills listing) and `main.zig` (skips `mcp.enableScopedConfig`,
-    /// so only `--mcp-config` servers connect). The leaf discovery modules
+    /// a `Config`: today that is `core/prompt_engine.zig`, which skips
+    /// instruction-file discovery and the skills listing. The MCP half is NOT
+    /// read from here any more: "only servers supplied on the command line
+    /// connect" needs the scoped-config MERGE to still run (it is the only
+    /// installer of `--mcp-config` and the only caller of the enterprise
+    /// policy), so `mcp/client.zig`'s `loadScopedConfig` narrows the merge's
+    /// SOURCES off `bare_mode.enabled()` instead of `main.zig` skipping
+    /// `mcp.enableScopedConfig`. The leaf discovery modules
     /// that deliberately do not depend on this file -- `core/hooks*.zig`,
     /// `core/skills.zig`, `core/commands.zig`, `core/agents.zig`,
     /// `core/plugins.zig`, `core/memory_gate.zig` -- read the same decision
@@ -546,6 +822,21 @@ pub const Config = struct {
     /// `ZCODE_SIMPLE=1` with no flag and the two carriers are required to
     /// agree -- a disagreement is a half-bare run.
     bare: bool,
+    /// `--exclude-dynamic-system-prompt-sections`: "Move per-user context,
+    /// such as the auto memory location, out of the system prompt and into the
+    /// first user message. Improves prompt-cache reuse across different users
+    /// and machines running the same task." Read by
+    /// `prompt_helpers.renderDynamicSystemPolicy` (which then omits both
+    /// relocated regions -- the per-machine `# Environment` lines and the
+    /// auto-memory region) and by `prompt_engine.build` (which renders the
+    /// same bytes onto the envelope's `per_user_context` instead, via
+    /// `prompt_helpers.renderRelocatedPerUserContext`).
+    ///
+    /// "machines" in the documented sentence is why `cwd`, `platform`,
+    /// `os_version`, `shell` and the session date move too: relocating only
+    /// the memory region still leaves every machine with a different system
+    /// prefix, so nothing could be shared.
+    exclude_dynamic_system_prompt_sections: bool,
     /// `--brief`: enables the `SendUserMessage` tool (agent-to-user
     /// proactive messaging), which is otherwise hidden from the advertised
     /// tool set -- default OFF, matching Claude's own "Enable SendUserMessage
@@ -580,6 +871,7 @@ pub const Config = struct {
             .default_provider = try allocator.dupe(u8, "anthropic"),
             .default_model = try allocator.dupe(u8, "claude-opus-4-6"),
             .available_models = try allocator.dupe(u8, ""),
+            .enforce_available_models = false,
             .fallback_provider = try allocator.dupe(u8, ""),
             .fallback_model = try allocator.dupe(u8, ""),
             .small_fast_model = try allocator.dupe(u8, "claude-haiku-4-5"),
@@ -593,6 +885,7 @@ pub const Config = struct {
             .profile = try allocator.dupe(u8, "default"),
             .approval_mode = try allocator.dupe(u8, default_approval_mode),
             .sandbox = try allocator.dupe(u8, "workspace-write"),
+            .sandbox_explicit = false,
             .interactive_streaming = true,
             .intent_reprompt_enabled = true,
             .ui_fullscreen = true,
@@ -651,7 +944,7 @@ pub const Config = struct {
             .instruction_file_cap_bytes = 65_536,
             .instruction_total_cap_bytes = 262_144,
             .instruction_imports_enabled = true,
-            .instruction_import_max_depth = 5,
+            .instruction_import_max_depth = 4,
             .prompt_cache_hints_enabled = true,
             .feature_kill_switches = try allocator.dupe(u8, ""),
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
@@ -698,7 +991,9 @@ pub const Config = struct {
             .spinner_tips_enabled = true,
             .spinner_tips_custom = try allocator.dupe(u8, ""),
             .spinner_tips_exclude_default = false,
-            .reasoning_effort = try allocator.dupe(u8, "auto"),
+            .reasoning_effort = try allocator.dupe(u8, default_reasoning_effort),
+            .reasoning_effort_native = false,
+            .max_effort_level = try allocator.dupe(u8, ""),
             .permission_mode = try allocator.dupe(u8, ""),
             .allowed_tools = try allocator.dupe(u8, ""),
             .disallowed_tools = try allocator.dupe(u8, ""),
@@ -716,11 +1011,15 @@ pub const Config = struct {
             .system_prompt_override = try allocator.dupe(u8, ""),
             .safe_mode = false,
             .bare = false,
+            .exclude_dynamic_system_prompt_sections = false,
             .brief = false,
             .restricted = false,
             .settings_env = std.array_list.Managed(EnvPair).init(allocator),
             .prompt_cache_ttl = try allocator.dupe(u8, ""),
+            .subagent_prompt_cache_ttl = try allocator.dupe(u8, ""),
+            .session_agent = try allocator.dupe(u8, ""),
             .model_overrides = ModelOverrideList.init(allocator),
+            .model_settings = ModelSettingsList.init(allocator),
         };
     }
 
@@ -773,6 +1072,7 @@ pub const Config = struct {
         allocator.free(self.auto_memory_directory);
         allocator.free(self.spinner_tips_custom);
         allocator.free(self.reasoning_effort);
+        allocator.free(self.max_effort_level);
         allocator.free(self.permission_mode);
         allocator.free(self.allowed_tools);
         allocator.free(self.disallowed_tools);
@@ -782,6 +1082,8 @@ pub const Config = struct {
         allocator.free(self.permission_prompts);
         allocator.free(self.system_prompt_override);
         allocator.free(self.prompt_cache_ttl);
+        allocator.free(self.subagent_prompt_cache_ttl);
+        allocator.free(self.session_agent);
         for (self.settings_env.items) |pair| {
             allocator.free(pair.name);
             allocator.free(pair.value);
@@ -792,6 +1094,12 @@ pub const Config = struct {
             allocator.free(entry.provider_model_id);
         }
         self.model_overrides.deinit();
+        for (self.model_settings.items) |entry| {
+            allocator.free(entry.model);
+            allocator.free(entry.effort_level);
+            allocator.free(entry.max_effort_level);
+        }
+        self.model_settings.deinit();
     }
 
     /// Upsert a settings-sourced env var (settings-02). A later config layer
@@ -844,6 +1152,45 @@ pub const Config = struct {
             .model_id = id_copy,
             .provider_model_id = target_copy,
         });
+    }
+
+    /// Find, or create empty, this model's `modelSettings` entry and return a
+    /// pointer to it, so a settings scope can merge its own fields into the
+    /// entry the scopes below it already started. Merging per model is what
+    /// lets a user-scope map and a project-scope one that name different
+    /// models both apply, the same way `upsertModelOverride` merges that map.
+    ///
+    /// The pointer is invalidated by the next call (the backing list may
+    /// reallocate), so callers write through it before asking for another.
+    pub fn modelSettingEntry(
+        self: *Config,
+        allocator: std.mem.Allocator,
+        model: []const u8,
+    ) !*ModelSetting {
+        for (self.model_settings.items) |*entry| {
+            if (std.mem.eql(u8, entry.model, model)) return entry;
+        }
+        const model_copy = try allocator.dupe(u8, model);
+        errdefer allocator.free(model_copy);
+        const effort_copy = try allocator.dupe(u8, "");
+        errdefer allocator.free(effort_copy);
+        const cap_copy = try allocator.dupe(u8, "");
+        errdefer allocator.free(cap_copy);
+        try self.model_settings.append(.{
+            .model = model_copy,
+            .effort_level = effort_copy,
+            .max_effort_level = cap_copy,
+        });
+        return &self.model_settings.items[self.model_settings.items.len - 1];
+    }
+
+    /// This model's `modelSettings` entry, or null when no scope named it.
+    /// Borrowed; owned by `Config`.
+    pub fn modelSetting(self: *const Config, model: []const u8) ?*const ModelSetting {
+        for (self.model_settings.items) |*entry| {
+            if (std.mem.eql(u8, entry.model, model)) return entry;
+        }
+        return null;
     }
 
     /// Look up a settings-sourced env var value by name. Returns null when
@@ -1230,6 +1577,24 @@ pub const Config = struct {
                         try buf.appendSlice(allocator, entry.model_id);
                         try buf.appendSlice(allocator, " -> ");
                         try buf.appendSlice(allocator, entry.provider_model_id);
+                    }
+                    return try buf.toOwnedSlice(allocator);
+                } else if (ftype == ModelSettingsList) {
+                    // `modelSettings`: render each model's saved level and cap
+                    // as `<model>: level=<l> max=<m>`, or "(empty)" when no
+                    // scope named one, so `/config` shows which per-model
+                    // level and cap are in force rather than a pointer.
+                    const list = @field(self, fname);
+                    if (list.items.len == 0) return try allocator.dupe(u8, "(empty)");
+                    var buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer buf.deinit(allocator);
+                    for (list.items, 0..) |entry, i| {
+                        if (i != 0) try buf.appendSlice(allocator, ", ");
+                        try buf.appendSlice(allocator, entry.model);
+                        try buf.appendSlice(allocator, ": level=");
+                        try buf.appendSlice(allocator, if (entry.effort_level.len == 0) "(unset)" else entry.effort_level);
+                        try buf.appendSlice(allocator, " max=");
+                        try buf.appendSlice(allocator, if (entry.max_effort_level.len == 0) "(unset)" else entry.max_effort_level);
                     }
                     return try buf.toOwnedSlice(allocator);
                 } else {

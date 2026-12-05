@@ -622,6 +622,9 @@ pub fn writeDynamicCommandsSection(
         var header_written = false;
         for (skills) |skill| {
             if (!skill.user_invocable) continue;
+            // settings.json `skillOverrides: off` -- the one state the docs hide
+            // from the `/` menu as well as from the model.
+            if (!skill.listing_visibility.listedToUser()) continue;
             if (!header_written) {
                 try writeDynamicGroupHeader(writer, "Skills", use_color);
                 header_written = true;
@@ -993,6 +996,9 @@ pub fn buildHelpOverlayCustomLines(allocator: std.mem.Allocator, cwd: []const u8
         var header = false;
         for (skills) |skill| {
             if (!skill.user_invocable) continue;
+            // settings.json `skillOverrides: off` -- the one state the docs hide
+            // from the `/` menu as well as from the model.
+            if (!skill.listing_visibility.listedToUser()) continue;
             if (!header) {
                 try list.append(.{ .text = "Skills", .is_section = true });
                 header = true;

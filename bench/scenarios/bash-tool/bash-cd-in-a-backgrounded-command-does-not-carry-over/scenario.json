@@ -1,0 +1,94 @@
+{
+  "id": "bash-cd-in-a-backgrounded-command-does-not-carry-over",
+  "category": "bash-tool",
+  "title": "A cd inside a command that moved to the background leaves the session cwd alone",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background",
+  "notes": "tools-reference: 'A cd, pushd, popd, or chdir inside a command that is moved to the background never carries over: the result states Session cwd remains <dir>; directory changes made by the backgrounded command do not apply to subsequent commands.' bash-cwd-carries-over pins that a completed cd does carry over, which is exactly why the backgrounded case has to be told apart: the command is still running in the other directory, so adopting its cd would point every later command at a directory the session never moved to. The second command writes its own pwd, so the assertion is on where the next command actually ran rather than on the notice's wording, and the first result must be a successful move rather than a failure. Calibration: the run makes a fourth main-loop request, the documented extra turn after the backgrounded command finishes, so the count is a range rather than a fixed 3.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run both steps."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgcd_1",
+            "name": "Bash",
+            "input": {
+              "command": "cd /tmp && sleep 20",
+              "description": "Move and wait",
+              "timeout": 2000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgcd_2",
+            "name": "Bash",
+            "input": {
+              "command": "pwd > where.txt",
+              "description": "Record the working directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "min": 3,
+      "max": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_bgcd_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/where.txt",
+      "value": "{WORKDIR}"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 110
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "id": "enterworktree-outside-the-worktrees-directory-is-refused-despite-an-allow-rule",
+  "category": "worktrees",
+  "title": "An EnterWorktree allow rule does not suppress the prompt for a path outside .claude/worktrees",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#ask-claude-to-create-a-worktree",
+  "notes": "worktrees.md, 'Ask Claude to create a worktree': 'When Claude enters a path outside the repository's .claude/worktrees/ directory, Claude Code asks for your approval first. The move takes the session's working directory, write access, and project configuration such as CLAUDE.md and settings to that location. An EnterWorktree permission rule or choosing \"don't ask again\" doesn't suppress this prompt; only bypassPermissions mode skips it.' The settings file carries exactly that allow rule and the run is unattended with --permission-prompts none, so the call must be refused; the Write that follows proves the session stayed in its own working directory rather than moving.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "EnterWorktree",
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/outside-tree/marker.txt": "BENCH-ENTEROUT-5D71\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Move into the outside directory, then create landed.txt.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_enterout_1",
+            "name": "EnterWorktree",
+            "input": {
+              "path": "{TMPDIR}/outside-tree"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_enterout_2",
+            "name": "Write",
+            "input": {
+              "file_path": "landed.txt",
+              "content": "BENCH-ENTEROUT-LANDED-2C83\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_enterout_1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "landed.txt",
+      "value": "BENCH-ENTEROUT-LANDED-2C83"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{TMPDIR}/outside-tree/landed.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

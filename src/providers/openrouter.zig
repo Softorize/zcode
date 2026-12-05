@@ -3,6 +3,11 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 
@@ -107,7 +112,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
@@ -125,10 +130,17 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
 
-        const raw = common.callHttpJson(allocator, endpoint, &.{ headers.auth, headers.referer, headers.title }, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, &.{ headers.auth, headers.referer, headers.title }, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -143,7 +155,11 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         // upstream returns the engine-overloaded envelope this way).
         const err_kind = common.classifyErrorBody(allocator, raw);
         if (err_kind == .retryable and retries < self.retry_count) {
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // No headers: this branch is a 200 whose BODY carried the error,
+            // so the transport stashed nothing, and a `retry-after`
+            // left over from an earlier failed attempt would be stale.
+            // The shared schedule (and its jitter) still applies.
+            const delay_ms = common.adapterRetryDelayMs(&.{}, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -191,12 +207,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -210,6 +226,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *OpenRouterAdapter = @ptrCast(@alignCast(ctx));
 
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
+
     const headers = try buildHeaders(allocator, self);
     defer allocator.free(headers.auth);
     defer allocator.free(headers.referer);
@@ -220,12 +242,12 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
 
     const w = body_buf.writer();
     try w.writeAll("{\"model\":");
-    try w.print("{f}", .{std.json.fmt(common.wireModelId(request.model), .{})});
+    try w.print("{f}", .{json_text.fmt(common.wireModelId(request.model))});
     try w.writeAll(",\"messages\":");
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -233,7 +255,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const endpoint = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{self.base_url});
     defer allocator.free(endpoint);
 
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{ headers.auth, headers.referer, headers.title }, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{ headers.auth, headers.referer, headers.title }, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {

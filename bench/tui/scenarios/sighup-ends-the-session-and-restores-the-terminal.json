@@ -1,0 +1,29 @@
+{
+  "id": "sighup-ends-the-session-and-restores-the-terminal",
+  "title": "SIGHUP ends the session and leaves the terminal usable",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "SIGHUP is the signal a closed terminal window, a dropped ssh connection and a logout deliver, and it is the one case where the CLI cannot assume anyone is still watching. It is kept separate from the SIGTERM scenario because the two are handled by different code in practice: a CLI commonly installs a SIGINT/SIGTERM handler and forgets SIGHUP, and the symptom -- a terminal left in raw mode after a window closes -- only shows up in the next session in that terminal. The assertions read the pty's line discipline after the child is gone, never an exit status, because a hangup legitimately kills a process outright.",
+
+  "timeout_sec": 200,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "signal", "name": "SIGHUP"},
+    {"op": "await_exit", "timeout_sec": 45},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 20}
+  ],
+
+  "assertions": [
+    {"type": "process_exited",
+     "because": "a hangup ends the session"},
+    {"type": "terminal_restored",
+     "because": "the terminal has to be sane even when nobody is watching"},
+    {"type": "alt_screen_left"},
+    {"type": "cursor_visible"},
+    {"type": "request_count", "kind": "any", "equals": 0}
+  ]
+}

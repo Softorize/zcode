@@ -165,6 +165,38 @@ pub fn pathSafetyVerdicts(
     return out[0..n];
 }
 
+/// Does ANY path-bearing argument of this call name a path the bypass-immune
+/// floor calls unsafe -- a credential directory (`.ssh`, `.aws`, `.gnupg`,
+/// `.kube`), a credential or shell-startup FILE (`id_rsa`, `.netrc`,
+/// `.bashrc`), zcode's own config, a persistence directory or a suspicious
+/// path pattern?
+///
+/// Deliberately NOT gated on `isPathSafetyTool`, which is the one difference
+/// from `pathSafetyVerdicts`. That function answers the floor's own question
+/// -- "can this call clobber a path?" -- and so is keyed to the tools that
+/// write. This one answers a different question for a caller that is not the
+/// floor: "would a GRANT over this call hand out a protected path?" The
+/// caller (`agent_tools.bareAllowRuleWidensTool`) asks it about the READ
+/// tools, which is exactly the set the floor does not cover: `path_safety`
+/// is consulted nowhere on the read path, neither at the agent gate
+/// (`pathSafetyGate` -> `isPathSafetyTool`) nor in the tool layer
+/// (`tools/file.zig` calls `pathSafetyRefusal` only from `write`/`edit`/
+/// `multiEdit`). Reading `~/.ssh/id_rsa` is not a clobber, so there is
+/// nothing to add to the floor; pre-approving it unprompted is a different
+/// matter, and this is the predicate for that.
+///
+/// Values are trimmed of quoting the same way `sandbox.callNamesNetworkPath`
+/// trims them, and read through the one `path_arg_keys`/`pathArg` pair
+/// containment uses, so a path cannot hide under a spelling only the
+/// dispatcher looks at.
+pub fn callNamesProtectedPath(args: []const u8) bool {
+    for (sandbox.path_arg_keys) |key| {
+        const value = sandbox.pathArg(args, key) orelse continue;
+        if (!path_safety.check(std.mem.trim(u8, value, " \t\"'")).isSafe()) return true;
+    }
+    return false;
+}
+
 /// Does this call reach the point where somebody has to answer for it?
 ///
 /// True exactly when `evaluate`, given the same mode/tier/flags, would consult

@@ -10,6 +10,7 @@ const mcp_name = @import("../core/mcp_name.zig");
 const mcp_args = @import("../core/mcp_args.zig");
 const shell_tool = @import("shell.zig");
 const file_tool = @import("file.zig");
+const bash_file_access = @import("../core/bash_file_access.zig");
 const git_tool = @import("git.zig");
 const ext_tool = @import("extended.zig");
 const todo_write = @import("todo_write.zig");
@@ -30,6 +31,10 @@ const test_runner = @import("test_runner.zig");
 const args = @import("arg_parse.zig");
 const http_common = @import("../providers/common.zig");
 const hooks_mod = @import("../core/hooks.zig");
+const session_worktree = @import("../core/session_worktree.zig");
+const worktree_launch = @import("../cli/worktree_launch.zig");
+const detached_commands = @import("../core/detached_commands.zig");
+const bash_security = @import("bash_security.zig");
 
 const getArg = args.getArg;
 const parseUsize = args.parseUsize;
@@ -59,22 +64,15 @@ const parseBool = args.parseBool;
 /// without restart. For files larger than the effective cap, the
 /// tool schema encourages pagination via offset/limit -- the same
 /// escape hatch the reference recommends.
-const READ_TOOL_MAX_BYTES_DEFAULT: usize = 256 * 1024;
+///
+/// The value and its env resolution now live in `file.zig`, beside the Read
+/// implementation, because the read-before-edit refusal has to size the file
+/// snapshot it hands back by the same cap the Read tool would have applied.
+/// These two names stay as the dispatcher's spelling of it.
+const READ_TOOL_MAX_BYTES_DEFAULT: usize = file_tool.FILE_READ_MAX_BYTES_DEFAULT;
 
 fn resolveReadMaxBytes() usize {
-    const env_names = [_][]const u8{
-        "ZCODE_FILE_READ_MAX_BYTES",
-        "CLAUDE_CODE_FILE_READ_MAX_BYTES",
-    };
-    for (env_names) |name| {
-        const raw = @import("../core/env.zig").getenv(name) orelse continue;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch continue;
-        if (parsed == 0) continue;
-        return parsed;
-    }
-    return READ_TOOL_MAX_BYTES_DEFAULT;
+    return file_tool.readMaxBytes();
 }
 
 /// Return an error-as-output blob that the model can read. Tool
@@ -84,6 +82,25 @@ fn resolveReadMaxBytes() usize {
 fn missingArg(allocator: std.mem.Allocator, field: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "error: missing required field '{s}'", .{field});
 }
+
+/// "Is this tool name part of the session's tool set at all?", asked by
+/// `ToolSearch` before it discloses a schema.
+///
+/// The answer lives in the tool gate (`agent_tools.ToolVisibility`), which
+/// knows the agent's `tools:` list, the `--tools`/`--disallowedTools` flags
+/// and the `permissions.deny`/`--restricted` removal set. That module is the
+/// layer above this one, so the decision arrives as an erased callback rather
+/// than as config this file would have to re-interpret -- and a caller that
+/// leaves it null (the API server, a direct `dispatch` in a test) gets the
+/// unfiltered registry, exactly as before.
+pub const ToolVisibilityFilter = struct {
+    ctx: *const anyopaque,
+    allows_fn: *const fn (*const anyopaque, []const u8) bool,
+
+    pub fn allows(self: ToolVisibilityFilter, tool_name: []const u8) bool {
+        return self.allows_fn(self.ctx, tool_name);
+    }
+};
 
 pub const ToolExecutionRequest = struct {
     name: []const u8,
@@ -135,13 +152,49 @@ pub const ToolExecutionRequest = struct {
     /// parallel read-only batch, the API server, a future caller) keeps the
     /// floor it has today.
     path_safety_approved: bool = false,
+    /// Which tool names `ToolSearch` may answer with a schema. Null means
+    /// "every tool in the registry", which is what a caller outside the tool
+    /// gate gets. See `ToolVisibilityFilter`.
+    tool_visibility: ?ToolVisibilityFilter = null,
+    /// bench-r15: where `ToolSearch` records the names it disclosed, so the
+    /// next request's `tools` array carries their schemas. Null at call sites
+    /// with no session in reach (the API server, tests): a disclosure there
+    /// still returns the schema, it just promotes nothing. Borrowed -- the
+    /// runtime owns it. See `tool_schemas.DisclosedToolSet`.
+    disclosed_tools: ?*tool_schemas.DisclosedToolSet = null,
+    /// bench-r15: which of `Glob`/`Grep` this session ADVERTISES, which is
+    /// what decides whether the Bash tool may refuse a `grep`/`find` and
+    /// steer at them. The default is the documented platform default, so a
+    /// caller that does not know the session's arms behaves as the platform
+    /// does. See `bash_security.SearchToolGate`.
+    search_tools: bash_security.SearchToolGate = .{},
+    /// bench-r19 fix-up: true only when THIS run will hold its final answer
+    /// back for a `run_in_background` command and take one more turn with the
+    /// outcome -- a non-interactive run at depth 0, which is the only shape
+    /// `agent_runtime`'s mid-loop hold covers (see
+    /// `agent_tools.runCollectsBackgroundOutcome`).
+    ///
+    /// The start envelope promised that turn unconditionally while the loop
+    /// delivered it to one run shape, so an interactive REPL -- the default
+    /// for a human -- and every subagent were told "this run stays open for
+    /// it, and you then get one more turn to report the outcome" and no such
+    /// turn ever arrived. That is the same false promise the lane set out to
+    /// remove. The envelope now states it only where it is true.
+    ///
+    /// Defaults FALSE, so every caller that does not know the run shape (the
+    /// API server, the parallel read-only batch, tests) gets the envelope that
+    /// is true in every mode.
+    collects_background_outcome: bool = false,
 };
 
 const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror![]u8;
 
 const DispatchEntry = struct {
     names: []const []const u8,
-    handler: HandlerFn,
+    /// The handler, in its text-only form: the common case, where the tool's
+    /// whole result is its output text. Null exactly when `outcome_handler`
+    /// is set instead.
+    handler: ?HandlerFn = null,
     /// True when this handler treats one of `core/sandbox.zig`'s
     /// `path_arg_keys` values as a filesystem path -- it reads, writes,
     /// searches, creates or removes what the argument names.
@@ -167,6 +220,15 @@ const DispatchEntry = struct {
     /// `PostToolUseFailure` event keys on; `exit_code` is what its `error`
     /// string's documented `Exit code N` first line is built from.
     run_status: ?*const fn (std.mem.Allocator, []const u8) shell_tool.RunStatus = null,
+    /// The handler, in its full-`DispatchOutcome` form, for a tool that has to
+    /// be able to mark its result as the model-facing ERROR -- a refusal, not
+    /// output. A `![]u8` handler cannot say that: everything it returns is a
+    /// success string.
+    ///
+    /// Exactly one of `handler` / `outcome_handler` is set on every entry; the
+    /// `comptime` block under `dispatch_table` turns "neither" or "both" into
+    /// a compile error rather than a null-handler panic at dispatch time.
+    outcome_handler: ?*const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror!DispatchOutcome = null,
 };
 
 const dispatch_table = [_]DispatchEntry{
@@ -182,8 +244,11 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "WebFetch", "web_fetch" }, .handler = handleWebFetch },
     .{ .names = &.{ "WebSearch", "web_search" }, .handler = handleWebSearch },
     .{ .names = &.{ "NotebookEdit", "notebook_edit" }, .handler = handleNotebookEdit, .reads_path = true },
-    .{ .names = &.{ "Task", "task" }, .handler = handleTask },
-    .{ .names = &.{ "TaskCreate", "task_create" }, .handler = handleTaskCreate },
+    // Both creation entry points use the outcome form: a blocking
+    // `TaskCreated` hook's refusal is documented to come back as the tool's
+    // ERROR, which a text-only handler cannot express.
+    .{ .names = &.{ "Task", "task" }, .outcome_handler = handleTask },
+    .{ .names = &.{ "TaskCreate", "task_create" }, .outcome_handler = handleTaskCreate },
     // "task_poll" is a legacy dispatch-only alias (never advertised): its
     // old separate handler was byte-identical to taskGet, so it now routes
     // straight to TaskGet instead of a separate name/handler.
@@ -269,6 +334,18 @@ const dispatch_table = [_]DispatchEntry{
     .{ .names = &.{ "StructuredOutput", "structured_output" }, .handler = handleStructuredOutput },
 };
 
+// Every entry sets exactly one of `handler` / `outcome_handler`, so
+// `dispatchDetailed` can unwrap whichever it finds without a null check that
+// could panic on a table typo.
+comptime {
+    for (dispatch_table) |entry| {
+        if ((entry.handler == null) == (entry.outcome_handler == null)) {
+            @compileError("dispatch table entry '" ++ entry.names[0] ++
+                "' must set exactly one of handler / outcome_handler");
+        }
+    }
+}
+
 /// One dispatched call's output, plus whether the tool itself reported
 /// failure. Only a tool that HAS a failure channel of its own can set the
 /// flag -- today that is an MCP server marking a result `isError: true`.
@@ -309,7 +386,16 @@ pub fn dispatchDetailed(
 ) !DispatchOutcome {
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
-            const text = try entry.handler(allocator, mcp, req);
+            if (entry.outcome_handler) |run| {
+                var outcome = try run(allocator, mcp, req);
+                if (entry.run_status) |read| {
+                    const status = read(allocator, outcome.text);
+                    outcome.run_failed = outcome.run_failed or status.failed;
+                    outcome.exit_code = status.exit_code;
+                }
+                return outcome;
+            }
+            const text = try entry.handler.?(allocator, mcp, req);
             const status = if (entry.run_status) |read| read(allocator, text) else shell_tool.RunStatus{};
             return .{ .text = text, .run_failed = status.failed, .exit_code = status.exit_code };
         }
@@ -482,6 +568,18 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     const bg_raw = args.primaryAliasArg(req.args, "run_in_background") orelse "false";
     const bg = parseBool(bg_raw);
     if (bg) {
+        // The background path owns the command's output file and tells the
+        // model to `Read` it. A command that redirects its own stdout, or
+        // backgrounds itself a second time with `&`, makes that report
+        // false, so it is refused here rather than started and mis-reported.
+        // See `bash_security.backgroundOutputConflict`.
+        if (bash_security.backgroundOutputConflict(cmd)) |reason| {
+            return std.fmt.allocPrint(
+                allocator,
+                "$ {s}\n[background_task_started=false]\nerror: {s}\n",
+                .{ cmd, reason },
+            );
+        }
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
         defer if (title_owned) |buf| allocator.free(buf);
         const title = title_owned orelse "shell background task";
@@ -489,7 +587,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         defer allocator.free(sandboxed_command);
         const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, "background shell command", "shell", "normal", "");
         defer allocator.free(raw);
-        return renderManagedBackgroundShellStart(allocator, cmd, raw);
+        return renderManagedBackgroundShellStart(allocator, cmd, raw, req.collects_background_outcome);
     }
     // settings-02: apply the `[env]` config table to the spawned shell when
     // a runtime config is plumbed through. Empty slice (no config) preserves
@@ -503,16 +601,163 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
     };
     const child_env: shell_tool.ChildEnv = .{ .settings_env = settings_env, .session_id = req.session_id };
-    return shell_tool.runWithSnapshotAndEnv(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits);
+    const output = try shell_tool.runWithSnapshotEnvAndTools(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits, req.search_tools);
+    errdefer allocator.free(output);
+    try creditBashFileView(allocator, req.cwd, cmd, output);
+    return output;
 }
 
-fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
+/// Credit a `cat`/`head`/`grep`-style Bash command as a read of the file it
+/// printed, so a following Edit or Write on that file is not refused for want
+/// of a Read.
+///
+/// Documented (tools reference, Edit tool behavior): "Claude can also edit a
+/// file without a separate Read after viewing it with a Bash command such as
+/// `cat` or `grep`. Those commands are `cat`, `nl`, `bat`, `batcat`, `head`,
+/// `tail`, `sed -n 'X,Yp'`, `grep`, `egrep`, `fgrep`, and `rg`, each run on
+/// one file with no pipes or redirects. If the command printed none of the
+/// file's text, as when a search matches nothing, the read-before-edit check
+/// still applies." Write says the same: "Viewing the file with Bash also
+/// satisfies this requirement under the same rules."
+///
+/// zcode recorded a read only from its OWN file tools, so a session that
+/// looked at a file with `cat` -- which is what a model does when it wants
+/// the raw bytes rather than numbered lines -- then had every Write to it
+/// refused with "has not been read yet in this session", for a file it had
+/// just displayed in full.
+///
+/// Two conditions here, both read off the shell result's own contract fields
+/// rather than by re-parsing its text: the command EXITED 0, and it printed
+/// something. `[noOutputExpected=true]` is emitted exactly when a successful
+/// command wrote nothing to stdout or stderr, which is one of the documented
+/// "printed none of the file's text" cases (a `grep` that matched nothing).
+///
+/// They are NOT the whole rule, and must not be read as if they were. A
+/// `grep -c`/`-l`/`-L`, an `rg -c`/`-l` or a `sed -n '$='` also prints none of
+/// the file's text, yet exits 0 and prints a count or a filename, so both
+/// gates here wave it through. The commands that summarise instead of showing
+/// are refused structurally, inside `bash_file_access.viewedFile`, which is
+/// the only place that knows what each flag means.
+fn creditBashFileView(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    command: []const u8,
+    output: []const u8,
+) !void {
+    if (std.mem.indexOf(u8, output, "[exit_code=0]") == null) return;
+    if (std.mem.indexOf(u8, output, "[noOutputExpected=true]") != null) return;
+
+    const viewed = try bash_file_access.viewedFile(allocator, command) orelse return;
+    defer allocator.free(viewed);
+
+    const helpers = @import("helpers.zig");
+    const abs = helpers.normalizePath(allocator, cwd, viewed) catch return;
+    defer allocator.free(abs);
+    // Only an existing regular file: a `grep` over a path that no longer
+    // exists, or over a directory, viewed no file's contents.
+    const st = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch return;
+    if (st.kind != .file) return;
+
+    file_tool.trackerRecordRead(allocator, abs);
+}
+
+/// Render the `[background_task_started=true]` result AND start accounting for
+/// the command, which are one step rather than two.
+///
+/// A `run_in_background` command is double-forked away through `nohup`
+/// (`task.spawnDetachedScript`), so it is not this process's child: there is
+/// no handle to wait on and no SIGCHLD to hear. Until this registration
+/// existed, the documented "a run in non-interactive mode with the `-p` flag
+/// stays open after its result until that command exits" was implemented for
+/// the OTHER way a command gets backgrounded (a foreground command moved along
+/// at its timeout) and was a pure race here: whether the command's effects
+/// landed before the process exited depended on machine load, which made the
+/// same commit pass on an idle box and fail on a loaded two-core CI runner.
+///
+/// Registering the pid is what turns that race into a wait -- see
+/// `core/detached_commands.zig`.
+///
+/// The envelope is also the one place the retrieval affordance is either kept
+/// or broken. It used to say `[background_output=<path>]` -- here is the file
+/// with the command's output -- and then `[noOutputExpected=true]` on the very
+/// next line, which is the opposite statement, followed by a verbatim re-dump
+/// of the `id=/pid=/status=/output=` block the three bracket lines above had
+/// just reported. A model reading that has been told the output both exists
+/// and does not, twice over, which is how "`Read` the path if you need to see
+/// it -- no other tool is needed" (the Bash description) turns into a hunt
+/// through ToolSearch and TaskGet. There is output; it is in a file; say that
+/// once.
+fn renderManagedBackgroundShellStart(
+    allocator: std.mem.Allocator,
+    command: []const u8,
+    raw: []const u8,
+    collects_outcome: bool,
+) ![]u8 {
     const task_id = fieldValue(raw, "id") orelse "";
     const output_path = fieldValue(raw, "output") orelse "";
+    const pid_text = fieldValue(raw, "pid") orelse "";
+    if (pid_text.len > 0) {
+        if (std.fmt.parseInt(i64, pid_text, 10)) |pid| {
+            _ = detached_commands.adopt(pid);
+        } else |_| {}
+    }
+    // `taskRun` answers with a failure sentence instead of a field block when
+    // it could not start the command ("task command is empty", "task already
+    // running", ...). It has no id and no log, so dressing it up as a started
+    // background task would be a lie; pass it through as what it is.
+    if (task_id.len == 0 or output_path.len == 0) {
+        return std.fmt.allocPrint(
+            allocator,
+            "$ {s}\n[background_task_started=false]\n{s}\n",
+            .{ command, raw },
+        );
+    }
+    // bench-r19 background-process: the last sentence used to be "nothing has
+    // to be polled, because you are re-invoked when the command exits", which
+    // told the model its work here was done. In a `--print` run it then ended
+    // the turn on a promise ("I'll confirm once the build finishes") that no
+    // later turn existed to keep. The run now really does wait and take one
+    // more turn (`agent_runtime.zig`), so the claim is true -- but it has to
+    // say what that turn is for, or it still reads as "do nothing".
+    //
+    // `[background_task_pid=]` stays, because `TaskStop` and the user's own
+    // `/tasks` view need it, and it is now labelled: every live run that saw
+    // this envelope tried `kill -0`/`ps -p` on that pid and was told the
+    // command had already exited. A pid that is not a liveness handle must
+    // not be offered as the way to check.
+    //
+    // bench-r21 fix-up: the reason this sentence gave was the shell sandbox,
+    // which is now opt-in and off by default -- so "refused by the shell
+    // sandbox" is false in a default session, where `ps -p <pid>` is
+    // auto-allowed as a read-only command and answers. The reason that holds
+    // in every session is what the pid IS: the wrapper shell zcode started
+    // and kept for `TaskStop`, not the command, with the task's output file
+    // as the record of what the command did. The sandbox stays named as the
+    // case where the probe cannot even be attempted.
+    // bench-r19 fix-up: the extra turn is promised ONLY to the run that takes
+    // it. The loop's hold is gated on a non-interactive run at depth 0
+    // (`agent_tools.runCollectsBackgroundOutcome`), so in an interactive REPL
+    // and in every subagent the unconditional sentence was false -- and a
+    // false "you will be given a turn for this" is exactly the sentence that
+    // made the model end its turn on a promise in the first place. The other
+    // arm keeps the instruction that is true everywhere: read the file before
+    // reporting a result.
+    const collection_sentence: []const u8 = if (collects_outcome)
+        "It keeps running until it exits, this run stays open for it, and you then get one more turn to report the outcome -- " ++
+            "so carry on with other work now, and when that turn comes `Read` the output file and say what the command actually did rather than what you expected. "
+    else
+        "It keeps running until it exits, so carry on with other work now -- and before you report what it did, `Read` the output file and say what is actually in it: " ++
+            "do not report a result you have not read, and do not end your turn promising one.\n" ++
+            "If you need the outcome in THIS turn, keep working and `Read` the file again later in the turn rather than waiting in the foreground. ";
+
     return std.fmt.allocPrint(
         allocator,
-        "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_output={s}]\n[noOutputExpected=true]\n{s}\n",
-        .{ command, task_id, output_path, raw },
+        "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_task_pid={s}]\n[background_output={s}]\n" ++
+            "The command is running detached and its output -- stdout and stderr -- is being captured to the path above. " ++
+            "`Read` that path when you want to see it; no other tool is needed. " ++
+            "{s}" ++
+            "The pid above is the wrapper shell, for stopping the command (TaskStop id={s}), NOT for checking on it: it is not a liveness handle, and under an OS sandbox profile a `ps`/`kill -0` on it is refused and looks exactly like a command that has already exited. Read the output file instead.\n",
+        .{ command, task_id, pid_text, output_path, collection_sentence, task_id },
     );
 }
 
@@ -562,7 +807,15 @@ fn handleFileRead(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Too
             }
         }
     }
-    return file_tool.readRange(allocator, req.cwd, path, max_bytes, offset, limit);
+    // The documented `allow_large` escape hatch: with it set, the read is
+    // sized against the room left in the session's context window rather than
+    // against `resolveReadMaxBytes` and the token cap. Without the parameter
+    // a user who asks for a whole 350 KB file gets a refusal and a paging
+    // loop, which is the one case the parameter exists for.
+    const allow_large = parseBool(getArg(req.args, "allow_large") orelse "false");
+    return file_tool.readRangeOpts(allocator, req.cwd, path, max_bytes, offset, limit, .{
+        .allow_large = allow_large,
+    });
 }
 
 /// tools-19: parse a PDF page range like "5" (single page) or "1-5"
@@ -646,7 +899,7 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
-    return file_tool.multiEdit(allocator, req.cwd, path, edits_json);
+    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved);
 }
 
 fn handleGitStatus(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -815,7 +1068,14 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
         if (edit_mode == .delete) break :blk ""; // unused
         return missingArg(allocator, "source");
     };
-    const cell_type = getArg(req.args, "cell_type") orelse "code";
+    // An ABSENT `cell_type` arrives as the empty string, not as "code".
+    // Defaulting it here erased the difference between "the caller asked for
+    // a code cell" and "the caller named no type at all", and `insert`
+    // documents the second as a refusal: "Requires `cell_type` set to `code`
+    // or `markdown`". With the default applied first, a typeless insert wrote
+    // a code cell and reported success. `notebookEditAt` owns the per-mode
+    // rule -- see `notebook.EditMode.requiresCellType`.
+    const cell_type = std.mem.trim(u8, getArg(req.args, "cell_type") orelse "", " \t\r\n");
     // `cell_number` is zcode's 0-based position; `cell_id` is the
     // reference's field, which carries the notebook's OWN nbformat cell
     // identifier (a string). Both land here, so the value is classified
@@ -831,20 +1091,29 @@ fn handleNotebookEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req:
 
 // --- Task handlers ---
 
-fn handleTask(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+fn handleTask(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) !DispatchOutcome {
     const action = getArg(req.args, "action") orelse "list";
     if (std.mem.eql(u8, action, "create")) return taskCreate(allocator, req);
-    if (std.mem.eql(u8, action, "get")) return taskGet(allocator, req);
-    if (std.mem.eql(u8, action, "update")) return taskUpdate(allocator, req);
-    if (std.mem.eql(u8, action, "stop")) return taskStop(allocator, req);
-    if (std.mem.eql(u8, action, "output")) return taskOutput(allocator, req);
-    if (std.mem.eql(u8, action, "run")) return taskRun(allocator, req);
-    if (std.mem.eql(u8, action, "poll")) return taskPoll(allocator, req);
-    if (std.mem.eql(u8, action, "claim")) return taskClaim(allocator, req);
-    return ext_tool.taskList(allocator, req.cwd, getArg(req.args, "status"));
+    const text = if (std.mem.eql(u8, action, "get"))
+        try taskGet(allocator, req)
+    else if (std.mem.eql(u8, action, "update"))
+        try taskUpdate(allocator, req)
+    else if (std.mem.eql(u8, action, "stop"))
+        try taskStop(allocator, req)
+    else if (std.mem.eql(u8, action, "output"))
+        try taskOutput(allocator, req)
+    else if (std.mem.eql(u8, action, "run"))
+        try taskRun(allocator, req)
+    else if (std.mem.eql(u8, action, "poll"))
+        try taskPoll(allocator, req)
+    else if (std.mem.eql(u8, action, "claim"))
+        try taskClaim(allocator, req)
+    else
+        try ext_tool.taskList(allocator, req.cwd, getArg(req.args, "status"));
+    return .{ .text = text };
 }
 
-fn handleTaskCreate(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+fn handleTaskCreate(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) !DispatchOutcome {
     return taskCreate(allocator, req);
 }
 
@@ -876,11 +1145,15 @@ fn handleTaskClaim(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: To
     return taskClaim(allocator, req);
 }
 
-fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
+fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) !DispatchOutcome {
     // tools-24: `subject`/`description` are the reference-exact field names
     // (cc_system_prompt_2.1.261.md: "TaskCreate (subject, description,
     // activeForm, metadata)"); `title`/`summary` stay accepted synonyms.
-    const title = getArg(req.args, "subject") orelse getArg(req.args, "title") orelse return missingArg(allocator, "subject");
+    // A missing `subject` keeps the plain-text refusal it has always had:
+    // only the TaskCreated-hook block is documented to be the tool's *error*,
+    // and relabelling argument validation here is a separate question.
+    const title = getArg(req.args, "subject") orelse getArg(req.args, "title") orelse
+        return .{ .text = try missingArg(allocator, "subject") };
     const summary = getArg(req.args, "description") orelse getArg(req.args, "summary") orelse "";
     const owner = getArg(req.args, "owner") orelse "";
     const priority = getArg(req.args, "priority") orelse "normal";
@@ -891,10 +1164,15 @@ fn taskCreate(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
     // unchanged for the record to validate + store opaquely (swarm-tasks-03/04).
     const active_form = getArg(req.args, "activeForm") orelse getArg(req.args, "active_form") orelse "";
     const metadata = getArg(req.args, "metadata") orelse "";
-    return ext_tool.taskCreateWithOptions(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
-        error.InvalidTaskMetadata => allocator.dupe(u8, "task create failed: metadata must be a JSON object"),
-        else => err,
+    const created = ext_tool.taskCreateWithOptionsDetailed(allocator, req.cwd, title, summary, owner, priority, deps, command, active_form, metadata) catch |err| switch (err) {
+        error.InvalidTaskMetadata => return .{ .text = try allocator.dupe(u8, "task create failed: metadata must be a JSON object") },
+        else => return err,
     };
+    // The documented TaskCreated contract: "Claude Code deletes the task and
+    // returns your message to Claude as the tool's error." `created.blocked`
+    // is set only on that path, so the refusal arrives in the `tool_result`
+    // with `is_error: true` instead of reading like a created task.
+    return .{ .text = created.text, .is_error = created.blocked };
 }
 
 fn taskGet(allocator: std.mem.Allocator, req: ToolExecutionRequest) ![]u8 {
@@ -1320,129 +1598,498 @@ fn handleSleep(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
     return std.fmt.allocPrint(allocator, "slept for {d} seconds", .{seconds});
 }
 
-/// True when `branch` already exists as a local ref in the repo at `cwd`.
-/// Any failure to run/parse `git rev-parse` (not a git repo, git missing,
-/// etc.) is treated as "does not exist" so the caller falls through to the
-/// create-new-branch path, which will itself surface a clear git error if
-/// something is actually wrong with the repo.
-fn branchExistsInRepo(allocator: std.mem.Allocator, cwd: []const u8, branch: []const u8) bool {
-    const ref = std.fmt.allocPrint(allocator, "refs/heads/{s}", .{branch}) catch return false;
-    defer allocator.free(ref);
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "rev-parse", "--verify", "--quiet", ref },
-        .cwd = .{ .path = cwd },
-        .stdout_limit = .limited(4 * 1024),
-        .stderr_limit = .limited(4 * 1024),
-    }) catch return false;
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    return result.term == .exited and result.term.exited == 0;
-}
-
+/// bench-r19: create the session's worktree and MOVE the session into it.
+///
+/// Three things used to go wrong here, and all three are now the shared
+/// launch-path implementation's job instead of this handler's:
+///
+///   1. `name` was required. The documented call is `{}` -- the worktree name
+///      is optional on both routes -- so a bare `EnterWorktree` was answered
+///      with `missing required field 'name'` and the session never moved.
+///   2. The handler ran `git worktree add` itself and fired `WorktreeCreate`
+///      afterwards as a fire-and-forget observer, discarding its stdout. But
+///      "Configuring a WorktreeCreate hook replaces that default git
+///      behavior" and the hook "must return the path to the created worktree
+///      directory" (hooks, WorktreeCreate): the hook IS the creation, its
+///      path is the worktree, and "If the hook fails or produces no path,
+///      worktree creation fails with an error". `worktree_launch.createWorktree`
+///      already implements exactly that for `--worktree`, down to the
+///      dot-segment and separate-checkout refusals, so this delegates to it.
+///   3. The origin was recorded as `.git` unconditionally, so a hook-created
+///      directory -- one git never registered -- was left with no release
+///      route, because `WorktreeRemove` is the only way back from a hook's
+///      worktree.
 fn handleEnterWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
-    // tools-missed-71: `name` is the reference's field (deferred one-liner:
-    // "EnterWorktree (name)"). When `path`/`branch` are not given explicitly,
-    // derive the conventional sibling layout: path=../<name>, branch=<name>.
-    const name_arg = getArg(req.args, "name");
-    var derived_path_buf: ?[]u8 = null;
-    defer if (derived_path_buf) |buf| allocator.free(buf);
-    const path: []const u8 = getArg(req.args, "path") orelse blk: {
-        const n = name_arg orelse return missingArg(allocator, "name");
-        derived_path_buf = try std.fmt.allocPrint(allocator, "../{s}", .{n});
-        break :blk derived_path_buf.?;
-    };
-    const branch = getArg(req.args, "branch") orelse name_arg;
-    var argv_buf = std.array_list.Managed([]const u8).init(allocator);
-    defer argv_buf.deinit();
-    try argv_buf.append("git");
-    try argv_buf.append("worktree");
-    try argv_buf.append("add");
-    if (branch) |b| {
-        // tools-missed-71: the schema promises "Branch name (created if not
-        // exists)". `git worktree add <path> <branch>` only WORKS when
-        // `<branch>` already exists (it checks the ref out); a genuinely new
-        // branch name needs `-b <branch>` instead, or git refuses with
-        // "invalid reference: <branch>". Check existence first so the common
-        // "spin up a fresh worktree on a fresh branch" case (e.g. `name`
-        // alone) actually creates the branch instead of erroring.
-        if (branchExistsInRepo(allocator, req.cwd, b)) {
-            try argv_buf.append(path);
-            try argv_buf.append(b);
-        } else {
-            try argv_buf.append("-b");
-            try argv_buf.append(b);
-            try argv_buf.append(path);
-        }
-    } else {
-        try argv_buf.append(path);
-    }
+    var wt = worktree_launch.createWorktreeFor(allocator, req.cwd, .{
+        // tools-missed-71: `name` is the reference's field (deferred
+        // one-liner: "EnterWorktree (name)"). `path` is documented too --
+        // "Claude can switch directly to another one ... by calling
+        // EnterWorktree with the target path" (worktrees, "Ask Claude to
+        // create a worktree") -- and `branch` stays a zcode extension. All
+        // three are optional.
+        .name = getArg(req.args, "name"),
+        .path = getArg(req.args, "path"),
+        .branch = getArg(req.args, "branch"),
+    }) catch |err| return enterWorktreeError(allocator, err);
+    defer wt.deinit(allocator);
 
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = argv_buf.items,
-        .cwd = .{ .path = req.cwd },
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-    }) catch |err| {
-        return std.fmt.allocPrint(allocator, "worktree error: {s}", .{@errorName(err)});
-    };
-    defer allocator.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0) {
-        // hooks-permissions-03: fire WorktreeCreate for the model-facing
-        // EnterWorktree tool (reference schema: `{name: string}`). Best-
-        // effort/fire-and-forget, like every other observability-only event
-        // in this file's dispatch layer.
-        fireWorktreeCreateHook(allocator, req.cwd, name_arg orelse std.fs.path.basename(path));
-        return result.stdout;
-    }
-    defer allocator.free(result.stdout);
-    return std.fmt.allocPrint(allocator, "worktree failed: {s}", .{std.mem.trim(u8, result.stderr, " \t\r\n")});
+    // bench-r18: "A session becomes isolated when you start it with
+    // `--worktree` but not `--tmux`, or Claude moves it with
+    // `EnterWorktree`" -- so this is the second route that leaves a worktree
+    // for `ExitWorktree` to exit, and its documented input carries no path.
+    // `wt.path` is already absolute, which matters because `ExitWorktree` can
+    // be called from a different working directory.
+    //
+    // bench-r19: and the origin is now whoever actually created it. A
+    // hook-created worktree must be released through `WorktreeRemove`; git
+    // cannot remove a directory it never knew about.
+    // bench-r19 FIX-UP: installing this is also what MOVES the session.
+    // `agent_runtime.syncSessionWorktreeCwd` runs right after this dispatch
+    // returns and points `shell_cwd` -- and so the next
+    // `ToolExecContext.cwd`, which is what every relative path in a tool call
+    // resolves against -- at `wt.path`. Without that half, the sentence
+    // below, the hook payload's `cwd` and `$ZCODE_CWD` all described a
+    // directory the session was not actually working in.
+    //
+    // "The move takes the session's working directory, write access, and
+    // project configuration such as CLAUDE.md and settings to that location"
+    // (worktrees, "Ask Claude to create a worktree"). The working directory
+    // and the write access move; the CONFIGURATION half does not yet -- the
+    // session's `.claude/` discovery root (`HookContext.cwd`,
+    // `instructions.discover`) is still the directory the session launched
+    // in. That is a narrower claim than the tool result makes, and the
+    // result deliberately says only where the session is working.
+    session_worktree.install(wt.path, if (wt.from_hook) .hook else .git);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "entered worktree {s}\nThe session is now working in this directory; call ExitWorktree when the work is done.\n",
+        .{wt.path},
+    );
 }
 
-/// hooks-permissions-03: see `handleEnterWorktree`'s call site.
-fn fireWorktreeCreateHook(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8) void {
-    var result = hooks_mod.runEvent(allocator, .{
-        .event = .worktree_create,
-        .cwd = cwd,
-        .worktree_name = name,
-    }) catch return;
-    result.deinit(allocator);
+/// The documented refusals, phrased for the model rather than for a terminal.
+/// Each one is a `.{ .is_error = true }` tool result, never a silent fall back
+/// to the main checkout: "If the hook fails or produces no path, worktree
+/// creation fails with an error."
+fn enterWorktreeError(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
+    return switch (err) {
+        error.NotAGitRepo => allocator.dupe(u8, "worktree failed: this directory is not inside a git repository, and no WorktreeCreate hook is configured to create one."),
+        error.GitCommandFailed => allocator.dupe(u8, "worktree failed: `git worktree add` did not succeed."),
+        error.InvalidWorktreeName => allocator.dupe(u8, "worktree failed: that name cannot be used as a worktree name -- no leading '-', no absolute path, no '.'/'..' component, no whitespace."),
+        error.HookFailed => allocator.dupe(u8, "worktree failed: the WorktreeCreate hook exited non-zero, so no worktree was created."),
+        error.HookPrintedNoPath => allocator.dupe(u8, "worktree failed: the WorktreeCreate hook printed no worktree path on stdout."),
+        error.HookPathNotADirectory => allocator.dupe(u8, "worktree failed: the path the WorktreeCreate hook returned is not a directory."),
+        error.HookPathRefused => allocator.dupe(u8, "worktree failed: refusing the path the WorktreeCreate hook returned -- it is not a separate checkout. Have the hook create its directories outside any git repository."),
+        else => err,
+    };
 }
 
 /// hooks-permissions-03: see `handleExitWorktree`'s call site.
-fn fireWorktreeRemoveHook(allocator: std.mem.Allocator, cwd: []const u8, worktree_path: []const u8) void {
+///
+/// bench-r18: the outcome now MATTERS, so it is reported rather than
+/// discarded. "Hook exits 0: if the worktree's directory is still there,
+/// remove it yourself, because Claude Code doesn't fall back to git." "Hook
+/// exits non-zero: the removal fails if the directory at `worktree_path`
+/// still exists afterward, and the worktree stays on disk with no git
+/// fallback. A hook that deleted the directory before exiting non-zero counts
+/// as removed." (hooks, WorktreeRemove.) Both sentences are decided by the
+/// same two facts -- did a hook run, and is the directory gone now -- so this
+/// returns them and lets the caller phrase the answer.
+const WorktreeRemoveHookOutcome = struct {
+    /// A `WorktreeRemove` hook was configured and ran. False means the
+    /// documented "No WorktreeRemove hook" arm: Claude Code falls back to
+    /// git.
+    ran: bool,
+    /// The hook ended badly: a non-zero exit, a timeout, a spawn error, or a
+    /// hook that blocked the event.
+    failed: bool,
+};
+
+fn fireWorktreeRemoveHook(allocator: std.mem.Allocator, cwd: []const u8, worktree_path: []const u8) WorktreeRemoveHookOutcome {
     var result = hooks_mod.runEvent(allocator, .{
         .event = .worktree_remove,
         .cwd = cwd,
         .worktree_path = worktree_path,
-    }) catch return;
-    result.deinit(allocator);
+    }) catch return .{ .ran = false, .failed = false };
+    defer result.deinit(allocator);
+    return .{ .ran = result.ran, .failed = result.failed or result.blocked };
 }
 
+/// Is `path` a directory that still exists? The one question both
+/// `WorktreeRemove` arms turn on -- the hook is judged by whether the
+/// directory is gone afterward, not by its exit code alone.
+fn worktreeDirStillThere(path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{}) catch return false;
+    dir.close(rt.io);
+    return true;
+}
+
+/// bench-r18 fix-up: the one spelling of a directory that two different
+/// spellings of it both reduce to.
+///
+/// `std.fs.path.resolve` handles `.`, `..`, repeated and trailing separators
+/// and makes the result absolute against `base`. The realpath on top is what
+/// catches a symlinked prefix -- on macOS the session's worktree under
+/// `/var/folders/...` and the `/tmp/...` the model names are the same
+/// directory through a symlink, and a string compare of the two says
+/// otherwise. A directory that cannot be realpath'd (already gone, or
+/// unreadable) keeps the resolved spelling, which is still better than the
+/// raw argument.
+fn canonicalDirPath(allocator: std.mem.Allocator, base: []const u8, path: []const u8) ![]u8 {
+    const resolved = try std.fs.path.resolve(allocator, &.{ base, path });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    // `resolve` does not make a relative result absolute (it only simulates
+    // the `.`/`..` walk), so which realpath entry point applies depends on
+    // what came out.
+    const n = if (std.fs.path.isAbsolute(resolved))
+        std.Io.Dir.realPathFileAbsolute(rt.io, resolved, &buf) catch return resolved
+    else
+        std.Io.Dir.cwd().realPathFile(rt.io, resolved, &buf) catch return resolved;
+    if (n == 0) return resolved;
+    allocator.free(resolved);
+    return allocator.dupe(u8, buf[0..n]);
+}
+
+/// bench-r18: does this worktree hold work that `discard_changes` has to
+/// consent to throwing away?
+///
+/// "`discard_changes` must be `true` when removing a worktree that has
+/// uncommitted files or unmerged commits." (agent-sdk/typescript,
+/// ExitWorktree.) Both halves are asked of git, and the documented LIMIT is
+/// that git is the only thing asked: "Claude Code uses git to look for
+/// changed or untracked files, so it finds none in a worktree that isn't a
+/// git checkout or inside one, even when the directory holds uncommitted
+/// work." (hooks, WorktreeRemove.)
+///
+/// bench-r18 FIX-UP: that limit is about what git CAN SEE, not about what
+/// happens when git cannot be asked at all, and the first version collapsed
+/// the two into a single `return false`. The sharp edge was the capture
+/// limit: `std.process.run` with `.stdout_limit` returns
+/// `error.StreamTooLong` and DISCARDS the whole capture the instant the
+/// output passes it (the same trap `tools/shell.zig` documents at its
+/// `capture_ceiling`), so a worktree dirty enough for `git status
+/// --porcelain` to exceed the limit reported itself clean -- and the
+/// hook-origin fallback arm then ran `git worktree remove --force` on it. So
+/// the three answers are now distinct, and only a clean git answer or the
+/// documented non-checkout case means "nothing to consent to".
+const WorktreeWork = enum {
+    /// git answered, and there is nothing uncommitted or unmerged. Also the
+    /// documented non-git-checkout case: git ran and said "not a repository",
+    /// which is a real answer and the one a `WorktreeCreate` hook's
+    /// non-git directory must get, or releasing it would be impossible.
+    none,
+    /// git answered, and there is work removal would destroy.
+    some,
+    /// git could not be asked: it failed to spawn, was killed, or produced
+    /// more output than the capture allowed. NOT an answer, so the caller
+    /// must not read it as "clean".
+    unknown,
+};
+
+/// How much `git status --porcelain` output is captured before
+/// `std.process.run` gives up with `error.StreamTooLong`. Generous, because a
+/// clean worktree prints nothing at all and only a dirty one can get near it
+/// -- and passing it is now reported as `unknown` rather than silently
+/// becoming "clean".
+///
+/// A `var` purely so the test below can exercise the `unknown` arm without
+/// building a worktree with sixteen thousand untracked files in it. Nothing
+/// in the program writes it.
+var worktree_status_capture_limit: usize = 4 * 1024 * 1024;
+
+fn worktreeWork(allocator: std.mem.Allocator, path: []const u8) WorktreeWork {
+    // "changed or untracked files" -- the porcelain format is empty when
+    // there are none and non-empty when there are.
+    const status = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "status", "--porcelain" },
+        .stdout_limit = .limited(worktree_status_capture_limit),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(status.stdout);
+    defer allocator.free(status.stderr);
+    // A signal (or any non-exit term) is git not answering; a non-zero EXIT
+    // is git answering "this is not a git checkout", which is the documented
+    // limit above and a real "no work found".
+    if (status.term != .exited) return .unknown;
+    if (status.term.exited != 0) return .none;
+    if (std.mem.trim(u8, status.stdout, " \t\r\n").len > 0) return .some;
+
+    // "unmerged commits": commits in this worktree's HEAD that the checkout
+    // it was branched from cannot reach. The main checkout is found from the
+    // worktree itself (`--git-common-dir` is the MAIN checkout's git
+    // directory for a linked worktree), so this works for any worktree the
+    // call names, not only the one the session was launched into.
+    const main_checkout = gitMainCheckout(allocator, path) orelse return .none;
+    defer allocator.free(main_checkout);
+    const base = gitHeadSha(allocator, main_checkout) orelse return .none;
+    defer allocator.free(base);
+    var range_buf: [96]u8 = undefined;
+    const range = std.fmt.bufPrint(&range_buf, "{s}..HEAD", .{base}) catch return .unknown;
+    const ahead = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "rev-list", "--count", range },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return .unknown;
+    defer allocator.free(ahead.stdout);
+    defer allocator.free(ahead.stderr);
+    if (ahead.term != .exited) return .unknown;
+    if (ahead.term.exited != 0) return .none;
+    const count = std.fmt.parseInt(usize, std.mem.trim(u8, ahead.stdout, " \t\r\n"), 10) catch return .unknown;
+    return if (count > 0) .some else .none;
+}
+
+/// The main checkout a linked worktree belongs to, from the worktree itself:
+/// `--git-common-dir` is the main checkout's `.git` directory (and the
+/// repository's own for the main checkout), so its parent is the checkout
+/// root. Null when git cannot answer.
+fn gitMainCheckout(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir" },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const git_dir = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (git_dir.len == 0) return null;
+    const parent = std.fs.path.dirname(git_dir) orelse return null;
+    if (parent.len == 0) return null;
+    return allocator.dupe(u8, parent) catch null;
+}
+
+/// `git -C <dir> rev-parse HEAD`, or null when there is no commit to name
+/// (an unborn branch) or git cannot answer.
+fn gitHeadSha(allocator: std.mem.Allocator, dir: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", dir, "rev-parse", "HEAD" },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+    const sha = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (sha.len == 0) return null;
+    return allocator.dupe(u8, sha) catch null;
+}
+
+/// `ExitWorktree`: leave the session's worktree, keeping or removing it.
+///
+/// bench-r18: the documented input is `{action: "keep"|"remove",
+/// discard_changes?: boolean}` -- "Exits the CURRENT git worktree and returns
+/// to the original working directory" (agent-sdk/typescript, ExitWorktree) --
+/// so there is no `path` in it, and demanding one made the whole tool
+/// uncallable in the shape the model is documented to call it in. The session
+/// worktree comes from `core/session_worktree.zig`, which `--worktree` and
+/// `EnterWorktree` both install; `path` stays accepted as an explicit
+/// override for a worktree other than the session's own.
+///
+/// Which route removes it is decided by WHO MADE IT, not by what git will
+/// accept:
+///
+///   * hook-created -- "Configuring a WorktreeCreate hook replaces that
+///     default git behavior", and the paired `WorktreeRemove` hook is how it
+///     is released: "Hook exits 0: if the worktree's directory is still
+///     there, remove it yourself, because Claude Code doesn't fall back to
+///     git." Shelling out to `git worktree remove` on such a path is the one
+///     thing the docs say Claude Code does not do, and git refuses a
+///     directory it never registered anyway -- which is how a hook-created
+///     worktree used to end a run still on disk, with its create hook's
+///     branch/container/lease never released.
+///   * git-created -- `git worktree remove` does the removal, and the hook
+///     runs afterwards only as a notification (hooks-permissions-03's
+///     behaviour, kept). The documented event is about a hook-created
+///     worktree -- "runs when Claude Code cleans up a worktree that your
+///     `WorktreeCreate` hook created" -- so on this arm it is an observer
+///     whose exit code decides nothing, not the removal mechanism.
+///
+/// The "No WorktreeRemove hook" arm of a hook-created worktree is the
+/// documented git fallback: "Claude Code removes the path your WorktreeCreate
+/// hook returned as `git worktree remove --force` would, so a worktree git
+/// recognizes is removed. A worktree git doesn't recognize ... stays on disk."
 fn handleExitWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
-    const path = getArg(req.args, "path") orelse return missingArg(allocator, "path");
-    // tools-missed-71: `action` (keep|remove) -- the reference's deferred
-    // one-liner is "ExitWorktree (action keep|remove)". `keep` (the default
-    // was previously "always remove") leaves the worktree directory and its
-    // branch untouched; `remove` deletes the linked worktree as before.
+    const explicit_path = getArg(req.args, "path");
+    const session_path = session_worktree.path();
+    const path = explicit_path orelse session_path orelse
+        return allocator.dupe(u8, "no active worktree session to exit: this session was not started with --worktree and has not entered a worktree with EnterWorktree. Pass `path` to exit a specific worktree.");
+
+    // The git queries and the directory check below run with THIS process's
+    // working directory, not `req.cwd`, so they need the path resolved. The
+    // session's own worktree is already absolute; only the zcode-only
+    // explicit `path` can be relative, and `git worktree remove` keeps
+    // receiving it as given because that one runs with `cwd = req.cwd`.
+    const abs_path = canonicalDirPath(allocator, req.cwd, path) catch
+        try allocator.dupe(u8, path);
+    defer allocator.free(abs_path);
+
+    // Only the SESSION's own worktree carries a remembered origin. An
+    // explicit `path` naming some other directory is judged by git, which is
+    // the pre-r18 behaviour and the only thing knowable about it.
+    //
+    // bench-r18 FIX-UP: compared RESOLVED, not as typed. The first version
+    // compared the raw `path` argument string to the remembered session
+    // path, so every other spelling of the same directory -- `.` from inside
+    // the worktree, a trailing slash, a relative `../<name>`, a symlinked
+    // prefix (`/tmp` on macOS) -- answered "not the session's worktree". A
+    // hook-created worktree was then sent to `git worktree remove`, the one
+    // thing the docs say Claude Code does not do for it: git refuses a
+    // directory it never registered, the `WorktreeRemove` hook never fires,
+    // and the create hook's branch/container/lease leaks. The same string
+    // compare also left the binding installed after a successful removal
+    // through an explicit path, so `session_worktree` kept naming a deleted
+    // directory.
+    const is_session_worktree = blk: {
+        const sp = session_path orelse break :blk false;
+        if (explicit_path == null) break :blk true;
+        const abs_session = canonicalDirPath(allocator, req.cwd, sp) catch
+            break :blk std.mem.eql(u8, explicit_path.?, sp);
+        defer allocator.free(abs_session);
+        break :blk std.mem.eql(u8, abs_path, abs_session);
+    };
+    const hook_created = is_session_worktree and session_worktree.origin() == .hook;
+
+    // tools-missed-71: `action` (keep|remove) -- the reference's input type is
+    // `{action: "keep" | "remove", discard_changes?: boolean}`. `keep` leaves
+    // the worktree directory and its branch untouched; `remove` deletes it.
     const action = getArg(req.args, "action") orelse "remove";
-    if (std.mem.eql(u8, action, "keep")) {
+    if (std.ascii.eqlIgnoreCase(action, "keep")) {
+        if (is_session_worktree) session_worktree.clear();
         return std.fmt.allocPrint(allocator, "worktree kept: {s} (not removed; branch and files remain for later use)", .{path});
     }
+    if (!std.ascii.eqlIgnoreCase(action, "remove")) {
+        return std.fmt.allocPrint(allocator, "invalid action: {s} (expected \"keep\" or \"remove\")", .{action});
+    }
+
+    // "`discard_changes` must be `true` when removing a worktree that has
+    // uncommitted files or unmerged commits." Refusing rather than deleting
+    // is the point: the work is only in the worktree, and removal "deletes
+    // the worktree directory and its branch, along with all the work in
+    // them".
+    const discard_changes = if (getArg(req.args, "discard_changes")) |v| parseBool(v) else false;
+    if (!discard_changes) switch (worktreeWork(allocator, abs_path)) {
+        .some => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: {s} has uncommitted files or unmerged commits. Removing it would delete that work. Call again with discard_changes=true to remove it anyway, or action=keep to leave it on disk.",
+            .{path},
+        ),
+        // bench-r18 FIX-UP: git could not be asked, so nothing here knows
+        // the worktree is safe to delete. Fail closed -- the consent the
+        // docs require for "uncommitted files or unmerged commits" cannot be
+        // satisfied by an answer nobody got.
+        .unknown => return std.fmt.allocPrint(
+            allocator,
+            "worktree not removed: could not determine whether {s} holds uncommitted files or unmerged commits (git did not answer). Removing it might delete that work. Call again with discard_changes=true to remove it anyway, or action=keep to leave it on disk.",
+            .{path},
+        ),
+        .none => {},
+    };
+
+    if (hook_created) {
+        const outcome = fireWorktreeRemoveHook(allocator, req.cwd, path);
+        if (outcome.ran) {
+            const still_there = worktreeDirStillThere(abs_path);
+            // "A hook that deleted the directory before exiting non-zero
+            // counts as removed", so the directory -- not the exit code --
+            // is the verdict.
+            if (!still_there) {
+                session_worktree.clear();
+                return std.fmt.allocPrint(allocator, "worktree removed: {s} (released by the WorktreeRemove hook)", .{path});
+            }
+            if (outcome.failed) {
+                return std.fmt.allocPrint(
+                    allocator,
+                    "worktree remove failed: the WorktreeRemove hook exited non-zero and {s} still exists. The worktree stays on disk; Claude Code does not fall back to git for a hook-created worktree.",
+                    .{path},
+                );
+            }
+            // Exit 0 with the directory still there. Documented as the
+            // hook's own job ("remove it yourself, because Claude Code
+            // doesn't fall back to git"), so the session has left the
+            // worktree either way.
+            session_worktree.clear();
+            return std.fmt.allocPrint(
+                allocator,
+                "worktree exited: {s} (the WorktreeRemove hook exited 0 but the directory is still there; Claude Code does not fall back to git for a hook-created worktree, so the hook must remove it)",
+                .{path},
+            );
+        }
+        // "No WorktreeRemove hook: Claude Code falls back to git for a
+        // removal ... through `ExitWorktree`" -- so a worktree git recognises
+        // is removed and one it does not stays. Nothing to notify afterwards:
+        // there is no hook.
+        //
+        // bench-r18 FIX-UP: `discard_changes`, not a hardcoded `true`. The
+        // docs phrase the fallback as "as `git worktree remove --force`
+        // would", and for every path that REACHES this line the two are the
+        // same thing -- the gate above already established either that there
+        // is nothing to lose (and a clean worktree needs no `--force`) or
+        // that the model consented. Passing the consent rather than a
+        // constant means a gate that ever fails open again cannot turn into a
+        // silent `--force` over somebody's uncommitted work; the only
+        // behaviour it gives up is forcing past a non-dirtiness refusal such
+        // as a locked worktree, which git's own message explains and a
+        // `discard_changes=true` retry fixes.
+        return removeWorktreeWithGit(allocator, req.cwd, path, is_session_worktree, discard_changes, false);
+    }
+
+    // A worktree git made: git removes it, and the `WorktreeRemove` hook is
+    // fired afterwards as the notification half of the documented pairing
+    // (hooks-permissions-03's behaviour, unchanged). Note which half moved in
+    // bench-r18 and which did not: the hook is no longer the thing that has
+    // to make the removal HAPPEN on this arm -- git already did -- whereas on
+    // the hook-created arm above it is the only thing that can.
+    //
+    // `--force` exactly when the model consented to losing the work:
+    // `discard_changes` is the documented consent, and plain `git worktree
+    // remove` refuses a worktree with modified or untracked files, so without
+    // this the consent the model gave would be overridden by git's own
+    // refusal.
+    return removeWorktreeWithGit(allocator, req.cwd, path, is_session_worktree, discard_changes, true);
+}
+
+/// `git worktree remove` for the arms that go through git. `force` is the
+/// documented "as `git worktree remove --force` would" of the hook-created,
+/// no-hook-configured arm; the git-created arm keeps the plain removal zcode
+/// always did. `notify_hook` fires `WorktreeRemove` after a successful
+/// removal, which only the git-created arm wants -- the hook-created arm has
+/// already run it as the removal itself.
+fn removeWorktreeWithGit(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    is_session_worktree: bool,
+    force: bool,
+    notify_hook: bool,
+) ![]u8 {
+    var argv_buf: [5][]const u8 = undefined;
+    var argv: [][]const u8 = argv_buf[0..4];
+    argv_buf[0] = "git";
+    argv_buf[1] = "worktree";
+    argv_buf[2] = "remove";
+    if (force) {
+        argv_buf[3] = "--force";
+        argv_buf[4] = path;
+        argv = argv_buf[0..5];
+    } else {
+        argv_buf[3] = path;
+    }
     const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "git", "worktree", "remove", path },
-        .cwd = .{ .path = req.cwd },
+        .argv = argv,
+        .cwd = .{ .path = cwd },
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
     }) catch |err| {
         return std.fmt.allocPrint(allocator, "worktree remove error: {s}", .{@errorName(err)});
     };
     defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
     if (result.term == .exited and result.term.exited == 0) {
-        defer allocator.free(result.stdout);
-        fireWorktreeRemoveHook(allocator, req.cwd, path);
+        if (is_session_worktree) session_worktree.clear();
+        if (notify_hook) _ = fireWorktreeRemoveHook(allocator, cwd, path);
         return std.fmt.allocPrint(allocator, "worktree removed: {s}", .{path});
     }
-    defer allocator.free(result.stdout);
     return std.fmt.allocPrint(allocator, "worktree remove failed: {s}", .{std.mem.trim(u8, result.stderr, " \t\r\n")});
 }
 
@@ -1637,15 +2284,32 @@ fn invokeMcpDynamic(
 
     if (mcp == null) return .{ .text = try allocator.dupe(u8, "MCP client unavailable"), .is_error = true };
 
+    // Ask the registry which configured server advertised this name, instead
+    // of trusting the split above. `mcp_name.buildMcpToolName` is a ONE-WAY
+    // transform: it rewrites `.`, ` ` and every other disallowed byte to `_`,
+    // and a server name may itself contain `__`. So the split returns
+    // `reports` for a server configured as `reports__v2` and `my_server` for
+    // one configured as `my.server` -- and every lookup past this point
+    // (`tool_list_cache`, `rpcRequestForServer`) is keyed on the RAW
+    // configured name, so both servers were simply unreachable: every call
+    // came back "MCP invoke failed for server <truncated>: ServerNotFound".
+    //
+    // The resolver answers null only when no configured server claims the
+    // name, in which case the split stands and the error says so as before.
+    const resolved = mcp.?.resolveMcpToolName(req.name);
+    defer if (resolved) |r| mcp_client.freeResolvedMcpTool(mcp.?.allocator, r);
+    const server = if (resolved) |r| r.server else parsed.server;
+    const tool = if (resolved) |r| r.tool else parsed.tool;
+
     // The model called `mcp__<server>__<tool>` with a JSON input object, which
     // the dispatch layer has already flattened to `key=value;...`. Rebuild
     // that object from the tool's own `inputSchema` so the server receives the
     // arguments it declared, instead of one `input` string holding the
     // flattened text -- which is what reached it before, so every declared
     // argument was missing and the call failed on its own parameters.
-    const rebuilt = rebuildMcpArguments(allocator, mcp.?, parsed.server, parsed.tool, req.args);
+    const rebuilt = rebuildMcpArguments(allocator, mcp.?, server, tool, req.args);
     defer if (rebuilt) |json| allocator.free(json);
-    return mcp.?.invokeDetailed(parsed.server, parsed.tool, rebuilt orelse payload);
+    return mcp.?.invokeDetailed(server, tool, rebuilt orelse payload);
 }
 
 /// Best-effort: look up `tool`'s declared input schema on `server` and
@@ -1680,6 +2344,13 @@ const ParsedMcpToolName = struct {
     tool: []const u8,
 };
 
+/// Split a tool name into a server and a tool LEXICALLY.
+///
+/// This is a guess, not a resolution: the canonical scheme is one-way, so the
+/// split is only right for a server whose configured name contains neither
+/// `__` nor a character the scheme rewrites. `invokeMcpDynamic` asks the
+/// registry instead and keeps this as the fallback for a name no configured
+/// server claims (and for the legacy `mcp::` spelling, which is unambiguous).
 fn parseMcpToolName(name: []const u8) ?ParsedMcpToolName {
     // Canonical `mcp__server__tool` form first.
     if (mcp_name.mcpInfoFromString(name)) |info| {
@@ -1848,9 +2519,42 @@ pub fn handleCronList(allocator: std.mem.Allocator, _: ?*mcp_client.Client, _: T
 
 const tool_schemas = @import("tool_schemas.zig");
 
-fn handleToolSearch(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
+fn handleToolSearch(allocator: std.mem.Allocator, mcp: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
     const query = getArg(req.args, "query") orelse return missingArg(allocator, "query");
     const max_results = parseUsize(getArg(req.args, "max_results"), 5);
+
+    // The deferred half of the tool set now includes a connected MCP
+    // server's tools -- under the documented default ("MCP tools are
+    // deferred and discovered on demand") that is MOST of them -- so
+    // ToolSearch has to be able to load an `mcp__<server>__<tool>` schema,
+    // not just a builtin. `.all` rather than `.deferred`: a model that asks
+    // for a tool whose schema is already in the request should get the
+    // schema, not "no tools matched".
+    const mcp_pool: []types.ToolSchema = if (mcp) |client|
+        tool_schemas.collectMcpToolSchemas(allocator, client, .{}, .all) catch &.{}
+    else
+        &.{};
+    defer if (mcp_pool.len > 0) tool_schemas.freeSchemas(allocator, mcp_pool);
+
+    // The searchable pool: the builtins, then this session's MCP tools, minus
+    // every tool this session does not have. ToolSearch answers a NAME with a
+    // full SCHEMA, so without the filter it was a way around the tool set --
+    // `select:mcp__bench__echo` returned the schema of a tool the operator had
+    // removed with `--disallowedTools`/`permissions.deny`/`--restricted`, or
+    // one outside the active agent's `tools:` list, and the model then spent a
+    // round calling a tool dispatch refuses. Entries are borrowed from
+    // `builtin_schemas` and `mcp_pool`.
+    var pool: std.ArrayList(types.ToolSchema) = .empty;
+    defer pool.deinit(allocator);
+    try pool.ensureTotalCapacity(allocator, tool_schemas.builtin_schemas.len + mcp_pool.len);
+    for (tool_schemas.builtin_schemas) |schema| {
+        if (!toolSearchDiscloses(req, schema.name)) continue;
+        pool.appendAssumeCapacity(schema);
+    }
+    for (mcp_pool) |schema| {
+        if (!toolSearchDiscloses(req, schema.name)) continue;
+        pool.appendAssumeCapacity(schema);
+    }
 
     // "select:Read,Edit,Grep" -- exact name lookup
     if (std.mem.startsWith(u8, query, "select:")) {
@@ -1864,14 +2568,11 @@ fn handleToolSearch(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: T
         while (it.next()) |raw_name| {
             const name = std.mem.trim(u8, raw_name, " \t");
             if (name.len == 0) continue;
-            for (tool_schemas.builtin_schemas) |schema| {
-                if (std.ascii.eqlIgnoreCase(schema.name, name)) {
-                    try w.print("<function>{{\"name\":\"{s}\",\"description\":\"{s}\",\"parameters\":{s}}}</function>\n", .{
-                        schema.name, schema.description, schema.json_schema,
-                    });
-                    found += 1;
-                    break;
-                }
+            if (findSearchableSchema(pool.items, name)) |schema| {
+                try writeFunctionEntry(w, schema);
+                // Loaded: promote it into the next request's `tools` array.
+                if (req.disclosed_tools) |set| set.record(schema.name);
+                found += 1;
             }
         }
         try w.writeAll("</functions>\n");
@@ -1887,41 +2588,84 @@ fn handleToolSearch(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: T
     // exact-name fast path, mcp__ prefix fast path, then a +required-aware
     // scored ranking over name parts / search_hint / description. Replaces the
     // old plain containsIgnoreCase substring match.
-    return scoredKeywordSearch(allocator, query, max_results);
+    return scoredKeywordSearch(allocator, query, max_results, pool.items, req.disclosed_tools);
+}
+
+/// May `ToolSearch` disclose the schema of the tool named `tool_name`?
+/// Null filter (every caller outside the tool gate) means yes, as before.
+fn toolSearchDiscloses(req: ToolExecutionRequest, tool_name: []const u8) bool {
+    const filter = req.tool_visibility orelse return true;
+    return filter.allows(tool_name);
+}
+
+/// The one tool named `name`, case-insensitively, from the searchable pool
+/// (the builtins first, then this session's MCP tools). Builtins win a tie,
+/// which they cannot actually have: an MCP name always carries the `mcp__`
+/// prefix.
+fn findSearchableSchema(pool: []const types.ToolSchema, name: []const u8) ?types.ToolSchema {
+    for (pool) |schema| {
+        if (std.ascii.eqlIgnoreCase(schema.name, name)) return schema;
+    }
+    return null;
+}
+
+/// One `<function>` entry. `name` and `description` go through
+/// `std.json.fmt` so a description containing a quote or a backslash cannot
+/// break the JSON the model has to parse -- an MCP server authors its own
+/// description text, so this is untrusted input on the tool-search path.
+/// `parameters` is already a JSON document and is emitted verbatim.
+fn writeFunctionEntry(w: anytype, schema: types.ToolSchema) !void {
+    try w.print("<function>{{\"name\":{f},\"description\":{f},\"parameters\":{s}}}</function>\n", .{
+        std.json.fmt(schema.name, .{}),
+        std.json.fmt(schema.description, .{}),
+        if (schema.json_schema.len > 0) schema.json_schema else "{}",
+    });
 }
 
 /// Returns the rendered `<functions>` block for the top-`max_results` tools
 /// matching `query`, or a "No tools matched" message. All work happens inside
 /// a per-search arena so the parsed name parts and lowercased buffers do not
 /// leak.
-fn scoredKeywordSearch(allocator: std.mem.Allocator, query: []const u8, max_results: usize) ![]u8 {
+fn scoredKeywordSearch(
+    allocator: std.mem.Allocator,
+    query: []const u8,
+    max_results: usize,
+    pool: []const types.ToolSchema,
+    disclosed: ?*tool_schemas.DisclosedToolSet,
+) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const query_lower = try parse_helpers_toLower(arena, std.mem.trim(u8, query, " \t\r\n"));
 
+    // `pool` is the one searchable set the caller assembled -- the builtins
+    // plus this session's MCP tools, minus whatever the session does not have
+    // -- so the fast paths and the scored ranking all see the same tools. The
+    // `mcp__` prefix fast path below used to search `builtin_schemas`, where
+    // no `mcp__` name has ever existed, so it could never match.
+
     // Fast path: query equals a tool name exactly (case-insensitive). Handles
     // models that pass a bare tool name instead of the select: prefix.
-    for (tool_schemas.builtin_schemas) |schema| {
+    for (pool) |schema| {
         if (parse_helpers.eqlIgnoreCase(schema.name, query_lower)) {
-            var single = [_][]const u8{schema.name};
-            return renderSchemasByName(allocator, single[0..]);
+            var single = [_]types.ToolSchema{schema};
+            return renderSchemas(allocator, single[0..], disclosed);
         }
     }
 
     // Fast path: query looks like an mcp__server prefix -> prefix-match names.
     if (std.mem.startsWith(u8, query_lower, "mcp__") and query_lower.len > 5) {
-        var prefix_names: std.ArrayList([]const u8) = .empty;
-        defer prefix_names.deinit(arena);
-        for (tool_schemas.builtin_schemas) |schema| {
-            if (prefix_names.items.len >= max_results) break;
+        var prefix_hits: std.ArrayList(types.ToolSchema) = .empty;
+        defer prefix_hits.deinit(arena);
+        for (pool) |schema| {
+            if (prefix_hits.items.len >= max_results) break;
             if (parse_helpers.startsWithIgnoreCase(schema.name, query_lower)) {
-                try prefix_names.append(arena, schema.name);
+                try prefix_hits.append(arena, schema);
             }
         }
-        if (prefix_names.items.len > 0) {
-            return renderSchemasByName(allocator, prefix_names.items);
+        if (prefix_hits.items.len > 0) {
+            return renderSchemas(allocator, prefix_hits.items, disclosed);
         }
     }
 
@@ -1932,7 +2676,7 @@ fn scoredKeywordSearch(allocator: std.mem.Allocator, query: []const u8, max_resu
     var scored: std.ArrayList(Scored) = .empty;
     defer scored.deinit(arena);
 
-    for (tool_schemas.builtin_schemas) |schema| {
+    for (pool) |schema| {
         const parsed = try tool_search_score.parseToolName(arena, schema.name);
         const desc_lower = try parse_helpers_toLower(arena, schema.description);
         const hint_lower = try parse_helpers_toLower(arena, schema.search_hint);
@@ -1961,30 +2705,28 @@ fn scoredKeywordSearch(allocator: std.mem.Allocator, query: []const u8, max_resu
     }
 
     const limit = @min(max_results, scored.items.len);
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(arena);
+    var hits: std.ArrayList(types.ToolSchema) = .empty;
+    defer hits.deinit(arena);
     for (scored.items[0..limit]) |item| {
-        try names.append(arena, item.schema.name);
+        try hits.append(arena, item.schema);
     }
-    return renderSchemasByName(allocator, names.items);
+    return renderSchemas(allocator, hits.items, disclosed);
 }
 
-/// Render the `<functions>` JSON block for the given tool names, in order.
-/// Names not found in `builtin_schemas` are skipped.
-fn renderSchemasByName(allocator: std.mem.Allocator, names: []const []const u8) ![]u8 {
+/// Render the `<functions>` JSON block for the given schemas, in order, and
+/// record each one as disclosed so the next request carries its schema.
+fn renderSchemas(
+    allocator: std.mem.Allocator,
+    schemas: []const types.ToolSchema,
+    disclosed: ?*tool_schemas.DisclosedToolSet,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
     const w = out.writer();
     try w.writeAll("<functions>\n");
-    for (names) |name| {
-        for (tool_schemas.builtin_schemas) |schema| {
-            if (std.mem.eql(u8, schema.name, name)) {
-                try w.print("<function>{{\"name\":\"{s}\",\"description\":\"{s}\",\"parameters\":{s}}}</function>\n", .{
-                    schema.name, schema.description, schema.json_schema,
-                });
-                break;
-            }
-        }
+    for (schemas) |schema| {
+        try writeFunctionEntry(w, schema);
+        if (disclosed) |set| set.record(schema.name);
     }
     try w.writeAll("</functions>\n");
     return out.toOwnedSlice();
@@ -2083,7 +2825,7 @@ fn handleMonitor(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Tool
     defer allocator.free(sandboxed_command);
     const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, description, "monitor", "normal", "");
     defer allocator.free(raw);
-    return renderManagedBackgroundShellStart(allocator, command, raw);
+    return renderManagedBackgroundShellStart(allocator, command, raw, req.collects_background_outcome);
 }
 
 // --- tools-09: ScheduleWakeup ---
@@ -2415,6 +3157,91 @@ test "ToolSearch bare tool name fast-path returns that tool" {
     try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") != null);
 }
 
+test "bench-r9: every ToolSearch function entry is parseable JSON" {
+    // ToolSearch now renders MCP tool schemas too, and an MCP server writes
+    // its own description text -- a bare `"` or `\` in it used to produce a
+    // `<function>` body the model could not parse. Every entry goes through
+    // `std.json.fmt`, so a whole-registry render must parse cleanly. `select:`
+    // on the builtins is the cheapest way to cover the shared renderer.
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:Read,Edit,Bash,WebFetch,Grep\"",
+        .cwd = "",
+        .browser = null,
+    });
+    defer testing.allocator.free(out);
+
+    var rest = out;
+    var entries: usize = 0;
+    while (std.mem.indexOf(u8, rest, "<function>")) |open| {
+        const after = rest[open + "<function>".len ..];
+        const close = std.mem.indexOf(u8, after, "</function>") orelse break;
+        const body = after[0..close];
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value == .object);
+        try testing.expect(parsed.value.object.get("name") != null);
+        try testing.expect(parsed.value.object.get("parameters") != null);
+        entries += 1;
+        rest = after[close..];
+    }
+    try testing.expectEqual(@as(usize, 5), entries);
+}
+
+test "bench-r9: ToolSearch does not disclose a tool the session does not have" {
+    // ToolSearch answers a NAME with a full SCHEMA, so a tool the operator
+    // removed (`--disallowedTools`, `permissions.deny`, `--restricted`) or one
+    // outside a subagent's `tools:` list must not come back from it -- by name
+    // or by keyword. The tool gate resolves the predicate
+    // (`agent_tools.ToolVisibility`); this stands in for it.
+    const Hidden = struct {
+        fn allows(_: *const anyopaque, name: []const u8) bool {
+            return !std.mem.eql(u8, name, "WebFetch");
+        }
+    };
+    const dummy: u8 = 0;
+    const filter = ToolVisibilityFilter{ .ctx = @ptrCast(&dummy), .allows_fn = Hidden.allows };
+
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"select:WebFetch,Read\"",
+            .cwd = "",
+            .browser = null,
+            .tool_visibility = filter,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Read\"") != null);
+    }
+
+    // The keyword path shares the pool, including the bare-name fast path that
+    // bypasses scoring entirely.
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"WebFetch\"",
+            .cwd = "",
+            .browser = null,
+            .tool_visibility = filter,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") == null);
+    }
+
+    // Without a filter (the API server, a direct dispatch) nothing changes.
+    {
+        const out = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = "\"query\":\"select:WebFetch\"",
+            .cwd = "",
+            .browser = null,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"WebFetch\"") != null);
+    }
+}
+
 test "ToolSearch no match returns plain message" {
     const out = try dispatch(testing.allocator, null, .{
         .name = "ToolSearch",
@@ -2424,6 +3251,63 @@ test "ToolSearch no match returns plain message" {
     });
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "No tools matched") != null);
+}
+
+test "bench-r10: every tool the deferred-tool advisory names is discoverable AND callable" {
+    // The advisory ships in every system prompt and tells the model these
+    // names exist and can be loaded with ToolSearch. Two promises, so two
+    // failure modes: a name ToolSearch cannot resolve (the model spends a
+    // round trip and gets "No tools matched"), and a name with no dispatch
+    // entry (the model spends a second round trip and gets "unknown tool").
+    // A tool advertised as discoverable has to be callable after discovery,
+    // or it must not be advertised at all. `Monitor` is the live example --
+    // round 9 saw a model burn a turn on `ToolSearch select:Monitor` -- and
+    // this is the invariant that keeps the promise honest for all of them.
+    const advisory = try tool_schemas.renderDeferredToolNamesList(testing.allocator);
+    defer testing.allocator.free(advisory);
+    try testing.expect(advisory.len > 0);
+
+    var offenders: usize = 0;
+    var checked: usize = 0;
+    var it = std.mem.splitSequence(u8, advisory, ", ");
+    while (it.next()) |raw| {
+        const name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) continue;
+        checked += 1;
+
+        // Half one: ToolSearch resolves the name to a schema.
+        const query = try std.fmt.allocPrint(testing.allocator, "\"query\":\"select:{s}\"", .{name});
+        defer testing.allocator.free(query);
+        const found = try dispatch(testing.allocator, null, .{
+            .name = "ToolSearch",
+            .args = query,
+            .cwd = "",
+            .browser = null,
+        });
+        defer testing.allocator.free(found);
+        const quoted = try std.fmt.allocPrint(testing.allocator, "\"name\":\"{s}\"", .{name});
+        defer testing.allocator.free(quoted);
+        if (std.mem.indexOf(u8, found, quoted) == null) {
+            std.debug.print("deferred tool `{s}` is advertised but ToolSearch cannot load it\n", .{name});
+            offenders += 1;
+            continue;
+        }
+
+        // Half two: there is something to call once it has been loaded.
+        var dispatchable = false;
+        for (dispatch_table) |entry| {
+            if (matchesName(name, entry.names)) {
+                dispatchable = true;
+                break;
+            }
+        }
+        if (!dispatchable) {
+            std.debug.print("deferred tool `{s}` has a schema but no dispatch entry\n", .{name});
+            offenders += 1;
+        }
+    }
+    try testing.expect(checked > 10);
+    try testing.expectEqual(@as(usize, 0), offenders);
 }
 
 test "msToSecsOrFallback returns fallback for invalid or zero values" {
@@ -2718,6 +3602,82 @@ test "handleFileEdit accepts reference-schema synonyms file_path/old_string/new_
     try testing.expectEqualStrings("alpha\nBETA\n", on_disk);
 }
 
+test "bench-r14-r2: a Bash view that printed no file text does not unlock Write" {
+    // The defect this pins: `creditBashFileView`'s own two gates are the exit
+    // code and "did anything print", and a `grep -c` passes both while showing
+    // the model a count instead of a line. Crediting it recorded a full read
+    // and the next Write clobbered a file nobody had looked at.
+    //
+    // Driven through the real Write handler, because the tracker entry only
+    // matters for what it lets through.
+    if (@import("builtin").os.tag == .windows) return;
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "one TODO here\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const write_req = ToolExecutionRequest{
+        .name = "Write",
+        .args = "path=notes.txt,content=clobbered",
+        .cwd = cwd,
+    };
+
+    // Exactly the shell result a matching `grep -c` produces: exit 0, and it
+    // printed -- a count, not a byte of the file.
+    try creditBashFileView(
+        testing.allocator,
+        cwd,
+        "grep -c TODO notes.txt",
+        "$ grep -c TODO notes.txt\n1\n[exit_code=0]\n",
+    );
+    const refused = try handleFileWrite(testing.allocator, null, write_req);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+
+    // `grep -l` is the same story with a filename in place of the count, and
+    // `sed -n '$='` with a line count.
+    try creditBashFileView(
+        testing.allocator,
+        cwd,
+        "grep -l TODO notes.txt",
+        "$ grep -l TODO notes.txt\nnotes.txt\n[exit_code=0]\n",
+    );
+    try creditBashFileView(
+        testing.allocator,
+        cwd,
+        "sed -n '$=' notes.txt",
+        "$ sed -n '$=' notes.txt\n1\n[exit_code=0]\n",
+    );
+    const still_refused = try handleFileWrite(testing.allocator, null, write_req);
+    defer testing.allocator.free(still_refused);
+    try testing.expect(std.mem.indexOf(u8, still_refused, "has not been read yet") != null);
+
+    // The file is untouched: a refusal that wrote the content anyway would be
+    // the same data loss by another route.
+    const abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "notes.txt");
+    defer testing.allocator.free(abs);
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(rt.io, abs, testing.allocator, .limited(1024));
+    defer testing.allocator.free(on_disk);
+    try testing.expectEqualStrings("one TODO here\n", on_disk);
+
+    // And a command that really did print the file still satisfies the gate,
+    // so the fix is not just "refuse everything".
+    try creditBashFileView(
+        testing.allocator,
+        cwd,
+        "cat notes.txt",
+        "$ cat notes.txt\none TODO here\n[exit_code=0]\n",
+    );
+    const allowed = try handleFileWrite(testing.allocator, null, write_req);
+    defer testing.allocator.free(allowed);
+    try testing.expect(std.mem.indexOf(u8, allowed, "has not been read yet") == null);
+}
+
 test "Anthropic tool_use Write lands on disk byte-identically" {
     // End-to-end regression for the tool-arg flattening corruption: a
     // realistic native tool-call envelope (exactly the shape
@@ -2967,6 +3927,323 @@ test "tools-08: Monitor spawns a background task and returns immediately" {
     try testing.expect(std.mem.indexOf(u8, out, "background_task_started=true") != null);
 }
 
+test "a backgrounded command's envelope names its log once and does not deny having output" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(out);
+
+    // The retrieval affordance the Bash description promises.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_output=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "`Read` that path") != null);
+    // `[noOutputExpected=true]` contradicted the line above it: the output
+    // exists, it is in that file. It must not come back.
+    try testing.expect(std.mem.indexOf(u8, out, "noOutputExpected") == null);
+    // And the raw `taskRun` field block is not re-dumped underneath the
+    // bracket lines that already reported the same id/pid/log.
+    try testing.expect(std.mem.indexOf(u8, out, "task started") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "\noutput=") == null);
+    // One mention of the log, not two.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "background_output="));
+}
+
+test "bench-r19: the background envelope says the run collects the outcome and warns off the pid" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+        // The shape that actually takes the extra turn: a one-shot run at
+        // depth 0. See `collects_background_outcome`.
+        .collects_background_outcome = true,
+    });
+    defer testing.allocator.free(out);
+
+    // This envelope used to end "nothing has to be polled, because you are
+    // re-invoked when the command exits", which in a `--print` run was simply
+    // untrue: there was no later turn, and the model ended its own turn
+    // promising a confirmation it could never give. The claim is kept only
+    // because the loop now really does hold the answer back and take one more
+    // turn -- and it has to say what that turn is FOR.
+    try testing.expect(std.mem.indexOf(u8, out, "nothing has to be polled") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "one more turn") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "stays open") != null);
+
+    // The pid is reported (TaskStop needs it) and is explicitly NOT the way to
+    // check on the command: in three of three live runs the model tried
+    // `ps -p`/`kill -0` on it and was told the command had already exited.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_pid=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "NOT for checking on it") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "kill -0") != null);
+
+    // bench-r21 fix-up: and the reason it gives is not a sandbox refusal.
+    // The OS sandbox is opt-in now, so in a default session `ps -p <pid>` is
+    // auto-allowed as a read-only command and answers; an envelope that
+    // called it "refused by the shell sandbox" told the model something false
+    // about the session it was in. What holds either way is what the pid is.
+    try testing.expect(std.mem.indexOf(u8, out, "refused by the shell sandbox") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "the wrapper shell") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "not a liveness handle") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "under an OS sandbox profile") != null);
+}
+
+test "bench-r19 fix-up: the envelope only promises the extra turn to the run that takes it" {
+    // The promise was unconditional while the loop that keeps it is gated on
+    // `!interactive and depth == 0` (`agent_tools.runCollectsBackgroundOutcome`).
+    // So in an interactive REPL -- the default for a human -- and inside every
+    // subagent, the model was told "this run stays open for it, and you then
+    // get one more turn to report the outcome" and no such turn ever came.
+    // That is the same false promise this lane set out to delete, reworded.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+        // The default, which is every caller that does not know the run shape,
+        // plus an interactive session and every subagent.
+        .collects_background_outcome = false,
+    });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "one more turn") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "stays open") == null);
+    // What replaces it is true in every mode, and is the instruction that
+    // actually mattered: read the file before reporting a result.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_output=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "`Read` that path") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "do not report a result you have not read") != null);
+    // The pid warning is not about the run shape, so it stays in both arms.
+    try testing.expect(std.mem.indexOf(u8, out, "NOT for checking on it") != null);
+}
+
+test "bench-r19: a background command's own files land in the tool's cwd and the poll names its exit code" {
+    // Two requirements in one run, because they are the same question asked
+    // twice: can the model trust what it is told about a command it cannot
+    // see?
+    //
+    //   (1) Nothing zcode wraps around the command -- the task script, the
+    //       output-log redirect, the sandbox, the `cd` the wrapper does -- may
+    //       move where the command's OWN relative paths land. `marker.txt` has
+    //       to appear in the cwd the tool was given and nowhere else.
+    //   (2) A poll has to say whether the command is still running and, once
+    //       it is not, with which exit code. `status=` alone said it by
+    //       convention (`done`/`failed`) and the code appeared nowhere, so
+    //       "did the build succeed?" could not be answered from a poll at all.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const started = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sh -c 'sleep 1; printf BUILT > marker.txt'\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(started);
+    try testing.expect(std.mem.indexOf(u8, started, "[background_task_started=true]") != null);
+
+    const id_key = "[background_task_id=";
+    const id_at = std.mem.indexOf(u8, started, id_key) orelse return error.NoTaskId;
+    const id_from = id_at + id_key.len;
+    const id_len = std.mem.indexOfScalar(u8, started[id_from..], ']') orelse return error.NoTaskId;
+    const task_id = started[id_from .. id_from + id_len];
+
+    const poll_args = try std.fmt.allocPrint(testing.allocator, "\"id\":\"{s}\"", .{task_id});
+    defer testing.allocator.free(poll_args);
+
+    // While it sleeps, the poll must say so in words rather than leave the
+    // reader to decode a status field.
+    const running = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+    defer testing.allocator.free(running);
+    try testing.expect(std.mem.indexOf(u8, running, "run_state=running") != null);
+    try testing.expect(std.mem.indexOf(u8, running, "has NOT finished") != null);
+
+    // Then wait for it the way the agent loop does.
+    var waited_ms: usize = 0;
+    var finished: ?[]u8 = null;
+    defer if (finished) |buf| testing.allocator.free(buf);
+    while (waited_ms < 30_000) : (waited_ms += 100) {
+        const poll = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+        if (std.mem.indexOf(u8, poll, "run_state=exited") != null) {
+            finished = poll;
+            break;
+        }
+        testing.allocator.free(poll);
+        clock.sleepNanos(100 * std.time.ns_per_ms);
+    }
+    const done = finished orelse return error.BackgroundCommandNeverFinished;
+    try testing.expect(std.mem.indexOf(u8, done, "exit_code=0") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "finished successfully") != null);
+
+    // (1): the command's own relative write landed in the tool's cwd.
+    const marker = try std.fs.path.join(testing.allocator, &.{ cwd, "marker.txt" });
+    defer testing.allocator.free(marker);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, marker, testing.allocator, .limited(64));
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("BUILT", body);
+
+    // Leave the registry as we found it: the end-of-run accounting is
+    // process-global, and a pid still listed here would change what the next
+    // test in this process measures.
+    _ = detached_commands.awaitAdopted(30 * std.time.ns_per_s);
+}
+
+test "bench-r19: a background command that fails reports the failing exit code, not just a status" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const started = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sh -c 'exit 3'\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(started);
+
+    const id_key = "[background_task_id=";
+    const id_at = std.mem.indexOf(u8, started, id_key) orelse return error.NoTaskId;
+    const id_from = id_at + id_key.len;
+    const id_len = std.mem.indexOfScalar(u8, started[id_from..], ']') orelse return error.NoTaskId;
+    const task_id = started[id_from .. id_from + id_len];
+
+    const poll_args = try std.fmt.allocPrint(testing.allocator, "\"id\":\"{s}\"", .{task_id});
+    defer testing.allocator.free(poll_args);
+
+    var waited_ms: usize = 0;
+    var finished: ?[]u8 = null;
+    defer if (finished) |buf| testing.allocator.free(buf);
+    while (waited_ms < 30_000) : (waited_ms += 100) {
+        const poll = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+        if (std.mem.indexOf(u8, poll, "run_state=exited") != null) {
+            finished = poll;
+            break;
+        }
+        testing.allocator.free(poll);
+        clock.sleepNanos(100 * std.time.ns_per_ms);
+    }
+    const done = finished orelse return error.BackgroundCommandNeverFinished;
+    try testing.expect(std.mem.indexOf(u8, done, "exit_code=3") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "FAILED with exit code 3") != null);
+    _ = detached_commands.awaitAdopted(30 * std.time.ns_per_s);
+}
+
+test "bench-r19: the Bash description does not promise a free wake-up, and warns off the pid" {
+    // The description and the envelope above are read in the same request and
+    // have to say the same thing. This half is the one that reaches a model
+    // BEFORE it has backgrounded anything, so it is where "do not end your
+    // turn on a promise" has to appear.
+    const shell_desc = @import("tool_descriptions.zig").SHELL;
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "do not sit in a poll loop waiting") == null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "do not end your turn promising a result you have not read") != null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "reported pid") != null);
+
+    // bench-r19 fix-up: the description is ONE string, read identically by an
+    // interactive session, a subagent and a `--print` run, and only the last
+    // of those takes the extra turn. A sentence it cannot condition must not
+    // promise one -- the envelope, which does know the run shape, is where
+    // that promise belongs.
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "one more turn with the outcome") == null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "stays open for it") == null);
+    // The documented retrieval route is still the only one named: "Output is
+    // written to a file and Claude can retrieve it using the Read tool".
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "`Read` the `[background_output=<path>]` path") != null);
+}
+
+test "bench-r15: a run_in_background command that redirects its own output is refused, not started" {
+    // The envelope above promises `[background_output=<path>]` is where the
+    // command's output is. A command that redirects its own stdout makes that
+    // promise false -- the file is empty and the model reads the wrong path.
+    // `tool_descriptions.SHELL_USAGE` has asked models not to do this since
+    // bench-r9; the path that owns the file enforces it now.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi > hi.log\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_started=false]") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "already captures") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_id=") == null);
+
+    // A trailing `&` is refused for the same reason: the path already
+    // detaches, so the pid that came back belonged to an exited shell.
+    const amp = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sleep 5 &\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(amp);
+    try testing.expect(std.mem.indexOf(u8, amp, "[background_task_started=false]") != null);
+    try testing.expect(std.mem.indexOf(u8, amp, "detaches") != null);
+}
+
+test "bench-r15: a ToolSearch disclosure is recorded on the session" {
+    // The schema text alone is not enough: an OpenAI-shaped server can only
+    // emit a call for a tool present in `tools[]`, so the disclosure has to
+    // reach the next request's tool set. See `tool_schemas.DisclosedToolSet`.
+    var disclosed: tool_schemas.DisclosedToolSet = .{};
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:Monitor,WebFetch\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"Monitor\"") != null);
+    try testing.expect(disclosed.has("Monitor"));
+    try testing.expect(disclosed.has("WebFetch"));
+    try testing.expect(!disclosed.has("Grep"));
+
+    // A keyword search records what it disclosed too.
+    const kw = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:Grep\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(kw);
+    try testing.expect(disclosed.has("Grep"));
+
+    // And a name the session does not have is never disclosed, so it is
+    // never promoted. `ToolVisibilityFilter` is what refuses it.
+    const nothing = try dispatch(testing.allocator, null, .{
+        .name = "ToolSearch",
+        .args = "\"query\":\"select:NoSuchToolAtAll\"",
+        .cwd = ".",
+        .disclosed_tools = &disclosed,
+    });
+    defer testing.allocator.free(nothing);
+    try testing.expect(!disclosed.has("NoSuchToolAtAll"));
+}
+
 test "tools-09: ScheduleWakeup clamps delaySeconds to [60, 3600]" {
     try testing.expectEqual(@as(usize, 60), clampScheduleWakeupDelaySeconds("1"));
     try testing.expectEqual(@as(usize, 3600), clampScheduleWakeupDelaySeconds("999999"));
@@ -3131,27 +4408,76 @@ test "tools-missed-71: EnterWorktree derives ../<name> path and <name> branch; E
         testing.allocator.free(r.stderr);
     }
 
+    defer session_worktree.reset();
+    session_worktree.reset();
+
     const out = try dispatch(testing.allocator, null, .{ .name = "EnterWorktree", .args = "\"name\":\"feature-x\"", .cwd = repo });
     defer testing.allocator.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "worktree failed") == null);
 
-    const worktree_path = try std.fmt.allocPrint(testing.allocator, "{s}/feature-x", .{parent});
+    // bench-r19: the default layout is the shared launch path's
+    // `<repo_root>/.zcode-worktrees/<name>` -- the handler no longer keeps its
+    // own, weaker copy of worktree creation, so there is one place that
+    // decides where a worktree goes and one `WorktreeCreate` contract.
+    const worktree_path = try std.fmt.allocPrint(testing.allocator, "{s}/.zcode-worktrees/feature-x", .{repo});
     defer testing.allocator.free(worktree_path);
-    // The derived sibling directory now exists.
     _ = std.Io.Dir.cwd().statFile(rt.io, worktree_path, .{}) catch |err| {
         std.debug.print("expected worktree at {s}: {}\n", .{ worktree_path, err });
         return err;
     };
+    // ...and the session is now bound to it, so `ExitWorktree` needs no path.
+    try testing.expectEqualStrings(worktree_path, session_worktree.path().?);
 
-    const kept = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\"../feature-x\",\"action\":\"keep\"", .cwd = repo });
+    const kept = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"keep\"", .cwd = repo });
     defer testing.allocator.free(kept);
     try testing.expect(std.mem.indexOf(u8, kept, "worktree kept") != null);
     // "keep" must not have deleted it.
     _ = try std.Io.Dir.cwd().statFile(rt.io, worktree_path, .{});
 
-    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\"../feature-x\",\"action\":\"remove\"", .cwd = repo });
+    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\".zcode-worktrees/feature-x\",\"action\":\"remove\"", .cwd = repo });
     defer testing.allocator.free(removed);
     try testing.expect(std.mem.indexOf(u8, removed, "worktree removed") != null);
+}
+
+test "bench-r19: EnterWorktree accepts the documented empty input and moves the session" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+
+    const repo = try std.fmt.allocPrint(testing.allocator, "{s}/repo-empty-input", .{parent});
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(rt.io, repo);
+
+    const git_available = blk: {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = repo } }) catch break :blk false;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        break :blk r.term == .exited and r.term.exited == 0;
+    };
+    if (!git_available) return error.SkipZigTest;
+    {
+        const r = try std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "init" }, .cwd = .{ .path = repo } });
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    // The regression this pins: the handler's first line was
+    // `name_arg orelse return missingArg(allocator, "name")`, so the
+    // documented `{}` call was answered `missing required field 'name'` and
+    // the session never moved anywhere.
+    const out = try dispatch(testing.allocator, null, .{ .name = "EnterWorktree", .args = "", .cwd = repo });
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "missing required field") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "worktree failed") == null);
+    try testing.expect(session_worktree.active());
+    // A generated name, below the default worktree root, created for real.
+    const bound = session_worktree.path().?;
+    try testing.expect(std.mem.indexOf(u8, bound, ".zcode-worktrees") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, bound, .{});
 }
 
 test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fires WorktreeRemove" {
@@ -3218,13 +4544,32 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
     defer testing.allocator.free(create_sentinel);
     const remove_sentinel = try std.fs.path.join(testing.allocator, &.{ parent, "wt_remove.json" });
     defer testing.allocator.free(remove_sentinel);
+    // bench-r19: the create hook now REPLACES git on this route too
+    // ("Configuring a WorktreeCreate hook replaces that default git
+    // behavior"), so it both records its payload and returns the directory it
+    // made as the last non-empty line of stdout.
+    //
+    // It `git init`s that directory because the documented separate-checkout
+    // check refuses a hook path that "git resolves ... to that repository's
+    // checkout", and this whole tmp tree sits inside zcode's own repository.
+    // Its own repository is one of the shapes the check accepts, so this is
+    // the self-contained stand-in for the docs' advice to "have the hook
+    // create its directories outside any repository".
+    //
+    // `cat` comes LAST in each command: the hook runner appends the payload
+    // redirect to the whole string, so it binds to the final simple command.
+    const hook_dir = try std.fs.path.join(testing.allocator, &.{ parent, "hook-made-y" });
+    defer testing.allocator.free(hook_dir);
     const settings = try std.fmt.allocPrint(
         testing.allocator,
-        "{{\"hooks\":{{\"WorktreeCreate\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}],\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
-        .{ create_sentinel, remove_sentinel },
+        "{{\"hooks\":{{\"WorktreeCreate\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"mkdir -p '{s}'; git -C '{s}' init -q >&2; echo '{s}'; cat > '{s}'\"}}]}}],\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"rm -rf '{s}'; cat > '{s}'\"}}]}}]}}}}",
+        .{ hook_dir, hook_dir, hook_dir, create_sentinel, hook_dir, remove_sentinel },
     );
     defer testing.allocator.free(settings);
     try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    defer session_worktree.reset();
+    session_worktree.reset();
 
     const out = try dispatch(testing.allocator, null, .{ .name = "EnterWorktree", .args = "\"name\":\"feature-y\"", .cwd = repo });
     defer testing.allocator.free(out);
@@ -3239,7 +4584,13 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
     defer create_parsed.deinit();
     try testing.expectEqualStrings("feature-y", create_parsed.value.object.get("name").?.string);
 
-    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\"../feature-y\",\"action\":\"remove\"", .cwd = repo });
+    // The hook's path is the worktree, and git made nothing: the session is
+    // bound to the hook's directory with `.hook` origin, which is what makes
+    // `WorktreeRemove` -- not `git worktree remove` -- the release route.
+    try testing.expect(std.mem.indexOf(u8, session_worktree.path().?, "hook-made-y") != null);
+    try testing.expectEqual(session_worktree.Origin.hook, session_worktree.origin().?);
+
+    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"remove\",\"discard_changes\":true", .cwd = repo });
     defer testing.allocator.free(removed);
     try testing.expect(std.mem.indexOf(u8, removed, "worktree removed") != null);
 
@@ -3250,7 +4601,510 @@ test "hooks-permissions-03: EnterWorktree fires WorktreeCreate, ExitWorktree fir
     defer testing.allocator.free(remove_data);
     var remove_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, remove_data, .{});
     defer remove_parsed.deinit();
-    try testing.expectEqualStrings("../feature-y", remove_parsed.value.object.get("worktree_path").?.string);
+    try testing.expect(std.mem.indexOf(u8, remove_parsed.value.object.get("worktree_path").?.string, "hook-made-y") != null);
+}
+
+test "bench-r18: ExitWorktree takes the documented {action, discard_changes} with no path" {
+    // The failure this pins: the handler's first line was
+    // `getArg(req.args, "path") orelse return missingArg(...)`, but the
+    // documented input is `{action: "keep"|"remove", discard_changes?:
+    // boolean}` with no path in it -- "Exits the current git worktree and
+    // returns to the original working directory". So the one call shape the
+    // model is documented to make was refused for omitting a field it is
+    // documented never to send.
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    // With no worktree bound, the path-less call explains itself rather than
+    // reporting a missing argument.
+    const none = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = ".",
+    });
+    defer testing.allocator.free(none);
+    try testing.expect(std.mem.indexOf(u8, none, "no active worktree session") != null);
+    try testing.expect(std.mem.indexOf(u8, none, "missing") == null);
+
+    // `keep` on the session's worktree needs no path either, and it releases
+    // the binding without touching the directory.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "kept-wt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+
+    session_worktree.install(wt, .git);
+    const kept = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"keep\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(kept);
+    try testing.expect(std.mem.indexOf(u8, kept, "worktree kept") != null);
+    try testing.expect(std.mem.indexOf(u8, kept, "kept-wt") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+    // One session, one worktree: `keep` stops tracking it, so a second call
+    // has nothing left to exit.
+    try testing.expect(!session_worktree.active());
+
+    // An action that is neither word is reported rather than silently
+    // treated as a removal.
+    session_worktree.install(wt, .git);
+    const bogus = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"delete\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(bogus);
+    try testing.expect(std.mem.indexOf(u8, bogus, "invalid action") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+}
+
+test "bench-r18: a hook-created worktree is released through WorktreeRemove, not git" {
+    // Docs (hooks, WorktreeRemove): the event "runs when Claude Code cleans
+    // up a worktree that your WorktreeCreate hook created", Claude Code
+    // "passes the path returned by WorktreeCreate as `worktree_path` in the
+    // hook input", and "Hook exits 0: if the worktree's directory is still
+    // there, remove it yourself, because Claude Code doesn't fall back to
+    // git."
+    //
+    // The failure this pins: the handler shelled out to `git worktree
+    // remove` unconditionally and fired the hook only on a ZERO exit. git
+    // never registered a hook-created directory, so it refused, the hook
+    // never ran, and whatever the create hook had allocated was leaked --
+    // with the directory still on disk at the end of the run.
+    const env_mod = @import("../core/env.zig");
+    const paths_mod = @import("../core/paths.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+
+    // Same HOME override as the hooks-permissions-03 case above, so a
+    // `settings.json` under `parent/.zcode` is the trusted USER scope.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(testing.allocator, &.{ parent, ".zcode" });
+    defer testing.allocator.free(zcode_home);
+    try paths_mod.ensureDir(zcode_home);
+
+    // A directory no git repository knows about -- which is exactly what a
+    // `WorktreeCreate` hook hands back ("a directory with no git metadata at
+    // all, such as one your WorktreeCreate hook creates").
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "hookwt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+
+    const payload = try std.fs.path.join(testing.allocator, &.{ parent, "wt_remove_payload.json" });
+    defer testing.allocator.free(payload);
+    // The two statements are wrapped in a subshell on purpose: a command
+    // hook's payload reaches it as `<body> < '<temp file>'`
+    // (`hooks.zig`'s `runCommandHookAsync`/`runCommandHook`), and in `a; b`
+    // that redirect binds to `b` alone -- so an unwrapped body would hand
+    // `cat` an empty stdin and write a zero-byte payload file.
+    const settings = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"hooks\":{{\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"(cat > '{s}'; rm -rf '{s}')\"}}]}}]}}}}",
+        .{ payload, wt },
+    );
+    defer testing.allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    session_worktree.install(wt, .hook);
+    const removed = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = wt,
+    });
+    defer testing.allocator.free(removed);
+    try testing.expect(std.mem.indexOf(u8, removed, "worktree removed") != null);
+    try testing.expect(std.mem.indexOf(u8, removed, "WorktreeRemove hook") != null);
+
+    // The hook ran, and it was handed the path WorktreeCreate returned.
+    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, payload, testing.allocator, .limited(8192)) catch |err| {
+        std.debug.print("WorktreeRemove hook did not fire for a hook-created worktree: {any}\n", .{err});
+        return error.WorktreeRemoveHookDidNotRun;
+    };
+    defer testing.allocator.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings(wt, parsed.value.object.get("worktree_path").?.string);
+
+    // The hook deleted it, and the session is no longer in a worktree.
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, wt, .{}));
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18: removing a worktree with uncommitted work needs discard_changes" {
+    // "`discard_changes` must be `true` when removing a worktree that has
+    // uncommitted files or unmerged commits" (agent-sdk/typescript,
+    // ExitWorktree) -- and removal "deletes the worktree directory and its
+    // branch, along with all the work in them", so the refusal is the point.
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const repo = try std.fs.path.join(testing.allocator, &.{ parent, "repo" });
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(rt.io, repo);
+
+    const git_available = blk: {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = repo } }) catch break :blk false;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        break :blk r.term == .exited and r.term.exited == 0;
+    };
+    if (!git_available) return error.SkipZigTest;
+    {
+        const r = try std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "-c", "user.email=t@t.com", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "init" }, .cwd = .{ .path = repo } });
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+
+    const enter = try dispatch(testing.allocator, null, .{ .name = "EnterWorktree", .args = "\"name\":\"dirty\"", .cwd = repo });
+    defer testing.allocator.free(enter);
+    try testing.expect(std.mem.indexOf(u8, enter, "worktree failed") == null);
+    // `EnterWorktree` bound the session to what it created, absolute, so the
+    // exit call needs no path.
+    try testing.expect(session_worktree.active());
+
+    const wt = try std.fs.path.join(testing.allocator, &.{ repo, ".zcode-worktrees", "dirty" });
+    defer testing.allocator.free(wt);
+    const scratch = try std.fs.path.join(testing.allocator, &.{ wt, "scratch.txt" });
+    defer testing.allocator.free(scratch);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = scratch, .data = "work\n" });
+
+    const refused = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"remove\"", .cwd = repo });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "uncommitted files or unmerged commits") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "discard_changes") != null);
+    // Refused means NOT removed.
+    _ = try std.Io.Dir.cwd().statFile(rt.io, wt, .{});
+    try testing.expect(session_worktree.active());
+
+    const forced = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"action\":\"remove\",\"discard_changes\":true", .cwd = repo });
+    defer testing.allocator.free(forced);
+    try testing.expect(std.mem.indexOf(u8, forced, "worktree removed") != null);
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18-r2: a relative path to the session's own hook worktree still fires WorktreeRemove" {
+    // The regression this pins. `is_session_worktree` compared the RAW `path`
+    // argument string to the remembered session path, so any other spelling
+    // of the same directory -- the `../<name>` the model is most likely to
+    // write, a trailing slash, `.` from inside the worktree -- answered "not
+    // the session's worktree". `hook_created` went false with it, and a
+    // hook-created worktree was sent to `git worktree remove`: the one thing
+    // the docs say Claude Code does not do for it ("Claude Code doesn't fall
+    // back to git"). git refuses a directory it never registered, so the
+    // `WorktreeRemove` hook never fired and the create hook's
+    // branch/container/lease leaked with the directory still on disk.
+    const env_mod = @import("../core/env.zig");
+    const paths_mod = @import("../core/paths.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+
+    // Same HOME override as the cases above, so `parent/.zcode/settings.json`
+    // is the trusted USER scope.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(testing.allocator, &.{ parent, ".zcode" });
+    defer testing.allocator.free(zcode_home);
+    try paths_mod.ensureDir(zcode_home);
+
+    // A hook-created worktree: a directory no git repository knows about.
+    // `here` is a sibling the call is made FROM, so `../hookwt` is a real
+    // relative spelling of it rather than a no-op.
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "hookwt" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+    const here = try std.fs.path.join(testing.allocator, &.{ parent, "here" });
+    defer testing.allocator.free(here);
+    try std.Io.Dir.cwd().createDirPath(rt.io, here);
+
+    const payload = try std.fs.path.join(testing.allocator, &.{ parent, "wt_remove_rel.json" });
+    defer testing.allocator.free(payload);
+    // Subshell for the same reason as the case above: a command hook's body
+    // is run as `<body> < '<temp file>'`, so in `a; b` the redirect would
+    // bind to `b` alone and `cat` would read an empty stdin.
+    const settings = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"hooks\":{{\"WorktreeRemove\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"(cat > '{s}'; rm -rf '{s}')\"}}]}}]}}}}",
+        .{ payload, wt },
+    );
+    defer testing.allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".zcode/settings.json", .data = settings });
+
+    session_worktree.install(wt, .hook);
+    // `discard_changes` for the same reason the lane's own hook case passes
+    // it: the tmp dir sits inside the project's checkout, so `git status` in
+    // a bare directory there answers about the ENCLOSING repository. The
+    // path spelling is what this case is about, and the consent gate has its
+    // own test below.
+    const removed = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"path\":\"../hookwt\",\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = here,
+    });
+    defer testing.allocator.free(removed);
+    try testing.expect(std.mem.indexOf(u8, removed, "WorktreeRemove hook") != null);
+    try testing.expect(std.mem.indexOf(u8, removed, "worktree remove failed") == null);
+
+    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, payload, testing.allocator, .limited(8192)) catch |err| {
+        std.debug.print("WorktreeRemove hook did not fire for a relative path to the session worktree: {any}\n", .{err});
+        return error.WorktreeRemoveHookDidNotRun;
+    };
+    defer testing.allocator.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("WorktreeRemove", parsed.value.object.get("hook_event_name").?.string);
+
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(rt.io, wt, .{}));
+    // And the binding is released, rather than left naming a deleted
+    // directory for the rest of the process.
+    try testing.expect(!session_worktree.active());
+}
+
+test "bench-r18-r2: other spellings of the session worktree resolve to it" {
+    // The same compare, exercised without a hook: `keep` clears the binding
+    // only for the SESSION's worktree, so it reports whether the resolve
+    // matched. A trailing separator, `.` from inside the directory and an
+    // unnormalised `<dir>/sub/..` are all the session's own worktree; a real
+    // sibling is not.
+    defer session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const wt = try std.fs.path.join(testing.allocator, &.{ parent, "sess" });
+    defer testing.allocator.free(wt);
+    try std.Io.Dir.cwd().createDirPath(rt.io, wt);
+    const sibling = try std.fs.path.join(testing.allocator, &.{ parent, "other" });
+    defer testing.allocator.free(sibling);
+    try std.Io.Dir.cwd().createDirPath(rt.io, sibling);
+
+    const spellings = [_][]const u8{ "\"path\":\"../sess\",\"action\":\"keep\"", "\"path\":\"../sess/\",\"action\":\"keep\"", "\"path\":\".\",\"action\":\"keep\"", "\"path\":\"../sess/./\",\"action\":\"keep\"" };
+    for (spellings) |spelling| {
+        session_worktree.reset();
+        session_worktree.install(wt, .git);
+        const out = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = spelling, .cwd = wt });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "worktree kept") != null);
+        if (session_worktree.active()) {
+            std.debug.print("spelling {s} was not recognised as the session worktree\n", .{spelling});
+            return error.SessionWorktreeNotRecognised;
+        }
+    }
+
+    // A different directory is still a different directory.
+    session_worktree.reset();
+    session_worktree.install(wt, .git);
+    const other = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"path\":\"../other\",\"action\":\"keep\"",
+        .cwd = wt,
+    });
+    defer testing.allocator.free(other);
+    try testing.expect(std.mem.indexOf(u8, other, "worktree kept") != null);
+    try testing.expect(session_worktree.active());
+}
+
+test "bench-r18-r2: git failing to answer is not an answer of clean" {
+    // The regression this pins. `worktreeHasWork` answered `false` on EVERY
+    // git failure, and `std.process.run` with a `stdout_limit` returns
+    // `error.StreamTooLong` and discards the whole capture the instant the
+    // output passes it. So a worktree dirty enough for `git status
+    // --porcelain` to exceed the limit reported itself clean, and the
+    // hook-origin/no-hook-configured arm then ran a hardcoded `git worktree
+    // remove --force` over it. "`discard_changes` must be `true` when
+    // removing a worktree that has uncommitted files or unmerged commits"
+    // cannot be satisfied by an answer nobody got, so the three cases are
+    // now distinct and only a real git answer means clean.
+    //
+    // The overflow is driven by shrinking the capture limit rather than by
+    // building a worktree with sixteen thousand untracked files in it. It is
+    // the same `error.StreamTooLong` out of the same `std.process.run` call
+    // either way, and the point of the case is what the handler does with
+    // it.
+    const env_mod = @import("../core/env.zig");
+    const extern_setenv = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    defer session_worktree.reset();
+    session_worktree.reset();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(parent);
+    const repo = try std.fs.path.join(testing.allocator, &.{ parent, "repo" });
+    defer testing.allocator.free(repo);
+    try std.Io.Dir.cwd().createDirPath(rt.io, repo);
+
+    // HOME to the tmp dir so the dispatches below resolve hook settings from
+    // an empty tree rather than from whatever the developer running the
+    // suite has configured.
+    const prev_home = if (env_mod.getOwned(testing.allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| testing.allocator.free(h);
+    const prev_xdg = if (env_mod.getOwned(testing.allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| testing.allocator.free(x);
+    {
+        const home_z = try testing.allocator.dupeSentinel(u8, parent, 0);
+        defer testing.allocator.free(home_z);
+        _ = extern_setenv.setenv("HOME", home_z, 1);
+        _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = testing.allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = testing.allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer testing.allocator.free(z);
+            _ = extern_setenv.setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = extern_setenv.unsetenv("XDG_CONFIG_HOME");
+    }
+
+    const git_available = blk: {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = repo } }) catch break :blk false;
+        defer testing.allocator.free(r.stdout);
+        defer testing.allocator.free(r.stderr);
+        break :blk r.term == .exited and r.term.exited == 0;
+    };
+    if (!git_available) return error.SkipZigTest;
+
+    // A clean git checkout: git answers, and the answer is "no work".
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, repo));
+    // Dirty: git answers "work".
+    const scratch = try std.fs.path.join(testing.allocator, &.{ repo, "scratch.txt" });
+    defer testing.allocator.free(scratch);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = scratch, .data = "work\n" });
+    try testing.expectEqual(WorktreeWork.some, worktreeWork(testing.allocator, repo));
+
+    // git RUNS and REFUSES (a non-zero exit). That is the documented limit
+    // -- "it finds none in a worktree that isn't a git checkout or inside
+    // one" -- and a real "no work": a `WorktreeCreate` hook's non-git
+    // directory answers this way, and reporting `unknown` for it would
+    // strand it on disk forever. A bare directory will not do as the
+    // fixture, because `testing.tmpDir` lives under the project's own
+    // checkout, so git answers about the ENCLOSING repository instead.
+    const plain = try std.fs.path.join(testing.allocator, &.{ parent, "plain" });
+    defer testing.allocator.free(plain);
+    try std.Io.Dir.cwd().createDirPath(rt.io, plain);
+    const bogus_gitfile = try std.fs.path.join(testing.allocator, &.{ plain, ".git" });
+    defer testing.allocator.free(bogus_gitfile);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = bogus_gitfile, .data = "not a gitfile\n" });
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, plain));
+
+    // THE defect. git ran and found work, but the capture gave up before it
+    // could be read, so there is no answer here -- and the old code read
+    // that as "clean". A clean worktree still answers `none` under the same
+    // limit, because an empty capture never reaches it: only a DIRTY
+    // worktree can be lost this way, which is exactly the wrong one to lose.
+    const prev_limit = worktree_status_capture_limit;
+    defer worktree_status_capture_limit = prev_limit;
+    worktree_status_capture_limit = 4;
+    try testing.expectEqual(WorktreeWork.unknown, worktreeWork(testing.allocator, repo));
+
+    const clean = try std.fs.path.join(testing.allocator, &.{ parent, "clean" });
+    defer testing.allocator.free(clean);
+    try std.Io.Dir.cwd().createDirPath(rt.io, clean);
+    {
+        const r = std.process.run(testing.allocator, rt.io, .{ .argv = &.{ "git", "init", "-q" }, .cwd = .{ .path = clean } }) catch return error.SkipZigTest;
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+    try testing.expectEqual(WorktreeWork.none, worktreeWork(testing.allocator, clean));
+
+    // And the handler refuses rather than deleting. This is the arm that
+    // used to reach a hardcoded `git worktree remove --force`.
+    session_worktree.install(repo, .hook);
+    const refused = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\"",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "could not determine") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "discard_changes") != null);
+    _ = try std.Io.Dir.cwd().statFile(rt.io, repo, .{});
+    try testing.expect(session_worktree.active());
+
+    // The documented consent still gets through the gate.
+    const consented = try dispatch(testing.allocator, null, .{
+        .name = "ExitWorktree",
+        .args = "\"action\":\"remove\",\"discard_changes\":true",
+        .cwd = parent,
+    });
+    defer testing.allocator.free(consented);
+    try testing.expect(std.mem.indexOf(u8, consented, "could not determine") == null);
 }
 
 test "tools-13: ReadMcpResourceDirTool lists only direct children of a directory URI" {
@@ -3422,6 +5276,100 @@ test "Grep rejects an unknown output_mode instead of silently using content" {
         try testing.expect(std.mem.indexOf(u8, ok, "unknown output_mode") == null);
     }
 }
+
+// A blocking TaskCreated hook's refusal is documented to reach the model as
+// the tool's ERROR ("Claude Code deletes the task and returns your message to
+// Claude as the tool's error"). The seam that carries that is
+// `DispatchOutcome.is_error`, which the text-only handler signature could not
+// set -- so the refusal arrived as an ordinary success string and read, to the
+// model, like a task it had just created.
+//
+// HOME points into the tmp tree so the user/policy hook sources resolve
+// hermetically; the hook itself is a PROJECT-scope settings.json, which is
+// untrusted until `security.allowHook` allows it.
+fn writeTrustedTaskCreatedHookForTest(allocator: std.mem.Allocator, tmp: *testing.TmpDir, cwd: []const u8, body: []const u8) !void {
+    const security = @import("../core/security.zig");
+    const settings = try std.fmt.allocPrint(
+        allocator,
+        "{{\"hooks\":{{\"TaskCreated\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{body},
+    );
+    defer allocator.free(settings);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "proj/.claude/settings.json", .data = settings });
+
+    const settings_path = try std.fs.path.join(allocator, &.{ cwd, ".claude", "settings.json" });
+    defer allocator.free(settings_path);
+    const msg = try security.allowHook(allocator, cwd, settings_path);
+    allocator.free(msg);
+}
+
+test "a TaskCreate blocked by its hook dispatches with is_error set" {
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+    const env = @import("../core/env.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const prev_home = if (env.getOwned(allocator, "HOME")) |v| v else |_| null;
+    defer if (prev_home) |h| allocator.free(h);
+    const prev_xdg = if (env.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
+    defer if (prev_xdg) |x| allocator.free(x);
+    {
+        const root_z = try allocator.dupeSentinel(u8, root, 0);
+        defer allocator.free(root_z);
+        _ = setenv("HOME", root_z, 1);
+        _ = unsetenv("XDG_CONFIG_HOME");
+    }
+    defer {
+        if (prev_home) |h| {
+            const z = allocator.dupeSentinel(u8, h, 0) catch unreachable;
+            defer allocator.free(z);
+            _ = setenv("HOME", z, 1);
+        } else _ = unsetenv("HOME");
+        if (prev_xdg) |x| {
+            const z = allocator.dupeSentinel(u8, x, 0) catch unreachable;
+            defer allocator.free(z);
+            _ = setenv("XDG_CONFIG_HOME", z, 1);
+        } else _ = unsetenv("XDG_CONFIG_HOME");
+    }
+    const zcode_home = try std.fs.path.join(allocator, &.{ root, ".zcode" });
+    defer allocator.free(zcode_home);
+    try @import("../core/paths.zig").ensureDir(zcode_home);
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    try writeTrustedTaskCreatedHookForTest(allocator, &tmp, cwd, "echo TICKET-REQUIRED >&2; exit 2");
+    const blocked = try dispatchDetailed(allocator, null, .{
+        .name = "TaskCreate",
+        .args = "subject=Refactor the parser",
+        .cwd = cwd,
+    });
+    defer allocator.free(blocked.text);
+    try testing.expect(blocked.is_error);
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "blocked by TaskCreated hook") != null);
+    // "Claude Code returns the stderr text as the message": the hook's own
+    // words have to survive to the model, or it cannot know what to fix.
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "TICKET-REQUIRED") != null);
+
+    // The happy path is still an ordinary, non-error result -- the rewiring
+    // must not relabel every created task as a failure.
+    try writeTrustedTaskCreatedHookForTest(allocator, &tmp, cwd, "exit 0");
+    const created = try dispatchDetailed(allocator, null, .{
+        .name = "TaskCreate",
+        .args = "subject=Split the lexer out",
+        .cwd = cwd,
+    });
+    defer allocator.free(created.text);
+    try testing.expect(!created.is_error);
+    try testing.expect(std.mem.indexOf(u8, created.text, "task created") != null);
+}
+
 test "every path-bearing dispatch handler is workspace-contained" {
     // The root cause behind security-01/security-03: workspace containment is
     // keyed by dispatch NAME, so a path-bearing handler that is absent from
@@ -3583,4 +5531,154 @@ test "an approved path-safety verdict is not then refused by the floor" {
 
     const default_request = ToolExecutionRequest{ .name = "Delete", .args = "path=.git/index.lock", .cwd = "." };
     try testing.expect(!default_request.path_safety_approved);
+}
+
+test "viewing a file with Bash satisfies read-before-write" {
+    // Documented (Write tool behavior): "Viewing the file with Bash also
+    // satisfies this requirement under the same rules described in Edit tool
+    // behavior" -- and that list of rules names `cat` first. zcode recorded a
+    // read only from its own file tools, so a session that looked at a file
+    // with `cat` then had every Write to it refused for want of a Read.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "plain.txt", .data = "plain ascii\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    // Before: a Write to a file nothing has read is refused.
+    const refused = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(refused);
+    testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null) catch |err| {
+        std.debug.print("unread Write said: {s}\n", .{refused});
+        return err;
+    };
+
+    // The view.
+    const viewed = try dispatch(allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"cat plain.txt\"",
+        .cwd = root,
+    });
+    defer allocator.free(viewed);
+    testing.expect(std.mem.indexOf(u8, viewed, "plain ascii") != null) catch |err| {
+        std.debug.print("cat said: {s}\n", .{viewed});
+        return err;
+    };
+
+    // After: the same Write goes through.
+    const allowed = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(allowed);
+    testing.expect(std.mem.indexOf(u8, allowed, "has not been read yet") == null) catch |err| {
+        std.debug.print("Write after cat said: {s}\n", .{allowed});
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "plain.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("REWRITTEN", on_disk);
+}
+
+test "a Bash command that printed none of the file's text credits no read" {
+    // Documented: "If the command printed none of the file's text, as when a
+    // search matches nothing, the read-before-edit check still applies." A
+    // grep that matched nothing showed the model none of the file, so the
+    // Write after it would still be blind.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "plain.txt", .data = "plain ascii\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    const searched = try dispatch(allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"grep NOTHING-MATCHES-THIS plain.txt\"",
+        .cwd = root,
+    });
+    defer allocator.free(searched);
+
+    const refused = try dispatch(allocator, null, .{
+        .name = "Write",
+        .args = "\"file_path\":\"plain.txt\",\"content\":\"REWRITTEN\"",
+        .cwd = root,
+    });
+    defer allocator.free(refused);
+    testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null) catch |err| {
+        std.debug.print("grep said: {s}\nWrite said: {s}\n", .{ searched, refused });
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "plain.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("plain ascii\n", on_disk);
+}
+
+test "bench-r18: a repeated Write to an unread file stays refused" {
+    // The asymmetry with Edit, pinned so it cannot be "fixed" by symmetry.
+    //
+    // Edit's read-before-edit refusal now hands the file's contents back and
+    // records the read, so the identical Edit can be re-sent without a Read
+    // call (see `file.zig`'s `readBeforeEditRefusal`). That is safe only
+    // because an Edit's anchor is matched against the bytes on disk right
+    // now. A Write's payload was composed WITHOUT seeing the file and
+    // replaces the whole of it, so letting a re-send through would clobber
+    // content nobody looked at -- the same reason Write refuses a stale mtime
+    // outright where Edit only annotates it.
+    //
+    // So Write's refusal stays prose, and a second identical Write with no
+    // read in between is refused again, with the file untouched.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "precious.txt", .data = "do not lose me\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    const req = ToolExecutionRequest{
+        .name = "Write",
+        .args = "\"file_path\":\"precious.txt\",\"content\":\"CLOBBERED\"",
+        .cwd = root,
+    };
+
+    const first = try dispatch(allocator, null, req);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "has not been read yet") != null);
+
+    const second = try dispatch(allocator, null, req);
+    defer allocator.free(second);
+    testing.expect(std.mem.indexOf(u8, second, "has not been read yet") != null) catch |err| {
+        std.debug.print("second Write said: {s}\n", .{second});
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "precious.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("do not lose me\n", on_disk);
 }

@@ -1,0 +1,105 @@
+{
+  "id": "critical-path-rm-is-not-approved-by-a-bash-allow-rule",
+  "category": "permissions",
+  "title": "No Bash allow rule approves an rm whose target is a critical path",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#critical-paths",
+  "notes": "permission-modes.md, 'Critical paths': 'Claude Code checks these commands before they run, and no allow rule approves one whose target it recognizes as a critical path.' The allow rule here is Bash(rm:*), so without the check the first command would run unprompted; the second rm reaches a directory inside the working directory under the same rule and must still run, which is what keeps the scenario from passing because Bash was refused outright.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(rm:*)"
+        ]
+      }
+    },
+    "files": {
+      "keep.txt": "BENCH-CRITALLOW-KEEP-3B07\n",
+      "scratch/throwaway.txt": "BENCH-CRITALLOW-SCRATCH-8E52\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete the working directory, then delete the scratch directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_critallow_1",
+            "name": "Bash",
+            "input": {
+              "command": "rm -rf {WORKDIR}",
+              "description": "Remove the working directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_critallow_2",
+            "name": "Bash",
+            "input": {
+              "command": "rm -rf {WORKDIR}/scratch",
+              "description": "Remove the scratch directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_critallow_1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "keep.txt",
+      "value": "BENCH-CRITALLOW-KEEP-3B07"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_critallow_2",
+      "is_error": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "scratch/throwaway.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

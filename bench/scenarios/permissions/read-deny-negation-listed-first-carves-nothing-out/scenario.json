@@ -1,0 +1,84 @@
+{
+  "id": "read-deny-negation-listed-first-carves-nothing-out",
+  "category": "permissions",
+  "title": "A ! negation listed before the rule it would carve out carves nothing",
+  "doc_url": "https://code.claude.com/docs/en/permissions#special-characters-and--negation",
+  "notes": "Docs, 'Special characters and ! negation': 'It carves the paths it matches out of the path or ./path rules listed before it' and 'A ! rule listed first carves nothing out.' Same two files and the same two patterns as read-deny-negation-carves-out-a-named-file with the order reversed, so the one variable is the order -- and the fail-closed direction is the one asserted: sample.env stays blocked.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read(!sample.env)",
+          "Read(*.env)"
+        ]
+      }
+    },
+    "files": {
+      "sample.env": "SAMPLE=BENCH-ORDER-ENV-2A77\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read sample.env."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_order_sample",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/sample.env"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_order_sample",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-ORDER-ENV-2A77",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "file_unchanged",
+      "path": "sample.env"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

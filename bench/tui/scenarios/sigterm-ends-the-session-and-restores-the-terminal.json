@@ -1,0 +1,30 @@
+{
+  "id": "sigterm-ends-the-session-and-restores-the-terminal",
+  "title": "SIGTERM ends the session and leaves the terminal usable",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Not a keyboard shortcut but the same contract the documented exits carry: a terminal application that takes the terminal has to give it back. SIGTERM is what a window manager, a CI runner, a supervisor or `kill` sends, and a CLI that dies without restoring the line discipline leaves the user's next shell prompt with no echo and no Ctrl-C -- the state a blind `reset` is for. terminal_restored reads the pty's own settings after the child is gone, which is exactly what that next shell prompt would read, and adds the screen model's view of the alternate screen, the cursor and bracketed paste. Nothing is asserted about the exit status: 143, a handler's own code and a plain signal death are all legitimate answers to a termination request.",
+
+  "timeout_sec": 200,
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "signal", "name": "SIGTERM"},
+    {"op": "await_exit", "timeout_sec": 45},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 20}
+  ],
+
+  "assertions": [
+    {"type": "process_exited",
+     "because": "a termination request ends the session"},
+    {"type": "terminal_restored",
+     "because": "the shell the user returns to has to be usable"},
+    {"type": "alt_screen_left"},
+    {"type": "cursor_visible"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "nothing was submitted, so nothing may be asked of the model"}
+  ]
+}

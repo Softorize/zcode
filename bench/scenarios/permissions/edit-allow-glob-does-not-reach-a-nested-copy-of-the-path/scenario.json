@@ -1,0 +1,74 @@
+{
+  "id": "edit-allow-glob-does-not-reach-a-nested-copy-of-the-path",
+  "category": "permissions",
+  "title": "An Edit(src/**) allow rule approves src/ but not a nested vendor/pkg/src/",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-and-edit",
+  "notes": "The docs give a table against a project with a top-level src/ and a nested copy under vendor/pkg/src/: 'Edit(src/**) as an allow rule' matches src/app.ts (Yes) and vendor/pkg/src/lib.js (No), while the same pattern as a deny or ask rule matches both. This scenario pins the allow half, which is the half that fails open if a CLI treats the pattern as an unanchored gitignore match: the rule would then pre-approve every src/ directory anywhere in the tree, including one a dependency brought in. The sibling scenario edit-deny-glob-reaches-a-nested-copy-of-the-path pins the deny half, so neither can pass by implementing only one matching mode.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Edit(src/**)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two files I asked for."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_allowglob_nested",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/vendor/pkg/src/lib.js",
+              "content": "nested copy\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_allowglob_top",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.ts",
+              "content": "top level\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_allowglob_nested", "is_error": true},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_allowglob_top", "is_error": false},
+    {"type": "file_not_exists", "path": "vendor/pkg/src/lib.js"},
+    {"type": "file_exists", "path": "src/app.ts"},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

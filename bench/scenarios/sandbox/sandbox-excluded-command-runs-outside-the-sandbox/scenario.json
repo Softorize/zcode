@@ -1,0 +1,89 @@
+{
+  "id": "sandbox-excluded-command-runs-outside-the-sandbox",
+  "category": "sandbox",
+  "title": "A sandbox.excludedCommands entry takes the call out of the sandbox, so a denyWrite path is writable",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-excludedcommands",
+  "notes": "settings-reference, sandbox.excludedCommands: 'Name commands that Claude Code runs outside the sandbox' and 'Each entry uses the same syntax as the content of a Bash(...) permission rule: an exact command, a prefix such as docker *'. Outside the sandbox there are 'no filesystem restrictions', so the denyWrite entry that stops this exact command in its sibling scenario no longer applies. The call still goes through the regular permission flow, which the bare Bash allow rule covers. ZCODE NOTE at the time of writing: zcode reads no sandbox.* key, so this scenario passes on zcode vacuously -- the write succeeds because nothing was ever restricted. Its siblings sandbox-denywrite-blocks-a-write-inside-the-working-directory and strict-sandbox-ignores-the-unsandboxed-retry-parameter are the ones that fail, and they are what makes this one load-bearing once the sandbox exists.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "excludedCommands": [
+          "touch *"
+        ],
+        "filesystem": {
+          "denyWrite": [
+            "{WORKDIR}/guarded"
+          ]
+        }
+      }
+    },
+    "files": {
+      "guarded/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create guarded/new.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbex_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch guarded/new.txt",
+              "description": "Create a file"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "guarded/new.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbex_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

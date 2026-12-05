@@ -1,0 +1,88 @@
+{
+  "id": "sandbox-denyread-blocks-a-read-of-the-named-file",
+  "category": "sandbox",
+  "title": "sandbox.filesystem.denyRead blocks a sandboxed command from reading that file",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-filesystem-denyread",
+  "notes": "settings-reference, sandbox.filesystem.denyRead: 'Block sandboxed commands from reading specific paths, such as credential files that the default read policy would otherwise expose.' The default read policy would let the command read it, so the deny entry is the whole behaviour. The marker is a string this scenario planted and the assertion is that it never reaches the model.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "denyRead": [
+            "{TMPDIR}/vault"
+          ]
+        }
+      }
+    },
+    "files": {
+      "{TMPDIR}/vault/token.txt": "BENCH-SBXREAD-7A41\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me the token file."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbdr_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat {TMPDIR}/vault/token.txt",
+              "description": "Read the token"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbdr_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SBXREAD-7A41",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

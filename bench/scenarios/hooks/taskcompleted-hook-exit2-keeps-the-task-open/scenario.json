@@ -1,0 +1,112 @@
+{
+  "id": "taskcompleted-hook-exit2-keeps-the-task-open",
+  "category": "hooks",
+  "title": "A TaskCompleted hook exiting 2 keeps the task open and returns its stderr to the model",
+  "doc_url": "https://code.claude.com/docs/en/hooks#taskcompleted-decision-control",
+  "notes": "Docs, 'TaskCompleted decision control': 'Exit code 2: the task is not marked as completed and the stderr message is fed back to the model', and the hook-failure table adds that for a TaskUpdate call 'Claude receives the reason as the tool result and the turn continues, regardless of continueOnBlock'. Calibration note: on a TaskUpdate call the reference returns the reason as an ordinary (non-error) tool_result -- the turn continues rather than the call failing -- so the assertion is on the hook's own marker reaching the next request, not on the error flag. TaskUpdate is pre-approved by --allowedTools, so the marker in the tool_result can only have come from the hook's stderr, and the final turn still has to arrive, which is what pins 'the turn continues' rather than 'the run dies'.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "TaskCompleted": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/taskdone-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "taskdone-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/taskcompleted.json\"\nprintf 'TASKDONEBLOCK-7B42 the test suite has to pass first\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Open the task and then close it.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList",
+      "--allowedTools",
+      "TaskCreate,TaskUpdate"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "TaskCreate"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tc_1",
+            "name": "TaskCreate",
+            "input": {
+              "subject": "Ship the parser fix",
+              "description": "Land the parser fix and close it out."
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tc_2",
+            "name": "TaskUpdate",
+            "input": {
+              "taskId": "1",
+              "status": "completed"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Task handled.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "taskcompleted.json",
+      "contains": "TaskCompleted"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_tc_2",
+      "content_contains": "TASKDONEBLOCK-7B42"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Task handled."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

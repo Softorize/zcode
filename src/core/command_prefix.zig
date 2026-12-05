@@ -66,6 +66,83 @@ const WRAPPER_COMMANDS = [_][]const u8{
     "stdbuf",
 };
 
+/// How much of a wrapper's own argument list may be stepped over before the
+/// word it wraps. Deliberately per-wrapper: a flag we do not recognise is
+/// never stepped over blindly, because the token after it may be the flag's
+/// value rather than the command.
+const AllowWrapperArgs = enum {
+    /// Takes no option this stripper is willing to walk past: the very next
+    /// word must already be the wrapped command. `command -v mkdir` lands
+    /// here -- the residual first token is `-v`, which matches no rule
+    /// content, so the documented query form stays uncovered for free.
+    none,
+    /// `timeout [OPTION]... DURATION COMMAND [ARG]...`: the options, then
+    /// exactly one duration operand.
+    timeout_duration,
+    /// `stdbuf -oL COMMAND [ARG]...`: the `-i`/`-o`/`-e` buffering flags and
+    /// their values, attached or separate.
+    stdbuf_buffering,
+};
+
+const AllowWrapper = struct { word: []const u8, args: AllowWrapperArgs };
+
+/// Wrappers stripped before an **allow** rule is matched.
+///
+/// Documented (permissions, "Wrappers"): "Before matching Bash rules, Claude
+/// Code strips a fixed set of wrappers, so a rule like `Bash(npm test *)`
+/// also matches `timeout 30 npm test`. The stripped wrappers are `timeout`,
+/// `time`, `nice`, `nohup`, and `stdbuf`, plus the shell builtins `command`
+/// and `builtin`, and zsh's `noglob`."
+///
+/// This is its own constant, strictly NARROWER than `WRAPPER_COMMANDS`, and
+/// the two must not be merged. `WRAPPER_COMMANDS` is the deny/ask list, where
+/// a wider strip only ever catches more: it carries `sudo` (privilege
+/// escalation) and `env` (an arbitrary environment, including a `PATH` that
+/// decides which program the allow-listed word even resolves to), neither of
+/// which an allow rule may be matched past. `nocorrect` is likewise absent:
+/// the docs name it as a form that is NOT stripped.
+const ALLOW_WRAPPER_COMMANDS = [_]AllowWrapper{
+    .{ .word = "timeout", .args = .timeout_duration },
+    .{ .word = "time", .args = .none },
+    .{ .word = "nice", .args = .none },
+    .{ .word = "nohup", .args = .none },
+    .{ .word = "stdbuf", .args = .stdbuf_buffering },
+    .{ .word = "command", .args = .none },
+    .{ .word = "builtin", .args = .none },
+    .{ .word = "noglob", .args = .none },
+};
+
+/// Environment variables whose leading assignment an **allow** rule may be
+/// matched past.
+///
+/// Documented (permissions, "Wrappers"): "Claude Code also strips a leading
+/// assignment of certain known-safe environment variables, so
+/// `Bash(npm test *)` matches `NODE_ENV=test npm test`. An allow rule won't
+/// match past an assignment of any other variable."
+///
+/// `isEnvAssignment` accepts any `IDENT=...`, which is the right answer for
+/// deny/ask and the wrong one here, so the allow side needs this allowlist.
+/// Every name on it selects a build/test profile or a terminal-output
+/// preference: none of them influences program resolution (`PATH`),
+/// library or interpreter loading (`LD_PRELOAD`, `DYLD_*`, `PYTHONPATH`,
+/// `NODE_OPTIONS`, `RUBYOPT`, `PERL5LIB`), shell startup (`BASH_ENV`, `ENV`,
+/// `IFS`) or tool configuration that can name a program to run (`GIT_*`).
+/// Add a name here only when it can do none of those things.
+const KNOWN_SAFE_ENV_VARS = [_][]const u8{
+    "NODE_ENV",
+    "RAILS_ENV",
+    "RACK_ENV",
+    "APP_ENV",
+    "FLASK_ENV",
+    "MIX_ENV",
+    "ASPNETCORE_ENVIRONMENT",
+    "CI",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+};
+
 /// Per-command depth overrides. Ports specPrefix.ts:21-34. The depth is
 /// the number of leading words (including the command itself) the prefix
 /// may include. A command with a known subcommand defaults to depth 2;
@@ -328,6 +405,155 @@ pub fn stripLeadingWrappers(command: []const u8) ?StrippedCommand {
     const base = if (std.mem.lastIndexOfScalar(u8, word, '/')) |at| word[at + 1 ..] else word;
     if (base.len == 0) return null;
     return .{ .command = base, .rest = trimmed[resolved.rest_index..] };
+}
+
+fn allowWrapper(word: []const u8) ?AllowWrapper {
+    for (ALLOW_WRAPPER_COMMANDS) |w| {
+        if (std.mem.eql(u8, word, w.word)) return w;
+    }
+    return null;
+}
+
+/// Is `word` -- already known to be an `IDENT=...` assignment -- an
+/// assignment of a variable on `KNOWN_SAFE_ENV_VARS`? Case-sensitive: an
+/// environment variable name is, and `node_env=production` is not the
+/// variable the docs name.
+fn isKnownSafeEnvAssignment(word: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, word, '=') orelse return false;
+    const name = word[0..eq];
+    for (KNOWN_SAFE_ENV_VARS) |safe| {
+        if (std.mem.eql(u8, name, safe)) return true;
+    }
+    return false;
+}
+
+/// The command word an **allow** rule is matched against, with the
+/// documented wrapper words and known-safe environment assignments stripped.
+///
+/// The deny/ask counterpart is `stripLeadingWrappers`; the two are
+/// deliberately different functions over deliberately different lists. This
+/// one fails closed -- returns null, so no allow rule matches and the call
+/// falls through to the ordinary approval path -- on everything it is not
+/// sure about:
+///
+///   * an assignment of a variable that is not on `KNOWN_SAFE_ENV_VARS`;
+///   * a wrapper flag it does not recognise, or a `timeout` whose duration
+///     operand does not look like a duration;
+///   * a command word given by path (`/usr/bin/curl`), because a Bash rule is
+///     documented not to match that form.
+///
+/// Unlike `stripLeadingWrappers` it does NOT reduce the command word to its
+/// basename: that reduction is a widening, and widening an allow rule is the
+/// one direction a permission gate may never drift.
+pub fn stripAllowWrappers(command: []const u8) ?StrippedCommand {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var cursor: usize = 0;
+    while (nextWord(trimmed, cursor)) |tok| {
+        const word = normalize(tok.raw);
+        if (word.len == 0) {
+            cursor = tok.next;
+            continue;
+        }
+        if (isEnvAssignment(word)) {
+            if (!isKnownSafeEnvAssignment(word)) return null;
+            cursor = tok.next;
+            continue;
+        }
+        if (allowWrapper(word)) |wrapper| {
+            cursor = skipAllowWrapperArgs(trimmed, tok.next, wrapper.args) orelse return null;
+            continue;
+        }
+        // The real command word.
+        if (std.mem.indexOfScalar(u8, word, '/') != null) return null;
+        return .{ .command = word, .rest = trimmed[tok.next..] };
+    }
+    return null;
+}
+
+/// Advance past a wrapper's own arguments, returning the cursor the wrapped
+/// command word starts at, or null when the argument list is not one this
+/// stripper understands.
+fn skipAllowWrapperArgs(command: []const u8, from: usize, args: AllowWrapperArgs) ?usize {
+    switch (args) {
+        .none => return from,
+        .timeout_duration => {
+            var at = from;
+            while (nextWord(command, at)) |tok| {
+                const word = normalize(tok.raw);
+                if (word.len == 0) {
+                    at = tok.next;
+                    continue;
+                }
+                if (word[0] == '-') {
+                    at = tok.next;
+                    // `-k DURATION` / `-s SIGNAL` take a separate value; the
+                    // attached forms (`-k5`, `--kill-after=5`) do not.
+                    if (std.mem.eql(u8, word, "-k") or std.mem.eql(u8, word, "-s")) {
+                        const value = nextWord(command, at) orelse return null;
+                        at = value.next;
+                    }
+                    continue;
+                }
+                if (!looksLikeDuration(word)) return null;
+                return tok.next;
+            }
+            return null;
+        },
+        .stdbuf_buffering => {
+            var at = from;
+            while (nextWord(command, at)) |tok| {
+                const word = normalize(tok.raw);
+                if (word.len == 0) {
+                    at = tok.next;
+                    continue;
+                }
+                if (word[0] != '-') return at;
+                at = tok.next;
+                if (word.len == 2 and isStdbufStream(word[1])) {
+                    // `-o L`: the mode is the next word.
+                    const value = nextWord(command, at) orelse return null;
+                    at = value.next;
+                    continue;
+                }
+                // `-oL`, the attached form.
+                if (word.len > 2 and isStdbufStream(word[1])) continue;
+                if (std.mem.startsWith(u8, word, "--input=") or
+                    std.mem.startsWith(u8, word, "--output=") or
+                    std.mem.startsWith(u8, word, "--error=")) continue;
+                return null;
+            }
+            return null;
+        },
+    }
+}
+
+fn isStdbufStream(c: u8) bool {
+    return c == 'i' or c == 'o' or c == 'e';
+}
+
+/// `30`, `1.5`, `10s`, `5m`, `2h`, `1d` -- coreutils `timeout`'s DURATION
+/// grammar. Anything else is not a duration, and a `timeout` whose operand we
+/// cannot account for is not stripped at all.
+fn looksLikeDuration(word: []const u8) bool {
+    if (word.len == 0) return false;
+    var end = word.len;
+    switch (word[end - 1]) {
+        's', 'm', 'h', 'd' => end -= 1,
+        else => {},
+    }
+    if (end == 0) return false;
+    var digits: usize = 0;
+    var dots: usize = 0;
+    for (word[0..end]) |c| {
+        if (std.ascii.isDigit(c)) {
+            digits += 1;
+        } else if (c == '.') {
+            dots += 1;
+        } else return false;
+    }
+    return digits > 0 and dots <= 1;
 }
 
 // --- prefix extraction -----------------------------------------------------

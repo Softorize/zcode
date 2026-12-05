@@ -43,6 +43,16 @@ pub fn isVisibleWithActivation(
     touched_files: []const []const u8,
     activated: []const []const u8,
 ) bool {
+    // 0. settings.json `skillOverrides` gate. It comes FIRST because it is the
+    // documented way to hide a skill whose SKILL.md you cannot edit, so it has
+    // to outrank whatever that frontmatter says. `user-invocable-only` is
+    // exactly `disable-model-invocation` imposed from settings, and `off`
+    // withholds the skill from both audiences.
+    switch (audience) {
+        .model => if (!skill.listing_visibility.listedToModel()) return false,
+        .user => if (!skill.listing_visibility.listedToUser()) return false,
+    }
+
     // 1. Audience gate.
     switch (audience) {
         .model => if (skill.disable_model_invocation) return false,
@@ -293,4 +303,44 @@ test "globMatch: additional wildcard cases" {
     // Bare `*` matches everything.
     try testing.expect(globMatch("*", ""));
     try testing.expect(globMatch("*", "x/y/z"));
+}
+
+// -- settings.json `skillOverrides` ---------------------------------------
+
+test "skillOverrides: off hides a skill from BOTH audiences" {
+    var spec = makeSpec(true, false, &.{});
+    spec.listing_visibility = .off;
+    try testing.expect(!isVisible(&spec, .model, &.{}));
+    try testing.expect(!isVisible(&spec, .user, &.{}));
+}
+
+test "skillOverrides: user-invocable-only hides from the model but not the user" {
+    var spec = makeSpec(true, false, &.{});
+    spec.listing_visibility = .user_invocable_only;
+    try testing.expect(!isVisible(&spec, .model, &.{}));
+    try testing.expect(isVisible(&spec, .user, &.{}));
+}
+
+test "skillOverrides: name-only and on leave visibility alone" {
+    // `name-only` is a LISTING state, not a visibility state -- the skill is
+    // still listed to Claude, just without its description, so the filter must
+    // not drop it.
+    var spec = makeSpec(true, false, &.{});
+    spec.listing_visibility = .name_only;
+    try testing.expect(isVisible(&spec, .model, &.{}));
+    try testing.expect(isVisible(&spec, .user, &.{}));
+
+    spec.listing_visibility = .on;
+    try testing.expect(isVisible(&spec, .model, &.{}));
+    try testing.expect(isVisible(&spec, .user, &.{}));
+}
+
+test "skillOverrides: off outranks a sticky paths activation" {
+    // The override is checked before the paths gate, so an already-activated
+    // conditional skill cannot slip past an `off` entry.
+    var globs = [_][]u8{@constCast("src/*")};
+    var spec = makeSpec(true, false, &globs);
+    spec.listing_visibility = .off;
+    const activated = [_][]const u8{"test"};
+    try testing.expect(!isVisibleWithActivation(&spec, .model, &.{}, &activated));
 }

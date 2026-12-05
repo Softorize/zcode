@@ -1,0 +1,40 @@
+{
+  "id": "ctrl-z-suspends-and-sigcont-restores-the-session",
+  "title": "Ctrl-Z suspends the session, hands the terminal back, and SIGCONT restores it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: Ctrl+Z 'Suspend Claude Code. Unix only. Suspends the process to your shell; run fg to resume'. The oracle is the line discipline, read from the other side of the pty at three points in the run. ISIG is off while the session holds the terminal, so the 0x1a byte is NOT turned into a signal by the kernel: the CLI has to recognise it, hand the terminal back and suspend itself. So the scenario checks that echo and canonical mode are OFF while the session is live, that both -- and signal generation -- are back ON after Ctrl-Z (a CLI that suspends while still in raw mode leaves the shell unusable, which is the classic version of this bug; a CLI that drops the key entirely never leaves raw mode at all), and that raw mode is retaken after SIGCONT, which is the signal `fg` delivers. The turn submitted afterwards then has to reach the model. An earlier version asserted only the post-SIGCONT turn plus a request count, and passed unchanged when the Ctrl-Z keystroke was deleted from the step list. What this scenario deliberately does NOT assert is that the process enters state T: a pty.fork() child is a session leader whose parent lives in another session, which makes its process group orphaned by construction, and POSIX has the kernel DISCARD a stop signal sent to an orphaned process group. Measured both ways on this harness: a child that raises SIGTSTP on itself stays in state S (waitpid(WUNTRACED) reports nothing), while a SIGSTOP from outside does stop it (state T). The reference behaves exactly so -- it restores the line discipline, says it is suspended, and keeps running -- so 'the process is in state T' is unobservable here for any CLI and would be a scenario bug rather than a product finding.",
+
+  "timeout_sec": 260,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RESUMED-AFTER-STOP", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "expect_termios", "echo": false, "icanon": false, "timeout_sec": 20},
+    {"op": "key", "name": "ctrl-z"},
+    {"op": "expect_termios", "echo": true, "icanon": true, "isig": true,
+     "timeout_sec": 30},
+    {"op": "signal", "name": "SIGCONT"},
+    {"op": "expect_termios", "echo": false, "icanon": false, "timeout_sec": 45},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 45},
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "Still here?"},
+    {"op": "expect", "value": "BENCHTUI-RESUMED-AFTER-STOP", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "suspending and continuing costs no turn of its own"},
+    {"type": "output_contains", "value": "BENCHTUI-RESUMED-AFTER-STOP",
+     "because": "the session is fully usable again after being continued"},
+    {"type": "process_running"},
+    {"type": "no_unknown_escapes", "max": 0}
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "id": "slash-model-switches-the-model-on-the-wire",
+  "title": "/model <id> changes the model the next request asks for",
+  "doc_url": "https://code.claude.com/docs/en/slash-commands",
+  "notes": "Asserting on what either CLI PRINTS about the model would be asserting on its wording (one spells the full id, the other a display name). The `model` field of the request is the wire protocol's own, so that is what this checks: request #1 is the session's --model, request #2 is the one /model named. The reference asks to confirm a switch made mid-conversation, so the scenario presses Enter once afterwards; a CLI that applies the change straight away sees that Enter at an empty prompt, where it must be a no-op -- which is why the request count is pinned at two.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-MODEL-ONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-MODEL-TWO", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "First question."},
+    {"op": "expect", "value": "BENCHTUI-MODEL-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/model claude-opus-4-1-20250805"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 40},
+    {"op": "key", "name": "enter"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "ready", "timeout_sec": 45},
+    {"op": "submit", "text": "Second question."},
+    {"op": "expect", "value": "BENCHTUI-MODEL-TWO", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_model", "request_index": 0, "contains": "sonnet",
+     "because": "the session started on the model --model named"},
+    {"type": "request_model", "request_index": 1, "contains": "opus",
+     "because": "/model has to reach the wire, not just the status line"},
+    {"type": "process_running"}
+  ]
+}

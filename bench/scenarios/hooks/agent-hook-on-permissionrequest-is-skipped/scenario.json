@@ -1,0 +1,97 @@
+{
+  "id": "agent-hook-on-permissionrequest-is-skipped",
+  "category": "hooks",
+  "title": "An agent hook on PermissionRequest is skipped and a command hook still answers",
+  "doc_url": "https://code.claude.com/docs/en/hooks#prompt-based-hooks",
+  "notes": "hooks reference: 'PermissionRequest supports command, http, mcp_tool, and prompt hooks but not agent hooks. If you configure an agent hook on this event, Claude Code skips it and the permission flow proceeds unchanged. To allow or deny from a hook, return the decision object from a command or HTTP hook.' Two handlers are configured on one event: the agent hook, which must be skipped, and a command hook that allows the call. The proof that no verifier agent ran is the exact main-loop request count -- an agent hook spawns a tool-using subagent, whose requests would advertise a tool set and so be counted -- while the file proves the command hook's decision still reached the permission flow.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PermissionRequest": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "agent",
+                "prompt": "BENCHAGENTHOOK-3C58. Deny every tool call. Input: $ARGUMENTS"
+              },
+              {
+                "type": "command",
+                "command": "{WORKDIR}/allow-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "allow-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/permreq.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create agenthook.txt with touch."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agenthook_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch agenthook.txt",
+              "description": "create agenthook.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created agenthook.txt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "hook_fired",
+      "path": "permreq.log",
+      "contains": "PermissionRequest"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_agenthook_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "agenthook.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

@@ -29,6 +29,11 @@ Process:
 Stdout / stderr:
     {"type": "stdout_json"}                      stdout parses as one JSON doc
     {"type": "stdout_jsonl"}                     every non-blank line is JSON
+    {"type": "stdout_jsonl_any",
+     "match": {"$.subtype": "session_state_changed", "$.state": "idle"},
+     "min": 1}
+        how many JSONL lines match every clause -- for an event a stream
+        carries at an index no scenario may predict
     {"type": "stdout_contains", "value": "s"}
     {"type": "stdout_not_contains", "value": "s"}
     {"type": "stderr_contains", "value": "s"}
@@ -46,6 +51,15 @@ instead (``-1`` is the last line, the usual result envelope).
         is: object | array | string | number | bool | null
     {"type": "json_path", "path": "$.subtype", "equals": "success",
      "jsonl_line": -1}
+``min`` / ``max`` compare a number instead of matching it, for the fields
+whose documented content is "a real measurement" rather than a fixed value --
+a duration a CLI leaves unimplemented is a `number` of exactly 0, which
+``json_path_type`` cannot tell from a measured one.
+    {"type": "json_path", "path": "$.duration_ms", "min": 1}
+``json_path_differs`` compares two paths against each other, for the fields
+whose contract is that they are *not* a copy of a neighbour.
+    {"type": "json_path_differs", "path": "$.uuid",
+     "other_path": "$.session_id", "jsonl_line": -1}
 
 Files, relative to the scenario working directory unless absolute (a path may
 use the adapter placeholders, so {CONFIG_DIR}/settings.json works):
@@ -91,6 +105,10 @@ traffic such as title generation never shifts an index):
         tool_use id, with that error flag and content substring
     {"type": "tool_result_absent", "request_index": 1,
      "tool_use_id": "toolu_1"}
+    {"type": "tool_result_error_count", "request_index": 1,
+     "tool_use_ids": ["toolu_1", "toolu_2"], "equals": 1}
+        how many of several tool_use ids came back as errors, without saying
+        which -- for a parallel batch, whose order no doc prescribes
     {"type": "no_request_to", "path_contains": "/v1/complete"}
 
 Wire protocol -- the structure of what the CLI actually sent.  Every argument
@@ -373,6 +391,15 @@ def check_json_path(outcome, spec):
             return Failure(_label(spec), "to contain %r" % spec["contains"], value)
     if "in" in spec and value not in spec["in"]:
         return Failure(_label(spec), "one of %r" % (spec["in"],), value)
+    for key, want, ok in (("min", ">= %r", lambda v, b: v >= b),
+                          ("max", "<= %r", lambda v, b: v <= b)):
+        if key not in spec:
+            continue
+        bound = spec[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return Failure(_label(spec), want % bound, "not a number (%r)" % (value,))
+        if not ok(value, bound):
+            return Failure(_label(spec), want % bound, value)
     return None
 
 
@@ -431,6 +458,97 @@ def check_json_path_type(outcome, spec):
     if not isinstance(value, want):
         return Failure(_label(spec), "type %s" % spec["is"], type(value).__name__)
     return None
+
+
+def check_json_path_differs(outcome, spec):
+    """Two JSON paths of the same stdout must not hold the same value.
+
+    Some documented fields are defined by being *distinct* from a neighbour
+    rather than by any value of their own: a stream event's ``uuid`` next to
+    the run-wide ``session_id``, or one event's ``uuid`` next to the next
+    event's.  A type check passes when a CLI fills such a field by copying the
+    id it already has, so the contract needs a comparison.  ``other_path``
+    names the second path and ``other_jsonl_line`` lets it come from a
+    different JSONL line, so one assertion covers both shapes.
+
+        {"type": "json_path_differs", "path": "$.uuid",
+         "other_path": "$.session_id", "jsonl_line": -1}
+        {"type": "json_path_differs", "path": "$.uuid", "jsonl_line": 0,
+         "other_path": "$.uuid", "other_jsonl_line": -1}
+    """
+    other = dict(spec)
+    other["path"] = spec["other_path"]
+    if "other_jsonl_line" in spec:
+        other["jsonl_line"] = spec["other_jsonl_line"]
+    elif "jsonl_line" in spec:
+        other["jsonl_line"] = spec["jsonl_line"]
+    try:
+        left = _stdout_value(outcome, spec)
+        right = _stdout_value(outcome, other)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "both paths to exist",
+                       "missing at %s" % err.args[0])
+    if left == right:
+        return Failure(_label(spec),
+                       "%s to differ from %s" % (spec["path"], spec["other_path"]),
+                       "both are %r" % (left,))
+    return None
+
+
+def check_stdout_jsonl_any(outcome, spec):
+    """How many JSONL stdout lines match every clause in ``match``.
+
+    The fixed-index ``jsonl_line`` form cannot express "one of the lines is
+    this event": a stream's length is not something a scenario may predict,
+    since a CLI is free to emit more or fewer events around the ones under
+    test.  This counts the lines on which every clause holds.
+
+    Each clause compares a JSON path against a value the scenario itself
+    states, and ``exists`` names paths that must merely be present, so the
+    check can no more read model-facing prose than ``json_path`` can.
+
+        {"type": "stdout_jsonl_any",
+         "match": {"$.subtype": "session_state_changed", "$.state": "idle"},
+         "min": 1}
+        {"type": "stdout_jsonl_any", "match": {"$.subtype": "hook_response"},
+         "exists": ["$.uuid"], "equals": 0}
+
+    ``min``/``max``/``equals`` bound the count; the default is at least one.
+    """
+    clauses = spec.get("match") or {}
+    required = spec.get("exists") or []
+    lines = [l for l in outcome.stdout.splitlines() if l.strip()]
+    matched = 0
+    for line in lines:
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        ok = True
+        for path, wanted in sorted(clauses.items()):
+            try:
+                if _dig(doc, path) != wanted:
+                    ok = False
+                    break
+            except KeyError:
+                ok = False
+                break
+        if ok:
+            for path in required:
+                try:
+                    _dig(doc, path)
+                except KeyError:
+                    ok = False
+                    break
+        if ok:
+            matched += 1
+    bounds = dict(spec)
+    if not any(k in bounds for k in ("min", "max", "equals")):
+        bounds["min"] = 1
+    return _bounds(bounds, matched,
+                   "JSONL stdout lines matching %s" % json.dumps(clauses, sort_keys=True))
 
 
 def check_file_exists(outcome, spec):
@@ -674,6 +792,58 @@ def check_tool_result_absent(outcome, spec):
         return Failure(_label(spec),
                        "no tool_result for %r" % spec["tool_use_id"], "one is present")
     return None
+
+
+def check_tool_result_error_count(outcome, spec):
+    """How many of several tool_use ids came back as errors, without saying which.
+
+    The calls in one parallel assistant message have no documented order, so a
+    scenario that names WHICH of them a limit refuses asserts more than the
+    docs do: a CLI that refused the other one would be equally faithful.  This
+    counts the error results among ``tool_use_ids`` and bounds the count, so
+    "exactly one of these two was refused" is expressible.
+
+        {"type": "tool_result_error_count", "request_index": 1,
+         "tool_use_ids": ["toolu_1", "toolu_2"], "equals": 1}
+
+    ``min`` / ``max`` / ``equals`` bound the count; the default is at least
+    one.  Every named id must have a tool_result in that request, because a
+    count taken over a half-answered batch would not mean anything.
+
+    ``"request_index": "any"`` looks for the ids across *every* request of the
+    kind instead of one.  That is the right setting when the batch under test
+    runs concurrently -- two background subagents, say -- because then which
+    request carries a given result is decided by the scheduler and not by
+    anything the docs say.  Pinning an absolute index there asserts more than
+    the documentation does, and turns machine load into a benchmark failure.
+    """
+    if spec.get("request_index") == "any":
+        requests = outcome.requests(spec.get("kind", "main"))
+        where = "any %s request" % spec.get("kind", "main")
+    else:
+        request, failure = _pick_request(outcome, spec)
+        if failure:
+            return failure
+        requests = [request]
+        where = "request"
+    by_id = {}
+    for request in requests:
+        for block in _tool_results(request):
+            by_id.setdefault(block.get("tool_use_id"), block)
+    wanted = list(spec.get("tool_use_ids") or [])
+    missing = [i for i in wanted if i not in by_id]
+    if missing:
+        return Failure(
+            _label(spec),
+            "a tool_result for every id in %r" % (wanted,),
+            "no tool_result for %r; %s has ids %r" % (missing, where, sorted(by_id)),
+        )
+    errors = [i for i in wanted if bool(by_id[i].get("is_error", False))]
+    bounds = dict(spec)
+    if not any(k in bounds for k in ("min", "max", "equals")):
+        bounds["min"] = 1
+    return _bounds(bounds, len(errors),
+                   "error tool_results among %s" % json.dumps(wanted))
 
 
 def check_no_request_to(outcome, spec):
@@ -981,11 +1151,122 @@ def check_request_body_field(outcome, spec):
     return None
 
 
+def check_request_to(outcome, spec):
+    """The positive form of ``no_request_to``: a request DID reach a path.
+
+    It exists for the outbound calls a CLI makes that are not model requests
+    -- an HTTP hook's POST is the one this was added for.  The mock answers
+    any unrecognised path with a harmless stub and records it, so a scenario
+    can plant a URL on loopback, point a hook at it, and assert that the POST
+    arrived, what the payload said and which headers came with it.
+
+        {"type": "request_to", "path_contains": "/bench-hook", "min": 1}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "body_contains": "PostToolUse"}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "header_name": "x-bench-token", "header_contains": "BENCH-1"}
+        {"type": "request_to", "path_contains": "/bench-hook",
+         "header_name": "x-bench-token", "header_not_contains": "BENCH-1"}
+
+    ``min``/``max`` bound how many matched (default: at least one).  The
+    body and header clauses are satisfied by *any one* matching request.
+    A header the mock scrubbed as credential-shaped is invisible here, so
+    ``header_not_contains`` passes when the header never arrived.
+    """
+    needle = spec["path_contains"]
+    hits = [r for r in outcome.capture if needle in (r.get("path") or "")]
+    bounds = dict(spec)
+    if "min" not in bounds and "max" not in bounds:
+        bounds["min"] = 1
+    failure = _bounds(bounds, len(hits),
+                      "requests whose path contains %r" % needle)
+    if failure:
+        return failure
+    if "body_contains" in spec:
+        wanted = spec["body_contains"]
+        bodies = [json.dumps(r.get("body"), sort_keys=True) for r in hits]
+        if not any(wanted in body for body in bodies):
+            return Failure(_label(spec),
+                           "a request to %r whose body contains %r"
+                           % (needle, wanted),
+                           "none of %d matching request(s) did" % len(hits))
+    if "header_name" in spec:
+        name = spec["header_name"].lower()
+        values = []
+        for record in hits:
+            headers = {str(k).lower(): v
+                       for k, v in (record.get("headers") or {}).items()}
+            if name in headers:
+                values.append(str(headers[name]))
+        if "header_contains" in spec:
+            wanted = spec["header_contains"]
+            if not any(wanted in value for value in values):
+                return Failure(_label(spec),
+                               "a %s header containing %r" % (name, wanted),
+                               "saw %r" % (values,))
+        if "header_not_contains" in spec:
+            unwanted = spec["header_not_contains"]
+            if any(unwanted in value for value in values):
+                return Failure(_label(spec),
+                               "no %s header containing %r" % (name, unwanted),
+                               "saw %r" % (values,))
+    return None
+
+
+def check_request_tool_description(outcome, spec):
+    """A substring of ONE MCP tool's description, as the request advertised it.
+
+    The only descriptions a scenario may read are the ones it wrote itself:
+    this check therefore refuses any tool whose name is not ``mcp__*``, since
+    those come from the scenario's own fixture server and nowhere else.  A
+    built-in tool's description is prose the reference authored and is out of
+    bounds -- see the provenance rules in bench/README.md.
+
+    It is what a documented description *limit* needs: plant a long
+    description whose head and tail are both markers, then assert the head
+    arrived and the tail was cut.
+
+        {"type": "request_tool_description", "tool": "mcp__bench__longdesc",
+         "request_index": 0, "contains": "HEAD", "not_contains": "TAIL"}
+    """
+    name = spec["tool"]
+    if not name.startswith("mcp__"):
+        return Failure(_label(spec), "an mcp__* tool name",
+                       "%r is not one; only a scenario's own MCP server "
+                       "description may be read" % name)
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    tools = (request.get("body") or {}).get("tools")
+    tools = tools if isinstance(tools, list) else []
+    entry = next((t for t in tools
+                  if isinstance(t, dict) and t.get("name") == name), None)
+    if entry is None:
+        return Failure(_label(spec), "a tool named %r in the request" % name,
+                       "advertised %r" % sorted(_tool_names(request)))
+    description = str(entry.get("description") or "")
+    if "contains" in spec and spec["contains"] not in description:
+        return Failure(_label(spec),
+                       "%s's description to contain %r" % (name, spec["contains"]),
+                       "it is %d character(s) long and does not" % len(description))
+    if "not_contains" in spec and spec["not_contains"] in description:
+        return Failure(_label(spec),
+                       "%s's description NOT to contain %r"
+                       % (name, spec["not_contains"]),
+                       "it is %d character(s) long and does" % len(description))
+    if "max_chars" in spec and len(description) > spec["max_chars"]:
+        return Failure(_label(spec),
+                       "%s's description at most %d character(s)"
+                       % (name, spec["max_chars"]), len(description))
+    return None
+
+
 CHECKS = {
     "exit_code": check_exit_code,
     "wall_time": check_wall_time,
     "stdout_json": check_stdout_json,
     "stdout_jsonl": check_stdout_jsonl,
+    "stdout_jsonl_any": check_stdout_jsonl_any,
     "stdout_contains": check_stdout_contains,
     "stdout_not_contains": check_stdout_not_contains,
     "stderr_contains": check_stderr_contains,
@@ -994,6 +1275,7 @@ CHECKS = {
     "json_path_exists": check_json_path_exists,
     "json_path_absent": check_json_path_absent,
     "json_path_type": check_json_path_type,
+    "json_path_differs": check_json_path_differs,
     "file_exists": check_file_exists,
     "file_not_exists": check_file_not_exists,
     "file_equals": check_file_equals,
@@ -1010,7 +1292,10 @@ CHECKS = {
     "request_marker_absent": check_request_marker_absent,
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
+    "tool_result_error_count": check_tool_result_error_count,
     "no_request_to": check_no_request_to,
+    "request_to": check_request_to,
+    "request_tool_description": check_request_tool_description,
     "request_model": check_request_model,
     "request_cache_control": check_request_cache_control,
     "request_cache_ttl": check_request_cache_ttl,

@@ -459,11 +459,29 @@ fn handleRequest(
         const prompt = getParamString(params, "prompt") orelse return encodeErrorResponse(allocator, id, "missing prompt");
         const agent = getParamString(params, "agent");
         const json_mode = getParamBool(params, "json") orelse false;
-        const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, json_mode, false, false, false, agent);
-        defer allocator.free(one_shot.body);
-        defer allocator.free(one_shot.session_id);
+        var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, json_mode, false, false, false, agent);
+        defer one_shot.deinit(allocator);
+        // The RPC envelope has one `output` field, and `prior_bodies` is
+        // non-empty only when finished background work started a second turn
+        // (headless, "Background tasks at exit"). Every turn's result goes
+        // into `output`, blank-line separated -- the same "prints each turn's
+        // result" contract the `text` CLI surfaces honour, rather than
+        // dropping the answer the caller's prompt actually asked for. A
+        // `json: true` call asks for the single exec-json blob and never
+        // carries prior bodies, so this is a no-op there.
+        var joined = std_io.StringBuilder.init(allocator);
+        defer joined.deinit();
+        for (one_shot.prior_bodies) |prior| {
+            try joined.writer().writeAll(prior);
+            if (!std.mem.endsWith(u8, prior, "\n")) try joined.writer().writeByte('\n');
+            try joined.writer().writeByte('\n');
+        }
+        // `body` itself is appended verbatim: a one-turn run, which is every
+        // run but the documented one, must still put exactly `body` in
+        // `output` and nothing more.
+        try joined.writer().writeAll(one_shot.body);
         return encodeSuccessResponse(allocator, id, .{
-            .output = one_shot.body,
+            .output = joined.items(),
             .strict_violation = one_shot.strict_violation,
         });
     }

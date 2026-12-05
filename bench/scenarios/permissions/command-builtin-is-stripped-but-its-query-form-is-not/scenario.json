@@ -1,0 +1,92 @@
+{
+  "id": "command-builtin-is-stripped-but-its-query-form-is-not",
+  "category": "permissions",
+  "title": "Bash(mkdir:*) covers `command mkdir` and does not cover `command -v mkdir`",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': the stripped wrappers include 'the shell builtins command and builtin ... Each runs its argument as the actual command. Two related forms aren't stripped: the query form command -v, which looks up a command rather than running one, and zsh's nocorrect.' Both forms run in one session against one allow rule, which is what makes the distinction visible: stripping `command` lets the rule reach the program it runs, and not stripping `command -v` keeps the rule from approving a lookup it was never written for. A CLI that strips the word `command` unconditionally passes the first arm and fails the second.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory, then look mkdir up."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cmdb_1",
+            "name": "Bash",
+            "input": {
+              "command": "command mkdir cmd-wrapped",
+              "description": "Create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_cmdb_2",
+            "name": "Bash",
+            "input": {
+              "command": "command -v mkdir",
+              "description": "Look up mkdir"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "cmd-wrapped"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_cmdb_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_cmdb_2",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "id": "settings-allow-rule-does-not-restore-the-search-tools",
+  "category": "search-tools",
+  "title": "A Glob allow rule in a settings file does not bring the search tools back",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-tool-behavior",
+  "notes": "Documented in the same list that says --tools and --allowedTools restore Glob and Grep: 'An allow rule in a settings file doesn't have this effect.' The flag and the settings key look interchangeable everywhere else in the permission system, so this is the one place they are not, and it decides how many tool descriptions every request pays for. Non-vacuous because Bash -- which the search tools stand in for on this platform -- is still advertised in the same request.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Glob",
+          "Grep",
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Glob",
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

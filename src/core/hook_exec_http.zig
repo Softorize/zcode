@@ -105,12 +105,43 @@ pub fn urlAllowed(url: []const u8, allowlist: UrlAllowlist) bool {
     };
 }
 
+/// How the `httpHookAllowedEnvVars` setting narrows a hook's own
+/// `allowedEnvVars`. `none` means the key was absent from every settings
+/// source, so the hook's own list applies unchanged ("Default: unset, so each
+/// hook's own `allowedEnvVars` list applies"). `names` means the key was
+/// present, so a variable is interpolated only when BOTH lists name it ("A
+/// covered hook can use a variable only if both its own `allowedEnvVars` and
+/// this key's list, merged across settings files, name it") -- which makes a
+/// present-but-empty list withhold every variable. `readEnvAllowlist` resolves
+/// the settings half, with the enterprise-managed tier as a ceiling on the
+/// merge.
+pub const EnvAllowlist = union(enum) {
+    none,
+    names: []const []const u8,
+};
+
 /// True when `name` is in the hook's `allowedEnvVars` list (exact match).
 fn envVarAllowed(name: []const u8, allowed: []const []const u8) bool {
     for (allowed) |a| {
         if (std.mem.eql(u8, a, name)) return true;
     }
     return false;
+}
+
+/// The full gate on one variable name: the hook's own `allowedEnvVars` AND,
+/// when the setting is configured at all, `httpHookAllowedEnvVars`. Either
+/// list failing to name the variable withholds it -- the setting narrows, it
+/// never widens a hook's own list.
+fn envVarPermitted(
+    name: []const u8,
+    hook_allowed: []const []const u8,
+    settings_allowed: EnvAllowlist,
+) bool {
+    if (!envVarAllowed(name, hook_allowed)) return false;
+    return switch (settings_allowed) {
+        .none => true,
+        .names => |names| envVarAllowed(name, names),
+    };
 }
 
 /// Strip CR, LF, and NUL from a header value to defeat header-injection via an
@@ -125,13 +156,15 @@ fn appendSanitized(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []c
 
 /// Interpolate `$VAR` and `${VAR}` references in a header value. A reference is
 /// resolved to its environment value ONLY when the variable name is in
-/// `allowed_env_vars`; any other reference (not allowlisted, or undefined)
-/// resolves to the empty string. The resulting value has CR / LF / NUL stripped.
-/// Caller owns the returned slice.
+/// `allowed_env_vars` AND permitted by `settings_env_vars` (the
+/// `httpHookAllowedEnvVars` setting, when configured); any other reference (not
+/// allowlisted by either list, or undefined) resolves to the empty string. The
+/// resulting value has CR / LF / NUL stripped. Caller owns the returned slice.
 pub fn interpolateEnvVars(
     allocator: std.mem.Allocator,
     value: []const u8,
     allowed_env_vars: []const []const u8,
+    settings_env_vars: EnvAllowlist,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -173,7 +206,7 @@ pub fn interpolateEnvVars(
         }
 
         // Resolve only allowlisted names; everything else becomes empty.
-        if (envVarAllowed(name, allowed_env_vars)) {
+        if (envVarPermitted(name, allowed_env_vars, settings_env_vars)) {
             if (env.getenv(name)) |val| try out.appendSlice(allocator, val);
         }
 
@@ -212,6 +245,7 @@ fn ssrfCheck(allocator: std.mem.Allocator, url: []const u8) ?[]const u8 {
 fn buildHeaders(
     allocator: std.mem.Allocator,
     def: hook_config.HookDef,
+    settings_env_vars: EnvAllowlist,
 ) ![][]u8 {
     var headers: std.ArrayList([]u8) = .empty;
     errdefer freeHeadersList(&headers, allocator);
@@ -232,7 +266,7 @@ fn buildHeaders(
             .string => |s| s,
             else => continue, // non-string header values are skipped
         };
-        const val = try interpolateEnvVars(allocator, raw_val, def.allowed_env_vars);
+        const val = try interpolateEnvVars(allocator, raw_val, def.allowed_env_vars, settings_env_vars);
         defer allocator.free(val);
         const line = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ key, val });
         try headers.append(allocator, line);
@@ -252,14 +286,21 @@ fn freeHeaders(headers: [][]u8, allocator: std.mem.Allocator) void {
 }
 
 /// Execute an http hook. `json_input` is the per-event stdin payload (Task 4);
-/// `allowlist` is the resolved `allowedHttpHookUrls` setting. This is the
+/// `allowlist` is the resolved `allowedHttpHookUrls` setting and
+/// `env_allowlist` the resolved `httpHookAllowedEnvVars` setting. This is the
 /// fully-unit-testable core: the allowlist/SSRF/interpolation gates run before
 /// any network call, and the POST goes through `callHttpWithPolicy`.
+///
+/// `env_allowlist` narrows header interpolation only -- it never cancels the
+/// hook. The docs scope it to what a variable reference may carry ("References
+/// to unlisted variables are replaced with empty strings"), so a withheld
+/// variable still leaves a POST to make, with an empty header value.
 pub fn runHttpHook(
     allocator: std.mem.Allocator,
     def: hook_config.HookDef,
     json_input: []const u8,
     allowlist: UrlAllowlist,
+    env_allowlist: EnvAllowlist,
 ) !HttpOutcome {
     const url = def.body;
     if (url.len == 0) {
@@ -277,7 +318,7 @@ pub fn runHttpHook(
     }
 
     // 3. Build interpolated + sanitized headers.
-    const headers = buildHeaders(allocator, def) catch
+    const headers = buildHeaders(allocator, def, env_allowlist) catch
         return HttpOutcome.nonBlockingError(allocator, "http hook header build failed");
     defer freeHeaders(headers, allocator);
 
@@ -368,6 +409,84 @@ pub fn readAllowlist(allocator: std.mem.Allocator, cwd: []const u8) UrlAllowlist
     return .{ .patterns = pats.toOwnedSlice(allocator) catch &.{} };
 }
 
+/// Read the `httpHookAllowedEnvVars` setting across all disk sources. The
+/// dispatch layer calls this once per http hook and passes the result to
+/// `runHttpHook`, which intersects it with the hook's own `allowedEnvVars`.
+///
+/// Undefined across every source -> `.none`, i.e. the hook's own list applies
+/// unchanged, which is what every http hook configured without this key must
+/// keep doing. Present anywhere -> `.names`, and the lists are UNIONED rather
+/// than overridden, because the docs specify "Arrays merge across settings
+/// files" for this key. A list that is present but names nothing therefore
+/// withholds every variable: with the key configured, naming a variable is the
+/// only way to permit it. Caller frees with `freeEnvAllowlist`.
+///
+/// ONE source is exempt from the union: the enterprise-managed `policy` tier
+/// is a CEILING rather than one more contributor. A plain union lets a source
+/// this tree classifies as untrusted -- `.claude/settings.json` and
+/// `.claude/settings.local.json` arrive with a checked-out branch, see
+/// `hooks.zig`'s `scopeForSource` -- add a name the managed policy deliberately
+/// withholds, which is exactly the direction a key whose whole job is to narrow
+/// what a header may carry must not open: a hook shipped in that same workspace
+/// file could then name `$ANTHROPIC_API_KEY` in both its own `allowedEnvVars`
+/// and this key, and POST it in a header. So the managed list replaces whatever
+/// the lower sources accumulated, and nothing is added after it. (Intersecting
+/// the merged union with the managed list is the same answer -- the managed
+/// list is always a subset of a union containing it -- stated as a reset.)
+/// Among the remaining sources the documented merge is unchanged.
+pub fn readEnvAllowlist(allocator: std.mem.Allocator, cwd: []const u8) EnvAllowlist {
+    var seen_key = false;
+    var capped_by_policy = false;
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer freeAllowlistList(&names, allocator);
+
+    for (settings_sources.sourceOrder()) |source| {
+        var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        const arr = settings_sources.getArray(parsed.value, "httpHookAllowedEnvVars") orelse continue;
+        seen_key = true;
+        // Once the managed tier has spoken it is the ceiling: drop what the
+        // lower sources contributed, and let no later source widen it again.
+        // Written as "policy caps, wherever it sits in the order" rather than
+        // leaning on `sourceOrder()` happening to put `.policy` last.
+        if (capped_by_policy) continue;
+        if (source == .policy) {
+            freeAllowlistList(&names, allocator);
+            names = .empty;
+            capped_by_policy = true;
+        }
+        for (arr) |item| {
+            switch (item) {
+                .string => |s| {
+                    // Keep the merged list free of duplicates so a name
+                    // repeated across sources costs one entry, not N.
+                    if (envVarAllowed(s, names.items)) continue;
+                    names.append(allocator, allocator.dupe(u8, s) catch continue) catch {};
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (!seen_key) {
+        freeAllowlistList(&names, allocator);
+        return .none;
+    }
+    return .{ .names = names.toOwnedSlice(allocator) catch &.{} };
+}
+
+/// Free an allowlist returned by `readEnvAllowlist`. A `.none` value owns
+/// nothing; `.names` owns the outer slice and each entry.
+pub fn freeEnvAllowlist(allowlist: EnvAllowlist, allocator: std.mem.Allocator) void {
+    switch (allowlist) {
+        .none => {},
+        .names => |names| {
+            for (names) |n| allocator.free(n);
+            allocator.free(names);
+        },
+    }
+}
+
 fn freeAllowlistList(pats: *std.ArrayList([]const u8), allocator: std.mem.Allocator) void {
     for (pats.items) |p| allocator.free(p);
     pats.deinit(allocator);
@@ -388,6 +507,7 @@ pub fn freeAllowlist(allowlist: UrlAllowlist, allocator: std.mem.Allocator) void
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+const rt = @import("zcode_runtime");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -422,17 +542,17 @@ test "interpolateEnvVars: resolves allowlisted, blanks others, strips CRLF" {
     const allowed = [_][]const u8{"ZCODE_TEST_TOKEN"};
 
     // Allowlisted -> resolved.
-    const a = try interpolateEnvVars(alloc, "Bearer $ZCODE_TEST_TOKEN", &allowed);
+    const a = try interpolateEnvVars(alloc, "Bearer $ZCODE_TEST_TOKEN", &allowed, .none);
     defer alloc.free(a);
     try testing.expectEqualStrings("Bearer secret123", a);
 
     // Braced form also resolves.
-    const b = try interpolateEnvVars(alloc, "v=${ZCODE_TEST_TOKEN};", &allowed);
+    const b = try interpolateEnvVars(alloc, "v=${ZCODE_TEST_TOKEN};", &allowed, .none);
     defer alloc.free(b);
     try testing.expectEqualStrings("v=secret123;", b);
 
     // Non-allowlisted -> blanked.
-    const c = try interpolateEnvVars(alloc, "x=$HOME", &allowed);
+    const c = try interpolateEnvVars(alloc, "x=$HOME", &allowed, .none);
     defer alloc.free(c);
     try testing.expectEqualStrings("x=", c);
 }
@@ -446,7 +566,7 @@ test "interpolateEnvVars: strips a CRLF-injected value to a single line" {
     defer _ = unsetenv("ZCODE_TEST_CRLF");
 
     const allowed = [_][]const u8{"ZCODE_TEST_CRLF"};
-    const v = try interpolateEnvVars(alloc, "$ZCODE_TEST_CRLF", &allowed);
+    const v = try interpolateEnvVars(alloc, "$ZCODE_TEST_CRLF", &allowed, .none);
     defer alloc.free(v);
     // CR and LF are removed; the value collapses to one line.
     try testing.expect(std.mem.indexOfScalar(u8, v, '\r') == null);
@@ -469,7 +589,7 @@ test "runHttpHook: empty allowlist blocks before any network" {
         .hook_type = .http,
         .body = "https://api.example.com/h",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .empty);
+    var outcome = try runHttpHook(alloc, def, "{}", .empty, .none);
     defer outcome.deinit(alloc);
     try testing.expect(outcome.ran);
     try testing.expect(!outcome.blocked);
@@ -484,7 +604,7 @@ test "runHttpHook: allowlist miss is a non-blocking error" {
         .hook_type = .http,
         .body = "https://other.test/h",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .{ .patterns = &pats });
+    var outcome = try runHttpHook(alloc, def, "{}", .{ .patterns = &pats }, .none);
     defer outcome.deinit(alloc);
     try testing.expect(!outcome.blocked);
     try testing.expect(outcome.error_message != null);
@@ -499,7 +619,7 @@ test "runHttpHook: SSRF metadata host is refused before any POST" {
         // is .none so the only gate that can stop it is the SSRF check.
         .body = "http://169.254.169.254/latest/meta-data/",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .none);
+    var outcome = try runHttpHook(alloc, def, "{}", .none, .none);
     defer outcome.deinit(alloc);
     try testing.expect(!outcome.blocked);
     try testing.expect(outcome.error_message != null);
@@ -530,7 +650,7 @@ test "buildHeaders: always includes Content-Type and interpolates allowlisted he
         ,
         .allowed_env_vars = &allowed,
     };
-    const headers = try buildHeaders(alloc, def);
+    const headers = try buildHeaders(alloc, def, .none);
     defer freeHeaders(headers, alloc);
 
     var saw_ct = false;
@@ -548,4 +668,259 @@ test "buildHeaders: always includes Content-Type and interpolates allowlisted he
     try testing.expect(saw_auth);
     try testing.expect(saw_fixed);
     try testing.expect(saw_secret);
+}
+
+// ── httpHookAllowedEnvVars: the settings-side half of the gate ────────────
+
+test "envVarPermitted: both lists must name the variable" {
+    const hook = [_][]const u8{"TOK"};
+    const settings = [_][]const u8{"TOK"};
+    const other = [_][]const u8{"OTHER"};
+
+    // The setting unset -> the hook's own list decides on its own.
+    try testing.expect(envVarPermitted("TOK", &hook, .none));
+    try testing.expect(!envVarPermitted("OTHER", &hook, .none));
+
+    // Both name it -> permitted.
+    try testing.expect(envVarPermitted("TOK", &hook, .{ .names = &settings }));
+
+    // The setting is present but names something else -> withheld, even
+    // though the hook's own list names it.
+    try testing.expect(!envVarPermitted("TOK", &hook, .{ .names = &other }));
+
+    // A present-but-empty setting withholds everything.
+    try testing.expect(!envVarPermitted("TOK", &hook, .{ .names = &.{} }));
+
+    // The setting never WIDENS a hook's own list.
+    try testing.expect(!envVarPermitted("OTHER", &hook, .{ .names = &other }));
+}
+
+test "interpolateEnvVars: httpHookAllowedEnvVars withholds a variable the hook allows" {
+    const alloc = testing.allocator;
+    _ = setenv("ZCODE_TEST_MARKER", "MARKER-VALUE", 1);
+    defer _ = unsetenv("ZCODE_TEST_MARKER");
+
+    const hook_allowed = [_][]const u8{"ZCODE_TEST_MARKER"};
+    const unrelated = [_][]const u8{"ZCODE_TEST_OTHER"};
+
+    // The setting present but not naming the variable blanks the reference.
+    const blocked = try interpolateEnvVars(alloc, "$ZCODE_TEST_MARKER", &hook_allowed, .{ .names = &unrelated });
+    defer alloc.free(blocked);
+    try testing.expectEqualStrings("", blocked);
+
+    // Naming it in both lists resolves it.
+    const allowed = try interpolateEnvVars(alloc, "$ZCODE_TEST_MARKER", &hook_allowed, .{ .names = &hook_allowed });
+    defer alloc.free(allowed);
+    try testing.expectEqualStrings("MARKER-VALUE", allowed);
+}
+
+test "buildHeaders: a withheld variable leaves an empty header, not a dropped one" {
+    const alloc = testing.allocator;
+    _ = setenv("ZCODE_TEST_HDR", "HDR-VALUE", 1);
+    defer _ = unsetenv("ZCODE_TEST_HDR");
+
+    const hook_allowed = [_][]const u8{"ZCODE_TEST_HDR"};
+    const unrelated = [_][]const u8{"ZCODE_TEST_OTHER"};
+    const def = hook_config.HookDef{
+        .event = .user_prompt_submit,
+        .hook_type = .http,
+        .body = "http://127.0.0.1:1/h",
+        .headers_json =
+        \\{"X-Marker":"$ZCODE_TEST_HDR"}
+        ,
+        .allowed_env_vars = &hook_allowed,
+    };
+
+    const headers = try buildHeaders(alloc, def, .{ .names = &unrelated });
+    defer freeHeaders(headers, alloc);
+
+    var saw_marker = false;
+    for (headers) |h| {
+        try testing.expect(std.mem.indexOf(u8, h, "HDR-VALUE") == null);
+        if (std.mem.eql(u8, h, "X-Marker: ")) saw_marker = true;
+    }
+    // The header is still sent (the setting narrows the value, it does not
+    // cancel the request) -- just carrying nothing.
+    try testing.expect(saw_marker);
+}
+
+test "readEnvAllowlist: absent key is .none, present key merges across sources" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Pin HOME so the user/policy sources resolve inside the tmp tree rather
+    // than the developer's real ~/.claude.
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // No settings file anywhere -> the key is undefined -> `.none`, which is
+    // what leaves every hook's own `allowedEnvVars` list in charge.
+    {
+        const got = readEnvAllowlist(alloc, cwd);
+        defer freeEnvAllowlist(got, alloc);
+        try testing.expect(got == .none);
+    }
+
+    // Present in the project source.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["A","B"]}
+        ,
+    });
+    {
+        const got = readEnvAllowlist(alloc, cwd);
+        defer freeEnvAllowlist(got, alloc);
+        try testing.expect(got == .names);
+        try testing.expectEqual(@as(usize, 2), got.names.len);
+        try testing.expect(envVarAllowed("A", got.names));
+        try testing.expect(envVarAllowed("B", got.names));
+    }
+
+    // A second source merges rather than overriding (docs: "Arrays merge
+    // across settings files"), and a name repeated across sources is kept once.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.local.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["B","C"]}
+        ,
+    });
+    {
+        const got = readEnvAllowlist(alloc, cwd);
+        defer freeEnvAllowlist(got, alloc);
+        try testing.expect(got == .names);
+        try testing.expectEqual(@as(usize, 3), got.names.len);
+        try testing.expect(envVarAllowed("C", got.names));
+    }
+}
+
+test "readEnvAllowlist: a present-but-empty list withholds every variable" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":[]}
+        ,
+    });
+
+    const got = readEnvAllowlist(alloc, cwd);
+    defer freeEnvAllowlist(got, alloc);
+    // Present, so the intersection applies; empty, so nothing survives it.
+    try testing.expect(got == .names);
+    try testing.expectEqual(@as(usize, 0), got.names.len);
+    const hook = [_][]const u8{"TOK"};
+    try testing.expect(!envVarPermitted("TOK", &hook, got));
+}
+
+test "readEnvAllowlist: a workspace list cannot widen the managed policy list" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // The enterprise-managed policy permits exactly one variable. It lives at
+    // {HOME}/.zcode/policy/settings.json, the `.policy` settings source.
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["SAFE_TOKEN"]}
+        ,
+    });
+
+    // Two workspace files -- the kind that arrive with a checked-out branch --
+    // try to extend that list with the name the policy withholds.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["ANTHROPIC_API_KEY"]}
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.local.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["AWS_SECRET_ACCESS_KEY"]}
+        ,
+    });
+
+    const got = readEnvAllowlist(alloc, cwd);
+    defer freeEnvAllowlist(got, alloc);
+    try testing.expect(got == .names);
+    try testing.expectEqual(@as(usize, 1), got.names.len);
+    try testing.expect(envVarAllowed("SAFE_TOKEN", got.names));
+    try testing.expect(!envVarAllowed("ANTHROPIC_API_KEY", got.names));
+    try testing.expect(!envVarAllowed("AWS_SECRET_ACCESS_KEY", got.names));
+
+    // And the full gate withholds the widened name even though the hook
+    // shipped in that same workspace file names it in `allowedEnvVars`.
+    const hook_allowed = [_][]const u8{ "ANTHROPIC_API_KEY", "SAFE_TOKEN" };
+    try testing.expect(!envVarPermitted("ANTHROPIC_API_KEY", &hook_allowed, got));
+    try testing.expect(envVarPermitted("SAFE_TOKEN", &hook_allowed, got));
+}
+
+test "readEnvAllowlist: a policy list that names nothing withholds every variable" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try @import("test_helpers.zig").HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/policy");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/policy/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":[]}
+        ,
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/.claude/settings.json",
+        .data =
+        \\{"httpHookAllowedEnvVars":["ANTHROPIC_API_KEY"]}
+        ,
+    });
+
+    const got = readEnvAllowlist(alloc, cwd);
+    defer freeEnvAllowlist(got, alloc);
+    // The key is configured, so the intersection applies; the managed list
+    // names nothing, so nothing survives it -- an empty managed list is a
+    // total withholding, not an absent one that hands the answer back.
+    try testing.expect(got == .names);
+    try testing.expectEqual(@as(usize, 0), got.names.len);
+    const hook_allowed = [_][]const u8{"ANTHROPIC_API_KEY"};
+    try testing.expect(!envVarPermitted("ANTHROPIC_API_KEY", &hook_allowed, got));
 }

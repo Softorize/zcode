@@ -9,12 +9,18 @@ const display_safe = @import("display_safe.zig");
 const skill_types = @import("skill_types.zig");
 const skill_listing = @import("skill_listing.zig");
 const skill_visibility = @import("skill_visibility.zig");
+const skill_settings = @import("skill_settings.zig");
 const command_namespace = @import("command_namespace.zig");
 const gitignore = @import("gitignore.zig");
 const path_utils = @import("path_utils.zig");
 const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
+const repo_root = @import("repo_root.zig");
+const project_dir_mod = @import("project_dir.zig");
+const discovery_roots = @import("discovery_roots.zig");
+const refused_names = @import("refused_names.zig");
+const effort_level = @import("effort_level.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
 // module so the pure transforms are unit-testable and the listing/visibility
@@ -22,24 +28,68 @@ const restricted_mode = @import("restricted_mode.zig");
 pub const SkillScope = skill_types.SkillScope;
 pub const SkillContext = skill_types.SkillContext;
 pub const SkillSpec = skill_types.SkillSpec;
+pub const ListingVisibility = skill_types.ListingVisibility;
 pub const scopeName = skill_types.scopeName;
 pub const freeList = skill_types.freeList;
 pub const clone = skill_types.clone;
 
+/// The USER-FACING listing: every skill zcode can see right now, including the
+/// nested `.claude/skills` directories scattered below `cwd` that the model is
+/// not shown until a file near them is touched (see `listWithTouched`).
+///
+/// `zcode skills list` / `zcode skills show` and the `/` menu are asking "what
+/// is on this machine", a question a session's touched-file history has no
+/// bearing on, so they get the unconditional answer.
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]SkillSpec {
-    return listWithTouched(allocator, cwd, &.{});
+    return listInner(allocator, cwd, &.{}, &.{}, true);
 }
 
-/// Like `list`, but also discovers skills in nested `.zcode/skills` (and
-/// `.claude/skills`) directories that sit above each path in `touched_files`
-/// (skills-04 nested discovery). A skill nested under a touched file's ancestor
-/// is loaded with scope `.workspace`; gitignored ancestor dirs are skipped and
-/// the walk never escapes `cwd`. Passing an empty `touched_files` is identical
-/// to `list`.
+/// The MODEL-FACING listing: like `list`, but a nested `.claude/skills` /
+/// `.zcode/skills` directory below `cwd` is included only once `touched_files`
+/// reaches into it.
+///
+/// Public docs, skills.md "Load skills in monorepos and subdirectories":
+/// "Skills in a `.claude/skills/` directory below where you started don't load
+/// at startup. They load the first time Claude reads or edits a file in that
+/// subdirectory and stay available for the rest of the session." A monorepo's
+/// per-package skills are exactly the ones this rule exists for: advertising
+/// every package's skills on every turn is what it is there to prevent.
+///
+/// Two walks produce them and both are gated here:
+///   * `discoverNestedSkills`, which walks UP from each touched file and loads
+///     what it finds under its bare name, and
+///   * `discoverScatteredWorkspaceSkills`, which walks DOWN from `cwd` and
+///     loads each nested root under its own path prefix -- the
+///     "directory-qualified variants" the same docs section says Claude is
+///     also shown.
+///
+/// What is NOT gated, because it is not "below where you started": the project
+/// root's own `.claude/skills`, and an `--add-dir` root's.
+///
+/// `activated` is `snapshot.activated_conditional_skills`, which carries the
+/// STICKY half of the rule -- see `nestedRootMarker`. `touched_files` is
+/// `snapshot.file_focus`, and that list keeps only the 20 most recent distinct
+/// paths, so on its own it says "a file there is touched RIGHT NOW", not
+/// "...at some point this session". Gating on it alone made a nested root drop
+/// back out of the listing the moment its triggering file aged out, which is
+/// the opposite of "stay available for the rest of the session".
 pub fn listWithTouched(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     touched_files: []const []const u8,
+    activated: []const []const u8,
+) ![]SkillSpec {
+    return listInner(allocator, cwd, touched_files, activated, false);
+}
+
+fn listInner(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    touched_files: []const []const u8,
+    activated: []const []const u8,
+    /// `true` for the user-facing listing, which shows a nested skills
+    /// directory whether or not a file near it has been touched.
+    include_untouched_nested: bool,
 ) ![]SkillSpec {
     var out = std.array_list.Managed(SkillSpec).init(allocator);
     // NOT `freeList(allocator, out.items)`: see agents.zig:list -- freeing
@@ -102,6 +152,27 @@ pub fn listWithTouched(
     defer allocator.free(user_root);
     try appendFromRoot(allocator, &out, user_root, .user, "");
 
+    // An `--add-dir` root's `.claude/skills`: "Skills in `.claude/skills/` |
+    // Yes, with live reload" -- the first row of the table of configuration
+    // types a flag-added directory DOES contribute (permissions, "Additional
+    // directories grant file access, not configuration"). `core/
+    // discovery_roots.zig` holds what that list is, why only flag-added roots
+    // are on it, and the `project` setting-source gate the same paragraph
+    // attaches to it.
+    //
+    // Live reload comes for free: `listWithTouched` re-scans every root on
+    // every turn, so a skill added to the directory mid-session is listed on
+    // the next one.
+    //
+    // Before the project roots below, so a same-named project skill wins the
+    // last-wins `upsert` -- the precedence the same table states for commands,
+    // applied to the sibling row.
+    for (discovery_roots.configRoots()) |extra| {
+        const extra_root = try std.fs.path.join(allocator, &.{ extra, ".claude", "skills" });
+        defer allocator.free(extra_root);
+        try appendFromRoot(allocator, &out, extra_root, .workspace, "");
+    }
+
     // config-layout-05: the project-root `.claude/skills` directory is read
     // unconditionally too (previously only reachable through the
     // touched-files-gated `discoverNestedSkills` walk, which never ran at
@@ -123,18 +194,64 @@ pub fn listWithTouched(
     // whole listing.
     discoverNestedSkills(allocator, &out, cwd, touched_files) catch {};
 
-    // bundled-skills-02: unconditional scan for `.claude/skills`/`.zcode/skills`
-    // directories scattered anywhere below `cwd` (a monorepo's `apps/web/`,
-    // `apps/api/`, etc.), namespaced by their own relative path so two
-    // same-named nested skills stay distinct (`apps/web:deploy` vs
-    // `apps/api:deploy`) instead of one silently shadowing the other. Runs
-    // regardless of `touched_files` -- unlike `discoverNestedSkills` above,
-    // this does not depend on a file having been touched near the nested dir
-    // first, so `skills list`/`skills show` at session start see it too.
-    discoverScatteredWorkspaceSkills(allocator, &out, cwd) catch {};
+    // bundled-skills-02: scan for `.claude/skills`/`.zcode/skills` directories
+    // scattered anywhere below `cwd` (a monorepo's `apps/web/`, `apps/api/`,
+    // etc.), namespaced by their own relative path so two same-named nested
+    // skills stay distinct (`apps/web:deploy` vs `apps/api:deploy`) instead of
+    // one silently shadowing the other.
+    //
+    // `null` -- no gate -- for the user-facing listing, so `skills list` /
+    // `skills show` / the `/` menu see every nested root at session start.
+    // For the MODEL listing the gate is the pair `{touched_files, activated}`:
+    // "Skills in a `.claude/skills/` directory below where you started don't
+    // load at startup. They load the first time Claude reads or edits a file in
+    // that subdirectory and stay available for the rest of the session." The
+    // first sentence is `touched_files`, the second is `activated` (see
+    // `NestedRootGate`). A gate with neither half populated skips the walk
+    // outright, which is also why a monorepo's first request does not pay
+    // for it.
+    discoverScatteredWorkspaceSkills(
+        allocator,
+        &out,
+        cwd,
+        if (include_untouched_nested) null else NestedRootGate{
+            .touched = touched_files,
+            .activated = activated,
+        },
+    ) catch {};
+
+    // settings.json `skillOverrides`: resolve each discovered skill's declared
+    // visibility state once, here, so every consumer of a `SkillSpec` (the
+    // model-awareness listing, the user-facing list, the `/name` resolver) sees
+    // the same answer instead of each re-reading settings.
+    var overrides = skill_settings.loadOverrides(allocator, cwd);
+    defer overrides.deinit(allocator);
+    applyOverrides(out.items, overrides);
 
     std.mem.sort(SkillSpec, out.items, {}, lessThan);
     return out.toOwnedSlice();
+}
+
+/// Stamp each spec's `listing_visibility` from the `skillOverrides` table.
+///
+/// PURE (the table is supplied, nothing is read from disk) so the precedence
+/// rules below are unit-testable without a settings fixture.
+///
+/// Two documented carve-outs:
+///   * Plugin skills are exempt -- "Plugin skills are not affected by
+///     `skillOverrides`. Manage those through `/plugin` instead."
+///   * An entry is matched against the skill's NAME, not its aliases. The docs
+///     restrict alias matching to managed settings and `--settings`, and say
+///     an alias may only ever restrict a skill further; zcode's table is
+///     merged across all five sources and cannot tell which source an entry
+///     came from, so matching aliases here would let a user-scope entry hide a
+///     bundled skill the docs say it must not reach.
+pub fn applyOverrides(skills: []SkillSpec, overrides: skill_settings.Overrides) void {
+    if (overrides.entries.len == 0) return;
+    for (skills) |*s| {
+        if (s.scope == .plugin) continue;
+        s.listing_visibility = overrides.stateFor(s.name);
+    }
 }
 
 pub fn findByName(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []const u8) !?SkillSpec {
@@ -177,6 +294,11 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
         // user-invocable: false is model-only). Paths gating is not applied to
         // the explicit list -- the user asked to see them.
         if (!skill.user_invocable) continue;
+        // settings.json `skillOverrides: off` -- "Listed to Claude: Hidden / In
+        // `/` menu: Hidden". This list IS that menu's content, so an `off`
+        // skill is withheld here too; the other three states are listed
+        // normally (the collapse only applies to what the MODEL is shown).
+        if (!skill.listing_visibility.listedToUser()) continue;
         // Skill description comes from a markdown frontmatter line
         // a user authored. Sanitize so an embedded ESC / newline /
         // DEL doesn't corrupt the list row.
@@ -198,16 +320,21 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
 /// disable-model-invocation and `paths` gating against `touched_files`),
 /// formatted by the listing renderer within `char_budget`. Returns "" when no
 /// skills are visible. Injected as a per-turn system-reminder by prompt_engine.
+/// `max_desc_chars` is settings.json `skillListingMaxDescChars`: a per-entry
+/// cap on the description/when-to-use text (0 = unset, i.e. the built-in
+/// `skill_listing.MAX_ENTRY_CHARS` default). The cap cuts the text; it never
+/// drops the skill, whose name is always listed.
 pub fn renderModelListing(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     touched_files: []const []const u8,
     activated: []const []const u8,
     char_budget: usize,
+    max_desc_chars: usize,
 ) ![]u8 {
     // skills-04: discover nested .zcode/skills dirs above the touched files so a
     // skill defined deep in the tree surfaces once its directory is in play.
-    const skills = try listWithTouched(allocator, cwd, touched_files);
+    const skills = try listWithTouched(allocator, cwd, touched_files, activated);
     defer freeList(allocator, skills);
 
     var visible = std.array_list.Managed(SkillSpec).init(allocator);
@@ -219,15 +346,27 @@ pub fn renderModelListing(
             try visible.append(s.*);
         }
     }
-    return skill_listing.render(allocator, visible.items, char_budget);
+    return skill_listing.renderWithOptions(allocator, visible.items, char_budget, .{
+        .max_desc_chars = max_desc_chars,
+    });
 }
 
-/// Merge the names of conditional (`paths`-gated) skills whose globs currently
-/// match a touched file into the existing `activated` set, returning a freshly
-/// allocated, owned, deduped `[][]u8` (skills-04 sticky activation). The result
-/// is bounded to skills that actually exist now (so a stale persisted name for a
-/// deleted skill is dropped) plus the still-existing prior activations. The
-/// caller owns the result and every string in it.
+/// Merge this round's newly-activated gated things into the existing
+/// `activated` set, returning a freshly allocated, owned, deduped `[][]u8`
+/// (skills-04 sticky activation). The result is bounded to things that
+/// actually exist now (so a stale persisted entry for a deleted skill or a
+/// removed directory is dropped) plus the still-existing prior activations.
+/// The caller owns the result and every string in it.
+///
+/// Two kinds of entry share the set, because they share one lifetime -- "once
+/// it has activated it stays for the rest of the session":
+///
+///   * the NAME of a conditional (`paths`-gated) skill whose globs match a
+///     touched file, and
+///   * a `nestedRootMarker` for a nested `.claude/skills` root that a touched
+///     file has brought into play -- "They load the first time Claude reads or
+///     edits a file in that subdirectory and stay available for the rest of
+///     the session". The marker's trailing `:` is what keeps the two apart.
 pub fn computeActivatedConditionalSkills(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -254,7 +393,38 @@ pub fn computeActivatedConditionalSkills(
         }
     }.call;
 
+    // A marker is a path, so it is deduped case-SENSITIVELY -- folding two
+    // sibling roots that differ only in case into one entry would leave the
+    // other permanently gated out, since the gate compares exactly.
+    const appendUniqueExact = struct {
+        fn call(o: *std.array_list.Managed([]u8), a: std.mem.Allocator, name: []const u8) !void {
+            for (o.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) return;
+            }
+            const dup = try a.dupe(u8, name);
+            errdefer a.free(dup);
+            try o.append(dup);
+        }
+    }.call;
+
     for (skills) |*s| {
+        // A nested root this session has brought into play, recorded by the
+        // directory that HOLDS it rather than by each skill in it: the gate in
+        // `walkForScatteredSkills` decides per root, and a root whose skills
+        // changed mid-session must stay loaded as a root.
+        if (nestedRootHolderDir(cwd, s)) |holder| {
+            if (path_utils.toRelativePath(allocator, cwd, holder)) |rel| {
+                defer allocator.free(rel);
+                const was_loaded = nestedRootActivated(activated, rel);
+                const touched_now = anyTouchedUnder(allocator, cwd, holder, touched_files);
+                if (was_loaded or touched_now) {
+                    const marker = try nestedRootMarker(allocator, rel);
+                    defer allocator.free(marker);
+                    try appendUniqueExact(&out, allocator, marker);
+                }
+            } else |_| {}
+        }
+
         if (s.paths.len == 0) continue;
         // Carry over a prior activation only if the skill still exists.
         const was_activated = skill_visibility.isActivated(s.name, activated);
@@ -331,6 +501,27 @@ fn writeToolList(out: *std_io.StringBuilder, allocator: std.mem.Allocator, label
 }
 
 pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []const u8, args: []const u8, session_id: []const u8) ![]u8 {
+    return renderRunFailable(allocator, cwd, raw_name, args, session_id, null);
+}
+
+/// `renderRun`, plus a slot for the abort message when an injected
+/// `` !`cmd` `` in the body fails.
+///
+/// Docs, "When an injected command fails": "A failed command aborts the entire
+/// skill invocation, not just its own placeholder. Claude never sees the skill
+/// content for that invocation." The abort itself is `expand`'s
+/// `error.InjectedCommandFailed`, which every caller of `renderRun` already
+/// propagates; this overload exists for the callers that have somewhere to SHOW
+/// the reason -- `slash_expansion`, which turns it into an aborted invocation
+/// the front ends report without sending anything to the model.
+pub fn renderRunFailable(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    raw_name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+    shell_failure: ?*?[]u8,
+) ![]u8 {
     var skill = (try findByName(allocator, cwd, raw_name)) orelse return error.SkillNotFound;
     defer skill.deinit(allocator);
 
@@ -367,7 +558,14 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
             .{ skill.prompt, trimmed_args },
         );
         defer allocator.free(base);
-        return replaceVar(allocator, base, "${CLAUDE_SESSION_ID}", session_id);
+        const session_sub = try replaceVar(allocator, base, "${CLAUDE_SESSION_ID}", session_id);
+        // ${CLAUDE_EFFORT} is a session value, not a path, so it resolves for a
+        // builtin exactly as it does for a disk skill -- the reason
+        // ${CLAUDE_SKILL_DIR} above does not is that a compiled-in skill has no
+        // directory, which says nothing about the effort level.
+        const effort = effort_level.sessionVarValue() orelse return session_sub;
+        defer allocator.free(session_sub);
+        return replaceVar(allocator, session_sub, EFFORT_VAR, effort);
     }
 
     // Non-builtin: substitute placeholders with append=false. We
@@ -394,6 +592,7 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
             .source = skill.name,
             .origin = if (skill.scope == .workspace) .workspace else .user_installed,
             .source_path = skill.source_path,
+            .failure = shell_failure,
         })
     else
         try allocator.dupe(u8, skill.prompt);
@@ -402,25 +601,26 @@ pub fn renderRun(allocator: std.mem.Allocator, cwd: []const u8, raw_name: []cons
     const expanded_prompt = try arg_sub.substituteArguments(allocator, shell_expanded, args, false, skill.arg_names);
     defer allocator.free(expanded_prompt);
 
-    // skills-03: substitute ${CLAUDE_SKILL_DIR} / ${CLAUDE_SESSION_ID} in the
-    // expanded body so a user skill referencing ./scripts via the skill dir or
-    // the session id resolves at invocation. MCP bodies are remote/untrusted, so
-    // they skip ${CLAUDE_SKILL_DIR} and the base-dir header (the disk dir is
-    // meaningless for them) but still get ${CLAUDE_SESSION_ID}. Mirrors
-    // loadSkillsDir.ts:345-374.
-    const skill_dir = if (skill.scope == .mcp)
-        ""
-    else
-        std.fs.path.dirname(skill.source_path) orelse "";
+    // skills-03: substitute ${CLAUDE_SKILL_DIR} / ${CLAUDE_PROJECT_DIR} /
+    // ${CLAUDE_SESSION_ID} in the expanded body so a user skill referencing
+    // ./scripts via the skill dir or the session id resolves at invocation. MCP
+    // bodies are remote/untrusted, so they skip the path variables and the
+    // base-dir header (the disk dir is meaningless for them) but still get
+    // ${CLAUDE_SESSION_ID}.
+    //
+    // The path variables go through `PathVars`, which is the SAME resolution
+    // `expandAllowedToolVars` applies to this skill's `allowed-tools` rules --
+    // the documented point of the feature is that the two agree.
+    var path_vars = try resolvePathVars(allocator, &skill, cwd, &.{skill.prompt});
+    defer path_vars.deinit(allocator);
 
     const session_sub = try replaceVar(allocator, expanded_prompt, "${CLAUDE_SESSION_ID}", session_id);
     defer allocator.free(session_sub);
 
-    const dir_sub = if (skill.scope == .mcp)
-        try allocator.dupe(u8, session_sub)
-    else
-        try replaceVar(allocator, session_sub, "${CLAUDE_SKILL_DIR}", skill_dir);
+    const dir_sub = try path_vars.expand(allocator, session_sub);
     defer allocator.free(dir_sub);
+
+    const skill_dir = path_vars.skill_dir;
 
     const context = if (trimmed_args.len > 0)
         trimmed_args
@@ -460,6 +660,175 @@ fn replaceVar(
     const new_len = haystack.len - needle.len * count + replacement.len * count;
     const out = try allocator.alloc(u8, new_len);
     _ = std.mem.replace(u8, haystack, needle, replacement, out);
+    return out;
+}
+
+pub const SKILL_DIR_VAR = "${CLAUDE_SKILL_DIR}";
+pub const PROJECT_DIR_VAR = "${CLAUDE_PROJECT_DIR}";
+pub const EFFORT_VAR = "${CLAUDE_EFFORT}";
+
+/// skills-03: the session variables a skill may name, resolved once per
+/// invocation.
+///
+/// The documented contract is that the SAME substitution happens in two
+/// places -- the skill's markdown content, and the Bash rules in its
+/// `allowed-tools` frontmatter -- because "using the same variable in both
+/// places lets a skill run a bundled script without a permission prompt". A
+/// rule that kept the literal `${CLAUDE_SKILL_DIR}` while the body resolved it
+/// could never match the command the body told the model to run, so the grant
+/// the feature exists for never fired. One resolver, used by `renderRun` for
+/// the body and by `expandAllowedToolVars` for the rules, is what keeps the
+/// two from drifting apart again.
+pub const PathVars = struct {
+    /// `${CLAUDE_SKILL_DIR}`. Empty when the skill has no real directory to
+    /// point at: a builtin (compiled in, no source directory) or an `.mcp`
+    /// skill (served by a remote server, where a local path is meaningless).
+    skill_dir: []const u8,
+    /// `${CLAUDE_PROJECT_DIR}`, owned. Empty when no input named it (resolving
+    /// it costs a `git rev-parse`, so it is not paid for unresolved).
+    project_dir: []u8,
+    /// `${CLAUDE_EFFORT}` -- "The current effort level: `low`, `medium`,
+    /// `high`, `xhigh`, or `max`. Use this to adapt skill instructions to the
+    /// active effort setting." Borrowed: it is one of the enum's own static
+    /// names, from `effort_level.sessionVarValue`. Empty only when the session
+    /// has no level to name (a model with no effort levels), and then the
+    /// variable is left literal like the other two.
+    ///
+    /// It belongs in `PathVars` rather than beside `${CLAUDE_SESSION_ID}` in
+    /// `renderRunFailable` for the same reason the path variables do: the
+    /// skill's `allowed-tools` rules get the SAME substitution, via
+    /// `expandAllowedToolVars`, so an `effort`-parameterised rule can still
+    /// match the command the body names.
+    effort: []const u8,
+
+    pub fn deinit(self: *PathVars, allocator: std.mem.Allocator) void {
+        allocator.free(self.project_dir);
+        self.* = undefined;
+    }
+
+    /// Substitute every variable in `text`. The caller owns the result.
+    ///
+    /// An EMPTY replacement is never substituted: the variable is left
+    /// literal. That guard is what keeps the no-directory cases from widening
+    /// a rule -- blanking `${CLAUDE_SKILL_DIR}` inside
+    /// `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)` would leave
+    /// `Bash("/scripts/x.sh" *)`, a grant on a filesystem-root path the skill
+    /// never asked for. An unresolved literal matches no command, which is the
+    /// fail-closed outcome, and it is already what the body does for a builtin.
+    pub fn expand(self: PathVars, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        var cur = if (self.skill_dir.len == 0)
+            try allocator.dupe(u8, text)
+        else
+            try replaceVar(allocator, text, SKILL_DIR_VAR, self.skill_dir);
+        errdefer allocator.free(cur);
+
+        const rest = [_]struct { needle: []const u8, replacement: []const u8 }{
+            .{ .needle = PROJECT_DIR_VAR, .replacement = self.project_dir },
+            .{ .needle = EFFORT_VAR, .replacement = self.effort },
+        };
+        for (rest) |v| {
+            if (v.replacement.len == 0) continue;
+            const next = try replaceVar(allocator, cur, v.needle, v.replacement);
+            allocator.free(cur);
+            cur = next;
+        }
+        return cur;
+    }
+};
+
+/// Resolve `skill`'s path variables. `texts` is scanned only to decide whether
+/// `${CLAUDE_PROJECT_DIR}` has to be resolved at all; passing an empty slice
+/// resolves the skill dir alone.
+pub fn resolvePathVars(
+    allocator: std.mem.Allocator,
+    skill: *const SkillSpec,
+    cwd: []const u8,
+    texts: []const []const u8,
+) !PathVars {
+    const skill_dir = switch (skill.scope) {
+        .mcp, .builtin => "",
+        else => std.fs.path.dirname(skill.source_path) orelse "",
+    };
+
+    var needs_project = false;
+    for (texts) |text| {
+        if (std.mem.indexOf(u8, text, PROJECT_DIR_VAR) != null) {
+            needs_project = true;
+            break;
+        }
+    }
+
+    return .{
+        .skill_dir = skill_dir,
+        .project_dir = if (needs_project)
+            try resolveProjectDir(allocator, cwd)
+        else
+            try allocator.dupe(u8, ""),
+        // Unlike the project dir, this costs nothing to resolve (the session
+        // level is already decided), so it is not gated on `texts` -- which
+        // also means `expandAllowedToolVars`, whose `texts` are the rules
+        // rather than the body, gets it.
+        .effort = effort_level.sessionVarValue() orelse "",
+    };
+}
+
+/// The stable repo root `${CLAUDE_PROJECT_DIR}` names, matching what the hook
+/// environment exports under the same name, falling back to `cwd` outside a
+/// repo or when git is unavailable.
+///
+/// bench-r13 fix-up: that "matching" claim used to be aspirational -- this
+/// spawned its own `git rev-parse --show-toplevel` per skill render while
+/// `hooks`, `trust` and `instructions` each had their own answer. Both now go
+/// through `core/repo_root.zig`'s per-process memo, so the root substituted
+/// into this skill's `allowed-tools` grants is the same root the trust
+/// decision and the `.claude/` lookups were made against.
+///
+/// bench-r19 FIX-UP: and it is now the same FUNCTION, `project_dir.resolve`,
+/// not merely the same memo. Sharing the memo made the two spellings agree
+/// only as long as they asked about the same directory, and
+/// `${CLAUDE_PROJECT_DIR}` is documented not to follow the session into a
+/// worktree ("it still points at the project root where the session started"
+/// -- worktrees, "Hook paths don't follow the worktree"). The hook
+/// environment honoured that from the session's pinned start directory while
+/// this one kept deriving from the session cwd, so in any `--worktree`
+/// session a skill's `allowed-tools` grant on
+/// `Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)` expanded to the worktree,
+/// the body told the model to run the main checkout's copy, and the grant the
+/// frontmatter made no longer matched the call it was written for.
+fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    return project_dir_mod.resolve(allocator, cwd);
+}
+
+/// skills-03: expand the path variables in a skill's `allowed-tools` rule
+/// strings, the way `renderRun` expands them in its body.
+///
+/// Without this a bundled-script skill cannot work as documented: the body
+/// tells the model to run `<skill dir>/scripts/x.sh` (resolved), the installed
+/// ephemeral rule reads `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)`
+/// (unresolved), nothing matches, and the call the skill's own frontmatter
+/// pre-approved is refused. Both grant paths -- the user-typed `/<skill>`
+/// expansion and the model's `Skill` dispatch -- run their rules through here
+/// before installing them.
+///
+/// The caller owns the result; free it with `skill_types.freeStrList`.
+pub fn expandAllowedToolVars(
+    allocator: std.mem.Allocator,
+    skill: *const SkillSpec,
+    cwd: []const u8,
+) ![][]u8 {
+    var path_vars = try resolvePathVars(allocator, skill, cwd, skill.allowed_tools);
+    defer path_vars.deinit(allocator);
+
+    const out = try allocator.alloc([]u8, skill.allowed_tools.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |rule| allocator.free(rule);
+        allocator.free(out);
+    }
+    for (skill.allowed_tools, 0..) |rule, idx| {
+        out[idx] = try path_vars.expand(allocator, rule);
+        filled = idx + 1;
+    }
     return out;
 }
 
@@ -600,11 +969,41 @@ fn isPrunedTreeDir(name: []const u8) bool {
 /// error.
 const max_scattered_walk_dirs: usize = 4000;
 
-/// bundled-skills-02: unconditional scan for `.claude/skills` / `.zcode/skills`
-/// directories anywhere below `cwd`, not just at the workspace root (handled
-/// separately, unconditionally, by the two `appendFromRoot` calls earlier in
-/// `listWithTouched`) and not gated on `touched_files` like the older
-/// `discoverNestedSkills` walk above. Each such directory is namespaced with
+/// The lazy-load rule for a nested root, both halves of it.
+///
+/// Docs, "Load skills in monorepos and subdirectories": "Skills in a
+/// `.claude/skills/` directory below where you started don't load at startup.
+/// They load the first time Claude reads or edits a file in that subdirectory
+/// **and stay available for the rest of the session**."
+///
+/// `touched` answers the first sentence and `activated` the second. They have
+/// to be separate fields because `touched` is `snapshot.file_focus`, a
+/// 20-entry most-recent-first window (`AgentRuntime.touchFileFocus`): it goes
+/// FALSE again once the triggering file is evicted, and a gate built on it
+/// alone un-loads a root that the docs say stays loaded.
+const NestedRootGate = struct {
+    /// The session's currently-focused files.
+    touched: []const []const u8,
+    /// `snapshot.activated_conditional_skills` -- the session's sticky
+    /// skill-activation set, which carries a `nestedRootMarker` entry for
+    /// every nested root that has already loaded. Persisted on the snapshot,
+    /// so the stickiness survives compaction and resume too.
+    activated: []const []const u8,
+
+    /// Nothing to go on: no file is in focus and no root has ever loaded.
+    fn isEmpty(self: NestedRootGate) bool {
+        if (self.touched.len > 0) return false;
+        for (self.activated) |entry| {
+            if (isNestedRootMarker(entry)) return false;
+        }
+        return true;
+    }
+};
+
+/// bundled-skills-02: scan for `.claude/skills` / `.zcode/skills` directories
+/// anywhere below `cwd`, not just at the workspace root (handled separately,
+/// unconditionally, by the two `appendFromRoot` calls earlier in
+/// `listInner`). Each such directory is namespaced with
 /// its OWN path -- relative to `cwd` -- as the initial prefix, so a monorepo
 /// with `apps/web/.claude/skills/deploy/` and `apps/api/.claude/skills/deploy/`
 /// lists both simultaneously as `apps/web:deploy` and `apps/api:deploy`
@@ -615,13 +1014,117 @@ const max_scattered_walk_dirs: usize = 4000;
 /// and a `.claude`/`.zcode` directory is never descended into beyond checking
 /// for its `skills` subdir (its `commands`/`agents`/`rules` siblings are
 /// handled by other modules).
+///
+/// `touched_gate` is `null` for the user-facing listing (load every nested
+/// root) and a `NestedRootGate` for the model listing, where a root is loaded
+/// once a touched file lives under the directory holding it, and stays loaded
+/// afterwards. A gate with neither half populated skips the walk entirely.
 fn discoverScatteredWorkspaceSkills(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(SkillSpec),
     cwd: []const u8,
+    touched_gate: ?NestedRootGate,
 ) !void {
+    if (touched_gate) |gate| {
+        if (gate.isEmpty()) return;
+    }
     var visited: usize = 0;
-    try walkForScatteredSkills(allocator, out, cwd, cwd, 0, &visited);
+    try walkForScatteredSkills(allocator, out, cwd, cwd, 0, &visited, touched_gate);
+}
+
+/// The sticky-activation entry for a nested skills root: its namespace prefix
+/// (the holder directory relative to `cwd`) with the `:` separator that every
+/// skill from that root carries in its name -- `apps/web` -> `"apps/web:"`.
+///
+/// It shares `snapshot.activated_conditional_skills` with `paths`-gated skill
+/// names, which is the point: that field already IS "the gated things this
+/// session has activated, kept for the rest of it", persisted across
+/// compaction and resume, and recomputed each round by
+/// `computeActivatedConditionalSkills`. A second sticky set with the same
+/// lifetime and the same plumbing would be the same mechanism under a
+/// different name.
+///
+/// The trailing `:` keeps the two kinds of entry from ever being confused: a
+/// skill name is a directory name, optionally `:`-joined with its namespace,
+/// so it never ENDS in `:`. `skill_visibility.isActivated` compares whole
+/// names, so a marker can never accidentally un-gate a `paths`-gated skill.
+/// Caller owns the result.
+fn nestedRootMarker(allocator: std.mem.Allocator, rel_dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}:", .{rel_dir});
+}
+
+fn isNestedRootMarker(entry: []const u8) bool {
+    return entry.len > 1 and entry[entry.len - 1] == ':';
+}
+
+/// The directory that HOLDS the nested skills root a skill was discovered in,
+/// or null when the skill did not come from one.
+///
+/// `<cwd>/apps/web/.claude/skills/deploy/SKILL.md` -> `<cwd>/apps/web`, a slice
+/// of `skill.source_path`. Null for everything the lazy-load rule does not
+/// cover: a non-workspace scope (`.user`, `.plugin`, `.builtin`, `.mcp`), a
+/// root outside `cwd` (an `--add-dir` root -- "not below where you started"),
+/// and the project root's own `.claude/skills`, whose holder IS `cwd`.
+///
+/// Derived from the path rather than carried on the spec because the walk that
+/// finds these roots and the walk that `computeActivatedConditionalSkills`
+/// reads are the same walk: one builds `source_path` by joining `cwd` with the
+/// holder chain, so the prefix is exact by construction.
+fn nestedRootHolderDir(cwd: []const u8, skill: *const SkillSpec) ?[]const u8 {
+    if (skill.scope != .workspace) return null;
+    const sep = std.fs.path.sep_str;
+    const claude_marker = sep ++ ".claude" ++ sep ++ "skills" ++ sep;
+    const zcode_marker = sep ++ ".zcode" ++ sep ++ "skills" ++ sep;
+    const idx = std.mem.indexOf(u8, skill.source_path, claude_marker) orelse
+        std.mem.indexOf(u8, skill.source_path, zcode_marker) orelse return null;
+    const holder = skill.source_path[0..idx];
+    // A trailing separator on `cwd` (the filesystem root, or a sloppy caller)
+    // would otherwise make every comparison below off by one.
+    const base = if (cwd.len > 1 and cwd[cwd.len - 1] == std.fs.path.sep)
+        cwd[0 .. cwd.len - 1]
+    else
+        cwd;
+    if (holder.len <= base.len) return null;
+    if (!std.mem.startsWith(u8, holder, base)) return null;
+    if (holder[base.len] != std.fs.path.sep) return null;
+    return holder;
+}
+
+/// Whether `activated` already holds the marker for the nested root whose
+/// holder directory is `rel_dir`.
+fn nestedRootActivated(activated: []const []const u8, rel_dir: []const u8) bool {
+    for (activated) |entry| {
+        if (!isNestedRootMarker(entry)) continue;
+        if (std.mem.eql(u8, entry[0 .. entry.len - 1], rel_dir)) return true;
+    }
+    return false;
+}
+
+/// Whether any path in `touched` lives under `dir_path`.
+///
+/// This is the "reads or edits a file in that subdirectory" test. A relative
+/// touched path is resolved against `cwd` first, because the two sides have to
+/// be compared in the same form; the separator check keeps `apps/webx/a.ts`
+/// from counting as a touch inside `apps/web`.
+fn anyTouchedUnder(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    dir_path: []const u8,
+    touched: []const []const u8,
+) bool {
+    for (touched) |raw| {
+        if (raw.len == 0) continue;
+        const abs = if (std.fs.path.isAbsolute(raw))
+            allocator.dupe(u8, raw) catch continue
+        else
+            std.fs.path.join(allocator, &.{ cwd, raw }) catch continue;
+        defer allocator.free(abs);
+        if (!std.mem.startsWith(u8, abs, dir_path)) continue;
+        const rest = abs[dir_path.len..];
+        if (rest.len == 0) return true;
+        if (rest[0] == std.fs.path.sep) return true;
+    }
+    return false;
 }
 
 fn walkForScatteredSkills(
@@ -631,6 +1134,7 @@ fn walkForScatteredSkills(
     dir_path: []const u8,
     depth: usize,
     visited: *usize,
+    touched_gate: ?NestedRootGate,
 ) !void {
     if (depth > command_namespace.max_depth) return;
     if (visited.* >= max_scattered_walk_dirs) return;
@@ -658,18 +1162,28 @@ fn walkForScatteredSkills(
             if (!std.mem.eql(u8, dir_path, cwd)) {
                 const skills_dir = try std.fs.path.join(allocator, &.{ child_path, "skills" });
                 defer allocator.free(skills_dir);
-                if (!gitignore.isPathGitignored(allocator, cwd, skills_dir)) {
-                    if (path_utils.toRelativePath(allocator, cwd, dir_path)) |rel| {
-                        defer allocator.free(rel);
+                if (path_utils.toRelativePath(allocator, cwd, dir_path)) |rel| {
+                    defer allocator.free(rel);
+                    // The lazy-load gate: the model sees this nested root once
+                    // a touched file sits under `dir_path`, the directory that
+                    // holds the `.claude`/`.zcode` folder -- and from then on
+                    // for the rest of the session, which is the `activated`
+                    // half (a touch is momentary, the loading is not).
+                    const gated_out = if (touched_gate) |gate|
+                        !anyTouchedUnder(allocator, cwd, dir_path, gate.touched) and
+                            !nestedRootActivated(gate.activated, rel)
+                    else
+                        false;
+                    if (!gated_out and !gitignore.isPathGitignored(allocator, cwd, skills_dir)) {
                         appendFromRoot(allocator, out, skills_dir, .workspace, rel) catch {};
-                    } else |_| {}
-                }
+                    }
+                } else |_| {}
             }
             // Do not descend further into `.claude`/`.zcode` themselves.
             continue;
         }
 
-        try walkForScatteredSkills(allocator, out, cwd, child_path, depth + 1, visited);
+        try walkForScatteredSkills(allocator, out, cwd, child_path, depth + 1, visited, touched_gate);
     }
 }
 
@@ -717,9 +1231,29 @@ fn appendFromDir(
         // Symlinked dirs report as .sym_link, not .directory, so this skips them.
         if (entry.kind != .directory) continue;
 
+        // "Characters a skill name can't hold": "A custom command or skill
+        // doesn't load when Claude Code refuses its directory or file name."
+        // A refused directory is dropped here, where its basename BECOMES the
+        // name, so the skill is absent from every listing rather than listed
+        // and unselectable -- and so is anything nested below it, since the
+        // refused segment would be part of those names too.
+        //
+        // The documented exemption is a plugin's own `skills/` folder: "A
+        // skill still loads when these characters are only in a plugin skill
+        // folder's name [...] these characters become hyphens in the skill's
+        // command name, so type the command with the hyphens."
+        const refused = refused_names.isRefused(entry.name);
+        if (refused and scope != .plugin) continue;
+        const hyphenated: ?[]u8 = if (refused)
+            try refused_names.hyphenate(allocator, entry.name)
+        else
+            null;
+        defer if (hyphenated) |h| allocator.free(h);
+        const leaf = hyphenated orelse entry.name;
+
         // The skill's leaf name is this directory's basename; the namespace is
         // the prefix accumulated from parent directories below the root.
-        const skill_name = try command_namespace.join(allocator, prefix, entry.name);
+        const skill_name = try command_namespace.join(allocator, prefix, leaf);
         defer allocator.free(skill_name);
 
         const full_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name, "SKILL.md" });
@@ -739,17 +1273,33 @@ fn appendFromDir(
     }
 }
 
-/// bundled-skills-02: scope specificity ranking used by `upsert`'s
-/// "most-specific-wins" tie-break on a bare-name collision. Higher wins:
-/// a project-local workspace skill is more specific than a user-wide one,
-/// which is more specific than an installed plugin's, which is more specific
-/// than a zcode-shipped builtin. `.mcp` skills route by a `mcp:` source_path
-/// rather than colliding on bare names in practice, so it shares builtin's
-/// floor.
+/// bundled-skills-02: scope ranking used by `upsert`'s tie-break on a bare-name
+/// collision. Higher wins.
+///
+/// Public docs, skills.md "Resolve skills that share a name": "Two of
+/// enterprise, personal, and project | Enterprise over personal, and personal
+/// over project. With `deploy` in both `~/.claude/skills/` and the project's
+/// `.claude/skills/`, `/deploy` runs the personal one." So `.user` outranks
+/// `.workspace` -- note that this is the OPPOSITE of the ordering the same
+/// table gives custom commands, which `core/commands.zig` resolves
+/// project-first; the two surfaces genuinely disagree and neither reads the
+/// other's rule.
+///
+/// Below those, an installed plugin's skill, then a zcode-shipped builtin
+/// ("Any of those locations and a bundled skill | Your skill"). `.mcp` skills
+/// route by a `mcp:` source_path rather than colliding on bare names in
+/// practice, so they share builtin's floor.
+///
+/// The ranking is also what makes the `--add-dir` row true -- "An enterprise,
+/// personal, or project skill and a skill in an added directory outside the
+/// project | The enterprise, personal, or project skill" -- because an added
+/// root's skills carry `.workspace` and are appended BEFORE the project root's,
+/// so a personal skill outranks them outright and a project skill wins the
+/// equal-rank, last-append tie.
 fn scopeSpecificity(scope: SkillScope) u8 {
     return switch (scope) {
-        .workspace => 3,
-        .user => 2,
+        .user => 3,
+        .workspace => 2,
         .plugin => 1,
         .builtin, .mcp => 0,
     };
@@ -762,9 +1312,32 @@ fn scopeSpecificity(scope: SkillScope) u8 {
 /// `.zcode/skills` walks both at `.workspace`), the incoming (later) one wins,
 /// preserving the original "latest discovery wins" behavior for same-tier
 /// re-discovery.
+///
+/// Two discoveries of the SAME FILE are handled first and separately -- see
+/// the comment on that branch; they are one skill, not a precedence contest.
 fn upsert(out: *std.array_list.Managed(SkillSpec), allocator: std.mem.Allocator, incoming: SkillSpec) !void {
     for (out.items, 0..) |*existing, idx| {
         if (std.ascii.eqlIgnoreCase(existing.name, incoming.name)) {
+            // ONE file reached by two roots is not a precedence question.
+            // `~/.claude/skills` and `<cwd>/.claude/skills` are the same
+            // directory whenever the session's cwd IS the home directory, so
+            // the same `SKILL.md` arrives here twice under two scopes. Keep
+            // `.workspace`, the more restrictive of the two: the trust gate on
+            // a skill body's `` !`cmd` `` and on its `hooks:` block keys off
+            // that scope (see `renderRunFailable`'s `origin`), so resolving
+            // this collision by precedence would let a file inside the
+            // checkout run a command without passing `zcode trust hook-allow`
+            // -- a fail-OPEN answer to a question nobody asked.
+            if (std.mem.eql(u8, existing.source_path, incoming.source_path)) {
+                if (incoming.scope == .workspace and existing.scope != .workspace) {
+                    existing.deinit(allocator);
+                    out.items[idx] = incoming;
+                    return;
+                }
+                var tmp = incoming;
+                tmp.deinit(allocator);
+                return;
+            }
             if (scopeSpecificity(existing.scope) > scopeSpecificity(incoming.scope)) {
                 // The existing entry is strictly more specific; drop the
                 // incoming one instead of letting append-order silently win.
@@ -856,6 +1429,140 @@ test "workspace skill overrides builtin and renders detail" {
 
     try testing.expect(std.mem.indexOf(u8, detail, "scope=workspace") != null);
     try testing.expect(std.mem.indexOf(u8, detail, "Follow the local debug workflow.") != null);
+}
+
+test "a rendered skill's ${CLAUDE_PROJECT_DIR} is the memoized repo root" {
+    // bench-r13 fix-up: `resolveProjectDir` here spawned its own
+    // `git rev-parse --show-toplevel` on every skill render, and its own doc
+    // comment claims it matches "what the hook environment exports under the
+    // same name". It did not: `trust`/`plugins`/`instructions` resolve the root
+    // through `core/repo_root.zig`'s per-process memo, so after a repo appeared
+    // under an already-asked-about directory this one answered differently --
+    // and the answer is substituted into the skill's `allowed-tools` grants.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/projdir");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/projdir/SKILL.md",
+        .data = "Run ${CLAUDE_PROJECT_DIR}/scripts/x.sh\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    repo_root.resetCacheForTest();
+    defer repo_root.resetCacheForTest();
+
+    // Turn 1: the trust/plugins path asks and the answer is memoized. A
+    // checkout that is not itself inside a git work tree cannot show the
+    // divergence, so skip there.
+    const primed = (try repo_root.find(testing.allocator, cwd)) orelse return error.SkipZigTest;
+    defer testing.allocator.free(primed);
+    if (std.mem.eql(u8, primed, cwd)) return error.SkipZigTest;
+
+    // A repo appears underneath mid-session: a `git init` from a Bash call.
+    {
+        const res = std.process.run(testing.allocator, rt.io, .{
+            .argv = &.{ "git", "-C", cwd, "init" },
+            .stdout_limit = .limited(8 * 1024),
+            .stderr_limit = .limited(8 * 1024),
+        }) catch return error.SkipZigTest;
+        testing.allocator.free(res.stdout);
+        testing.allocator.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) return error.SkipZigTest;
+    }
+
+    const rendered = try renderRun(testing.allocator, cwd, "projdir", "", "sid");
+    defer testing.allocator.free(rendered);
+
+    const expected = try std.fmt.allocPrint(testing.allocator, "{s}/scripts/x.sh", .{primed});
+    defer testing.allocator.free(expected);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected) != null);
+}
+
+test "bench-r19 fix-up: a skill's ${CLAUDE_PROJECT_DIR} stays put when the session is in a worktree" {
+    // worktrees, "Hook paths don't follow the worktree": "${CLAUDE_PROJECT_DIR}
+    // stays put: it still points at the project root where the session
+    // started". The hook environment honoured that from the session's pinned
+    // start directory while THIS expansion kept deriving from the session cwd
+    // -- which for any `--worktree` session IS the worktree. So the same
+    // variable named two directories in one session: a skill's
+    // `allowed-tools: Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)` grant
+    // expanded to the worktree, the body told the model to run the main
+    // checkout's copy, and the pre-approved call no longer matched the
+    // installed rule.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "main");
+    try tmp.dir.createDirPath(rt.io, "wt/.zcode/skills/projdir");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wt/.zcode/skills/projdir/SKILL.md",
+        .data = "Run ${CLAUDE_PROJECT_DIR}/tools/lint.sh\n",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const main_dir = try std.fs.path.join(alloc, &.{ root, "main" });
+    defer alloc.free(main_dir);
+    const wt_dir = try std.fs.path.join(alloc, &.{ root, "wt" });
+    defer alloc.free(wt_dir);
+
+    try isolateHome(wt_dir);
+    defer env.clearOverrides();
+
+    // Two distinct repo roots, or the two directories resolve to the same
+    // enclosing root and the test discriminates nothing.
+    for ([_][]const u8{ main_dir, wt_dir }) |dir| {
+        const res = std.process.run(alloc, rt.io, .{
+            .argv = &.{ "git", "-C", dir, "init", "-q" },
+            .stdout_limit = .limited(8 * 1024),
+            .stderr_limit = .limited(8 * 1024),
+        }) catch return error.SkipZigTest;
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) return error.SkipZigTest;
+    }
+
+    repo_root.resetCacheForTest();
+    defer repo_root.resetCacheForTest();
+
+    const main_root = (try repo_root.find(alloc, main_dir)) orelse return error.SkipZigTest;
+    defer alloc.free(main_root);
+    const wt_root = (try repo_root.find(alloc, wt_dir)) orelse return error.SkipZigTest;
+    defer alloc.free(wt_root);
+    if (std.mem.eql(u8, main_root, wt_root)) return error.SkipZigTest;
+
+    project_dir_mod.reset();
+    defer project_dir_mod.reset();
+    project_dir_mod.pinStartDir(main_dir);
+
+    const rendered = try renderRun(alloc, wt_dir, "projdir", "", "sid");
+    defer alloc.free(rendered);
+
+    const expected = try std.fmt.allocPrint(alloc, "{s}/tools/lint.sh", .{main_root});
+    defer alloc.free(expected);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected) != null);
+    // And emphatically not the worktree's own copy.
+    const wrong = try std.fmt.allocPrint(alloc, "{s}/tools/lint.sh", .{wt_root});
+    defer alloc.free(wrong);
+    try testing.expect(std.mem.indexOf(u8, rendered, wrong) == null);
+
+    // The grants installed from the frontmatter expand through the same
+    // answer -- that identity is the whole point, since a rule that names a
+    // different directory than the command the model is told to run refuses
+    // it.
+    var spec = try skill_types.makeBuiltin(alloc, "projdir", "", "", &.{}, .{
+        .allowed_tools = &.{"Bash(\"${CLAUDE_PROJECT_DIR}/tools/lint.sh\" *)"},
+    });
+    defer spec.deinit(alloc);
+    const rules = try expandAllowedToolVars(alloc, &spec, wt_dir);
+    defer skill_types.freeStrList(alloc, rules);
+    try testing.expectEqual(@as(usize, 1), rules.len);
+    try testing.expect(std.mem.indexOf(u8, rules[0], expected) != null);
 }
 
 test "--bare skips skill auto-discovery but keeps the built-in skills" {
@@ -1171,7 +1878,7 @@ test "skills-04 nested discovery surfaces a skill in a subdir .zcode/skills" {
     // Touching sub/dir/file.zig surfaces the ancestor's nested skill.
     {
         const touched = [_][]const u8{"sub/dir/file.zig"};
-        const skills = try listWithTouched(testing.allocator, cwd, &touched);
+        const skills = try listWithTouched(testing.allocator, cwd, &touched, &.{});
         defer freeList(testing.allocator, skills);
         var found = false;
         for (skills) |s| {
@@ -1222,6 +1929,121 @@ test "skills-03 renderRun substitutes CLAUDE_SKILL_DIR and CLAUDE_SESSION_ID and
     try testing.expect(std.mem.indexOf(u8, rendered, header) != null);
     // The header is the very first line.
     try testing.expect(std.mem.startsWith(u8, rendered, "Base directory for this skill: "));
+}
+
+test "bench-r10: CLAUDE_SKILL_DIR expands in allowed-tools, agreeing with the body" {
+    // The documented point of the feature: "Using the same variable in both
+    // places lets a skill run a bundled script without a permission prompt."
+    // The rule string used to be handed through raw, so the installed grant
+    // read `Bash("${CLAUDE_SKILL_DIR}/scripts/stamp.sh" *)` and could never
+    // match the resolved absolute path the rendered body told the model to run.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/bundled");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/bundled/SKILL.md",
+        .data =
+        \\---
+        \\name: bundled
+        \\description: Runs its own bundled script.
+        \\allowed-tools: Bash("${CLAUDE_SKILL_DIR}/scripts/stamp.sh" *), Read
+        \\---
+        \\Run "${CLAUDE_SKILL_DIR}/scripts/stamp.sh" out.txt.
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    const skill_dir = try std.fs.path.join(testing.allocator, &.{ cwd, ".zcode", "skills", "bundled" });
+    defer testing.allocator.free(skill_dir);
+
+    var spec = (try findByName(testing.allocator, cwd, "bundled")).?;
+    defer spec.deinit(testing.allocator);
+    // The spec itself still carries the author's text, unresolved.
+    try testing.expect(std.mem.indexOf(u8, spec.allowed_tools[0], SKILL_DIR_VAR) != null);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+
+    try testing.expectEqual(@as(usize, 2), rules.len);
+    const expected_rule = try std.fmt.allocPrint(
+        testing.allocator,
+        "Bash(\"{s}/scripts/stamp.sh\" *)",
+        .{skill_dir},
+    );
+    defer testing.allocator.free(expected_rule);
+    try testing.expectEqualStrings(expected_rule, rules[0]);
+    // A rule naming no variable is untouched.
+    try testing.expectEqualStrings("Read", rules[1]);
+
+    // And the rule agrees with the command the body asks for, which is the
+    // identity that makes the grant fire.
+    const rendered = try renderRun(testing.allocator, cwd, "bundled", "", "");
+    defer testing.allocator.free(rendered);
+    const expected_cmd = try std.fmt.allocPrint(testing.allocator, "\"{s}/scripts/stamp.sh\" out.txt", .{skill_dir});
+    defer testing.allocator.free(expected_cmd);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected_cmd) != null);
+}
+
+test "bench-r10: a no-directory skill keeps the literal variable rather than widening the rule" {
+    // Blanking `${CLAUDE_SKILL_DIR}` would turn
+    // `Bash("${CLAUDE_SKILL_DIR}/scripts/x.sh" *)` into `Bash("/scripts/x.sh" *)`
+    // -- a grant on a filesystem-root path nobody asked for. A builtin skill
+    // has no directory, so the variable has to stay literal (matching nothing)
+    // instead.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    var spec = try skill_types.makeBuiltin(testing.allocator, "rooted", "d", "body", &.{}, .{
+        .allowed_tools = &.{"Bash(\"${CLAUDE_SKILL_DIR}/scripts/x.sh\" *)"},
+    });
+    defer spec.deinit(testing.allocator);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+    try testing.expectEqualStrings("Bash(\"${CLAUDE_SKILL_DIR}/scripts/x.sh\" *)", rules[0]);
+    try testing.expect(std.mem.indexOf(u8, rules[0], "(\"/scripts") == null);
+}
+
+test "bench-r10: CLAUDE_PROJECT_DIR expands in an allowed-tools rule" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/proj");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/proj/SKILL.md",
+        .data =
+        \\---
+        \\name: proj
+        \\description: Uses the project dir.
+        \\allowed-tools: Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)
+        \\---
+        \\Body.
+        ,
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    var spec = (try findByName(testing.allocator, cwd, "proj")).?;
+    defer spec.deinit(testing.allocator);
+
+    const rules = try expandAllowedToolVars(testing.allocator, &spec, cwd);
+    defer skill_types.freeStrList(testing.allocator, rules);
+
+    // Outside a git repo the project dir falls back to `cwd`, exactly as the
+    // hook environment's `CLAUDE_PROJECT_DIR` does. Either way the literal is
+    // gone and the rule names a real absolute path.
+    try testing.expect(std.mem.indexOf(u8, rules[0], PROJECT_DIR_VAR) == null);
+    try testing.expect(std.mem.indexOf(u8, rules[0], "/tools/lint.sh") != null);
 }
 
 test "skills-03 builtin skill renders unchanged with no base-dir header" {
@@ -1382,6 +2204,342 @@ test "config-layout-05: project .claude/skills is discovered unconditionally, no
         }
     }
     try testing.expect(found);
+}
+
+test "a personal skill outranks a project skill of the same name" {
+    // skills.md, "Resolve skills that share a name": "Enterprise over personal,
+    // and personal over project. With `deploy` in both `~/.claude/skills/` and
+    // the project's `.claude/skills/`, `/deploy` runs the personal one." Note
+    // this is the OPPOSITE of the ordering `core/commands.zig` applies to a
+    // custom command, which the same table states separately.
+    const env_mod = @import("env.zig");
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &home_tmp);
+    defer testing.allocator.free(home);
+
+    try home_tmp.dir.createDirPath(rt.io, ".claude/skills/deploy");
+    try home_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/deploy/SKILL.md",
+        .data =
+        \\---
+        \\name: deploy
+        \\description: The personal deploy skill.
+        \\---
+        \\
+        \\PERSONAL-DEPLOY-BODY
+        ,
+    });
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &cwd_tmp);
+    defer testing.allocator.free(cwd);
+
+    try cwd_tmp.dir.createDirPath(rt.io, ".claude/skills/deploy");
+    try cwd_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/deploy/SKILL.md",
+        .data =
+        \\---
+        \\name: deploy
+        \\description: The project deploy skill.
+        \\---
+        \\
+        \\PROJECT-DEPLOY-BODY
+        ,
+    });
+
+    const skills = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, skills);
+
+    var found: usize = 0;
+    for (skills) |s| {
+        if (!std.mem.eql(u8, s.name, "deploy")) continue;
+        found += 1;
+        try testing.expectEqual(SkillScope.user, s.scope);
+        try testing.expect(std.mem.indexOf(u8, s.prompt, "PERSONAL-DEPLOY-BODY") != null);
+        try testing.expect(std.mem.indexOf(u8, s.prompt, "PROJECT-DEPLOY-BODY") == null);
+    }
+    // One entry, not two: the collision is resolved, not duplicated.
+    try testing.expectEqual(@as(usize, 1), found);
+}
+
+test "one file reached by both the user and the workspace root stays workspace-scoped" {
+    // `isolateHome`'s situation, and a real one: a session started IN the home
+    // directory makes `~/.claude/skills` and `<cwd>/.claude/skills` the same
+    // directory, so the one `SKILL.md` is discovered twice. Resolving that by
+    // the documented user-over-project precedence would relabel a file inside
+    // the checkout `.user`, and the trust gate on its body's `` !`cmd` `` and
+    // on its `hooks:` block keys off `.workspace` -- so the more restrictive
+    // scope has to win. The precedence rule is for two DIFFERENT files.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/benchboth");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/benchboth/SKILL.md",
+        .data = "---\nname: benchboth\ndescription: One file, two roots.\n---\n\nBody.\n",
+    });
+
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    const skills = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, skills);
+
+    var found: usize = 0;
+    for (skills) |s| {
+        if (!std.mem.eql(u8, s.name, "benchboth")) continue;
+        found += 1;
+        try testing.expectEqual(SkillScope.workspace, s.scope);
+    }
+    try testing.expectEqual(@as(usize, 1), found);
+}
+
+test "a nested .claude/skills below cwd reaches the model only once a file there is touched" {
+    // skills.md, "Load skills in monorepos and subdirectories": "Skills in a
+    // `.claude/skills/` directory below where you started don't load at
+    // startup. They load the first time Claude reads or edits a file in that
+    // subdirectory and stay available for the rest of the session."
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/benchroot");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/benchroot/SKILL.md",
+        .data = "---\nname: benchroot\ndescription: The root skill.\n---\n\nRoot body.\n",
+    });
+    try tmp.dir.createDirPath(rt.io, "apps/web/.claude/skills/benchweb");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "apps/web/.claude/skills/benchweb/SKILL.md",
+        .data = "---\nname: benchweb\ndescription: The nested web skill.\n---\n\nNested body.\n",
+    });
+    try tmp.dir.createDirPath(rt.io, "apps/api");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "apps/web/app.ts", .data = "export const a = 1;\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "apps/api/api.ts", .data = "export const b = 2;\n" });
+
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    // Make the tmp dir its own git repo so the nested-discovery gitignore
+    // probe (`git check-ignore`, run from cwd) resolves against THIS repo and
+    // not the outer one, whose `.gitignore` ignores the `.zig-cache` tmp tree
+    // the test runs inside -- see the identical comment on "bundled-skills-02:
+    // two same-named nested workspace skills" above.
+    if (std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "init", "-q" },
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    })) |res| {
+        testing.allocator.free(res.stdout);
+        testing.allocator.free(res.stderr);
+    } else |_| {}
+
+    const hasNested = struct {
+        fn f(specs: []const SkillSpec) bool {
+            for (specs) |s| {
+                if (std.mem.endsWith(u8, s.name, "benchweb")) return true;
+            }
+            return false;
+        }
+    }.f;
+    const hasRoot = struct {
+        fn f(specs: []const SkillSpec) bool {
+            for (specs) |s| {
+                if (std.mem.eql(u8, s.name, "benchroot")) return true;
+            }
+            return false;
+        }
+    }.f;
+
+    // Request 0: nothing touched yet. The project-root skill still loads --
+    // it is not "below where you started" -- and the nested one does not.
+    {
+        const specs = try listWithTouched(testing.allocator, cwd, &.{}, &.{});
+        defer freeList(testing.allocator, specs);
+        try testing.expect(hasRoot(specs));
+        try testing.expect(!hasNested(specs));
+    }
+
+    // A touch in a SIBLING subdirectory does not load it either.
+    {
+        const touched = [_][]const u8{"apps/api/api.ts"};
+        const specs = try listWithTouched(testing.allocator, cwd, &touched, &.{});
+        defer freeList(testing.allocator, specs);
+        try testing.expect(!hasNested(specs));
+    }
+
+    // A touch in its own subdirectory does.
+    {
+        const touched = [_][]const u8{"apps/web/app.ts"};
+        const specs = try listWithTouched(testing.allocator, cwd, &touched, &.{});
+        defer freeList(testing.allocator, specs);
+        try testing.expect(hasRoot(specs));
+        try testing.expect(hasNested(specs));
+    }
+
+    // The USER-facing listing is not gated: `skills list` answers "what is on
+    // this machine", which a session's touched files have no bearing on.
+    {
+        const specs = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, specs);
+        try testing.expect(hasNested(specs));
+    }
+
+    // ... "and stay available for the rest of the session". `file_focus` is a
+    // 20-entry most-recent-first window, so the triggering touch is gone long
+    // before the session is: the loading has to be recorded somewhere that
+    // does not rotate. `computeActivatedConditionalSkills` records it, and the
+    // gate honours it.
+    {
+        const touched = [_][]const u8{"apps/web/app.ts"};
+        const activated = try computeActivatedConditionalSkills(testing.allocator, cwd, &touched, &.{});
+        defer {
+            for (activated) |a| testing.allocator.free(a);
+            testing.allocator.free(activated);
+        }
+        var saw_marker = false;
+        for (activated) |a| {
+            if (std.mem.eql(u8, a, "apps/web:")) saw_marker = true;
+        }
+        try testing.expect(saw_marker);
+
+        // 20 later file touches have evicted `apps/web/app.ts` from
+        // `file_focus`. Without the sticky half the nested root vanishes again
+        // mid-session; with it, it stays.
+        const later = [_][]const u8{"apps/api/api.ts"};
+        const sticky_specs = try listWithTouched(testing.allocator, cwd, &later, activated);
+        defer freeList(testing.allocator, sticky_specs);
+        try testing.expect(hasNested(sticky_specs));
+
+        // ...and the same request WITHOUT the sticky set still gates it out,
+        // so the assertion above is pinning the stickiness and not an
+        // accidentally ungated walk.
+        const evicted_specs = try listWithTouched(testing.allocator, cwd, &later, &.{});
+        defer freeList(testing.allocator, evicted_specs);
+        try testing.expect(!hasNested(evicted_specs));
+
+        // The marker survives a round in which nothing under the root is
+        // touched, so it does not have to be re-earned every turn.
+        const carried = try computeActivatedConditionalSkills(testing.allocator, cwd, &later, activated);
+        defer {
+            for (carried) |a| testing.allocator.free(a);
+            testing.allocator.free(carried);
+        }
+        var still_marked = false;
+        for (carried) |a| {
+            if (std.mem.eql(u8, a, "apps/web:")) still_marked = true;
+        }
+        try testing.expect(still_marked);
+    }
+}
+
+test "a skill directory holding a refused character does not load at all" {
+    // skills.md, "Characters a skill name can't hold": the list ends with "`<`
+    // or `>`", and "A custom command or skill doesn't load when Claude Code
+    // refuses its directory or file name." A startup filter, so the entry has
+    // to be ABSENT rather than present-and-unselectable.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/benchgood");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/benchgood/SKILL.md",
+        .data = "---\nname: benchgood\ndescription: A well-named skill.\n---\n\nGood body.\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/bench<bad>name");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/bench<bad>name/SKILL.md",
+        .data = "---\ndescription: A refused-name skill.\n---\n\nBad body.\n",
+    });
+    // A refused container directory takes its whole subtree with it.
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/bad\u{200b}ns/inner");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/bad\u{200b}ns/inner/SKILL.md",
+        .data = "---\ndescription: Nested under a refused container.\n---\n\nInner body.\n",
+    });
+
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    const skills = try list(testing.allocator, cwd);
+    defer freeList(testing.allocator, skills);
+
+    var good = false;
+    for (skills) |s| {
+        if (std.mem.eql(u8, s.name, "benchgood")) good = true;
+        try testing.expect(std.mem.indexOf(u8, s.name, "<") == null);
+        try testing.expect(std.mem.indexOf(u8, s.name, "\u{200b}") == null);
+        try testing.expect(std.mem.indexOf(u8, s.description, "A refused-name skill") == null);
+        try testing.expect(std.mem.indexOf(u8, s.description, "Nested under a refused container") == null);
+    }
+    try testing.expect(good);
+}
+
+test "PathVars expands ${CLAUDE_EFFORT} and leaves it literal with no level" {
+    // skills.md, "Available string substitutions": "`${CLAUDE_EFFORT}` | The
+    // current effort level: `low`, `medium`, `high`, `xhigh`, or `max`."
+    const a = testing.allocator;
+    {
+        var vars = PathVars{ .skill_dir = "", .project_dir = try a.dupe(u8, ""), .effort = "high" };
+        defer vars.deinit(a);
+        const out = try vars.expand(a, "level is " ++ EFFORT_VAR ++ ".");
+        defer a.free(out);
+        try testing.expectEqualStrings("level is high.", out);
+    }
+    {
+        // No level to name: the variable stays literal, which is the same
+        // fail-closed outcome an unresolved ${CLAUDE_SKILL_DIR} gets, so an
+        // `allowed-tools` rule naming it cannot be widened by a blank.
+        var vars = PathVars{ .skill_dir = "", .project_dir = try a.dupe(u8, ""), .effort = "" };
+        defer vars.deinit(a);
+        const out = try vars.expand(a, "level is " ++ EFFORT_VAR ++ ".");
+        defer a.free(out);
+        try testing.expectEqualStrings("level is " ++ EFFORT_VAR ++ ".", out);
+    }
+}
+
+test "resolvePathVars reads the session's installed effort level" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    var spec = try skill_types.parse(
+        testing.allocator,
+        "---\nname: bencheffort\ndescription: d\n---\n\nbody\n",
+        "bencheffort",
+        .user,
+        "/tmp/bencheffort/SKILL.md",
+    );
+    defer spec.deinit(testing.allocator);
+
+    defer effort_level.installSessionVarLevel(null);
+
+    effort_level.installSessionVarLevel(.xhigh);
+    {
+        var vars = try resolvePathVars(testing.allocator, &spec, cwd, &.{});
+        defer vars.deinit(testing.allocator);
+        try testing.expectEqualStrings("xhigh", vars.effort);
+    }
+
+    effort_level.installSessionVarLevel(null);
+    {
+        var vars = try resolvePathVars(testing.allocator, &spec, cwd, &.{});
+        defer vars.deinit(testing.allocator);
+        try testing.expectEqualStrings("", vars.effort);
+    }
 }
 
 test "config-layout-06: ~/.claude/skills is read as a user-scope root" {
@@ -1730,4 +2888,133 @@ test "renderRun: an untrusted workspace SKILL.md body executes no shell ref" {
     defer allocator.free(trusted);
     try testing.expect(std.mem.indexOf(u8, trusted, "untrusted workspace file") == null);
     try std.Io.Dir.cwd().access(rt.io, marker, .{});
+}
+
+// -- settings.json `skillOverrides` ---------------------------------------
+
+test "applyOverrides stamps each state onto the matching skill and leaves the rest at on" {
+    const allocator = testing.allocator;
+
+    var specs = [_]SkillSpec{
+        try skill_types.makeBuiltin(allocator, "collapsed", "d", "p", &.{}, .{}),
+        try skill_types.makeBuiltin(allocator, "hidden", "d", "p", &.{}, .{}),
+        try skill_types.makeBuiltin(allocator, "untouched", "d", "p", &.{}, .{}),
+    };
+    defer for (&specs) |*s| s.deinit(allocator);
+
+    var n0 = "COLLAPSED".*; // case-insensitive match, like `findByName`
+    var n1 = "hidden".*;
+    var n2 = "no-such-skill".*;
+    var entries = [_]skill_settings.Overrides.Entry{
+        .{ .name = &n0, .state = .name_only },
+        .{ .name = &n1, .state = .off },
+        .{ .name = &n2, .state = .off },
+    };
+    applyOverrides(&specs, .{ .entries = &entries });
+
+    try testing.expectEqual(ListingVisibility.name_only, specs[0].listing_visibility);
+    try testing.expectEqual(ListingVisibility.off, specs[1].listing_visibility);
+    try testing.expectEqual(ListingVisibility.on, specs[2].listing_visibility);
+}
+
+test "applyOverrides leaves plugin skills alone" {
+    // "Plugin skills are not affected by skillOverrides. Manage those through
+    // /plugin instead."
+    const allocator = testing.allocator;
+
+    var specs = [_]SkillSpec{try skill_types.makeBuiltin(allocator, "pluggy", "d", "p", &.{}, .{})};
+    defer for (&specs) |*s| s.deinit(allocator);
+    specs[0].scope = .plugin;
+
+    var n = "pluggy".*;
+    var entries = [_]skill_settings.Overrides.Entry{.{ .name = &n, .state = .off }};
+    applyOverrides(&specs, .{ .entries = &entries });
+
+    try testing.expectEqual(ListingVisibility.on, specs[0].listing_visibility);
+}
+
+test "applyOverrides with an empty table is a no-op" {
+    const allocator = testing.allocator;
+    var specs = [_]SkillSpec{try skill_types.makeBuiltin(allocator, "plain", "d", "p", &.{}, .{})};
+    defer for (&specs) |*s| s.deinit(allocator);
+    applyOverrides(&specs, .{});
+    try testing.expectEqual(ListingVisibility.on, specs[0].listing_visibility);
+}
+
+test "clone carries listing_visibility" {
+    // `findByName` hands back a clone, so a clone that reset this field would
+    // undo every override for the `/name` resolver and the restriction path.
+    const allocator = testing.allocator;
+    var spec = try skill_types.makeBuiltin(allocator, "plain", "d", "p", &.{}, .{});
+    defer spec.deinit(allocator);
+    spec.listing_visibility = .name_only;
+
+    var copy = try clone(allocator, &spec);
+    defer copy.deinit(allocator);
+    try testing.expectEqual(ListingVisibility.name_only, copy.listing_visibility);
+}
+
+test "bench-r16: an --add-dir root's .claude/skills is a discovery root" {
+    const env_mod_local = @import("env.zig");
+    var extra = testing.tmpDir(.{});
+    defer extra.cleanup();
+    var work = testing.tmpDir(.{});
+    defer work.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const extra_root = try helpers_mod.tmpDirCwd(testing.allocator, &extra);
+    defer testing.allocator.free(extra_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &work);
+    defer testing.allocator.free(cwd);
+
+    // HOME at the (skill-free) working dir so the user roots cannot supply
+    // the name under test.
+    defer env_mod_local.clearOverrides();
+    try env_mod_local.setOverride("HOME", cwd);
+    try env_mod_local.setOverride("XDG_CONFIG_HOME", "");
+
+    try extra.dir.createDirPath(rt.io, ".claude/skills/bench-added");
+    try extra.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/bench-added/SKILL.md",
+        .data = "---\nname: bench-added\ndescription: ADDED-DESC. Use when the bench asks.\n---\n\nADDED-BODY is the body.\n",
+    });
+
+    defer discovery_roots.uninstall();
+
+    // "Adding a directory extends where Claude can read and edit files. It
+    // doesn't make that directory a full configuration root": with no flag,
+    // nothing.
+    {
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        for (skills) |s| try testing.expect(!std.mem.eql(u8, s.name, "bench-added"));
+    }
+
+    // "Skills in `.claude/skills/` | Yes, with live reload".
+    discovery_roots.installFromCsv(extra_root);
+    {
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        var found = false;
+        for (skills) |s| {
+            if (std.mem.eql(u8, s.name, "bench-added")) {
+                found = true;
+                try testing.expectEqual(SkillScope.workspace, s.scope);
+                try testing.expect(std.mem.indexOf(u8, s.prompt, "ADDED-BODY") != null);
+            }
+        }
+        try testing.expect(found);
+    }
+
+    // "Skills ... from any flag-added directory load through the `project`
+    // setting source, so they don't load when you exclude that source."
+    {
+        const settings_sources = @import("settings_sources.zig");
+        defer settings_sources.installEnabledSources(null);
+        settings_sources.installEnabledSources(.{ .user = true, .project = false, .local = false });
+
+        const skills = try list(testing.allocator, cwd);
+        defer freeList(testing.allocator, skills);
+        for (skills) |s| try testing.expect(!std.mem.eql(u8, s.name, "bench-added"));
+    }
 }

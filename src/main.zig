@@ -36,6 +36,7 @@ const session_mgmt = @import("session_mgmt.zig");
 const provider_login = @import("provider_login.zig");
 const sdk_headless = @import("sdk/headless.zig");
 const sdk_output = @import("sdk/output.zig");
+const structured_io = @import("sdk/structured_io.zig");
 const sdk_stdout_guard = @import("sdk/stdout_guard.zig");
 const api_server = @import("api_server.zig");
 const update = @import("update.zig");
@@ -160,8 +161,18 @@ comptime {
     _ = @import("core/telemetry_attributes.zig");
     _ = @import("core/prompt_analysis.zig");
     _ = @import("core/autocompact_threshold.zig");
+    // context_window holds the catalog's window arithmetic and the one
+    // write to `cfg.model_context_window`, which is the compaction
+    // budget, the context meter and `modelUsage.contextWindow`. It is
+    // imported at file scope by agent_runtime.zig and repl_commands.zig,
+    // both of which are registered below, so the explicit entry is the
+    // same orphan-discovery safety net as `core/at_file_refs.zig`'s
+    // above -- nothing this load-bearing should depend on another
+    // module continuing to import it for its tests to run at all.
+    _ = @import("core/context_window.zig");
     _ = @import("core/post_compact_files.zig");
     _ = @import("core/context_management.zig");
+    _ = @import("core/context_room.zig");
     _ = @import("core/keep_window_compact.zig");
     // KAIROS modules. cron.zig is only reached through function-body imports
     // (tool_dispatch.getCronStore), so its tests — and the new per-project
@@ -178,6 +189,7 @@ comptime {
     _ = @import("core/shell_snapshot.zig");
     _ = @import("core/shell_completion.zig");
     _ = @import("core/bash_segment_permission.zig");
+    _ = @import("core/bash_file_access.zig");
     _ = @import("core/permission_decision.zig");
     _ = @import("core/dangerous_permissions.zig");
     _ = @import("core/permission_mode_cycle.zig");
@@ -185,9 +197,11 @@ comptime {
     _ = @import("core/permission_reason.zig");
     _ = @import("core/permission_rule_string.zig");
     _ = @import("core/permission_rules.zig");
+    _ = @import("core/permission_updates.zig");
     _ = @import("core/shadow_detection.zig");
     _ = @import("core/denial_tracking.zig");
     _ = @import("core/path_safety.zig");
+    _ = @import("core/critical_paths.zig");
     _ = @import("core/path_utils.zig");
     _ = @import("core/hook_event.zig");
     _ = @import("core/mini_regex.zig");
@@ -207,6 +221,8 @@ comptime {
     _ = @import("core/hooks_runtime_wire_test.zig");
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
+    _ = @import("core/sandbox_settings.zig");
+    _ = @import("core/credential_sentinel.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
     _ = @import("core/mcp_name.zig");
@@ -303,6 +319,7 @@ comptime {
     _ = @import("core/skill_types.zig");
     _ = @import("core/skill_listing.zig");
     _ = @import("core/skill_visibility.zig");
+    _ = @import("core/skill_settings.zig");
     _ = @import("core/skillify.zig");
     _ = @import("core/command_namespace.zig");
     _ = @import("core/cron.zig");
@@ -338,6 +355,11 @@ comptime {
     // cli-flags-08: `-w/--worktree`/`--tmux` launch-time git worktree
     // creation. Register so its tests run.
     _ = @import("cli/worktree_launch.zig");
+    // bench-r18: the session's worktree binding (path + who created it),
+    // which is what `ExitWorktree` exits and what decides whether the
+    // `WorktreeRemove` hook or git removes it. Register so its tests run.
+    _ = @import("core/session_worktree.zig");
+    _ = @import("core/project_dir.zig");
     // wp1b-commands-new: new-in-2.1.261 commands (background/list-agents/
     // subtask/goal/team-onboarding/fewer-permission-prompts/auto-mode-setup/
     // bug/import/skill-doctor/reload-skills) + the codex/gemini config
@@ -661,11 +683,21 @@ fn loadCliMcpConfig(
         };
 
         const result = try mcp_config.parseMcpJson(allocator, bytes, .local, true);
-        // Stamp the provenance the startup-connect policy reads: these are
-        // the servers THIS invocation asked for, which is what "when you pass
-        // `--mcp-config` with `-p`, Claude Code waits for still-pending
-        // servers before running the first turn" is about. A server merely
-        // configured on disk is not waited for unless it says `alwaysLoad`.
+        // Stamp the provenance: these are the servers THIS invocation asked
+        // for, named on the operator's own command line, as opposed to found
+        // by scanning the checkout or their home directory. The scope stays
+        // `.local` because that is a PRECEDENCE statement (CLI-supplied config
+        // wins), so everything that needs to know who authored the entry reads
+        // this field instead -- see `ServerConfig.from_cli_flag`:
+        //
+        //   - the startup-connect policy: "when you pass `--mcp-config` with
+        //     `-p`, Claude Code waits for still-pending servers before running
+        //     the first turn". A server merely configured on disk is not
+        //     waited for unless it says `alwaysLoad`.
+        //   - the `headersHelper` trust gate: judging it by `.local` judged an
+        //     operator-named file as if it had arrived by `git clone`, so the
+        //     documented session-start helper never ran for the very case the
+        //     docs introduce it with.
         for (result.servers) |*s| s.from_cli_flag = true;
         if (result.errors.len > 0) {
             mcp_config.renderValidationErrors(std_io.stderrWriter(), result.errors) catch {};
@@ -825,13 +857,62 @@ fn downgradeRequestedBypassMode(
 /// while the repository's `.mcp.json`, the user registries and the plugin
 /// servers contribute nothing. Round 1 answered it here and lost both.
 ///
-/// `--safe-mode` (hermetic: no MCP at all) and `--bare` keep their existing
-/// answers, untouched by that fix.
+/// bench-r13: `--bare` is NOT answered here either, for exactly the same
+/// reason. Its documented contract is a PAIR -- "skipping auto-discovery of
+/// ... MCP servers" and "MCP servers: only servers supplied on the command
+/// line connect, for example with `--mcp-config`" -- and turning the switch
+/// off delivers only the first half: the flag's own servers are installed into
+/// the merge BY the load it gates, so `--bare --mcp-config` connected nothing,
+/// and `scopedConfigActive()` stayed false so `rpcRequestForServer` dropped
+/// onto the unpoliced legacy registry. `--bare` therefore narrows the same
+/// sources inside the same load (`bare_mode.enabled()`, so the `ZCODE_SIMPLE`
+/// / `CLAUDE_CODE_SIMPLE` spelling is covered there too).
+///
+/// `--safe-mode` is the one that still belongs here: it is "no MCP at all for
+/// this run", not "only what the command line supplied", so there is nothing
+/// for the merge to install and no server to police.
 ///
 /// Named rather than inlined at the one call site so the gate is a thing a
 /// test can ask, instead of an expression a test can only re-type.
 fn mcpScopedConfigEnabled(cfg: *const config_mod.Config) bool {
-    return !cfg.safe_mode and !cfg.bare;
+    return !cfg.safe_mode;
+}
+
+/// Tell the user that a `maxEffortLevel` cap lowered the level `--effort`
+/// asked for. Reporting only: the cap itself is applied where the session's
+/// effort is resolved (`core/effort_level.zig`), so a run with no cap, or one
+/// whose flag is at or below it, writes nothing at all.
+///
+/// Where it is written is documented per run shape: a plain-text `--print`
+/// run gets it on stderr, because that is the only stream a `-p` user reads
+/// prose on; every other shape (interactive, `--output-format json` or
+/// `stream-json`, a background agent) gets it in the debug log instead, since
+/// a stderr line there would either interleave with the TUI or sit beside a
+/// machine-readable stdout that a caller is parsing.
+fn reportEffortCap(
+    cfg: *const config_mod.Config,
+    requested_raw: []const u8,
+    opts: *const cli.CliOptions,
+) void {
+    const effort_level = @import("core/effort_level.zig");
+    const cap = effort_level.parseCap(cfg.max_effort_level) orelse return;
+    const requested = @import("core/types.zig").ReasoningEffort.fromString(requested_raw) orelse return;
+    const applied = effort_level.applyCap(requested, cap);
+    if (applied == requested) return;
+
+    const plain_text_print = (opts.print or opts.headless) and
+        (opts.output_format == null or std.ascii.eqlIgnoreCase(opts.output_format.?, "text"));
+    if (plain_text_print) {
+        std_io.stderrWriter().print(
+            "warning: --effort {s} is above the maxEffortLevel cap {s}; running at {s}.\n",
+            .{ requested.toString(), cap.toString(), applied.toString() },
+        ) catch {};
+        return;
+    }
+    std.log.warn(
+        "--effort {s} is above the maxEffortLevel cap {s}; running at {s}",
+        .{ requested.toString(), cap.toString(), applied.toString() },
+    );
 }
 
 fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Config, opts: *const cli.CliOptions) !void {
@@ -875,11 +956,16 @@ fn applyCliFlagCarrierFields(allocator: std.mem.Allocator, cfg: *config_mod.Conf
     // subagents, plugins and auto memory -- all of which read the module --
     // while CLAUDE.md was still discovered and injected, the skills listing was
     // still rendered and MCP scoped config was still enabled, because those
-    // three read this field. `enabled()` treats a defined-falsy value as "not
-    // bare", so `ZCODE_SIMPLE=0` still turns the mode back off for a child.
+    // three read this field. (bench-r13 moved the MCP half onto the module as
+    // well -- `Client.loadScopedConfig` -- so only the first two still read
+    // this field, and the OR is what keeps them honest.) `enabled()` treats a
+    // defined-falsy value as "not bare", so `ZCODE_SIMPLE=0` still turns the
+    // mode back off for a child.
     cfg.bare = cfg.bare or opts.bare or @import("core/bare_mode.zig").enabled();
     cfg.brief = cfg.brief or opts.brief;
     cfg.restricted = cfg.restricted or opts.restricted;
+    cfg.exclude_dynamic_system_prompt_sections =
+        cfg.exclude_dynamic_system_prompt_sections or opts.exclude_dynamic_system_prompt_sections;
 }
 
 /// Make the settings `env` block visible to zcode's OWN process, not just to
@@ -991,17 +1077,23 @@ fn appliesLateSafely(name: []const u8) bool {
     return true;
 }
 
-/// cli-flags-23: apply `--autocompact <auto|N[k]>` as a process-wide
-/// override via `core/env.zig`'s in-process override map, so
-/// `autocompact_threshold.zig`'s existing `*FromEnv` readers pick it up
-/// with zero changes to that module. "auto" clears any override (an
-/// explicit override map entry set to "" is treated as absent by
-/// `parseUsizeEnv`'s empty-after-trim check). Rejects a value outside
-/// Claude's documented 100k-1M range.
+/// cli-flags-23: apply `--autocompact <auto|N[k]>` as this run's window
+/// request, which `autocompact_threshold.sessionWindowOverride` folds into the
+/// documented precedence. "auto" withdraws the request. Rejects a value
+/// outside Claude's documented 100k-1M range.
+///
+/// bench-r16: the request used to be shipped by writing the flag's value into
+/// `core/env.zig`'s override map under `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+/// Because `env.getenv` reads that map before libc, the flag *became* the
+/// variable -- the exact inverse of the documented order, where "the variable
+/// takes precedence over the command, the flag, and the autoCompactWindow
+/// setting". The flag now carries its own key, one rung below the variable,
+/// and `auto` no longer silences a variable that is not this session's to
+/// reset.
 fn applyAutocompactOverride(raw: []const u8) !void {
-    const env_mod = @import("core/env.zig");
+    const act = @import("core/autocompact_threshold.zig");
     if (std.ascii.eqlIgnoreCase(raw, "auto")) {
-        try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, "");
+        act.setSessionWindowRequest(null);
         return;
     }
     var digits = raw;
@@ -1013,9 +1105,7 @@ fn applyAutocompactOverride(raw: []const u8) !void {
     const value = try std.fmt.parseInt(usize, digits, 10);
     const tokens = value * multiplier;
     if (tokens < 100_000 or tokens > 1_000_000) return error.OutOfRange;
-    var buf: [24]u8 = undefined;
-    const s = try std.fmt.bufPrint(&buf, "{d}", .{tokens});
-    try env_mod.setOverride(@import("core/autocompact_threshold.zig").ENV_AUTO_COMPACT_WINDOW, s);
+    act.setSessionWindowRequest(tokens);
 }
 
 /// The documented env var that ships plugin roots to a session without owning
@@ -1192,6 +1282,105 @@ fn maybeGateManagedDangerousSettings(
     managed_security.writeCachedFingerprint(allocator, cache_path, fp) catch {};
 }
 
+/// The documented env gate that turns a startup refusal into a machine-
+/// readable `result` line: "`CLAUDE_CODE_STARTUP_FAILURE_RESULTS` | Set to
+/// `1` to have a session started with `--output-format stream-json` write a
+/// result message naming why Claude Code refused to start ... for startup
+/// failures that otherwise end with stderr alone."
+const STARTUP_FAILURE_RESULTS_ENV = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS";
+
+/// Does this run want a startup refusal on stdout as well as on stderr?
+///
+/// Both halves of the documented sentence are required: the variable, and a
+/// `--output-format stream-json` run to write the line into. The `json`
+/// format is deliberately excluded -- that format's contract is one JSON
+/// object for the run, and a startup refusal there has no turn to attach to.
+fn startupFailureResultsEnabled(opts: *const cli.CliOptions) bool {
+    if (!@import("core/env.zig").isEnvTruthy(STARTUP_FAILURE_RESULTS_ENV)) return false;
+    const fmt = opts.output_format orelse return false;
+    const parsed = sdk_output.OutputFormat.parse(fmt) catch return false;
+    return parsed == .stream_json;
+}
+
+/// Refuse the run when a known startup failure has happened, printing the
+/// message on stderr and -- when the host asked for it -- the documented
+/// `error_during_execution` result line carrying `startup_failure_reason`.
+///
+/// Both outputs carry the SAME message, which is the point of the variable: a
+/// pipeline that previously had to scrape stderr text now reads `errors[0]`
+/// and branches on the reason code instead.
+fn exitOnStartupFailure(
+    allocator: std.mem.Allocator,
+    opts: *const cli.CliOptions,
+    reason: sdk_output.StartupFailureReason,
+    message: []const u8,
+) noreturn {
+    std_io.stderrWriter().print("{s}\n", .{message}) catch {};
+
+    if (startupFailureResultsEnabled(opts)) {
+        emit: {
+            const line_uuid = @import("core/uuid.zig").allocV4(allocator) catch break :emit;
+            defer allocator.free(line_uuid);
+            // No session was started, so there is no session id to report.
+            // An invented one would be worse than an empty string: a host
+            // keying its own state off it would create an entry for a
+            // session that never existed.
+            const line = sdk_output.serializeStartupFailureResult(
+                allocator,
+                reason,
+                message,
+                "",
+                line_uuid,
+            ) catch break :emit;
+            defer allocator.free(line);
+            // `std_io.stdoutWriter()` writes straight to the fd, so the line
+            // is on the wire before the exit below -- there is no buffer that
+            // a `std.process.exit` could discard.
+            std_io.stdoutWriter().writeAll(line) catch break :emit;
+        }
+    }
+
+    // The documented status for this family of refusals: "prints the failure
+    // to stderr and exits with code 1 rather than start the session".
+    std.process.exit(1);
+}
+
+/// Must this non-interactive run be refused because its prompt is nothing but
+/// whitespace?
+///
+/// Pure, so the rule can be tested without a process to exit: it is read by
+/// the one place in `dispatch` every headless entry passes through. See that
+/// call site for the documented behaviour it enforces, and for why
+/// `--input-format stream-json` is excluded.
+fn promptIsWhitespaceOnly(opts: *const cli.CliOptions) bool {
+    if (opts.command != .run and opts.command != .exec) return false;
+    if (opts.input_format) |f| {
+        if ((structured_io.InputFormat.parse(f) catch .text) == .stream_json) return false;
+    }
+    const prompt = opts.prompt orelse return false;
+    // Every whitespace character the docs name ("spaces, tabs, or newlines")
+    // plus the two remaining ASCII blanks, so a prompt built from a stray
+    // vertical tab is refused on the same terms rather than sent.
+    return std.mem.trim(u8, prompt, " \t\r\n\x0b\x0c").len == 0;
+}
+
+/// Run the documented temp-directory safety check, and refuse the session
+/// when it fails. A no-op on Windows and whenever the directory is fine,
+/// which is every ordinary run.
+fn refuseOnUnusableTempDir(allocator: std.mem.Allocator, opts: *const cli.CliOptions) void {
+    const temp_dir = @import("core/temp_dir.zig");
+    // The only error `ensureUsable` can return is an allocation failure while
+    // building the path, and a process that cannot allocate has worse
+    // problems than its temp directory. Letting the ordinary startup path
+    // report that is honest; claiming the temp directory is at fault would
+    // not be. Every real verdict about the directory comes back as a
+    // `Refusal`, not as an error.
+    var refusal = (temp_dir.ensureUsable(allocator) catch return) orelse return;
+    defer refusal.deinit(allocator);
+
+    exitOnStartupFailure(allocator, opts, .temp_dir_unusable, refusal.message);
+}
+
 pub fn main(init: std.process.Init) !void {
     // Make io + gpa available to the core shims (clock, rng, std_io)
     // and to any module-level helper that doesn't yet thread io
@@ -1235,6 +1424,14 @@ pub fn main(init: std.process.Init) !void {
     // Same pattern for the credential-helper TTL cache: it holds the last
     // credential the helper minted for the life of the process.
     defer @import("core/credential_helper.zig").deinitGlobals();
+    // Same pattern for the sandbox settings family: `install` keeps the
+    // parsed policy's arena for the life of the process because `current()`
+    // hands out slices borrowed from it, so it can only be released here,
+    // after every consumer is done. This is the leak that showed up as the
+    // one `error SafeAllocator: leaked` line in the parity benchmark, on the
+    // `sandbox.credentials` scenarios -- the arena allocates only when the
+    // family actually has entries.
+    defer @import("core/sandbox_settings.zig").deinitGlobals();
     const allocator = init.gpa;
 
     // Convert init.minimal.args.vector ([*:0]const u8 sentinel ptrs)
@@ -1508,15 +1705,81 @@ pub fn main(init: std.process.Init) !void {
                 break :blk ".";
             }
         };
-        const wt_path = worktree_launch.resolveWorktreePath(allocator, base_cwd, opts.worktree_name) catch |err| {
-            try std_io.stderrWriter().print(
-                "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository.\n",
-                .{ base_cwd, @errorName(err) },
-            );
-            std.process.exit(2);
+        // bench-r19: "${CLAUDE_PROJECT_DIR} stays put: it still points at the
+        // project root where the session started" -- and for a `--worktree`
+        // launch the session's own cwd is about to BECOME the worktree, whose
+        // `git rev-parse --show-toplevel` is itself. Pin the launch directory
+        // before that happens, so every hook's `$CLAUDE_PROJECT_DIR` keeps
+        // naming the main checkout. Pinned here rather than after the block
+        // because `pinStartDir` keeps the FIRST value it is given.
+        @import("core/project_dir.zig").pinStartDir(base_cwd);
+
+        // `createWorktree` fires the documented `WorktreeCreate` hook first
+        // and only falls back to `git worktree add` when no hook is
+        // configured -- "Configuring a WorktreeCreate hook replaces that
+        // default git behavior". Every way the hook can fail to hand back a
+        // usable, separate checkout exits here instead of carrying on: "If
+        // the hook fails or produces no path, worktree creation fails with an
+        // error", and carrying on would mean running the session in the MAIN
+        // checkout while believing it isolated.
+        const wt = worktree_launch.createWorktree(allocator, base_cwd, opts.worktree_name) catch |err| {
+            const stderr = std_io.stderrWriter();
+            switch (err) {
+                error.HookFailed => try stderr.print(
+                    "error: --worktree: the WorktreeCreate hook failed, so no worktree was created.\n  - A WorktreeCreate hook replaces the default git worktree logic; any non-zero exit fails creation.\n",
+                    .{},
+                ),
+                error.HookPrintedNoPath => try stderr.print(
+                    "error: --worktree: the WorktreeCreate hook printed no worktree path.\n  - The hook must echo the created directory as the last non-empty line of stdout; send everything else to stderr.\n",
+                    .{},
+                ),
+                error.HookPathNotADirectory => try stderr.print(
+                    "error: --worktree: the path the WorktreeCreate hook returned is not a directory this session can enter.\n",
+                    .{},
+                ),
+                error.HookPathRefused => try stderr.print(
+                    "error: --worktree: refusing to use the path the WorktreeCreate hook returned as an isolation worktree.\n  - git resolves its working tree to the main checkout, so commands there would act on {s}.\n  - Have the hook create its directories outside any git repository.\n",
+                    .{base_cwd},
+                ),
+                // The parser rejects this spelling already; this is the floor
+                // for any other caller of `createWorktree`.
+                error.InvalidWorktreeName => try stderr.print(
+                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    .{},
+                ),
+                else => try stderr.print(
+                    "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository, or a WorktreeCreate hook.\n",
+                    .{ base_cwd, @errorName(err) },
+                ),
+            }
+            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or err == error.InvalidWorktreeName) 2 else 1);
         };
+        // `main_checkout` is consumed by `worktree_isolation.install` (which
+        // copies into its own fixed storage) and never needed again.
+        defer allocator.free(wt.main_checkout);
+        const wt_path = wt.path;
         opts.cwd = wt_path;
         worktree_owned_cwd = wt_path;
+
+        // bench-r18: remember WHAT we are in and WHO made it, because
+        // `ExitWorktree` carries neither. Its documented input is
+        // `{action, discard_changes?}` -- no path -- and a hook-created
+        // worktree is released through the `WorktreeRemove` hook with "the
+        // path returned by WorktreeCreate" rather than through git, which
+        // never registered it. Installed before the `--tmux` branch below
+        // because `opts.cwd` is the worktree on both arms.
+        @import("core/session_worktree.zig").install(
+            wt_path,
+            if (wt.from_hook) .hook else .git,
+        );
+
+        // "A session becomes isolated when you start it with `--worktree` but
+        // not `--tmux`" -- with --tmux the worktree is just where the new
+        // tmux session is rooted, so the isolation checks do not arm.
+        if (opts.tmux_mode == null) {
+            @import("core/worktree_isolation.zig").install(wt.main_checkout);
+        }
+
         if (opts.tmux_mode) |mode| {
             const session_name = std.fs.path.basename(wt_path);
             worktree_launch.spawnTmux(allocator, wt_path, session_name);
@@ -1536,6 +1799,13 @@ pub fn main(init: std.process.Init) !void {
     // `worktree_owned_cwd`'s declaration.
     defer if (worktree_owned_cwd) |p| allocator.free(p);
 
+    // bench-r19: the session has started, and this is the directory it
+    // started in -- the value `$CLAUDE_PROJECT_DIR` is resolved from for the
+    // rest of the process, so that `EnterWorktree` moving the session later
+    // cannot move it. A no-op when the `--worktree` block above already
+    // pinned the pre-worktree launch directory.
+    @import("core/project_dir.zig").pinStartDir(cwd);
+
     // Idempotent startup pass that renames/relocates deprecated config keys
     // before the config is parsed, so migrated keys are picked up by load().
     // Never fails startup: each migration logs-and-skips on error.
@@ -1548,6 +1818,40 @@ pub fn main(init: std.process.Init) !void {
     // settings read, is what makes the flag reach any of them. Must precede
     // `config_mod.load`, which is the first such read.
     @import("core/settings_sources.zig").installFlagSource(opts.settings_path);
+
+    // ...and refuse the run when that value cannot be honoured, BEFORE
+    // `config_mod.load` below performs the first read of it.
+    //
+    // An unusable `--settings` must never degrade to `{}`. `/dev/zero` was
+    // the live case: a character device stats as size 0, so the bounded read
+    // came back empty, the whitespace-only branch substituted an empty
+    // object, and the session started permissively and exited 0 -- with the
+    // operator's level-2 settings silently absent. The errors page documents
+    // the refusal ("a device, FIFO, or socket reports `Error: Cannot use
+    // settings file (Not a regular file (device, FIFO, or socket))` followed
+    // by the path") and exit code 1. `ensureFlagSourceReadable` prints the
+    // path and the reason; the only thing left here is the status.
+    @import("core/settings_sources.zig").ensureFlagSourceReadable(allocator, opts.settings_path) catch {
+        std.process.exit(1);
+    };
+
+    // The documented temp-directory safety check. `core/temp_dir.zig` owns
+    // both the `CLAUDE_CODE_TMPDIR`-aware root and the checks; this site owns
+    // what a refusal looks like from outside the process: the message on
+    // stderr, the `startup_failure_reason` result line when a stream-json
+    // host asked for one, and exit 1.
+    //
+    // It runs here, among the other startup gates and before any model
+    // request, because the whole value of a startup refusal is that nothing
+    // was billed and nothing was written: "prints the failure to stderr and
+    // exits with code 1 rather than start the session".
+    //
+    // That placement also puts it after the `version` / `help` / `list_env`
+    // early returns above, which is the right side of them: those three print
+    // and exit without starting a session or writing a temp file, so a broken
+    // temp directory is not their problem and `zcode version` must keep
+    // answering while the operator is diagnosing one.
+    refuseOnUnusableTempDir(allocator, &opts);
 
     // `--setting-sources user,project,local` gated zcode's own TOML layers
     // only, so a scope the operator left out still contributed its
@@ -1602,6 +1906,28 @@ pub fn main(init: std.process.Init) !void {
         ));
     }
 
+    // The `--add-dir` roots, as discovery roots for the configuration types
+    // the permissions page says a flag-added directory contributes. Consumed
+    // today by `core/skills.zig` (`.claude/skills`) and `core/agents.zig`
+    // (`.claude/agents`); the table's third row, `.claude/commands`, is still
+    // unread -- `core/commands.zig` has no consumer of this list yet, so an
+    // added directory's command files do not load.
+    //
+    // Separate from the sandbox's `additional_directories` list on purpose --
+    // see `core/discovery_roots.zig` for why `permissions.additionalDirectories`
+    // may not come this way.
+    //
+    // Installed from `opts.add_dir`, the flag carrier, rather than from
+    // `cfg.additional_directories`, which `config_mod.load` below also unions
+    // the settings array into.
+    //
+    // Deliberately AFTER `installEnabledSources`: `configRoots` consults the
+    // `project` source gate, and a `--setting-sources user` run must see the
+    // selection already installed.
+    if (opts.add_dir) |raw| {
+        @import("core/discovery_roots.zig").installFromCsv(raw);
+    }
+
     // Workspace trust needs to know which kind of run this is before anything
     // reads a repo-supplied settings file, because the documented trust table
     // is per run kind: a `-p`/SDK session "runs the hooks in a project's
@@ -1617,6 +1943,24 @@ pub fn main(init: std.process.Init) !void {
     @import("core/workspace_trust.zig").installRunKind(
         if (opts.print or opts.headless) .print else .gated,
     );
+
+    // The documented `sandbox.*` settings.json family, read once for the
+    // process.
+    //
+    // Deliberately AFTER `installFlagSource` and `installEnabledSources`
+    // above: both decide which scopes it may read, and `--setting-sources`
+    // excluding a scope is documented to drop that scope's
+    // `sandbox.filesystem` entries from the sandbox configuration, which only
+    // happens if the selection is already installed when the family is loaded.
+    //
+    // And AFTER `installRunKind`, for the reason that call's own comment
+    // gives: the GRANTING half of this family (`excludedCommands`,
+    // `filesystem.allowRead`/`allowWrite`, `filesystem.disabled`,
+    // `autoAllowBashIfSandboxed`) is
+    // gated on `workspace_trust.verdict` for the two repo-supplied scopes, and
+    // the verdict depends on the run kind. Loading first would have read
+    // `<cwd>/.claude/settings.json` with the run kind still `.unknown`.
+    @import("core/sandbox_settings.zig").install(cwd);
 
     var loaded_cfg = config_mod.load(allocator, cwd, &opts) catch |err| {
         // FileTooBig / StreamTooLong (0.16's readFileAlloc(.limited(N))
@@ -1675,6 +2019,41 @@ pub fn main(init: std.process.Init) !void {
     // load so every later reader (provider routing, custom headers, the
     // credential helper, feature switches) sees the merged value.
     applySettingsEnvToProcess(&loaded_cfg.config);
+    // `DISABLE_AUTO_COMPACT` is documented as an override OF the
+    // `autoCompactEnabled` setting -- "Set to 1 to disable automatic
+    // compaction ... Overrides the autoCompactEnabled setting" -- so it has to
+    // beat a settings file that turns the key explicitly on, not merely agree
+    // with one that turns it off. Folded back into the Config once, here,
+    // rather than re-checked by each of the half-dozen readers of that field
+    // (the per-turn compaction path, the reported-usage trigger, the REPL's
+    // "Context low" footer, /context, the /config bridge): one decision means
+    // none of them can disagree. Deliberately AFTER
+    // `applySettingsEnvToProcess`, so a settings `env` block that sets the
+    // variable counts the same as one inherited from the shell.
+    loaded_cfg.config.auto_compact_enabled = @import("core/autocompact_threshold.zig")
+        .sessionAutoCompactEnabled(loaded_cfg.config.auto_compact_enabled);
+    // settings.json `alwaysThinkingEnabled` is a parameter of the Messages
+    // body, so it is handed to `core/wire_limits.zig` alongside the three
+    // environment knobs that decide the same parameter rather than being read
+    // from `Config` at one request site. Installed here, right after the load,
+    // because every request the run emits -- main-loop turns, subagent turns,
+    // the compaction summary -- must honour "off for every session", and those
+    // bodies are built from `ModelRequest` literals in a dozen places.
+    @import("core/wire_limits.zig").installAlwaysThinkingSetting(loaded_cfg.config.always_thinking_enabled);
+    // An admin lock on the `sandbox` key has to reach `excludedCommands` too:
+    // that key is the one other route a settings file has out of the OS
+    // sandbox, and `resolveBashSandboxProfile` / `sandboxDisableGate` already
+    // refuse `dangerouslyDisableSandbox` under the same lock. Installed here
+    // rather than inside `sandbox_settings.install` because the lock comes
+    // from the TOML config, which is only loaded now.
+    @import("core/sandbox_settings.zig").installManagedLock(loaded_cfg.config.isManagedLocked("sandbox"));
+    // The second half of "did anybody ask for the OS shell sandbox". The
+    // documented switch is `sandbox.enabled`, which arrived with
+    // `sandbox_settings.install` above; zcode's own `sandbox` PROFILE is the
+    // other asker, and whether the operator named it lives in the TOML config,
+    // which is only loaded now -- the same seam, and the same reason, as the
+    // managed lock on the line above.
+    @import("core/sandbox_settings.zig").installNativeProfileExplicit(loaded_cfg.config.sandbox_explicit);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,
@@ -1687,7 +2066,7 @@ pub fn main(init: std.process.Init) !void {
                 .{loaded_cfg.config.sandbox},
             ),
             error.InvalidApprovalMode => try stderr.print(
-                "error: invalid --approval-mode/--permission-mode '{s}'. Expected one of: tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk.\n",
+                "error: invalid --approval-mode/--permission-mode '{s}'. Expected one of: default, tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk, auto.\n",
                 .{loaded_cfg.config.approval_mode},
             ),
             error.InvalidProvider => try stderr.print(
@@ -1771,8 +2150,36 @@ pub fn main(init: std.process.Init) !void {
     // fallback_model/effort_level/autocompact_threshold -- without touching
     // config.toml).
     if (opts.effort) |lvl| {
-        // Already validated/normalized ("xhigh"->"max") at parse time.
+        // Already validated and canonicalised at parse time, as the level the
+        // user actually named -- nothing is collapsed on the way in.
         try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.reasoning_effort, lvl);
+        // A `maxEffortLevel` cap outranks the flag, which the session runtime
+        // applies for us (`effort_level.resolveStartupCapped`). All that is
+        // left here is telling the user, because the flag is the one source
+        // that was typed on this command line: "If you start a plain-text
+        // `--print` run with `--effort` above the cap, a warning on stderr
+        // names the requested and applied levels. In interactive sessions,
+        // with `json` or `stream-json` output, or in background agents, that
+        // warning goes to the debug log instead."
+        reportEffortCap(&loaded_cfg.config, lvl, &opts);
+    }
+    // bench `agent-setting-runs-the-named-agent-as-the-main-session`: the
+    // settings.json `agent` key -- "run the main thread as a named subagent,
+    // so Claude Code applies that subagent's system prompt, tool
+    // restrictions, and model to your session".
+    //
+    // Defaulting the FLAG from the key, rather than giving the key a reader of
+    // its own, is what makes "`--agent` takes precedence over this key for one
+    // session" true by construction: `opts.agent` is already threaded to every
+    // entry point (`runInteractive`, `runOneShot`, the resume paths, the MCP
+    // server), and the consumer -- `AgentRuntime.activateMainSessionAgent` --
+    // already exists. A second route to the same decision is how the flag and
+    // the key end up disagreeing on one of the nine call sites.
+    //
+    // Only when the flag said nothing: a flag value of `""` is not reachable
+    // (the parser rejects an empty `--agent`), so "unset" is unambiguous here.
+    if (opts.agent == null and loaded_cfg.config.session_agent.len > 0) {
+        opts.agent = loaded_cfg.config.session_agent;
     }
     if (opts.autocompact) |raw| {
         applyAutocompactOverride(raw) catch {
@@ -1787,7 +2194,11 @@ pub fn main(init: std.process.Init) !void {
         // cli-flags-05: reuse the "spawner sets env, reader reads it"
         // pattern -- core/agents.zig's list()/findByName() pick this up
         // via ENV_CLI_AGENTS_JSON with no signature changes at any call
-        // site. Already validated as well-formed JSON at parse time.
+        // site. Already validated as well-formed JSON at parse time, and
+        // already JSON TEXT whichever form the flag took -- `args.zig`
+        // reads the documented `--print`-only file form to its contents
+        // before this point, so nothing downstream has to know a path was
+        // ever involved.
         try @import("core/env.zig").setOverride(@import("core/agents.zig").ENV_CLI_AGENTS_JSON, raw);
     }
     try applyPluginDirSources(allocator, &opts);
@@ -1803,25 +2214,30 @@ pub fn main(init: std.process.Init) !void {
             try std_io.stderrWriter().writeAll("error: --fallback-model only works with --print.\n");
             std.process.exit(2);
         }
-        // Claude accepts a comma-separated chain and retries each in order;
-        // zcode's fallback_model field is a single model name today, so the
-        // first entry drives the existing single-hop fallback (documented
-        // narrowing -- a full chain is a follow-on for whichever package
-        // extends agent_runtime.zig's retry loop).
-        var it = std.mem.splitScalar(u8, raw, ',');
-        if (it.next()) |first| {
-            const trimmed = std.mem.trim(u8, first, " \t");
-            if (trimmed.len > 0) {
-                // "Each entry accepts a model name or alias", so `haiku` has
-                // to become a model id. config_parse.resolveModelAliases does
-                // this for the `fallbackModel` setting, but it ran during
-                // load() -- before this flag was applied -- so a bare alias on
-                // the flag would reach the wire as the model id `haiku`, which
-                // no provider serves. Resolve it here, at the flag's own seam.
-                const resolved = try @import("core/model_alias.zig").resolve(allocator, trimmed);
-                defer resolved.deinit(allocator);
-                try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved.model);
-            }
+        // "Set a chain for one session with the --fallback-model flag, which
+        // accepts a comma-separated list" -- the WHOLE list, which
+        // `cfg.fallback_model` carries comma-separated and
+        // `core/fallback_model.zig` walks one entry per overload burst.
+        //
+        // "Each entry accepts a model name or alias", so `haiku` has to become
+        // a model id. config_parse.resolveModelAliases does this for the
+        // `fallbackModel` setting, but it ran during load() -- before this flag
+        // was applied -- so a bare alias on the flag would reach the wire as
+        // the model id `haiku`, which no provider serves. Resolve the chain
+        // here, at the flag's own seam.
+        //
+        // The route comes from the config this flag is about to land in, so a
+        // `default_provider = "openrouter"` session does not get a chain entry
+        // silently rewritten by the Anthropic-API-only retired-Opus remap.
+        const model_alias_mod = @import("core/model_alias.zig");
+        const resolved_chain = try model_alias_mod.resolveChain(
+            allocator,
+            raw,
+            model_alias_mod.Route.forProvider(loaded_cfg.config.default_provider),
+        );
+        defer allocator.free(resolved_chain);
+        if (resolved_chain.len > 0) {
+            try loaded_cfg.config.setOwnedString(allocator, &loaded_cfg.config.fallback_model, resolved_chain);
         }
     }
     if (opts.await_initialize and !(opts.input_format != null and std.mem.eql(u8, opts.input_format.?, "stream-json"))) {
@@ -1965,6 +2381,29 @@ pub fn main(init: std.process.Init) !void {
         loaded_cfg.config.model_overrides.items,
     );
 
+    // `${CLAUDE_EFFORT}` in a skill body or an `allowed-tools` rule -- "The
+    // current effort level: `low`, `medium`, `high`, `xhigh`, or `max`. Use
+    // this to adapt skill instructions to the active effort setting."
+    //
+    // Installed here for the same reason the two blocks above are: skill
+    // rendering is reached from the `/name` expander, the `/skill` built-in and
+    // the `Skill` tool, and none of those has a `Config` in scope. The level
+    // comes out of the SAME functions the session runtime resolves its own
+    // level with -- `resolveStartupCapped`, so the `maxEffortLevel` cap binds
+    // it, then `resolveVarLevel` for the `auto` case -- rather than a second
+    // reading of the same settings. `/effort <level>` refreshes it mid-session
+    // (`repl_commands.handleEffortSet`).
+    {
+        const effort_level_mod = @import("core/effort_level.zig");
+        effort_level_mod.installSessionVarLevel(effort_level_mod.resolveVarLevel(
+            effort_level_mod.resolveStartupCapped(
+                loaded_cfg.config.reasoning_effort,
+                loaded_cfg.config.max_effort_level,
+            ),
+            loaded_cfg.config.default_model,
+        ));
+    }
+
     if (loaded_cfg.config.control_plane_policy_sync) {
         _ = try control_plane.syncPolicyBundle(
             allocator,
@@ -2050,6 +2489,17 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     defer store.deinit();
+
+    // bench-r19 FIX-UP: tell the store the run was asked to leave nothing on
+    // disk. The four `removeSessionArtifacts` call sites delete what the store
+    // CREATED after the fact, which cannot work for a transcript the caller
+    // named with `--resume <path>`: that file is the user's, so it is neither
+    // deleted nor rewritten. `Store.appendTurn` is what honours the flag for
+    // such a session, by not writing to it at all -- which it can only do if
+    // it knows. Read from `cfg` rather than `opts` because
+    // `CLAUDE_CODE_SKIP_PROMPT_HISTORY` (applied above, "does the same in any
+    // mode") lands in both and this is a Config reader.
+    store.persistence_disabled = loaded_cfg.config.no_session_persistence;
 
     // Tell the store which project this run belongs to, ONCE, for every
     // command -- `store.active_cwd` is what selects
@@ -2164,6 +2614,52 @@ pub fn main(init: std.process.Init) !void {
         mcp.setCliMcpConfig(cli_servers, opts.strict_mcp_config);
     }
 
+    // An agent file's inline `mcpServers` block, when that agent IS the main
+    // session (`--agent <name>`): "inline server definitions connect at
+    // startup alongside servers from .mcp.json and settings files."
+    //
+    // Resolved HERE, ahead of `enableScopedConfig`, and not at activation
+    // time. The merged scoped set is built once, on first use, and the agent is
+    // not activated until a session object exists -- which is after the
+    // registry is built, after the servers have connected, and after the first
+    // request's tool schema was assembled. A spec read at activation time
+    // therefore arrives too late to connect anything or to advertise a tool.
+    //
+    // Best-effort: an unresolvable name is left for `activateMainSessionAgent`
+    // to report (it exits 2 with the "run `zcode agents list`" remedy), so a
+    // typo is not reported twice from two different places.
+    if (opts.agent) |agent_name| {
+        if (@import("core/agents.zig").findByName(allocator, cwd, agent_name)) |found| {
+            if (found) |resolved| {
+                var spec = resolved;
+                defer spec.deinit(allocator);
+                // bench-r16: an agent that carries its own prompt is the
+                // second documented way the session's system prompt stops
+                // being zcode's, and a `-p` run that way "starts without the
+                // git status snapshot". Recorded on the Config here, where the
+                // spec is already in hand, because the agent is not activated
+                // until a session object exists -- which is after the first
+                // request's context blocks have been assembled. See
+                // `Config.session_agent_own_system_prompt`.
+                if (std.mem.trim(u8, spec.system_prompt, " \t\r\n").len > 0) {
+                    loaded_cfg.config.session_agent_own_system_prompt = true;
+                }
+                if (spec.mcp_servers.len > 0) {
+                    const servers = spec.mcp_servers;
+                    spec.mcp_servers = &.{};
+                    // The merge bucket is decided from the agent file's SCOPE,
+                    // by `mcp_client.agentMcpOrigin` -- a workspace file's
+                    // servers wait on workspace trust, a plugin file's are
+                    // namespaced and demoted to the plugin bucket, and only
+                    // the developer's own reach `local`. Not re-derived here:
+                    // the one place that enumerates the scopes is the one
+                    // place a new scope has to be thought about.
+                    mcp.setAgentMcpConfigForScope(servers, spec.scope, spec.plugin_name);
+                }
+            }
+        } else |_| {}
+    }
+
     // Enable structured scoped-config loading so servers declared in a project
     // `.mcp.json` (with command/args/env or url/headers/headersHelper) actually
     // drive live connections, merged with the legacy `mcp add` registry. Unit
@@ -2205,16 +2701,16 @@ pub fn main(init: std.process.Init) !void {
 
     // `--bare` skips MCP-server auto-discovery: per the public docs, "only
     // servers supplied on the command line connect, for example with
-    // --mcp-config". `enableScopedConfig` is the switch that lets the client
-    // read the scoped registries (project `.mcp.json`, the user/workspace
-    // settings scopes), so leaving it off delivers the "no auto-discovery"
-    // half. It does NOT deliver the "for example with --mcp-config" half: the
-    // CLI-supplied servers are installed into the merge BY the load this
-    // switch gates (`loadScopedConfig`), so under `--bare` they are dropped
-    // too. Left as-is here rather than widened as a side effect of the
-    // `--restricted` fix below -- `--bare`'s documented shape is
-    // `--strict-mcp-config`'s (CLI servers only, nothing else), which is a
-    // behaviour change with its own calibration to do.
+    // --mcp-config". bench-r13 moved that answer OFF this switch and into the
+    // load's source list, because the switch could only ever deliver the
+    // first half of that sentence: `enableScopedConfig` gates the merge, and
+    // the merge is what installs the CLI-supplied servers, applies the
+    // enterprise allow/deny policy, and makes `scopedConfigActive()` true so
+    // `rpcRequestForServer` fails closed. With the switch off, `--bare
+    // --mcp-config` connected nothing and fell through to the unpoliced legacy
+    // registry -- the regression the `--restricted` round already paid for
+    // once. `Client.loadScopedConfig` now silences the discovered sources for
+    // `--bare` the same way it does for `--restricted`.
     //
     // `--restricted` needs the same project `.mcp.json` kept out -- it is a
     // committed file naming a `command` and `args` that get SPAWNED, with the
@@ -2403,6 +2899,38 @@ fn dispatch(
     const merged_prompt = try cli.mergePipedStdinIntoPrompt(allocator, opts);
     defer if (merged_prompt) |p| allocator.free(p);
 
+    // A whitespace-only prompt is refused instead of being sent.
+    //
+    // Documented (errors, "Input contained only whitespace"): "In
+    // non-interactive mode, Claude Code refuses a prompt made up entirely of
+    // spaces, tabs, or newlines instead of sending it, because the API
+    // rejects messages with no visible text", and for a prompt argument
+    // "`claude` exits with `Error: Input contained only whitespace. Provide a
+    // prompt with text through stdin or as a prompt argument when using
+    // --print`". The version note says what it replaces: "Before v2.1.229,
+    // Claude Code sent the whitespace-only message to the API, which rejected
+    // the request with a 400 error."
+    //
+    // So the ABSENT REQUEST is as much the contract as the exit status: a
+    // script whose prompt variable came out empty must not be billed for a
+    // 400, and must not be billed for one on a side channel either -- which
+    // is why this sits here, in the one place every headless entry passes
+    // through, rather than inside `runHeadlessDispatch` or `runOneShot`. It
+    // is also deliberately AFTER `mergePipedStdinIntoPrompt`: piped stdin can
+    // be the whole prompt, so the text this checks has to be the final one.
+    //
+    // `--input-format stream-json` is excluded because its blank-message
+    // behaviour is a different documented one: there, "Claude Code ends the
+    // turn without calling the model and the session stays usable", which
+    // belongs to the message loop and not to startup.
+    if (promptIsWhitespaceOnly(opts)) {
+        try std_io.stderrWriter().writeAll(
+            "Error: Input contained only whitespace. " ++
+                "Provide a prompt with text through stdin or as a prompt argument when using --print\n",
+        );
+        std.process.exit(1);
+    }
+
     switch (opts.command) {
         .version => {
             try stdout.print("zcode {s}\n", .{build_options.app_version});
@@ -2421,9 +2949,8 @@ fn dispatch(
                 );
                 std.process.exit(2);
             };
-            const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, run_prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-            defer allocator.free(one_shot.body);
-            defer allocator.free(one_shot.session_id);
+            var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, run_prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+            defer one_shot.deinit(allocator);
             // headless-sdk-02: `--no-session-persistence` used to be a silent
             // no-op here -- this LEGACY plain-text `--print` path (no
             // --output-format json|stream-json) never routed through
@@ -2431,6 +2958,12 @@ fn dispatch(
             // file (and its `.origin` sidecar) was always left behind despite
             // the flag. Clean up the same way the SDK-transport path does.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
+            // "When background work starts another turn, the run prints each
+            // turn's result with the default `text` output" (headless,
+            // "Background tasks at exit"). `prior_bodies` is empty unless that
+            // happened, so an ordinary run renders exactly one answer.
+            for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
+
             // Clean tool-call envelopes out of the one-shot body so
             // `zcode run "..."` matches the REPL's rendering discipline
             // (pass 12). Leaves ordinary prose intact; returns empty
@@ -2464,9 +2997,8 @@ fn dispatch(
                 );
                 std.process.exit(2);
             };
-            const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-            defer allocator.free(one_shot.body);
-            defer allocator.free(one_shot.session_id);
+            var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+            defer one_shot.deinit(allocator);
             // headless-sdk-02: see the identical comment in the .run branch above.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
             try stdout.writeAll(one_shot.body);
@@ -2579,7 +3111,12 @@ fn dispatch(
             else => return err,
         },
         .commands_run => session_mgmt.cmdCommandsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
-            error.CommandNotFound => std.process.exit(1),
+            // Both of these have already printed the line the user needs
+            // (`session_cmds` owns the wording); the status is all that is
+            // left to carry out. Letting `InjectedCommandFailed` return
+            // instead would reach `main`'s own error path, which prints the
+            // error NAME and a stack trace over the documented abort.
+            error.CommandNotFound, error.InjectedCommandFailed => std.process.exit(1),
             else => return err,
         },
         .commands_marketplace => try session_mgmt.cmdCommandsMarketplace(allocator, cwd, opts.subject, stdout),
@@ -2594,7 +3131,12 @@ fn dispatch(
         },
         .skills_list => try session_mgmt.cmdSkillsList(allocator, cwd, stdout),
         .skills_show => try session_mgmt.cmdSkillsShow(allocator, cwd, opts.subject, stdout),
-        .skills_run => try session_mgmt.cmdSkillsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent),
+        .skills_run => session_mgmt.cmdSkillsRun(allocator, cwd, cfg, policy, audit, store, mcp, browser, opts.subject, opts.prompt, stdout, auto_approve_high, opts.strict, yolo_mode, opts.agent) catch |err| switch (err) {
+            // Same as `commands_run` above: the documented abort line is
+            // already on stderr, so this only carries the status out.
+            error.InjectedCommandFailed => std.process.exit(1),
+            else => return err,
+        },
         .trust_status => session_mgmt.cmdTrustStatus(allocator, cwd, opts.subject, stdout) catch |err| switch (err) {
             error.InvalidTrustStore => std.process.exit(1),
             else => return err,
@@ -2831,10 +3373,11 @@ fn dispatch(
                     );
                     std.process.exit(2);
                 };
-                const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-                defer allocator.free(one_shot.body);
-                defer allocator.free(one_shot.session_id);
+                var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+                defer one_shot.deinit(allocator);
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
+                // See the `.run` branch: each turn's result with text output.
+                for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
@@ -3048,6 +3591,9 @@ fn dispatch(
             // Blocked by enterprise allow/deny MCP policy (mcp-05): the stderr
             // diagnostic is emitted inside cmdMcpAdd; exit 1.
             error.McpServerBlockedByPolicy => std.process.exit(1),
+            // A name reserved for a built-in server: the stderr diagnostic is
+            // emitted inside cmdMcpAdd; exit 1.
+            error.McpReservedServerName => std.process.exit(1),
             else => return err,
         },
         .mcp_remove => session_mgmt.cmdMcpRemove(mcp, opts.subject, stdout) catch |err| switch (err) {
@@ -3328,11 +3874,16 @@ fn runResumeOrContinuePrint(
         std.process.exit(2);
     };
 
-    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices);
+    var prior_texts: [][]u8 = &.{};
+    defer session_mgmt.freeHeadlessPriorTexts(allocator, &prior_texts);
+    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices, &prior_texts);
     defer session_mgmt.freeHeadlessResult(allocator, &result);
 
     if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, result.session_id);
 
+    // See the `.run` branch: with text output every turn's result is printed,
+    // and `prior_texts` is empty unless background work started another turn.
+    for (prior_texts) |prior| try renderOneShotText(allocator, stdout, prior);
     try renderOneShotText(allocator, stdout, result.result_text);
     // cli-headless-01: the resumed turn's exit code follows its outcome,
     // exactly as a fresh `--print` run's does.
@@ -3661,6 +4212,7 @@ comptime {
     _ = @import("core/command_semantics.zig");
     _ = @import("core/example_commands.zig");
     _ = @import("core/frontmatter.zig");
+    _ = @import("core/frontmatter_nested.zig");
     _ = @import("core/unicode_sanitize.zig");
     _ = @import("core/which.zig");
     _ = @import("cli/completion.zig");
@@ -3670,6 +4222,7 @@ comptime {
     _ = @import("tools/git.zig");
     _ = @import("tools/http.zig");
     _ = @import("tools/shell.zig");
+    _ = @import("tools/background_lifetime_test.zig");
     _ = @import("tools/extended.zig");
     _ = @import("tools/fuzz_tests.zig");
     _ = @import("tools/fs_extra.zig");
@@ -3686,6 +4239,10 @@ comptime {
     _ = @import("tools/tool_schemas.zig");
     _ = @import("tools/tool_dispatch.zig");
     _ = @import("tools/tool_search_score.zig");
+    // Imported from a function body in `agent_runtime`, which is not enough
+    // for the test binary to collect its tests -- so the parallel read-only
+    // batch's own tests never ran until it was named here.
+    _ = @import("tools/concurrent_executor.zig");
     _ = @import("tools/config_tool.zig");
     _ = @import("tools/structured_output.zig");
     _ = @import("tools/arg_parse.zig");
@@ -3696,6 +4253,7 @@ comptime {
     _ = @import("tools/task.zig");
     _ = @import("session/store.zig");
     _ = @import("session/bundles.zig");
+    _ = @import("session/transcript.zig");
     _ = @import("mcp/client.zig");
     _ = @import("mcp/websocket.zig");
     _ = @import("core/sdk_message.zig");
@@ -4084,13 +4642,21 @@ test "bench-r7 restricted r2: the MCP scoped-config switch stays ON, because --m
     cfg.restricted = true;
     try testing.expect(mcpScopedConfigEnabled(&cfg));
 
-    // ...and the two switches that were already there still answer, unchanged
-    // by this fix.
+    // bench-r13: `--bare` moved onto the same answer, for the same reason --
+    // its documented second half is "only servers supplied on the command
+    // line connect, for example with --mcp-config", and those servers are
+    // installed BY this load. See the gate's own doc comment.
     cfg.restricted = false;
     cfg.bare = true;
-    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    try testing.expect(mcpScopedConfigEnabled(&cfg));
+
+    // `--safe-mode` is the one that still answers here: no MCP at all for this
+    // run, so there is nothing for the merge to install and nothing to police.
     cfg.bare = false;
     cfg.safe_mode = true;
+    try testing.expect(!mcpScopedConfigEnabled(&cfg));
+    // ...and it wins over `--bare` when both are set.
+    cfg.bare = true;
     try testing.expect(!mcpScopedConfigEnabled(&cfg));
 }
 
@@ -4212,6 +4778,21 @@ test "an env-only safe-mode run agrees with --safe-mode: Config.safe_mode carrie
     try testing.expect(!off_cfg.safe_mode);
 }
 
+test "bench-r12: --exclude-dynamic-system-prompt-sections reaches Config" {
+    // `prompt_helpers.renderDynamicSystemPolicy` and `prompt_engine.build`
+    // both read the Config field, so a flag that parsed but never got carried
+    // across would leave the per-user context in the system prompt anyway.
+    const allocator = testing.allocator;
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try testing.expect(!cfg.exclude_dynamic_system_prompt_sections);
+
+    const opts = cli.CliOptions{ .exclude_dynamic_system_prompt_sections = true };
+    try applyCliFlagCarrierFields(allocator, &cfg, &opts);
+    try testing.expect(cfg.exclude_dynamic_system_prompt_sections);
+}
+
 test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" {
     // The downstream half of the invariant above: `core/prompt_engine.zig`
     // reads `cfg.bare`, so until `applyCliFlagCarrierFields` consulted the
@@ -4283,6 +4864,8 @@ test "an env-only bare run drops the project CLAUDE.md, exactly as --bare does" 
             false,
             null,
             &.{},
+            cfg.default_model,
+            false,
         );
         defer built.envelope.deinit();
 
@@ -4496,7 +5079,24 @@ test "bench-r2: a refused bypass lands in the mode its warning names" {
         defer cfg.deinit(alloc);
         var opts = cli.CliOptions{};
         opts.yolo = true;
-        try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+        try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
+
+        const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
+        try testing.expectEqualStrings("default", landing);
+        try testing.expectEqualStrings("default", cfg.approval_mode);
+        try testing.expect(!requestsPermissionBypass(&opts, &cfg));
+    }
+
+    // `--yolo` on a session that configured zcode's own wide legacy mode: the
+    // original shape of the bug, kept now that it is no longer what
+    // `Config.init` installs. `tiered-auto` auto-approves the whole LOW and
+    // MEDIUM tier unasked, so a refused bypass must not land there.
+    {
+        var cfg = try config_mod.Config.init(alloc);
+        defer cfg.deinit(alloc);
+        var opts = cli.CliOptions{};
+        opts.yolo = true;
+        try cfg.setOwnedString(alloc, &cfg.approval_mode, "tiered-auto");
 
         const landing = try applyBypassDowngrade(alloc, &opts, &cfg);
         try testing.expectEqualStrings("default", landing);
@@ -4700,4 +5300,58 @@ test "bench-r7: neither plugin-dir source set leaves the loader's transport unto
     try env_mod.setOverride(env_code_plugin_dirs, "rel/one");
     try applyPluginDirSources(allocator, &opts);
     try testing.expect(env_mod.getOverride(plugins_env) == null);
+}
+
+test "bench-r15 blank prompt: a whitespace-only non-interactive prompt is refused" {
+    // "In non-interactive mode, Claude Code refuses a prompt made up entirely
+    // of spaces, tabs, or newlines instead of sending it, because the API
+    // rejects messages with no visible text." The absent request is as much
+    // the contract as the exit status: before this check the blank prompt
+    // reached the provider and was billed a 400.
+    for ([_][]const u8{ "", " ", "   \t  ", "\n\n", " \r\n\t ", "\x0b" }) |blank| {
+        try testing.expect(promptIsWhitespaceOnly(&.{ .command = .run, .prompt = blank }));
+        try testing.expect(promptIsWhitespaceOnly(&.{ .command = .exec, .prompt = blank }));
+    }
+
+    // Visible text anywhere in the prompt is a prompt.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run, .prompt = "  hi  " }));
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run, .prompt = "." }));
+
+    // A missing prompt is a different, already-handled error (it may arrive
+    // over stdin), not this one.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .run }));
+
+    // The interactive REPL and every other subcommand are untouched.
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .repl, .prompt = "   " }));
+    try testing.expect(!promptIsWhitespaceOnly(&.{ .command = .version, .prompt = "   " }));
+
+    // `--input-format stream-json` has its own documented behaviour for a
+    // blank message ("ends the turn without calling the model and the session
+    // stays usable"), which belongs to the message loop, not to startup.
+    try testing.expect(!promptIsWhitespaceOnly(&.{
+        .command = .run,
+        .prompt = "   ",
+        .input_format = "stream-json",
+    }));
+}
+
+test "bench-r15 startup failure results: both halves of the documented gate" {
+    const env_mod = @import("core/env.zig");
+    defer env_mod.clearOverrides();
+
+    // Unset is the default, and nothing is written to stdout.
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+
+    try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "1");
+    try testing.expect(startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
+
+    // "a session started with --output-format stream-json": the `json`
+    // format's contract is one JSON object for the run, and `text` has no
+    // message stream, so neither receives the line.
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "json" }));
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "text" }));
+    try testing.expect(!startupFailureResultsEnabled(&.{}));
+
+    try env_mod.setOverride(STARTUP_FAILURE_RESULTS_ENV, "0");
+    try testing.expect(!startupFailureResultsEnabled(&.{ .output_format = "stream-json" }));
 }

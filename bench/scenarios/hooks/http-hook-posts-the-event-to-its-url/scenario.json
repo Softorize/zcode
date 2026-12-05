@@ -1,0 +1,77 @@
+{
+  "id": "http-hook-posts-the-event-to-its-url",
+  "category": "hooks",
+  "title": "An HTTP hook POSTs the event payload to its URL with an interpolated header",
+  "doc_url": "https://code.claude.com/docs/en/hooks#http-hook-fields",
+  "notes": "Docs, hook handler types: 'HTTP hooks (type: \"http\"): send the event's JSON input as an HTTP POST request to a URL', and the http fields table: header 'values support environment variable interpolation using $VAR_NAME' for 'variables listed in allowedEnvVars'. The URL is the scenario's own loopback mock, which records any unrecognised path, so the assertion is that the POST arrived, that its body carried the event name, and that the header holds the value the scenario planted in the environment. Nothing here reads a credential: the header name is the scenario's and the value is a marker string.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "http",
+                "url": "{BASE_URL}/bench-http-hook",
+                "timeout": 20,
+                "headers": {
+                  "X-Bench-Marker": "$BENCH_HOOK_VALUE"
+                },
+                "allowedEnvVars": [
+                  "BENCH_HOOK_VALUE"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "env": {
+      "BENCH_HOOK_VALUE": "BENCH-HTTPHOOK-1F3C"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_to",
+      "path_contains": "/bench-http-hook",
+      "min": 1,
+      "body_contains": "UserPromptSubmit"
+    },
+    {
+      "type": "request_to",
+      "path_contains": "/bench-http-hook",
+      "header_name": "x-bench-marker",
+      "header_contains": "BENCH-HTTPHOOK-1F3C"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

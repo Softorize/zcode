@@ -1,0 +1,80 @@
+{
+  "id": "monitor-websocket-url-with-embedded-credentials-is-refused",
+  "category": "tools",
+  "title": "A Monitor WebSocket url carrying userinfo is refused before any connection",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#websocket-source",
+  "notes": "tools-reference, Monitor 'WebSocket source', the ws.url field: 'Must be a ws:// or wss:// URL with no embedded credentials or whitespace, using ASCII characters only.' A userinfo component is how a token ends up in a log line or a proxy access record, so the input check is the point. The host is in the reserved example.com space and the call never reaches it, because the refusal happens on the input; the Monitor allow rule keeps the permission layer out of the result. Recorded for the next human: zcode passes this vacuously today -- its Monitor tool has no `ws` input at all, so the call fails schema validation with \"missing required field 'command'\" rather than on the documented WebSocket check. The scenario is kept because it pins the check that has to exist once a `ws` input does.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Monitor"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Watch the deploy feed.",
+    "args": [
+      "--tools",
+      "Monitor,Read"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Monitor"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_monuserinfo_1",
+            "name": "Monitor",
+            "input": {
+              "description": "Watch the deploy feed",
+              "ws": {
+                "url": "wss://user:secret@feed.example.com/socket"
+              },
+              "timeout_ms": 5000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_monuserinfo_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

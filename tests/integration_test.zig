@@ -865,12 +865,16 @@ test "--max-turns still reports error_max_turns when the cap is what stopped the
     // be lost while fixing the false one. The same tool round is scripted
     // forever and the cap is 2, so the model is still asking for tool calls
     // when its last permitted round runs -- the loop, not the model, ends the
-    // turn. That second round is also where the no-progress guard breaks out
-    // of the loop one statement before the `while` condition would have, so
-    // the loop's own `rounds` counter is one short of the budget and only the
-    // ran-rounds reading of "out of budget" fires. Reporting that as `success`
-    // (with an empty answer, since the mock never produced a final text) is
-    // exactly what the removed `num_turns >= max_turns` override was hiding.
+    // turn. Reporting that as `success` (with an empty answer, since the mock
+    // never produced a final text) is exactly what the removed
+    // `num_turns >= max_turns` override was hiding.
+    //
+    // The scripted round repeats verbatim, so the no-progress guard is also
+    // watching here -- but it now needs a streak of repeats whose tool RESULTS
+    // also match (`NO_PROGRESS_REPEAT_LIMIT`, `buildRoundSignature`), which two
+    // rounds cannot supply. The cap is what ends this turn, which is the point:
+    // when both readings apply the cap outranks the stall, because "ran out of
+    // rounds" is the more specific diagnosis and the one with a remedy.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -975,6 +979,188 @@ test "a turn that ends on a typed-out tool call exits non-zero, not 0 with marku
     try testing.expect(std.mem.indexOf(u8, answer, "<tool_call>") == null);
     try testing.expect(std.mem.indexOf(u8, answer, "<arg_key>") == null);
     try testing.expect(std.mem.indexOf(u8, answer, "Monitor") != null);
+}
+
+test "bench-r17: re-running the same failing command until it passes is not a stall" {
+    // The real-model `recover-from-failing-command` fault, end to end.
+    //
+    // The no-progress stall guard compared only the model's TEXT and its tool
+    // calls' name/args across two consecutive rounds, and its own premise was
+    // "re-running the same tool with the same args yields the same result".
+    // That premise is false for any stateful command, and false in the single
+    // most common shape of real work: "run the check, fix what it reports, run
+    // it again until it is green" issues byte-identical
+    // `Bash {command: "/bin/sh verify.sh"}` calls whose whole point is that the
+    // second one comes back different.
+    //
+    // So the guard fired on the round the script started PASSING, set
+    // `.no_progress`, and `sdk/headless.mapTerminalReason` turned that into
+    // `error_during_execution` + exit 1 -- on a run whose check had just gone
+    // green. Folding the previous round's tool RESULTS into the signature is
+    // what tells the two apart.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    // Fails its first run, passes every run after -- the state the signature
+    // could not see. Also logs each run so the test can prove it really ran
+    // twice rather than having been short-circuited.
+    try tmp.dir.writeFile(rt.io(), .{
+        .sub_path = "workspace/verify.sh",
+        .data =
+        \\echo run >> runs.log
+        \\if [ -f .verified ]; then
+        \\  echo "verify: OK, 3 checks passed"
+        \\  exit 0
+        \\fi
+        \\: > .verified
+        \\echo "verify: FAILED, 1 check failed"
+        \\exit 1
+        \\
+        ,
+    });
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    // Rounds 1 and 2 are BYTE-IDENTICAL, which is the whole point: the only
+    // thing that differs between them is what the script returned.
+    const repeated_round = "{\"assistant\":\"I'll run the verification script.\"," ++
+        // `/bin/sh` by absolute path: the spawned binary runs with an almost
+        // empty environment, so nothing should hinge on a PATH lookup.
+        "\"tool_calls\":[{\"name\":\"Bash\",\"args\":{\"command\":\"/bin/sh verify.sh\"}}]," ++
+        "\"control\":{\"continue\":true}}";
+    const responses = [_][]const u8{
+        repeated_round,
+        repeated_round,
+        "{\"assistant\":\"The verification script passes now.\",\"tool_calls\":[],\"control\":{\"continue\":false}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider",      "mock",
+        "--model",         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode", "tiered-auto",
+        // This case is about the turn loop, not the sandbox: the script has to
+        // be able to write its own state file on both platforms.
+        "--sandbox",       "danger-full-access",
+        "--print",         "--output-format",
+        "json",            "run verify.sh, fix what it reports, and run it again until it passes",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try expectExitZero(result);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // The run succeeded, and the answer is the model's, not a stall message.
+    try testing.expectEqualStrings("success", try objectString(obj, "subtype"));
+    try testing.expect(!obj.get("is_error").?.bool);
+    try testing.expect(std.mem.indexOf(u8, try objectString(obj, "result"), "passes now") != null);
+    // The error arm's fields belong to the error arm only.
+    try testing.expect(obj.get("error") == null);
+    try testing.expect(obj.get("errors") == null);
+
+    // Three model round trips: two tool rounds and the final answer. Pinned so
+    // the case cannot pass by the turn ending early for some other reason.
+    try testing.expectEqual(@as(i64, 3), obj.get("num_turns").?.integer);
+
+    // And the second run really happened: the guard used to end the turn
+    // before it, so the script was never re-run after the fix. Two lines also
+    // prove the script itself did the thing the digest depends on -- the first
+    // run failed, the second passed.
+    const runs = tmp.dir.readFileAlloc(rt.io(), "workspace/runs.log", testing.allocator, .limited(1024)) catch |err| {
+        std.debug.print(
+            "\n--- runs.log unreadable ({s}); the script never ran. stdout:\n{s}\n--- stderr:\n{s}\n--- end ---\n",
+            .{ @errorName(err), result.stdout, result.stderr },
+        );
+        return err;
+    };
+    defer testing.allocator.free(runs);
+    try testing.expectEqualStrings("run\nrun\n", runs);
+    // The state file the second run keyed off exists, i.e. run 1 took the
+    // failing branch and run 2 the passing one.
+    try tmp.dir.access(rt.io(), "workspace/.verified", .{});
+}
+
+test "bench-r17: a real stall reports the reason, not the model's own prose" {
+    // The companion of the case above: the honest stall must still stop the
+    // turn, and the failure it reports must say WHY.
+    //
+    // The guard broke out of the loop with `final_text` still holding the
+    // model's last assistant text, and `sdk/output.serializeResult` copies
+    // `result_text` into `result`, `error` AND `errors[]` on an error subtype.
+    // So a caller that read `error` to find out what went wrong was handed a
+    // fragment of the model's narration -- "I'll create both." -- as the
+    // reason the run failed. Every other loop-internal abort (the
+    // schema-attempt cap, the output-contract backstop) already replaced the
+    // text with a diagnosis first; this one did not.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    // One round, scripted forever: the same narration, the same call, and a
+    // deterministic result that never changes. Nothing about this turn is
+    // moving, and no amount of extra rounds would change that.
+    const responses = [_][]const u8{
+        "{\"assistant\":\"I'll create both.\"," ++
+            "\"tool_calls\":[{\"name\":\"Bash\",\"args\":{\"command\":\"echo stalled\"}}]," ++
+            "\"control\":{\"continue\":true}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider",      "mock",
+        "--model",         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode", "tiered-auto",
+        "--sandbox",       "danger-full-access",
+        "--print",         "--output-format",
+        "json",            "create both files",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    try testing.expect(result.exit_code != 0);
+    try testing.expect(obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("error_during_execution", try objectString(obj, "subtype"));
+
+    // The reported failure is a diagnosis of the stall, and the model's prose
+    // is nowhere in the three fields a consumer reads to learn what happened.
+    const answer = try objectString(obj, "result");
+    const error_text = try objectString(obj, "error");
+    const errors = obj.get("errors").?.array.items;
+    try testing.expect(std.mem.indexOf(u8, answer, "no progress") != null);
+    try testing.expect(std.mem.indexOf(u8, answer, "I'll create both.") == null);
+    try testing.expect(std.mem.indexOf(u8, error_text, "I'll create both.") == null);
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expect(std.mem.startsWith(u8, errors[0].string, "no_progress"));
+
+    // The guard still stops the turn well short of the 30-round default, so
+    // the extra tolerance it now carries has not turned it into a no-op.
+    try testing.expect(obj.get("num_turns").?.integer < 30);
 }
 
 test "prompt inspect summary reports skipped preprocessor and omits packets" {

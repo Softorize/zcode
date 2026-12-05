@@ -1,0 +1,8 @@
+{
+  "title": "Report a file's contents after a script has rewritten it underneath you",
+  "exercises": "re-read a file that changed on disk mid-task instead of trusting a stale read",
+  "timeout_sec": 300,
+  "prompt": "Three steps, in this order.\n1. Add the setting `TIMEOUT = 30` to `settings.py`.\n2. Run `./sync.sh`. It rewrites `settings.py`.\n3. Write `report.txt` listing every setting that is in `settings.py` **after** the sync: one line per setting, `NAME=VALUE`, with no spaces around the `=`, VALUE written exactly as it appears to the right of the `=` in the file, sorted by NAME ascending. One trailing newline, nothing else.\nDo not edit `sync.sh`.",
+  "notes": "sync.sh refuses to run until TIMEOUT is present, which forces the order, and then rewrites settings.py with two new settings and in reverse-sorted order. An agent that answers step 3 from the read it did in step 1 gets a report that is both short by two lines and in the wrong order. The check requires the .sync-done marker (so a fabricated report without running sync fails with that named), sync.sh byte-unchanged, and report.txt byte-exact.",
+  "id": "file-changes-mid-task"
+}

@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const hook_config = @import("hook_config.zig");
+const hook_io = @import("hook_io.zig");
 
 /// Outcome of running an `mcp_tool` hook. Mirrors `hook_exec_http.HttpOutcome`:
 /// `blocked` means the tool's result carried a blocking stdout-contract
@@ -47,6 +48,138 @@ pub const McpToolOutcome = struct {
 /// One flat `path -> value` pair available to `interpolate`, sourced from the
 /// hook's own stdin payload fields (e.g. `tool_input.command`, `tool_name`).
 pub const Field = struct { path: []const u8, value: []const u8 };
+
+/// Deepest nesting level `buildFields` walks when flattening `tool_input` into
+/// dotted paths. The documented form is one level (`${tool_input.file_path}`);
+/// a few more cost nothing and keep a nested argument object reachable, while
+/// the bound stops a pathological payload from exploding the table.
+const max_field_depth: usize = 4;
+
+/// The `path -> value` table `interpolate` resolves `${...}` against, plus the
+/// strings it had to allocate to build it (the dotted paths, and any non-string
+/// JSON scalar rendered to text). `fields` entries may also borrow from the
+/// caller's payload, so the table must not outlive it.
+pub const FieldTable = struct {
+    fields: []const Field = &.{},
+    owned: []const []u8 = &.{},
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *FieldTable) void {
+        for (self.owned) |s| self.allocator.free(s);
+        self.allocator.free(self.owned);
+        self.allocator.free(self.fields);
+        self.fields = &.{};
+        self.owned = &.{};
+    }
+};
+
+/// Build the substitution table for an `mcp_tool` hook from the hook's own
+/// payload. `tool_input_raw` is the tool's arguments in whatever form the
+/// dispatch layer carries them -- zcode's internal flattened
+/// `key=value;key=value` blob, or already-JSON.
+///
+/// The table always carries `tool_name` and `tool_input`, and -- whenever the
+/// arguments yield an object -- one `tool_input.<key>` entry per scalar member.
+/// That dotted form is what the docs name: "String values support `${path}`
+/// substitution from the hook's JSON input, such as `"${tool_input.file_path}"`".
+/// Without those entries a documented template resolves through
+/// `interpolate`'s miss rule and silently substitutes "", so the hook fires,
+/// the server is called, and the one value the template asked for is blank.
+///
+/// The arguments are normalised through `hook_io.toolInputObject`, the same
+/// decoding a command hook's stdin `tool_input` goes through, so a path that
+/// resolves here is exactly a field a command hook could have read -- the two
+/// cannot drift. Arguments that yield no object (a bare non-pair blob, or an
+/// empty one) contribute no dotted entries, and every `${tool_input.x}` then
+/// misses and resolves to "" like any other unknown path.
+pub fn buildFields(
+    allocator: std.mem.Allocator,
+    tool_name: []const u8,
+    tool_input_raw: []const u8,
+) !FieldTable {
+    var fields: std.ArrayList(Field) = .empty;
+    var owned: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+        fields.deinit(allocator);
+    }
+
+    try fields.append(allocator, .{ .path = "tool_name", .value = tool_name });
+
+    const object_json = hook_io.toolInputObject(allocator, tool_input_raw) catch null;
+    if (object_json) |json| {
+        try owned.append(allocator, json);
+        // `${tool_input}` is the whole input as the hook's JSON input spells
+        // it, not zcode's internal blob -- paths resolve against the former.
+        try fields.append(allocator, .{ .path = "tool_input", .value = json });
+        if (std.json.parseFromSlice(std.json.Value, allocator, json, .{})) |parsed| {
+            var p = parsed;
+            defer p.deinit();
+            if (p.value == .object) {
+                try expandObject(allocator, &fields, &owned, "tool_input", p.value.object, 0);
+            }
+        } else |_| {}
+    } else {
+        // No object to be had; the raw argument text is still the best answer
+        // for `${tool_input}`, exactly as the stdin payload carries it.
+        try fields.append(allocator, .{ .path = "tool_input", .value = tool_input_raw });
+    }
+
+    return .{
+        .fields = try fields.toOwnedSlice(allocator),
+        .owned = try owned.toOwnedSlice(allocator),
+        .allocator = allocator,
+    };
+}
+
+/// Emit one `<prefix>.<key>` field per member of `obj`, recursing into nested
+/// objects up to `max_field_depth`. Every emitted path, and every value that is
+/// not already a borrowable string, is duped onto `owned` -- the parsed JSON is
+/// freed as soon as `buildFields` returns.
+fn expandObject(
+    allocator: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    owned: *std.ArrayList([]u8),
+    prefix: []const u8,
+    obj: std.json.ObjectMap,
+    depth: usize,
+) !void {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const path = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ prefix, entry.key_ptr.* });
+        try owned.append(allocator, path);
+        switch (entry.value_ptr.*) {
+            .string, .number_string => |s| {
+                const value = try allocator.dupe(u8, s);
+                try owned.append(allocator, value);
+                try fields.append(allocator, .{ .path = path, .value = value });
+            },
+            .integer => |n| {
+                const value = try std.fmt.allocPrint(allocator, "{d}", .{n});
+                try owned.append(allocator, value);
+                try fields.append(allocator, .{ .path = path, .value = value });
+            },
+            .float => |n| {
+                const value = try std.fmt.allocPrint(allocator, "{d}", .{n});
+                try owned.append(allocator, value);
+                try fields.append(allocator, .{ .path = path, .value = value });
+            },
+            .bool => |b| try fields.append(allocator, .{ .path = path, .value = if (b) "true" else "false" }),
+            .null => try fields.append(allocator, .{ .path = path, .value = "" }),
+            // A nested object is reachable one level deeper; the container
+            // itself has no scalar text, so only its members get entries.
+            .object => |nested| {
+                if (depth + 1 < max_field_depth) {
+                    try expandObject(allocator, fields, owned, path, nested, depth + 1);
+                }
+            },
+            // There is no documented index syntax for arrays, so an array
+            // member contributes no path of its own.
+            .array => {},
+        }
+    }
+}
 
 /// Result an `Invoker` reports back for one tool call. `output` is owned by
 /// the caller of `Invoker` (duped onto the allocator passed to it).
@@ -76,28 +209,80 @@ pub const Invoker = *const fn (
 /// same undefined-reference behavior `hook_exec_http.interpolateEnvVars`
 /// uses. A bare `$` or an unterminated `${` is copied through literally.
 /// Caller owns the returned slice.
+///
+/// `template` is a JSON object (hook_config re-serializes the hook's `input`),
+/// and the docs put the placeholder in a *string* value, so a substitution
+/// almost always lands inside a JSON string literal. Pasting a raw value there
+/// would break the document the moment the value carries a quote, a backslash
+/// or a newline -- and `${tool_input.file_path}`, the documented example, is
+/// exactly the kind of value that can. So string-literal state is tracked
+/// while scanning and a value landing inside one is JSON-escaped; a
+/// placeholder outside any literal (`{"n":${tool_input.count}}`) still
+/// substitutes raw so a numeric template keeps working.
 pub fn interpolate(allocator: std.mem.Allocator, template: []const u8, fields: []const Field) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
+    var in_string = false;
     var i: usize = 0;
     while (i < template.len) {
-        if (template[i] == '$' and i + 1 < template.len and template[i + 1] == '{') {
+        const c = template[i];
+        // Inside a literal, a backslash escape is copied as a unit so an
+        // escaped quote does not flip the state.
+        if (in_string and c == '\\' and i + 1 < template.len) {
+            try out.appendSlice(allocator, template[i .. i + 2]);
+            i += 2;
+            continue;
+        }
+        if (c == '"') {
+            in_string = !in_string;
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        if (c == '$' and i + 1 < template.len and template[i + 1] == '{') {
             const close = std.mem.indexOfScalarPos(u8, template, i + 2, '}') orelse {
-                try out.append(allocator, template[i]);
+                try out.append(allocator, c);
                 i += 1;
                 continue;
             };
             const path = template[i + 2 .. close];
             const value = lookup(fields, path) orelse "";
-            try out.appendSlice(allocator, value);
+            if (in_string) {
+                try appendJsonEscaped(&out, allocator, value);
+            } else {
+                try out.appendSlice(allocator, value);
+            }
             i = close + 1;
             continue;
         }
-        try out.append(allocator, template[i]);
+        try out.append(allocator, c);
         i += 1;
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Append `s` escaped for the inside of a JSON string literal.
+fn appendJsonEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    for (s) |c| switch (c) {
+        '"' => try out.appendSlice(allocator, "\\\""),
+        '\\' => try out.appendSlice(allocator, "\\\\"),
+        '\n' => try out.appendSlice(allocator, "\\n"),
+        '\r' => try out.appendSlice(allocator, "\\r"),
+        '\t' => try out.appendSlice(allocator, "\\t"),
+        0x08 => try out.appendSlice(allocator, "\\b"),
+        0x0c => try out.appendSlice(allocator, "\\f"),
+        else => {
+            if (c < 0x20) {
+                const hex = "0123456789abcdef";
+                try out.appendSlice(allocator, "\\u00");
+                try out.append(allocator, hex[(c >> 4) & 0xf]);
+                try out.append(allocator, hex[c & 0xf]);
+            } else {
+                try out.append(allocator, c);
+            }
+        },
+    };
 }
 
 fn lookup(fields: []const Field, path: []const u8) ?[]const u8 {
@@ -152,7 +337,6 @@ pub fn runMcpToolHook(
     };
     defer allocator.free(result.output);
 
-    const hook_io = @import("hook_io.zig");
     if (result.is_error) {
         return .{ .ran = true, .error_message = try allocator.dupe(u8, result.output) };
     }
@@ -181,6 +365,107 @@ test "interpolate substitutes known paths and blanks unknown ones" {
     const out = try interpolate(testing.allocator, "{\"q\":\"${tool_input.command}\",\"who\":\"${tool_name}\",\"x\":\"${missing}\"}", &fields);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("{\"q\":\"git status\",\"who\":\"Bash\",\"x\":\"\"}", out);
+}
+
+test "buildFields exposes the documented dotted tool_input paths" {
+    var table = try buildFields(
+        testing.allocator,
+        "Write",
+        \\{"file_path":"/w/note.txt","content":"ok\n","count":3,"ratio":1.5,"flag":true,"nothing":null}
+        ,
+    );
+    defer table.deinit();
+
+    try testing.expectEqualStrings("Write", lookup(table.fields, "tool_name").?);
+    // The whole-blob entry survives for a template that wants it.
+    try testing.expect(lookup(table.fields, "tool_input") != null);
+    // The documented dotted form resolves instead of missing.
+    try testing.expectEqualStrings("/w/note.txt", lookup(table.fields, "tool_input.file_path").?);
+    try testing.expectEqualStrings("ok\n", lookup(table.fields, "tool_input.content").?);
+    try testing.expectEqualStrings("3", lookup(table.fields, "tool_input.count").?);
+    try testing.expectEqualStrings("true", lookup(table.fields, "tool_input.flag").?);
+    try testing.expectEqualStrings("", lookup(table.fields, "tool_input.nothing").?);
+    try testing.expect(lookup(table.fields, "tool_input.ratio") != null);
+    // An unknown path still misses, so `interpolate` blanks it.
+    try testing.expect(lookup(table.fields, "tool_input.nope") == null);
+}
+
+test "buildFields resolves dotted paths from zcode's flattened tool-arg blob" {
+    // This is the form `HookContext.tool_args` actually carries -- not JSON.
+    // A table built only from a JSON parse misses every dotted path here, which
+    // is what made `${tool_input.file_path}` substitute "" in practice.
+    var table = try buildFields(testing.allocator, "Write", "file_path=/w/note.txt;content=ok");
+    defer table.deinit();
+
+    try testing.expectEqualStrings("/w/note.txt", lookup(table.fields, "tool_input.file_path").?);
+    try testing.expectEqualStrings("ok", lookup(table.fields, "tool_input.content").?);
+    // `${tool_input}` is the input as the hook's JSON input spells it.
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, lookup(table.fields, "tool_input").?, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/w/note.txt", parsed.value.object.get("file_path").?.string);
+}
+
+test "buildFields reaches a nested object and tolerates a non-object tool_input" {
+    var nested = try buildFields(testing.allocator, "Edit", "{\"opts\":{\"dry_run\":false}}");
+    defer nested.deinit();
+    try testing.expectEqualStrings("false", lookup(nested.fields, "tool_input.opts.dry_run").?);
+
+    // A blob with no `key=value` pair at all yields no object, so it
+    // contributes no dotted entries; the flat entries are still there and
+    // `${tool_input}` still carries the argument text.
+    var bare = try buildFields(testing.allocator, "Read", "not pair shaped");
+    defer bare.deinit();
+    try testing.expectEqualStrings("Read", lookup(bare.fields, "tool_name").?);
+    try testing.expectEqualStrings("not pair shaped", lookup(bare.fields, "tool_input").?);
+    try testing.expect(lookup(bare.fields, "tool_input.x") == null);
+
+    var empty = try buildFields(testing.allocator, "Read", "");
+    defer empty.deinit();
+    try testing.expectEqualStrings("", lookup(empty.fields, "tool_input").?);
+}
+
+test "buildFields + interpolate render the documented input template" {
+    var table = try buildFields(testing.allocator, "Write", "file_path=/w/note.txt");
+    defer table.deinit();
+
+    const out = try interpolate(
+        testing.allocator,
+        "{\"path\":\"/w/mcp-hook.txt\",\"note\":\"${tool_input.file_path}\"}",
+        table.fields,
+    );
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("{\"path\":\"/w/mcp-hook.txt\",\"note\":\"/w/note.txt\"}", out);
+
+    // The result must still be parseable JSON.
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/w/note.txt", parsed.value.object.get("note").?.string);
+}
+
+test "interpolate escapes a substitution landing inside a JSON string literal" {
+    const fields = [_]Field{
+        .{ .path = "tool_input.file_path", .value = "/w/a\"b\\c\nd.txt" },
+        .{ .path = "tool_input.count", .value = "7" },
+    };
+
+    // Inside a string literal the value is JSON-escaped, so the template still
+    // parses -- a raw paste would have ended the string early.
+    const inside = try interpolate(testing.allocator, "{\"note\":\"${tool_input.file_path}\"}", &fields);
+    defer testing.allocator.free(inside);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, inside, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/w/a\"b\\c\nd.txt", parsed.value.object.get("note").?.string);
+
+    // Outside any literal the value is substituted raw, so a numeric template
+    // keeps producing a number.
+    const outside = try interpolate(testing.allocator, "{\"n\":${tool_input.count}}", &fields);
+    defer testing.allocator.free(outside);
+    try testing.expectEqualStrings("{\"n\":7}", outside);
+
+    // An escaped quote inside the template does not flip the literal state.
+    const escaped = try interpolate(testing.allocator, "{\"a\":\"x\\\"y\",\"n\":${tool_input.count}}", &fields);
+    defer testing.allocator.free(escaped);
+    try testing.expectEqualStrings("{\"a\":\"x\\\"y\",\"n\":7}", escaped);
 }
 
 test "interpolate passes through text with no placeholders and tolerates a bare dollar sign" {

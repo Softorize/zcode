@@ -28,6 +28,11 @@
 
 const std = @import("std");
 const std_io = @import("../core/std_io.zig");
+/// The one JSON-text encoder, shared with the provider request path: every
+/// string on this wire has to be valid JSON AND valid UTF-8, because
+/// `sdk/stdout_guard.zig` diverts any line that is not and the host loses the
+/// event. See `writeJsonString` below.
+const json_text = @import("../core/json_text.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 
 /// The three `--output-format` choices. `stream_json` is spelled with an
@@ -184,11 +189,75 @@ pub const ResultSubtype = enum {
     }
 };
 
-/// Token usage carried in the `result.usage` / `result.modelUsage.<model>`
-/// object. `cache_creation_input_tokens` / `cache_read_input_tokens` default to
+/// The documented `SDKStartupFailureReason` value set: "why Claude Code
+/// refused to start, so your application can offer the fix instead of a
+/// retry. Claude Code sets it on the `error_during_execution` result it
+/// writes before exiting on a known startup failure."
+///
+/// The whole set is spelled out, not just the refusals zcode can currently
+/// reach, because the field's value is a closed vocabulary a host switches
+/// on: a reason zcode learns to report later must use the documented spelling
+/// rather than invent one, and a reader of this enum can see which refusals
+/// are still unreported. Today exactly one has a call site --
+/// `temp_dir_unusable`, from `main.refuseOnUnusableTempDir` -- so a host
+/// switching on any other value sees no result for it rather than a guess.
+pub const StartupFailureReason = enum {
+    org_pin_api_key_conflict,
+    provider_not_allowed,
+    org_verify_failed,
+    org_pin_mismatch,
+    managed_settings_invalid,
+    remote_settings_required_unavailable,
+    gateway_signin_required,
+    gateway_access_denied,
+    proxy_invalid,
+    temp_dir_unusable,
+    cwd_unavailable,
+    shell_tool_missing,
+    session_held_by_background,
+    worktree_resume_refused,
+    worktree_unverified,
+    cli_version_too_old,
+    bypass_root,
+    initialize_not_first,
+    org_config_required_unavailable,
+    org_config_refused,
+    sandbox_required_unavailable,
+    config_file_invalid,
+    sideload_flags_disabled,
+
+    /// The wire spelling, which is the enum tag name for every value --
+    /// asserted by a test so a future rename cannot silently change the
+    /// contract.
+    pub fn toString(self: StartupFailureReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// The documented `SDKSessionStateChangedMessage.state` values: "`running`:
+/// the session is working. `idle`: Claude Code is waiting for your next
+/// prompt. `requires_action`: the session is blocked on an answer to a
+/// request it sent your host, such as a permission prompt."
+pub const SessionState = enum {
+    running,
+    idle,
+    requires_action,
+
+    pub fn toString(self: SessionState) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Token usage carried in the `result.usage` object (the documented
+/// `NonNullableUsage`, which is the Messages API's own snake_case usage block).
+/// `cache_creation_input_tokens` / `cache_read_input_tokens` default to
 /// 0 when zcode has not separately tracked prompt-cache accounting for the
 /// active provider (headless-sdk-09) -- 0 is the reference's own default value
 /// for a session that used no caching, not a fabricated number.
+///
+/// This is deliberately NOT the shape of a `result.modelUsage.<model>` entry:
+/// see `ModelUsage` below, which is a different documented type with different
+/// key spellings and two fields this one has no notion of.
 pub const Usage = struct {
     input_tokens: usize = 0,
     output_tokens: usize = 0,
@@ -196,10 +265,43 @@ pub const Usage = struct {
     cache_read_input_tokens: usize = 0,
 };
 
+/// One `result.modelUsage.<model>` entry -- the documented `ModelUsage` type,
+/// which is a *different* schema from `result.usage` (`NonNullableUsage`)
+/// even though both count the same tokens: camelCase keys rather than the
+/// API's snake_case ones, a per-model `costUSD`, and the two budgeting numbers
+/// (`contextWindow`, `maxOutputTokens`) that the usage block never carries.
+///
+/// Serializing both through one writer is what shipped the per-model entry
+/// with `input_tokens`/`output_tokens` and the usage block's shape-stability
+/// keys, which no documented reader of `modelUsage` looks for. Only the
+/// non-optional fields of the documented type are emitted; the optional ones
+/// (`thinkingTokens`, the two ephemeral cache-write splits, `canonicalModel`,
+/// `provider`, `costBasis`) are omitted rather than zero-filled, because zcode
+/// does not track them separately and a 0 there would be a claim, not a
+/// default.
+pub const ModelUsage = struct {
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    cache_creation_input_tokens: usize = 0,
+    cache_read_input_tokens: usize = 0,
+    /// Server-side web-search calls billed to this model. zcode does not meter
+    /// these separately yet, so this is the same 0 the `usage` block's
+    /// `server_tool_use.web_search_requests` reports.
+    web_search_requests: usize = 0,
+    /// Estimated spend attributed to this model (core/cost.zig). With a single
+    /// `modelUsage` entry this equals the envelope's `total_cost_usd`.
+    cost_usd: f64 = 0,
+    /// The model's context window in tokens, and the per-request output cap --
+    /// the two numbers a caller budgeting off the breakdown needs. Both come
+    /// from the run's own config, never from a guess about the model name.
+    context_window: usize = 0,
+    max_output_tokens: usize = 0,
+};
+
 /// Write the full reference usage-object shape (headless-sdk-09): the two
 /// dynamic token counts plus the reference's zero-valued shape-stability
 /// fields (`of` in cc_strings.txt) so a strict SDK consumer parsing
-/// `result.usage` / `result.modelUsage.<model>` never hits a missing key.
+/// `result.usage` never hits a missing key.
 fn writeUsageObject(w: *std.Io.Writer, usage: Usage) !void {
     try w.print("{{\"input_tokens\":{d},\"output_tokens\":{d}", .{ usage.input_tokens, usage.output_tokens });
     try w.print(",\"cache_creation_input_tokens\":{d},\"cache_read_input_tokens\":{d}", .{
@@ -211,6 +313,25 @@ fn writeUsageObject(w: *std.Io.Writer, usage: Usage) !void {
     try w.writeAll(",\"service_tier\":\"standard\"");
     try w.writeAll(",\"cache_creation\":{\"ephemeral_1h_input_tokens\":0,\"ephemeral_5m_input_tokens\":0}");
     try w.writeAll(",\"inference_geo\":\"\",\"iterations\":[],\"speed\":\"standard\"}");
+}
+
+/// Write one `result.modelUsage.<model>` entry in the documented `ModelUsage`
+/// shape. Every key here is non-optional in that type, so all eight are
+/// emitted unconditionally -- a consumer reading the breakdown to decide
+/// whether another turn fits in the window must never find the window absent.
+fn writeModelUsageObject(w: *std.Io.Writer, usage: ModelUsage) !void {
+    try w.print("{{\"inputTokens\":{d},\"outputTokens\":{d}", .{ usage.input_tokens, usage.output_tokens });
+    try w.print(",\"cacheCreationInputTokens\":{d},\"cacheReadInputTokens\":{d}", .{
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens,
+    });
+    try w.print(",\"webSearchRequests\":{d}", .{usage.web_search_requests});
+    try w.print(",\"costUSD\":{d}", .{usage.cost_usd});
+    try w.print(",\"contextWindow\":{d},\"maxOutputTokens\":{d}", .{
+        usage.context_window,
+        usage.max_output_tokens,
+    });
+    try w.writeAll("}");
 }
 
 /// The data behind an SDK `result` message. Hand-buildable for tests; the
@@ -228,13 +349,63 @@ pub const Result = struct {
     /// Tool-call rounds. Maps to `num_turns`.
     num_turns: usize = 0,
     total_cost_usd: f64 = 0,
+    /// CUMULATIVE token usage for the whole run: "the result message provides
+    /// the cumulative estimate". Serialized as `result.usage` / the single
+    /// `modelUsage` entry. Not the same quantity as `message_usage` below --
+    /// see that field.
     usage: Usage = .{},
+    /// Per-STEP usage of the final model response, for the `assistant` event
+    /// this result's text is emitted on. Never serialized into the `result`
+    /// line; it exists here because the dispatcher builds one struct per turn
+    /// and the final assistant frame is emitted from it (the same reason
+    /// `final_thinking` lives here).
+    ///
+    /// Null when the turn made no model request at all, in which case the
+    /// assistant frame carries no `usage` key -- there is no step to
+    /// attribute tokens to, and a zeroed block would claim there was one.
+    message_usage: ?Usage = null,
+    /// Stable id of the model response behind `result_text`, shared by every
+    /// `assistant` event emitted from that one response. The documented
+    /// de-duplication key: "all messages in that turn share the same ID, so
+    /// deduplicate by ID to avoid double-counting". Empty -> the `id` key is
+    /// omitted. Never serialized into the `result` line.
+    message_id: []const u8 = "",
     /// The active model, used as the single `modelUsage` key.
     model: []const u8 = "",
+    /// The active model's context window in tokens
+    /// (`Config.model_context_window`) and the per-request output-token cap
+    /// (`Config.reserved_output_tokens`), reported as the `contextWindow` /
+    /// `maxOutputTokens` of this run's `modelUsage` entry. Both are
+    /// configuration the run already made its requests with, not a lookup
+    /// against the model name; 0 is only the hand-built-fixture default.
+    model_context_window: usize = 0,
+    max_output_tokens: usize = 0,
+    /// Wall milliseconds the run took, and the part of that spent inside
+    /// provider HTTP calls. Both are documented `SDKResultMessage` fields and
+    /// both are measured (`core/metrics.zig DurationSpan`): leaving them at
+    /// these defaults ships `"duration_ms":0,"duration_api_ms":0`, which tells
+    /// a scripted caller the run was instantaneous.
     duration_ms: i64 = 0,
     duration_api_ms: i64 = 0,
     /// Why the turn stopped (e.g. "end_turn", "max_turns"). Empty -> omitted.
     stop_reason: []const u8 = "",
+    /// The tool call a `PreToolUse` hook deferred, on the one result a
+    /// `stop_reason: "tool_deferred"` turn writes.
+    ///
+    /// Documented: "The tool doesn't execute. The turn ends with a result
+    /// carrying `stop_reason: "tool_deferred"`, and the pending tool call
+    /// stays in the transcript. ... The `deferred_tool_use` field carries the
+    /// tool's id, name, and input."
+    ///
+    /// Its own field beside `stop_reason` rather than a reuse of
+    /// `permission_denials`, because a deferral is not a refusal: the host is
+    /// expected to RESUME this call, which it can only do if it is told which
+    /// call it is. `stop_reason` alone says a call is pending without naming
+    /// it, which is the same amount of information a denial already gave.
+    ///
+    /// Null on every other result, so the key is absent exactly when no call
+    /// is waiting. See `DeferredToolUse` for who owns its strings.
+    deferred_tool_use: ?DeferredToolUse = null,
     /// HTTP status of the API failure that ended the run, when one did.
     /// Null -> the `api_error_status` key is omitted, which is what a run
     /// that never hit an API error should say. A documented
@@ -258,6 +429,54 @@ pub const Result = struct {
     /// model returned one. Empty -> no `thinking` content block emitted;
     /// never fabricated, only ever the model's own captured reasoning_text.
     final_thinking: []const u8 = "",
+    /// The failure messages behind an error subtype, serialized as the error
+    /// arm's documented `errors: string[]`. The two arms of the result message
+    /// differ in exactly two fields: the success arm has `result`, the error
+    /// arm has `errors`, so a caller that branches on `subtype` and then reads
+    /// `errors` found nothing to read.
+    ///
+    /// Borrowed, and empty on the success arm. A run that ended on one
+    /// terminal failure (which is every error zcode reports today -- the
+    /// round cap, the budget cap, the retry ceiling, a hard provider error)
+    /// leaves this empty and the serializer falls back to the single
+    /// `result_text` entry, so the array is never empty when there is a
+    /// message; the field exists for a caller that genuinely accumulated
+    /// several.
+    errors: []const []const u8 = &.{},
+    /// Why zcode refused to start, on the one result a startup refusal
+    /// writes. Documented: "Claude Code sets it on the
+    /// `error_during_execution` result it writes before exiting on a known
+    /// startup failure. That result carries zeroed totals, and its `errors`
+    /// array carries the failure message. The field is absent on every other
+    /// result."
+    ///
+    /// Null on every ordinary turn, which is what keeps the "absent on every
+    /// other result" half true: a host that reads the key at all is reading
+    /// it to decide between offering a fix and retrying, so a zero-value
+    /// default spelled onto a normal failure would send it down the wrong
+    /// branch. Only `serializeStartupFailureResult` sets it.
+    startup_failure_reason: ?StartupFailureReason = null,
+};
+
+/// `result.deferred_tool_use`: the pending tool call a `PreToolUse` hook's
+/// `permissionDecision: "defer"` handed back to the host -- "the tool's id,
+/// name, and input".
+///
+/// `input_json` is the call's arguments as a raw JSON object, written through
+/// verbatim rather than re-encoded, so the host resumes the call with the
+/// arguments the model actually sent. Empty -> the `input` key is omitted,
+/// which is the honest answer for a call whose arguments could not be
+/// rendered as JSON; an empty object would claim the call took none.
+///
+/// Ownership follows the builder's own free function, exactly as `result_text`
+/// and `session_id` on `Result` do: `sdk/headless.runTurn` borrows from the
+/// turn's `tool_events` (so `freeResult` frees nothing here), while
+/// `session_mgmt`'s two builders own their copy (so `freeHeadlessResult` frees
+/// it). Both free functions say so.
+pub const DeferredToolUse = struct {
+    id: []const u8,
+    name: []const u8,
+    input_json: []const u8 = "",
 };
 
 /// One entry in `result.permission_denials`. Mirrors SDKPermissionDenialSchema.
@@ -292,11 +511,26 @@ pub fn serializeResult(
 
     // Single-entry modelUsage keyed by the active model. When the model is
     // unknown we still emit an empty object so the key is always present.
+    //
+    // The entry is NOT the `usage` object again: `ModelUsage` is its own
+    // documented schema (camelCase, plus costUSD/contextWindow/maxOutputTokens
+    // and without the usage block's shape-stability keys). Reusing
+    // writeUsageObject here published the breakdown under key names no
+    // documented consumer of `modelUsage` reads.
     try w.writeAll(",\"modelUsage\":{");
     if (result.model.len > 0) {
         try writeJsonString(w, result.model);
         try w.writeAll(":");
-        try writeUsageObject(w, result.usage);
+        try writeModelUsageObject(w, .{
+            .input_tokens = result.usage.input_tokens,
+            .output_tokens = result.usage.output_tokens,
+            .cache_creation_input_tokens = result.usage.cache_creation_input_tokens,
+            .cache_read_input_tokens = result.usage.cache_read_input_tokens,
+            // One entry means the whole run's estimated spend belongs to it.
+            .cost_usd = result.total_cost_usd,
+            .context_window = result.model_context_window,
+            .max_output_tokens = result.max_output_tokens,
+        });
     }
     try w.writeAll("}");
 
@@ -324,6 +558,22 @@ pub fn serializeResult(
         try writeJsonString(w, result.stop_reason);
     }
 
+    // Emitted beside `stop_reason`, and only when a call is actually pending:
+    // the two are read together ("stop_reason: tool_deferred" tells a host to
+    // look here) and a `null` or empty object here would tell it a call is
+    // waiting that it cannot name.
+    if (result.deferred_tool_use) |d| {
+        try w.writeAll(",\"deferred_tool_use\":{\"id\":");
+        try writeJsonString(w, d.id);
+        try w.writeAll(",\"name\":");
+        try writeJsonString(w, d.name);
+        if (d.input_json.len > 0) {
+            try w.writeAll(",\"input\":");
+            try w.writeAll(d.input_json);
+        }
+        try w.writeAll("}");
+    }
+
     if (result.structured_output_json.len > 0) {
         try w.writeAll(",\"structured_output\":");
         try w.writeAll(result.structured_output_json);
@@ -348,6 +598,29 @@ pub fn serializeResult(
     if (result.subtype.isError()) {
         try w.writeAll(",\"error\":");
         try writeJsonString(w, result.result_text);
+        // `errors: string[]` is the error arm's own documented field -- the
+        // one the success arm does not have, and the array form a consumer
+        // iterates. It is always written on this arm, even empty, so
+        // `for (r.errors)` is safe on any failed run. With no accumulated
+        // list, the run's single terminal message (the same text `error`
+        // carries) is that list: an empty array next to a populated `error`
+        // would say the run failed for no stated reason.
+        try w.writeAll(",\"errors\":[");
+        if (result.errors.len > 0) {
+            for (result.errors, 0..) |msg, idx| {
+                if (idx != 0) try w.writeAll(",");
+                try writeJsonString(w, msg);
+            }
+        } else if (result.result_text.len > 0) {
+            try writeJsonString(w, result.result_text);
+        }
+        try w.writeAll("]");
+        // Only ever on this arm, and only when a startup refusal set it: the
+        // documented field is "absent on every other result".
+        if (result.startup_failure_reason) |reason| {
+            try w.writeAll(",\"startup_failure_reason\":");
+            try writeJsonString(w, reason.toString());
+        }
     }
 
     if (result.session_id.len > 0) {
@@ -363,6 +636,74 @@ pub fn serializeResult(
     // empty (hand-built test fixtures).
     try w.writeAll(",\"uuid\":");
     try writeJsonString(w, result.uuid);
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// Serialize the one `result` line a startup refusal writes before exiting:
+/// the documented `error_during_execution` arm with `startup_failure_reason`
+/// set, zeroed totals, and the refusal message in `errors`.
+///
+/// Why this exists as its own entry point rather than a hand-built `Result`
+/// at each refusal site: the three things the docs pin about this line are
+/// exactly the three a refusal site is likely to get wrong. The totals must
+/// be ZERO (a refused session billed nothing and ran no turn, and a host
+/// summing `total_cost_usd` across results must not pick up a guess), the
+/// subtype must be `error_during_execution` whatever the reason is, and the
+/// message must appear in `errors` and not only on stderr -- the whole point
+/// of `CLAUDE_CODE_STARTUP_FAILURE_RESULTS` being that a pipeline no longer
+/// has to scrape stderr text. Routing through `serializeResult` keeps the
+/// line shape-identical to every other result a consumer already parses.
+///
+/// `session_id` is whatever id the refused session had been assigned, or
+/// empty when the refusal came before one existed -- never invented.
+pub fn serializeStartupFailureResult(
+    allocator: std.mem.Allocator,
+    reason: StartupFailureReason,
+    message: []const u8,
+    session_id: []const u8,
+    uuid: []const u8,
+) ![]u8 {
+    const errors = [_][]const u8{message};
+    return serializeResult(allocator, .{
+        .subtype = .error_during_execution,
+        .session_id = session_id,
+        .result_text = message,
+        .errors = errors[0..],
+        .startup_failure_reason = reason,
+        .uuid = uuid,
+        // Everything else stays at its zero value on purpose: num_turns,
+        // total_cost_usd, the two durations and the whole usage block.
+    }, &.{});
+}
+
+/// Serialize a `system`/`session_state_changed` message
+/// (`SDKSessionStateChangedMessage`): "Emitted when Claude Code reports the
+/// session's state. ... Claude Code can report the same state more than once,
+/// so read a message as the session's current state rather than as a
+/// transition."
+///
+/// This is the signal a host uses to tell "still working" from "waiting for
+/// you" without parsing partial message deltas. Caller owns the returned
+/// newline-terminated slice.
+pub fn serializeSessionStateChanged(
+    allocator: std.mem.Allocator,
+    state: SessionState,
+    session_id: []const u8,
+    uuid: []const u8,
+) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"session_state_changed\",\"state\":");
+    try writeJsonString(w, state.toString());
+    try w.writeAll(",\"session_id\":");
+    try writeJsonString(w, session_id);
+    try w.writeAll(",\"uuid\":");
+    try writeJsonString(w, uuid);
     try w.writeAll("}");
 
     try out.append('\n');
@@ -614,12 +955,14 @@ pub const ToolUseBlock = struct {
 ///
 /// zcode's turn loop is synchronous/batch (see headless.zig's module doc): a
 /// tool_use/tool_result pair is emitted for each completed `ToolTrace` once
-/// the round it belongs to has run, and `stop_reason`/`usage` are only known
-/// (and only carried) on the turn's FINAL assistant message -- matching the
-/// reference's own behavior of leaving those fields absent on in-progress
-/// messages. This is a deliberate, documented approximation of true
-/// mid-turn streaming, not a fabrication: every block still reflects a real
-/// completed tool call or the real final text, never a guess.
+/// the round it belongs to has run. `stop_reason` is only known on the turn's
+/// FINAL assistant message, and is left absent before that -- matching the
+/// reference's own behavior on in-progress messages. `usage` and `message_id`
+/// are carried on EVERY event, each describing the one model response behind
+/// it. This is a deliberate, documented approximation of true mid-turn
+/// streaming, not a fabrication: every block still reflects a real completed
+/// tool call or the real final text, and every usage block is a real recorded
+/// response's own counts, never a guess.
 pub const AssistantMessage = struct {
     session_id: []const u8,
     content: []const ContentBlock,
@@ -629,14 +972,21 @@ pub const AssistantMessage = struct {
     /// The active model (headless-sdk-08). Empty -> key omitted (test
     /// fixtures that don't care about this field).
     model: []const u8 = "",
-    /// Per-response id (headless-sdk-08). Empty -> key omitted.
+    /// Per-response id (headless-sdk-08). Every event emitted from one model
+    /// response carries the same one, which is the documented key for
+    /// de-duplicating the per-step `usage` below. Empty -> key omitted.
     message_id: []const u8 = "",
     /// Why the turn stopped. Empty -> emitted as JSON `null` (in-progress /
     /// per-tool-call events; matches the reference leaving it unset until the
     /// turn concludes).
     stop_reason: []const u8 = "",
-    /// Present only on the turn's final assistant message (headless-sdk-08);
-    /// null on per-tool-call events emitted mid-turn.
+    /// This event's OWN step usage: "each step produces assistant messages
+    /// ... with an `id` and a `usage` object with token counts". Never the
+    /// run's cumulative total -- that belongs to `Result.usage` on the
+    /// `result` line, and putting it here instead made the per-step figures
+    /// impossible to sum. Null only when no model response stands behind the
+    /// event (a locally synthesized tool call), in which case the key is
+    /// omitted rather than zeroed.
     usage: ?Usage = null,
     parent_tool_use_id: []const u8 = "",
     user_message_uuid: []const u8 = "",
@@ -747,12 +1097,29 @@ fn writeContentBlock(w: *std.Io.Writer, allocator: std.mem.Allocator, block: Con
 /// So this is the last line of defence, not the primary fix. It guarantees
 /// exactly one thing, the thing the pairing depends on: whatever the input
 /// says, it cannot end the line. Bytes that carry no line terminator are
-/// spliced as before -- a tool input is legitimately large (a Write's whole
-/// file body) and must not pay for a reparse. Bytes that do carry one are
+/// spliced through -- a tool input is legitimately large (a Write's whole file
+/// body) and must not pay for a reparse. Bytes that do carry one are
 /// re-serialized from a parse, since a newline between tokens is legal in a
 /// JSON document and fatal in a JSON line; if they will not parse, the raw
 /// text goes out as a JSON string, which keeps the evidence visible while
 /// leaving the envelope intact.
+///
+/// The splice goes through `json_text.writeRawJsonUtf8` rather than a raw
+/// `writeAll`, so it carries the SAME guarantee the rest of this wire's
+/// strings get from `writeJsonString`: valid JSON and valid UTF-8 (see this
+/// module's header). `input_json` is assembled from the model's own
+/// `input_json_delta` frames exactly the way a text block is assembled from
+/// `text_delta`s, so a provider SSE frame that splits a multibyte sequence
+/// leaves a half-scalar in a tool call's arguments just as readily as in its
+/// prose (`core/streaming_chunks.zig`); it can also carry a byte that a
+/// previous tool's output mangled, by way of `core/args_json.toJsonObject`.
+/// Such a payload has no newline in it, so the splice was the one string on
+/// this wire that still reached stdout unchecked -- and an invalid-UTF-8 line
+/// is, per RFC 8259 §8.1, not valid JSON, so `sdk/stdout_guard.zig` diverted
+/// it and the run died of "1 line(s) were not valid NDJSON ... This is a
+/// zcode bug" with the `tool_use` half of the pair lost. Substituting U+FFFD
+/// cannot change the document's shape, because JSON's structural characters
+/// are all ASCII.
 ///
 /// A line that is invalid for any OTHER reason is not this function's to fix,
 /// and is no longer silent either: `sdk/stdout_guard.zig` counts its
@@ -763,7 +1130,7 @@ fn writeToolInput(w: *std.Io.Writer, allocator: std.mem.Allocator, input_json: [
         return;
     }
     if (std.mem.indexOfAny(u8, input_json, "\n\r") == null) {
-        try w.writeAll(input_json);
+        try json_text.writeRawJsonUtf8(w, input_json);
         return;
     }
     var parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, input_json) catch {
@@ -1004,6 +1371,127 @@ pub fn serializeHookLifecycle(allocator: std.mem.Allocator, info: HookLifecycleI
     if (info.session_id.len > 0) {
         try w.writeAll(",\"session_id\":");
         try writeJsonString(w, info.session_id);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// The data behind one `system`/`permission_denied` event: "With
+/// `--output-format stream-json`, denials appear as `permission_denied` system
+/// messages, and the final result message lists them in `permission_denials`."
+///
+/// This is the first half of that sentence. The second half is
+/// `Result.permission_denials` (see `PermissionDenial`), which a consumer can
+/// only read after the run ends; this line is what tells it about the refusal
+/// while the run is still going. The two carry the same facts about the same
+/// call and neither replaces the other.
+pub const PermissionDeniedInfo = struct {
+    /// The tool whose call was refused.
+    tool_name: []const u8,
+    /// The refused call's input as a JSON object literal, or "" to omit the
+    /// key. The caller converts zcode's internal arg dialect
+    /// (`core/args_json.zig`); nothing is emitted here that was not a real
+    /// argument of a real call.
+    tool_input_json: []const u8 = "",
+    /// Why it was refused -- the same text the model was handed.
+    reason: []const u8 = "",
+    /// The permission mode in force at the refusal.
+    permission_mode: []const u8 = "",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize one `system`/`permission_denied` message to a single
+/// newline-terminated NDJSON line. Caller owns the returned slice.
+///
+/// `tool_use_id` is deliberately absent rather than guessed. zcode's
+/// permission gates fire at the point of refusal, where the only per-call id
+/// in scope is the one the hook layer synthesizes, not the model's own
+/// `tool_use` id (see `sdk/headless.zig`'s `ToolEvent` doc comment for the
+/// same documented gap). The run's `permission_denials` entries DO carry the
+/// real wire id, so a consumer that needs to correlate a refusal with the
+/// `tool_use` block reads it there; emitting a synthesized id here would look
+/// like that correlation while silently not being it.
+pub fn serializePermissionDenied(allocator: std.mem.Allocator, info: PermissionDeniedInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"permission_denied\",\"tool_name\":");
+    try writeJsonString(w, info.tool_name);
+    if (info.tool_input_json.len > 0) {
+        try w.writeAll(",\"tool_input\":");
+        // Same hardened writer the `tool_use` block uses: however an
+        // `input_json` goes wrong, the envelope stays one parseable line.
+        try writeToolInput(w, allocator, info.tool_input_json);
+    }
+    try w.writeAll(",\"reason\":");
+    try writeJsonString(w, info.reason);
+    if (info.permission_mode.len > 0) {
+        try w.writeAll(",\"permission_mode\":");
+        try writeJsonString(w, info.permission_mode);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
+    }
+    try w.writeAll("}");
+
+    try out.append('\n');
+    return finalizeNdjson(allocator, out.items());
+}
+
+/// The data behind one hook `systemMessage`: "Warning message shown to the
+/// user. In Agent SDK and `--output-format stream-json` output, it can arrive
+/// as an `SDKInformationalMessage`."
+pub const HookNoticeInfo = struct {
+    /// The hook's message, verbatim (after the engine's 10,000-character cap).
+    message: []const u8,
+    /// The canonical hook event name the message came from ("PostToolUse"),
+    /// so a consumer can say which hook is talking. Omitted when empty.
+    hook_event_name: []const u8 = "",
+    session_id: []const u8 = "",
+    uuid: []const u8 = "",
+};
+
+/// Serialize one hook `systemMessage` to a single newline-terminated NDJSON
+/// line. Caller owns the returned slice.
+///
+/// `subtype: "info"` and the `message` key, on the same `type: "system"`
+/// envelope `init`, `permission_denied` and `api_retry` already use: the
+/// documented name for this line is `SDKInformationalMessage`, and
+/// informational is what it is -- a note for the operator with no decision
+/// attached and nothing for the model in it.
+///
+/// `hook_event_name` rides along because a `systemMessage` is the only hook
+/// output a human reads directly, and "a hook warned you" is not actionable
+/// without knowing which. It is the same canonical spelling
+/// `serializeHookEventSystem` and `serializeHookLifecycle` put on the wire, so
+/// one event name means one string across every line a hook produces.
+pub fn serializeHookNotice(allocator: std.mem.Allocator, info: HookNoticeInfo) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"type\":\"system\",\"subtype\":\"info\",\"message\":");
+    try writeJsonString(w, info.message);
+    if (info.hook_event_name.len > 0) {
+        try w.writeAll(",\"hook_event_name\":");
+        try writeJsonString(w, info.hook_event_name);
+    }
+    if (info.session_id.len > 0) {
+        try w.writeAll(",\"session_id\":");
+        try writeJsonString(w, info.session_id);
+    }
+    if (info.uuid.len > 0) {
+        try w.writeAll(",\"uuid\":");
+        try writeJsonString(w, info.uuid);
     }
     try w.writeAll("}");
 
@@ -1280,25 +1768,119 @@ fn writeStringArray(w: *std.Io.Writer, key: []const u8, items: []const []const u
 /// Minimal JSON string escaper (quotes, backslash, C0 controls). Mirrors the
 /// escaper in core/sdk_message.zig so this module has no cross-dependency on
 /// it. U+2028 / U+2029 are handled by the finalizeNdjson pass, not here.
+/// Every string on the stream-json wire goes through here -- which is why it
+/// is the one place that has to guarantee valid UTF-8 as well as valid JSON.
+///
+/// It used to escape the JSON specials and the C0 controls and pass every byte
+/// >= 0x80 through raw. A tool result is arbitrary bytes, so one stray byte
+/// (`printf 'A\xe6B'`, or `cat -et` on a file with a Japanese cell, which
+/// renders the multibyte sequence in BSD meta-notation and splits the
+/// sequence) produced a line that is not valid UTF-8 and therefore, per RFC
+/// 8259 §8.1, not valid JSON. `sdk/stdout_guard.zig` then did its job and
+/// diverted that line to stderr -- so the run reported
+/// "1 line(s) were not valid NDJSON ... the stream is incomplete. This is a
+/// zcode bug", exited 1, and the host lost the whole `tool_result` event even
+/// though the tool had succeeded.
+///
+/// `core/json_text.zig` replaces each such byte with a visible U+FFFD, so the
+/// line is always emittable and the host always learns what the tool returned.
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
-        }
-    }
+    try json_text.writeChars(w, s);
     try w.writeByte('"');
+}
+
+test "writeJsonString keeps a line emittable whatever a tool returned" {
+    // The minimal live repro: one Bash call of `printf 'A\xe6B\n'`.
+    const alloc = testing.allocator;
+    const line = try serializeUserToolResult(alloc, "sess", "call_1", "A\xe6B\n", false, "u1");
+    defer alloc.free(line);
+
+    // Valid UTF-8, so the stdout guard has no reason to divert it...
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    // ...and it parses, with the substitution visible rather than silent.
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    defer parsed.deinit();
+    const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("A\u{FFFD}B\n", block.object.get("content").?.string);
+
+    // And the control characters stay legal escapes rather than replacements,
+    // so a NUL-delimited or ANSI-coloured tool output survives intact.
+    const ctrl = try serializeUserToolResult(alloc, "sess", "call_2", "a\x00b\x1b[0m", false, "u2");
+    defer alloc.free(ctrl);
+    var parsed_ctrl = try std.json.parseFromSlice(std.json.Value, alloc, ctrl, .{});
+    defer parsed_ctrl.deinit();
+    const ctrl_block = parsed_ctrl.value.object.get("message").?.object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("a\x00b\x1b[0m", ctrl_block.object.get("content").?.string);
+}
+
+test "writeToolInput's splice path cannot emit a line that is not valid UTF-8" {
+    // The sibling of the test above, on the one string on this wire that does
+    // NOT go through `writeJsonString`: a `tool_use` block's `input`, which is
+    // already a JSON document and is spliced in whole.
+    //
+    // `input_json` is assembled from the model's own `input_json_delta`
+    // frames exactly the way a `text_delta` is assembled, so a provider SSE
+    // frame that splits a multibyte sequence leaves a half-scalar in a tool
+    // call's arguments just as it does in a text block (see
+    // `core/streaming_chunks.zig`). It also comes back from
+    // `core/args_json.toJsonObject`, which re-emits a tool argument whose
+    // value came from a previous tool's output -- a file path with a Japanese
+    // component, read through a tool that mangled it.
+    //
+    // Such a payload carries no newline, so the fast path spliced it byte for
+    // byte and the line was invalid UTF-8 and therefore (RFC 8259 §8.1) not
+    // valid JSON: `sdk/stdout_guard.zig` diverted it and `src/main.zig` failed
+    // the run with "1 line(s) were not valid NDJSON ... This is a zcode bug",
+    // exit 1 -- with the `tool_use` half of the documented
+    // `tool_use`/`tool_result` pair lost.
+    const alloc = testing.allocator;
+    const bad_input = "{\"path\":\"a\xe6b\"}";
+    try testing.expect(std.mem.indexOfAny(u8, bad_input, "\n\r") == null);
+
+    const line = try serializeAssistant(alloc, .{
+        .session_id = "sess",
+        .content = &.{.{ .tool_use = .{ .id = "call_1", .name = "Read", .input_json = bad_input } }},
+        .uuid = "u1",
+    });
+    defer alloc.free(line);
+
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    defer parsed.deinit();
+    const block = parsed.value.object.get("message").?.object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings("tool_use", block.get("type").?.string);
+    // Still a JSON OBJECT, not a stringified fallback: the substitution is
+    // inside the string literal, so the document's shape is untouched.
+    try testing.expectEqualStrings("a\u{FFFD}b", block.get("input").?.object.get("path").?.string);
+
+    // The same splice reaches the wire from the permission-denied event.
+    const denied = try serializePermissionDenied(alloc, .{
+        .tool_name = "Read",
+        .tool_input_json = bad_input,
+        .reason = "not allowed",
+    });
+    defer alloc.free(denied);
+    try testing.expect(std.unicode.utf8ValidateSlice(denied));
+    var parsed_denied = try std.json.parseFromSlice(std.json.Value, alloc, denied, .{});
+    defer parsed_denied.deinit();
+    try testing.expectEqualStrings(
+        "a\u{FFFD}b",
+        parsed_denied.value.object.get("tool_input").?.object.get("path").?.string,
+    );
+
+    // And a valid multibyte input is still spliced through untouched -- the
+    // encoder only ever touches a byte that cannot be part of a scalar.
+    const good = try serializeAssistant(alloc, .{
+        .session_id = "sess",
+        .content = &.{.{ .tool_use = .{ .id = "call_2", .name = "Read", .input_json = "{\"path\":\"日本/ok\"}" } }},
+        .uuid = "u2",
+    });
+    defer alloc.free(good);
+    var parsed_good = try std.json.parseFromSlice(std.json.Value, alloc, good, .{});
+    defer parsed_good.deinit();
+    const good_block = parsed_good.value.object.get("message").?.object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings("日本/ok", good_block.get("input").?.object.get("path").?.string);
 }
 
 const testing = std.testing;
@@ -1426,6 +2008,60 @@ test "serializeResult: permission_denials array carries entries" {
     try testing.expectEqual(@as(usize, 1), arr.items.len);
     try testing.expectEqualStrings("Bash", arr.items[0].object.get("tool_name").?.string);
     try testing.expectEqualStrings("tu-1", arr.items[0].object.get("tool_use_id").?.string);
+}
+
+test "bench-r21: serializeResult carries deferred_tool_use beside stop_reason" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .subtype = .success,
+        .stop_reason = "tool_deferred",
+        .deferred_tool_use = .{
+            .id = "toolu_defer_1",
+            .name = "Bash",
+            .input_json = "{\"command\":\"mkdir deferred\"}",
+        },
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    // A clean end, not a failure -- that is what makes the call resumable.
+    try testing.expectEqualStrings("success", obj.get("subtype").?.string);
+    try testing.expectEqual(false, obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("tool_deferred", obj.get("stop_reason").?.string);
+    const d = obj.get("deferred_tool_use").?.object;
+    try testing.expectEqualStrings("toolu_defer_1", d.get("id").?.string);
+    try testing.expectEqualStrings("Bash", d.get("name").?.string);
+    // `input` is the raw JSON object, written through verbatim.
+    try testing.expectEqualStrings("mkdir deferred", d.get("input").?.object.get("command").?.string);
+    // A deferral is not a denial, so nothing lands in the denial array.
+    try testing.expectEqual(@as(usize, 0), obj.get("permission_denials").?.array.items.len);
+}
+
+test "bench-r21: serializeResult omits deferred_tool_use when no call is pending" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{ .subtype = .success, .stop_reason = "end_turn" }, &.{});
+    defer allocator.free(line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    // Absent, not null: a host that reads the key at all reads it to decide
+    // whether something needs resuming.
+    try testing.expect(parsed.value.object.get("deferred_tool_use") == null);
+
+    // And the `input` key is omitted rather than faked when the call's
+    // arguments could not be rendered as a JSON object.
+    const no_input = try serializeResult(allocator, .{
+        .subtype = .success,
+        .stop_reason = "tool_deferred",
+        .deferred_tool_use = .{ .id = "toolu_x", .name = "Bash" },
+    }, &.{});
+    defer allocator.free(no_input);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, no_input, .{});
+    defer p2.deinit();
+    const d2 = p2.value.object.get("deferred_tool_use").?.object;
+    try testing.expectEqualStrings("toolu_x", d2.get("id").?.string);
+    try testing.expect(d2.get("input") == null);
 }
 
 test "serializeInit: system init carries tools, model, cwd, version" {
@@ -1749,6 +2385,100 @@ test "serializeHookLifecycle: started carries no output fields, response carries
     try testing.expectEqualStrings("u-1", o2.get("uuid").?.string);
 }
 
+test "serializePermissionDenied: the documented system/permission_denied shape" {
+    const allocator = testing.allocator;
+    const line = try serializePermissionDenied(allocator, .{
+        .tool_name = "Bash",
+        .tool_input_json = "{\"command\":\"mkdir denied-live\"}",
+        .reason = "nobody can approve this request",
+        .permission_mode = "dontAsk",
+        .session_id = "sess-pd",
+        .uuid = "u-pd",
+    });
+    defer allocator.free(line);
+
+    // Exactly one line: a stream-json consumer reads it with a line reader.
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("Bash", obj.get("tool_name").?.string);
+    // `tool_input` is the refused call's real input, as an object (not a
+    // string holding JSON) -- the same spelling `permission_denials` uses.
+    try testing.expectEqualStrings("mkdir denied-live", obj.get("tool_input").?.object.get("command").?.string);
+    try testing.expectEqualStrings("nobody can approve this request", obj.get("reason").?.string);
+    try testing.expectEqualStrings("dontAsk", obj.get("permission_mode").?.string);
+    try testing.expectEqualStrings("sess-pd", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-pd", obj.get("uuid").?.string);
+}
+
+test "serializePermissionDenied: a newline-bearing input cannot break the line" {
+    const allocator = testing.allocator;
+    // Same last-line-of-defence property the `tool_use` block has: the
+    // envelope must stay one parseable line however the input goes wrong.
+    const line = try serializePermissionDenied(allocator, .{
+        .tool_name = "Bash",
+        .tool_input_json = "{\"command\":\"echo hi\n\"}",
+        .reason = "denied\nby rule",
+    });
+    defer allocator.free(line);
+
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("permission_denied", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("denied\nby rule", obj.get("reason").?.string);
+    // An input with no arguments at all omits the key rather than inventing
+    // an empty object.
+    const bare = try serializePermissionDenied(allocator, .{ .tool_name = "Write", .reason = "denied" });
+    defer allocator.free(bare);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    defer p2.deinit();
+    try testing.expect(p2.value.object.get("tool_input") == null);
+    try testing.expect(p2.value.object.get("permission_mode") == null);
+    // `reason` is always present, so a consumer can read it unconditionally.
+    try testing.expectEqualStrings("denied", p2.value.object.get("reason").?.string);
+}
+
+test "bench-r17: serializeHookNotice carries a hook's systemMessage" {
+    const allocator = testing.allocator;
+    const line = try serializeHookNotice(allocator, .{
+        .message = "the deploy window closes at 16:00",
+        .hook_event_name = "PostToolUse",
+        .session_id = "sess-hn",
+        .uuid = "u-hn",
+    });
+    defer allocator.free(line);
+
+    // One line: a stream-json consumer reads it with a line reader.
+    try testing.expectEqual(@as(usize, line.len - 1), std.mem.indexOfScalar(u8, line, '\n').?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("info", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("the deploy window closes at 16:00", obj.get("message").?.string);
+    try testing.expectEqualStrings("PostToolUse", obj.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("sess-hn", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-hn", obj.get("uuid").?.string);
+
+    // A multi-line warning stays one parseable line, and the optional keys
+    // are omitted rather than emitted empty.
+    const bare = try serializeHookNotice(allocator, .{ .message = "two\nlines" });
+    defer allocator.free(bare);
+    try testing.expectEqual(@as(usize, bare.len - 1), std.mem.indexOfScalar(u8, bare, '\n').?);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, bare, .{});
+    defer p2.deinit();
+    try testing.expectEqualStrings("two\nlines", p2.value.object.get("message").?.string);
+    try testing.expect(p2.value.object.get("hook_event_name") == null);
+    try testing.expect(p2.value.object.get("session_id") == null);
+}
+
 test "serializeHookEventSystem: omits optional context when empty" {
     const allocator = testing.allocator;
     const line = try serializeHookEventSystem(allocator, "Stop", "", "", "");
@@ -1911,9 +2641,140 @@ test "serializeResult: usage and modelUsage carry cache token fields and shape-s
     try testing.expectEqualStrings("standard", usage.get("service_tier").?.string);
     try testing.expect(usage.get("output_tokens_details").?.object.get("thinking_tokens") != null);
 
+    // The per-model entry is the OTHER documented schema: it must not have
+    // picked up `usage`'s snake_case keys or its shape-stability block.
     const model_usage = parsed.value.object.get("modelUsage").?.object.get("claude-sonnet-4").?.object;
-    try testing.expectEqual(@as(i64, 3), model_usage.get("cache_creation_input_tokens").?.integer);
-    try testing.expectEqual(@as(i64, 7), model_usage.get("cache_read_input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 3), model_usage.get("cacheCreationInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 7), model_usage.get("cacheReadInputTokens").?.integer);
+    try testing.expect(model_usage.get("cache_creation_input_tokens") == null);
+    try testing.expect(model_usage.get("cache_read_input_tokens") == null);
+    try testing.expect(model_usage.get("service_tier") == null);
+}
+
+test "serializeResult: the modelUsage entry carries the documented ModelUsage shape" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .success,
+        .model = "claude-sonnet-4-5-20250929",
+        .total_cost_usd = 0.0042,
+        .usage = .{
+            .input_tokens = 643,
+            .output_tokens = 11,
+            .cache_creation_input_tokens = 256,
+            .cache_read_input_tokens = 2048,
+        },
+        .model_context_window = 200_000,
+        .max_output_tokens = 16_384,
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const entry = parsed.value.object.get("modelUsage").?.object
+        .get("claude-sonnet-4-5-20250929").?.object;
+
+    // Every non-optional field of the documented `ModelUsage` type, in the
+    // documented spelling. A breakdown keyed by the model but written in the
+    // `usage` block's schema is not the breakdown a scripted caller reads.
+    try testing.expectEqual(@as(i64, 643), entry.get("inputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 11), entry.get("outputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 256), entry.get("cacheCreationInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 2048), entry.get("cacheReadInputTokens").?.integer);
+    try testing.expectEqual(@as(i64, 0), entry.get("webSearchRequests").?.integer);
+    try testing.expectApproxEqAbs(@as(f64, 0.0042), entry.get("costUSD").?.float, 1e-9);
+    try testing.expectEqual(@as(i64, 200_000), entry.get("contextWindow").?.integer);
+    try testing.expectEqual(@as(i64, 16_384), entry.get("maxOutputTokens").?.integer);
+
+    // `usage` keeps the API's own snake_case block -- the two schemas are
+    // serialized by two writers and neither may drift into the other.
+    const usage = parsed.value.object.get("usage").?.object;
+    try testing.expectEqual(@as(i64, 643), usage.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 2048), usage.get("cache_read_input_tokens").?.integer);
+    try testing.expect(usage.get("inputTokens") == null);
+}
+
+test "serializeResult: the error arm carries errors[] alongside the accounting fields" {
+    const allocator = testing.allocator;
+    const result = Result{
+        .subtype = .error_max_turns,
+        .session_id = "sess-err",
+        .result_text = "Reached the maximum number of turns.",
+        .num_turns = 4,
+        .total_cost_usd = 0.0031,
+        .usage = .{ .input_tokens = 2048, .output_tokens = 36 },
+        .model = "claude-sonnet-4-5-20250929",
+        .model_context_window = 200_000,
+        .max_output_tokens = 16_384,
+        .duration_ms = 4100,
+        .duration_api_ms = 900,
+        .uuid = "11111111-2222-4333-8444-555555555555",
+    };
+    const line = try serializeResult(allocator, result, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // The error arm loses `result` in the reference and gains `errors`; zcode
+    // keeps `result` (so `jq -r .result` still reports the failure) and must
+    // additionally publish the array form.
+    const errors = obj.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings("Reached the maximum number of turns.", errors[0].string);
+    try testing.expectEqualStrings("Reached the maximum number of turns.", obj.get("error").?.string);
+
+    // Everything the success arm accounts for is still here: a failed run
+    // spent the tokens, and whoever bills from the envelope needs them.
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqual(@as(i64, 4), obj.get("num_turns").?.integer);
+    try testing.expectEqual(@as(i64, 4100), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 2048), obj.get("usage").?.object.get("input_tokens").?.integer);
+    try testing.expect(obj.get("total_cost_usd").?.float > 0);
+    try testing.expect(obj.get("permission_denials").? == .array);
+    try testing.expectEqual(
+        @as(i64, 200_000),
+        obj.get("modelUsage").?.object.get("claude-sonnet-4-5-20250929").?.object
+            .get("contextWindow").?.integer,
+    );
+    try testing.expectEqualStrings("sess-err", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("11111111-2222-4333-8444-555555555555", obj.get("uuid").?.string);
+}
+
+test "serializeResult: a caller-supplied errors list is serialized verbatim" {
+    const allocator = testing.allocator;
+    const msgs = [_][]const u8{ "first failure", "second failure" };
+    const line = try serializeResult(allocator, .{
+        .subtype = .error_during_execution,
+        .result_text = "second failure",
+        .errors = &msgs,
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const errors = parsed.value.object.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 2), errors.len);
+    try testing.expectEqualStrings("first failure", errors[0].string);
+    try testing.expectEqualStrings("second failure", errors[1].string);
+}
+
+test "serializeResult: the success arm has no errors key" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .subtype = .success,
+        .result_text = "all good",
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    // `errors` belongs to the error arm only: on a successful run its
+    // presence would tell a consumer branching on it that something failed.
+    try testing.expect(parsed.value.object.get("errors") == null);
+    try testing.expect(parsed.value.object.get("error") == null);
+    try testing.expectEqualStrings("all good", parsed.value.object.get("result").?.string);
 }
 
 // ── headless-sdk-08/missed-182/missed-184: assistant content blocks ────────
@@ -1947,7 +2808,59 @@ test "serializeAssistant: text-only message carries model, id, stop_reason, usag
     try testing.expectEqualStrings("all done", content[0].object.get("text").?.string);
 }
 
-test "serializeAssistant: in-progress tool_use event omits stop_reason/usage (null stop_reason)" {
+test "serializeResult: the measured durations ride on the envelope" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .session_id = "sess-dur",
+        .result_text = "done",
+        .num_turns = 2,
+        .duration_ms = 1734,
+        .duration_api_ms = 421,
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    // Both documented fields are serialized unconditionally, so a builder that
+    // forgets to fill them ships 0/0 -- a run that took no time and spent none
+    // of it on the model. These are the values a measured span would hand over.
+    try testing.expectEqual(@as(i64, 1734), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 421), obj.get("duration_api_ms").?.integer);
+}
+
+test "serializeAssistant: a mid-turn tool_use event carries its own step's usage" {
+    const allocator = testing.allocator;
+    const line = try serializeAssistant(allocator, .{
+        .session_id = "sess-1",
+        .uuid = "u-9",
+        .model = "mock-agent",
+        .message_id = "msg-sess-1-1",
+        // The step that REQUESTED this call, not the run total.
+        .usage = .{
+            .input_tokens = 1201,
+            .output_tokens = 17,
+            .cache_creation_input_tokens = 64,
+            .cache_read_input_tokens = 0,
+        },
+        .content = &.{.{ .tool_use = .{ .id = "tu-7", .name = "Bash", .input_json = "{\"command\":\"ls\"}" } }},
+    });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("message").?.object;
+    // Per-step usage is present on an in-progress event; stop_reason still is
+    // not, because the turn has not concluded.
+    try testing.expect(message.get("stop_reason").? == .null);
+    const usage = message.get("usage").?.object;
+    try testing.expectEqual(@as(i64, 1201), usage.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 64), usage.get("cache_creation_input_tokens").?.integer);
+    // The de-duplication key every event from one response shares.
+    try testing.expectEqualStrings("msg-sess-1-1", message.get("id").?.string);
+}
+
+test "serializeAssistant: an event with no response behind it omits usage (null stop_reason)" {
     const allocator = testing.allocator;
     const line = try serializeAssistant(allocator, .{
         .session_id = "sess-1",
@@ -2215,4 +3128,100 @@ test "serializeInit: plugin_errors is omitted entirely when nothing failed, and 
     const first = parsed.value.object.get("plugin_errors").?.array.items[0].object;
     try testing.expectEqualStrings("", first.get("message").?.string);
     try testing.expect(first.get("path") == null);
+}
+
+test "bench-r15 startup failure: the documented error_during_execution result" {
+    const allocator = testing.allocator;
+    const message = "Temp directory /tmp/claude-501 is not a directory (may be an attacker-planted symlink). Refusing to use it.";
+    const line = try serializeStartupFailureResult(
+        allocator,
+        .temp_dir_unusable,
+        message,
+        "",
+        "u-startup",
+    );
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("result", obj.get("type").?.string);
+    try testing.expectEqualStrings("error_during_execution", obj.get("subtype").?.string);
+    try testing.expectEqual(true, obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("temp_dir_unusable", obj.get("startup_failure_reason").?.string);
+
+    // "That result carries zeroed totals, and its `errors` array carries the
+    // failure message."
+    try testing.expectEqual(@as(i64, 0), obj.get("num_turns").?.integer);
+    try testing.expectEqual(@as(f64, 0), switch (obj.get("total_cost_usd").?) {
+        .integer => |i| @as(f64, @floatFromInt(i)),
+        .float => |f| f,
+        else => unreachable,
+    });
+    try testing.expectEqual(@as(i64, 0), obj.get("duration_ms").?.integer);
+    try testing.expectEqual(@as(i64, 0), obj.get("usage").?.object.get("input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 0), obj.get("usage").?.object.get("output_tokens").?.integer);
+    const errors = obj.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings(message, errors[0].string);
+}
+
+// "The field is absent on every other result" -- a host branches on the key's
+// presence to decide between offering a fix and retrying, so a normal failure
+// must not carry one.
+test "bench-r15 startup failure: startup_failure_reason is absent on an ordinary result" {
+    const allocator = testing.allocator;
+
+    const ok = try serializeResult(allocator, .{ .subtype = .success, .result_text = "done" }, &.{});
+    defer allocator.free(ok);
+    try testing.expect(std.mem.indexOf(u8, ok, "startup_failure_reason") == null);
+
+    const failed = try serializeResult(
+        allocator,
+        .{ .subtype = .error_max_turns, .result_text = "out of turns" },
+        &.{},
+    );
+    defer allocator.free(failed);
+    try testing.expect(std.mem.indexOf(u8, failed, "startup_failure_reason") == null);
+}
+
+// The wire spelling of every documented SDKStartupFailureReason value is its
+// tag name, so a rename cannot silently change the contract a host switches
+// on.
+test "bench-r15 startup failure: every reason spells itself on the wire" {
+    const info = @typeInfo(StartupFailureReason).@"enum";
+    inline for (info.field_names, 0..) |name, idx| {
+        const value: StartupFailureReason = @fromBackingInt(@intCast(idx));
+        try testing.expectEqualStrings(name, value.toString());
+    }
+    try testing.expectEqualStrings("temp_dir_unusable", StartupFailureReason.temp_dir_unusable.toString());
+    try testing.expectEqualStrings("config_file_invalid", StartupFailureReason.config_file_invalid.toString());
+}
+
+test "bench-r15 session state: the documented SDKSessionStateChangedMessage shape" {
+    const allocator = testing.allocator;
+    const line = try serializeSessionStateChanged(allocator, .idle, "sess-state", "u-state");
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqualStrings("system", obj.get("type").?.string);
+    try testing.expectEqualStrings("session_state_changed", obj.get("subtype").?.string);
+    try testing.expectEqualStrings("idle", obj.get("state").?.string);
+    try testing.expectEqualStrings("sess-state", obj.get("session_id").?.string);
+    try testing.expectEqualStrings("u-state", obj.get("uuid").?.string);
+    try testing.expect(std.mem.endsWith(u8, line, "\n"));
+}
+
+test "bench-r15 session state: the three documented state values" {
+    const allocator = testing.allocator;
+    for ([_]SessionState{ .running, .idle, .requires_action }) |state| {
+        const line = try serializeSessionStateChanged(allocator, state, "s", "u");
+        defer allocator.free(line);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(state.toString(), parsed.value.object.get("state").?.string);
+    }
+    try testing.expectEqualStrings("requires_action", SessionState.requires_action.toString());
 }

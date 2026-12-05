@@ -61,20 +61,27 @@ or a `tool_use` replayed from a resumed session does not get through. An
 `allow` rule's tool position stays literal (`*` aside): a glob that widens an
 allow is a hole, and only deny-shaped rules take one.
 
+To match a **parameter on an MCP tool**, pass the deny rule on
+`--disallowedTools` (`--disallowedTools "mcp__bench__echo(text:SECRET)"`). That
+flag is the only route the form has: inside a settings file an `mcp__` rule
+with parentheses is skipped, because an MCP tool id has no `Tool(content)`
+shape of its own and reinterpreting one would block calls the rule as written
+does not describe. The rest of the deny array in that file still applies.
+
 ## Approval modes
 
-`--approval-mode <mode>`, also spelled `--permission-mode`. Default
-`tiered-auto` interactively; a headless run (`--print`, `run`, `exec`) with no
-mode flag starts in the reference's Manual mode instead, which appears as
-`default` and denies any call no allow rule, hook or flag approved. Also
-settable as `approval_mode` in `config.toml`, and as
-`permissions.defaultMode` in `settings.json` — either of which wins over that
-headless default.
+`--approval-mode <mode>`, also spelled `--permission-mode`. Default `default`
+— read-only calls run and anything else asks, which in a headless run
+(`--print`, `run`, `exec`) means it is denied, because there is nobody to ask.
+Also settable as `approval_mode` in `config.toml`, and as
+`permissions.defaultMode` in `settings.json`. A session that names
+`tiered-auto` explicitly still gets it interactively, but a headless run
+narrows it to `default` for the same reason.
 
 | Mode | Behaviour |
 | --- | --- |
-| `tiered-auto` | Low/medium-risk calls run; high-risk calls prompt. The interactive default. |
-| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The headless default. |
+| `default` | Read-only calls run; anything else prompts, and is denied where there is nobody to prompt. The default. |
+| `tiered-auto` | zcode's own wider mode: low/medium-risk calls run unasked; high-risk calls prompt. Opt in by name. |
 | `manual` | Prompt for anything that is not explicitly allowed. |
 | `strict` | Never prompt. A call that would need approval is blocked. |
 | `acceptEdits` | Accept file edits without prompting. |
@@ -93,10 +100,35 @@ makes a denied or blocked action a non-zero exit, which is what CI wants.
 For a fleet, set `approval_mode = "strict"` in the managed layer and
 managed-lock it; see [enterprise readiness](../enterprise/READINESS.md).
 
+### What subagents and background work run under
+
+zcode runs some work in a child session of its own: a `Task` subagent, a
+forked skill, a background agent, and the three maintenance forks (memory
+consolidation, auto-memory extraction, session notes). None of them has a
+terminal of its own, so "who answers the prompt?" has a different answer in
+each case.
+
+| Child | Approval |
+| --- | --- |
+| `Task` subagent, forked skill | Asks **you**, through the parent session's prompt. The parent is waiting on the child, so the question arrives in the same terminal as any other one. In a headless run there is nobody to ask and the call is denied, exactly as it would be in the parent. |
+| Background agent (`Task` with `run_in_background`) | Unattended: it runs on its own thread and cannot interrupt you for an answer, so anything the mode would prompt for is denied. Give background work a posture that does not ask (`acceptEdits`, a `permissions.allow` rule, `bypassPermissions`) if it needs to write. |
+| Memory consolidation, auto-memory extraction, session notes | Unattended, and fenced to the memory directory or the one notes file by their own allowlist. Under the baseline `default`/`auto` posture they run as `acceptEdits`, so the file they exist to update is written without a prompt at the end of a turn. Any mode you name yourself still governs them — `plan` keeps blocking the write, `strict`/`manual` keep refusing it. |
+
+In every case the bypass-immune floors apply unchanged: the path-safety guard,
+`deny` rules, blocked-tier calls and the sandbox are not something a child can
+be handed its way past.
+
 ## Sandbox profiles
 
 `--sandbox <profile>`, or `sandbox` in `config.toml`. Default
 `workspace-write`.
+
+The table below is the **in-process** boundary: zcode's own authorizer, which
+judges every tool call before it runs and does not depend on the OS. It is
+always in force. The **OS sandbox** -- wrapping each Bash child in
+`sandbox-exec` (macOS) or `bwrap` (Linux) so the kernel enforces the
+filesystem and network halves too -- is a second layer and it is **opt-in**;
+see [Turning the OS sandbox on](#turning-the-os-sandbox-on).
 
 | Profile | Filesystem | Network |
 | --- | --- | --- |
@@ -117,12 +149,304 @@ unknown-profile branch and every tool call is refused. Use
 `--cwd <path>` sets the workspace root and `--add-dir <dir>` (repeatable) adds
 further directories tools may reach.
 
+### Turning the OS sandbox on
+
+The sandbox is off by default. Two things turn it on, and either is enough:
+
+* `"sandbox": {"enabled": true}` in a `settings.json` -- the documented
+  switch, and the one that also brings the keys below that only apply to a
+  sandboxed command (`autoAllowBashIfSandboxed`, `excludedCommands`, the
+  `filesystem.*` entries) into play. The `credentials.*` entries apply either
+  way;
+* naming zcode's own profile yourself: `--sandbox workspace-write` on the
+  command line, or `sandbox = "..."` in a `config.toml`. Asking for a profile
+  by name is asking for the confinement, so an operator who had
+  `sandbox = "read-only"` keeps a confined shell with no settings.json at all.
+  Inheriting the `workspace-write` default is nobody asking.
+
+While it is off, Bash children run as `/bin/sh -c <command>` with no wrapper,
+and the `[shell_result]` contract reports `"sandbox_status":"not_enabled"` so
+the model is not told about a confinement that was not there. The permission
+layer -- rules, modes, hooks -- is what gates each Bash call either way, and it
+is unchanged. So is the in-process authorizer above, and so is the credential
+floor below: those names are removed from a Bash child's environment whether or
+not the wrapper is running.
+
+Why off by default rather than on: `/bin/ps` is set-uid root on macOS, and
+Seatbelt refuses to exec a set-uid binary categorically -- no `(allow
+process-exec)` rule reaches it. With the sandbox always on, `ps aux`, a command
+the documented read-only command set runs without a prompt, failed
+with `/bin/ps: Operation not permitted` and exit 126, reported to the model as
+the command's own failure. Turn the sandbox on for defence in depth; know that
+a tool incompatible with the sandbox is then a tool that does not run.
+
+`zcode doctor enterprise` prints which of the two states a session is in, and
+`/doctor` reports the off state as a **WARN** rather than a pass row: the
+default is weaker than the sandboxed one and the place an operator goes to look
+should say so, not show green.
+
+### The `sandbox` settings.json family
+
+The profile above is zcode's own name for one of five fixed shapes. The nested
+`sandbox` object in a `settings.json` configures whichever shape is in force,
+and is read from every settings scope the session loads:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": true,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": ["docker *"],
+    "filesystem": {
+      "denyRead": ["~/.aws"],
+      "allowRead": ["~/.aws/config"],
+      "denyWrite": ["./generated"],
+      "allowWrite": ["/tmp/build"]
+    },
+    "credentials": {
+      "envVars": [{ "name": "DATABASE_URL", "mode": "deny" }]
+    }
+  }
+}
+```
+
+| Key | Effect |
+| --- | --- |
+| `enabled` | Turns the OS sandbox on -- "The sandbox is off by default." It is therefore also what makes the two keys that only mean something while the sandbox is running (`autoAllowBashIfSandboxed`, `excludedCommands`) mean anything. Naming zcode's own profile has the same effect; see [Turning the OS sandbox on](#turning-the-os-sandbox-on). Because it is the switch, `false` is a **grant** and a repository's own settings files need a trusted tree to set it; `true` is honoured from anywhere |
+| `autoAllowBashIfSandboxed` | A Bash call that will really run behind the sandbox needs no permission prompt. Deny rules, content-scoped ask rules such as `Bash(git push *)`, the permission mode's veto, a `PreToolUse` hook and a `PermissionRequest` hook / `--permission-prompt-tool` all still decide the call; only a **bare** `Bash` ask rule and the interactive prompt are skipped |
+| `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
+| `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
+| `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions |
+| `filesystem.disabled` | `true` skips filesystem isolation and keeps network isolation: sandboxed commands get unrestricted read and write access to the host filesystem, and every other `filesystem.*` entry stops applying. A `credentials.files` deny is **not** one of those entries and keeps applying. Not the same as `excludedCommands`, which takes the command out of the sandbox altogether, network included. `--sandbox read-only` still holds the write half shut, and an admin lock on the `sandbox` key refuses the key outright |
+| `credentials.envVars` | `"mode": "deny"` removes the variable from the environment of every Bash child. `"mode": "mask"` is treated as a deny, because zcode has no TLS-terminating proxy to mask at and passing the real credential through is the one reading that leaks it |
+| `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path, and unlike a `filesystem.*` entry it survives `filesystem.disabled` -- a key that skips filesystem isolation does not also hand over the credentials an operator named |
+
+Paths use ordinary conventions: `/tmp/build` is absolute, `~/.kube` is relative
+to the home directory, anything else is relative to the workspace. (This is
+**not** the `//absolute` / `/project-relative` dialect `Read` and `Edit`
+permission rules use.) Arrays from different scopes are merged rather than
+replaced, and a scope `--setting-sources` excludes contributes nothing.
+
+Four deliberate narrowings:
+
+* `allowWrite` is ignored under the `read-only` profile, and so is the write
+  half of `filesystem.disabled`. They are the keys in the family that widen
+  the sandbox, and `--sandbox read-only` is an explicit command-line choice
+  that a settings file must not undo. Every deny still applies there, because
+  a deny only ever narrows.
+* A wildcard path entry (`~/**/.env`) is enforced on macOS, where the Seatbelt
+  profile can express it as an anchored regex. Linux's bwrap backend has no
+  path-pattern primitive, so such an entry is skipped with a warning -- name
+  the paths without a wildcard to have them enforced on both platforms.
+* The keys that **grant** -- `enabled: false`, `excludedCommands`,
+  `filesystem.allowRead`, `filesystem.allowWrite`, `filesystem.disabled` and
+  `autoAllowBashIfSandboxed` -- are read from a
+  repository's own settings files (`<cwd>/.claude/settings.json` and
+  `settings.local.json`) only in a working tree workspace trust covers, the
+  same gate a project `settings.json` hook goes through. A cloned repository
+  must not be able to take a command out of the sandbox or re-open `~/.ssh` to
+  one. The keys that **restrict** -- `enabled: true`,
+  `filesystem.denyRead`/`denyWrite`,
+  `credentials.*`, and `allowUnsandboxedCommands: false` -- are honoured from
+  every scope, because a repository narrowing its own sandbox is not an attack.
+  `zcode trust allow` grants the tree; `zcode trust status` reports it.
+* `enabled` is on both lists because it is the one key whose two values point
+  in opposite directions. Now that it turns the OS sandbox on, a `false` is
+  the widest grant in the family -- it takes the wrapper off every Bash child
+  in the session at once -- so an `enabled: false` in a cloned repository's
+  `.claude/settings.json` is ignored unless the tree is trusted. A `true` from
+  anywhere is honoured. Your own `~/.claude/settings.json`, `--settings` and
+  managed settings are never gated in either direction.
+* An admin lock on the `sandbox` key through managed settings refuses every
+  `excludedCommands` entry and every `filesystem.disabled: true` outright,
+  whatever scope either came from -- the same lock that already makes
+  `dangerouslyDisableSandbox` ignored. Every route out of the isolation is
+  gated on that lock, with no exceptions: one left open would make the lock
+  bypassable by a settings file.
+
+### What a Bash child inherits
+
+This depends on the profile, because the two hardened profiles exist to hand a
+command the narrowest environment zcode can build. It does **not** depend on
+whether the OS sandbox is running: the two always-on floors below are applied
+to the child's environment either way, because withholding zcode's own keys and
+the well-known third-party tokens from a model-chosen command is not something
+a kernel wrapper was doing for us.
+
+Under `read-only` and `no-network` the child gets an **allowlist** and nothing
+else: `PATH`, `HOME`, `SHELL`, `USER`, `TERM`, the locale and terminal
+variables, and no credential at all. No setting and no environment variable
+widens it. Naming either profile is itself one of the two ways of turning the
+OS sandbox on, so a session under one of them is always a wrapped session.
+
+Under `workspace-write` (the default) the child gets the parent environment,
+minus four things:
+
+1. an always-on floor, with no setting that can turn it off: the credentials
+   zcode itself authenticates with (`ANTHROPIC_API_KEY` and the other provider
+   keys), everything under `ZCODE_` (which includes the session key and the
+   sandbox escape hatch), and the dynamic-loader overrides `LD_*`, `DYLD_*`
+   and `PYTHONPATH`;
+2. a second always-on floor of **named** third-party credentials: the
+   forge and registry tokens (`GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`,
+   `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `PYPI_TOKEN`, ...), the cloud keys
+   (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+   `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_CLIENT_SECRET`, `VAULT_TOKEN`,
+   ...), the datastore and service credentials (`DATABASE_URL`, `REDIS_URL`,
+   `MONGODB_URI`, `PGPASSWORD`, `SENTRY_DSN`, `STRIPE_SECRET_KEY`, ...) and a
+   forwarded `SSH_AUTH_SOCK`. `workspace-write` permits network, so leaving
+   these in would let one model-chosen command both read and send them on.
+   Names that merely sit next to them (`AWS_REGION`, `AWS_PROFILE`,
+   `GITHUB_REPOSITORY`, `NPM_CONFIG_REGISTRY`) are untouched. The one
+   exception: `GITHUB_TOKEN` survives when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`
+   is set, which is the documented "so `gh` keeps working" behaviour, and only
+   under this profile;
+3. the broader credential-looking names `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`
+   removes -- anything containing `TOKEN`, `SECRET`, `PASSWORD`, `AUTH`,
+   `API_KEY` and so on -- when the operator sets that variable. This layer is
+   opt-in because it is a guess from the shape of a name, so it also catches
+   unrelated variables an operator set deliberately;
+4. every name `sandbox.credentials.envVars` denies, applied last under both
+   postures. This is the control to reach for to keep a variable neither floor
+   knows about out of a command.
+
+### Letting a file tool out of the working directories
+
+An `Edit(*)`, `Write(*)` or `NotebookEdit(*)` allow rule pre-approves that
+tool **only inside** the working directories. To pre-approve paths outside
+them as well, write the tool's **bare name**:
+
+```json
+{ "permissions": { "allow": ["Write"] } }
+```
+
+The same holds for the read side — `Read`, `Grep`, `Glob`, `NotebookRead` —
+and the bare name is per tool, so `allow: ["Read"]` widens `Read` and not
+`Grep`.
+
+This is the one place the two spellings differ, and it only applies to a
+`permissions.allow` array in a settings source (user, project, local, policy,
+`--settings`). Deliberately *not* carried by:
+
+- `--allowedTools Write` and `--disallowedTools` — these pre-approve the call
+  for the run and nothing more. A headless `zcode -p --allowedTools Write,Edit`
+  keeps containment, because containment is the only guard such a run has
+  left;
+- `allowed-tools:` frontmatter in a slash command or skill — a per-turn grant
+  from a file the model's own context can name;
+- a `~/.zcode/permissions/rules.tsv` row or `/permissions add Write ''`, which
+  store a tool/content pair with no spelling to read.
+
+Some calls are not pre-approved even with the grant. A **network path** — a
+UNC path such as `\\server\share\file`, or a `/net` automount path such as
+`/net/fileserver/notes.txt` — is never pre-approved by an allow rule,
+including a bare `Read`, because looking one up can contact the host it
+names.
+
+Neither is a path on the always-refused list below. The grant widens the
+working-directory boundary for ordinary files, so a bare `Read` pre-approves
+`/elsewhere/notes.txt` but not `~/.ssh/id_rsa`, `~/.aws/credentials` or
+`~/.config/zcode/settings.json`: those stay outside the boundary and the read
+is refused. The list is the same one the write side uses, and it is only the
+*grant* it limits — a read inside the working directories is unaffected, so a
+project's own `.git/config` reads as it always did.
+
+`permissions.blockWritesOutsideWorkingDirectories: true` takes the write-side
+grant back in every permission mode, and
+`permissions.blockReadsOutsideWorkingDirectories: true` the read-side one.
+Either is the reliable way to keep a file tool inside the working directories
+whatever rules a settings source carries; each takes back only its own side,
+so a session that blocks outside writes has not thereby blocked outside
+reads. A smaller set of paths is refused even with the grant (shell startup
+files, credential and persistence directories, zcode's own config) — see
+"Always-refused paths" below.
+
+### Where a file pattern anchors
+
+A `Read`/`Edit` rule's path is a gitignore pattern, and its first character
+decides what it is measured against:
+
+| Pattern | Anchored at |
+| --- | --- |
+| `//path` | the filesystem root — the spelling to use for an absolute rule |
+| `~/path` | your home directory |
+| `/path` | the rule's **settings source**, not the filesystem root |
+| `path`, `./path` | the current directory |
+
+A **single** leading slash is the one that surprises people. It resolves
+differently depending on which file the rule is written in:
+
+| Rule written in | `/path` resolves to |
+| --- | --- |
+| `.claude/settings.json`, `.claude/settings.local.json` | `<primary working directory>/path` |
+| `~/.zcode/settings.json` (user), managed policy | that settings file's own directory |
+| a file passed with `--settings <file>` | `<directory of file>/path` |
+| a CLI flag, a session rule, a `rules.tsv` row, `/permissions add` | `<primary working directory>/path` |
+
+So `deny: ["Read(/secrets/**)"]` in **user** settings blocks
+`~/.zcode/secrets/**` and leaves a `secrets/` directory in your project
+readable. To write one rule in user settings that applies inside every
+project, use `//` or `~/` instead. Note that the project row is the primary
+working directory and *not* the `.claude` directory the file sits in:
+`Edit(/docs/**)` there means `<primary working directory>/docs/`.
+
+A bare filename follows gitignore semantics: `Read(.env)` and `Read(**/.env)`
+are equivalent and cover any `.env` **at or under the current directory** —
+never one in a parent directory or another project. A relative pattern with
+one directory before `/**` reaches deeper in a `deny` or `ask` rule than in an
+`allow` rule: `Read(vault/**)` denies a `vault` directory at any depth under
+the current directory, while the same line as an `allow` rule approves only
+`<cwd>/vault`.
+
+### A path-scoped `Write`, `Glob` or `Grep` rule matches nothing
+
+File permissions are checked against `Edit(path)` and `Read(path)` rules. A
+rule that names a **path other than `*`** for one of the tools below is
+accepted and listed, but no read, search or edit is matched against it — a
+`deny: ["Grep(docs/**)"]` rule does **not** stop Grep from searching `docs`.
+Write the `Edit` or `Read` rule in its place:
+
+| Written | Use instead |
+| --- | --- |
+| `Write(docs/**)`, `NotebookEdit(docs/**)`, `MultiEdit(docs/**)` | `Edit(docs/**)` |
+| `Glob(docs/**)`, `Grep(docs/**)` | `Read(docs/**)` |
+
+`Edit(docs/**)` reaches the whole file-mutation family, and a `Read` **deny**
+rule also blocks Edit, Write and MultiEdit on the same path. `NotebookEdit` is
+not covered by a `Read` deny, so add an `Edit` deny for paths no tool may
+change.
+
+Loading an inert rule prints one line per rule naming the replacement, because
+a deny rule that stops working is otherwise invisible:
+
+```
+zcode: warning: deny rule 'Grep(docs/**)' (shared project settings) names a path
+for a tool whose path rules are not matched; write 'Read(docs/**)' instead. This
+rule matches nothing.
+```
+
+Three spellings are **not** this, and each keeps its own meaning:
+
+- the **bare tool name** — `allow: ["Write"]` still matches every use of
+  Write, and carries the outside-the-working-directories grant above;
+- `Tool(*)` — the exemption is about a path *other than* `*`;
+- content that is not a path at all. A separator-free pattern on a file tool
+  is globbed against the call's other arguments, not anchored at a directory,
+  so `deny: ["Write(*API_KEY*)"]`, `deny: ["MultiEdit(*secret*)"]` and
+  `deny: ["Grep(TODO*)"]` keep matching. `Tool(param:value)`
+  (`deny: ["Grep(multiline:true)"]`) is a separate form about an input field.
+
+This applies wherever the rule comes from, including zcode's own surfaces: a
+`~/.zcode/permissions/rules.tsv` row and `/permissions add deny Write docs/**`
+are inert in the same way, and warn in the same way.
+
 ### Shell isolation fails closed
 
-`read-only`, `workspace-write` and `no-network` require a real isolation
-backend for shell execution: **`sandbox-exec` on macOS** or **`bwrap`
-(bubblewrap) on Linux**. With no supported backend available, shell execution
-in those profiles is refused:
+Once the OS sandbox is on, `read-only`, `workspace-write` and `no-network`
+require a real isolation backend for shell execution: **`sandbox-exec` on
+macOS** or **`bwrap` (bubblewrap) on Linux**. With no supported backend
+available, shell execution in those profiles is refused:
 
 ```
 sandbox requires an enforced shell isolation backend (sandbox-exec on macOS
@@ -134,6 +458,11 @@ That is deliberate: the alternative is a profile that claims isolation and does
 not have it. `ZCODE_ALLOW_UNISOLATED_SHELL=1` re-enables the legacy unisolated
 path for manual compatibility testing only, and `zcode doctor` reports a
 warning for as long as it is set.
+
+A session that never turned the sandbox on is not this case, and is not
+refused: there is no isolation to be missing. That is the point of the sandbox
+being opt-in -- a host without `sandbox-exec`/`bwrap` is a host where Bash
+works and is gated by the permission layer, not a host where Bash is broken.
 
 On Linux, install bubblewrap (`apt-get install bubblewrap`). On macOS,
 `sandbox-exec` ships with the OS.
@@ -192,6 +521,49 @@ Beyond rules, modes and profiles, every tool call also passes:
 `docs/security/SANDBOXING.md` documents these layers and the known gaps
 (no seccomp-bpf or Landlock filtering on Linux yet).
 
+### Always-refused paths
+
+One set of paths an auto-edit never touches, whatever the mode, the rules or
+the sandbox profile say — including `--yolo`, `bypassPermissions` and a bare
+`Write` allow rule. The check runs *before* the bypass short-circuit, so the
+call is refused non-interactively and prompted interactively, never silently
+approved:
+
+- **shell startup/shutdown files**, as a complete family: `.bashrc`,
+  `.bash_profile`, `.bash_login`, `.bash_logout`, `.zshrc`, `.zprofile`,
+  `.zlogin`, `.zlogout`, `.zshenv`, `.profile`, `.pam_environment`;
+- **credential material** by name wherever it sits (`authorized_keys`,
+  `id_rsa`, `id_ed25519`, `id_ecdsa`, `.netrc`, `crontab`) and by directory
+  (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.gcloud`);
+- **persistence directories** (`LaunchAgents`, `LaunchDaemons`, `cron.d`) and
+  `~/.local/bin`, which is on `$PATH`;
+- **absolute `$PATH` and system-login roots**: `/bin/`, `/sbin/`, `/usr/bin/`,
+  `/usr/sbin/`, `/usr/local/bin/`, `/usr/local/sbin/`, `/opt/homebrew/bin/`,
+  `/opt/homebrew/sbin/`, `/etc/profile.d/`, `/etc/paths.d/`, `/etc/pam.d/`,
+  `/etc/sudoers.d/`, and the files `/etc/profile`, `/etc/paths`,
+  `/etc/bashrc`, `/etc/bash.bashrc`, `/etc/zshrc`, `/etc/zshenv`,
+  `/etc/zprofile`, `/etc/environment`, `/etc/sudoers`. These match only as an
+  **absolute** path, so a packaging tree's `debian/tmp/usr/local/bin/app` or
+  `pkg/etc/profile.d/app.sh` stays editable;
+- **agent and VCS config**: `.git`, `.claude`, `.zcode`, `.vscode`, `.idea`,
+  `.gitconfig`, `.gitmodules`, `.mcp.json`, `.claude.json`, `.claude.toml`,
+  `.ripgreprc`, and zcode's XDG homes (`~/.config/zcode`, `~/.cache/zcode`,
+  `~/.local/state/zcode`, `~/.local/share/zcode`).
+
+Names that carry real repository content are deliberately absent — `.env`,
+`credentials`, `.npmrc` and a vendored `systemd/` or `.docker/` stay editable,
+since refusing them would block ordinary work; the directory entries above
+already cover the home-directory copies. This list is a floor, not a
+substitute for workspace containment: it names the paths that are dangerous
+*everywhere*, while containment is what keeps a tool call inside the working
+directories in the first place.
+
+The floor refuses an auto-**edit**. On the read side it does one narrower job:
+it marks the paths a bare `Read`/`Grep`/`Glob`/`NotebookRead` allow rule does
+not carry outside the working directories (above), so that grant cannot
+pre-approve credential material. A read of such a path *inside* the working
+directories is an ordinary read and goes through the usual rules and mode.
+
 ## Policy file
 
 `~/.zcode/policy/policy.toml` is the small, strict top-level gate:
@@ -245,7 +617,7 @@ Five ways to switch the headless grant off, from blunt to surgical:
 | --- | --- |
 | `ZCODE_WORKSPACE_TRUST=never` | Nothing repo-supplied executes, store entry or not |
 | `"workspaceTrust": "never"` or `"store"` in user, `--settings` or managed settings | Same, as policy. A managed value cannot be lifted by the env var |
-| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json` |
+| `--bare` | Reads no project hooks, skills, commands, subagents, plugins or `.mcp.json`. With no skills discovered the model gets no skills listing and no `Skill` tool either |
 | `--setting-sources user` | Reads neither the project's settings files nor its `.mcp.json` |
 | `--restricted` | The full lockdown — see below |
 | `zcode trust hook-revoke <file>` | Blocks that one hook-declaring file, under any policy and in any run |

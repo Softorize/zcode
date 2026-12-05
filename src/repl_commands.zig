@@ -34,6 +34,7 @@ const git_fs = @import("core/git_fs.zig");
 const git_extra = @import("tools/git_extra.zig");
 const skill_usage_mod = @import("core/skill_usage.zig");
 const slash_expansion = @import("core/slash_expansion.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const skill_types = @import("core/skill_types.zig");
 const arg_sub = @import("core/argument_substitution.zig");
 const trust_mod = @import("core/trust.zig");
@@ -70,6 +71,7 @@ const permission_decision_mod = @import("core/permission_decision.zig");
 const which_mod = @import("core/which.zig");
 const ripgrep_status = @import("core/ripgrep_status.zig");
 const sandbox_mod = @import("core/sandbox.zig");
+const sandbox_settings_mod = @import("core/sandbox_settings.zig");
 const keychain_mod = @import("core/keychain.zig");
 const feature_gates_mod = @import("core/feature_gates.zig");
 const autocompact_threshold_mod = @import("core/autocompact_threshold.zig");
@@ -77,6 +79,7 @@ const command_canonical = @import("core/command_canonical.zig");
 const cc_stub_commands = @import("core/cc_stub_commands.zig");
 const removed_commands = @import("core/removed_commands.zig");
 const model_alias = @import("core/model_alias.zig");
+const fallback_model_mod = @import("core/fallback_model.zig");
 const model_allowlist = @import("core/model_allowlist.zig");
 const deprecation = @import("core/deprecation.zig");
 const shell_completion = @import("core/shell_completion.zig");
@@ -804,11 +807,35 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (std.mem.indexOfScalar(u8, requested, ' ')) |space_idx| {
             const name = std.mem.trim(u8, requested[0..space_idx], " \t");
             const args = std.mem.trim(u8, requested[space_idx + 1 ..], " \t");
-            const prompt = try skills_mod.renderRun(allocator, runtime.cwd, name, args, runtime.session_id);
-            defer allocator.free(prompt);
-            // Record the invocation for usage-frequency ranking (misc-utils-15).
-            skill_usage_mod.recordSkill(allocator, name);
-            return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .execution));
+            // `/skill <name> <args>` is the same user-invoked skill run as
+            // `/name` -- the `/` typeahead emits exactly this spelling (see
+            // `renderPromptSuggestionSkills`) -- so it resolves through the
+            // same code and gets the same gates (`skillOverrides`,
+            // `user-invocable`) and the same frontmatter. It used to call
+            // `skills.renderRun` straight, which made it the one spelling that
+            // honoured neither.
+            //
+            // The resolver records the invocation for usage-frequency ranking
+            // (misc-utils-15), so there is no `recordSkill` call left here.
+            const outcome = try resolveSkillByName(allocator, runtime.cwd, name, args, runtime.session_id);
+            switch (outcome) {
+                // No such skill: the same `error.SkillNotFound` the direct
+                // `renderRun` call raised, so the REPL's error reporting is
+                // unchanged.
+                .none => return error.SkillNotFound,
+                .message => |msg| return @as(?[]u8, msg),
+                .prompt => |resolved| {
+                    var owned = resolved;
+                    defer owned.deinit(allocator);
+                    // The skill's `disallowed-tools`, for this turn only. The
+                    // `allowed-tools` grant the `/name` path takes is
+                    // deliberately NOT taken here: this arm never auto-approved
+                    // a tool, and widening it is not this fix's business.
+                    var skill_mark = try installTurnSkillRestriction(runtime, &owned);
+                    defer runtime.restoreTurnSkillRestriction(&skill_mark);
+                    return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
+                },
+            }
         }
         return @as(?[]u8, try skills_mod.renderDetail(allocator, runtime.cwd, requested));
     }
@@ -955,7 +982,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (std.mem.indexOfScalar(u8, requested, ' ')) |space_idx| {
             const name = std.mem.trim(u8, requested[0..space_idx], " \t");
             const args = std.mem.trim(u8, requested[space_idx + 1 ..], " \t");
-            const prompt = try commands_mod.renderRun(allocator, runtime.cwd, name, args);
+            // A failed injected `!`cmd`` in the body aborts the invocation, so
+            // the reason is what the user sees -- and nothing below it runs:
+            // no usage record, and above all no prompt.
+            const rendered = try renderCommandBody(allocator, runtime.cwd, name, args);
+            const prompt = switch (rendered) {
+                .aborted => |reason| return @as(?[]u8, reason),
+                .prompt => |p| p,
+            };
             defer allocator.free(prompt);
             // Record the invocation for usage-frequency ranking (misc-utils-15).
             skill_usage_mod.recordSkill(allocator, name);
@@ -1120,9 +1154,9 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         const arg = std.mem.trim(u8, command["/autocompact ".len..], " \t");
         if (arg.len == 0) return @as(?[]u8, try autocompactReport(allocator, runtime.cfg));
         if (std.ascii.eqlIgnoreCase(arg, "auto")) {
-            // Empty override string reads back as "unset" in every
-            // autocompact_threshold.zig *FromEnv parser (trim -> len==0 -> null).
-            try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
+            // Withdraws this session's request. It must not reach a real
+            // CLAUDE_CODE_AUTO_COMPACT_WINDOW, which outranks the command.
+            autocompact_threshold_mod.setSessionWindowRequest(null);
             const report = try autocompactReport(allocator, runtime.cfg);
             defer allocator.free(report);
             return @as(?[]u8, try std.fmt.allocPrint(
@@ -1137,7 +1171,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (tokens == 0) {
             return @as(?[]u8, try allocator.dupe(u8, "usage: /autocompact [auto|<tokens>]  (tokens must be > 0)"));
         }
-        try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, arg);
+        autocompact_threshold_mod.setSessionWindowRequest(tokens);
         const report = try autocompactReport(allocator, runtime.cfg);
         defer allocator.free(report);
         return @as(?[]u8, try std.fmt.allocPrint(
@@ -1223,6 +1257,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         try w.print("configured_default_provider={s}\n", .{runtime.cfg.default_provider});
         try w.print("configured_default_model={s}\n", .{runtime.cfg.default_model});
         try w.print("available_models={s}\n", .{agent_runtime.displayValueOr(runtime.cfg.available_models, "<none>")});
+        try w.print("enforce_available_models={}\n", .{runtime.cfg.enforce_available_models});
         try w.print("version={s}\n", .{build_options.app_version});
         try w.print("profile={s}\n", .{runtime.cfg.profile});
         try w.print("approval_mode={s}\n", .{runtime.cfg.approval_mode});
@@ -2030,7 +2065,14 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             std.mem.trim(u8, command["/security_review ".len..], " \t")
         else
             "";
-        const prompt = try skills_mod.renderRun(allocator, runtime.cwd, "security-review", args, runtime.session_id);
+        // Same abort contract as `/command` above: the skill body can carry
+        // `!`cmd`` references, and a failed one means the user gets the reason
+        // rather than a review turn built on a body that never rendered.
+        const rendered = try renderSkillBody(allocator, runtime.cwd, "security-review", args, runtime.session_id);
+        const prompt = switch (rendered) {
+            .aborted => |reason| return @as(?[]u8, reason),
+            .prompt => |p| p,
+        };
         defer allocator.free(prompt);
         skill_usage_mod.recordSkill(allocator, "security-review");
         return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(prompt, null, .review));
@@ -2403,6 +2445,10 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/clear") or std.mem.eql(u8, command, "/reset") or std.mem.eql(u8, command, "/new")) {
+        // The Ctrl+O detail store describes the conversation that is going
+        // away, so it goes with it rather than staying one keypress from
+        // the screen.
+        @import("cli/repl_tool_detail.zig").clear();
         return @as(?[]u8, try handleClearConversation(allocator, runtime));
     }
 
@@ -3110,12 +3156,45 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
                 // session-wide (let alone persisted) permission.
                 var tools_grant = runtime.grantTurnAllowedTools(owned.allowed_tools);
                 defer runtime.revokeTurnAllowedTools(&tools_grant);
+                // ...and the OTHER half of that frontmatter pair.
+                var skill_mark = try installTurnSkillRestriction(runtime, &owned);
+                defer runtime.restoreTurnSkillRestriction(&skill_mark);
                 return @as(?[]u8, try runtime.handlePromptWithModeAndReporter(owned.text, null, .execution));
             },
         }
     }
 
     return null;
+}
+
+/// Install a resolved `/name` (or `/skill <name> <args>`) invocation's skill
+/// restriction for the turn it is about to dispatch, returning the mark the
+/// caller releases on the way out.
+///
+/// A skill's `disallowed-tools` removes those tools from the model's pool while
+/// the skill is active, and "in the main conversation, the restriction clears
+/// when you send a message after the turn that invokes the skill ends" -- so it
+/// is installed for this turn and released on the way out, exactly like the
+/// `allowed-tools` grant beside it. Enforcement is
+/// `AgentRuntime.blockedBySkillRestriction`, consulted at every tool dispatch.
+///
+/// It goes into the runtime's TURN-scoped slot, not the model's: an inline
+/// skill the model runs mid-turn replaces the model's slot unconditionally, so
+/// a user's restriction kept there would be liftable from inside the very turn
+/// it was installed for.
+///
+/// Only `disallowed-tools` installs anything. `allowed-tools` must NOT: the
+/// docs are explicit that it "does not restrict which tools are available:
+/// every tool remains callable", so narrowing the pool to it would turn a grant
+/// into a cage -- and a custom slash command's `allowed-tools` would start
+/// blocking every other tool.
+fn installTurnSkillRestriction(
+    runtime: *AgentRuntime,
+    resolved: *const Resolved,
+) !AgentRuntime.TurnSkillRestrictionMark {
+    if (resolved.disallowed_tools.len == 0) return .{};
+    const view = skill_types.restrictionView(resolved.name, &.{}, resolved.disallowed_tools);
+    return runtime.setTurnSkillRestriction(&view);
 }
 
 /// Result of resolving a `/<name>` slash command against custom commands and
@@ -3145,16 +3224,30 @@ pub const ResolveOutcome = union(enum) {
 pub const Resolved = struct {
     text: []u8,
     allowed_tools: [][]u8,
+    /// A skill's `disallowed-tools` frontmatter: the tools removed from the
+    /// model's pool for the turn that invoked the skill. Carried for the same
+    /// reason `allowed_tools` is -- the enforcement machinery
+    /// (`AgentRuntime.blockedBySkillRestriction`) existed and was fed only by
+    /// the MODEL-invoked `Skill action=run` path, so a user typing `/name`
+    /// bought the skill's grants and none of its restrictions. Empty for a
+    /// custom slash command, which has no such frontmatter key.
+    disallowed_tools: [][]u8 = &.{},
+    /// The resolved skill/command name, used as the restriction's label in the
+    /// refusal the model is shown. Owned.
+    name: []u8,
 
     pub fn deinit(self: *Resolved, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
+        allocator.free(self.name);
         skill_types.freeStrList(allocator, self.allowed_tools);
+        skill_types.freeStrList(allocator, self.disallowed_tools);
     }
 };
 
-/// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against the
-/// custom-commands registry and then user-invocable skills. Resolution order
-/// mirrors the reference precedence: custom commands first, then skills.
+/// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against
+/// user-invocable skills and the custom-commands registry. Resolution order
+/// mirrors the documented precedence: an authored skill, then a custom command,
+/// then a bundled skill.
 /// Built-ins are matched by the caller BEFORE this runs, so they always win.
 ///
 /// Returns `.prompt` with an owned rendered prompt on a match, `.message` for a
@@ -3167,17 +3260,110 @@ pub fn resolveCustomOrSkill(allocator: std.mem.Allocator, cwd: []const u8, comma
     // does NOT drop the expansion's `allowed_tools` any more: dropping it made
     // the same `/name` buy different permissions depending on which front end
     // the user typed it into.
-    var outcome = try slash_expansion.resolve(allocator, cwd, command, session_id);
+    return narrowOutcome(allocator, try slash_expansion.resolve(allocator, cwd, command, session_id));
+}
+
+/// Resolve the built-in `/skill <name> [args]` spelling: a SKILL by name, with
+/// no custom-command step (`/skill deploy` must not expand a command called
+/// `deploy`).
+///
+/// It shares `slash_expansion.resolveSkill` with the `/name` path above so both
+/// spellings of "run this skill" get the same gates and the same frontmatter.
+/// Before they shared it, this one called `skills.renderRun` directly and so
+/// honoured neither `skillOverrides` nor the skill's own `disallowed-tools`.
+pub fn resolveSkillByName(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+) !ResolveOutcome {
+    return narrowOutcome(allocator, try slash_expansion.resolveSkill(allocator, cwd, name, args, session_id));
+}
+
+/// The two things rendering ONE named command or skill body can produce for a
+/// REPL built-in: the prompt to dispatch, or the documented abort reason to
+/// show instead of it.
+///
+/// `resolveCustomOrSkill` above goes through `slash_expansion` and gets the
+/// richer `Outcome`, whose `.aborted` arm `narrowOutcome` already handles. Two
+/// built-ins cannot use that path: `/command <name> <args>` must resolve a
+/// COMMAND and never fall through to a skill of the same name, and
+/// `/security-review` names one bundled skill outright. They still need the
+/// abort -- "A failed command aborts the entire skill invocation, not just its
+/// own placeholder. Claude never sees the skill content for that invocation" --
+/// so they share this narrower shape instead of each catching the error on its
+/// own. With a bare `try`, the reason never reached the user at all: the error
+/// unwound past the whole `/`-command handler.
+pub const RenderedBody = union(enum) {
+    /// The rendered body to send. Owned by the caller.
+    prompt: []u8,
+    /// The line to show instead, already naming the failing command and
+    /// carrying its output. Owned by the caller.
+    aborted: []u8,
+};
+
+/// Render a named CUSTOM COMMAND's body for `/command <name> <args>`.
+pub fn renderCommandBody(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+) !RenderedBody {
+    var shell_failure: ?[]u8 = null;
+    const prompt = commands_mod.renderRunFailable(allocator, cwd, name, args, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+            try shell_refs_mod.abortFallbackMessage(allocator, "command", name) },
+        else => return err,
+    };
+    return .{ .prompt = prompt };
+}
+
+/// Render a named SKILL's body for a built-in that routes through one
+/// (`/security-review`).
+pub fn renderSkillBody(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    session_id: []const u8,
+) !RenderedBody {
+    var shell_failure: ?[]u8 = null;
+    const prompt = skills_mod.renderRunFailable(allocator, cwd, name, args, session_id, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => return .{ .aborted = shell_failure orelse
+            try shell_refs_mod.abortFallbackMessage(allocator, "skill", name) },
+        else => return err,
+    };
+    return .{ .prompt = prompt };
+}
+
+/// Move an expansion's owned fields into the REPL's narrower `Resolved` shape.
+fn narrowOutcome(allocator: std.mem.Allocator, resolved: slash_expansion.Outcome) !ResolveOutcome {
+    var outcome = resolved;
     switch (outcome) {
         .none => return .none,
         .message => |m| return .{ .message = m },
+        // An aborted invocation has nothing to dispatch, so for the REPL it
+        // is the same shape as any other "this did not run, here is why"
+        // line. The headless path keeps the two apart, because only there
+        // does the difference change what goes on the wire.
+        .aborted => |m| return .{ .message = m },
         .expanded => |*exp| {
             const prompt = exp.prompt;
             const allowed = exp.allowed_tools;
+            const disallowed = exp.disallowed_tools;
+            const name = exp.name;
             exp.prompt = &.{};
             exp.allowed_tools = &.{};
+            exp.disallowed_tools = &.{};
+            exp.name = &.{};
             exp.deinit(allocator);
-            return .{ .prompt = .{ .text = prompt, .allowed_tools = allowed } };
+            return .{ .prompt = .{
+                .text = prompt,
+                .allowed_tools = allowed,
+                .disallowed_tools = disallowed,
+                .name = name,
+            } };
         },
     }
 }
@@ -3214,38 +3400,40 @@ pub fn buildStatuslinePrompt(allocator: std.mem.Allocator, hint: []const u8) ![]
 
 fn runPermissionsCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, args: []const u8) ![]u8 {
     if (args.len == 0 or std.mem.eql(u8, args, "status")) {
-        return std.fmt.allocPrint(
+        // `/permissions` with no argument is the documented "interactive
+        // dialog where you can view rules by scope, add or remove rules"
+        // (code.claude.com/docs/en/permissions), and VIEWING THE RULES is
+        // the first thing it is for. This arm used to print the approval
+        // mode and a list of subcommands and stop, so a rule the project
+        // had configured appeared only if the user already knew to type
+        // `/permissions list` -- the one subcommand nobody needs to be told
+        // about. The rules are now part of the answer.
+        // The status block and the subcommand index are the preamble; the
+        // RULES go last, because a terminal transcript clips from the top
+        // and the rules are what the dialog exists to show. The status
+        // fields are packed onto fewer lines for the same reason -- the
+        // nine-line usage list this used to end with pushed everything
+        // above it off the screen.
+        const status = try std.fmt.allocPrint(
             allocator,
             "permissions:\n" ++
-                "  approval_mode: {s}\n" ++
-                "  sandbox: {s}\n" ++
-                "  auto_approve_high: {}\n" ++
-                "  yolo_mode: {}\n" ++
-                "  strict_mode: {}\n" ++
-                "  rule_file: {s}\n" ++
-                "  persistent_rules: {d}\n\n" ++
-                "Persistent rules are evaluated before approval mode; deny wins, then ask, then allow.\n" ++
-                "Policy BLOCKED and sandbox denials still win over persistent allow rules.\n\n" ++
-                "Usage:\n" ++
-                "  /permissions list\n" ++
-                "  /permissions lint\n" ++
-                "  /permissions add [--workspace] <allow|deny|ask> <tool|*> [args-contains]\n" ++
-                "  /permissions replace [--workspace] <allow|deny|ask> [tool[:args] ...]\n" ++
-                "  /permissions remove <index>\n" ++
-                "  /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>\n" ++
-                "  /permissions add-dir <path>\n" ++
-                "  /permissions remove-dir <index|path>\n" ++
-                "  /permissions explain <tool|*> [args]",
+                "  approval_mode: {s} | sandbox: {s} | strict_mode: {}\n" ++
+                "  auto_approve_high: {} | yolo_mode: {}\n" ++
+                "subcommands: list, lint, add, replace, remove, mode, add-dir, remove-dir, explain\n",
             .{
                 runtime.cfg.approval_mode,
                 runtime.cfg.sandbox,
+                runtime.strict,
                 runtime.auto_approve_high,
                 runtime.yolo_mode,
-                runtime.strict,
-                permissionRulesPathForDisplay(runtime),
-                runtime.permission_rules.rules.items.len,
             },
         );
+        defer allocator.free(status);
+
+        const rules = try formatPermissionRuleList(allocator, runtime);
+        defer allocator.free(rules);
+
+        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ status, rules });
     }
 
     if (std.mem.eql(u8, args, "list")) {
@@ -3488,27 +3676,29 @@ fn replacePermissionRules(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
 }
 
 /// `/permissions mode <mode>` updates the active approval mode and persists it
-/// to the user config (config.toml `approval_mode`). Accepts both zcode's legacy
-/// modes (tiered-auto / manual / strict) and the Claude Code reference mode
-/// names (acceptEdits / plan / bypassPermissions / dontAsk and hyphen variants).
+/// to the user config (config.toml `approval_mode`). Accepts the baseline
+/// `default`, zcode's legacy modes (tiered-auto / manual / strict) and the
+/// Claude Code reference mode names (acceptEdits / plan / bypassPermissions /
+/// dontAsk / auto and hyphen variants).
+///
+/// `default` is accepted by `isDecidableModeName` rather than
+/// `isReferenceModeName`: the narrower predicate deliberately excludes the
+/// baseline, and with `default` now the built-in mode
+/// (`config.default_approval_mode`) that meant a session which had switched
+/// to `acceptEdits` could not be told to go back to where it started.
 fn setPermissionMode(allocator: std.mem.Allocator, runtime: *AgentRuntime, raw_args: []const u8) ![]u8 {
-    const mode_token = takeToken(raw_args) orelse return allocator.dupe(
-        u8,
-        "usage: /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>",
-    );
-    if (mode_token.rest.len != 0) return allocator.dupe(
-        u8,
-        "usage: /permissions mode <tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>",
-    );
+    const usage = "usage: /permissions mode <default|tiered-auto|manual|strict|acceptEdits|plan|bypassPermissions|dontAsk>";
+    const mode_token = takeToken(raw_args) orelse return allocator.dupe(u8, usage);
+    if (mode_token.rest.len != 0) return allocator.dupe(u8, usage);
 
     const requested = mode_token.value;
     const is_legacy = std.ascii.eqlIgnoreCase(requested, "tiered-auto") or
         std.ascii.eqlIgnoreCase(requested, "manual") or
         std.ascii.eqlIgnoreCase(requested, "strict");
-    if (!is_legacy and !permission_decision_mod.isReferenceModeName(requested)) {
+    if (!is_legacy and !permission_decision_mod.isDecidableModeName(requested)) {
         return std.fmt.allocPrint(
             allocator,
-            "invalid permission mode: {s}\nexpected one of: tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk",
+            "invalid permission mode: {s}\nexpected one of: default, tiered-auto, manual, strict, acceptEdits, plan, bypassPermissions, dontAsk",
             .{requested},
         );
     }
@@ -4034,7 +4224,7 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
 
     if (std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
         try writeDoctorCheck(out, &summary, .warn, "sandbox", "danger-full-access disables isolation", "Use workspace-write or read-only for normal enterprise operation.");
-    } else if (sandbox_mod.allowLegacyUnisolatedShell() and sandbox_mod.requiresEnforcedShellSandbox(runtime.cfg.sandbox) and !sandbox_mod.hasShellSandboxBackend(runtime.cfg.sandbox)) {
+    } else if (sandbox_mod.allowLegacyUnisolatedShell() and sandbox_mod.shellSandboxActive(runtime.cfg.sandbox) and !sandbox_mod.hasShellSandboxBackend(runtime.cfg.sandbox)) {
         try writeDoctorCheck(out, &summary, .warn, "shell sandbox", "legacy unisolated fallback enabled", "Unset ZCODE_ALLOW_UNISOLATED_SHELL after installing a real shell sandbox backend.");
     }
 
@@ -4079,7 +4269,36 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
     if (git_ok) try writeDoctorCheck(out, &summary, .pass, "git", "available", "");
     if (rg_ok) try writeDoctorCheck(out, &summary, .pass, "ripgrep", "working", "");
     if (curl_ok) try writeDoctorCheck(out, &summary, .pass, "curl", "available", "");
-    if (shell_sandbox_ok and !std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) try writeDoctorCheck(out, &summary, .pass, "shell sandbox", "ready", "");
+    if (shell_sandbox_ok and !std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
+        // "ready" means the Bash children of this session really are wrapped.
+        // When nothing asked for the sandbox it is off, and saying "ready"
+        // would read as "your shell is isolated", which it is not.
+        //
+        // bench-r21 fix-up: and "off" is not a PASS. This row used to print
+        // in the pass column either way, with the off state spelled only in
+        // its detail text -- so the weaker default read as green and counted
+        // towards "N pass" in the summary line. An approved Bash command in a
+        // session with the sandbox off can write anywhere the user can and
+        // signal any process of theirs; the profile-driven authorizer's
+        // `workspace-write` arm checks network calls, not shell WRITE paths.
+        // That is the disclosed posture (docs/THREAT_MODEL.md, residual
+        // risk), and a disclosed weaker default still has to be VISIBLE where
+        // the operator goes to look. `enterprise_doctor.zig` already warns in
+        // the narrower case where a profile was configured and the sandbox is
+        // off; this is the same judgement for the interactive `/doctor`.
+        if (sandbox_mod.shellSandboxActive(runtime.cfg.sandbox)) {
+            try writeDoctorCheck(out, &summary, .pass, "shell sandbox", "ready", "");
+        } else {
+            try writeDoctorCheck(
+                out,
+                &summary,
+                .warn,
+                "shell sandbox",
+                "off -- Bash commands are not confined by the OS sandbox",
+                "Opt in with sandbox.enabled in settings.json, or pass --sandbox <profile>; zcode's own permission rules and profile refusals still apply either way.",
+            );
+        }
+    }
     if (runtime.cfg.tool_output_artifact_threshold_bytes > 0) try writeDoctorCheck(out, &summary, .pass, "tool artifacts", "enabled", "");
     if (runtime.permission_rules.rules.items.len > 0) try writeDoctorCheck(out, &summary, .pass, "permissions", "persistent rules configured", "");
     if (runtime.cfg.session_retention_days > 0) try writeDoctorCheck(out, &summary, .pass, "retention", "session cleanup configured", "");
@@ -4108,10 +4327,15 @@ fn writeDoctorCheck(
     try out.writer().writeByte('\n');
 }
 
+/// Is there anything to report as broken about this session's shell sandbox?
+///
+/// Only a session that ASKED for the OS sandbox and cannot have it is broken.
+/// The sandbox is opt-in, so a host with no `sandbox-exec`/`bwrap` and nothing
+/// asking for isolation is a perfectly healthy host -- reporting a FAIL there
+/// would send the reader to install a backend for a sandbox that was never
+/// going to run.
 fn shellSandboxReady(profile: []const u8) bool {
-    if (std.mem.eql(u8, profile, "danger-full-access")) return true;
-    if (!sandbox_mod.requiresEnforcedShellSandbox(profile)) return true;
-    return sandbox_mod.hasShellSandboxBackend(profile);
+    return !sandbox_mod.shellSandboxUnavailable(profile);
 }
 
 fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
@@ -4401,7 +4625,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     const lines_removed = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.lines_removed_total);
     try out.writer().print("  lines added: {d}\n", .{lines_added});
     try out.writer().print("  lines removed: {d}\n", .{lines_removed});
-    const api_ms = metrics_mod.globalMetrics().getCounter(metrics_mod.Names.api_duration_ms_total);
+    const api_ms = metrics_mod.getTotalApiDurationMs();
     const wall_ms = metrics_mod.getSessionWallDurationMs();
     var dur_buf1: [32]u8 = undefined;
     var dur_buf2: [32]u8 = undefined;
@@ -4552,102 +4776,22 @@ const copyToClipboard = @import("core/clipboard.zig").copyText;
 
 // --- Model catalog helpers ---
 
-const ModelCatalogItem = struct {
-    id: []u8,
-    context_window: usize,
-};
-
-fn freeModelCatalog(allocator: std.mem.Allocator, items: []ModelCatalogItem) void {
-    for (items) |item| allocator.free(item.id);
-    allocator.free(items);
-}
-
-/// Resolve the context window for `model`, layering the `[1m]` long-context
-/// suffix over the catalog (reference getContextWindowForModel,
-/// utils/context.ts:51-98). The `[1m]` suffix wins over the catalog/hardcoded
-/// default and yields 1,000,000 tokens; it honors the
-/// CLAUDE_CODE_DISABLE_1M_CONTEXT switch via model_alias.has1mContext. Otherwise
-/// the catalog entry's context_window is used; if the model is absent from the
-/// catalog (or its entry is 0) the current window is preserved.
-fn resolveContextWindowForModel(model: []const u8, catalog: []const ModelCatalogItem, current_window: usize) usize {
-    if (model_alias.has1mContext(model)) return 1_000_000;
-    for (catalog) |entry| {
-        if (std.mem.eql(u8, entry.id, model)) {
-            if (entry.context_window > 0) return entry.context_window;
-            return current_window;
-        }
-    }
-    // Model not found in catalog -- keep existing context_window.
-    return current_window;
-}
+/// bench-r17: the catalog's context-window arithmetic now lives in
+/// `core/context_window.zig`, which is also what a startup discovery pass
+/// calls. It used to live here, which is why the only thing that ever wrote
+/// `cfg.model_context_window` was the interactive `/model` switch below.
+const context_window_mod = @import("core/context_window.zig");
+const ModelCatalogItem = context_window_mod.CatalogItem;
+const CatalogSource = context_window_mod.Source;
+const freeModelCatalog = context_window_mod.freeCatalog;
+const resolveContextWindowForModel = context_window_mod.resolveForModel;
+const appendCatalogModel = context_window_mod.appendCatalogModel;
 
 /// After a model switch, look up the new model's context_window from
 /// the catalog and update cfg.model_context_window. This ensures
 /// budget/compaction uses the correct size for the active model.
 fn updateContextWindowForModel(_: std.mem.Allocator, runtime: *AgentRuntime, catalog: []const ModelCatalogItem) void {
-    const mutable_cfg: *config_mod.Config = @constCast(runtime.cfg);
-    mutable_cfg.model_context_window = resolveContextWindowForModel(
-        runtime.active_model,
-        catalog,
-        mutable_cfg.model_context_window,
-    );
-}
-
-/// Where a catalog entry's context window came from, which is what
-/// decides who wins when the same model id arrives twice.
-const CatalogSource = enum {
-    /// `model_context_window` from config: one global number attached to
-    /// every id the configuration happens to name.
-    configured,
-    /// The provider's own `/v1/models` (or `/api/tags`) answer, but the
-    /// window on it is the ADAPTER's fallback: no server field carried
-    /// one. Every adapter has to write something (the Anthropic one
-    /// reports 200_000 for every model, the OpenAI one 128_000), and
-    /// that guess is not better information than the number the operator
-    /// configured, so it does not displace it.
-    discovered,
-    /// Discovery, and the window came from a field the server reported
-    /// for that model: vLLM's `max_model_len`, llama.cpp's
-    /// `context_length`. This is the window the model is actually served
-    /// with -- routinely smaller than the family's nominal one (a
-    /// 262144-token model served with `--max-model-len 32768`) and
-    /// routinely larger than the config default (a self-hosted 262144).
-    /// It is the one case that outranks `.configured`.
-    discovered_authoritative,
-};
-
-fn appendCatalogModel(
-    allocator: std.mem.Allocator,
-    list: *std.array_list.Managed(ModelCatalogItem),
-    model_id_raw: []const u8,
-    context_window: usize,
-    source: CatalogSource,
-) !void {
-    const model_id = std.mem.trim(u8, model_id_raw, " \t\r\n");
-    if (model_id.len == 0) return;
-    for (list.items) |*existing| {
-        if (!std.mem.eql(u8, existing.id, model_id)) continue;
-        // The active model is seeded from config before discovery runs,
-        // so without this the server's own window was always dropped as
-        // a duplicate and every discovered model reported the config
-        // default instead.
-        //
-        // Only a window the server actually stated gets that privilege.
-        // `updateContextWindowForModel` writes whatever wins here
-        // straight back into `cfg.model_context_window`, which drives
-        // the compaction budget, so letting an adapter's hardcoded
-        // fallback win would silently shrink `model_context_window = …`
-        // to 200000 (anthropic) or 128000 (openai) for any configured id
-        // that also shows up in discovery.
-        if (source == .discovered_authoritative and context_window > 0) existing.context_window = context_window;
-        return;
-    }
-    try list.ensureUnusedCapacity(1);
-    const dup_id = try allocator.dupe(u8, model_id);
-    list.appendAssumeCapacity(.{
-        .id = dup_id,
-        .context_window = context_window,
-    });
+    context_window_mod.applyToConfig(@constCast(runtime.cfg), runtime.active_model, catalog);
 }
 
 fn trimQuotes(raw: []const u8) []const u8 {
@@ -4702,6 +4846,7 @@ fn appendConfiguredCatalogFromString(
     list: *std.array_list.Managed(ModelCatalogItem),
     raw_models: []const u8,
     default_context: usize,
+    default_source: CatalogSource,
 ) !void {
     var body = std.mem.trim(u8, raw_models, " \t\r\n");
     if (body.len == 0) return;
@@ -4716,6 +4861,22 @@ fn appendConfiguredCatalogFromString(
 
         var model_id = token;
         var context_window = default_context;
+        // Every entry enters at the tier the global `model_context_window`
+        // is on, `id:window` form included.
+        //
+        // bench-r19 fix-up: an earlier pass promoted the `id:window` form
+        // to `.configured_explicit`, which made it block the server's own
+        // `max_model_len` in BOTH directions -- so an operator with
+        // `available_models = "served-model:262144"` who restarted vLLM
+        // with `--max-model-len 32768` kept a 262k compaction budget on a
+        // 32k endpoint and grew the prompt until the server refused it.
+        // That is the over-commit case the discovery path exists to
+        // prevent. The explicit tier belongs to `model_context_window`,
+        // which is the key the docs describe as outranking discovery and
+        // the only one `config.model_context_window_explicit` tracks; the
+        // `id:window` suffix here is an undocumented convenience
+        // (docs/reference/configuration.md describes `available_models`
+        // as an allow-list), so it stays where it always was.
         if (std.mem.lastIndexOfScalar(u8, token, ':')) |idx| {
             const maybe_id = std.mem.trim(u8, token[0..idx], " \t");
             const maybe_ctx = std.mem.trim(u8, token[idx + 1 ..], " \t");
@@ -4725,7 +4886,7 @@ fn appendConfiguredCatalogFromString(
             }
         }
 
-        try appendCatalogModel(allocator, list, model_id, context_window, .configured);
+        try appendCatalogModel(allocator, list, model_id, context_window, default_source);
     }
 }
 
@@ -4737,18 +4898,29 @@ fn appendConfiguredCatalogModels(
     list: *std.array_list.Managed(ModelCatalogItem),
 ) !void {
     const ctx = cfg.model_context_window;
+    // `.configured_explicit` only when a config file actually names
+    // `model_context_window`; otherwise this is the built-in default and
+    // a window the server reports is better information. See
+    // `context_window.Source`.
+    const src = context_window_mod.configuredSource(cfg);
 
-    try appendCatalogModel(allocator, list, active_model, ctx, .configured);
-    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx);
+    try appendCatalogModel(allocator, list, active_model, ctx, src);
+    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx, src);
 
     if (std.mem.eql(u8, cfg.default_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.default_model, ctx, src);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.fallback_model, ctx, .configured);
+        // `fallback_model` is a comma-separated chain, so every entry is a
+        // model this session may end up on and belongs in the catalog; the
+        // field as a whole is not a model id.
+        var chain = fallback_model_mod.iterate(cfg.fallback_model);
+        while (chain.next()) |entry| {
+            try appendCatalogModel(allocator, list, entry, ctx, src);
+        }
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, src);
     }
 }
 
@@ -4843,7 +5015,7 @@ pub fn resolveModelCatalogForProvider(
     }
 
     if (catalog.items.len == 0) {
-        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, .configured);
+        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, context_window_mod.configuredSource(cfg));
     }
 
     return catalog.toOwnedSlice();
@@ -5626,6 +5798,9 @@ fn renderPromptSuggestionSkills(allocator: std.mem.Allocator, runtime: *AgentRun
 
     for (skills) |skill| {
         if (!skill.user_invocable) continue;
+        // settings.json `skillOverrides: off` -- hidden from the `/` menu, and
+        // so from the typeahead cache that feeds it.
+        if (!skill.listing_visibility.listedToUser()) continue;
         const command = try std.fmt.allocPrint(allocator, "/skill {s}", .{skill.name});
         defer allocator.free(command);
         const label = try std.fmt.allocPrint(allocator, "skill:{s}", .{skill.name});
@@ -6072,7 +6247,16 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
     // into a concrete model id before catalog validation. Custom names pass
     // through with original case. The resolved string owns its own memory; free
     // it once we have duped the final next_model below.
-    const resolved = try model_alias.resolve(allocator, target_model);
+    //
+    // `target_provider` is the route: it is the active provider, or the one the
+    // `provider/model` prefix just selected. That matters for the retired-Opus
+    // remap, which is Anthropic-API-only -- `/model openrouter/claude-opus-4-1`
+    // names a route key openrouter serves and must reach it verbatim.
+    const resolved = try model_alias.resolveOnRoute(
+        allocator,
+        target_model,
+        model_alias.Route.forProvider(target_provider),
+    );
     defer resolved.deinit(allocator);
     target_model = resolved.model;
 
@@ -6497,7 +6681,18 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     // which is active. The left column is the circle glyph (○◐●◉
     // from figures.ts), the center is the label, the right is the
     // description. The active row is marked with a right-arrow.
-    const levels = [_]types.ReasoningEffort{ .auto, .low, .medium, .high, .max };
+    // "Levels above the cap aren't offered in the /effort picker", so the
+    // ladder is filtered rather than merely annotated -- a level the session
+    // cannot run at is not a choice.
+    const all_levels = [_]types.ReasoningEffort{ .auto, .low, .medium, .high, .xhigh, .max, .ultracode };
+    var levels_buf: [all_levels.len]types.ReasoningEffort = undefined;
+    var levels_len: usize = 0;
+    for (all_levels) |level| {
+        if (!effort_level_mod.isOfferedUnderCap(level, runtime.effort_cap)) continue;
+        levels_buf[levels_len] = level;
+        levels_len += 1;
+    }
+    const levels = levels_buf[0..levels_len];
     var out = std_io.StringBuilder.init(allocator);
     defer out.deinit();
     try out.writer().print(
@@ -6532,7 +6727,52 @@ fn renderEffortStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             );
         },
     }
-    try out.writer().writeAll("\nUsage: /effort <low|medium|high|max|auto>");
+    // The cap is reported for the same reason the env override above is: the
+    // ladder no longer shows the levels it removed, so without this line a
+    // user would see `max` simply missing with no stated reason.
+    if (runtime.effort_cap) |cap| {
+        try out.writer().print(
+            "\nmaxEffortLevel caps this session at {s}; higher levels run at the cap and are not offered.\n",
+            .{cap.toString()},
+        );
+    }
+    // `auto` is the one state where the reported level and the level on the
+    // wire differ: "`Effort level: auto (currently <level>)`: a level is still
+    // sent", and only `CLAUDE_CODE_EFFORT_LEVEL=auto`/`unset` makes it
+    // `Effort level: auto` with nothing sent. Saying so here is the difference
+    // between a user believing nothing is sent and knowing what is -- and
+    // between believing a level is sent and knowing none is.
+    // A model with no effort levels at all is not this question: it sends no
+    // parameter whatever the session chose, and the ladder above has already
+    // said what the session chose.
+    if (current == .auto and effort_level_mod.modelLevels(runtime.active_model) != .none) {
+        if (effort_level_mod.resolveWireEffort(
+            .auto,
+            runtime.effort_cap,
+            runtime.active_model,
+            effort_level_mod.sendsNoEffortLevel(),
+        )) |sent| {
+            try out.writer().print(
+                "\nAt auto a level is still sent: {s} ({s}'s own default{s}).\n",
+                .{
+                    sent.toString(),
+                    runtime.active_model,
+                    if (runtime.effort_cap != null) ", lowered to the cap" else "",
+                },
+            );
+        } else {
+            try out.writer().print(
+                "\nAt auto no effort level is sent: the API applies its own default for {s}.\n",
+                .{runtime.active_model},
+            );
+        }
+    }
+    try out.writer().writeAll("\nUsage: /effort <");
+    for (levels, 0..) |level, idx| {
+        if (idx > 0) try out.writer().writeAll("|");
+        try out.writer().writeAll(level.toString());
+    }
+    try out.writer().writeAll(">");
     return out.toOwnedSlice();
 }
 
@@ -6585,10 +6825,24 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     const parsed = types.ReasoningEffort.fromString(arg) orelse {
         return std.fmt.allocPrint(
             allocator,
-            "invalid effort: {s}\nValid options: low, medium, high, max, auto",
+            "invalid effort: {s}\nValid options: low, medium, high, xhigh, max, ultracode, auto",
             .{arg},
         );
     };
+
+    // "naming a higher level with `--effort` or `/effort` runs at the cap
+    // instead" -- so a capped choice is accepted and lowered, not refused, and
+    // the report names what is running rather than what was typed. Resolved
+    // before persistence so the cap is also what gets written back: saving a
+    // level the session is not allowed to run at would reinstate it the moment
+    // the cap was lifted, which is not what the user chose.
+    //
+    // `auto` is the one choice a cap leaves alone (see `applyCap`), and it has
+    // to be: `/effort auto` is "clear your saved level", so a cap that lowered
+    // it would answer "clear my override" by making the cap the user's new
+    // permanent level -- the one thing the picker keeps offering `auto` for.
+    const applied = effort_level_mod.applyCap(parsed, runtime.effort_cap);
+    const capped = applied != parsed;
 
     // commands-sweep-08: persist the level so it survives restart, mirroring the
     // reference's updateSettingsForSource('userSettings', { effortLevel }). The
@@ -6596,17 +6850,42 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     // key. `auto` is the "clear the override" choice, so persist "auto" too --
     // a fresh load then resolves through the env/default chain. Persistence is
     // best-effort: a write failure must not block setting the live level.
-    config_parse.persistUserConfigField(allocator, "reasoning_effort", parsed.toString()) catch |err| {
+    //
+    // A level that is not persistable (`auto` clears the override; `ultracode`
+    // has no settings spelling) still goes through here as its own name --
+    // `isPersistable` describes the message, and the stored `reasoning_effort`
+    // key accepts the whole level vocabulary.
+    config_parse.persistUserConfigField(allocator, "reasoning_effort", applied.toString()) catch |err| {
         std.log.warn("effort: failed to persist reasoning_effort: {s}", .{@errorName(err)});
     };
 
     // The env override wins at apply time, so the live runtime level reflects
-    // the resolved precedence (env > the just-chosen level), not the raw choice.
+    // the resolved precedence (env > the just-chosen level), not the raw
+    // choice -- and the cap wins over that, via `setReasoningEffort`.
     const override = effort_level_mod.envOverride();
-    runtime.reasoning_effort = effort_level_mod.resolveApplied(override, parsed);
+    _ = runtime.setReasoningEffort(effort_level_mod.resolveApplied(override, applied));
+
+    // `${CLAUDE_EFFORT}` in a skill body or an `allowed-tools` rule is "the
+    // active effort setting", and this is where the user changes it, so the
+    // process-wide holder `main.zig` filled at startup is refreshed here. Not
+    // in `setReasoningEffort`: that funnel also carries a skill's or
+    // subagent's `effort:` frontmatter and a forked child's level, which are
+    // scoped to one invocation rather than being the session's setting -- and a
+    // child runtime writing a process-wide holder would redefine the main
+    // session's answer.
+    effort_level_mod.installSessionVarLevel(
+        effort_level_mod.resolveVarLevel(runtime.reasoning_effort, runtime.active_model),
+    );
 
     const env_raw = @import("core/env.zig").getenv(effort_level_mod.ENV_VAR);
-    return effort_level_mod.buildSetMessage(allocator, parsed, override, env_raw);
+    const msg = try effort_level_mod.buildSetMessage(allocator, applied, override, env_raw);
+    if (!capped) return msg;
+    defer allocator.free(msg);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\nmaxEffortLevel caps this session at {s}, so {s} runs at {s}.",
+        .{ msg, applied.toString(), parsed.toString(), applied.toString() },
+    );
 }
 
 /// Claude Code's /clear: drop the in-memory conversation so the next
@@ -6683,6 +6962,11 @@ fn handleClearConversation(allocator: std.mem.Allocator, runtime: *AgentRuntime)
     // Phase 10 Task 6 (memory-05): reset the per-session summarizer cursors so a
     // cleared conversation starts a fresh init/threshold window.
     runtime.session_mem_state.reset();
+    // Same reason for the reported-usage auto-compaction latch: the reported
+    // token counters are NOT cleared here, so its runaway breaker would carry
+    // the discarded conversation's armed reading into the new one and refuse
+    // its first compaction.
+    runtime.auto_compact_latch.reset();
     // Drop the recent-outcomes ring so the next prompt doesn't see
     // stale context from the old conversation.
     for (runtime.snapshot.recent_tool_outcomes) |outcome| {
@@ -8353,6 +8637,13 @@ fn handleConfigCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, com
                 .{ ht.head, @errorName(err) },
             )),
         };
+        // `applyKeyValue` records that the operator named the `sandbox`
+        // profile; what turns that into a running sandbox is the installed
+        // policy, which `main` sets once at startup. A live `/config set
+        // sandbox read-only` has to re-install it, or the session would take
+        // the profile's in-process refusals and leave its Bash children
+        // unwrapped until the next run.
+        sandbox_settings_mod.installNativeProfileExplicit(mutable_cfg.sandbox_explicit);
         // hooks-permissions-03: ConfigChange fires on a live `/config set`
         // (reference source enum "user_settings" -- the closest fit for a
         // session-scoped user-initiated override; this write never touches
@@ -8549,11 +8840,14 @@ fn handleContextCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime) !?
 }
 
 /// commands-33: render the currently effective auto-compact threshold using
-/// the exact model in core/autocompact_threshold.zig, picking up whatever
-/// session override /autocompact has set via the env-override map (or the
-/// real env vars, or neither).
+/// the exact model in core/autocompact_threshold.zig.
+///
+/// Reads the resolved `sessionWindowOverride` rather than the env var alone,
+/// so the number printed is the one the trigger will actually use: a real
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks a `/autocompact <N>` typed after
+/// it, and the report must say so instead of echoing the request back.
 fn autocompactReport(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![]u8 {
-    const window_override = autocompact_threshold_mod.windowOverrideFromEnv();
+    const window_override = autocompact_threshold_mod.sessionWindowOverride(cfg.auto_compact_window);
     const effective = autocompact_threshold_mod.effectiveContextWindow(
         cfg.model_context_window,
         cfg.reserved_output_tokens,
@@ -8646,6 +8940,50 @@ test "configured model token matcher handles provider prefixes and ctx suffix" {
     try testing.expect(!configuredModelTokenExists(raw, "deepseek/deepseek-reasoner"));
 }
 
+test "an available_models window does not outrank the server's own" {
+    // bench-r19 fix-up. `available_models = "id:window"` is an undocumented
+    // convenience (docs/reference/configuration.md describes the key as an
+    // allow-list), and it is not `model_context_window` -- the key the lane
+    // goal named and the only one `config.model_context_window_explicit`
+    // tracks. Promoting it to the explicit tier made it block the server's
+    // own `max_model_len` in BOTH directions, so an operator who had
+    // pinned 262144 and then restarted vLLM with `--max-model-len 32768`
+    // kept a 262k compaction budget on a 32k endpoint and grew the prompt
+    // until the server refused it. That is the over-commit case the
+    // pre-existing code called out, and it used to be handled correctly.
+    const alloc = testing.allocator;
+    var list = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer freeModelCatalog(alloc, list.toOwnedSlice() catch unreachable);
+
+    // No `model_context_window` in the config file, so the global default
+    // arrives at `.configured`.
+    try appendConfiguredCatalogFromString(alloc, &list, "served-model:262144,other-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expectEqualStrings("served-model", list.items[0].id);
+    try testing.expectEqual(@as(usize, 262_144), list.items[0].context_window);
+
+    // The server now reports the window it was restarted with. It must win.
+    try appendCatalogModel(alloc, &list, "served-model", 32_768, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_768), list.items[0].context_window);
+    try testing.expectEqual(CatalogSource.discovered_authoritative, list.items[0].source);
+
+    // An entry with no `:window` still inherits the tier of the global,
+    // and an adapter's own fallback window still loses to it.
+    try testing.expectEqual(CatalogSource.configured, list.items[1].source);
+    try appendCatalogModel(alloc, &list, "other-model", 128_000, .discovered);
+    try testing.expectEqual(@as(usize, 200_000), list.items[1].context_window);
+
+    // And `model_context_window` written by a human still outranks
+    // discovery -- that tier is reached through `configuredSource`, not
+    // through the `id:window` form.
+    var explicit = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer freeModelCatalog(alloc, explicit.toOwnedSlice() catch unreachable);
+    try appendConfiguredCatalogFromString(alloc, &explicit, "served-model", 32_000, .configured_explicit);
+    try appendCatalogModel(alloc, &explicit, "served-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_000), explicit.items[0].context_window);
+    try testing.expectEqual(CatalogSource.configured_explicit, explicit.items[0].source);
+}
+
 test "known provider helper recognizes deepseek and local" {
     try testing.expect(isKnownProviderName("deepseek"));
     try testing.expect(isKnownProviderName("local"));
@@ -8665,6 +9003,29 @@ test "switchReplModel resolves the opus alias to the concrete id it stores" {
     defer s.deinit(testing.allocator);
     try testing.expectEqualStrings("claude-sonnet-4-6[1m]", s.model);
     try testing.expect(s.one_m);
+}
+
+test "switchReplModel takes its remap route from the provider the request names" {
+    // `/model openrouter/<id>` switches provider AND model, so the route the
+    // retired-Opus remap is scoped to is the one named on the line -- not
+    // whatever was active. A full AgentRuntime switch is not hermetic, so we
+    // assert the resolution the switch path applies for each route, mirroring
+    // the alias test above.
+    const on_openrouter = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("openrouter"),
+    );
+    defer on_openrouter.deinit(testing.allocator);
+    try testing.expectEqualStrings("claude-opus-4-1", on_openrouter.model);
+
+    const on_anthropic = try model_alias.resolveOnRoute(
+        testing.allocator,
+        "claude-opus-4-1",
+        model_alias.Route.forProvider("anthropic"),
+    );
+    defer on_anthropic.deinit(testing.allocator);
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), on_anthropic.model);
 }
 
 test "switchReplModel allowlist gate refuses a disallowed model" {
@@ -9113,6 +9474,169 @@ test "resolveCustomOrSkill carries the command's allowed-tools through to the ca
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "resolveCustomOrSkill carries a skill's disallowed-tools through to the caller" {
+    // The other half of the pair above. `grantTurnAllowedTools` was the only
+    // thing the dispatch path read, so a skill's `disallowed-tools` -- whose
+    // enforcement machinery already existed -- never reached the turn and the
+    // restriction object stayed empty for every USER-invoked `/name`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash\n---\nNOTOOLS-BODY is the body.\n",
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    const outcome = try resolveCustomOrSkill(allocator, cwd, "/notools", "");
+    switch (outcome) {
+        .prompt => |resolved| {
+            var owned = resolved;
+            defer owned.deinit(allocator);
+            try testing.expectEqual(@as(usize, 0), owned.allowed_tools.len);
+            try testing.expectEqual(@as(usize, 1), owned.disallowed_tools.len);
+            try testing.expectEqualStrings("Bash", owned.disallowed_tools[0]);
+            try testing.expectEqualStrings("notools", owned.name);
+            // The restriction the dispatch path installs is built from exactly
+            // those two lists, and only the deny half: `allowed-tools` "does
+            // not restrict which tools are available".
+            const view = skill_types.restrictionView(owned.name, &.{}, owned.disallowed_tools);
+            try testing.expectEqual(@as(usize, 0), view.allowed_tools.len);
+            try testing.expectEqualStrings("Bash", view.disallowed_tools[0]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolveSkillByName carries the same gates and frontmatter as the /name path" {
+    // `/skill <name> <args>` used to call `skills.renderRun` directly: it was
+    // the one user-facing spelling of "run this skill" that honoured neither
+    // the `skillOverrides` gate nor the skill's own `disallowed-tools`, even
+    // though the `/` typeahead emits exactly that spelling.
+    const allocator = testing.allocator;
+    const skill_settings = @import("core/skill_settings.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/notools");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/notools/SKILL.md",
+        .data = "---\nname: notools\ndescription: Summarise without running commands\ndisallowed-tools: Bash\n---\nNOTOOLS-BODY is the body.\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/hidden");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/hidden/SKILL.md",
+        .data = "---\nname: hidden\ndescription: Turned off from settings\n---\nHIDDEN-BODY is the body.\n",
+    });
+
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The frontmatter half: the restriction the dispatch path installs reaches
+    // this spelling too.
+    {
+        const outcome = try resolveSkillByName(allocator, cwd, "notools", "summarise", "");
+        switch (outcome) {
+            .prompt => |resolved| {
+                var owned = resolved;
+                defer owned.deinit(allocator);
+                try testing.expect(std.mem.indexOf(u8, owned.text, "NOTOOLS-BODY") != null);
+                try testing.expect(std.mem.indexOf(u8, owned.text, "summarise") != null);
+                try testing.expectEqual(@as(usize, 1), owned.disallowed_tools.len);
+                try testing.expectEqualStrings("Bash", owned.disallowed_tools[0]);
+                try testing.expectEqualStrings("notools", owned.name);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // The settings half: `skillOverrides: off` refuses the run instead of
+    // rendering the body.
+    {
+        var hidden_name = "hidden".*;
+        var entries = [_]skill_settings.Overrides.Entry{.{ .name = &hidden_name, .state = .off }};
+        skill_settings.test_entries = &entries;
+        defer skill_settings.test_entries = &.{};
+
+        const outcome = try resolveSkillByName(allocator, cwd, "hidden", "do it", "");
+        switch (outcome) {
+            .message => |msg| {
+                defer allocator.free(msg);
+                try testing.expect(std.mem.indexOf(u8, msg, "skillOverrides") != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "HIDDEN-BODY") == null);
+            },
+            .prompt => |resolved| {
+                var owned = resolved;
+                owned.deinit(allocator);
+                return error.TestUnexpectedResult;
+            },
+            .none => return error.TestUnexpectedResult,
+        }
+    }
+
+    // A custom command of the same name is NOT reachable through this spelling:
+    // `/skill deploy` names a skill, never a command.
+    {
+        try tmp.dir.createDirPath(rt.io, ".claude/commands");
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = ".claude/commands/cmdonly.md",
+            .data = "---\ndescription: a command, not a skill\n---\nCMD-BODY\n",
+        });
+        const outcome = try resolveSkillByName(allocator, cwd, "cmdonly", "", "");
+        switch (outcome) {
+            .none => {},
+            .message => |m| {
+                allocator.free(m);
+                return error.TestUnexpectedResult;
+            },
+            .prompt => |resolved| {
+                var owned = resolved;
+                owned.deinit(allocator);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+}
+
+test "/skill <name> <args> refuses a skill that skillOverrides turned off" {
+    // The dispatch arm itself, not just the resolver: a skill set to "off" is
+    // refused by `/hidden` and hidden from all four menus, so the second
+    // spelling must not still run it.
+    const allocator = testing.allocator;
+    const skill_settings = @import("core/skill_settings.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    // `RewindTestHarness` runs the session in `<root>/workspace`.
+    try tmp.dir.createDirPath(rt.io, "workspace/.claude/skills/hidden");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "workspace/.claude/skills/hidden/SKILL.md",
+        .data = "---\nname: hidden\ndescription: Turned off from settings\n---\nHIDDEN-BODY is the body.\n",
+    });
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+
+    var hidden_name = "hidden".*;
+    var entries = [_]skill_settings.Overrides.Entry{.{ .name = &hidden_name, .state = .off }};
+    skill_settings.test_entries = &entries;
+    defer skill_settings.test_entries = &.{};
+
+    const out = try replCommandCallback(&h.runtime, allocator, "/skill hidden do it");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "skillOverrides") != null);
+    // The body was never rendered into a prompt, let alone dispatched.
+    try testing.expect(std.mem.indexOf(u8, out.?, "HIDDEN-BODY") == null);
 }
 
 test "resolveCustomOrSkill returns none for a genuinely unknown command" {
@@ -10558,6 +11082,122 @@ test "/effort auto reports session-only and clears the persisted override" {
     try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
 }
 
+test "bench-r15: a capped session runs /effort at the cap and stops offering more" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    runtime.effort_cap = .medium;
+
+    // "naming a higher level with --effort or /effort runs at the cap
+    // instead": accepted, lowered, and reported as what is running.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort max");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "max runs at medium") != null);
+        try testing.expectEqual(types.ReasoningEffort.medium, runtime.reasoning_effort);
+    }
+    // A level at or below the cap is untouched and reported plainly.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort low");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "runs at") == null);
+        try testing.expectEqual(types.ReasoningEffort.low, runtime.reasoning_effort);
+    }
+    // "Levels above the cap aren't offered in the /effort picker."
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort");
+        try testing.expect(out != null);
+        defer allocator.free(out.?);
+        try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium>") != null);
+        try testing.expect(std.mem.indexOf(u8, out.?, "xhigh") == null);
+        try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel caps this session at medium") != null);
+    }
+}
+
+test "bench-r15-r2: /effort auto in a capped session still clears the saved level" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    runtime.effort_cap = .medium;
+
+    // Save a level first, so "clear it" has something to clear.
+    {
+        const out = try replCommandCallback(runtime, allocator, "/effort low");
+        try testing.expect(out != null);
+        allocator.free(out.?);
+    }
+
+    // "`/effort auto` to clear your saved level for the active model". A cap
+    // must not turn that into an explicit, PERSISTED level equal to the cap:
+    // auto is not a position on the dial for the cap to lower, it is the
+    // "send no level" choice, and it is the one choice a capped session has
+    // to be able to make -- it is why the picker keeps offering it.
+    const out = try replCommandCallback(runtime, allocator, "/effort auto");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "(this session only)") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "Set effort level to auto") != null);
+    // Not "medium runs at medium", and not a cap note at all: nothing was
+    // lowered.
+    try testing.expect(std.mem.indexOf(u8, out.?, "runs at") == null);
+    try testing.expectEqual(types.ReasoningEffort.auto, runtime.reasoning_effort);
+
+    const opts = @import("cli/args.zig").CliOptions{};
+    var loaded = try config_parse.load(allocator, h.cwd, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+}
+
+test "bench-r15: an uncapped /effort picker offers every documented level" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(effort_level_mod.ENV_VAR, "");
+
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    const out = try replCommandCallback(runtime, allocator, "/effort");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    try testing.expect(std.mem.indexOf(u8, out.?, "Usage: /effort <auto|low|medium|high|xhigh|max|ultracode>") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "maxEffortLevel") == null);
+}
+
 // ============================================================================
 // wp1a-commands-surface: restored/aliased 2.1.261 commands.
 // ============================================================================
@@ -11084,8 +11724,10 @@ test "commands-33: bare /autocompact reports the default (env-unset) threshold" 
     const runtime = &h.runtime;
 
     defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
 
     const out = try replCommandCallback(runtime, allocator, "/autocompact");
     try testing.expect(out != null);
@@ -11110,8 +11752,10 @@ test "commands-33: /autocompact <tokens> lowers the reported threshold without a
     h.cfg.reserved_output_tokens = 16_384;
 
     defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "");
     try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
 
     const before = try autocompactReport(allocator, runtime.cfg);
     defer allocator.free(before);
@@ -11134,6 +11778,44 @@ test "commands-33: /autocompact <tokens> lowers the reported threshold without a
     defer allocator.free(reverted.?);
     try testing.expect(std.mem.indexOf(u8, reverted.?, "reset to automatic") != null);
     try testing.expect(std.mem.indexOf(u8, reverted.?, "[session/env window override active]") == null);
+}
+
+test "bench-r16: CLAUDE_CODE_AUTO_COMPACT_WINDOW outranks a /autocompact window typed after it" {
+    // "The variable takes precedence over the command, the flag, and the
+    // autoCompactWindow setting" (model-config, Set the auto-compact window).
+    // The command used to write the variable's own key in the in-process
+    // override map, which made it indistinguishable from the variable; it now
+    // carries its own key one rung below, and the report tells the truth about
+    // which window is in force.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+    h.cfg.model_context_window = 200_000;
+    h.cfg.reserved_output_tokens = 16_384;
+
+    defer env_mod.clearOverrides();
+    defer autocompact_threshold_mod.setSessionWindowRequest(null);
+    try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
+    try env_mod.setOverride(autocompact_threshold_mod.ENV_AUTO_COMPACT_WINDOW, "190000");
+    autocompact_threshold_mod.setSessionWindowRequest(null);
+
+    const by_env = try autocompactReport(allocator, runtime.cfg);
+    defer allocator.free(by_env);
+
+    const out = try replCommandCallback(runtime, allocator, "/autocompact 120000");
+    try testing.expect(out != null);
+    defer allocator.free(out.?);
+    // The command is recorded...
+    try testing.expectEqual(@as(?usize, 120_000), autocompact_threshold_mod.sessionWindowRequest());
+    // ...and loses: the reported threshold is unchanged by it.
+    const after = try autocompactReport(allocator, runtime.cfg);
+    defer allocator.free(after);
+    try testing.expectEqualStrings(by_env, after);
 }
 
 test "commands-33: /autocompact with a non-numeric, non-auto argument returns usage" {
@@ -11770,4 +12452,93 @@ test "provider-4/5: a recorded response hands every surface the counter it needs
     try testing.expectEqual(@as(usize, 0), next.last_cache_creation_tokens);
     try testing.expectEqual(@as(usize, 298_000), next.total_cache_read_tokens);
     try testing.expectEqual(@as(usize, 150_400), contextOccupiedTokens(next));
+}
+
+test "the /command and /security-review bodies abort with a reason when an injected command fails" {
+    // These two built-ins render a body directly instead of going through
+    // `slash_expansion`, so they never reached `narrowOutcome`'s `.aborted` ->
+    // `.message` arm. With a bare `try` the abort unwound past the whole
+    // `/`-command handler and the user learned nothing: "A failed command
+    // aborts the entire skill invocation, not just its own placeholder. Claude
+    // never sees the skill content for that invocation. The abort shows `Shell
+    // command failed for pattern "..."`."
+    const allocator = testing.allocator;
+    const helpers = @import("core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data = "---\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-REPL: !`exit 3`\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/doomed-skill");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/doomed-skill/SKILL.md",
+        .data = "---\nname: doomed-skill\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-REPL: !`exit 6`\n",
+    });
+    const cwd = try helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Workspace-scope files need the content-fingerprint grant before their
+    // bodies run at all; HOME elsewhere keeps them `.workspace`, not `.user`.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    for ([_][]const u8{ ".zcode/commands/doomed.md", ".zcode/skills/doomed-skill/SKILL.md" }) |rel| {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, rel });
+        defer allocator.free(abs);
+        const msg = try security_mod.allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
+
+    {
+        const rendered = try renderCommandBody(allocator, cwd, "doomed", "");
+        switch (rendered) {
+            .prompt => |p| {
+                allocator.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .aborted => |reason| {
+                defer allocator.free(reason);
+                try testing.expect(std.mem.indexOf(u8, reason, "Shell command failed for pattern \"exit 3\"") != null);
+                try testing.expect(std.mem.indexOf(u8, reason, "BODY-MARKER-REPL") == null);
+                try testing.expect(std.mem.indexOf(u8, reason, "InjectedCommandFailed") == null);
+            },
+        }
+    }
+    {
+        const rendered = try renderSkillBody(allocator, cwd, "doomed-skill", "", "sess-1");
+        switch (rendered) {
+            .prompt => |p| {
+                allocator.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .aborted => |reason| {
+                defer allocator.free(reason);
+                try testing.expect(std.mem.indexOf(u8, reason, "Shell command failed for pattern \"exit 6\"") != null);
+                try testing.expect(std.mem.indexOf(u8, reason, "BODY-MARKER-REPL") == null);
+            },
+        }
+    }
+    // The same two helpers still hand back a BODY when nothing fails, so the
+    // assertions above pin the abort and not a broken fixture.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/fine.md",
+        .data = "---\ndescription: no injection at all\n---\nGOOD-BODY-REPL\n",
+    });
+    const ok = try renderCommandBody(allocator, cwd, "fine", "");
+    switch (ok) {
+        .aborted => |reason| {
+            allocator.free(reason);
+            return error.TestUnexpectedResult;
+        },
+        .prompt => |p| {
+            defer allocator.free(p);
+            try testing.expect(std.mem.indexOf(u8, p, "GOOD-BODY-REPL") != null);
+        },
+    }
 }

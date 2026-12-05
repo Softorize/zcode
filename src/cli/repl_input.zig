@@ -6,34 +6,48 @@ const removed_commands = @import("../core/removed_commands.zig");
 const terminal_response = @import("../core/terminal_response.zig");
 const terminal_caps = @import("../core/terminal_caps.zig");
 const term_restore = @import("../core/term_restore.zig");
+const termios_safe = @import("../core/termios_safe.zig");
 const repl_help = @import("repl_help.zig");
 
 pub const TerminalRawMode = struct {
     enabled: bool = false,
-    saved: std.posix.termios = undefined,
+    saved: termios_safe.Termios = .{ .attrs = undefined },
 
     pub fn enable(self: *TerminalRawMode) void {
         const fd = std.Io.File.stdin().handle;
         if (std.c.isatty(fd) == 0) return;
 
-        const current = std.posix.tcgetattr(fd) catch return;
+        // Through `termios_safe` rather than `std.posix`: the std wrapper maps
+        // EBADF to `unreachable`, which in a release build trapped instead of
+        // falling back to canonical mode -- see that module's header for the
+        // ubuntu-latest crash the bench/tui tier recorded.
+        const current = termios_safe.get(fd) orelse return;
         self.saved = current;
 
         var raw = current;
-        raw.lflag.ICANON = false;
-        raw.lflag.ECHO = false;
-        raw.lflag.ECHOE = false;
-        raw.lflag.ECHOK = false;
-        raw.lflag.ECHONL = false;
-        raw.lflag.ECHOCTL = false;
-        raw.lflag.ECHOKE = false;
-        raw.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
-        raw.iflag.IXON = false;
-        raw.iflag.ICRNL = false;
-        raw.cc[@backingInt(std.posix.V.MIN)] = 1;
-        raw.cc[@backingInt(std.posix.V.TIME)] = 0;
+        raw.attrs.lflag.ICANON = false;
+        raw.attrs.lflag.ECHO = false;
+        raw.attrs.lflag.ECHOE = false;
+        raw.attrs.lflag.ECHOK = false;
+        raw.attrs.lflag.ECHONL = false;
+        raw.attrs.lflag.ECHOCTL = false;
+        raw.attrs.lflag.ECHOKE = false;
+        raw.attrs.lflag.ISIG = false; // Ctrl+C sends 0x03 byte instead of SIGINT
+        // IEXTEN is what makes the line discipline act on the "extended"
+        // control characters, and two of them are chords the documented
+        // keyboard table binds: VDISCARD is Ctrl+O ("toggle transcript
+        // viewer") and VLNEXT is Ctrl+V ("paste image from clipboard"). With
+        // IEXTEN left on, the terminal driver CONSUMES those bytes -- Ctrl+O
+        // never reached the input loop at all, which is why it looked like
+        // the key was simply unbound no matter what the chord table said.
+        // `cfmakeraw` clears it for exactly this reason.
+        raw.attrs.lflag.IEXTEN = false;
+        raw.attrs.iflag.IXON = false;
+        raw.attrs.iflag.ICRNL = false;
+        raw.attrs.cc[@backingInt(std.posix.V.MIN)] = 1;
+        raw.attrs.cc[@backingInt(std.posix.V.TIME)] = 0;
 
-        std.posix.tcsetattr(fd, .NOW, raw) catch return;
+        if (!termios_safe.set(fd, .NOW, &raw)) return;
         self.enabled = true;
         // reliability-03: publish the pre-raw termios to process scope so the
         // signal / panic / fault handlers in main.zig can put the terminal
@@ -81,7 +95,7 @@ pub const TerminalRawMode = struct {
         // prompt that is going away with the raw mode; dropping it here matches
         // what `drainPendingInput` does to the tty's own buffer.
         clearPushBack();
-        std.posix.tcsetattr(fd, .NOW, self.saved) catch {};
+        _ = termios_safe.set(fd, .NOW, &self.saved);
         self.enabled = false;
         // reliability-03: the tty is the user's again -- a later signal must
         // not re-apply a now-stale termios over it.
@@ -115,6 +129,13 @@ pub const InputEvent = enum {
     submit,
     insert_newline,
     interrupt,
+    /// Ctrl+D. Its own event rather than `.interrupt`, because the two keys
+    /// have different documented rules and sharing the event gave Ctrl+D
+    /// Ctrl+C's three-press counter: "`Ctrl+D` | Exit Claude Code session |
+    /// The first press shows a confirmation hint and a second press within
+    /// 800ms exits. When the prompt has text, `Ctrl+D` deletes the character
+    /// after the cursor instead" (code.claude.com/docs/en/interactive-mode).
+    eof,
     autocomplete,
     attachment_next,
     attachment_previous,
@@ -148,6 +169,18 @@ pub const InputEvent = enum {
     backspace,
     clear_line,
     delete_prev_word,
+    /// Ctrl+K. "Delete to end of line", and like the other documented
+    /// deletion shortcuts it stores what it removed for Ctrl+Y.
+    kill_to_end,
+    /// Ctrl+Y. "Pastes the text you last deleted with one of the word
+    /// or line deletion shortcuts."
+    yank,
+    /// Ctrl+Z. "Suspend Claude Code. Unix only. Suspends the process to
+    /// your shell; run fg to resume." ISIG is off while the prompt holds
+    /// the terminal, so the kernel never turns the byte into a signal:
+    /// the REPL has to restore the line discipline and raise SIGTSTP on
+    /// itself, then retake raw mode when SIGCONT arrives.
+    suspend_session,
     scroll_up,
     scroll_down,
     mouse_scroll_up,
@@ -355,17 +388,33 @@ fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "shift+up")) return .message_actions;
     if (std.mem.eql(u8, chord, "shift+tab")) return .toggle_mode;
     if (std.mem.eql(u8, chord, "ctrl+c")) return .interrupt;
-    if (std.mem.eql(u8, chord, "ctrl+d")) return .interrupt;
+    if (std.mem.eql(u8, chord, "ctrl+d")) return .eof;
     if (std.mem.eql(u8, chord, "ctrl+u")) return .clear_line;
     if (std.mem.eql(u8, chord, "ctrl+w")) return .delete_prev_word;
+    // The documented cursor-motion and text-editing rows of the
+    // interactive-mode keyboard table. Each of these used to fall
+    // through to `.none`, which drops the byte: Ctrl+A and Ctrl+K were
+    // simply dead keys at the prompt, Ctrl+Y had nothing to paste
+    // because no shortcut stored anything, and Ctrl+E opened zcode's
+    // own transcript search overlay instead of moving the cursor.
+    if (std.mem.eql(u8, chord, "ctrl+a")) return .cursor_home;
+    if (std.mem.eql(u8, chord, "ctrl+e")) return .cursor_end;
+    if (std.mem.eql(u8, chord, "ctrl+k")) return .kill_to_end;
+    if (std.mem.eql(u8, chord, "ctrl+y")) return .yank;
+    if (std.mem.eql(u8, chord, "ctrl+z")) return .suspend_session;
     if (std.mem.eql(u8, chord, "alt+backspace")) return .delete_prev_word;
     if (std.mem.eql(u8, chord, "cmd+backspace")) return .clear_line;
     if (std.mem.eql(u8, chord, "ctrl+r")) return .history_search;
     if (std.mem.eql(u8, chord, "ctrl+l")) return .redraw;
-    if (std.mem.eql(u8, chord, "ctrl+e")) return .transcript_view;
     if (std.mem.eql(u8, chord, "ctrl+g")) return .external_editor;
     if (std.mem.eql(u8, chord, "ctrl+x ctrl+e")) return .external_editor;
     if (std.mem.eql(u8, chord, "ctrl+x ctrl+k")) return .kill_background_tasks;
+    // zcode's searchable transcript viewer. It used to own Ctrl+E,
+    // which the documented keyboard table gives to "move cursor to end
+    // of current line"; it keeps a chord of its own in the Ctrl+X
+    // prefix (where the other zcode-only chords live) and stays on the
+    // command palette.
+    if (std.mem.eql(u8, chord, "ctrl+x ctrl+t")) return .transcript_view;
     if (std.mem.eql(u8, chord, "ctrl+p")) return .quick_open;
     if (std.mem.eql(u8, chord, "ctrl+shift+p")) return .quick_open;
     if (std.mem.eql(u8, chord, "cmd+shift+p")) return .quick_open;
@@ -385,6 +434,13 @@ fn fallbackEventForChord(chord: []const u8) InputEvent {
     if (std.mem.eql(u8, chord, "alt+o")) return .fast_toggle;
     if (std.mem.eql(u8, chord, "alt+t")) return .thinking_toggle;
     return .none;
+}
+
+/// Test-only seam: the unbound-chord fallback table, so a test can ask which
+/// event a key resolves to without driving a terminal. Production callers go
+/// through `resolvePromptBinding`, which consults the user's keybindings first.
+pub fn fallbackEventForChordForTest(chord: []const u8) InputEvent {
+    return fallbackEventForChord(chord);
 }
 
 fn printableAsciiChord(ch: u8, out: *[8]u8) ?[]const u8 {
@@ -1190,7 +1246,11 @@ fn parseEscapeSequenceCursorInternal(
             if (key.codepoint == 23) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+w", .delete_prev_word);
             if (key.codepoint == 18) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+r", .history_search);
             if (key.codepoint == 12) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+l", .redraw);
-            if (key.codepoint == 5) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+e", .transcript_view);
+            if (key.codepoint == 1) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+a", .cursor_home);
+            if (key.codepoint == 5) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+e", .cursor_end);
+            if (key.codepoint == 11) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+k", .kill_to_end);
+            if (key.codepoint == 25) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+y", .yank);
+            if (key.codepoint == 26) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+z", .suspend_session);
             if (key.codepoint == 7) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+g", .external_editor);
             if (key.codepoint == 16) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+p", .quick_open);
             if (key.codepoint == 6) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+f", .global_search);
@@ -1201,7 +1261,7 @@ fn parseEscapeSequenceCursorInternal(
             if (key.codepoint == 19) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+s", .stash_toggle);
             if (key.codepoint == 31) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+_", .undo_edit);
             if (key.codepoint == 3) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+c", .interrupt);
-            if (key.codepoint == 4) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+d", .interrupt);
+            if (key.codepoint == 4) return resolvePromptBinding(bindings, prompt_context, attachment_active, "ctrl+d", .eof);
 
             // Kitty keyboard-protocol numpad keys arrive as Private Use Area
             // codepoints (57399..57415). Without explicit handling they would

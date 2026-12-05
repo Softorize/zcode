@@ -1,0 +1,38 @@
+{
+  "id": "slash-export-writes-the-conversation-to-a-file",
+  "title": "/export with a filename writes the conversation to that file",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/export [filename] ... With a filename, writes directly to that file'. Both markers are the scenario's own -- one planted in the prompt, one in the mock's reply -- so the exported file is checked for the conversation it has to carry rather than for any heading or framing either CLI puts around it. The path is the scenario's choice too. Exporting is local work, so the turn count must not move.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-EXPORT-REPLY-62", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Remember BENCHTUI-EXPORT-ASKED-61 for me."},
+    {"op": "expect", "value": "BENCHTUI-EXPORT-REPLY-62", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/export benchtui-exported.txt"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-exported.txt",
+     "because": "/export with a filename writes that file"},
+    {"type": "file_contains", "path": "benchtui-exported.txt", "value": "BENCHTUI-EXPORT-ASKED-61",
+     "because": "the export carries what the user said"},
+    {"type": "file_contains", "path": "benchtui-exported.txt", "value": "BENCHTUI-EXPORT-REPLY-62",
+     "because": "the export carries what the model answered"},
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "exporting is local work"},
+    {"type": "process_running"}
+  ]
+}

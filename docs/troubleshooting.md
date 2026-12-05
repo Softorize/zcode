@@ -64,11 +64,16 @@ or bwrap on Linux). Set ZCODE_ALLOW_UNISOLATED_SHELL=1 only for unsafe
 legacy fallback.
 ```
 
-`read-only`, `workspace-write` and `no-network` fail **closed** when no real
-isolation backend is present. Install bubblewrap on Linux
-(`apt-get install bubblewrap`); `sandbox-exec` ships with macOS. The env-var
-escape hatch is for manual compatibility testing only and `zcode doctor` warns
-while it is set.
+`read-only`, `workspace-write` and `no-network` fail **closed** when the OS
+sandbox is on and no real isolation backend is present. Install bubblewrap on
+Linux (`apt-get install bubblewrap`); `sandbox-exec` ships with macOS. The
+env-var escape hatch is for manual compatibility testing only and `zcode
+doctor` warns while it is set.
+
+The sandbox is off by default, and a session that never turned it on is never
+refused for this reason. You see this message because something asked for it:
+`"sandbox": {"enabled": true}` in a `settings.json`, a `sandbox = "..."` key in
+a `config.toml`, or `--sandbox <profile>` on the command line.
 
 Other sandbox refusals and what they mean are in
 [Permissions and sandboxing](guides/permissions-and-sandbox.md). `no-network`
@@ -116,7 +121,7 @@ Exit 2 is "invalid configuration, flags, or arguments". Common causes:
 | Error | What to do |
 | --- | --- |
 | `ConnectionRefused` | Is the server running? Check `local_base_url` / `provider_base_url`. |
-| `ConnectionTimedOut` | Check the network, or raise `provider_timeout_ms`. |
+| `ConnectionTimedOut` | The connection went quiet, not "the reply took too long": `provider_timeout_ms` is an idle budget, so a long generation that keeps producing output is never cut off by it. Check the network, or raise `provider_timeout_ms` if the provider sits silent for a long time before its first token. |
 | `DnsResolutionFailed` | Check connectivity, or put an IP in the base URL. |
 | `SslError` | Behind a TLS proxy? Set `CURL_CA_BUNDLE` or `SSL_CERT_FILE` to your CA bundle, then `zcode doctor`. |
 | `CircuitBreakerOpen` | The provider circuit breaker tripped. Wait for the cooldown or `/model` to switch. |

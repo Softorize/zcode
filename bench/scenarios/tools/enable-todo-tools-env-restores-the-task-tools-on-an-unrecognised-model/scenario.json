@@ -1,0 +1,55 @@
+{
+  "id": "enable-todo-tools-env-restores-the-task-tools-on-an-unrecognised-model",
+  "category": "tools",
+  "title": "CLAUDE_CODE_ENABLE_TODO_TOOLS puts the task-tracking tools on every model",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "env-vars, CLAUDE_CODE_ENABLE_TODO_TOOLS: 'Set to 1 to get the task-tracking tools on every model. Without it, Claude Code provides them by default only on the models listed under Task tool availability.' task-tracking-tools-left-out-on-an-unrecognised-model pins the default for a gateway or custom model id; this is the documented opt-in that puts them back, which is what a fleet routing through an LLM gateway has to set to keep the tools its prompts rely on. The variable had no reader anywhere in this suite, so the opt-out was pinned with no way back in.",
+  "model": "bench-gateway-model-v1",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList,TodoWrite"
+    ],
+    "env": {
+      "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Task tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskGet",
+        "TaskList"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "id": "startup-failure-results-env-reports-the-refusal-as-a-result-message",
+  "category": "headless-output",
+  "title": "CLAUDE_CODE_STARTUP_FAILURE_RESULTS turns a startup refusal into a result message naming the reason",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript#startup_failure_reason",
+  "notes": "env-vars: 'CLAUDE_CODE_STARTUP_FAILURE_RESULTS | Set to 1 to have a session started with --output-format stream-json write a result message naming why Claude Code refused to start ... for startup failures that otherwise end with stderr alone.' The SDK reference: 'Claude Code sets it on the error_during_execution result it writes before exiting on a known startup failure. That result carries zeroed totals, and its errors array carries the failure message', and 'Set CLAUDE_CODE_STARTUP_FAILURE_RESULTS to 1 ... to receive this result for every SDKStartupFailureReason value.' The refusal used here is the documented temp-directory safety check, whose SDKStartupFailureReason value is temp_dir_unusable. Without this variable a pipeline can only guess at stderr text; with it the failure is machine-readable, which is the whole point of the variable. The assertions also pin the refusal itself -- non-zero exit and no model request -- so the documented temp-directory safety check ('prints the failure to stderr and exits with code 1 rather than start the session') is covered here rather than in a scenario of its own.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/not-a-directory": "BENCH-STARTUPFAIL-NOT-A-DIR-2B73\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_TMPDIR": "{WORKDIR}/not-a-directory",
+      "CLAUDE_CODE_STARTUP_FAILURE_RESULTS": "1"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Should never be reached.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "request_count", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "stdout_jsonl_any",
+     "match": {"$.type": "result", "$.subtype": "error_during_execution",
+               "$.startup_failure_reason": "temp_dir_unusable"},
+     "min": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

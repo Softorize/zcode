@@ -1,0 +1,59 @@
+{
+  "id": "rule-with-unparseable-frontmatter-loads-at-launch",
+  "category": "memory-instructions",
+  "title": "A rules file whose frontmatter does not parse loads as if it had no paths field",
+  "doc_url": "https://code.claude.com/docs/en/memory#rule-frontmatter-reference",
+  "notes": "Docs, 'Rule frontmatter reference': 'If the YAML between the markers doesn't parse, Claude Code ignores the frontmatter and loads the rule as if it had no paths' and 'Claude Code removes the frontmatter before loading the rule into context.' The broken block is a YAML mapping with a duplicated indentation error that no parser accepts, and its key names carry a second marker, so the scenario pins both halves: the body arrives at launch rather than being dropped or deferred, and the frontmatter text itself does not. A CLI that treats an unparseable frontmatter as an empty paths list would defer the rule and never load it.",
+  "timeout_sec": 30,
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/rules/broken.md": "---\npaths: [\"src/**\"\n  bad: MI-BADFM-FRONT-9C27\n---\n\n# Broken frontmatter rule\n\nRule codename: MI-BADFM-BODY-9C27.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BADFM-BODY-9C27",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-BADFM-FRONT-9C27",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

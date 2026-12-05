@@ -1,0 +1,64 @@
+{
+  "id": "mcp-double-underscore-server-name-allow-rule-does-not-match",
+  "category": "mcp",
+  "title": "Neither mcp__reports nor mcp__reports__v2 is an allow rule for the reports__v2 server",
+  "doc_url": "https://code.claude.com/docs/en/permissions#mcp",
+  "notes": "permissions, MCP: 'A <server> that contains __ or ends in _: write the wildcard form, mcp__<server>__*, with the whole name. For a server named reports__v2, write mcp__reports__v2__*. The bare mcp__reports__v2 and the shorter mcp__reports don't match its tools as allow rules, because Claude Code reads both as rules for a server named reports.' Both of those spellings are in the allow list here, so a CLI that resolves either of them against this server auto-approves the call and writes the probe file. The documented spelling is the one in mcp-double-underscore-server-name-wildcard-allow-rule-permits-the-call, where the same call does run -- without that pair, this scenario could not tell a correct non-match from an unreachable server.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__reports", "mcp__reports__v2"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "reports__v2": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__reports__v2__write_probe"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_reports_denied_1",
+            "name": "mcp__reports__v2__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-REPORTS-V2-4E08"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "The probe did not run.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_not_exists", "path": "probe.txt"},
+    {"type": "request_count", "min": 1, "max": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_reports_denied_1", "is_error": true},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

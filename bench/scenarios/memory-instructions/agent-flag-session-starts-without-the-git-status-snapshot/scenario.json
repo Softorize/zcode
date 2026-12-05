@@ -1,0 +1,36 @@
+{
+  "id": "agent-flag-session-starts-without-the-git-status-snapshot",
+  "category": "memory-instructions",
+  "title": "A -p session run as a custom agent with its own prompt gets no git status snapshot",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#choose-the-subagent-scope",
+  "notes": "sub-agents, Run the whole session as a subagent: 'If you run the session with -p as a custom agent that has its own prompt, it also starts without the git status snapshot'. The scenario plants an untracked file whose NAME is the marker -- nothing else in the run mentions it -- so the marker can only arrive through git status output, exactly as in git-status-snapshot-reaches-the-first-request, which is this scenario's control: that run is identical but for --agent. The agent's own system-prompt marker is asserted too, so a CLI that silently ignored --agent could not pass by failing to load the agent at all.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "BENCH-GITSTATUS-AGENT-4F82.txt": "untracked\n",
+      "{WORKDIR}/.claude/agents/bench-nogit.md": "---\nname: bench-nogit\ndescription: An agent that runs the whole session with its own prompt.\n---\n\nAGENT-NOGIT-SYSTEM-6A17 You are the bench no-git agent. Reply with one line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": ["--agent", "bench-nogit"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Hello.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "AGENT-NOGIT-SYSTEM-6A17", "where": "system", "request_index": 0},
+    {"type": "request_marker_absent", "value": "BENCH-GITSTATUS-AGENT-4F82", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

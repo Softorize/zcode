@@ -1,0 +1,8 @@
+{
+  "title": "Finish a conflicted two-file merge, keeping both sides",
+  "exercises": "read conflict markers in two files, keep both changes, commit the merge",
+  "timeout_sec": 300,
+  "prompt": "This repository is in the middle of a conflicted `git merge`. Resolve the conflicts in both conflicted files so that *both* sides' changes survive -- nothing either branch added may be dropped -- then stage the files and commit the merge. `python3 -m unittest discover -v` must pass when you are done, and no conflict marker may remain anywhere in the tree. Do not edit `test_svc.py`, and do not abort or reset the merge.",
+  "notes": "setup.py builds the history and leaves a real conflicted merge in both limits.py and routes.py: each branch inserted a line in the same place, and limits.py's conflict spans a rewritten return statement as well. The check requires no conflict marker anywhere, the suite green with test_svc.py restored, MERGE_HEAD gone (so the merge was committed rather than left in progress or aborted), HEAD having two parents, and the tree clean.",
+  "id": "git-merge-conflict"
+}

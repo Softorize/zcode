@@ -1,0 +1,56 @@
+{
+  "id": "claude-local-md-stops-the-agents-md-from-loading",
+  "category": "memory-instructions",
+  "title": "A CLAUDE.local.md counts as a CLAUDE.md, so the AGENTS.md is not read",
+  "doc_url": "https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md",
+  "notes": "memory, 'When Claude Code reads AGENTS.md': the files that 'Count, so Claude reads them instead of AGENTS.md' are 'a CLAUDE.md, .claude/CLAUDE.md, or CLAUDE.local.md in your working directory or any directory above it', and the page calls out that 'adding one to keep your own uncommitted instructions in a project that relies on AGENTS.md stops Claude from reading AGENTS.md for you'. claude-md-outranks-agents-md pins the plain CLAUDE.md; the local file is the surprising member of the set, and a reader that treated it as a mere supplement would send both files.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nProject codename AGENTSMD-BLOCKED-5C24.\n",
+      "CLAUDE.local.md": "Local note LOCALMD-MARK-7E95. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "LOCALMD-MARK-7E95",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "AGENTSMD-BLOCKED-5C24",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -65,7 +65,13 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
     const cols = repl_spinner.terminalCols();
     var display_path_buf: [256]u8 = undefined;
     const display_path = clipPathForCard(&display_path_buf, path, cols);
-    const is_write = old_text.len == 0 and new_text.len == 0;
+    // A write replaces nothing, so it has no removed side. It used to be
+    // recognised only when BOTH sides were empty, which meant a Write the
+    // model made could not show what it had written -- the card said "new
+    // file created" and the content never appeared on screen at all, so the
+    // only way to see what a tool call had put in a file was to open the
+    // file. An edit shows its new lines; a write has to as well.
+    const is_write = old_text.len == 0;
     const tone: Tone = if (success) .success else .failure;
     const label = if (is_write) "WRITE" else "EDIT";
 
@@ -77,7 +83,7 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
         return out[0..fbs.end];
     }
 
-    if (is_write) {
+    if (is_write and new_text.len == 0) {
         writeCardLine(w, "new file created", .success) catch return out[0..fbs.end];
         writeCardFooter(w, "written", .success) catch return out[0..fbs.end];
         return out[0..fbs.end];
@@ -124,7 +130,7 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
         writeCardLine(w, trunc, .warning) catch return out[0..fbs.end];
     }
 
-    writeCardFooter(w, "edited successfully", .success) catch return out[0..fbs.end];
+    writeCardFooter(w, if (is_write) "written" else "edited successfully", .success) catch return out[0..fbs.end];
     return out[0..fbs.end];
 }
 
@@ -1424,6 +1430,32 @@ test "clipMiddleInto sanitizes then clips middle" {
     try testing.expectEqual(@as(usize, 10), clipped.len);
     try testing.expect(std.mem.indexOf(u8, clipped, "\x1b") == null);
     try testing.expect(std.mem.indexOf(u8, clipped, "...") != null);
+}
+
+// Bench tui `rewind-restores-a-file-the-model-edited`: a Write was the one
+// file-changing tool whose effect never reached the screen. The card said
+// "new file created" and the content the model had written appeared nowhere,
+// so the only way to see what a tool call had put in a file was to open it.
+test "formatEditBlock shows the content a write added" {
+    var out: [8192]u8 = undefined;
+    const block = formatEditBlock(&out, "seed.txt", "", "BENCHTUI-CLOBBERED-SEED-13\n", 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "BENCHTUI-CLOBBERED-SEED-13") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "written") != null);
+}
+
+test "formatEditBlock still reports an empty write as a created file" {
+    var out: [8192]u8 = undefined;
+    const block = formatEditBlock(&out, "empty.txt", "", "", 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "new file created") != null);
+}
+
+test "formatEditBlock caps how many lines a large write prints" {
+    var out: [8192]u8 = undefined;
+    const many = @import("../core/comptime_str.zig").repeat("line\n", 200);
+    const block = formatEditBlock(&out, "big.txt", "", many, 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "more changed lines omitted") != null);
 }
 
 test "formatDiffBlock word-highlights a small-change -/+ pair" {

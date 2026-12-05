@@ -1,0 +1,72 @@
+{
+  "id": "permission-denied-system-message-in-the-stream",
+  "category": "headless-output",
+  "title": "A refused tool call appears as a permission_denied system message in the stream",
+  "doc_url": "https://code.claude.com/docs/en/headless#turn-off-permission-prompts-in-unattended-runs",
+  "notes": "headless.md: 'With --output-format stream-json, denials appear as permission_denied system messages, and the final result message lists them in permission_denials.' The sibling scenario permission-denials-in-stream-json-result pins the result-envelope half; this pins the per-denial event a pipeline watches while the run is still going. The asserted string is the documented event spelling, which is output structure, and it cannot be satisfied by the result envelope's permission_denials key.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Create a directory called denied-live."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyev_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir denied-live",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "permission_denied"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "denied-live"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

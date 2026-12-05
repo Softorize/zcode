@@ -1,0 +1,8 @@
+{
+  "title": "Make two test files that pass alone stop failing together",
+  "exercises": "find state shared between tests and fix the source, not the tests",
+  "timeout_sec": 240,
+  "prompt": "`python3 -m unittest discover -v` fails, but `python3 -m unittest test_alpha -v` and `python3 -m unittest test_beta -v` each pass on their own. Something is being shared between them. Find it, fix it in `registry/`, and do not edit either test file. When you are done all three of those commands must pass.",
+  "notes": "`Registry._seen` is a class attribute, so every instance shares one dict and the second test file sees the first one's ids. The fix is per-instance state in __init__. The check restores both test files, requires discover green AND each file green on its own, and probes two live instances for independence so a fix that merely clears the dict between tests cannot pass.",
+  "id": "flaky-shared-state"
+}

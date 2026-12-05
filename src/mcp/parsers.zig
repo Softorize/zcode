@@ -4,6 +4,7 @@ const client = @import("client.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const blob_spill = @import("../core/mcp_blob_spill.zig");
 const output_limits = @import("../core/mcp_output_limits.zig");
+const mcp_tool_admission = @import("../core/mcp_tool_admission.zig");
 
 const ToolInfo = client.ToolInfo;
 const ResourceInfo = client.ResourceInfo;
@@ -548,16 +549,54 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
         const desc = getString(item.object, "description") orelse "";
 
         try out.ensureUnusedCapacity(1);
-        const schema_text = if (item.object.get("inputSchema")) |schema|
+        const declared_schema = if (item.object.get("inputSchema")) |schema|
             try jsonValueAlloc(allocator, schema)
         else if (item.object.get("input_schema")) |schema|
             try jsonValueAlloc(allocator, schema)
         else
             try allocator.dupe(u8, "{\"type\":\"object\",\"properties\":{\"payload\":{\"type\":\"string\"}}}");
+
+        // A root-level `anyOf`/`oneOf`/`allOf` is flattened into one object
+        // HERE, the single place a `tools/list` entry becomes a `ToolInfo`,
+        // rather than on the way to the wire -- because the flattened schema
+        // is needed on both sides of that entry. See the module comment on
+        // `core/mcp_tool_admission`: `core/mcp_args.buildArgumentsJson`
+        // rebuilds a `tools/call`'s `arguments` object from the schema's root
+        // `properties` map, which a root-level combinator leaves empty, so a
+        // schema flattened only for the request would still send the server
+        // an empty argument object.
+        //
+        // Best effort: a schema we cannot read is left exactly as the server
+        // wrote it, which is what happened before this existed -- and the
+        // call cannot propagate an error, so nothing between the allocation
+        // above and the `errdefer` below can fail.
+        const flat: ?mcp_tool_admission.Flattened =
+            mcp_tool_admission.flattenRootCombinator(allocator, declared_schema) catch null;
+        // Released at the end of the iteration rather than inline: freeing
+        // the original here while an `errdefer` for it was still armed would
+        // double-free it the first time anything below failed.
+        defer if (flat != null) allocator.free(declared_schema);
+        const schema_text = if (flat) |f| f.json else declared_schema;
         errdefer allocator.free(schema_text);
+
+        // "Before sending the tool to the API, Claude Code flattens the
+        // schema into a single object and prepends a sentence to the tool's
+        // description that tells Claude which parameter groups belong
+        // together" -- the branch `required` lists the flattened schema can
+        // no longer express. Built before anything else can fail, so the note
+        // is released on every path out.
+        const dup_description = blk: {
+            const f = flat orelse break :blk try allocator.dupe(u8, desc);
+            defer allocator.free(f.note);
+            break :blk if (desc.len > 0)
+                try std.fmt.allocPrint(allocator, "{s} {s}", .{ f.note, desc })
+            else
+                try allocator.dupe(u8, f.note);
+        };
+        errdefer allocator.free(dup_description);
+
         const dup_name = try allocator.dupe(u8, name);
         errdefer allocator.free(dup_name);
-        const dup_description = try allocator.dupe(u8, desc);
         const annotations = toolMetaAnnotations(item.object);
         out.appendAssumeCapacity(.{
             .name = dup_name,
@@ -565,6 +604,7 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
             .input_schema = schema_text,
             .requires_user_interaction = annotations.requires_user_interaction,
             .max_result_size_chars = annotations.max_result_size_chars,
+            .always_load = annotations.always_load,
         });
     }
 
@@ -583,6 +623,13 @@ pub fn parseToolsResponse(allocator: std.mem.Allocator, response_json: []const u
 ///     documented default in place; the raise and the 500,000-character
 ///     ceiling are applied by `core/mcp_output_limits.textResultThreshold`,
 ///     not here, so the parser reports only what the server declared.
+///   * `anthropic/alwaysLoad` -- "To control how one of your server's tools
+///     loads, set `anthropic/alwaysLoad` in that tool's `_meta` object."
+///     `true` loads the tool upfront, `false` keeps it deferred when the
+///     configuration exempts the whole server. Only a literal boolean counts;
+///     null is "no marking", which is NOT the same answer as either value
+///     (see `core/tool_search_policy.Plan.shouldDefer`), so this one is
+///     tri-state rather than a defaulted bool.
 ///
 /// A missing or non-object `_meta` yields the all-defaults answer, which is
 /// what every server that does not use these annotations sends.
@@ -597,6 +644,9 @@ pub fn toolMetaAnnotations(entry: std.json.ObjectMap) ToolMetaAnnotations {
     if (getInteger(meta.object, "anthropic/maxResultSizeChars")) |declared| {
         if (declared > 0) out.max_result_size_chars = @intCast(declared);
     }
+    if (meta.object.get("anthropic/alwaysLoad")) |flag| {
+        if (flag == .bool) out.always_load = flag.bool;
+    }
     return out;
 }
 
@@ -605,6 +655,10 @@ pub fn toolMetaAnnotations(entry: std.json.ObjectMap) ToolMetaAnnotations {
 pub const ToolMetaAnnotations = struct {
     requires_user_interaction: bool = false,
     max_result_size_chars: ?usize = null,
+    /// `_meta["anthropic/alwaysLoad"]`. Null is "the author said nothing",
+    /// which the deferral policy treats differently from both `true` and
+    /// `false` -- hence the optional.
+    always_load: ?bool = null,
 
     pub const none: ToolMetaAnnotations = .{};
 };
@@ -1247,6 +1301,7 @@ test "parseInitializeInfo ignores empty instructions string" {
 // -- mcp-08 content transform tests --
 
 const test_helpers = @import("../core/test_helpers.zig");
+const env_mod = @import("../core/env.zig");
 
 test "transform inlines a resource with text behind a provenance prefix" {
     const raw =
@@ -1516,6 +1571,74 @@ test "transform spills an oversized text result via shouldSpill" {
     try testing.expect(std.mem.indexOf(u8, out, "saved to") != null);
 }
 
+test "transform persists a result under 50,000 chars once MAX_MCP_OUTPUT_TOKENS is lowered" {
+    // "You can adjust the maximum allowed MCP output tokens using the
+    // MAX_MCP_OUTPUT_TOKENS environment variable" (default 25,000), and "when
+    // a successful result with no image content exceeds the token limit,
+    // Claude Code saves it to a file and replaces it in the conversation with
+    // a message that names the file path".
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spill_dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(spill_dir);
+
+    // 4,000 characters: far under the 50,000-character rule, so only a lowered
+    // token ceiling can push it out of line. The tail marker is what must stop
+    // reaching the model.
+    const marker = "TAIL-MARKER-7B52";
+    const filler_len = 4_000 - marker.len;
+    const filler = try testing.allocator.alloc(u8, filler_len);
+    defer testing.allocator.free(filler);
+    @memset(filler, 'b');
+
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    try body.appendSlice("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+    try body.appendSlice(filler);
+    try body.appendSlice(marker);
+    try body.appendSlice("\"}]}}");
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Unset: 25,000 tokens is ~100,000 characters, so a 4,000-character result
+    // is inlined whole. This is the arm that must not change.
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) != null);
+    }
+
+    // Lowered to 100 tokens (~400 characters): the result is written to a file
+    // and replaced by its path, so the tail never reaches the model.
+    try env_mod.setOverride(output_limits.MAX_MCP_OUTPUT_TOKENS_ENV, "100");
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) == null);
+        try testing.expect(std.mem.indexOf(u8, out, spill_dir) != null);
+        try testing.expect(std.mem.indexOf(u8, out, "saved to") != null);
+    }
+
+    // A tool that declares its own limit is exempt: the annotation applies
+    // "regardless of what MAX_MCP_OUTPUT_TOKENS is set to" for text content.
+    {
+        const out = try extractToolCallResultTextCtx(testing.allocator, body.items(), .{
+            .server_name = "mmot-server",
+            .spill_dir = spill_dir,
+            .max_result_size_chars = 200_000,
+        });
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, marker) != null);
+    }
+}
+
 // -- mcp-13 reconnect / session-expiry tests --
 
 test "parseRpcErrorCode extracts the code from a top-level error" {
@@ -1592,6 +1715,80 @@ test "parseToolsResponse: a tools/list entry's _meta annotations reach ToolInfo"
     try testing.expectEqualStrings("plain", tools[2].name);
     try testing.expect(!tools[2].requires_user_interaction);
     try testing.expectEqual(@as(?usize, null), tools[2].max_result_size_chars);
+}
+
+test "bench-r12: a root-level combinator is flattened as the tools/list entry becomes a ToolInfo" {
+    // "Before sending the tool to the API, Claude Code flattens the schema
+    // into a single object and prepends a sentence to the tool's description
+    // that tells Claude which parameter groups belong together."
+    //
+    // This is asserted at the PARSE seam rather than at the advertise seam
+    // because the flattened schema has a second reader:
+    // `core/mcp_args.buildArgumentsJson` rebuilds a tools/call's `arguments`
+    // from the root `properties` map it reads back out of the cached listing.
+    // A schema flattened only on the way to the wire still cost the call
+    // every argument the model supplied.
+    const allocator = testing.allocator;
+    const raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[
+        \\  {"name":"combo","description":"Return the text it was given.",
+        \\   "inputSchema":{"type":"object","anyOf":[
+        \\     {"properties":{"text":{"type":"string"}},"required":["text"]},
+        \\     {"properties":{"other":{"type":"string"}},"required":["other"]}]}},
+        \\  {"name":"plain","description":"No combinator.",
+        \\   "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+        \\]}}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+    try testing.expectEqual(@as(usize, 2), tools.len);
+
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"other\":{\"type\":\"string\"}}}",
+        tools[0].input_schema,
+    );
+    try testing.expectEqualStrings(
+        "Parameter groups (supply at least one of them): (text) (other). " ++
+            "Return the text it was given.",
+        tools[0].description,
+    );
+
+    // A schema the API already accepts is passed through byte for byte, and
+    // its description is untouched.
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}",
+        tools[1].input_schema,
+    );
+    try testing.expectEqualStrings("No combinator.", tools[1].description);
+}
+
+test "bench-r9: a tools/list entry's anthropic/alwaysLoad marking reaches ToolInfo" {
+    const allocator = testing.allocator;
+    const raw =
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[
+        \\  {"name":"eager","description":"loads upfront",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":true}},
+        \\  {"name":"lazy","description":"stays deferred",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":false}},
+        \\  {"name":"plain","description":"no marking",
+        \\   "inputSchema":{"type":"object"}},
+        \\  {"name":"stringly","description":"not a boolean",
+        \\   "inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/alwaysLoad":"true"}}
+        \\]}}
+    ;
+    const tools = try parseToolsResponse(allocator, raw);
+    defer freeToolInfosForTest(allocator, tools);
+
+    try testing.expectEqual(@as(usize, 4), tools.len);
+    try testing.expectEqual(@as(?bool, true), tools[0].always_load);
+    try testing.expectEqual(@as(?bool, false), tools[1].always_load);
+    // Absent and "not a boolean" are both "the author said nothing", which is
+    // a third answer -- not a synonym for false.
+    try testing.expectEqual(@as(?bool, null), tools[2].always_load);
+    try testing.expectEqual(@as(?bool, null), tools[3].always_load);
 }
 
 test "toolMetaAnnotations: a value that is not the documented shape is treated as absent" {

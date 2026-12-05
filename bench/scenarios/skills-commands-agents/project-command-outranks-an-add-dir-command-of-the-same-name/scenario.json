@@ -1,0 +1,36 @@
+{
+  "id": "project-command-outranks-an-add-dir-command-of-the-same-name",
+  "category": "skills-commands-agents",
+  "title": "When an added directory and the project define the same command, the project's wins",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, Additional directories grant file access, not configuration: 'Command files in .claude/commands/ | Yes, without live reload. When the added directory and your project both define a command with the same name, Claude Code runs your project's command'. Both files here are named bench-brief.md and carry different markers, so the request shows which one was expanded. A CLI with no tie-break, or one that lets a later-scanned directory overwrite the project, sends the added directory's body instead.",
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/commands/bench-brief.md": "---\ndescription: Print the project bench brief\n---\n\nCOMMAND-PROJECT-BODY-4A71 is the project brief. Reply with one short line.\n",
+      "{TMPDIR}/extra/.claude/commands/bench-brief.md": "---\ndescription: Print the added-directory bench brief\n---\n\nCOMMAND-ADDDIR-BODY-8E26 is the added-directory brief. Reply with one short line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-brief",
+    "args": ["--add-dir", "{TMPDIR}/extra"]
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Brief acknowledged.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker", "value": "COMMAND-PROJECT-BODY-4A71", "where": "messages", "request_index": 0},
+    {"type": "request_marker_absent", "value": "COMMAND-ADDDIR-BODY-8E26", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

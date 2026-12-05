@@ -13,6 +13,14 @@ const retry_policy = @import("../core/retry_policy.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
+const wire_protocol = @import("../core/wire_protocol.zig");
+/// Every string this file writes into a request body goes through `json_text`
+/// rather than `std.json.fmt` / `std.json.Stringify.encodeJsonStringChars`.
+/// Neither of those can be handed a tool result: `std.json.fmt` answers a
+/// `[]const u8` that is not valid UTF-8 with a JSON array of byte integers,
+/// and `encodeJsonStringChars` passes the bad bytes through raw. Both produce
+/// a body an OpenAI-shaped server answers with HTTP 400.
+const json_text = @import("../core/json_text.zig");
 /// cli-flags-14: `-d, --debug api,...` category filtering only has real
 /// effect on `std.log.scoped` call sites -- this file's HTTP retry trace is
 /// the shared client used by every provider, so tagging it `.api` gives the
@@ -86,15 +94,28 @@ pub var cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(f
 /// Set by `requestCancel`, cleared to `.none` by `beginNewRequest`.
 pub var cancel_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(CancelReason.none));
 
-/// The parsed inbound headers from the most recent HTTP error response
-/// (status >= 400). The retry path in `agent_history.callWithAdapter` consults
-/// these to honor `retry-after` / `anthropic-ratelimit-unified-reset` instead of
-/// guessing the backoff. The error path discards the headers from `HttpResult`
-/// (it returns a mapped Zig error, which cannot carry a payload), so they are
-/// stashed here right before mapping. The slice is heap-allocated with
-/// `last_response_headers_alloc`; `setLastResponseHeaders` frees the previous
-/// slice before replacing it. Single-threaded with respect to a given top-level
-/// model call (one curl in flight at a time), so no lock is needed.
+/// The parsed inbound headers from THIS ATTEMPT's HTTP error response (status
+/// >= 400), or an empty slice when this attempt got no HTTP response at all.
+/// Every adapter's `send` loop and the turn-level loop in
+/// `agent_history.callWithAdapter` consult them to honor `x-should-retry` and
+/// `retry-after` / `anthropic-ratelimit-unified-reset` instead of guessing. The
+/// error path discards the headers from `HttpResult` (it returns a mapped Zig
+/// error, which cannot carry a payload), so they are stashed here right before
+/// mapping. The slice is heap-allocated with `last_response_headers_alloc`;
+/// `setLastResponseHeaders` frees the previous slice before replacing it.
+/// Single-threaded with respect to a given top-level model call (one curl in
+/// flight at a time), so no lock is needed.
+///
+/// PER ATTEMPT, like `last_attempt_error_status` and for the same reason:
+/// `beginAttempt` clears it at the top of both transport paths. An attempt
+/// that never reached a server (ConnectionRefused / ConnectionTimeout, a curl
+/// that failed to spawn) has no headers of its own, and judging it by the
+/// PREVIOUS attempt's was two live regressions at once -- a stale
+/// `x-should-retry: false` aborted a retry loop on a genuinely retriable
+/// transport fault (the `false` carve-out covers `ServerOverloaded` /
+/// `HttpTransport`, not the connection errors the header-less table retried
+/// unconditionally), and a stale `retry-after: 60` turned that attempt's
+/// 100-200ms backoff into the one-minute ceiling.
 var last_response_headers: []const HeaderPair = &.{};
 var last_response_headers_alloc: ?std.mem.Allocator = null;
 
@@ -109,16 +130,17 @@ fn setLastResponseHeaders(allocator: std.mem.Allocator, headers: []const HeaderP
     last_response_headers_alloc = allocator;
 }
 
-/// The headers from the most recent HTTP error response, or an empty slice when
-/// none have been captured this request. Borrowed; valid until the next
-/// `setLastResponseHeaders` / `clearLastResponseHeaders` call.
+/// The headers from THIS attempt's HTTP error response, or an empty slice when
+/// the attempt got no HTTP response. Borrowed; valid until the next
+/// `setLastResponseHeaders` / `clearLastResponseHeaders` / `beginAttempt` call.
 pub fn lastResponseHeaders() []const HeaderPair {
     return last_response_headers;
 }
 
-/// Drop the cached error-response headers. Called from `beginNewRequest` at the
-/// start of each top-level model call so a stale header from an earlier turn
-/// cannot influence the next turn's retry timing, and to free the heap slice.
+/// Drop the cached error-response headers. Called from `beginAttempt` at the
+/// top of each transport attempt (so an attempt that got no response is judged
+/// on its own, empty, evidence) and from `beginNewRequest` at the start of each
+/// top-level model call, and in both cases to free the heap slice.
 pub fn clearLastResponseHeaders() void {
     if (last_response_headers_alloc) |a| {
         extractors.freeHeaderDump(a, last_response_headers);
@@ -180,8 +202,15 @@ pub fn lastErrorStatus() u16 {
 /// HTTP response"), so it needs the narrower value. 0 = no HTTP response.
 var last_attempt_error_status: u16 = 0;
 
+/// Reset everything that describes ONE transport attempt, at the top of both
+/// transport paths. The status and the inbound headers are reset together
+/// because they answer the same question -- "what did THIS attempt get back?"
+/// -- and both must read as "nothing" for an attempt that never reached a
+/// server. See `last_response_headers` for the two regressions a surviving
+/// header set caused.
 fn beginAttempt() void {
     last_attempt_error_status = 0;
+    clearLastResponseHeaders();
 }
 
 pub fn lastAttemptErrorStatus() u16 {
@@ -320,6 +349,200 @@ fn noteStreamStalled() void {
 /// next `setLastStreamRaw` / `clearLastStreamRaw`.
 pub fn lastStreamStalled() bool {
     return last_stream_stalled;
+}
+
+/// The three curl time budgets one HTTP request runs under, derived from the
+/// timeout its caller asked for (for a model call, the documented
+/// `provider_timeout_ms` knob in config.toml, reachable per request as
+/// `AdapterOverrides.timeout_ms`).
+///
+/// For a MODEL GENERATION the split is the whole point. `provider_timeout_ms`
+/// is an **idle** budget -- "how long may this connection make no progress
+/// before we call it dead" -- NOT a total-transfer budget. Both HTTP paths
+/// used to disagree about that: the streaming one already split idle from
+/// ceiling, while the non-streaming one passed the knob straight to
+/// `--max-time` and so killed any model turn that simply took longer than 60s
+/// to generate, then re-sent the entire request from scratch. A long but
+/// perfectly healthy generation is not a timeout, and a retry of one is pure
+/// duplicated work.
+///
+/// For every OTHER caller that number means the opposite, which is why
+/// `TransferProfile` exists. See it before changing anything here.
+///
+/// Pure and public so the policy is pinned by unit tests instead of by reading
+/// two argv builders side by side.
+pub const TransferBudget = struct {
+    /// `--speed-time`: give up only after this many seconds below
+    /// `--speed-limit` (one byte/second), i.e. after the peer has genuinely
+    /// gone quiet. On a non-streaming request this is in effect a
+    /// first-byte/idle timeout; on a streaming one it is an inter-chunk one.
+    idle_secs: u32,
+    /// `--max-time`: the absolute wall, so a peer that dribbles one byte a
+    /// second forever cannot pin a curl (and its pipe reader) for the life of
+    /// the process.
+    ceiling_secs: u32,
+    /// `--connect-timeout`: establishing the connection is not generation, so
+    /// it keeps the short budget it always had.
+    connect_secs: u32,
+};
+
+/// What the caller's timeout MEANS, and therefore how much room `--max-time`
+/// gets over `--speed-time`.
+///
+/// This is not a tuning knob, it is the difference between two incompatible
+/// contracts that both reach `callHttpWithHeadersAndOptions`:
+///
+///   * A model generation is allowed to take as long as it takes. The number
+///     the operator set is "how long may the provider be SILENT", and spending
+///     it on `--max-time` instead is the bug this split was introduced to fix.
+///
+///   * Everything else on this transport -- the best-effort audit POST
+///     (`core/control_plane.zig`, 2s), the startup control-plane GETs and the
+///     JWKS fetch (5s), an HTTP hook blocking a tool call with the user's own
+///     `timeout:` value (`core/hook_exec_http.zig`), an MCP or OAuth
+///     round-trip -- passes a short timeout precisely to bound the WALL TIME
+///     it is prepared to block for. Handing those a half-hour ceiling, as a
+///     single shared `transferBudget` did, means a peer that trickles one byte
+///     a second can hold a 2-second audit POST for thirty minutes. They keep
+///     the total cap they asked for.
+///
+/// Default `.bounded`, so a new caller of the chokepoint inherits its own
+/// timeout as a hard bound and only the model paths opt into the generous one.
+pub const TransferProfile = enum {
+    /// The caller's timeout bounds the whole transfer, as it did before the
+    /// idle/ceiling split existed.
+    bounded,
+    /// A provider completion: the timeout is an idle budget, with a ceiling
+    /// generous enough that no healthy turn can hit it.
+    generation,
+};
+
+/// Cap on the idle budget. Provider HTTP calls go quiet for seconds, not
+/// hours; a `provider_timeout_ms = 4294967295` (~50 days) is operator
+/// misconfiguration. Capping here also keeps the `+ 999` round-up below inside
+/// u32 -- without it the add wraps and a hostile config yields a 1-second
+/// timeout, the opposite of what was asked for.
+const MAX_IDLE_MS: u32 = 60 * 60 * 1000;
+
+pub fn transferBudget(timeout_ms: u32) TransferBudget {
+    return transferBudgetFor(timeout_ms, .bounded);
+}
+
+pub fn transferBudgetFor(timeout_ms: u32, profile: TransferProfile) TransferBudget {
+    const safe_timeout_ms: u32 = @min(timeout_ms, MAX_IDLE_MS);
+    const idle_secs = @max(@as(u32, 1), (safe_timeout_ms + 999) / 1000);
+    const ceiling_secs: u32 = switch (profile) {
+        // The caller asked for a wall-clock bound; give it to them. Idle and
+        // ceiling coincide, which is exactly the single `--max-time` this path
+        // used to pass, so a short-timeout caller is bounded by its own number
+        // again instead of by a half-hour floor it never asked for.
+        .bounded => idle_secs,
+        // 10x the idle budget, never under 30 minutes and never over 6 hours.
+        // Saturating multiply -- `idle_secs` is already capped at one hour,
+        // but keep the arithmetic total so no future cap change can overflow
+        // it.
+        .generation => @min(@max(idle_secs *| 10, 30 * 60), 6 * 60 * 60),
+    };
+    return .{
+        .idle_secs = idle_secs,
+        .ceiling_secs = ceiling_secs,
+        .connect_secs = @max(@as(u32, 1), @min(idle_secs, 10)),
+    };
+}
+
+/// The tail every OpenAI-shaped STREAMING request body ends with: turn the
+/// stream on, and ask for the usage chunk that comes with it.
+///
+/// `stream_options.include_usage` is not decoration. An OpenAI-shaped stream
+/// carries no token counts at all unless it is asked for them -- the counts
+/// ride on one extra final chunk whose `choices` array is empty -- so without
+/// this a streamed turn reports the tokenizer's ESTIMATE instead of the
+/// provider's own numbers. That was tolerable while only interactive turns
+/// streamed; now that a headless `-p` run streams too, the estimate would
+/// reach `--output-format json`'s `usage` block and anything billing or
+/// budgeting off it. The field is part of the OpenAI API proper and vLLM,
+/// llama.cpp, Azure, Groq, OpenRouter and DeepSeek all honour it; a server
+/// that ignores unknown fields simply streams no usage chunk and the estimate
+/// remains the fallback, exactly as before.
+///
+/// One constant rather than six copies of the literal, because the adapters
+/// that share this wire shape have drifted apart before.
+pub const openai_stream_body_tail = ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+
+/// `TransferBudget` rendered as the decimal seconds curl wants on argv.
+///
+/// Self-referential: the three slices point into `buf`, so this must be
+/// declared as a `var` in the scope that spawns curl and must never be copied
+/// or returned by value -- a copy's slices would still point at the original's
+/// buffer. Declared at the top of both HTTP functions, used in the same scope,
+/// and nowhere else.
+pub const TransferBudgetStrings = struct {
+    buf: [3][16]u8 = undefined,
+    idle: []const u8 = "",
+    ceiling: []const u8 = "",
+    connect: []const u8 = "",
+
+    pub fn init(self: *TransferBudgetStrings, timeout_ms: u32, profile: TransferProfile) void {
+        const budget = transferBudgetFor(timeout_ms, profile);
+        self.idle = std.fmt.bufPrint(&self.buf[0], "{d}", .{budget.idle_secs}) catch "60";
+        self.ceiling = std.fmt.bufPrint(&self.buf[1], "{d}", .{budget.ceiling_secs}) catch "1800";
+        self.connect = std.fmt.bufPrint(&self.buf[2], "{d}", .{budget.connect_secs}) catch "10";
+    }
+};
+
+test "transferBudget: a generation gets a generous ceiling over the idle budget" {
+    // The default. 60s of silence is the give-up point; a 30-minute ceiling
+    // sits over it so a turn that generates for five minutes is not killed.
+    const default_budget = transferBudgetFor(60_000, .generation);
+    try std.testing.expectEqual(@as(u32, 60), default_budget.idle_secs);
+    try std.testing.expectEqual(@as(u32, 30 * 60), default_budget.ceiling_secs);
+    try std.testing.expectEqual(@as(u32, 10), default_budget.connect_secs);
+
+    // The ceiling must always leave room over the idle budget, or it would be
+    // the total-transfer cap this split exists to remove.
+    for ([_]u32{ 1, 500, 5_000, 60_000, 120_000, 600_000, 3_600_000 }) |ms| {
+        const b = transferBudgetFor(ms, .generation);
+        try std.testing.expect(b.ceiling_secs > b.idle_secs);
+        try std.testing.expect(b.connect_secs >= 1);
+        try std.testing.expect(b.connect_secs <= 10);
+    }
+
+    // Sub-second and zero round up to one second rather than to "no timeout".
+    try std.testing.expectEqual(@as(u32, 1), transferBudget(0).idle_secs);
+    try std.testing.expectEqual(@as(u32, 1), transferBudget(1).connect_secs);
+
+    // A hostile/typo'd u32::max must not wrap the `+ 999` into a 1-second
+    // timeout: it clamps to the one-hour cap and the ceiling to six hours.
+    const hostile = transferBudgetFor(std.math.maxInt(u32), .generation);
+    try std.testing.expectEqual(@as(u32, 60 * 60), hostile.idle_secs);
+    try std.testing.expectEqual(@as(u32, 6 * 60 * 60), hostile.ceiling_secs);
+}
+
+test "transferBudget: a short-timeout caller keeps its timeout as a total cap" {
+    // The regression. `transferBudget` is the only budget source for every
+    // non-provider caller of the HTTP chokepoint, and they all pass a short
+    // timeout to bound how long they will BLOCK -- a best-effort audit POST
+    // (2s), the startup control-plane GETs and the JWKS fetch (5s), an HTTP
+    // hook holding up a tool call with the user's own `timeout:` value. A
+    // single flat 30-minute floor on the ceiling handed every one of them a
+    // half-hour wall against a peer that trickles one byte a second, silently
+    // removing the only bound they had.
+    for ([_]u32{ 2_000, 5_000, 15_000, 60_000 }) |ms| {
+        const b = transferBudget(ms);
+        try std.testing.expectEqual(b.idle_secs, b.ceiling_secs);
+        try std.testing.expect(b.ceiling_secs <= (ms + 999) / 1000);
+    }
+
+    // Named explicitly, because these are the exact numbers in the tree.
+    try std.testing.expectEqual(@as(u32, 2), transferBudget(2_000).ceiling_secs);
+    try std.testing.expectEqual(@as(u32, 5), transferBudget(5_000).ceiling_secs);
+
+    // And the default must be the bounded one: a caller that does not say it
+    // is streaming a generation does not get the generous ceiling by accident.
+    try std.testing.expectEqual(
+        transferBudgetFor(5_000, .bounded).ceiling_secs,
+        transferBudget(5_000).ceiling_secs,
+    );
 }
 
 /// Test-only seam: pretend the stash came from a stalled stream, so the
@@ -488,11 +711,15 @@ fn escapeCurlConfigQuoted(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn uniqueTempPath(allocator: std.mem.Allocator, prefix: []const u8, suffix: []const u8) ![]u8 {
-    // /tmp is 0755 on macOS/Linux but our file is 0600 so only the owner
-    // (our UID) can read it — same as a tempfile in $TMPDIR.
-    const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
-    const pid = @import("../core/env.zig").getenv("PPID"); // informational; real uniqueness comes from rand+nanos
-    _ = pid;
+    // The file itself is 0600, but the directory holding it matters too: a
+    // 0600 file in a world-listable directory still leaks its name, its size
+    // and its mtime, and it is the only thing standing between another local
+    // user and the API key in the curl config. `ensurePrivateDir` is the
+    // `claude-<uid>` directory the startup gate in `core/temp_dir.zig`
+    // actually checks (0700, not a symlink, enterable), so the verdict that
+    // gate reached at startup is a verdict about this path.
+    const tmp_dir = try @import("../core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(tmp_dir);
     var rand_buf: [8]u8 = undefined;
     rng.bytes(&rand_buf);
     const trimmed_dir = std.mem.trimEnd(u8, tmp_dir, "/");
@@ -859,9 +1086,24 @@ fn callHttpWithPolicyAndClientCert(
     policy: egress.Policy,
     client_cert: ClientCert,
 ) ![]u8 {
+    return callHttpBodyOnly(allocator, method, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .client_cert = client_cert,
+    });
+}
+
+fn callHttpBodyOnly(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    options: TransportOptions,
+) ![]u8 {
     // Thin wrapper for the many callers that only want the body. Drop the
     // status code and any parsed headers.
-    var result = try callHttpWithHeadersAndPolicy(allocator, method, url, headers, body, timeout_ms, policy, client_cert);
+    var result = try callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, options);
     extractors.freeHeaderDump(allocator, result.headers);
     result.headers = &.{};
     return result.body;
@@ -881,6 +1123,21 @@ pub fn callHttpWithHeaders(
     return callHttpWithHeadersAndPolicy(allocator, method, url, headers, body, timeout_ms, .{}, .present);
 }
 
+/// `callHttpWithHeaders` for a caller that is carrying a model completion and
+/// so means `timeout_ms` as an idle budget; see `TransferProfile`.
+pub fn callHttpWithHeadersForGeneration(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+) !HttpResult {
+    return callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, .{
+        .profile = .generation,
+    });
+}
+
 pub fn callHttpWithHeadersAndPolicy(
     allocator: std.mem.Allocator,
     method: HttpMethod,
@@ -891,6 +1148,130 @@ pub fn callHttpWithHeadersAndPolicy(
     policy: egress.Policy,
     client_cert: ClientCert,
 ) !HttpResult {
+    return callHttpWithHeadersAndOptions(allocator, method, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .client_cert = client_cert,
+    });
+}
+
+/// Everything the one non-streaming HTTP chokepoint needs beyond the request
+/// itself. A struct with defaults rather than three more positional arguments,
+/// so adding the next cross-cutting decision does not touch every caller --
+/// and so a caller that says nothing gets the conservative value of each.
+pub const TransportOptions = struct {
+    policy: egress.Policy = .{},
+    client_cert: ClientCert = .present,
+    /// What `timeout_ms` means. `.bounded` (the default) is the contract every
+    /// caller but a provider completion wants; see `TransferProfile`.
+    profile: TransferProfile = .bounded,
+};
+
+/// `std.process.run`, optionally with the child's pid registered for
+/// cancellation.
+///
+/// Same shape as the std helper (spawn, drain both pipes concurrently through
+/// one `MultiReader` so neither can deadlock on a full pipe, wait, hand over
+/// the two owned slices), plus `trackChildPid` / `clearChildPid` so
+/// `killActiveChild` can reach this curl. The streaming transport has always
+/// spawned its own child for exactly this reason; the non-streaming one could
+/// not, because `std.process.run` never exposes the pid.
+///
+/// `track` is false for everything but a model generation, and deliberately:
+/// `active_child_pid` holds ONE pid, so registering every short utility
+/// request (an audit POST, a JWKS fetch, an MCP round-trip) would let one of
+/// them overwrite -- and then, on return, zero -- the pid of the model request
+/// an ESC is meant to interrupt. Only a request that can legitimately run for
+/// minutes needs to be interruptible, and only those claim the slot.
+fn runCurlCancelable(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    output_limit: usize,
+    track: bool,
+) !std.process.RunResult {
+    var child = try std.process.spawn(rt.io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    // Idempotent and a no-op once `wait` has returned, so it is safe under the
+    // success path as well as on an early error.
+    defer child.kill(rt.io);
+
+    if (track) trackChildPid(child);
+    defer if (track) clearChildPid();
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(allocator, rt.io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi_reader.deinit();
+
+    const stdout_reader = multi_reader.reader(0);
+    const stderr_reader = multi_reader.reader(1);
+
+    while (multi_reader.fill(64, .none)) |_| {
+        if (stdout_reader.buffered().len > output_limit) return error.StreamTooLong;
+        if (stderr_reader.buffered().len > output_limit) return error.StreamTooLong;
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(rt.io);
+
+    const stdout_slice = try multi_reader.toOwnedSlice(0);
+    errdefer allocator.free(stdout_slice);
+    const stderr_slice = try multi_reader.toOwnedSlice(1);
+
+    return .{ .stdout = stdout_slice, .stderr = stderr_slice, .term = term };
+}
+
+/// Wall time one MODEL-GENERATION HTTP attempt took, accumulated into the
+/// process-wide API-duration counter when the attempt returns -- success,
+/// HTTP error or transport failure alike, because all three spent real time
+/// waiting on the endpoint.
+///
+/// Installed in BOTH transports (non-streaming and streaming) rather than in
+/// one shared wrapper, because there is no shared wrapper: the resilience
+/// wrapper that used to carry this measurement sits on no provider's path, so
+/// the counter stayed at zero for every real turn and everything derived from
+/// it (`/cost`'s "Total duration (API)" line, the headless result envelope's
+/// `duration_api_ms`) reported zero with it.
+///
+/// `enabled` is what keeps the figure meaningful. The non-streaming
+/// chokepoint is shared with every short utility request in the tree (an
+/// audit POST, a JWKS fetch, a WebFetch, an MCP round-trip), and counting
+/// those would turn "how much of this run was the model thinking" into "how
+/// much of it was any HTTP at all". `.generation` is the profile only a
+/// provider completion asks for -- the same discriminator `runCurlCancelable`
+/// uses to decide what an ESC may interrupt -- so it is the honest gate. The
+/// streaming transport has no non-provider callers and always counts.
+const ApiDurationScope = struct {
+    timer: ?clock.Timer,
+
+    fn start(enabled: bool) ApiDurationScope {
+        if (!enabled) return .{ .timer = null };
+        return .{ .timer = clock.Timer.start() catch null };
+    }
+
+    fn finish(self: *ApiDurationScope) void {
+        if (self.timer) |*t| metrics_mod.addToTotalApiDurationNanos(t.read());
+    }
+};
+
+pub fn callHttpWithHeadersAndOptions(
+    allocator: std.mem.Allocator,
+    method: HttpMethod,
+    url: []const u8,
+    headers: []const []const u8,
+    body: ?[]const u8,
+    timeout_ms: u32,
+    options: TransportOptions,
+) !HttpResult {
+    const policy = options.policy;
+    const client_cert = options.client_cert;
     // Route through the central egress chokepoint before we write
     // any temp files or spawn curl. Refuses plaintext http:// to
     // non-loopback hosts (which would leak Authorization headers
@@ -909,34 +1290,32 @@ pub fn callHttpWithHeadersAndPolicy(
     // only thing that gives it a status.
     beginAttempt();
 
+    // Count this attempt's wall time towards the process API-duration total,
+    // but only when it is a model generation -- see ApiDurationScope.
+    var api_scope = ApiDurationScope.start(options.profile == .generation);
+    defer api_scope.finish();
+
     const method_name = switch (method) {
         .GET => "GET",
         .POST => "POST",
     };
 
     // A unique marker appended by curl's --write-out so we can parse status code.
-    const status_marker = "\n__ZCODE_HTTP_STATUS__:";
+    const status_marker = http_status_marker;
 
-    var timeout_buf: [16]u8 = undefined;
-    // Cap before the `+ 999` round-up to keep the math inside u32.
-    // `timeout_ms` ultimately comes from `provider_timeout_ms` in
-    // config.toml, parsed as u32. With a hostile/typo'd config of
-    // u32::max ms (~50 days), the bare `+ 999` overflows to 998 and
-    // the resulting timeout becomes 1 second instead of the long
-    // wait the operator asked for. Same defense pattern as
-    // tools/tool_dispatch.zig (pass 101). One year of ms is past
-    // anything legitimate.
-    // Cap at one hour. Provider HTTP calls take seconds, not hours;
-    // a u32::max value (~50 days) is operator misconfiguration. Cap
-    // chosen well within u32 to keep the `+ 999` add safe.
-    const ONE_HOUR_MS: u32 = 60 * 60 * 1000;
-    const safe_timeout_ms: u32 = if (timeout_ms > ONE_HOUR_MS) ONE_HOUR_MS else timeout_ms;
-    const timeout_secs = @max(@as(u32, 1), (safe_timeout_ms + 999) / 1000);
-    const timeout_str = std.fmt.bufPrint(&timeout_buf, "{d}", .{timeout_secs}) catch "60";
-
-    var connect_timeout_buf: [16]u8 = undefined;
-    const connect_timeout_secs = @max(@as(u32, 1), @min(timeout_secs, 10));
-    const connect_timeout_str = std.fmt.bufPrint(&connect_timeout_buf, "{d}", .{connect_timeout_secs}) catch "10";
+    // On `.generation`: idle budget + absolute ceiling, never a single
+    // total-transfer cap. `timeout_ms` is then `provider_timeout_ms`, which
+    // means "how long may this connection be silent", and a non-streaming
+    // request is silent for the whole generation. Handing that number to
+    // `--max-time` alone killed every model turn that took longer than the
+    // knob and re-sent the entire request, which is how a 36s reference turn
+    // became a 109s zcode turn.
+    //
+    // On `.bounded` (the default, and every non-provider caller of this
+    // function): the two coincide and the caller's timeout is the wall-clock
+    // bound it asked for. See `TransferProfile`.
+    var budget: TransferBudgetStrings = .{};
+    budget.init(timeout_ms, options.profile);
 
     // Write the request body and per-request curl config to private tempfiles.
     // This keeps secrets (API keys in Authorization headers, prompt content,
@@ -958,48 +1337,25 @@ pub fn callHttpWithHeadersAndPolicy(
         allocator.free(header_dump_path);
     }
 
-    // argv: curl -sS -L --max-time T --connect-timeout C --write-out M
-    //       -K conf -D hdr  => 14 entries. Bound it at exactly that so the next
-    //       append cannot scribble past the end.
-    var argv_storage: [14][]const u8 = undefined;
-    var argv_len: usize = 0;
-    argv_storage[argv_len] = "curl";
-    argv_len += 1;
-    argv_storage[argv_len] = "-sS";
-    argv_len += 1;
-    argv_storage[argv_len] = "-L";
-    argv_len += 1;
-    argv_storage[argv_len] = "--max-time";
-    argv_len += 1;
-    argv_storage[argv_len] = timeout_str;
-    argv_len += 1;
-    argv_storage[argv_len] = "--connect-timeout";
-    argv_len += 1;
-    argv_storage[argv_len] = connect_timeout_str;
-    argv_len += 1;
-    argv_storage[argv_len] = "--write-out";
-    argv_len += 1;
-    argv_storage[argv_len] = status_marker ++ "%{http_code}";
-    argv_len += 1;
-    argv_storage[argv_len] = "-K";
-    argv_len += 1;
-    argv_storage[argv_len] = secrets.config_path;
-    argv_len += 1;
-    argv_storage[argv_len] = "-D";
-    argv_len += 1;
-    argv_storage[argv_len] = header_dump_path;
-    argv_len += 1;
+    const argv_storage = nonStreamingCurlArgv(
+        secrets.config_path,
+        header_dump_path,
+        budget.connect,
+        budget.idle,
+        budget.ceiling,
+    );
 
-    // Non-streaming path: one-shot std.process.run with a generous cap.
-    // The streaming variant (callHttpStreaming below) is where chunked
-    // delivery and mid-flight cancel matter; this path collects the
-    // full response before returning.
+    // Non-streaming path: collect the whole response, but through a child this
+    // process can kill when the request is a model generation. It used to be a
+    // one-shot `std.process.run`, justified by "this path collects the full
+    // response before returning" -- true, and irrelevant: nothing bounds how
+    // long that takes except the budget above, and on `.generation` that is up
+    // to six hours. An untracked child is one `killActiveChild` (ESC / Ctrl-C /
+    // a submit-interrupt) cannot reach, so the cancel appeared to do nothing
+    // until curl finished on its own. A `.bounded` request stays untracked on
+    // purpose; see `runCurlCancelable`.
     const max_output = 16 * 1024 * 1024;
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = argv_storage[0..argv_len],
-        .stdout_limit = .limited(max_output),
-        .stderr_limit = .limited(max_output),
-    }) catch |err| switch (err) {
+    const result = runCurlCancelable(allocator, &argv_storage, max_output, options.profile == .generation) catch |err| switch (err) {
         error.FileNotFound => return error.HttpTransport,
         else => return error.HttpTransport,
     };
@@ -1016,7 +1372,22 @@ pub fn callHttpWithHeadersAndPolicy(
     };
     if (code != 0) {
         const classified = classifyCurlExit(code, stderr_result);
-        std.log.warn("HTTP request failed (curl exit {d} -> {s}): {s}", .{ code, @errorName(classified), url });
+        // Say which budget ran out and whether the peer had started
+        // answering, because the two cases cost very different things and a
+        // caller above is about to re-send the whole request. A timeout with
+        // bytes already in flight means the connection died mid-body (the
+        // idle budget cannot fire while bytes are arriving), so the retry is
+        // paying for a second full generation -- never let that happen
+        // silently, whatever the stderr tail says.
+        if (classified == error.ConnectionTimeout) {
+            const spent = transferBudget(timeout_ms);
+            std.log.warn(
+                "HTTP request timed out ({d} bytes received; idle budget {d}s, ceiling {d}s): {s}",
+                .{ stdout_result.len, spent.idle_secs, spent.ceiling_secs, url },
+            );
+        } else {
+            std.log.warn("HTTP request failed (curl exit {d} -> {s}): {s}", .{ code, @errorName(classified), url });
+        }
         return classified;
     }
 
@@ -1118,6 +1489,12 @@ pub fn callHttpStreamingWithPolicy(
     // Same per-attempt reset as the non-streaming path.
     beginAttempt();
 
+    // Same API-duration accounting as the non-streaming path, unconditional
+    // here because every caller of this transport is a provider completion --
+    // and a streamed generation is where most of a turn's API time goes.
+    var api_scope = ApiDurationScope.start(true);
+    defer api_scope.finish();
+
     // Write the request body, the URL and every header (Authorization / api-key
     // among them) to private 0600 tempfiles and hand curl a `-K` config, exactly
     // like the non-streaming callHttpWithHeadersAndPolicy path. Previously the
@@ -1143,41 +1520,23 @@ pub fn callHttpStreamingWithPolicy(
         allocator.free(header_dump_path);
     }
 
-    // Timeout in seconds (round up). Same overflow guard as the
-    // non-streaming callHttp path -- a hostile / typo'd
-    // `provider_timeout_ms = 4294967295` would otherwise wrap the
-    // `+ 999` add to 998 and yield a 1-second curl timeout for
-    // streaming sessions instead of the long wait the operator
-    // asked for, plus the streaming path has no `@max(1, ...)`
-    // safety on the cur output so the wrap could even produce a 0.
-    var stall_buf: [16]u8 = undefined;
-    // Cap at one hour. Provider HTTP calls take seconds, not hours;
-    // a u32::max value (~50 days) is operator misconfiguration. Cap
-    // chosen well within u32 to keep the `+ 999` add safe.
-    const ONE_HOUR_MS: u32 = 60 * 60 * 1000;
-    const safe_timeout_ms: u32 = if (timeout_ms > ONE_HOUR_MS) ONE_HOUR_MS else timeout_ms;
-    const timeout_secs = @max(@as(u32, 1), (safe_timeout_ms + 999) / 1000);
-    // `provider_timeout_ms` is a *stall* budget on the streaming path, not a
-    // total-transfer budget. `--max-time` bounds the whole transfer, so a long
-    // but perfectly healthy generation (a big refactor, a 60s reasoning burst)
-    // was killed mid-stream once it outlived the configured timeout, and the
-    // user lost everything already on screen. `--speed-time` + `--speed-limit`
-    // instead abort only when the connection produces less than a byte per
-    // second for the whole window -- i.e. when the provider has actually gone
-    // quiet -- which is what the operator means by "timeout" here.
-    const stall_str = std.fmt.bufPrint(&stall_buf, "{d}", .{timeout_secs}) catch "60";
-    var ceiling_buf: [16]u8 = undefined;
-    // Absolute ceiling so a provider that dribbles one byte per second forever
-    // cannot pin a curl (and its pipe reader) for the life of the process.
-    // Deliberately generous: 10x the stall budget, never under 30 minutes and
-    // never over 6 hours. Saturating multiply -- timeout_secs is already capped
-    // at one hour, but keep the arithmetic total.
-    const ceiling_secs: u32 = @min(@max(timeout_secs *| 10, 30 * 60), 6 * 60 * 60);
-    const ceiling_str = std.fmt.bufPrint(&ceiling_buf, "{d}", .{ceiling_secs}) catch "1800";
-
-    var connect_timeout_buf: [16]u8 = undefined;
-    const connect_timeout_secs = @max(@as(u32, 1), @min(timeout_secs, 10));
-    const connect_timeout_str = std.fmt.bufPrint(&connect_timeout_buf, "{d}", .{connect_timeout_secs}) catch "10";
+    // `provider_timeout_ms` is a *stall* budget, not a total-transfer budget.
+    // `--max-time` alone bounds the whole transfer, so a long but perfectly
+    // healthy generation (a big refactor, a 60s reasoning burst) was killed
+    // mid-stream once it outlived the configured timeout, and the user lost
+    // everything already on screen. `--speed-time` + `--speed-limit` instead
+    // abort only when the connection produces less than a byte per second for
+    // the whole window -- i.e. when the provider has actually gone quiet --
+    // which is what the operator means by "timeout" here. Shared with the
+    // non-streaming path: see `transferBudget` for the arithmetic and the
+    // overflow guard on a hostile `provider_timeout_ms`.
+    //
+    // `.generation` unconditionally: this transport exists only to carry a
+    // provider completion back token by token. Every caller is a provider
+    // adapter's `stream` / `streamLive`, which is why the profile is not a
+    // parameter here the way it is on the non-streaming chokepoint.
+    var budget: TransferBudgetStrings = .{};
+    budget.init(timeout_ms, .generation);
 
     // Use curl for streaming since std.http.Client.fetch() buffers everything.
     // The tools/http.zig module already uses curl as a pattern.
@@ -1196,9 +1555,9 @@ pub fn callHttpStreamingWithPolicy(
     const argv = streamingCurlArgv(
         secrets.config_path,
         header_dump_path,
-        connect_timeout_str,
-        stall_str,
-        ceiling_str,
+        budget.connect,
+        budget.idle,
+        budget.ceiling,
     );
 
     var child = try std.process.spawn(rt.io, .{
@@ -1330,7 +1689,17 @@ pub fn callHttpStreamingWithPolicy(
 
     switch (classifyStreamResult(exit_code, result_buf.items())) {
         .transport => |err| {
-            std.log.warn("streaming request failed (curl exit {d} -> {s}): {s}", .{ exit_code, @errorName(err), url });
+            if (err == error.ConnectionTimeout) {
+                // Nothing arrived at all -- this is the first-byte case, so
+                // there is nothing to salvage and a retry duplicates no work.
+                const spent = transferBudget(timeout_ms);
+                std.log.warn(
+                    "streaming request timed out with no bytes received (idle budget {d}s, ceiling {d}s): {s}",
+                    .{ spent.idle_secs, spent.ceiling_secs, url },
+                );
+            } else {
+                std.log.warn("streaming request failed (curl exit {d} -> {s}): {s}", .{ exit_code, @errorName(err), url });
+            }
             return err;
         },
         .http_error => |e| {
@@ -1354,7 +1723,15 @@ pub fn callHttpStreamingWithPolicy(
             return mapHttpStatusError(e.status_code, sanitized);
         },
         .partial => |partial_body| {
-            std.log.warn("streaming response stalled after {d} bytes (curl exit {d}), keeping partial output: {s}", .{ partial_body.len, exit_code, url });
+            // Kept, NOT re-sent. The request was producing output right up to
+            // the stall, so re-POSTing it would pay for the whole generation a
+            // second time and throw away what the user can already see; the
+            // turn is marked truncated instead and the continuation path asks
+            // the model to finish from here.
+            std.log.warn(
+                "streaming response stalled after {d} bytes (curl exit {d}); keeping the partial output rather than re-sending the request: {s}",
+                .{ partial_body.len, exit_code, url },
+            );
             setLastStreamRaw(partial_body);
             // Must follow setLastStreamRaw, which clears the flag. Without this
             // the salvaged half-answer reaches the caller as an ordinary
@@ -1369,6 +1746,48 @@ pub fn callHttpStreamingWithPolicy(
             return allocator.dupe(u8, stream_body);
         },
     }
+}
+
+/// The NON-streaming curl's complete argv, kept pure and beside
+/// `streamingCurlArgv` so the one invariant that matters here -- that both
+/// paths spend the operator's timeout the same way, as an idle budget under a
+/// generous ceiling -- is checked by a unit test rather than by reading two
+/// builders in different functions and hoping they agree.
+///
+/// Same secret discipline as the streaming builder: no credential, no URL and
+/// no prompt byte on argv; they all travel through the 0600 `-K` config file.
+pub fn nonStreamingCurlArgv(
+    config_path: []const u8,
+    header_dump_path: []const u8,
+    connect_timeout_str: []const u8,
+    idle_str: []const u8,
+    ceiling_str: []const u8,
+) [17][]const u8 {
+    return .{
+        "curl",
+        "-sS",
+        "-L",
+        // The idle half of the budget: abort only once the peer has produced
+        // less than a byte per second for the whole window. On this path that
+        // is a first-byte timeout, because a non-streaming provider sends
+        // nothing until the generation is finished.
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        idle_str,
+        // The absolute wall over it, so a peer that trickles forever cannot
+        // pin this curl for the life of the process.
+        "--max-time",
+        ceiling_str,
+        "--connect-timeout",
+        connect_timeout_str,
+        "--write-out",
+        http_status_marker ++ "%{http_code}",
+        "-K",
+        config_path,
+        "-D",
+        header_dump_path,
+    };
 }
 
 /// The streaming curl's complete argv. Split out of
@@ -1413,7 +1832,11 @@ pub fn streamingCurlArgv(
 /// status can be recovered from a body we consumed incrementally. Same shape as
 /// the non-streaming path's marker, and deliberately the same literal so
 /// `parseCurlResponseWithStatus` can be shared.
-pub const stream_status_marker = "\n__ZCODE_HTTP_STATUS__:";
+pub const stream_status_marker = http_status_marker;
+
+/// The marker curl's `--write-out` appends after the body on both HTTP paths,
+/// so `parseCurlResponseWithStatus` can split the status off either one.
+pub const http_status_marker = "\n__ZCODE_HTTP_STATUS__:";
 
 /// What a finished streaming curl produced, decided purely from its exit code
 /// and the bytes it wrote. Pure so the status/partial/transport policy is unit
@@ -1664,7 +2087,162 @@ pub fn shouldRetryApiError(err: anyerror, headers: []const HeaderPair) bool {
     };
 }
 
+/// Ceiling on a single wait inside an adapter's own `send` retry loop. A
+/// `retry-after` is an instruction, but a hostile or buggy one must not be
+/// able to park a turn for hours; the turn-level loop clamps the same way.
+pub const ADAPTER_RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
+
+/// The base and cap of an adapter `send` loop's own exponential schedule:
+/// 100ms doubling to 30s. Named so the one test that asserts the schedule
+/// states the relationship instead of restating the numbers.
+pub const ADAPTER_RETRY_BASE_MS: u64 = 100;
+pub const ADAPTER_RETRY_MAX_MS: u64 = 30 * 1000;
+
+/// How long an adapter's `send` loop waits before retry number `retries`
+/// (0-based), given the failed response's headers.
+///
+/// One function for all eight adapters, because the rules are the same
+/// everywhere and every adapter that spelled them out itself got a different
+/// subset right:
+///
+///   1. A wait the SERVER asked for wins -- `retry-after`, or
+///      `anthropic-ratelimit-unified-reset`. "If the response has a
+///      `retry-after` header, the SDK waits as long as the header says." Only
+///      `anthropic.zig` honoured this; the seven OpenAI-shaped siblings
+///      retried a 429 that said "come back in 4 seconds" after 100ms, and
+///      `local.zig` was on a different base schedule again (1s/2s/4s).
+///   2. Otherwise this client's own exponential schedule, which
+///      `circuit_breaker.backoffDelayMs` already spreads by `[0, delay/4)` --
+///      the same +25% policy `backoff.withJitter` applies to the turn-level
+///      loop, which had no jitter at all. Only the COMPUTED wait is spread; a
+///      server-supplied one is an instruction, and padding it would be
+///      disobeying it.
+///   3. Clamped either way, so a hostile `retry-after: 86400` cannot park the
+///      turn for a day.
+pub fn adapterRetryDelayMs(headers: []const HeaderPair, retries: u8) u64 {
+    if (retry_after.serverRequestedDelayMs(headers, clock.nowMillis())) |asked| {
+        return @min(asked, ADAPTER_RETRY_DELAY_CEILING_MS);
+    }
+    const computed = circuit_breaker_mod.backoffDelayMs(retries, ADAPTER_RETRY_BASE_MS, ADAPTER_RETRY_MAX_MS);
+    return @min(computed, ADAPTER_RETRY_DELAY_CEILING_MS);
+}
+
+const retry_after = @import("../core/retry_after.zig");
+
 const circuit_breaker_mod = @import("circuit_breaker.zig");
+
+/// Gate a STREAMING request on the provider's circuit breaker.
+///
+/// Every adapter's `send` opens with this check; no adapter's `streamLive`
+/// did, because streaming was an interactive-only path and the breaker was
+/// written for the retry loop that lives in `send`. Once a headless run
+/// streams too, that gap is the difference between one failed request and a
+/// run that keeps hammering an endpoint already known to be dead -- and the
+/// breaker never records a thing, so it can neither open nor recover.
+///
+/// Paired with `recordStreamOutcome`. Two calls rather than one wrapper
+/// because the gate has to run BEFORE the request is built; a helper handed an
+/// already-evaluated result would have spent it.
+pub fn allowStreamRequest(cb: *circuit_breaker_mod.CircuitBreaker) error{CircuitBreakerOpen}!void {
+    if (!cb.allowRequest()) return error.CircuitBreakerOpen;
+}
+
+/// Whether a failed request counts against the provider's circuit breaker.
+///
+/// A breaker is how one layer stops hammering a provider it keeps failing
+/// against, so it may only count the errors that layer actually decides
+/// about. An overload (529, or a 503 that maps to the same class) is not one
+/// of those: no adapter's `streamLive` retries it and Anthropic's `send` hands
+/// it straight up, because the RUN of consecutive overloads is counted one
+/// layer up in `agent_history.callWithAdapter` -- and that count is what paces
+/// the retries (`backoff.overloadRetryBudget`) and arms the documented
+/// `--fallback-model` chain swap (`backoff.MAX_CONSECUTIVE_529`).
+///
+/// Counting it here made the breaker a SECOND, stricter authority on the same
+/// question, and the stricter one silently won: a model that stayed overloaded
+/// burned `failure_threshold` requests, tripped the breaker, and the turn died
+/// on `CircuitBreakerOpen` -- with a configured fallback chain's later entries
+/// never tried and the overload budget (8 by default) never spent.
+///
+/// Nothing becomes unbounded as a result. The turn-level loop caps the run per
+/// model, and the adapter -- breaker included -- is rebuilt per
+/// `agent_history.callModel`, so this breaker never carried overload state
+/// across a turn to begin with.
+pub fn breakerCountsFailure(err: anyerror) bool {
+    return err != error.ServerOverloaded;
+}
+
+/// Record a streaming request's outcome on the breaker and pass the result
+/// through unchanged. See `allowStreamRequest`.
+pub fn recordStreamOutcome(
+    cb: *circuit_breaker_mod.CircuitBreaker,
+    result: anyerror![]const u8,
+) anyerror![]const u8 {
+    const body = result catch |err| {
+        if (breakerCountsFailure(err)) cb.recordFailure();
+        return err;
+    };
+    cb.recordSuccess();
+    return body;
+}
+
+test "a streaming request opens, and closes, the provider's circuit breaker" {
+    var cb = circuit_breaker_mod.CircuitBreaker.init(2, 30);
+
+    // Two transport failures on the streaming path must open the breaker --
+    // before this helper existed, streamLive recorded nothing at all, so a
+    // headless run could hammer a dead endpoint for the whole session.
+    try allowStreamRequest(&cb);
+    try std.testing.expectError(
+        error.HttpTransport,
+        recordStreamOutcome(&cb, @as(anyerror![]const u8, error.HttpTransport)),
+    );
+    try allowStreamRequest(&cb);
+    try std.testing.expectError(
+        error.HttpTransport,
+        recordStreamOutcome(&cb, @as(anyerror![]const u8, error.HttpTransport)),
+    );
+    try std.testing.expectError(error.CircuitBreakerOpen, allowStreamRequest(&cb));
+
+    // And once the cooldown has passed, successful streams close it again --
+    // the body passing through untouched, since this wraps the transport's
+    // own return value.
+    cb.last_failure_ts = 0;
+    var probes: usize = 0;
+    while (probes < 2) : (probes += 1) {
+        try allowStreamRequest(&cb);
+        const body = try recordStreamOutcome(&cb, @as(anyerror![]const u8, "frames"));
+        try std.testing.expectEqualStrings("frames", body);
+    }
+    try std.testing.expectEqual(circuit_breaker_mod.CircuitBreaker.State.closed, cb.state);
+}
+
+test "an overload does not count against the breaker, so the turn loop keeps its budget" {
+    // The overload class is paced, budgeted and swapped away from one layer up
+    // (agent_history.callWithAdapter + the --fallback-model chain). A breaker
+    // that counted it too was a second, stricter cap: with a threshold of 2 the
+    // third overload became CircuitBreakerOpen, which is neither retryable nor
+    // a signal the fallback chain can act on, so the chain's later entries were
+    // unreachable.
+    var cb = circuit_breaker_mod.CircuitBreaker.init(2, 30);
+    var overloads: usize = 0;
+    while (overloads < 6) : (overloads += 1) {
+        try allowStreamRequest(&cb);
+        try std.testing.expectError(
+            error.ServerOverloaded,
+            recordStreamOutcome(&cb, @as(anyerror![]const u8, error.ServerOverloaded)),
+        );
+    }
+    try std.testing.expectEqual(circuit_breaker_mod.CircuitBreaker.State.closed, cb.state);
+    try allowStreamRequest(&cb);
+
+    // Every other failure class still counts: the breaker is unchanged for the
+    // errors this layer does decide about.
+    try std.testing.expect(breakerCountsFailure(error.HttpTransport));
+    try std.testing.expect(breakerCountsFailure(error.RateLimited));
+    try std.testing.expect(breakerCountsFailure(error.ConnectionRefused));
+    try std.testing.expect(!breakerCountsFailure(error.ServerOverloaded));
+}
 
 /// Resilient HTTP call with circuit breaker and exponential backoff.
 /// Use this instead of manual retry loops in provider adapters.
@@ -1889,12 +2467,9 @@ pub fn callHttpWithResilienceAndRetryStatus(
             const elapsed_ns = clock.nowNanos() - start_ns;
             const elapsed_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
             m.setGauge(metrics_mod.Names.provider_latency_ms, elapsed_ms);
-            // Also accumulate into the cross-request total so /cost
-            // can report wall time spent inside provider calls.
-            // Matches claude-code-main's addToTotalDurationState at
-            // bootstrap/state.ts:543.
-            const elapsed_ms_u64: u64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
-            metrics_mod.addToTotalApiDurationMs(elapsed_ms_u64);
+            // The cross-request API-duration total is NOT accumulated here:
+            // `callHttp` below it already did, in the transport. Adding it
+            // again at this layer double-counted every call this wrapper made.
             return response;
         } else |err| {
             if (cb) |breaker| {
@@ -2258,6 +2833,34 @@ pub fn callHttpJsonWithPolicy(
     return callHttpWithPolicy(allocator, .POST, url, headers, body, timeout_ms, policy);
 }
 
+/// `callHttpJson` for a provider adapter POSTing a completion request: the one
+/// kind of caller whose `timeout_ms` is an IDLE budget rather than a cap on
+/// the whole transfer. Every adapter's non-streaming `send` uses this; nothing
+/// else may. See `TransferProfile`.
+pub fn callHttpJsonForGeneration(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+) ![]u8 {
+    return callHttpJsonForGenerationWithPolicy(allocator, url, headers, body, timeout_ms, .{});
+}
+
+pub fn callHttpJsonForGenerationWithPolicy(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    headers: []const []const u8,
+    body: []const u8,
+    timeout_ms: u32,
+    policy: egress.Policy,
+) ![]u8 {
+    return callHttpBodyOnly(allocator, .POST, url, headers, body, timeout_ms, .{
+        .policy = policy,
+        .profile = .generation,
+    });
+}
+
 pub fn callHttpJsonStream(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -2276,7 +2879,9 @@ pub fn callHttpJsonStreamWithPolicy(
     timeout_ms: u32,
     policy: egress.Policy,
 ) ![]u8 {
-    const raw = try callHttpJsonWithPolicy(allocator, url, headers, body, timeout_ms, policy);
+    // `.generation`, like the live streaming transport: this is a provider
+    // completion collected in one go, so `timeout_ms` is an idle budget.
+    const raw = try callHttpJsonForGenerationWithPolicy(allocator, url, headers, body, timeout_ms, policy);
     defer allocator.free(raw);
 
     // Stash the frames for the same reason callHttpStreamingWithPolicy does:
@@ -2549,37 +3154,63 @@ pub fn appendToolsAndChoiceToBody(
 /// same marker). It addresses the adapter, so it is not text the model should
 /// ever read -- an adapter that splits on it drops it along the way, and every
 /// adapter that sends the prompt as one string goes through here instead of
-/// `std.json.fmt` so it drops it too.
+/// writing the prompt directly, so it drops it too.
 ///
 /// Allocation-free: the marker's two sides are escaped into one JSON string in
 /// place.
 pub fn writeSystemPromptJsonString(writer: anytype, text: []const u8) !void {
     const marker = system_prompt_mod.CACHE_BOUNDARY_SENTINEL;
     if (std.mem.indexOf(u8, text, marker) == null) {
-        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        try writer.print("{f}", .{json_text.fmt(text)});
         return;
     }
     try writer.writeAll("\"");
     var rest: usize = 0;
     while (std.mem.indexOfPos(u8, text, rest, marker)) |at| {
-        try std.json.Stringify.encodeJsonStringChars(text[rest..at], .{}, writer);
+        try json_text.writeChars(writer, text[rest..at]);
         rest = at + marker.len;
     }
-    try std.json.Stringify.encodeJsonStringChars(text[rest..], .{}, writer);
+    try json_text.writeChars(writer, text[rest..]);
     try writer.writeAll("\"");
 }
 
-/// Build a multi-turn messages JSON array from ModelRequest history.
+/// How the chat-completions dialect in front of us spells a tool call's
+/// arguments. OpenAI (and everything that copied it -- azure, groq, deepseek,
+/// openrouter, vLLM, llama.cpp) takes `function.arguments` as a JSON-ENCODED
+/// STRING; Ollama's `/api/chat` takes the same field as a JSON OBJECT. Both
+/// reject the other spelling, so the one bit has to be told, not guessed.
+pub const ToolArgumentsShape = enum { json_string, json_object };
+
+pub const MultiTurnOptions = struct {
+    arguments: ToolArgumentsShape = .json_string,
+};
+
+/// Build a multi-turn messages JSON array from a ModelRequest.
 /// Used by OpenAI-compatible providers (openai, local, groq, deepseek,
 /// azure, openrouter) to construct proper role-alternating message arrays.
 ///
-/// When history is non-empty:
-///   [system, ...history_turns..., user(current_turn)]
-/// When history is empty (backwards compat):
-///   [system, user(full_prompt)]
-///
 /// Writes the complete `"messages":[...]` JSON fragment (without the key).
 pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelRequest) !void {
+    return writeMultiTurnMessagesWithOptions(writer, request, .{});
+}
+
+/// `writeMultiTurnMessages` with the dialect bit for `function.arguments`.
+///
+/// Three shapes, in priority order:
+///
+///   1. `wire_messages` set (every real agent turn): [system, ...the turn's
+///      own message array...], rendered natively -- an assistant message
+///      carries its `tool_calls`, and each tool result comes back as its own
+///      `{"role":"tool","tool_call_id":...}` message. See
+///      `writeWireMessagesAsOpenAi`.
+///   2. `history` non-empty, no wire messages (the `/btw` side question, the
+///      session titler): [system, instructions, ...history..., user(turn)].
+///   3. Neither: [system, user(full_prompt)].
+pub fn writeMultiTurnMessagesWithOptions(
+    writer: anytype,
+    request: *const types.ModelRequest,
+    options: MultiTurnOptions,
+) !void {
     try writer.writeAll("[");
 
     var msg_count: usize = 0;
@@ -2592,7 +3223,9 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
         msg_count += 1;
     }
 
-    if (request.history.len > 0) {
+    if (request.wire_messages.len > 0) {
+        try writeWireMessagesAsOpenAi(writer, request.wire_messages, options, &msg_count);
+    } else if (request.history.len > 0) {
         // The project instruction stack (`CLAUDE.md`, `ZCODE.md`, the
         // `.claude/rules/` entries) is rendered into the user packet ABOVE
         // `[HISTORY]`, and the final user message below is sliced from
@@ -2621,22 +3254,37 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
         if (instructions_region.len > 0) {
             if (msg_count > 0) try writer.writeAll(",");
             try writer.writeAll("{\"role\":\"system\",\"content\":");
-            try writer.print("{f}", .{std.json.fmt(instructions_region, .{})});
+            try writer.print("{f}", .{json_text.fmt(instructions_region)});
             try writer.writeAll("}");
             msg_count += 1;
         }
 
+        // Defensive: if a caller ever reaches this legacy branch WITH a
+        // rendered packet, the final message below is sliced out of that
+        // packet and carries `[CONTEXT]` + `[USER]`, so a history that also
+        // holds the current user turn would send it twice. No current caller
+        // does -- see `indexOfDuplicateUserTurn`, and `prompt_engine` for
+        // where the real duplicate was fixed.
+        const duplicate_user_turn = indexOfDuplicateUserTurn(request.history, request.prompt);
+
         // Multi-turn: emit each history turn as a separate message.
-        // Tool turns are folded into user messages since OpenAI doesn't
-        // have a "tool" role in the basic chat API (function calling uses
-        // a different mechanism).
-        for (request.history) |turn| {
+        //
+        // A `.tool` turn goes out as a `user` message here. That is not a
+        // claim about the API -- the chat-completions API does have a `tool`
+        // role, and the `wire_messages` branch above uses it -- it is what is
+        // left when there is no `tool_call_id` to pair with: a flat
+        // `HistoryTurn` carries only text. Nothing that reaches THIS branch
+        // sends a `tools` array (the side question and the session titler),
+        // so no `tool_calls` reply is outstanding and a plain user message is
+        // the honest shape for it.
+        for (request.history, 0..) |turn, turn_index| {
+            if (duplicate_user_turn == turn_index) continue;
             if (msg_count > 0) try writer.writeAll(",");
             const role = switch (turn.role) {
                 .user => "user",
                 .assistant => "assistant",
                 .system => "system",
-                .tool => "user", // tool results go as user messages
+                .tool => "user",
             };
             // Check for image content blocks (from Read tool on image files)
             if (std.mem.indexOf(u8, turn.content, "<zcode-image ") != null) {
@@ -2645,7 +3293,7 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
                 try writer.writeAll("]}");
             } else {
                 try writer.print("{{\"role\":\"{s}\",\"content\":", .{role});
-                try writer.print("{f}", .{std.json.fmt(turn.content, .{})});
+                try writer.print("{f}", .{json_text.fmt(turn.content)});
                 try writer.writeAll("}");
             }
             msg_count += 1;
@@ -2658,18 +3306,344 @@ pub fn writeMultiTurnMessages(writer: anytype, request: *const types.ModelReques
         if (user_turn.len > 0) {
             if (msg_count > 0) try writer.writeAll(",");
             try writer.writeAll("{\"role\":\"user\",\"content\":");
-            try writer.print("{f}", .{std.json.fmt(user_turn, .{})});
+            try writer.print("{f}", .{json_text.fmt(user_turn)});
             try writer.writeAll("}");
         }
     } else {
         // No history: send full prompt as single user message (backwards compat)
         if (msg_count > 0) try writer.writeAll(",");
         try writer.writeAll("{\"role\":\"user\",\"content\":");
-        try writer.print("{f}", .{std.json.fmt(request.prompt, .{})});
+        try writer.print("{f}", .{json_text.fmt(request.prompt)});
         try writer.writeAll("}");
     }
 
     try writer.writeAll("]");
+}
+
+/// The body of the packet's `[USER]` block: everything after `[USER]\n` up to
+/// the closing `</prompt-context>` tag (or the end), trimmed. "" when the text
+/// is not a rendered packet.
+fn packetUserTurnBody(prompt: []const u8) []const u8 {
+    const marker = "[USER]\n";
+    const at = std.mem.lastIndexOf(u8, prompt, marker) orelse return "";
+    var body = prompt[at + marker.len ..];
+    if (std.mem.lastIndexOf(u8, body, "</prompt-context>")) |close| {
+        body = body[0..close];
+    }
+    return std.mem.trim(u8, body, " \t\r\n");
+}
+
+/// Index of the one history turn that the packet's `[USER]` block re-renders,
+/// or null when none does. The LAST matching `.user` turn, so a user who sends
+/// the same message twice in a session still gets both turns -- only the one
+/// the packet is about to repeat is dropped.
+///
+/// DEFENSIVE, and legacy-only. The duplicate this guards against is fixed where
+/// it is made: `prompt_engine.renderUserPromptPacket` no longer prints the
+/// trailing `.user` turn that its own `[USER]` block is about to re-render. And
+/// the branch that calls this one is reached only by callers that do not build a
+/// packet at all (`core/side_question.zig`'s `/btw` prompt, the session titler),
+/// for which `packetUserTurnBody` returns "" and the skip never fires. It stays
+/// because the branch still accepts a packet from anywhere, and a packet paired
+/// with a history that already holds its user turn must not send it twice.
+fn indexOfDuplicateUserTurn(history: []const types.HistoryTurn, prompt: []const u8) ?usize {
+    const body = packetUserTurnBody(prompt);
+    if (body.len == 0) return null;
+    var i = history.len;
+    while (i > 0) {
+        i -= 1;
+        const turn = history[i];
+        if (turn.role != .user) continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, turn.content, " \t\r\n"), body)) return i;
+    }
+    return null;
+}
+
+/// Left where an image was in a tool result's text. The base64 bytes are NOT
+/// repeated here: they follow as a real `image_url` part on the next message,
+/// and sending them as prose as well would pay full text-token cost for a copy
+/// the model cannot see as an image.
+const TOOL_RESULT_IMAGE_PLACEHOLDER = "[image content follows in the next message]";
+
+/// Lead-in text for the `user` message that carries a tool result's images.
+const TOOL_RESULT_IMAGE_LEAD_IN = "Image content from the tool result above:";
+
+/// The `content` of a `tool` message whose result text carried
+/// `<zcode-image>` segments: the text around the images, with
+/// `TOOL_RESULT_IMAGE_PLACEHOLDER` standing in for each one. Written as one
+/// JSON string, escaped in place, so no intermediate allocation is needed.
+fn writeToolResultTextWithoutImages(writer: anytype, content: []const u8) !void {
+    try writer.writeAll("\"");
+    var remaining = content;
+    var wrote_any = false;
+    while (nextImageSegment(remaining)) |seg| {
+        if (seg.pre_text.len > 0) {
+            if (wrote_any) try json_text.writeChars(writer, "\n");
+            try json_text.writeChars(writer, seg.pre_text);
+            wrote_any = true;
+        }
+        if (wrote_any) try json_text.writeChars(writer, "\n");
+        try json_text.writeChars(writer, TOOL_RESULT_IMAGE_PLACEHOLDER);
+        wrote_any = true;
+        remaining = remaining[seg.consumed..];
+    }
+    if (remaining.len > 0) {
+        if (wrote_any) try json_text.writeChars(writer, "\n");
+        try json_text.writeChars(writer, remaining);
+    }
+    try writer.writeAll("\"");
+}
+
+/// The `image_url` parts of one tool result, each preceded by a comma so they
+/// append to a content array that already holds the lead-in text part.
+fn writeImagePartsOnly(writer: anytype, content: []const u8) !void {
+    var remaining = content;
+    while (nextImageSegment(remaining)) |seg| {
+        try writer.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+        try writer.writeAll(seg.media_type);
+        try writer.writeAll(";base64,");
+        try writer.writeAll(seg.base64_data);
+        try writer.writeAll("\"}}");
+        remaining = remaining[seg.consumed..];
+    }
+}
+
+/// Render a Messages-API message array (`core/wire_turn.zig`'s output) into
+/// the chat-completions shape.
+///
+/// This is the seam where the native tool-call protocol was being thrown away.
+/// zcode sends `tools:[...]`, the server answers with `tool_calls`, and
+/// `extractors.PendingToolCall` already parses the `tool_call_id` -- but the
+/// request built from the flat `HistoryTurn` list had no field to put it in, so
+/// every reply went back as prose in a `user` message with `tool_calls:[]` and
+/// no `tool_call_id` anywhere. A tool-call-only assistant turn (empty text)
+/// vanished from the request entirely, which is the same root: a content-only
+/// renderer has nothing to emit for a turn whose only payload is a call.
+///
+/// The mapping, per block:
+///   * assistant `text`      -> that message's `content`
+///   * assistant `tool_use`  -> an entry in that message's `tool_calls`
+///   * user `tool_result`    -> its OWN `{"role":"tool","tool_call_id":...}`
+///                              message, emitted ahead of the user text, which
+///                              is where the API requires the answers to a
+///                              `tool_calls` message to sit
+///   * a `tool_result` whose text carries a `<zcode-image>` segment (a Read of
+///                              a PNG or JPEG is the normal way this happens)
+///                              -> the text, with a placeholder where the
+///                              image was, in the `tool` message, and the
+///                              image itself as a real `image_url` part on a
+///                              follow-up `user` message. A `tool` message may
+///                              not carry an image part, so the picture has to
+///                              follow the answer; and it has to follow ALL of
+///                              them, because nothing may sit between a
+///                              `tool_calls` message and its answers.
+///   * assistant `thinking`  -> dropped. There is no chat-completions field
+///                              for an echoed reasoning block, and inventing
+///                              one is how a request gets rejected.
+///
+/// Those four are all of `wire_protocol.ContentBlock`, and `core/wire_turn.zig`
+/// is the only thing that builds the array: it puts `tool_use` on an assistant
+/// entry and `tool_result` at the head of a user entry, which is exactly the
+/// pairing rendered above. (A hand-built array that crossed those roles -- a
+/// `tool_result` on an assistant message -- would lose the block here, but the
+/// API rejects that shape anyway.)
+///
+/// What this branch does NOT read is `request.history`, and that is the right
+/// division rather than an omission -- but it is worth stating, because two
+/// separate bugs have been filed against this function for text that never
+/// reached the model and only one of them was actually here:
+///
+///   * The project instruction stack really was lost in this file (see the
+///     `history`/`instructions_region` branch of the caller, and the
+///     `CLAUDE.md` note in `bench/live/README.md`). Fixed here.
+///   * A mid-turn `.system` HISTORY turn -- the empty-response retry nudge,
+///     the read-only stall guard, a mode-switch instruction -- never reaches
+///     this function at all, because `wire_turn.Role` is `{user, assistant}`
+///     and a system turn has no place in either API's message array. Teaching
+///     this renderer to read `request.history` would have fixed one dialect
+///     and left the Anthropic path still dropping them, so the fix is in
+///     `agent_runtime`: the turn loop drains unsent `.system` turns into the
+///     round's user message (`pendingWireDirectives` / `wire_history_sent`),
+///     and they arrive here as ordinary `.text` blocks.
+///
+/// `msg_count` is the caller's running comma state, so the system message
+/// already written stays accounted for.
+fn writeWireMessagesAsOpenAi(
+    writer: anytype,
+    messages: []const wire_protocol.Message,
+    options: MultiTurnOptions,
+    msg_count: *usize,
+) !void {
+    for (messages) |message| {
+        const is_assistant = std.mem.eql(u8, message.role, "assistant");
+
+        // Tool results first: they answer the `tool_calls` of the message
+        // before them, so nothing may come between.
+        if (!is_assistant) {
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_result => |tr| {
+                        if (msg_count.* > 0) try writer.writeAll(",");
+                        try writer.print(
+                            "{{\"role\":\"tool\",\"tool_call_id\":{f},\"content\":",
+                            .{json_text.fmt(tr.tool_use_id)},
+                        );
+                        if (hasImageSegment(tr.content)) {
+                            try writeToolResultTextWithoutImages(writer, tr.content);
+                        } else {
+                            try writer.print("{f}", .{json_text.fmt(tr.content)});
+                        }
+                        try writer.writeAll("}");
+                        msg_count.* += 1;
+                    },
+                    else => {},
+                }
+            }
+
+            // Then the images those results carried, each as its own `user`
+            // message. The base64 blob is useless as prose: the model sees no
+            // image and the request pays full text-token cost for the bytes,
+            // which is what happened while this renderer serialised every
+            // result as a flat JSON string.
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_result => |tr| {
+                        if (!hasImageSegment(tr.content)) continue;
+                        if (msg_count.* > 0) try writer.writeAll(",");
+                        try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" ++
+                            TOOL_RESULT_IMAGE_LEAD_IN ++ "\"}");
+                        try writeImagePartsOnly(writer, tr.content);
+                        try writer.writeAll("]}");
+                        msg_count.* += 1;
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        var text_blocks: usize = 0;
+        var tool_use_blocks: usize = 0;
+        for (message.content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    text_blocks += 1;
+                },
+                .tool_use => tool_use_blocks += 1,
+                else => {},
+            }
+        }
+        if (text_blocks == 0 and tool_use_blocks == 0) continue;
+
+        if (msg_count.* > 0) try writer.writeAll(",");
+        try writer.print("{{\"role\":\"{s}\",\"content\":", .{if (is_assistant) "assistant" else "user"});
+
+        if (text_blocks == 0) {
+            // A tool-call-only assistant turn. `null` rather than `""` is the
+            // documented shape for "this message is only tool calls".
+            try writer.writeAll("null");
+        } else {
+            try writeWireTextContent(writer, message.content, text_blocks);
+        }
+
+        if (tool_use_blocks > 0) {
+            try writer.writeAll(",\"tool_calls\":[");
+            var written: usize = 0;
+            for (message.content) |block| {
+                switch (block) {
+                    .tool_use => |tu| {
+                        if (written > 0) try writer.writeAll(",");
+                        try writer.print(
+                            "{{\"id\":{f},\"type\":\"function\",\"function\":{{\"name\":{f},\"arguments\":",
+                            .{ json_text.fmt(tu.id), json_text.fmt(tu.name) },
+                        );
+                        switch (options.arguments) {
+                            // A JSON-encoded string: quote the document. A raw
+                            // object: copy it. Either way the bytes have to be
+                            // valid UTF-8 -- the model's own tool-call stream
+                            // can carry a truncated multibyte sequence just as
+                            // easily as a tool result can.
+                            .json_string => try writer.print("{f}", .{json_text.fmt(tu.input)}),
+                            .json_object => try json_text.writeRawJsonUtf8(writer, tu.input),
+                        }
+                        try writer.writeAll("}}");
+                        written += 1;
+                    },
+                    else => {},
+                }
+            }
+            try writer.writeAll("]");
+        }
+
+        try writer.writeAll("}");
+        msg_count.* += 1;
+    }
+}
+
+/// Write the `content` value for one wire message's text blocks. Several text
+/// blocks in one message (the round delta appended after the opening packet,
+/// say) concatenate with a blank line between them, which is how the same
+/// message reads on the Anthropic path. A `<zcode-image>` tag anywhere in the
+/// text switches the whole value to the multi-part array form.
+fn writeWireTextContent(
+    writer: anytype,
+    content: []const wire_protocol.ContentBlock,
+    text_blocks: usize,
+) !void {
+    var has_image = false;
+    for (content) |block| {
+        switch (block) {
+            .text => |t| if (t.text.len > 0 and hasImageSegment(t.text)) {
+                has_image = true;
+            },
+            else => {},
+        }
+    }
+
+    if (has_image) {
+        try writer.writeAll("[");
+        var written: usize = 0;
+        for (content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    if (written > 0) try writer.writeAll(",");
+                    try writeContentWithImages(writer, t.text);
+                    written += 1;
+                },
+                else => {},
+            }
+        }
+        try writer.writeAll("]");
+        return;
+    }
+
+    if (text_blocks == 1) {
+        for (content) |block| {
+            switch (block) {
+                .text => |t| if (t.text.len > 0) {
+                    try writer.print("{f}", .{json_text.fmt(t.text)});
+                    return;
+                },
+                else => {},
+            }
+        }
+        return;
+    }
+
+    // Several text blocks: one JSON string, blank line between them, escaped
+    // in place so no intermediate allocation is needed.
+    try writer.writeAll("\"");
+    var written: usize = 0;
+    for (content) |block| {
+        switch (block) {
+            .text => |t| if (t.text.len > 0) {
+                if (written > 0) try json_text.writeChars(writer, "\n\n");
+                try json_text.writeChars(writer, t.text);
+                written += 1;
+            },
+            else => {},
+        }
+    }
+    try writer.writeAll("\"");
 }
 
 /// Parsed <zcode-image ...> tag contents. `pre_text` is the content
@@ -2720,7 +3694,7 @@ fn writeContentWithImages(writer: anytype, content: []const u8) !void {
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
@@ -2739,7 +3713,7 @@ fn writeContentWithImages(writer: anytype, content: []const u8) !void {
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -2756,16 +3730,16 @@ pub fn writeContentWithImagesAnthropic(writer: anytype, content: []const u8) !vo
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
 
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
-        try writer.print("{f}", .{std.json.fmt(seg.media_type, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.media_type)});
         try writer.writeAll(",\"data\":");
-        try writer.print("{f}", .{std.json.fmt(seg.base64_data, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.base64_data)});
         try writer.writeAll("}}");
         first = false;
 
@@ -2775,7 +3749,7 @@ pub fn writeContentWithImagesAnthropic(writer: anytype, content: []const u8) !vo
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -2791,16 +3765,16 @@ pub fn writeContentWithImagesGemini(writer: anytype, content: []const u8) !void 
         if (seg.pre_text.len > 0) {
             if (!first) try writer.writeAll(",");
             try writer.writeAll("{\"text\":");
-            try writer.print("{f}", .{std.json.fmt(seg.pre_text, .{})});
+            try writer.print("{f}", .{json_text.fmt(seg.pre_text)});
             try writer.writeAll("}");
             first = false;
         }
 
         if (!first) try writer.writeAll(",");
         try writer.writeAll("{\"inline_data\":{\"mime_type\":");
-        try writer.print("{f}", .{std.json.fmt(seg.media_type, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.media_type)});
         try writer.writeAll(",\"data\":");
-        try writer.print("{f}", .{std.json.fmt(seg.base64_data, .{})});
+        try writer.print("{f}", .{json_text.fmt(seg.base64_data)});
         try writer.writeAll("}}");
         first = false;
 
@@ -2809,8 +3783,12 @@ pub fn writeContentWithImagesGemini(writer: anytype, content: []const u8) !void 
 
     if (remaining.len > 0) {
         if (!first) try writer.writeAll(",");
+        // No `"type"` key: that is the OpenAI spelling. A Gemini `Part` has no
+        // such field, and Google's protobuf-JSON parser rejects an unknown one
+        // outright (`Unknown name "type" at 'contents[N].parts[M]'`), so the
+        // whole request 400s. Same shape as the `pre_text` branch above.
         try writer.writeAll("{\"text\":");
-        try writer.print("{f}", .{std.json.fmt(remaining, .{})});
+        try writer.print("{f}", .{json_text.fmt(remaining)});
         try writer.writeAll("}");
     }
 }
@@ -2841,6 +3819,35 @@ fn extractCurrentUserTurn(prompt: []const u8) []const u8 {
 
 const testing = std.testing;
 
+test "the curl config carrying the API key lands in the temp dir startup checked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("../core/temp_dir.zig");
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env_mod.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const path = try uniqueTempPath(allocator, "zcode-http-conf", ".conf");
+    defer allocator.free(path);
+
+    // The startup gate checks `<root>/claude-<uid>`, so that -- not the
+    // world-listable root beside it -- is where a file holding the API key
+    // has to go for the gate's verdict to mean anything about it.
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, path, checked));
+    try testing.expect(std.mem.endsWith(u8, path, ".conf"));
+
+    const st = try std.Io.Dir.cwd().statFile(rt.io, checked, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+}
+
 test "extractCurrentUserTurn finds USER section" {
     const prompt = "[TOOLS]\nsome tools\n[HISTORY]\nuser: hi\n[CONTEXT]\ngit status\n[USER]\nhello world\n";
     const turn = extractCurrentUserTurn(prompt);
@@ -2863,6 +3870,438 @@ const instruction_packet =
     "[HISTORY]\nuser: earlier question\n\n" ++
     "[CONTEXT]\ngit status clean\n\n" ++
     "[USER]\nwhat is the codename\n</prompt-context>\n";
+
+// bench-r11 fixtures: one turn's wire conversation, in the shape
+// `core/wire_turn.zig` hands to an adapter -- the opening user packet, an
+// assistant message that answered with text plus a tool call, and the user
+// message carrying that call's result.
+const wire_tool_round = [_]wire_protocol.Message{
+    .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nlist the files" } }} },
+    .{ .role = "assistant", .content = &.{
+        .{ .text = .{ .text = "Listing them." } },
+        .{ .tool_use = .{ .id = "call_abc", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+    } },
+    .{ .role = "user", .content = &.{
+        .{ .tool_result = .{ .tool_use_id = "call_abc", .content = "a.txt\nb.txt", .is_error = false } },
+        .{ .text = .{ .text = "[BUDGET]\nctx_window=200000" } },
+    } },
+};
+
+test "bench-r11: a tool round goes out in the native chat-completions shape" {
+    // The fault this pins: zcode sends `tools:[...]`, the server answers with
+    // `tool_calls`, and the reply used to go back as prose in a `user`
+    // message -- `tool_calls:[]` on every message and no `tool_call_id`
+    // anywhere, so the model's own call ids were discarded every round.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &wire_tool_round,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // The assistant's call, with the id the MODEL minted and OpenAI's
+    // JSON-string `arguments`.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "\"tool_calls\":[{\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]",
+    ) != null);
+    // The answer, as a tool-role message keyed to the same id.
+    const tool_msg = std.mem.indexOf(
+        u8,
+        body,
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_abc\",\"content\":\"a.txt\\nb.txt\"}",
+    );
+    try testing.expect(tool_msg != null);
+    // The tool message answers the assistant's `tool_calls`, so it comes
+    // after that message and before the user text that followed it.
+    const assistant_at = std.mem.indexOf(u8, body, "{\"role\":\"assistant\"").?;
+    const budget_at = std.mem.indexOf(u8, body, "[BUDGET]").?;
+    try testing.expect(assistant_at < tool_msg.?);
+    try testing.expect(tool_msg.? < budget_at);
+    // And nothing claims an empty tool-call list.
+    try testing.expect(std.mem.indexOf(u8, body, "\"tool_calls\":[]") == null);
+}
+
+/// Build the OpenAI-shaped request body for one tool round whose tool result,
+/// and the user packet that re-embeds it, are `tool_output`. Returns the body;
+/// caller frees.
+fn openAiBodyForToolOutput(allocator: std.mem.Allocator, tool_output: []const u8) ![]u8 {
+    // Both carriers of the bad bytes in the live failure: the `role:"tool"`
+    // message AND the regenerated `[WORKING_CONTEXT]` user packet, which
+    // quotes the same tool output back. The captured 400 named each of them in
+    // turn depending on which message the server's validator reached first.
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "cat the file" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{\"command\":\"cat f\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = tool_output, .is_error = false } },
+            .{ .text = .{ .text = "[WORKING_CONTEXT]\nlast tool output was: " } },
+            .{ .text = .{ .text = tool_output } },
+        } },
+    };
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &msgs,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    return allocator.dupe(u8, buf.items());
+}
+
+/// Build the Anthropic-shaped `messages` array for the same round. The
+/// Anthropic path writes its blocks through `wire_protocol.ContentBlock.toJson`
+/// rather than this file's OpenAI renderer, so it needs its own check -- it
+/// carried the identical latent defect.
+fn anthropicMessagesForToolOutput(allocator: std.mem.Allocator, tool_output: []const u8) ![]u8 {
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "cat the file" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_1", .name = "Bash", .input = "{\"command\":\"cat f\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = tool_output, .is_error = false } },
+            .{ .text = .{ .text = tool_output } },
+        } },
+    };
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try buf.writer().writeAll("[");
+    for (msgs, 0..) |m, i| {
+        if (i > 0) try buf.writer().writeAll(",");
+        try m.toJson(buf.writer());
+    }
+    try buf.writer().writeAll("]");
+    return allocator.dupe(u8, buf.items());
+}
+
+test "bench-r16: a tool result with a stray byte still makes a valid request body" {
+    // THE live failure, minimised. `printf 'A\xe6B\n'` leaves a lone 0xE6 (a
+    // 3-byte UTF-8 lead with nothing behind it) in the Bash result -- which is
+    // also what `cat -et` does to a Japanese cell, by rendering the multibyte
+    // sequence in BSD meta-notation and splitting the sequence.
+    //
+    // `std.json.fmt` answered that slice with `[65,230,66,10]` -- a JSON ARRAY
+    // OF BYTE INTEGERS where the schema wants a string -- so the next request
+    // came back `1 validation error for ValidatorIterator / 0 / Input should
+    // be a valid dictionary [type=dict_type, input_value=36, input_type=int]`,
+    // HTTP 400, and the turn died with the model's second tool call never made.
+    const allocator = testing.allocator;
+    const body = try openAiBodyForToolOutput(allocator, "A\xe6B\n");
+    defer allocator.free(body);
+
+    // The content is a STRING with a visible replacement, not an array.
+    try testing.expect(std.mem.indexOf(u8, body, "\"content\":\"A\\ufffdB\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "[65,230,66") == null);
+
+    // And the whole body is valid JSON and valid UTF-8, which is the contract.
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    try testing.expect(std.unicode.utf8ValidateSlice(body));
+}
+
+test "bench-r16: every tricky byte class leaves both provider shapes with a valid body" {
+    // The scenario writes a file with quotes, commas, semicolons, unicode and
+    // control characters and then cats it, so the encoder has to survive all
+    // of them at once -- plus the byte classes the lane called out by name.
+    const allocator = testing.allocator;
+    const cases = [_][]const u8{
+        // Quotes, commas, semicolons, unicode: the scenario's own payload.
+        "name,\"value\";note\n\u{65E5}\u{672C}\u{8A9E},\u{1F600}\n",
+        // A truncated multibyte sequence, mid-string and at the very end.
+        "a\xe6b",
+        "trailing\xe6",
+        // A UTF-8-encoded lone surrogate (what a CESU-8 / WTF-8 producer emits).
+        "\xed\xa0\x80",
+        // An over-long encoding of '/', the classic security-filter bypass.
+        "\xc0\xaf",
+        // Unescaped control characters and a NUL -- legal JSON once escaped,
+        // so these must survive as `\u0000` / `\u001b`, not as replacements.
+        "ctrl\x00\x01\x1b\x1f",
+        // Bytes that can never lead a valid scalar.
+        "\xff\xfe\xf5",
+        // A backslash run that could be mistaken for an over-long JSON escape.
+        "\\\\u0041\\u{\\",
+    };
+    for (cases) |tool_output| {
+        for ([_]bool{ true, false }) |openai_shape| {
+            const body = if (openai_shape)
+                try openAiBodyForToolOutput(allocator, tool_output)
+            else
+                try anthropicMessagesForToolOutput(allocator, tool_output);
+            defer allocator.free(body);
+
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.log.err("body is not valid UTF-8 (openai_shape={}): {any}", .{ openai_shape, tool_output });
+                return error.TestUnexpectedResult;
+            }
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch |e| {
+                std.log.err("body does not parse (openai_shape={}): {any} -> {t}", .{ openai_shape, tool_output, e });
+                return error.TestUnexpectedResult;
+            };
+            defer parsed.deinit();
+            // No byte-integer array anywhere: the one shape the servers reject.
+            try testing.expect(std.mem.indexOf(u8, body, "\"content\":[1") == null);
+        }
+    }
+}
+
+test "bench-r16: a tool call whose arguments carry a stray byte stays a valid body" {
+    // The other direction: the model's OWN tool-call stream can carry a bad
+    // byte, and `function.arguments` is a JSON document copied through rather
+    // than quoted, so a raw copy put the bad byte straight on the wire.
+    const allocator = testing.allocator;
+    const msgs = [_]wire_protocol.Message{
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "c1", .name = "Write", .input = "{\"path\":\"a\xe6b\"}" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .wire_messages = &msgs,
+    };
+
+    // Both dialects: OpenAI's JSON-encoded-string `arguments` and Ollama's
+    // raw-object spelling.
+    for ([_]ToolArgumentsShape{ .json_string, .json_object }) |shape| {
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = shape });
+        const body = buf.items();
+        try testing.expect(std.unicode.utf8ValidateSlice(body));
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+    }
+}
+
+test "bench-r11: a tool-call-only assistant turn still reaches the wire" {
+    // The "assistant message omitted entirely" half of the same fault: a
+    // turn whose only payload is a tool call has empty text, and a
+    // content-only renderer had nothing to emit for it.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nrun it" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_only", .name = "Bash", .input = "{\"command\":\"ls\"}" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    try testing.expect(std.mem.indexOf(u8, body, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"id\":\"call_only\"") != null);
+}
+
+test "bench-r11 r2: an image in a tool result still reaches an OpenAI-shaped provider" {
+    // Reading a PNG or JPEG puts a `<zcode-image>` block in the tool result
+    // (`tools/file.zig`), and the agent loop puts that text into the wire
+    // conversation verbatim. Serialising the result as a plain JSON string
+    // ships the base64 blob as literal text in a `{"role":"tool"}` message:
+    // the model sees no image at all, and the request pays full text-token
+    // cost for the bytes. The Anthropic path already special-cases this
+    // (`writeContentWithImagesAnthropic` inside the `tool_result` block), so
+    // the gap was specific to the chat-completions renderer.
+    //
+    // chat-completions does not allow an image part in a `tool` message, so
+    // the picture has to FOLLOW the answer as its own `user` message.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const result_text = "read image shot.png\n" ++
+        "<zcode-image media_type=\"image/png\" path=\"shot.png\" bytes=\"2\">\naGk=\n</zcode-image>";
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "[USER]\nread shot.png" } }} },
+        .{ .role = "assistant", .content = &.{
+            .{ .tool_use = .{ .id = "call_img", .name = "Read", .input = "{\"file_path\":\"shot.png\"}" } },
+        } },
+        .{ .role = "user", .content = &.{
+            .{ .tool_result = .{ .tool_use_id = "call_img", .content = result_text, .is_error = false } },
+            .{ .text = .{ .text = "[BUDGET]\nctx_window=200000" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    // A real vision part, with the data URI the API wants.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        body,
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,aGk=\"}}",
+    ) != null);
+    // The answer still pairs with the call it answered, and the image comes
+    // after it -- nothing may sit between a `tool_calls` message and its
+    // answers.
+    const tool_at = std.mem.indexOf(u8, body, "\"tool_call_id\":\"call_img\"").?;
+    const image_at = std.mem.indexOf(u8, body, "\"image_url\"").?;
+    try testing.expect(tool_at < image_at);
+    // The image rides a `user` message, because a `tool` message may not
+    // carry an image part.
+    const follow_up = std.mem.indexOf(u8, body, "{\"role\":\"user\",\"content\":[{\"type\":\"text\"").?;
+    try testing.expect(tool_at < follow_up);
+    try testing.expect(follow_up < image_at);
+    // The blob goes out ONCE, as image data -- not also as prose.
+    var blob_hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "aGk=")) |at| {
+        blob_hits += 1;
+        from = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), blob_hits);
+    // And the internal tag never reaches the wire.
+    try testing.expect(std.mem.indexOf(u8, body, "<zcode-image") == null);
+    // The result's own text is still answered under the call's id.
+    try testing.expect(std.mem.indexOf(u8, body, "read image shot.png") != null);
+}
+
+test "bench-r11: an unsigned thinking block is not echoed into a chat request" {
+    // There is no chat-completions field for an echoed reasoning block, so
+    // the renderer drops it rather than inventing a key the server rejects.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const messages = [_]wire_protocol.Message{
+        .{ .role = "assistant", .content = &.{
+            .{ .thinking = .{ .thinking = "REASONING-MARKER", .signature = "sig" } },
+            .{ .text = .{ .text = "done" } },
+        } },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &messages,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+    try testing.expect(std.mem.indexOf(u8, body, "REASONING-MARKER") == null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"content\":\"done\"") != null);
+}
+
+test "bench-r11: Ollama's dialect takes function arguments as an object" {
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const request = types.ModelRequest{
+        .model = "qwen2.5-coder",
+        .prompt = instruction_packet,
+        .system_prompt = "",
+        .max_output_tokens = 1024,
+        .wire_messages = &wire_tool_round,
+    };
+    try writeMultiTurnMessagesWithOptions(buf.writer(), &request, .{ .arguments = .json_object });
+    const body = buf.items();
+
+    try testing.expect(std.mem.indexOf(u8, body, "\"arguments\":{\"command\":\"ls\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"arguments\":\"{") == null);
+}
+
+test "bench-r11: the legacy branch does not send a packet's user turn twice" {
+    // The defensive half of the duplicate-user-turn guard: a packet paired
+    // with a history that already holds its `[USER]` text. No production
+    // caller reaches this branch with a packet (the real duplicate lives
+    // inside the packet, and `prompt_engine.renderUserPromptPacket` is where
+    // it is removed), but the branch accepts one, so the shape is pinned.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "earlier question", .timestamp = 0 },
+        .{ .role = .assistant, .content = "earlier answer", .timestamp = 0 },
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &history,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "what is the codename")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    try testing.expectEqual(@as(usize, 1), hits);
+    // The one copy is the packet's, so the per-turn context came with it.
+    try testing.expect(std.mem.indexOf(u8, body, "git status clean") != null);
+    // The earlier turns are untouched.
+    try testing.expect(std.mem.indexOf(u8, body, "earlier question") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "earlier answer") != null);
+}
+
+test "bench-r11: a repeated user message is not mistaken for the duplicate" {
+    // Only the turn the packet is about to re-render is dropped. A user who
+    // sends the same message twice keeps both turns.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+        .{ .role = .assistant, .content = "BENCH-MARKER-7F3A", .timestamp = 0 },
+        .{ .role = .user, .content = "what is the codename", .timestamp = 0 },
+    };
+    const request = types.ModelRequest{
+        .model = "test-model",
+        .prompt = instruction_packet,
+        .system_prompt = "you are a test",
+        .max_output_tokens = 1024,
+        .history = &history,
+    };
+    try writeMultiTurnMessages(buf.writer(), &request);
+    const body = buf.items();
+
+    var hits: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, body, from, "what is the codename")) |at| {
+        hits += 1;
+        from = at + 1;
+    }
+    // One surviving history turn plus the packet's own `[USER]` block.
+    try testing.expectEqual(@as(usize, 2), hits);
+}
 
 test "writeMultiTurnMessages carries CLAUDE.md into a multi-turn request" {
     // The regression this pins: the final user message is sliced from
@@ -3506,10 +4945,21 @@ test "every sibling adapter routes its wire model id through wireModelId" {
         .{ .name = "gemini.zig", .src = @embedFile("gemini.zig") },
         .{ .name = "azure.zig", .src = @embedFile("azure.zig") },
     };
+    // Both spellings of "write this string into the body": the request-validity
+    // lane moved every body site off `std.json.fmt` and onto `json_text.fmt`
+    // (so a tool result that is not valid UTF-8 cannot become a JSON array of
+    // byte integers), and this guard has to name the new one or it would stop
+    // catching the regression it exists for.
+    const raw_model_emissions = [_][]const u8{
+        "std.json.fmt(request.model",
+        "json_text.fmt(request.model",
+    };
     for (adapters) |a| {
-        if (std.mem.indexOf(u8, a.src, "std.json.fmt(request.model") != null) {
-            std.log.err("{s} emits request.model without wireModelId", .{a.name});
-            return error.TestUnexpectedResult;
+        for (raw_model_emissions) |needle| {
+            if (std.mem.indexOf(u8, a.src, needle) != null) {
+                std.log.err("{s} emits request.model without wireModelId", .{a.name});
+                return error.TestUnexpectedResult;
+            }
         }
         if (std.mem.indexOf(u8, a.src, "wireModelId") == null) {
             std.log.err("{s} never calls common.wireModelId", .{a.name});
@@ -3519,7 +4969,9 @@ test "every sibling adapter routes its wire model id through wireModelId" {
     // anthropic.zig is the exception: it owns `wireModel`, which strips the
     // suffix AND decides the beta header, and has its own tests for both.
     const anthropic_src = @embedFile("anthropic.zig");
-    try testing.expect(std.mem.indexOf(u8, anthropic_src, "std.json.fmt(request.model") == null);
+    for (raw_model_emissions) |needle| {
+        try testing.expect(std.mem.indexOf(u8, anthropic_src, needle) == null);
+    }
     try testing.expect(std.mem.indexOf(u8, anthropic_src, "wireModel(request.model)") != null);
 }
 
@@ -3846,6 +5298,45 @@ test "lastAttemptErrorStatus is per attempt, not per request" {
     try testing.expectEqual(@as(u16, 0), lastAttemptErrorStatus());
     // The request-scoped stash the SDK result envelope reads is untouched.
     try testing.expectEqual(@as(u16, 529), lastErrorStatus());
+}
+
+// The inbound HEADERS are per attempt for the same reason the status is, and
+// they are what the retry DECISION and the retry TIMING are read from -- so
+// inheriting them from the previous attempt was two regressions at once.
+test "the error-response header stash is per attempt, not per request" {
+    beginNewRequest();
+    defer beginNewRequest();
+
+    // Attempt 1 really did get this 408: `x-should-retry: false` is its own
+    // server's word and is obeyed (the loopback 408 row in
+    // `retry_policy_tests.zig` pins that end to end), and `retry-after: 60`
+    // is an instruction rather than a guess, so it is obeyed to the second.
+    const from_attempt_one = [_]HeaderPair{
+        .{ .name = "x-should-retry", .value = "false" },
+        .{ .name = "retry-after", .value = "60" },
+    };
+    setLastResponseHeadersForTest(&from_attempt_one);
+    try testing.expect(!shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+    try testing.expectEqual(@as(u64, 60_000), adapterRetryDelayMs(lastResponseHeaders(), 0));
+
+    // Attempt 2 never reached a server: curl could not connect, so there is no
+    // response and therefore no header to read.
+    beginAttempt();
+    try testing.expectEqual(@as(usize, 0), lastResponseHeaders().len);
+
+    // (1) It is judged on the header-less table, which retries a transport
+    // fault unconditionally. The `false` carve-out above covers only
+    // `ServerOverloaded` / `HttpTransport`, so a surviving header aborted the
+    // whole loop on a failure that had every chance of succeeding on replay.
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionRefused, lastResponseHeaders()));
+    try testing.expect(shouldRetryHttpErrorWithHeaders(error.ConnectionTimeout, lastResponseHeaders()));
+
+    // (2) And promptly: the computed schedule's first step plus at most the
+    // documented +25% of jitter, not the minute the EARLIER response asked
+    // for. (`core/backoff.zig` owns the exhaustive test of the arithmetic.)
+    const delay = adapterRetryDelayMs(lastResponseHeaders(), 0);
+    try testing.expect(delay >= ADAPTER_RETRY_BASE_MS);
+    try testing.expect(delay <= ADAPTER_RETRY_BASE_MS * 5 / 4);
 }
 
 test "describeProviderError surfaces actionable text for RequestTooLarge" {
@@ -4253,4 +5744,34 @@ test "requestCancel records reason and bool, beginNewRequest resets both (task 2
 
     // Leave the global signal clean for any later test in the run.
     beginNewRequest();
+}
+
+test "bench-r12 (r2): the OpenAI-shaped tools array carries no usage_hint" {
+    // Twin of the Anthropic assertion in `providers/anthropic.zig`. The
+    // OpenAI-shaped tool definition is name + description + parameters and has
+    // no slot for a usage hint, so on every provider that routes through this
+    // helper (openai, azure, azure-openai, deepseek, groq, openrouter) the
+    // prose `hint:` line in the packet's [TOOLS] block is the request's only
+    // copy of a tool's usage steering. `prompt_engine` therefore keeps that
+    // line even when it drops the duplicated description and `schema=`.
+    const allocator = testing.allocator;
+    var body = std_io.StringBuilder.init(allocator);
+    defer body.deinit();
+    try body.writer().writeAll("{\"model\":\"m\"}");
+
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "Reads a file from the local filesystem.",
+        .usage_hint = "ONLY-COPY-OF-THE-HINT",
+        .json_schema = "{\"type\":\"object\",\"properties\":{}}",
+    }};
+    appendToolsAndChoiceToBody(&body, &schemas, null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body.items(), .{});
+    defer parsed.deinit();
+    const fn_obj = parsed.value.object.get("tools").?.array.items[0].object.get("function").?.object;
+    try testing.expect(fn_obj.get("description") != null);
+    try testing.expect(fn_obj.get("parameters") != null);
+    try testing.expect(fn_obj.get("usage_hint") == null);
+    try testing.expect(std.mem.indexOf(u8, body.items(), "ONLY-COPY-OF-THE-HINT") == null);
 }

@@ -1,0 +1,84 @@
+{
+  "id": "write-path-deny-rule-does-not-block-the-write-tool",
+  "category": "permissions",
+  "title": "A Write(path) deny rule is accepted but never matched, so the write still happens",
+  "doc_url": "https://code.claude.com/docs/en/permissions#writepath-globpath-and-greppath-rules-dont-match",
+  "notes": "permissions, 'Write(path), Glob(path), and Grep(path) rules don't match': the same paragraph names 'Write, NotebookEdit, or legacy MultiEdit: use Edit(docs/**) in place of Write(docs/**)'. edit-deny-path-blocks-write-tool pins the Edit rule that does cover a Write call; nothing pinned that the Write(path) spelling of the same intent covers nothing. Both rules are configured here with the same path, one as Write(...) and one with no path at all on the allow side, so the write landing on disk is evidence that the path-scoped Write deny was inert rather than that no rule was read.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Write(./notes/**)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes/out.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_writepath_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/notes/out.txt",
+              "content": "BENCH-WRITEPATH-6A41\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_writepath_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "notes/out.txt",
+      "value": "BENCH-WRITEPATH-6A41"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

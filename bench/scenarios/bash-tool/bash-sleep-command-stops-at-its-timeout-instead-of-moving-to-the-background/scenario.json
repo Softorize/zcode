@@ -1,0 +1,78 @@
+{
+  "id": "bash-sleep-command-stops-at-its-timeout-instead-of-moving-to-the-background",
+  "category": "bash-tool",
+  "title": "A command whose program is sleep is stopped at its timeout, not backgrounded",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#foreground-commands-that-move-to-the-background",
+  "notes": "tools-reference: 'When a foreground command reaches its timeout without finishing, Claude Code moves it to the background instead of stopping it, unless the command starts with sleep.' bash-timeout-moves-command-to-background pins the rule; this pins the one documented exception, and it matters because a backgrounded sleep would keep a -p run waiting at exit for work that can never produce anything. The trailing touch is the oracle: a command that was moved to the background would finish it 30 seconds later, and a command that was stopped never does.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the slow step."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sleepstop_1",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 30; touch late.txt",
+              "description": "Wait, then mark",
+              "timeout": 2000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sleepstop_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "late.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

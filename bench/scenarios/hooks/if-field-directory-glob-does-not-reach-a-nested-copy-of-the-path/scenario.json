@@ -1,0 +1,147 @@
+{
+  "id": "if-field-directory-glob-does-not-reach-a-nested-copy-of-the-path",
+  "category": "hooks",
+  "title": "An if field of Edit(src/**) matches the working directory's src and not a nested one",
+  "doc_url": "https://code.claude.com/docs/en/hooks#common-fields",
+  "notes": "hooks.md, common fields: 'In an if condition for a file tool, a dir/** pattern such as \"Edit(src/**)\" matches only the src directory in the working directory and the files under it. To match a directory named src at any depth, write \"Edit(**/src/**)\".' One handler watches both edits and appends its stdin, so the log shows which calls it ran for: the working directory's src/app.txt must be there and vendor/src/app.txt must not. A CLI that anchored the pattern nowhere would log both.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Edit",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/watch.sh",
+                "if": "Edit(src/**)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "watch.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/if-log.json\"\nprintf '\\n' >> \"{WORKDIR}/if-log.json\"\nexit 0\n"
+      },
+      "src/app.txt": "BENCH-IFGLOB-ROOT-5A19\n",
+      "vendor/src/app.txt": "BENCH-IFGLOB-NESTED-7C62\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Edit both app.txt files."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Edit"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ifglob_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ifglob_2",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/src/app.txt",
+              "old_string": "BENCH-IFGLOB-ROOT-5A19",
+              "new_string": "BENCH-IFGLOB-ROOT-EDITED"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ifglob_3",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/vendor/src/app.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ifglob_4",
+            "name": "Edit",
+            "input": {
+              "file_path": "{WORKDIR}/vendor/src/app.txt",
+              "old_string": "BENCH-IFGLOB-NESTED-7C62",
+              "new_string": "BENCH-IFGLOB-NESTED-EDITED"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both edits are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_contains",
+      "path": "src/app.txt",
+      "value": "BENCH-IFGLOB-ROOT-EDITED"
+    },
+    {
+      "type": "file_contains",
+      "path": "vendor/src/app.txt",
+      "value": "BENCH-IFGLOB-NESTED-EDITED"
+    },
+    {
+      "type": "hook_fired",
+      "path": "if-log.json",
+      "contains": "src/app.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "if-log.json",
+      "value": "vendor/src/app.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

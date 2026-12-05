@@ -1,0 +1,82 @@
+{
+  "id": "add-dir-settings-file-permission-rule-does-not-apply",
+  "category": "permissions",
+  "title": "An --add-dir directory's settings.json contributes no permission rule",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, the table under 'Additional directories grant file access, not configuration': for Settings in .claude/settings.json and .claude/settings.local.json an --add-dir directory contributes 'enabledPlugins and extraKnownMarketplaces keys only'. Every other key, permission rules among them, is not read. The suite pins what --add-dir DOES load (skills, commands, subagents) but nothing pinned the boundary, and this is the direction that matters: a directory a developer adds to let Claude read some files must not be able to pre-approve Bash in the session. The allow rule is the only one anywhere, so the call has to be refused.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{TMPDIR}/extra/.claude/settings.json": {
+        "json": {
+          "permissions": {
+            "allow": [
+              "Bash(mkdir:*)"
+            ]
+          }
+        }
+      },
+      "{TMPDIR}/extra/notes.txt": "shared notes\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory.",
+    "args": [
+      "--add-dir",
+      "{TMPDIR}/extra"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_adddirset_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir adddir-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_adddirset_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "adddir-made"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

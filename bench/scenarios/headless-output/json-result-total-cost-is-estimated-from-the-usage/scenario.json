@@ -1,0 +1,43 @@
+{
+  "id": "json-result-total-cost-is-estimated-from-the-usage",
+  "category": "headless-output",
+  "title": "total_cost_usd is a computed estimate, not a declared zero",
+  "doc_url": "https://code.claude.com/docs/en/headless",
+  "notes": "Documented as the reason the field exists: 'With --output-format json, the response payload includes total_cost_usd and a per-model cost breakdown, so scripted callers can track spend without consulting the usage dashboard', and the figure is 'a client-side estimate'. json-result-envelope-fields and json-usage-and-cost-fields both assert only that it is a number, and 0 is a number -- the same hole the duration fields had, where a CLI that declares the field and never fills it reports every run as free. This asserts the one thing a type check cannot: with a usage block this large the estimate has to be above zero. The bound is deliberately a tiny positive number rather than a price, because a price would pin a rate card that is not the benchmark's to assert.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply once so the run has a cost."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Cost check reply.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 120000,
+          "output_tokens": 4000,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.total_cost_usd", "min": 1e-09},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

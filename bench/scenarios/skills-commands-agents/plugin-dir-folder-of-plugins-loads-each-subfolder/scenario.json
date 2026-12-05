@@ -1,0 +1,108 @@
+{
+  "id": "plugin-dir-folder-of-plugins-loads-each-subfolder",
+  "category": "skills-commands-agents",
+  "title": "--plugin-dir pointed at a folder of plugins loads every manifest subfolder and skips dot-prefixed ones",
+  "doc_url": "https://code.claude.com/docs/en/plugins/create#load-a-folder-of-plugins",
+  "notes": "plugins/create.md, 'Load a folder of plugins': 'If the folder has no .claude-plugin/ directory and no plugin components at its top level, Claude Code treats it as a folder of plugins. Each immediate subfolder that has a .claude-plugin/plugin.json manifest and no leading . in its name then loads as a separate plugin. Everything else in the folder is skipped without an error.' plugin-dir-skill-namespaced pins the single-plugin form; the folder form is one flag value standing for a whole fleet of plugins, and the three skip rules it carries (no manifest, leading dot, anything else) had no scenario. Each plugin ships a skill whose description carries its own marker, so the assertion is order-independent: two markers present, the dot-folder's and the manifest-less folder's absent.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plugins/first/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchfirst",
+          "version": "0.0.1",
+          "description": "First bench plugin."
+        }
+      },
+      "{WORKDIR}/plugins/first/skills/one/SKILL.md": "---\nname: one\ndescription: PLUGFOLDER-FIRST-DESC-5C71 -- the first plugin's skill.\n---\n\nFirst body.\n",
+      "{WORKDIR}/plugins/second/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchsecond",
+          "version": "0.0.1",
+          "description": "Second bench plugin."
+        }
+      },
+      "{WORKDIR}/plugins/second/skills/two/SKILL.md": "---\nname: two\ndescription: PLUGFOLDER-SECOND-DESC-9E04 -- the second plugin's skill.\n---\n\nSecond body.\n",
+      "{WORKDIR}/plugins/.hidden/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchhidden",
+          "version": "0.0.1",
+          "description": "Dot-prefixed bench plugin."
+        }
+      },
+      "{WORKDIR}/plugins/.hidden/skills/three/SKILL.md": "---\nname: three\ndescription: PLUGFOLDER-HIDDEN-DESC-2A58 -- the dot-prefixed plugin's skill.\n---\n\nHidden body.\n",
+      "{WORKDIR}/plugins/not-a-plugin/skills/four/SKILL.md": "---\nname: four\ndescription: PLUGFOLDER-NOMANIFEST-DESC-7D36 -- a folder with no manifest.\n---\n\nNo-manifest body.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plugins"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.plugins",
+      "is": "array",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.plugins[1]",
+      "jsonl_line": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGFOLDER-FIRST-DESC-5C71",
+      "where": "any"
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGFOLDER-SECOND-DESC-9E04",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "PLUGFOLDER-HIDDEN-DESC-2A58",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "PLUGFOLDER-NOMANIFEST-DESC-7D36",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

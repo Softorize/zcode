@@ -1,0 +1,112 @@
+{
+  "id": "taskcompleted-hook-fires-when-a-task-is-marked-completed",
+  "category": "hooks",
+  "title": "A TaskCompleted hook fires when TaskUpdate marks a task completed",
+  "doc_url": "https://code.claude.com/docs/en/hooks#taskcompleted",
+  "notes": "Docs, TaskCompleted: 'Runs when a task is being marked as completed. This fires in two situations: when any agent explicitly marks a task as completed through the TaskUpdate tool, or when an agent team teammate finishes its turn with in-progress tasks' and 'TaskCompleted hooks don't support matchers and fire on every occurrence.' Its input carries 'task_id, task_subject, and optionally task_description'. taskcreated-hook-exit2-blocks-the-task covers the open side of a task's life; nothing covered the close side. The hook writes its stdin payload to disk, so the assertions read the subject the scenario itself planted rather than anything the CLI authored.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "TaskCompleted": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/taskdone-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "taskdone-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/taskcompleted.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Open the task and then close it.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList",
+      "--allowedTools",
+      "TaskCreate,TaskUpdate"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "TaskCreate"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tc_1",
+            "name": "TaskCreate",
+            "input": {
+              "subject": "Ship the parser fix",
+              "description": "Land the parser fix and close it out."
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tc_2",
+            "name": "TaskUpdate",
+            "input": {
+              "taskId": "1",
+              "status": "completed"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Task handled.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "taskcompleted.json",
+      "contains": "TaskCompleted"
+    },
+    {
+      "type": "file_contains",
+      "path": "taskcompleted.json",
+      "value": "Ship the parser fix"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_tc_2",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

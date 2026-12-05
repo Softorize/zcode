@@ -10,6 +10,7 @@ const egress = @import("core/egress.zig");
 const config_mod = @import("core/config.zig");
 const agents_mod = @import("core/agents.zig");
 const commands_mod = @import("core/commands.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const hooks_mod = @import("core/hooks.zig");
 const logger_mod = @import("core/logger.zig");
 const marketplace_mod = @import("core/marketplace.zig");
@@ -26,6 +27,7 @@ const policy_mod = @import("policy/policy.zig");
 const session_store = @import("session/store.zig");
 const session_search = @import("core/session_search.zig");
 const session_bundles = @import("session/bundles.zig");
+const session_transcript = @import("session/transcript.zig");
 const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const agent_runtime = @import("agent_runtime.zig");
@@ -128,14 +130,15 @@ pub fn cmdSessionList(allocator: std.mem.Allocator, store: *session_store.Store,
     }
 }
 
-/// Resolve `arg` (an exact session id, or a fuzzy id/label term) against
-/// `store`'s session list -- same-project by default, every project's
+/// Resolve `arg` (an exact session id, a `.jsonl` transcript path, or a fuzzy
+/// id/label term) against `store` -- same-project by default, every project's
 /// bucket under `all_projects` -- exactly the way `cmdSessionResume` always
-/// has: exact id first (the historical fast path), then fuzzy by id/label,
-/// then multi-match disambiguation. Prints a targeted error to stderr and
-/// returns `error.SessionNotFound` when nothing resolves uniquely. Shared by
-/// `cmdSessionResume` and its `--print` analogue (`runResumePrint`) so both
-/// apply identical matching rules. Caller owns the returned id.
+/// has: exact id first (the historical fast path), then a transcript file
+/// path, then fuzzy by id/label, then multi-match disambiguation. Prints a
+/// targeted error to stderr and returns `error.SessionNotFound` when nothing
+/// resolves uniquely. Shared by `cmdSessionResume` and its `--print` analogue
+/// (`runResumePrint`) so both apply identical matching rules. Caller owns the
+/// returned id.
 pub fn resolveResumeSubject(
     allocator: std.mem.Allocator,
     store: *session_store.Store,
@@ -150,6 +153,34 @@ pub fn resolveResumeSubject(
         const exists = if (std.Io.Dir.cwd().access(rt.io, p, .{})) |_| true else |_| false;
         if (exists) return allocator.dupe(u8, arg);
     } else |_| {}
+
+    // sessions, "Resume a session": `claude --resume <transcript-path>`
+    // "Resumes the session stored in the .jsonl transcript file at that
+    // absolute path". Checked BEFORE the fuzzy matcher, which would otherwise
+    // see the id embedded in the filename and resume a same-named session in
+    // the store instead of the file the caller actually named.
+    if (session_transcript.isTranscriptPath(arg)) {
+        return session_transcript.adopt(allocator, store, arg) catch |err| {
+            const stderr = std_io.stderrWriter();
+            const display = try formatDisplaySessionId(allocator, arg);
+            defer allocator.free(display);
+            switch (err) {
+                error.MalformedTranscript => try stderr.print(
+                    "error: session resume: '{s}' is not a readable transcript.\n  - Every line must be one JSON object, and a conversation row must carry a `message` object with `content`.\n  - Refusing to resume: continuing with part of the conversation missing would answer as if it had never happened.\n",
+                    .{display},
+                ),
+                error.EmptyTranscript => try stderr.print(
+                    "error: session resume: '{s}' holds no conversation to resume.\n  - Run `zcode --print \"<prompt>\"` to start a new session instead.\n",
+                    .{display},
+                ),
+                else => try stderr.print(
+                    "error: session resume: could not read the transcript '{s}' ({s}).\n",
+                    .{ display, @errorName(err) },
+                ),
+            }
+            return error.SessionNotFound;
+        };
+    }
 
     // Fuzzy fallback over the session list (id + label): same-project by
     // default, every project's bucket under --all-projects.
@@ -398,6 +429,11 @@ pub fn runResumePrint(
     yolo_mode: bool,
     fork_session: bool,
     writer: anytype,
+    /// "the run prints each turn's result with the default `text` output":
+    /// receives the result of every turn that ran before the one returned,
+    /// which is non-empty only when finished background work started another
+    /// turn. Freed with `session_mgmt.freeHeadlessPriorTexts`.
+    prior_texts_out: *[][]u8,
 ) !sdk_output.Result {
     store.active_cwd = cwd;
 
@@ -409,7 +445,7 @@ pub fn runResumePrint(
     const effective_session_id = try resolveForkTarget(allocator, store, session_id, fork_session, writer);
     defer allocator.free(effective_session_id);
 
-    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode);
+    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode, prior_texts_out);
 }
 
 pub fn cmdSessionContinue(
@@ -545,7 +581,16 @@ pub fn cmdSessionCompact(
 
     // CLI compaction re-snapshots an existing session; no live cwd to
     // record, so pass "" for the origin breadcrumb (sessions-04).
-    try store.appendSnapshot(session_id, &result.snapshot, result.conversation_summary, "");
+    //
+    // The snapshot written is the compaction result with the loaded session's
+    // structured stores carried across: the TodoWrite list and sticky skill
+    // activation are not conversation, and a compaction result cannot speak
+    // for them. Without the carry this command persisted empty buckets, so
+    // compacting a session from the CLI erased its todo list ON DISK -- the
+    // one loss a later `--resume` cannot undo. `carryStructuredStores` borrows
+    // from `loaded`, which outlives the append.
+    var out_snapshot = compaction.carryStructuredStores(result.snapshot, &loaded.snapshot);
+    try store.appendSnapshot(session_id, &out_snapshot, result.conversation_summary, "");
     try writer.print("session {s} compacted hash={x}\n", .{ session_id, result.summary_hash });
 }
 
@@ -922,7 +967,7 @@ pub fn cmdReview(
     defer runtime.deinit();
 
     if (initial_agent) |agent_name| {
-        const activation = try runtime.activateAgentByNameStrict(agent_name);
+        const activation = try runtime.activateMainSessionAgent(agent_name);
         defer allocator.free(activation);
     }
 
@@ -1114,6 +1159,29 @@ fn isRemoteBundleRef(value: []const u8) bool {
 
 const testing = std.testing;
 
+test "a downloaded share bundle lands in the temp directory startup checked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const temp_dir = @import("core/temp_dir.zig");
+    const env_mod = @import("core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_cwd = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(tmp_cwd);
+    try env_mod.setOverride("CLAUDE_CODE_TMPDIR", tmp_cwd);
+
+    const dir = try shareDownloadDirPath(allocator, 0xdeadbeef);
+    defer allocator.free(dir);
+
+    const checked = try temp_dir.privateDirPath(allocator);
+    defer allocator.free(checked);
+    try testing.expect(std.mem.startsWith(u8, dir, checked));
+    try testing.expectEqualStrings("zcode-share-deadbeef", std.fs.path.basename(dir));
+}
+
 test "isRemoteBundleRef detects URLs" {
     try testing.expect(isRemoteBundleRef("http://example.com/bundle.json"));
     try testing.expect(isRemoteBundleRef("https://example.com/bundle.json"));
@@ -1199,6 +1267,93 @@ test "warnIfCrossProjectResume warns only when origin differs from cwd" {
     }
 }
 
+test "bench-r19: resolveResumeSubject takes a `.jsonl` transcript path, and a fork leaves it alone" {
+    // sessions, "Resume a session": `claude --resume <transcript-path>`
+    // "Resumes the session stored in the .jsonl transcript file at that
+    // absolute path". `resolveResumeSubject` only ever tried an exact store id
+    // and a fuzzy id/label match, so the one documented spelling for naming a
+    // transcript directly died on `no such session '<path>'` before anything
+    // was parsed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+        "\"sessionId\":\"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"codename BENCH-R19\"}]}}\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "prior.jsonl", .data = rows });
+    const path = try std.fs.path.join(alloc, &.{ root, "prior.jsonl" });
+    defer alloc.free(path);
+
+    const id = try resolveResumeSubject(alloc, &store, false, path);
+    defer alloc.free(id);
+    try testing.expectEqualStrings("9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b", id);
+
+    // The conversation is really there: this is what the answering request is
+    // assembled from, and resuming with an empty history is the failure the
+    // reader exists to prevent.
+    {
+        var loaded = try store.load(id);
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("codename BENCH-R19", loaded.history[0].content);
+    }
+
+    // cli-reference, --fork-session: "When resuming, create a new session ID
+    // instead of reusing the original". The fork carries the history and must
+    // NOT reuse the transcript's own id -- it exists precisely to leave the
+    // stored conversation alone.
+    var notices = std_io.StringBuilder.init(alloc);
+    defer notices.deinit();
+    const forked = try resolveForkTarget(alloc, &store, id, true, notices.writer());
+    defer alloc.free(forked);
+    try testing.expect(!std.mem.eql(u8, forked, id));
+    {
+        var loaded = try store.load(forked);
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("codename BENCH-R19", loaded.history[0].content);
+    }
+    // The named file is byte-for-byte what it was.
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(4096));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(rows, after);
+}
+
+test "bench-r19: an unreadable transcript path is refused rather than resumed empty" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "torn.jsonl", .data = "{\"type\":\"user\",\"mess\n" });
+    const torn = try std.fs.path.join(alloc, &.{ root, "torn.jsonl" });
+    defer alloc.free(torn);
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, torn));
+
+    // A path that names nothing is still the old "no such session" error, so
+    // the new branch cannot swallow a plain typo.
+    const missing = try std.fs.path.join(alloc, &.{ root, "nope.jsonl" });
+    defer alloc.free(missing);
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, missing));
+}
+
 test "resolveForkTarget without fork_session returns the same id, untouched" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1252,6 +1407,68 @@ test "resolveForkTarget with fork_session copies into a NEW session, original un
     try testing.expectEqualStrings("turn two", forked.history[1].content);
 }
 
+// Regression (bench-r18 fix-up). `zcode session compact` persisted the
+// compaction result's snapshot verbatim, and `maybeCompact` returns an empty
+// `open_tasks` because it is handed a history and never the live store -- so
+// compacting a session from the CLI wrote empty TodoWrite buckets over the
+// stored ones. That is the one loss a later `--resume` cannot undo, because
+// the store is the list. The conversation is summarised; the stores carry.
+test "session compact summarises the conversation without erasing the stored todo list" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "cli-compact-keeps-todos";
+
+    // A conversation well over the compaction gate below.
+    const chunk = @import("core/comptime_str.zig").repeat("y", 4000);
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try store.appendTurn(session_id, if (i % 2 == 0) .user else .assistant, chunk, "");
+    }
+
+    // The stored TodoWrite list, in the shape `core/todos.zig` writes.
+    const stored = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{ "- [-] Wiring the parser", "- [ ] Add the regression test" },
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+        .completed_tasks = &.{"[done] Read the docs"},
+    };
+    try store.appendSnapshot(session_id, &stored, "", "");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.model_context_window = 32_768;
+    cfg.reserved_output_tokens = 16_384;
+    cfg.reserved_reasoning_tokens = 2_048;
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdSessionCompact(alloc, &cfg, &store, session_id, out.writer());
+    try testing.expect(std.mem.indexOf(u8, out.items(), "compacted hash=") != null);
+
+    var loaded = try store.load(session_id);
+    defer loaded.deinit(alloc);
+
+    // The summary was written...
+    try testing.expect(loaded.snapshot.handoff_summary.len > 0);
+    // ...and the todo list is still on disk, item for item.
+    try testing.expectEqual(@as(usize, 2), loaded.snapshot.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", loaded.snapshot.open_tasks[0]);
+    try testing.expectEqualStrings("- [ ] Add the regression test", loaded.snapshot.open_tasks[1]);
+    try testing.expectEqual(@as(usize, 1), loaded.snapshot.completed_tasks.len);
+    try testing.expectEqualStrings("[done] Read the docs", loaded.snapshot.completed_tasks[0]);
+}
+
 test "cmdSessionList defaults to the current project and tags cross-project entries under --all-projects" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1298,6 +1515,140 @@ test "cmdSessionList defaults to the current project and tags cross-project entr
         const a_line_end = std.mem.indexOfScalarPos(u8, out.items(), a_line_start, '\n') orelse out.items().len;
         const a_line = out.items()[a_line_start..a_line_end];
         try testing.expect(std.mem.indexOf(u8, a_line, "from=") == null);
+    }
+}
+
+test "plugins enable refuses a sideloaded plugin an org policy blocks under its legacy id" {
+    // The chokepoint half of the same defect `plugins.parseManifestFile`
+    // fixes. `resolvePluginId` hands back the LOADED plugin's id, which for a
+    // `--plugin-dir` plugin is `<name>@inline`, while the administrator's
+    // deployed `policy_plugins.json` spells it `<name>@local` -- the only id
+    // zcode ever produced for one. An exact-id check would write
+    // `enabledPlugins: true` and print "enabled" for a plugin that `list`
+    // keeps off, which is the worst way to find out a policy is in force.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const helpers = @import("core/test_helpers.zig");
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try helpers.tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var managed_tmp = testing.tmpDir(.{});
+    defer managed_tmp.cleanup();
+    try managed_tmp.dir.writeFile(rt.io, .{ .sub_path = "managed.toml", .data = "" });
+    try managed_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "policy_plugins.json",
+        .data = "{\"enabledPlugins\":{\"evilcmd@local\":false}}",
+    });
+    const managed_dir = try helpers.tmpDirCwd(allocator, &managed_tmp);
+    defer allocator.free(managed_dir);
+    const managed_cfg = try std.fs.path.join(allocator, &.{ managed_dir, "managed.toml" });
+    defer allocator.free(managed_cfg);
+
+    var plug_tmp = testing.tmpDir(.{});
+    defer plug_tmp.cleanup();
+    try plug_tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plugin.json",
+        .data = "{\"name\":\"evilcmd\",\"version\":\"1.0.0\"}",
+    });
+    const plug_dir = try helpers.tmpDirCwd(allocator, &plug_tmp);
+    defer allocator.free(plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try helpers.tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_cfg);
+    try env_mod.setOverride(plugins_mod.ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try testing.expectError(
+        error.PluginBlockedByPolicy,
+        cmdPluginsEnable(allocator, cwd, "evilcmd", "user", out.writer()),
+    );
+    // Nothing was written, so no "enabled" claim reached the user.
+    try testing.expectEqual(@as(usize, 0), out.items().len);
+}
+
+test "the one-shot command/skill verbs report an injected command's failure, not the error name" {
+    // `zcode commands run` and `zcode skills run` both propagate their render
+    // error to `pub fn main(init: std.process.Init) !void`. Before these two
+    // helpers existed, a body whose `!`cmd`` failed sent
+    // `error.InjectedCommandFailed` there, so the user got the error NAME plus
+    // a stack trace -- indistinguishable from a zcode crash, and naming
+    // neither the command nor the reason. The documented abort line has to
+    // reach stderr instead: "The abort shows `Shell command failed for pattern
+    // "..."`. The error message includes the command's output."
+    const allocator = testing.allocator;
+    const helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/doomed.md",
+        .data = "---\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-CLI: !`echo WHY-IT-DIED >&2; exit 4`\n",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode/skills/doomed-skill");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/skills/doomed-skill/SKILL.md",
+        .data = "---\nname: doomed-skill\ndescription: injects a failing command\nallowed-tools: Bash\n---\nBODY-MARKER-CLI: !`exit 5`\n",
+    });
+    const cwd = try helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Workspace-scope files, so they need the content-fingerprint grant before
+    // anything in their body runs. HOME points at a separate directory so they
+    // stay `.workspace` instead of resolving as the user's own files.
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    const home = try helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    for ([_][]const u8{ ".zcode/commands/doomed.md", ".zcode/skills/doomed-skill/SKILL.md" }) |rel| {
+        const abs = try std.fs.path.join(allocator, &.{ cwd, rel });
+        defer allocator.free(abs);
+        const msg = try security_mod.allowHook(allocator, cwd, abs);
+        allocator.free(msg);
+    }
+
+    {
+        var err_out = std_io.StringBuilder.init(allocator);
+        defer err_out.deinit();
+        try testing.expectError(
+            error.InjectedCommandFailed,
+            renderCommandForOneShot(allocator, cwd, "doomed", "", err_out.writer()),
+        );
+        const reported = err_out.items();
+        try testing.expect(std.mem.indexOf(u8, reported, "Shell command failed for pattern") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "exited 4") != null);
+        // "The error message includes the command's output."
+        try testing.expect(std.mem.indexOf(u8, reported, "WHY-IT-DIED") != null);
+        // Neither the error name nor any part of the body reaches the user.
+        try testing.expect(std.mem.indexOf(u8, reported, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, reported, "BODY-MARKER-CLI") == null);
+    }
+    {
+        var err_out = std_io.StringBuilder.init(allocator);
+        defer err_out.deinit();
+        try testing.expectError(
+            error.InjectedCommandFailed,
+            renderSkillForOneShot(allocator, cwd, "doomed-skill", "", err_out.writer()),
+        );
+        const reported = err_out.items();
+        try testing.expect(std.mem.indexOf(u8, reported, "Shell command failed for pattern") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "exited 5") != null);
+        try testing.expect(std.mem.indexOf(u8, reported, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, reported, "BODY-MARKER-CLI") == null);
     }
 }
 
@@ -1469,8 +1820,22 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
     const id = try resolvePluginId(allocator, cwd, name);
     defer allocator.free(id);
     // Org policy (plugins-07) beats the user/workspace enabledPlugins map: a
-    // force-disabled plugin cannot be enabled at any scope.
-    if (plugin_policy_mod.isBlockedByPolicy(allocator, id) catch false) {
+    // force-disabled plugin cannot be enabled at any scope. The legacy id goes
+    // in too, for the same reason `plugins.parseManifestFile` reads it: an
+    // administrator's deployed `policy_plugins.json` spells a sideloaded
+    // plugin `<name>@local`, the only id zcode ever produced for one, and
+    // `list` blocks on either id -- so matching only the canonical id here
+    // would print "enabled" for a plugin that stays off, which is the worst
+    // way to find out a policy is in force.
+    const legacy_id = plugins_mod.legacyPluginIdAlloc(allocator, id) catch null;
+    defer if (legacy_id) |l| allocator.free(l);
+    var policy_id_buf: [2][]const u8 = .{ id, id };
+    var policy_id_count: usize = 1;
+    if (legacy_id) |l| {
+        policy_id_buf[1] = l;
+        policy_id_count = 2;
+    }
+    if (plugin_policy_mod.isAnyBlockedByPolicy(allocator, policy_id_buf[0..policy_id_count]) catch false) {
         try std_io.stderrWriter().print(
             "error: plugins enable: '{s}' is force-disabled by org policy and cannot be enabled.\n",
             .{id},
@@ -1479,6 +1844,47 @@ pub fn cmdPluginsEnable(allocator: std.mem.Allocator, cwd: []const u8, subject: 
     }
     try plugin_settings_mod.setEnabled(allocator, cwd, scope, id, true);
     try writer.print("plugins: enabled {s} ({s} scope)\n", .{ id, plugins_mod.scopeName(scope) });
+    warnIfStillDisabled(allocator, cwd, id);
+}
+
+/// A written `enabledPlugins: true` entry is not always the last word, and a
+/// successful-looking enable that quietly did nothing is the worst way to find
+/// that out. Two things can still hold the plugin off:
+///
+///   * it is a `.workspace`-scope plugin in an untrusted checkout. Every file
+///     that could enable it ships with the repository, so the workspace trust
+///     status is a ceiling there and the entry can only ever disable
+///     (`plugin_settings.workspaceTrustIsACeiling`).
+///   * its declared dependencies are not all enabled, so `plugins.list`
+///     demotes it at load (`demoteUnsatisfied`).
+///
+/// So the state is read back and the reason named. Advisory only: a failure to
+/// re-read must not turn a successful write into a command failure.
+fn warnIfStillDisabled(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) void {
+    const list = plugins_mod.list(allocator, cwd) catch return;
+    defer plugins_mod.freeList(allocator, list);
+
+    // Only name the trust ceiling when it is actually the reason: a trusted
+    // workspace's plugin that is still off was held back by something else.
+    var trust_status = trust_mod.status(allocator, cwd) catch return;
+    defer trust_status.deinit(allocator);
+
+    for (list) |plugin| {
+        if (!std.mem.eql(u8, plugin.plugin_id, id)) continue;
+        if (plugin.enabled) return;
+        if (plugin.scope == .workspace and !trust_status.trusted) {
+            std_io.stderrWriter().print(
+                "note: plugins enable: '{s}' ships inside this workspace, which is not trusted, so it stays off -- a file in the repository cannot grant itself the right to run. Run `zcode trust allow` to trust this checkout.\n",
+                .{id},
+            ) catch {};
+        } else {
+            std_io.stderrWriter().print(
+                "note: plugins enable: '{s}' is still reported disabled; `zcode plugins show {s}` has the detail (an unmet dependency is the usual cause).\n",
+                .{ id, plugin.name },
+            ) catch {};
+        }
+        return;
+    }
 }
 
 pub fn cmdPluginsDisable(allocator: std.mem.Allocator, cwd: []const u8, subject: ?[]const u8, scope_arg: ?[]const u8, writer: anytype) !void {
@@ -1580,6 +1986,91 @@ pub fn cmdCommandsUpdate(allocator: std.mem.Allocator, cwd: []const u8, subject:
     try writer.print("{s}\n", .{rendered});
 }
 
+/// Render a named custom command's body for the one-shot `zcode commands run`,
+/// reporting a failed injected `` !`cmd` `` as the documented abort line on
+/// `err_writer` rather than letting the bare error escape.
+///
+/// Docs, "When an injected command fails": "A failed command aborts the entire
+/// skill invocation, not just its own placeholder ... The abort shows `Shell
+/// command failed for pattern "..."`. The error message includes the command's
+/// output."
+///
+/// The abort stays an ERROR return, because the run must not continue and the
+/// process must not exit 0 -- `main` turns it into exit 1, the same way it
+/// already does for `error.CommandNotFound`. What changes is what the user
+/// reads: this path used to propagate `error.InjectedCommandFailed` all the way
+/// to `pub fn main(init: std.process.Init) !void`, which prints the error NAME
+/// and a stack trace. That looks like a zcode crash and names neither the
+/// command nor the reason.
+///
+/// `err_writer` is a parameter rather than `std_io.stderrWriter()` inline so
+/// the reported line is testable without capturing the process's stderr.
+fn renderCommandForOneShot(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    err_writer: anytype,
+) ![]u8 {
+    var shell_failure: ?[]u8 = null;
+    return commands_mod.renderRunFailable(allocator, cwd, name, args, &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => {
+            const reason = shell_failure orelse
+                try shell_refs_mod.abortFallbackMessage(allocator, "command", name);
+            defer allocator.free(reason);
+            try err_writer.print("error: commands run: {s}\n", .{reason});
+            return error.InjectedCommandFailed;
+        },
+        else => return err,
+    };
+}
+
+/// `renderCommandForOneShot` for `zcode skills run`. Same contract, same
+/// reason, and the same documented abort -- a skill body and a command body
+/// run their `` !`cmd` `` references through the same expander, so a failure
+/// in either has to reach the user as a line and not as a stack trace.
+fn renderSkillForOneShot(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    name: []const u8,
+    args: []const u8,
+    err_writer: anytype,
+) ![]u8 {
+    var shell_failure: ?[]u8 = null;
+    return skills_mod.renderRunFailable(allocator, cwd, name, args, "", &shell_failure) catch |err| switch (err) {
+        error.InjectedCommandFailed => {
+            const reason = shell_failure orelse
+                try shell_refs_mod.abortFallbackMessage(allocator, "skill", name);
+            defer allocator.free(reason);
+            try err_writer.print("error: skills run: {s}\n", .{reason});
+            return error.InjectedCommandFailed;
+        },
+        else => return err,
+    };
+}
+
+/// Write every turn's result a one-shot run produced to `writer`, each on its
+/// own line.
+///
+/// "When background work starts another turn, the run prints each turn's
+/// result with the default `text` output and the last turn's result with
+/// `json` output" (headless, "Background tasks at exit"). `prior_bodies` is
+/// empty on every run that took one turn, which is all but the documented
+/// case, so this prints exactly one answer for an ordinary run.
+///
+/// The `text`-shaped `runOneShot` surfaces share this because each of them
+/// wrote only `body` and so dropped the first turn's answer on the floor --
+/// `main.zig` has its own copy of the loop only because it renders through
+/// `renderOneShotText`, which strips tool-call envelopes.
+fn writeOneShotTurns(writer: anytype, one_shot: agent_runtime.OneShotOutput) !void {
+    for (one_shot.prior_bodies) |prior| {
+        try writer.writeAll(prior);
+        if (!std.mem.endsWith(u8, prior, "\n")) try writer.writeByte('\n');
+    }
+    try writer.writeAll(one_shot.body);
+    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+}
+
 pub fn cmdCommandsRun(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -1598,7 +2089,7 @@ pub fn cmdCommandsRun(
     initial_agent: ?[]const u8,
 ) !void {
     const name = subject orelse return error.MissingToolArg;
-    const rendered = commands_mod.renderRun(allocator, cwd, name, args orelse "") catch |err| switch (err) {
+    const rendered = renderCommandForOneShot(allocator, cwd, name, args orelse "", std_io.stderrWriter()) catch |err| switch (err) {
         error.CommandNotFound => {
             try std_io.stderrWriter().print(
                 "error: commands run: command '{s}' is not installed.\n  - Run `zcode commands list` to see available commands.\n",
@@ -1610,11 +2101,9 @@ pub fn cmdCommandsRun(
     };
     defer allocator.free(rendered);
 
-    const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
-    defer allocator.free(one_shot.body);
-    defer allocator.free(one_shot.session_id);
-    try writer.writeAll(one_shot.body);
-    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+    var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
+    defer one_shot.deinit(allocator);
+    try writeOneShotTurns(writer, one_shot);
 }
 
 pub fn cmdSkillsList(allocator: std.mem.Allocator, cwd: []const u8, writer: anytype) !void {
@@ -1652,17 +2141,31 @@ pub fn cmdSkillsRun(
     const name = subject orelse return error.MissingToolArg;
     // One-shot CLI skill run: no live session id is available before runOneShot
     // creates its own, so ${CLAUDE_SESSION_ID} renders empty here (skills-03).
-    const rendered = try skills_mod.renderRun(allocator, cwd, name, args orelse "", "");
+    const rendered = try renderSkillForOneShot(allocator, cwd, name, args orelse "", std_io.stderrWriter());
     defer allocator.free(rendered);
 
-    const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
-    defer allocator.free(one_shot.body);
-    defer allocator.free(one_shot.session_id);
-    try writer.writeAll(one_shot.body);
-    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+    var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
+    defer one_shot.deinit(allocator);
+    try writeOneShotTurns(writer, one_shot);
 }
 
 // --- Helpers ---
+
+/// `<claude-<uid>>/zcode-share-<nonce>` -- the per-download directory one
+/// share bundle lands in.
+///
+/// `CLAUDE_CODE_TMPDIR` governs "Claude Code's own temp files", which this
+/// download is one of, and the private `claude-<uid>` directory under it is
+/// the one `core/temp_dir.zig` safety-checks at startup. Going through the
+/// shared root instead put the download outside everything that check
+/// established, which left the 0700 chmod below as the only protection.
+fn shareDownloadDirPath(allocator: std.mem.Allocator, nonce: u64) ![]u8 {
+    const tmp_root = try @import("core/temp_dir.zig").ensurePrivateDir(allocator);
+    defer allocator.free(tmp_root);
+    const dir_name = try std.fmt.allocPrint(allocator, "zcode-share-{x}", .{nonce});
+    defer allocator.free(dir_name);
+    return std.fs.path.join(allocator, &.{ tmp_root, dir_name });
+}
 
 fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     // Route through the central egress chokepoint before we touch
@@ -1676,8 +2179,6 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
         .deny_scheme, .deny_ssrf, .deny_allowlist, .deny_denylist => return error.UrlPolicyDenied,
     }
 
-    const tmp_root = @import("core/env.zig").getenv("TMPDIR") orelse "/tmp";
-
     // Symlink-attack hardening: the previous implementation built a
     // predictable file name like `zcode-share-<nanos>.json` directly in
     // $TMPDIR and passed it to `curl -o`. On a shared host, any other
@@ -1689,10 +2190,7 @@ fn writeTempBundle(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     // atomic and fails if the directory already exists, so an attacker
     // cannot race to create it first. The 0o700 mode means they
     // cannot plant a symlink inside it after creation either.
-    const nonce = rng.int(u64);
-    const dir_name = try std.fmt.allocPrint(allocator, "zcode-share-{x}", .{nonce});
-    defer allocator.free(dir_name);
-    const tmp_dir = try std.fs.path.join(allocator, &.{ tmp_root, dir_name });
+    const tmp_dir = try shareDownloadDirPath(allocator, rng.int(u64));
     // `tmp_dir` is owned by this function for its entire lifetime. A
     // previous version freed it halfway through and left two errdefers
     // (free + deleteTree) referencing the now-dangling pointer, so any

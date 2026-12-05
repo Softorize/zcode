@@ -1,0 +1,884 @@
+//! Commands that are documented to OUTLIVE the tool call that started them,
+//! and the one place a headless run waits for them before this process goes
+//! away.
+//!
+//! zcode backgrounds a command two different ways, and the documented
+//! behaviour is the same for both: a background task "keeps running" while
+//! the model works on, and "a run in non-interactive mode with the `-p` flag
+//! stays open after its result until that command exits".
+//!
+//!   * A foreground command that reaches its timeout is MOVED to the
+//!     background. It is still this process's child and we hold its pipes, so
+//!     `core/streaming_child.zig` keeps a reaper thread on it and
+//!     `streaming_child.detachedCount()` is the pending count.
+//!
+//!   * `Bash(run_in_background: true)` is double-forked away through `nohup`
+//!     (`tools/task.zig: spawnDetachedScript`). The pid that comes back is
+//!     NOT our child: the launcher shell that started it has already exited
+//!     and the command is reparented to init. There is no handle to wait on
+//!     and no SIGCHLD to hear, so liveness is `kill(pid, 0)` and nothing
+//!     else.
+//!
+//! The second kind had no registry at all, so only one of the two ways a
+//! command gets backgrounded was ever waited for. For the other, "the run
+//! stays open until the command exits" was a pure race between the command
+//! and the process exiting: it won on an idle machine and lost on a loaded
+//! two-core CI runner, in both directions and on the same commit.
+//!
+//! This module is the registry the adopted kind was missing. `pending()` and
+//! `awaitAll` are the COMBINED view on purpose: a caller that asked one
+//! registry for its count was the original defect, and there is now no way to
+//! wait for one kind of backgrounded command and silently forget the other.
+//!
+//! Everything here is lock-free atomics plus `kill`, so it is safe to call
+//! from a reaper thread and from the exit path.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const clock = @import("clock.zig");
+const env_mod = @import("env.zig");
+const std_io = @import("std_io.zig");
+const streaming_child = @import("streaming_child.zig");
+
+/// How many double-forked background commands are tracked at once. Past this
+/// the command still runs -- it is already spawned and `nohup`ed by the time
+/// we hear about it -- but the end-of-run wait cannot account for it, which
+/// `adopt` reports so the gap is never silent.
+pub const max_adopted = 32;
+
+var adopted: [max_adopted]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0));
+
+/// Count of commands we could not track because every slot was taken. Read by
+/// the diagnostics so "the run did not wait for it" has a visible reason.
+var untracked: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+/// PID liveness via `kill(pid, 0)`: signal 0 posts nothing but probes
+/// existence. Success -> alive. EPERM -> alive (it exists, it is just not ours
+/// to signal). ESRCH / anything else -> gone.
+///
+/// A zombie reads as alive, which is the right answer for the only pid shape
+/// that reaches here: an adopted command is reparented to init, so init reaps
+/// it promptly and the zombie window is not ours to observe.
+pub fn pidAlive(pid: i32) bool {
+    if (pid <= 0) return false;
+    const pid_t: std.posix.pid_t = @intCast(pid);
+    std.posix.kill(pid_t, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+/// Start tracking a double-forked background command. Returns false when
+/// every slot is taken, in which case the command runs untracked and the
+/// end-of-run wait will say so.
+///
+/// A pid that is already dead (the command crashed on startup) is not
+/// tracked: there is nothing to wait for, and holding the slot would make the
+/// next real background command untrackable.
+pub fn adopt(pid: i64) bool {
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
+    const narrow: i32 = @intCast(pid);
+    if (!pidAlive(narrow)) return false;
+    for (&adopted) |*slot| {
+        if (slot.cmpxchgStrong(0, narrow, .acq_rel, .acquire) == null) return true;
+    }
+    _ = untracked.fetchAdd(1, .release);
+    return false;
+}
+
+/// Stop tracking `pid` (it was stopped deliberately, or it is gone).
+pub fn forget(pid: i64) void {
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return;
+    const narrow: i32 = @intCast(pid);
+    for (&adopted) |*slot| {
+        if (slot.load(.acquire) == narrow) {
+            slot.store(0, .release);
+            return;
+        }
+    }
+}
+
+/// How many backgrounded commands this process is still accountable for,
+/// split by how they were backgrounded. Dead adopted pids are pruned as a
+/// side effect, so the count is live rather than historical.
+pub const Pending = struct {
+    /// Foreground commands moved to the background at their timeout.
+    moved: u32 = 0,
+    /// `run_in_background: true` commands, double-forked away.
+    adopted: u32 = 0,
+    /// Background commands that could not be tracked at all (slots full).
+    untracked: u32 = 0,
+
+    pub fn total(self: Pending) u32 {
+        return self.moved + self.adopted;
+    }
+};
+
+pub fn pending() Pending {
+    var live: u32 = 0;
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        if (pidAlive(pid)) {
+            live += 1;
+        } else {
+            // Compare-and-clear rather than a blind store: another thread may
+            // have reused the slot for a different command between the load
+            // and here.
+            _ = slot.cmpxchgStrong(pid, 0, .acq_rel, .acquire);
+        }
+    }
+    return .{
+        .moved = movedCount(),
+        .adopted = live,
+        .untracked = untracked.load(.acquire),
+    };
+}
+
+/// Test-only injection for the `moved` count. Negative means "ask
+/// `streaming_child`", which is every non-test caller.
+///
+/// The detached set can only be grown by a real foreground command that
+/// reached its timeout and was moved along with its pipes still held, which a
+/// unit test cannot stage. Without this, the exit path's per-kind bounds -- the
+/// thing that regressed -- had no behavioural test at all.
+var moved_override_for_test: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1);
+
+pub fn setMovedCountForTest(n: ?u32) void {
+    moved_override_for_test.store(if (n) |v| @intCast(v) else -1, .release);
+}
+
+fn movedCount() u32 {
+    const override = moved_override_for_test.load(.acquire);
+    if (override >= 0) return @intCast(override);
+    return streaming_child.detachedCount();
+}
+
+/// Wait until no backgrounded command is pending any more, or until
+/// `timeout_ns` elapses (0 = wait as long as it takes). Returns true when
+/// everything finished, false when the bound ran out first.
+pub fn awaitAll(timeout_ns: u64) bool {
+    const start = clock.nowNanos();
+    while (pending().total() != 0) {
+        if (timeout_ns != 0 and clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// `awaitAll` for the `run_in_background` kind alone.
+///
+/// The two kinds are waited for together at exit, but not before the final
+/// answer: a command the MODEL asked to background is work it means to collect
+/// (a build, a watch, a test run), while a foreground command that merely
+/// reached its timeout is most often a server that will never exit, and holding
+/// a turn open for one of those would buy nothing. The exit path still accounts
+/// for both -- see `awaitBeforeExit`.
+pub fn awaitAdopted(timeout_ns: u64) bool {
+    const start = clock.nowNanos();
+    while (pending().adopted != 0) {
+        if (timeout_ns != 0 and clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// `awaitAll` for the `moved` kind alone -- foreground commands carried past
+/// their timeout, which the exit path STOPS when their bound runs out.
+pub fn awaitMoved(timeout_ns: u64) bool {
+    const start = clock.nowNanos();
+    while (pending().moved != 0) {
+        if (timeout_ns != 0 and clock.nowNanos() - start >= @as(i128, @intCast(timeout_ns))) return false;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Write "pid=N pid=M" for every adopted command still pending, so a run that
+/// gave up waiting names what it gave up on.
+pub fn formatAdoptedPids(buf: []u8) []const u8 {
+    var used: usize = 0;
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0 or !pidAlive(pid)) continue;
+        const written = std.fmt.bufPrint(buf[used..], "{s}pid={d}", .{
+            if (used == 0) "" else " ",
+            pid,
+        }) catch break;
+        used += written.len;
+    }
+    return buf[0..used];
+}
+
+// --- The end-of-run wait ---------------------------------------------------
+
+/// How long a one-shot run stays open for a command it ADOPTED
+/// (`run_in_background`). The moved kind has its own, much shorter bound --
+/// see `moved_wait_default_ns` -- because it is killed at the end of the wait
+/// rather than collected.
+///
+/// Documented behaviour, from headless "Background tasks at exit": "for a
+/// command that the main conversation started, for example a dev server or a
+/// watch build, the run waits until the command exits or reaches its time
+/// limit ... While the command runs, the 10-minute cap doesn't end the wait."
+/// The cap it names is `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, and that one
+/// bounds *idle* waiting (subagents, workflows, wakeups) -- not a command that
+/// is still running. What bounds a running command is the separate background
+/// command time limit (tools reference, "Time limit for background commands"):
+/// 30 minutes, "In a run with the `-p` flag whose prompt you pass as text
+/// rather than with `--input-format stream-json`, both defaults are 10 minutes
+/// instead of 30", raisable through `BASH_DEFAULT_TIMEOUT_MS` and never
+/// shortenable by it ("neither can shorten a limit").
+///
+/// This used to be TEN SECONDS, and that is a whole order of magnitude short
+/// of any of those numbers. bench-r19 background-process is what it cost: a
+/// 24-second build started with `run_in_background` in a `--print` run, and
+/// whether the artifact it wrote was on disk when the process exited was a
+/// stopwatch race against this constant -- the same commit passed at 31.0s and
+/// failed at 29.4s, with "build.out does not exist; the build never finished"
+/// as the verdict. Ten seconds is not a bound on a background command, it is a
+/// bound on *nearly finished* background commands, and nothing documents one.
+///
+/// Ten minutes, then: the documented default for the shape that reaches here
+/// most often, a `-p` run whose prompt came in as text. The wait is not a hang
+/// -- `awaitBeforeExit` says on stderr that it is waiting and what for, and the
+/// commands it waits for are ones the model deliberately backgrounded.
+pub const wait_default_ns: u64 = 10 * std.time.ns_per_min;
+
+/// How long the exit path waits for a command that was MOVED to the
+/// background at its foreground timeout -- short, and deliberately nothing
+/// like `wait_default_ns`.
+///
+/// The two kinds end differently, and that is the whole reason they get
+/// different bounds. An adopted (`run_in_background`) command was `nohup`ed on
+/// purpose, has its own log file and its own task id, and is LEFT RUNNING when
+/// the bound runs out: waiting the documented command time limit for it costs
+/// nothing but patience and may collect the result. A moved command is still
+/// this process's child, nothing else holds a handle on it, and it is KILLED
+/// when the bound runs out -- so every second of that bound is spent waiting
+/// for a command that is about to be stopped regardless. `awaitAdopted`'s own
+/// comment names what a moved command usually is: "a foreground command that
+/// merely reached its timeout is most often a server that will never exit".
+///
+/// Waiting for both kinds on the adopted kind's ten-minute bound is what this
+/// fixes: a run that never used `run_in_background` at all -- just one
+/// foreground command that hit its timeout -- held the process open for ten
+/// minutes after printing its result and only then killed the command.
+pub const moved_wait_default_ns: u64 = 10 * std.time.ns_per_s;
+
+/// How long the AGENT LOOP may hold a final answer back waiting for a command
+/// the model backgrounded. Seconds, and not the command time limit.
+///
+/// `wait_default_ns` bounds how long a background command may RUN before the
+/// run gives up on it. This bounds how long one TURN is held back for it, and
+/// those are paid by different people: the first is paid after the result is
+/// printed, by a caller who has what it asked for, and the second is paid
+/// before anything is printed, by a caller staring at silence.
+///
+/// Spending the command limit here regressed the canonical use of
+/// `run_in_background`. `zcode -p "start the dev server and tell me the port"`
+/// backgrounds a command that is MEANT never to exit, so the hold ran to its
+/// bound every time, twice over (`agent_tools.max_background_holds`), and a
+/// run that used to answer in about ten seconds answered in about twenty
+/// minutes. A hold is a safety net for a command the model is waiting to
+/// collect; a net that costs minutes is not one.
+pub const hold_default_ns: u64 = 45 * std.time.ns_per_s;
+
+/// How long `awaitBeforeExit` waits in silence before it says it is waiting.
+pub const notice_after_ns: u64 = 5 * std.time.ns_per_s;
+
+/// The documented background-command time limit, as nanoseconds.
+///
+/// `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` is the explicit local override and wins
+/// outright (0 = wait as long as it takes), because it is this implementation's
+/// own knob and a caller who sets it means it. `BASH_DEFAULT_TIMEOUT_MS` is the
+/// documented one and may only RAISE the limit: "neither can shorten a limit: a
+/// lower value leaves the defaults and the 2-hour maximum in place."
+pub fn waitTimeoutNs() u64 {
+    if (env_mod.getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS")) |raw| {
+        if (std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |ms| {
+            return ms * std.time.ns_per_ms;
+        } else |_| {}
+    }
+    if (env_mod.getenv("BASH_DEFAULT_TIMEOUT_MS")) |raw| {
+        if (std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |ms| {
+            const ns = ms * std.time.ns_per_ms;
+            if (ns > wait_default_ns) return ns;
+        } else |_| {}
+    }
+    return wait_default_ns;
+}
+
+/// The exit-path bound for the `moved` kind. See `moved_wait_default_ns`.
+///
+/// `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` is the explicit local knob and governs
+/// both kinds, because a caller who sets it is talking about this process's
+/// exit, not about one kind of backgrounded command.
+/// `BASH_DEFAULT_TIMEOUT_MS` does NOT apply: it is the documented background
+/// *command* time limit, and a moved command has already outlived its own
+/// foreground limit and is killed here rather than collected.
+pub fn movedWaitTimeoutNs() u64 {
+    if (env_mod.getenv("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS")) |raw| {
+        if (std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |ms| {
+            return ms * std.time.ns_per_ms;
+        } else |_| {}
+    }
+    return moved_wait_default_ns;
+}
+
+/// How long the agent loop may hold a final answer back for an adopted
+/// command. See `hold_default_ns`.
+///
+/// `ZCODE_BACKGROUND_HOLD_TIMEOUT_MS` is this bound's own knob and wins
+/// outright. Otherwise the hold is `hold_default_ns`, further capped by the
+/// end-of-run wait when THAT is shorter: holding a turn open longer than the
+/// run would wait afterwards can only waste the turn. A zero (unbounded)
+/// end-of-run wait does not make the hold unbounded -- an unbounded hold is a
+/// hang with no result printed yet.
+pub fn holdTimeoutNs() u64 {
+    if (env_mod.getenv("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS")) |raw| {
+        if (std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |ms| {
+            return ms * std.time.ns_per_ms;
+        } else |_| {}
+    }
+    const exit_bound = waitTimeoutNs();
+    if (exit_bound == 0) return hold_default_ns;
+    return @min(hold_default_ns, exit_bound);
+}
+
+/// The two bounds `awaitBeforeExit` waits on, one per kind.
+pub const ExitBounds = struct {
+    /// Foreground commands moved along at their timeout; killed at this bound.
+    moved_ns: u64,
+    /// `run_in_background` commands; left running and named at this bound.
+    adopted_ns: u64,
+};
+
+pub fn exitBounds() ExitBounds {
+    return .{ .moved_ns = movedWaitTimeoutNs(), .adopted_ns = waitTimeoutNs() };
+}
+
+/// Block until every command this run put in the background has exited, or
+/// the bound above runs out. A no-op when nothing was backgrounded, which is
+/// the overwhelmingly common case.
+///
+/// This lives HERE, and not in the command-line layer, because it has to be
+/// reachable from every one-shot entry point. It was previously a private
+/// helper in `session_mgmt.zig`, so the SDK-shaped headless path
+/// (`sdk/headless.zig`, which serves every `--output-format` other than
+/// `text` -- including the plain `--print --output-format json` a script is
+/// most likely to use) never waited at all: it exited straight after printing
+/// its result, while the command it had told the model was "still running and
+/// this session stays open for it" was mid-flight. On an idle machine the
+/// command won that race and everything looked right; on a loaded two-core
+/// runner it lost, and the same commit passed and failed on consecutive runs.
+///
+/// Says on stderr that it is waiting, and why: silence here is
+/// indistinguishable from a hang, and the caller cannot otherwise know that
+/// the result it is waiting on has in fact already been produced.
+///
+/// What happens at the bound differs by kind, and deliberately. A moved
+/// command is stopped: it is still our child, nothing else holds a handle on
+/// it, and leaving it behind when this process exits is the orphaned
+/// `npm run dev` that `streaming_child` exists to avoid. A `run_in_background`
+/// command was `nohup`ed on purpose, its output is already going to a log file
+/// and its task id is in the transcript, so it is left running and NAMED
+/// rather than killed by a bound it never asked for.
+///
+/// Because the two kinds end differently they are also BOUNDED differently --
+/// see `moved_wait_default_ns`. They used to share one bound and one
+/// `awaitAll` over the combined count, so the ten-minute bound the adopted
+/// kind is documented to get was also spent on a moved command that was going
+/// to be killed at the end of it.
+pub fn awaitBeforeExit() void {
+    awaitBeforeExitWithBounds(exitBounds());
+}
+
+/// `awaitBeforeExit` with the bounds passed in, so a test can state them.
+pub fn awaitBeforeExitWithBounds(bounds: ExitBounds) void {
+    const start = pending();
+    if (start.total() == 0) {
+        reportUntracked(start);
+        return;
+    }
+
+    // The bound this run can actually spend: the longest bound that any kind
+    // still pending is entitled to. It is what the notice quotes and what
+    // sizes the quiet window; each kind is then waited for on its own bound.
+    const longest_ns: u64 = blk: {
+        var longest: u64 = 0;
+        if (start.moved != 0) {
+            if (bounds.moved_ns == 0) break :blk 0;
+            longest = bounds.moved_ns;
+        }
+        if (start.adopted != 0) {
+            if (bounds.adopted_ns == 0) break :blk 0;
+            if (bounds.adopted_ns > longest) longest = bounds.adopted_ns;
+        }
+        break :blk longest;
+    };
+
+    const began_ns = clock.nowNanos();
+
+    // Documented: "When stderr is a terminal and the run has waited five
+    // seconds, Claude Code prints a line to stderr that starts with 'Waiting
+    // for background work to finish' and names the work." The threshold is
+    // what matters here, not the wording: the notice used to go out the
+    // instant anything was pending, so the overwhelmingly common case -- a
+    // command that was already a few hundred milliseconds from exiting --
+    // printed a scary "waiting up to 600s" line and then returned at once.
+    // Five seconds of actual waiting is the point at which a caller needs to
+    // be told why the process has not gone away yet.
+    const quiet_ns: u64 = if (longest_ns == 0) notice_after_ns else @min(longest_ns, notice_after_ns);
+    if (awaitAll(quiet_ns)) {
+        reportUntracked(start);
+        return;
+    }
+
+    // The quiet window closed on a deadline, not on a count, so the commands
+    // may have exited in the moment between: saying "0 command(s)" would be a
+    // worse report than saying nothing.
+    const still = pending();
+    if (still.total() == 0) {
+        reportUntracked(start);
+        return;
+    }
+
+    var bound_buf: [48]u8 = undefined;
+    const bound_text: []const u8 = if (longest_ns == 0)
+        "for as long as they take"
+    else
+        std.fmt.bufPrint(&bound_buf, "up to {d}s", .{longest_ns / std.time.ns_per_s}) catch "up to the configured bound";
+    std_io.stderrWriter().print(
+        "[zcode] waiting for background work to finish: {d} command(s) ({d} moved at a timeout, {d} started with run_in_background), {s}; raise ZCODE_BACKGROUND_WAIT_TIMEOUT_MS to wait longer\n",
+        .{ still.total(), still.moved, still.adopted, bound_text },
+    ) catch {};
+
+    // The moved kind first, on its own short bound, because the end of its
+    // wait is a kill: holding the adopted kind's bound over it would buy the
+    // caller nothing but delay before the same SIGTERM.
+    if (pending().moved != 0) {
+        const done = if (remainingNs(bounds.moved_ns, began_ns)) |rem| awaitMoved(rem) else false;
+        if (!done and pending().moved != 0) {
+            std_io.stderrWriter().print(
+                "[zcode] {d} command(s) moved to the background are still running after {d}s; stopping them before exit\n",
+                .{ pending().moved, bounds.moved_ns / std.time.ns_per_s },
+            ) catch {};
+            streaming_child.terminateDetached();
+        }
+    }
+
+    // Then the adopted kind, on the documented background-command time limit.
+    // These are left running rather than killed, so spending the whole bound
+    // on them can only collect a result that would otherwise be missed.
+    if (pending().adopted != 0) {
+        const done = if (remainingNs(bounds.adopted_ns, began_ns)) |rem| awaitAdopted(rem) else false;
+        if (!done and pending().adopted != 0) {
+            var buf: [512]u8 = undefined;
+            std_io.stderrWriter().print(
+                "[zcode] {d} run_in_background command(s) are still running after {d}s and are left running: {s}\n",
+                .{ pending().adopted, bounds.adopted_ns / std.time.ns_per_s, formatAdoptedPids(&buf) },
+            ) catch {};
+        }
+    }
+    reportUntracked(pending());
+}
+
+/// How much of `bound_ns` is left since `began_ns`, as an `awaitAll`-shaped
+/// timeout: 0 for an unbounded wait, null when the bound is already spent.
+///
+/// Null rather than 0 for "spent" is the whole point: `awaitAll(0)` means wait
+/// forever, so returning 0 on an expired finite bound would invert it.
+fn remainingNs(bound_ns: u64, began_ns: i128) ?u64 {
+    if (bound_ns == 0) return 0;
+    const delta = clock.nowNanos() - began_ns;
+    const spent: u64 = if (delta <= 0) 0 else @intCast(delta);
+    if (spent >= bound_ns) return null;
+    return bound_ns - spent;
+}
+
+/// A background command the registry had no room for is one this run did NOT
+/// wait for. Say so rather than let it look like a command that finished.
+fn reportUntracked(counts: Pending) void {
+    if (counts.untracked == 0) return;
+    std_io.stderrWriter().print(
+        "[zcode] {d} background command(s) could not be tracked (more than {d} at once), so this run did not wait for them\n",
+        .{ counts.untracked, max_adopted },
+    ) catch {};
+}
+
+/// Test-only: drop every tracked pid. The registry is process-global, so a
+/// test that leaves entries behind would change what the next one measures.
+pub fn resetForTest() void {
+    for (&adopted) |*slot| slot.store(0, .release);
+    untracked.store(0, .release);
+}
+
+const testing = std.testing;
+
+test "pidAlive sees this process and not a pid that cannot exist" {
+    const me: i32 = switch (builtin.target.os.tag) {
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    try testing.expect(pidAlive(me));
+    try testing.expect(!pidAlive(0));
+    try testing.expect(!pidAlive(-1));
+    // pid_max is 4194304 at the very most on Linux and far lower on macOS, so
+    // this one cannot be a live process.
+    try testing.expect(!pidAlive(0x7fff_fff0));
+}
+
+test "an adopted command is pending until it exits" {
+    resetForTest();
+    defer resetForTest();
+
+    // A real double-forked child: `sh -c '... &'` exits at once, so the inner
+    // sleep is reparented and is NOT our child -- exactly the shape
+    // `spawnDetachedScript` produces, and the shape `wait` cannot serve.
+    //
+    // The `>/dev/null 2>&1` is load-bearing, and for the same reason
+    // `spawnDetachedScript` redirects into a log file: a backgrounded job
+    // inherits the captured pipes and `std.process.run` reads them to EOF, so
+    // without it this call would not return until the sleep was already over.
+    const spawned = try std.process.run(testing.allocator, @import("zcode_runtime").io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 1 >/dev/null 2>&1 & echo $!" },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(64),
+    });
+    defer testing.allocator.free(spawned.stdout);
+    defer testing.allocator.free(spawned.stderr);
+    const pid = try std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+
+    try testing.expect(adopt(pid));
+    try testing.expectEqual(@as(u32, 1), pending().adopted);
+    try testing.expectEqual(@as(u32, 1), pending().total());
+
+    // And the wait really is a wait: it comes back only once the command is
+    // gone, which is the whole point -- the process may not exit first.
+    try testing.expect(awaitAll(30 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u32, 0), pending().total());
+    try testing.expect(!pidAlive(@intCast(pid)));
+}
+
+test "awaitAll reports the bound running out rather than hanging" {
+    resetForTest();
+    defer resetForTest();
+
+    const spawned = try std.process.run(testing.allocator, @import("zcode_runtime").io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!" },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(64),
+    });
+    defer testing.allocator.free(spawned.stdout);
+    defer testing.allocator.free(spawned.stderr);
+    const pid = try std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+    defer {
+        std.posix.kill(@intCast(pid), std.posix.SIG.KILL) catch {};
+        forget(pid);
+    }
+
+    try testing.expect(adopt(pid));
+    try testing.expect(!awaitAll(150 * std.time.ns_per_ms));
+
+    var buf: [128]u8 = undefined;
+    const named = formatAdoptedPids(&buf);
+    var expected: [32]u8 = undefined;
+    try testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expected, "pid={d}", .{pid}),
+        named,
+    );
+}
+
+test "a command that died before we heard about it is not waited for" {
+    resetForTest();
+    defer resetForTest();
+
+    // `adopt` is called after the spawn reports a pid, and that pid may
+    // already be gone (the command crashed on startup). Tracking it would
+    // hold a slot for a wait that can never end early.
+    try testing.expect(!adopt(0x7fff_fff0));
+    try testing.expectEqual(@as(u32, 0), pending().adopted);
+    try testing.expectEqual(@as(u32, 0), pending().untracked);
+}
+
+test "every one-shot entry point waits for the commands it backgrounded" {
+    // The defect this module exists to fix was not a wrong wait, it was a
+    // MISSING one: `--print --output-format text` waited and
+    // `--print --output-format json` did not, because the wait was a private
+    // helper of the module that serves the first and the second is served by
+    // `sdk/headless.zig`. Nothing in the type system connects a `defer` to the
+    // function that needs it, and a behavioural test needs a provider, so this
+    // is the guard: each file that drives a run to completion and then lets the
+    // process exit has to call the wait.
+    //
+    // If an entry point moves, point this at the file it moved to -- do not
+    // delete the case. An entry point that stops waiting is the whole bug.
+    const entry_points = [_]struct { name: []const u8, source: []const u8 }{
+        // --output-format json / stream-json, and the stream-json session.
+        .{ .name = "sdk/headless.zig", .source = @embedFile("../sdk/headless.zig") },
+        // --output-format text, `run`/`exec`, and --resume/--continue.
+        .{ .name = "session_mgmt.zig", .source = @embedFile("../session_mgmt.zig") },
+    };
+    for (entry_points) |entry| {
+        if (std.mem.indexOf(u8, entry.source, "awaitBeforeExit") == null) {
+            std.debug.print("{s} no longer waits for backgrounded commands before exiting\n", .{entry.name});
+            return error.EntryPointDoesNotWait;
+        }
+    }
+}
+
+test "bench-r20: every driver that waits for background work also takes the turn it starts" {
+    // The companion to the case above, and the same kind of guard for the same
+    // kind of defect. `awaitBeforeExit` collects an adopted command and then
+    // lets the process go: it has no callback and no way back into the agent
+    // loop, so on its own it can never satisfy "Claude then takes one more turn
+    // with the outcome" (headless, "Background tasks at exit"). Each driver
+    // that declares that wait therefore also has to ask for the turn BEFORE it
+    // prints -- which is `AgentRuntime.maybeRunBackgroundFollowUpTurn`.
+    //
+    // If a driver moves, point this at the file it moved to -- do not delete
+    // the case. A driver that waits and never takes the turn is the whole bug.
+    const drivers = [_]struct { name: []const u8, source: []const u8 }{
+        // --output-format json / stream-json.
+        .{ .name = "sdk/headless.zig", .source = @embedFile("../sdk/headless.zig") },
+        // --output-format text, `run`/`exec`, and --resume/--continue.
+        .{ .name = "session_mgmt.zig", .source = @embedFile("../session_mgmt.zig") },
+    };
+    for (drivers) |driver| {
+        if (std.mem.indexOf(u8, driver.source, "maybeRunBackgroundFollowUpTurn") == null) {
+            std.debug.print("{s} waits for backgrounded commands but never takes the turn they start\n", .{driver.name});
+            return error.DriverDoesNotTakeFollowUpTurn;
+        }
+    }
+
+    // And the turn is held on the HOLD bound, not the command time limit:
+    // nothing is printed while this waits, so it is paid in silence. Spending
+    // `waitTimeoutNs` here is the bench-r19 fix-up's regression in a new
+    // place -- a `-p` run that backgrounds a dev server would sit mute for
+    // the whole documented command limit before printing anything at all.
+    const runtime_source = @embedFile("../agent_runtime.zig");
+    if (std.mem.indexOf(u8, runtime_source, "awaitAdopted(detached_commands.holdTimeoutNs())") == null) {
+        std.debug.print("the follow-up turn no longer waits on holdTimeoutNs\n", .{});
+        return error.FollowUpTurnUsesWrongBound;
+    }
+    try testing.expect(std.mem.indexOf(u8, runtime_source, "awaitAdopted(detached_commands.waitTimeoutNs())") == null);
+}
+
+test "bench-r19: the end-of-run wait is the documented background time limit, not a few seconds" {
+    // The regression this pins is a NUMBER, so the number is the test.
+    //
+    // This bound used to be ten seconds, and a `run_in_background` build of 24
+    // seconds -- the bench-r19 background-process task -- therefore ended with
+    // the process exiting while the build was mid-flight. The scored artifact
+    // either existed or did not depending on the machine's load: the same
+    // commit passed at 31.0s wall and failed at 29.4s, reported as "build.out
+    // does not exist; the build never finished".
+    //
+    // Nothing documents a ten-second bound. What is documented is the
+    // background command TIME LIMIT (tools reference): 30 minutes, or 10
+    // minutes "In a run with the `-p` flag whose prompt you pass as text",
+    // with the idle ceiling explicitly not applying "While the command runs".
+    // So the floor this asserts is ten minutes: anything shorter is a bound on
+    // nearly-finished commands, which is not a contract at all.
+    try testing.expect(wait_default_ns >= 10 * std.time.ns_per_min);
+    try testing.expect(wait_default_ns <= 2 * std.time.ns_per_hour);
+    // And the notice threshold is still well inside it, or a run would sit
+    // silent for minutes with nothing left to print.
+    try testing.expect(notice_after_ns < wait_default_ns);
+}
+
+test "bench-r19: BASH_DEFAULT_TIMEOUT_MS may raise the wait but never shorten it" {
+    defer env_mod.clearOverrides();
+
+    // "neither can shorten a limit: a lower value leaves the defaults and the
+    // 2-hour maximum in place" (tools reference, raising the time limit). A
+    // one-second value is exactly the shape that used to be able to cut a
+    // build off, so it has to be ignored.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("BASH_DEFAULT_TIMEOUT_MS", "1000");
+    try testing.expectEqual(wait_default_ns, waitTimeoutNs());
+
+    env_mod.clearOverrides();
+    try env_mod.setOverride("BASH_DEFAULT_TIMEOUT_MS", "3600000");
+    try testing.expectEqual(@as(u64, 3600 * std.time.ns_per_s), waitTimeoutNs());
+
+    // The local override is explicit and wins outright, in both directions --
+    // including 0, which is documented as "wait without one".
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "250");
+    try env_mod.setOverride("BASH_DEFAULT_TIMEOUT_MS", "3600000");
+    try testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), waitTimeoutNs());
+
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "0");
+    try testing.expectEqual(@as(u64, 0), waitTimeoutNs());
+
+    // Garbage falls back to the documented default rather than to zero, which
+    // would mean "wait forever" on a typo.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "soon");
+    try testing.expectEqual(wait_default_ns, waitTimeoutNs());
+}
+
+test "bench-r19: awaitAdopted waits for a run_in_background command and reports its bound" {
+    resetForTest();
+    defer resetForTest();
+
+    // `awaitAdopted` is what the agent loop uses before it accepts a final
+    // answer, and it must cover the `run_in_background` kind specifically: a
+    // foreground command merely moved along at its timeout is usually a server
+    // that never exits, and holding a turn open for one of those buys nothing.
+    const spawned = try std.process.run(testing.allocator, @import("zcode_runtime").io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 1 >/dev/null 2>&1 & echo $!" },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(64),
+    });
+    defer testing.allocator.free(spawned.stdout);
+    defer testing.allocator.free(spawned.stderr);
+    const pid = try std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+
+    try testing.expect(adopt(pid));
+    // Too short a bound answers false rather than blocking or lying.
+    try testing.expect(!awaitAdopted(50 * std.time.ns_per_ms));
+    try testing.expectEqual(@as(u32, 1), pending().adopted);
+    // A real one waits for the exit.
+    try testing.expect(awaitAdopted(30 * std.time.ns_per_s));
+    try testing.expectEqual(@as(u32, 0), pending().adopted);
+}
+
+test "bench-r19 fix-up: the in-loop hold is bounded in seconds, not by the command time limit" {
+    defer env_mod.clearOverrides();
+
+    // The regression: `agent_runtime`'s mid-loop hold called
+    // `awaitAdopted(waitTimeoutNs())`, so a `run_in_background` command that
+    // was deliberately left running -- the canonical use of the flag -- blocked
+    // the agent loop for the whole documented COMMAND time limit, twice over
+    // (`max_background_holds`). `zcode -p "start the dev server and tell me the
+    // port"` went from ~10s to ~20 minutes of silence.
+    //
+    // The command time limit and the in-loop hold are different bounds with
+    // different jobs. The command limit says how long a background command may
+    // RUN; the hold says how long one TURN may be held back for it, and that
+    // one is paid in a stalled conversation, so it is counted in seconds.
+    env_mod.clearOverrides();
+    try testing.expect(hold_default_ns <= std.time.ns_per_min);
+    try testing.expect(hold_default_ns < wait_default_ns);
+    try testing.expectEqual(hold_default_ns, holdTimeoutNs());
+
+    // Raising the documented command time limit lengthens how long a command
+    // may run. It must not lengthen how long a turn is held for it.
+    try env_mod.setOverride("BASH_DEFAULT_TIMEOUT_MS", "7200000");
+    try testing.expectEqual(hold_default_ns, holdTimeoutNs());
+    try testing.expect(waitTimeoutNs() > holdTimeoutNs());
+
+    // A SHORTER end-of-run wait does bound the hold: holding a turn longer
+    // than the run itself would wait can only waste the turn.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "1000");
+    try testing.expectEqual(@as(u64, 1000 * std.time.ns_per_ms), holdTimeoutNs());
+
+    // "wait as long as it takes" at exit still leaves the hold bounded -- the
+    // hold is what a stalled loop pays, and an unbounded one is a hang.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "0");
+    try testing.expectEqual(hold_default_ns, holdTimeoutNs());
+
+    // And the hold has its own explicit knob, which wins outright.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS", "250");
+    try testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), holdTimeoutNs());
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS", "soon");
+    try testing.expectEqual(hold_default_ns, holdTimeoutNs());
+}
+
+test "bench-r19 fix-up: the agent loop holds its answer on the hold bound, not the command limit" {
+    // The bound is chosen at the call site, so the call site is the test. A
+    // behavioural test would need a provider, and the thing that went wrong
+    // was one identifier: `waitTimeoutNs` where `holdTimeoutNs` belongs.
+    const source = @embedFile("../agent_runtime.zig");
+    if (std.mem.indexOf(u8, source, "awaitAdopted(detached_commands.holdTimeoutNs())") == null) {
+        std.debug.print("the agent loop's mid-loop hold no longer uses holdTimeoutNs\n", .{});
+        return error.LoopHoldUsesWrongBound;
+    }
+    try testing.expect(std.mem.indexOf(u8, source, "awaitAdopted(detached_commands.waitTimeoutNs())") == null);
+}
+
+test "bench-r19 fix-up: a command moved at its timeout is not waited for in minutes before being killed" {
+    defer env_mod.clearOverrides();
+
+    // The `moved` kind is KILLED at the bound -- it is still our child and
+    // leaving it behind is the orphaned `npm run dev` `streaming_child` exists
+    // to avoid. So every second of that bound is a second the caller waits for
+    // a command that is about to be stopped anyway, and the kind's own doc
+    // comment says what it usually is: "a foreground command that merely
+    // reached its timeout is most often a server that will never exit".
+    //
+    // This regressed because `awaitBeforeExit` waited on the COMBINED
+    // `pending().total()` with the adopted kind's ten-minute bound, so a run
+    // that never used `run_in_background` at all held the process open for ten
+    // minutes after its result and only then killed the command.
+    env_mod.clearOverrides();
+    try testing.expect(moved_wait_default_ns <= 30 * std.time.ns_per_s);
+    try testing.expect(moved_wait_default_ns < wait_default_ns);
+    try testing.expectEqual(moved_wait_default_ns, movedWaitTimeoutNs());
+
+    // The documented background-command time limit raises the bound for the
+    // kind it is documented for, and not the kind that gets killed.
+    try env_mod.setOverride("BASH_DEFAULT_TIMEOUT_MS", "7200000");
+    try testing.expectEqual(moved_wait_default_ns, movedWaitTimeoutNs());
+    try testing.expectEqual(@as(u64, 7200 * std.time.ns_per_s), waitTimeoutNs());
+
+    // The explicit local knob is explicit: it governs both kinds, in both
+    // directions.
+    env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "250");
+    try testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), movedWaitTimeoutNs());
+    try testing.expectEqual(@as(u64, 250 * std.time.ns_per_ms), waitTimeoutNs());
+}
+
+test "bench-r19 fix-up: the exit wait stops a moved command on its own bound, not the adopted one" {
+    resetForTest();
+    defer resetForTest();
+    defer setMovedCountForTest(null);
+
+    // `streaming_child`'s detached set can only be grown by a real foreground
+    // command that reached its timeout, which a unit test cannot stage, so the
+    // count is injected and the bounds are passed in. What is under test is the
+    // SHAPE of the wait: with a two-hour adopted bound in force and one moved
+    // command pending, the exit path must come back on the moved bound.
+    setMovedCountForTest(1);
+    try testing.expectEqual(@as(u32, 1), pending().moved);
+
+    const started = clock.nowNanos();
+    awaitBeforeExitWithBounds(.{
+        .moved_ns = 150 * std.time.ns_per_ms,
+        .adopted_ns = 2 * std.time.ns_per_hour,
+    });
+    const elapsed = clock.nowNanos() - started;
+    try testing.expect(elapsed < @as(i128, 30 * std.time.ns_per_s));
+}
+
+test "the adopted registry is capped, and says so instead of losing the command" {
+    resetForTest();
+    defer resetForTest();
+
+    const me: i64 = switch (builtin.target.os.tag) {
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    // This process is alive, so it stands in for a live background command.
+    var taken: usize = 0;
+    while (taken < max_adopted) : (taken += 1) {
+        try testing.expect(adopt(me));
+    }
+    try testing.expectEqual(@as(u32, max_adopted), pending().adopted);
+
+    // One past the cap: the command is not lost silently, it is COUNTED as
+    // untracked so the end-of-run diagnostics can say the wait did not cover
+    // it.
+    try testing.expect(!adopt(me));
+    try testing.expectEqual(@as(u32, 1), pending().untracked);
+}

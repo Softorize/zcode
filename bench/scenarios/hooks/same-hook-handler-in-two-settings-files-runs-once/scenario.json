@@ -1,0 +1,111 @@
+{
+  "id": "same-hook-handler-in-two-settings-files-runs-once",
+  "category": "hooks",
+  "title": "One handler declared in both user and project settings runs once per event",
+  "doc_url": "https://code.claude.com/docs/en/hooks#hook-handler-fields",
+  "notes": "hooks reference, 'Hook handler fields': 'If you define the same handler in more than one settings file, it runs once. A plugin's or skill's copy of the same handler stays separate.' Nothing in this suite pinned the de-duplication, and it is the shape every team hits: the same formatter or guard lands in a developer's ~/.claude/settings.json and in the repo's .claude/settings.json, and a CLI that merges the two lists naively runs it twice -- which doubles every hook's side effects and, for a counting or appending hook, silently corrupts what it writes. The hook appends one byte per run, so the tally file is the count.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/tally.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/tally.sh"
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "tally.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'X' >> \"{WORKDIR}/tally.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dedup_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir dedup-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Directory created.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_dedup_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "dedup-made"
+    },
+    {
+      "type": "file_equals",
+      "path": "tally.log",
+      "value": "X"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

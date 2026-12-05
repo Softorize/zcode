@@ -435,6 +435,18 @@ fn renderJson(
         env.history.len,
         env.context_blocks.len,
     });
+    // The advertised tool set by NAME, not just its size. `tool_count` alone
+    // cannot answer "is tool X in this round's request?", and that is the
+    // question a lockdown flag has to be checked against: since bench-r14 the
+    // search tools leave and re-enter the default set (see
+    // `agent_tools.resolveSearchTools`), so a count can stay the same across a
+    // change that swaps the shell for two read-only search tools.
+    try w.writeAll(",\"tool_names\":[");
+    for (env.tool_schemas, 0..) |schema, i| {
+        if (i > 0) try w.writeAll(",");
+        try writeJsonString(w, schema.name);
+    }
+    try w.writeAll("]");
     try w.print(",\"tokens\":{{\"full\":{d},\"system\":{d},\"user_packet\":{d},\"working_context\":{d},\"preprocessor_hints\":{d},\"instructions\":{d},\"tool_schemas\":{d},\"history\":{d},\"tool_results\":{d},\"context\":{d}}}", .{
         analysis.full_tokens,
         analysis.system_tokens,

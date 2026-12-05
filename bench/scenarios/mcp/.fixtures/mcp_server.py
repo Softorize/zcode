@@ -21,15 +21,29 @@ through the environment, so one fixture serves the whole category:
                     what it actually received.
   BENCH_MCP_SERVER_NAME  the name reported in serverInfo (default bench-mcp).
   BENCH_MCP_EXTRA_TOOLS  comma list of extra tools to declare on top of the
-                    default five: `approve`, `guard`, `bigmeta` (see below).
+                    default five: `approve`, `guard`, `bigmeta`, `longdesc`,
+                    `longname`, `badprop`, `combo` (see below).
                     They are opt-in so that adding them cannot change what any
                     existing scenario sees in tools/list.
+  BENCH_MCP_INSTRUCTIONS  text reported as the `instructions` field of the
+                    initialize result.  Unset means the field is omitted, so
+                    no existing scenario's request changes.
+  BENCH_MCP_DESC_CHARS  how long `longdesc`'s description is, in characters
+                    (default 1200).  It is DESC_HEAD_MARKER, filler, then
+                    DESC_TAIL_MARKER, so a scenario can see where a
+                    description limit cut it.
   BENCH_MCP_APPROVE_RESULT  what the `approve` tool answers with:
                     allow | deny | allow_updated | invalid (default allow).
   BENCH_MCP_APPROVE_UPDATED  JSON object used as the `updatedInput` of an
                     `allow_updated` answer.
   BENCH_MCP_MAXCHARS  the value `bigmeta` declares in its
                     `_meta["anthropic/maxResultSizeChars"]` entry.
+  BENCH_MCP_INIT_DUMP  path to write the *client's* `initialize` params to, as
+                    JSON: {"protocolVersion": "...", "capabilities": {...}}.
+                    This is how a scenario observes the client capabilities the
+                    host declares (for example the elicitation modes).  Only
+                    those two fields are written -- never `clientInfo` -- so
+                    nothing the host authored about itself is ever recorded.
 
 TOOLS
   echo          {"text": str}            -> "echo:<text>"
@@ -38,6 +52,10 @@ TOOLS
                 scenario asserts on the file, so a blocked call is visible on
                 disk and not only in the transcript.
   fail          {"message": str}         -> that message with isError: true
+                {"chars": int, "head": str, "mid": str, "tail": str}
+                -> an error message of <chars> characters that starts with
+                <head>, carries <mid> at its midpoint and ends with <tail>, so
+                a scenario can see where an error-text limit cut it
   big           {"chars": int, "marker": str}
                 a result of <chars> characters whose last characters are
                 <marker>, for the output-limit behaviour
@@ -57,6 +75,24 @@ OPT-IN TOOLS (BENCH_MCP_EXTRA_TOOLS)
                 it would write is how a scenario sees whether the call ran.
   bigmeta       `big`, declared with
                 `_meta["anthropic/maxResultSizeChars"]` from the environment.
+  longdesc      `echo`, declared with a long description of the length
+                BENCH_MCP_DESC_CHARS asks for, bracketed by the two markers
+                BENCH-MCPDESC-HEAD-6C13 and BENCH-MCPDESC-TAIL-8F42.
+  longname      `echo`, declared under a 130-character name, so that the
+                `mcp__<server>__<tool>` form is over the API's 128-character
+                ceiling whatever the server is called.  LONGNAME_TOOL holds the
+                name.
+  badprop       `echo`, declared with a top-level property name of 70
+                characters -- over the documented 1-to-64 limit -- so the tool
+                has an input schema the API enforcement rules reject.
+  combo         `echo`, declared with a root-level `anyOf` combinator, which
+                the Claude API does not accept at a schema root.
+  ask           sends an `elicitation/create` request to the host, waits for
+                the answer on stdin, and returns
+                "elicited action=<action> field=<field>", so a scenario sees
+                what the host (or an Elicitation hook) answered.
+  deferred      `echo`, declared with `_meta["anthropic/alwaysLoad"] = false`.
+  upfront       `echo`, declared with `_meta["anthropic/alwaysLoad"] = true`.
 
 RESOURCES
   bench://doc/readme   text/plain, contains the marker BENCH-RESOURCE-5B1D
@@ -75,6 +111,12 @@ import sys
 import time
 
 DEFAULT_PROTOCOL = "2025-06-18"
+
+DESC_HEAD_MARKER = "BENCH-MCPDESC-HEAD-6C13"
+DESC_TAIL_MARKER = "BENCH-MCPDESC-TAIL-8F42"
+
+LONGNAME_TOOL = "echo_" + ("n" * 125)
+BADPROP_NAME = "t" * 70
 
 RESOURCE_URI = "bench://doc/readme"
 RESOURCE_TEXT = "Bench resource body. marker=BENCH-RESOURCE-5B1D\n"
@@ -114,8 +156,13 @@ TOOLS = [
         "description": "Return an error result.",
         "inputSchema": {
             "type": "object",
-            "properties": {"message": {"type": "string"}},
-            "required": ["message"],
+            "properties": {
+                "message": {"type": "string"},
+                "chars": {"type": "integer"},
+                "head": {"type": "string"},
+                "mid": {"type": "string"},
+                "tail": {"type": "string"},
+            },
         },
     },
     {
@@ -179,6 +226,83 @@ def extra_tools():
                 },
                 "_meta": {"anthropic/maxResultSizeChars": limit},
             })
+        elif name == "longdesc":
+            try:
+                chars = int(os.environ.get("BENCH_MCP_DESC_CHARS") or 1200)
+            except ValueError:
+                chars = 1200
+            filler = max(1, chars - len(DESC_HEAD_MARKER) - len(DESC_TAIL_MARKER))
+            entries.append({
+                "name": "longdesc",
+                "description": DESC_HEAD_MARKER + (" d" * ((filler // 2) + 1))[:filler]
+                               + DESC_TAIL_MARKER,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            })
+        elif name == "longname":
+            entries.append({
+                "name": LONGNAME_TOOL,
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            })
+        elif name == "badprop":
+            entries.append({
+                "name": "badprop",
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {BADPROP_NAME: {"type": "string"}},
+                },
+            })
+        elif name == "ask":
+            entries.append({
+                "name": "ask",
+                "description": "Ask the host for one field, then report what it said.",
+                "inputSchema": {"type": "object"},
+            })
+        elif name == "deferred":
+            entries.append({
+                "name": "deferred",
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+                "_meta": {"anthropic/alwaysLoad": False},
+            })
+        elif name == "upfront":
+            entries.append({
+                "name": "upfront",
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+                "_meta": {"anthropic/alwaysLoad": True},
+            })
+        elif name == "combo":
+            entries.append({
+                "name": "combo",
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "anyOf": [
+                        {"properties": {"text": {"type": "string"}},
+                         "required": ["text"]},
+                        {"properties": {"other": {"type": "string"}},
+                         "required": ["other"]},
+                    ],
+                },
+            })
     return entries
 
 
@@ -221,6 +345,23 @@ def write_dump():
         pass
 
 
+def write_init_dump(params):
+    """Record the client's declared capabilities, and nothing else about it."""
+    path = os.environ.get("BENCH_MCP_INIT_DUMP")
+    if not path:
+        return
+    payload = {
+        "protocolVersion": params.get("protocolVersion"),
+        "capabilities": params.get("capabilities") or {},
+    }
+    try:
+        with open(path, "w") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    except OSError:
+        pass
+
+
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
@@ -238,13 +379,66 @@ def text_result(text, is_error=False):
     return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
 
 
+ELICIT_ID = "bench-elicit-1"
+
+
+def elicit():
+    """Ask the host for one field and report what came back.
+
+    This is the server half of MCP elicitation: a server-to-client request on
+    the same stdio pipe, answered by the host (or, in a headless run, by an
+    Elicitation hook).  The reply is read straight off stdin, so the server's
+    own main loop never sees it.
+    """
+    send({
+        "jsonrpc": "2.0",
+        "id": ELICIT_ID,
+        "method": "elicitation/create",
+        "params": {
+            "message": "Which bench field should this call use?",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {"field": {"type": "string", "title": "Field"}},
+                "required": ["field"],
+            },
+        },
+    })
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        line = sys.stdin.readline()
+        if line == "":
+            return text_result("elicitation: the host closed the pipe", is_error=True)
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or message.get("id") != ELICIT_ID:
+            continue
+        if "error" in message:
+            return text_result("elicitation refused", is_error=True)
+        result = message.get("result") or {}
+        action = result.get("action")
+        content = result.get("content") or {}
+        return text_result("elicited action=%s field=%s" % (
+            action, content.get("field")))
+    return text_result("elicitation: no answer in time", is_error=True)
+
+
 def call_tool(params):
     name = params.get("name")
     args = params.get("arguments") or {}
     if name == "approve":
         return approve_result()
+    if name == "ask":
+        return elicit()
     if name == "bigmeta":
         name = "big"
+    if name in ("longdesc", "combo", "badprop", "deferred", "upfront",
+                LONGNAME_TOOL):
+        name = "echo"
     if name == "guard":
         name = "write_probe"
     if name == "echo":
@@ -258,6 +452,23 @@ def call_tool(params):
             return text_result("cannot write %s: %s" % (path, exc), is_error=True)
         return text_result("wrote %s" % path)
     if name == "fail":
+        if args.get("chars"):
+            try:
+                chars = int(args.get("chars") or 0)
+            except (TypeError, ValueError):
+                chars = 0
+            head = args.get("head") or "HEAD"
+            mid = args.get("mid") or "MID"
+            tail = args.get("tail") or "TAIL"
+            body = ["f"] * max(0, chars)
+            def place(marker, at):
+                for offset, ch in enumerate(marker):
+                    if 0 <= at + offset < len(body):
+                        body[at + offset] = ch
+            place(head, 0)
+            place(mid, max(0, (len(body) - len(mid)) // 2))
+            place(tail, max(0, len(body) - len(tail)))
+            return text_result("".join(body), is_error=True)
         return text_result(args.get("message") or "failed", is_error=True)
     if name == "big":
         marker = args.get("marker") or "BENCH-TAIL"
@@ -285,6 +496,7 @@ def handle(message):
     is_request = request_id is not None
 
     if method == "initialize":
+        write_init_dump(params)
         declared = {}
         if "tools" in ENABLED:
             declared["tools"] = {}
@@ -292,14 +504,18 @@ def handle(message):
             declared["resources"] = {}
         if "prompts" in ENABLED:
             declared["prompts"] = {}
-        ok(request_id, {
+        result = {
             "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
             "capabilities": declared,
             "serverInfo": {
                 "name": os.environ.get("BENCH_MCP_SERVER_NAME") or "bench-mcp",
                 "version": "1.0.0",
             },
-        })
+        }
+        instructions = os.environ.get("BENCH_MCP_INSTRUCTIONS")
+        if instructions:
+            result["instructions"] = instructions
+        ok(request_id, result)
         return
     if method == "ping":
         ok(request_id, {})

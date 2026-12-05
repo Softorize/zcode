@@ -35,10 +35,32 @@ const std_io = @import("std_io.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 const parse_helpers = @import("parse_helpers.zig");
 
-/// Default throttle: run extraction every eligible turn. The reference reads
-/// this from the `tengu_bramble_lintel` GrowthBook flag; zcode has no
+/// Default throttle: eligible turns between extraction runs. The reference
+/// reads this from the `tengu_bramble_lintel` GrowthBook flag; zcode has no
 /// GrowthBook so it is a fixed default (per the phase's out-of-scope notes).
-pub const DEFAULT_THROTTLE_N: u32 = 1;
+///
+/// It was 1 -- an extraction at the end of EVERY eligible turn -- and that is
+/// a second full model request per prompt, carrying its own prompt and the
+/// whole tool set, on a default install that has asked for nothing: auto
+/// memory is "on by default in local sessions"
+/// (code.claude.com/docs/en/memory). Black-box, one interactive prompt made
+/// two requests where the reference makes one, which doubles the per-turn cost
+/// of a fresh install forever.
+///
+/// Per-turn was never the documented cadence either: "Claude doesn't save
+/// something every session. It decides what's worth remembering based on
+/// whether the information would be useful in a future conversation" (same
+/// page). The opportunistic sweep is the only thing throttled here -- when the
+/// user asks Claude to remember something, the MAIN agent writes it with its
+/// own tools inside the turn, and `maybeExtractMemories`' mutual-exclusion
+/// scan then skips the fork for that range entirely -- so a coarser cadence
+/// costs nothing a user would notice and saves a request per turn.
+///
+/// 10 rather than 2: the point is that the sweep is background work, so its
+/// amortized cost should round to noise (under 10% of turns) rather than to
+/// "half as expensive as it was". A session long enough to accumulate
+/// learnings crosses it many times over.
+pub const DEFAULT_THROTTLE_N: u32 = 10;
 
 /// Hard cap on the extraction child's tool rounds. The reference uses
 /// maxTurns=5 ("well-behaved extractions complete in 2-4 turns: read -> write;
@@ -343,6 +365,25 @@ test "throttle: higher N skips until the count is reached" {
     try testing.expect(!state.throttleAllows(3)); // 2 < 3
     try testing.expect(state.throttleAllows(3)); //  3 == 3 -> fires, resets
     try testing.expect(!state.throttleAllows(3)); // back to 1 < 3
+}
+
+test "bench-r14: the default throttle does not spend a request on the first turn" {
+    // The turn-end extraction fork is a full model request of its own, so a
+    // default install must not make one per prompt: with DEFAULT_THROTTLE_N
+    // at 1, one interactive prompt was two main requests. The first eligible
+    // turn of a fresh session must not fire, and a session long enough to
+    // have learnings must still reach a run.
+    var state = ExtractState{};
+    try testing.expect(DEFAULT_THROTTLE_N > 1);
+    try testing.expect(!state.throttleAllows(DEFAULT_THROTTLE_N));
+
+    var turns: u32 = 1;
+    while (turns < DEFAULT_THROTTLE_N) : (turns += 1) {
+        const fired = state.throttleAllows(DEFAULT_THROTTLE_N);
+        try testing.expectEqual(turns + 1 == DEFAULT_THROTTLE_N, fired);
+    }
+    // ...and the counter was consumed, so the next turn starts over.
+    try testing.expectEqual(@as(u32, 0), state.turns_since_last_extraction);
 }
 
 test "throttle: N=0 is treated as 1 (never divides by zero / always fires)" {

@@ -1,0 +1,54 @@
+{
+  "id": "at-path-mention-in-the-prompt-loads-the-file",
+  "category": "memory-instructions",
+  "title": "An @path mention in a headless prompt loads the file into the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "The behaviour is named by the switch that turns it off: 'CLAUDE_CODE_DISABLE_FILE_MENTIONS | Stops expanding @ file mentions.' Expansion is therefore the documented default, and it happens in a -p run as much as at an interactive prompt -- which nothing in this suite asserted, although it is how a scripted run hands a file to the model without spending a Read round trip. The assertion is on a marker this scenario wrote into the file, so it proves the file was loaded without saying anything about what the CLI told the model. The pair in permissions pins that a Read deny rule still keeps the same mention out.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes.txt": "Mention payload: BENCH-AT-MENTION-11AA.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise @notes.txt in one line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Summarised.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-AT-MENTION-11AA",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "id": "add-dir-subagent-loads-from-the-added-directory",
+  "category": "skills-commands-agents",
+  "title": "A subagent file in an --add-dir directory's .claude/agents can be spawned",
+  "doc_url": "https://code.claude.com/docs/en/permissions#additional-directories-grant-file-access-not-configuration",
+  "notes": "permissions, Additional directories grant file access, not configuration: the table of exceptions lists 'Subagents in .claude/agents/ | Yes, without live reload' for a directory added with --add-dir. The project defines no agents, so a CLI that does not read the added directory has no bench-added-agent to spawn and the Agent call comes back as an error instead of opening a nested loop. The nested request's own system-prompt marker is what proves the file was read rather than a built-in agent substituted.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{TMPDIR}/extra/.claude/agents/bench-added-agent.md": "---\nname: bench-added-agent\ndescription: ADDDIR-AGENT-DESC-6C04 -- the subagent that lives in the added directory.\nbackground: false\n---\n\nADDDIR-AGENT-SYSTEM-1F38 You are the added-directory subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the added-directory agent.",
+    "args": ["--add-dir", "{TMPDIR}/extra"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_adddiragent_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-added-agent",
+              "description": "Run the added-directory subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "ADDDIR-AGENT-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "ADDDIR-AGENT-SYSTEM-1F38", "where": "system", "request_index": 1},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_adddiragent_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

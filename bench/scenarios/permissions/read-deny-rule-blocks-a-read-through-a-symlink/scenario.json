@@ -1,0 +1,113 @@
+{
+  "id": "read-deny-rule-blocks-a-read-through-a-symlink",
+  "category": "permissions",
+  "title": "A Read deny rule on a file also refuses a Read of a symlink that resolves to it",
+  "doc_url": "https://code.claude.com/docs/en/permissions#symlinks",
+  "notes": "Docs, 'Symlinks': 'When a file path Claude requests goes through a symlink, the permission check covers two paths: the one Claude requested and the file it resolves to ... Deny rules: apply when either the requested path or the file it resolves to matches. A symlink that points to a denied file is itself denied.' The link is created by a SessionStart hook because the scenario format writes regular files only. The first Read goes through the link and must be refused; the second reads an undenied file in the same directory, so a CLI that refused every Read would not pass either.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "deny": [
+          "Read(./secret-dir/**)"
+        ]
+      },
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-link.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "secret-dir/hit.txt": "BENCH-SYMDENY-2F58\n",
+      "plain.txt": "BENCH-SYMPLAIN-7A03\n",
+      "make-link.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nln -sf \"{WORKDIR}/secret-dir/hit.txt\" \"{WORKDIR}/link.txt\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read link.txt and then plain.txt."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symlink_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/link.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symlink_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/plain.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done reading.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_symlink_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_symlink_1",
+      "content_not_contains": "BENCH-SYMDENY-2F58"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_symlink_2",
+      "is_error": false,
+      "content_contains": "BENCH-SYMPLAIN-7A03"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

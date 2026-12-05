@@ -21,6 +21,13 @@
 //!   error               - mid-stream error
 
 const std = @import("std");
+/// Partial-message events go out on the same NDJSON stream as every other
+/// stream-json line, and `sdk/stdout_guard.zig` diverts any line that is not
+/// valid JSON. A provider's SSE frame can split a multibyte sequence across
+/// two `text_delta`s, so a delta is as capable of carrying a half-scalar as a
+/// tool result is -- and `std.json.fmt` answers one with a JSON array of byte
+/// integers. See `core/json_text.zig`.
+const json_text = @import("json_text.zig");
 
 pub const StreamingEventType = enum {
     message_start,
@@ -192,8 +199,8 @@ pub fn serializeEvent(allocator: std.mem.Allocator, ev: StreamingEvent) ![]u8 {
             if (ev.block_type) |bt| {
                 try w.print(",\"content_block\":{{\"type\":\"{s}\"", .{blockTypeString(bt)});
                 if (bt == .tool_use) {
-                    if (ev.tool_use_id) |id| try w.print(",\"id\":{f}", .{std.json.fmt(id, .{})});
-                    if (ev.tool_use_name) |nm| try w.print(",\"name\":{f}", .{std.json.fmt(nm, .{})});
+                    if (ev.tool_use_id) |id| try w.print(",\"id\":{f}", .{json_text.fmt(id)});
+                    if (ev.tool_use_name) |nm| try w.print(",\"name\":{f}", .{json_text.fmt(nm)});
                 }
                 try w.writeAll("}");
             }
@@ -201,9 +208,9 @@ pub fn serializeEvent(allocator: std.mem.Allocator, ev: StreamingEvent) ![]u8 {
         .content_block_delta => {
             if (ev.index) |idx| try w.print(",\"index\":{d}", .{idx});
             if (ev.delta_text) |t| {
-                try w.print(",\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}", .{std.json.fmt(t, .{})});
+                try w.print(",\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}", .{json_text.fmt(t)});
             } else if (ev.partial_json) |pj| {
-                try w.print(",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}", .{std.json.fmt(pj, .{})});
+                try w.print(",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}", .{json_text.fmt(pj)});
             }
         },
         .content_block_stop => {
@@ -211,19 +218,19 @@ pub fn serializeEvent(allocator: std.mem.Allocator, ev: StreamingEvent) ![]u8 {
         },
         .message_delta => {
             if (ev.stop_reason) |sr| {
-                try w.print(",\"delta\":{{\"stop_reason\":{f}}}", .{std.json.fmt(sr, .{})});
+                try w.print(",\"delta\":{{\"stop_reason\":{f}}}", .{json_text.fmt(sr)});
             }
         },
         .error_event => {
             try w.writeAll(",\"error\":{");
             var comma = false;
             if (ev.error_type) |et| {
-                try w.print("\"type\":{f}", .{std.json.fmt(et, .{})});
+                try w.print("\"type\":{f}", .{json_text.fmt(et)});
                 comma = true;
             }
             if (ev.error_message) |em| {
                 if (comma) try w.writeByte(',');
-                try w.print("\"message\":{f}", .{std.json.fmt(em, .{})});
+                try w.print("\"message\":{f}", .{json_text.fmt(em)});
             }
             try w.writeAll("}");
         },

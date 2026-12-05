@@ -1,0 +1,36 @@
+{
+  "id": "no-color-dumb-terminal-emits-no-styling",
+  "title": "NO_COLOR with TERM=dumb still works, and paints no colour",
+  "doc_url": "https://code.claude.com/docs/en/settings",
+  "notes": "No readiness barrier here, deliberately: on a dumb terminal a CLI may well stay in the line discipline's canonical mode, and the barrier's probe would then be echoed by the KERNEL rather than by the CLI, which would make it a false positive. So the scenario simply types a line and waits for the answer. The assertion is on the raw byte stream, which is the only place styling is visible once it has been rendered. `no_color_escapes` counts only the SGR parameters that select a colour: cursor movement is not colour, and neither are bold, dim, underline or reverse video, which the reference does still use for a selection marker on a dumb terminal. The documented contract of NO_COLOR is about colour.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "cli": {"env": {"NO_COLOR": "1", "TERM": "dumb"}},
+  "term": {"cols": 100, "rows": 30, "type": "dumb"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-PLAIN-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 60},
+    {"op": "type", "text": "Answer with the marker."},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-PLAIN-REPLY", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-PLAIN-REPLY",
+     "because": "a dumb terminal still has to be usable"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "no_color_escapes", "max": 0,
+     "because": "NO_COLOR means no styling on the wire at all"}
+  ]
+}

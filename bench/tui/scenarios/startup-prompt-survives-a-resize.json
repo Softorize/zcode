@@ -1,0 +1,30 @@
+{
+  "id": "startup-prompt-survives-a-resize",
+  "title": "Startup reaches an input prompt, and the prompt still works after a resize",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The readiness barrier is behavioural: it types a token the harness planted and checks the terminal echoes it, so nothing here depends on either CLI's prompt glyph or placeholder text. The resize is a real TIOCSWINSZ plus SIGWINCH; a CLI that crashes, wedges or stops reading the keyboard after a repaint fails the second barrier. Nothing has been submitted, so the session must also have asked the model for nothing at all.",
+
+  "timeout_sec": 150,
+  "term": {"cols": 100, "rows": 30},
+
+  "setup": {"git_init": true},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "resize", "cols": 64, "rows": 20},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45},
+    {"op": "resize", "cols": 110, "rows": 34},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "process_running", "because": "a resize must not end the session"},
+    {"type": "request_count", "kind": "main", "equals": 0,
+     "because": "nothing was submitted, so nothing may be asked of the model"},
+    {"type": "no_unknown_escapes", "max": 0}
+  ]
+}

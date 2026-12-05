@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_schemas = @import("tool_schemas.zig");
 const arg_parse = @import("arg_parse.zig");
@@ -6,6 +7,7 @@ const shell_tool = @import("shell.zig");
 const bash_security = @import("bash_security.zig");
 
 pub const ToolExecutionRequest = tool_dispatch.ToolExecutionRequest;
+pub const ToolVisibilityFilter = tool_dispatch.ToolVisibilityFilter;
 
 /// Pure dispatch entry point. The single tool gate
 /// (`agent_tools.executeToolCall`) calls this after every gate passes.
@@ -15,6 +17,21 @@ pub const DispatchOutcome = tool_dispatch.DispatchOutcome;
 
 pub const builtinSchemas = tool_schemas.builtinSchemas;
 pub const collectSchemas = tool_schemas.collectSchemas;
+pub const collectSchemasWithOptions = tool_schemas.collectSchemasWithOptions;
+pub const McpAdvertiseOptions = tool_schemas.McpAdvertiseOptions;
+pub const SessionShape = tool_schemas.SessionShape;
+pub const SearchToolSet = tool_schemas.SearchToolSet;
+pub const DisclosedToolSet = tool_schemas.DisclosedToolSet;
+pub const isSearchToolName = tool_schemas.isSearchToolName;
+pub const toolNameListNamesTool = tool_schemas.toolNameListNamesTool;
+pub const TASK_TRACKING_TOOL_NAMES = tool_schemas.TASK_TRACKING_TOOL_NAMES;
+pub const LEGACY_TASK_TRACKING_TOOL_NAME = tool_schemas.LEGACY_TASK_TRACKING_TOOL_NAME;
+pub const isAnyTaskTrackingToolName = tool_schemas.isAnyTaskTrackingToolName;
+pub const search_tools_out_of_default_set = tool_schemas.search_tools_out_of_default_set;
+pub const ToolSet = tool_schemas.ToolSet;
+pub const collectToolSet = tool_schemas.collectToolSet;
+pub const collectDeferredMcpToolNames = tool_schemas.collectDeferredMcpToolNames;
+pub const freeToolNames = tool_schemas.freeToolNames;
 pub const freeSchemas = tool_schemas.freeSchemas;
 pub const hasStructuredOutput = tool_schemas.hasStructuredOutput;
 pub const withEagerStructuredOutput = tool_schemas.withEagerStructuredOutput;
@@ -128,10 +145,41 @@ fn isExplorationShellCommand(command: []const u8) bool {
     return false;
 }
 
+/// Does this exploration call NAME a path that exists?
+///
+/// The same line `isExplorationShellCommand` already draws, applied to the
+/// tool calls: `Grep(path=docs)` on a `docs` directory that is there is not
+/// discovery of an empty workspace, it is a definite question with a real
+/// answer, and the guard's own rationale -- "they cannot return useful
+/// results" -- does not hold for it. `workspaceIsEffectivelyEmpty` counts a
+/// `docs/` tree as scratch, so a workspace whose only content is the
+/// directory the model was asked to search reads as empty and the search was
+/// refused with a message telling the model to write a source file instead.
+///
+/// A call with no path argument is still discovery (`Grep(pattern=x)` searches
+/// the whole workspace), and a path that does not exist is still a search for
+/// something that is not there, so both keep the block.
+fn namesAnExistingPath(req: ToolExecutionRequest) bool {
+    const raw = arg_parse.primaryPathArg(req.args) orelse return false;
+    const path = std.mem.trim(u8, raw, " \t\"'");
+    if (path.len == 0) return false;
+    if (std.fs.path.isAbsolute(path)) {
+        std.Io.Dir.accessAbsolute(rt.io, path, .{}) catch return false;
+        return true;
+    }
+    var dir = (if (std.fs.path.isAbsolute(req.cwd))
+        std.Io.Dir.openDirAbsolute(rt.io, req.cwd, .{})
+    else
+        std.Io.Dir.cwd().openDir(rt.io, req.cwd, .{})) catch return false;
+    defer dir.close(rt.io);
+    dir.access(rt.io, path, .{}) catch return false;
+    return true;
+}
+
 fn shouldBlockOnEmptyWorkspace(req: ToolExecutionRequest) bool {
     const prompt_helpers = @import("../core/prompt_helpers.zig");
     if (!prompt_helpers.workspaceIsEffectivelyEmpty(req.cwd)) return false;
-    if (isExplorationToolName(req.name)) return true;
+    if (isExplorationToolName(req.name)) return !namesAnExistingPath(req);
     if (isShellToolName(req.name)) {
         const command = arg_parse.getArg(req.args, "command") orelse req.args;
         return isExplorationShellCommand(command);
@@ -207,6 +255,60 @@ test "isExplorationShellCommand lets a command that names its target through" {
     try testing.expect(!isExplorationShellCommand("wc -l data.csv"));
     try testing.expect(!isExplorationShellCommand("stat build.zig"));
     try testing.expect(!isExplorationShellCommand("file archive.zip"));
+}
+
+test "bench-r20: an exploration call that names an existing path is not blocked" {
+    // `workspaceIsEffectivelyEmpty` counts `docs/` as scratch, so a workspace
+    // whose only content is the directory the model was asked to search reads
+    // as empty -- and the guard refused the search with a message telling the
+    // model to write a source file instead. A call that NAMES a path that is
+    // there answers a definite question, which is the line
+    // `isExplorationShellCommand` already draws for shell commands.
+    const test_helpers = @import("../core/test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "docs");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "docs/hit.txt", .data = "NEEDLE\n" });
+
+    const prompt_helpers = @import("../core/prompt_helpers.zig");
+    try testing.expect(prompt_helpers.workspaceIsEffectivelyEmpty(cwd));
+
+    // Named, and there: the search runs.
+    try testing.expect(!shouldBlockOnEmptyWorkspace(.{
+        .name = "Grep",
+        .args = "pattern=NEEDLE;path=docs",
+        .cwd = cwd,
+    }));
+    const abs = try std.fs.path.join(testing.allocator, &.{ cwd, "docs" });
+    defer testing.allocator.free(abs);
+    const abs_args = try std.fmt.allocPrint(testing.allocator, "pattern=NEEDLE;path={s}", .{abs});
+    defer testing.allocator.free(abs_args);
+    try testing.expect(!shouldBlockOnEmptyWorkspace(.{
+        .name = "Grep",
+        .args = abs_args,
+        .cwd = cwd,
+    }));
+
+    // No path at all is still whole-workspace discovery, and a path that is
+    // not there is still a search for something absent.
+    try testing.expect(shouldBlockOnEmptyWorkspace(.{
+        .name = "Grep",
+        .args = "pattern=NEEDLE",
+        .cwd = cwd,
+    }));
+    try testing.expect(shouldBlockOnEmptyWorkspace(.{
+        .name = "Grep",
+        .args = "pattern=NEEDLE;path=src",
+        .cwd = cwd,
+    }));
+    try testing.expect(shouldBlockOnEmptyWorkspace(.{
+        .name = "ListDir",
+        .args = "",
+        .cwd = cwd,
+    }));
 }
 
 test "renderEmptyWorkspaceBlock surfaces the tool name and three next steps" {

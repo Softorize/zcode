@@ -194,12 +194,33 @@ pub fn mergeHookInstructions(
 ///
 /// `custom_instructions` is forwarded to `buildCompactionPrompt`; pass `""`
 /// for the no-instruction form.
+///
+/// `tool_schemas` is the tool set the SESSION advertises, and the request
+/// carries it with `tool_choice: "none"`.
+///
+/// bench-r18: this used to send no `tools` array at all, with a line of prose
+/// in the prompt ("Respond with TEXT ONLY. Do NOT call any tools.") standing
+/// in for the wire field that says so. Two things were wrong with that. The
+/// prose is a request the model may decline, while `tool_choice: none` is a
+/// constraint the endpoint enforces -- and a summarisation call with no tools
+/// is not a conversation turn to anything that classifies requests by their
+/// shape: a gateway's router, a metering layer, an eval harness. Compaction IS
+/// a turn of the conversation it is summarising ("/compact [instructions] --
+/// Free up context by summarizing the conversation so far",
+/// code.claude.com/docs/en/commands), so it has to look like one.
+///
+/// The prose line stays as well, because `tool_choice` is documented as a
+/// field "unsupported providers silently ignore" (`types.ModelRequest`) and
+/// zcode routes to several; and the field is set only when there is a tool
+/// set to constrain, since `tool_choice` without `tools` is a body some
+/// endpoints reject.
 pub fn llmCompact(
     allocator: std.mem.Allocator,
     adapter: *types.ProviderAdapter,
     history: []const types.HistoryTurn,
     model: []const u8,
     custom_instructions: []const u8,
+    tool_schemas: []const types.ToolSchema,
 ) ?[]u8 {
     const prompt = buildCompactionPrompt(allocator, history, custom_instructions) catch return null;
     defer allocator.free(prompt);
@@ -210,17 +231,33 @@ pub fn llmCompact(
         .prompt = prompt,
         .max_output_tokens = 4096,
         .temperature = 0.0,
+        .tool_schemas = tool_schemas,
+        .tool_choice = if (tool_schemas.len > 0) "none" else null,
     };
 
     const response = adapter.send(allocator, request) catch return null;
-    defer allocator.free(response.raw);
+    // Every allocation a `ModelResponse` carries is the CALLER's, which this
+    // function used to get wrong: the old comment here claimed `text` pointed
+    // into `raw`, so only `raw` was released and the extracted summary text,
+    // the reasoning pair and any native tool-call JSON were leaked on every
+    // compaction. `send` allocates all of them separately (see
+    // `providers/common.extractFirstTextOrDupeRaw`), which is why the agent
+    // loop's own call sites free `text` and call `freeReasoning` too. In a
+    // debug build the leak surfaced as a `SafeAllocator: leaked` block on
+    // stderr -- a few bytes, but on the stderr a `-p` pipeline reads.
+    defer {
+        allocator.free(response.raw);
+        if (response.text.len > 0) allocator.free(response.text);
+        if (response.tool_calls_json.len > 0) allocator.free(response.tool_calls_json);
+        response.freeReasoning(allocator);
+    }
 
     if (response.text.len == 0) {
         return null;
     }
 
-    // The response.text is owned by the response (points into raw).
-    // Dupe it so it outlives the response.
+    // Duped rather than handed over, because the `defer` above owns the
+    // response's own storage as a unit.
     return allocator.dupe(u8, response.text) catch null;
 }
 
@@ -619,11 +656,50 @@ pub fn maybeCompact(
     const handoff_summary = try allocator.dupe(u8, conversation_summary);
     errdefer allocator.free(handoff_summary);
 
-    const facts_owned = try cloneSlice(allocator, facts.items);
+    // bench-r18: the compacted snapshot carries the SUMMARY, not a second
+    // copy of the conversation the summary just replaced.
+    //
+    // `extractSignals` lifts WHOLE TURNS out of the history by keyword --
+    // every entry of `facts`, `decisions` and `open_tasks` is a verbatim user
+    // or assistant turn, not a distilled signal -- and `core/context.zig`
+    // renders all three into the `session-memory` block of every later
+    // request. So a prompt the user had explicitly compacted away came
+    // straight back on the wire, in the structured half of the request, for
+    // the rest of the session: nothing was freed, which is the one thing
+    // compaction is for. "/compact ... replaces the conversation with a
+    // structured summary", and the documented list of what survives a
+    // compaction is re-injected-from-disk material plus that summary --
+    // conversation content is "summarized with the rest of the conversation"
+    // (code.claude.com/docs/en/context-window#what-survives-compaction), not
+    // kept verbatim beside it.
+    //
+    // Nothing is lost that the summary does not carry: the rule-based
+    // `summary_buf` above renders all three by name, and a model-written
+    // summary is asked for the same material by `buildCompactionPrompt`'s
+    // numbered sections. Either way `conversation_summary` /
+    // `handoff_summary` is the carrier, and the next request pays for it once.
+    //
+    // Two buckets do survive, because neither is conversation prose:
+    // `file_focus` is file PATHS, which is what drives the documented
+    // post-compaction re-read of the files the session touched; and
+    // `pinned_facts` is the short, capped, "always active" channel built from
+    // the user's own emphasis, which `promoteToMemory` writes through to
+    // persistent memory.
+    //
+    // `open_tasks` is emptied here for a DIFFERENT reason, and emptying it is
+    // not the whole story: the field is not an extract at all, it is the
+    // TodoWrite store (`core/todos.zig`), and this function cannot fill it
+    // because it is handed a history, never the live snapshot. It is the
+    // INSTALLING caller that has to carry it across -- see
+    // `carryStructuredStores` below, which every install site goes through.
+    // The `unresolved_tasks:` section of the summary above still reports what
+    // `extractSignals` found in the conversation, which is prose and belongs
+    // in the summary.
+    const facts_owned = try allocator.alloc([]const u8, 0);
     errdefer freeStringSlice(allocator, facts_owned);
-    const decisions_owned = try cloneSlice(allocator, decisions.items);
+    const decisions_owned = try allocator.alloc([]const u8, 0);
     errdefer freeStringSlice(allocator, decisions_owned);
-    const open_tasks_owned = try cloneSlice(allocator, open_tasks.items);
+    const open_tasks_owned = try allocator.alloc([]const u8, 0);
     errdefer freeStringSlice(allocator, open_tasks_owned);
     const file_focus_owned = try cloneSlice(allocator, file_focus.items);
     errdefer freeStringSlice(allocator, file_focus_owned);
@@ -652,6 +728,44 @@ pub fn maybeCompact(
         .summary_hash = summary_hash,
         .pre_compact_tokens = token_total,
     };
+}
+
+/// The snapshot buckets a compaction result CANNOT speak for, carried across
+/// from the live snapshot it is about to replace.
+///
+/// `maybeCompact` / `withoutCompaction` are handed a history and a budget and
+/// never see the live session state, so every bucket of the snapshot they
+/// return is derived from the conversation -- except these, which are not
+/// conversation at all but structured stores other code owns and writes
+/// through:
+///
+///   * `open_tasks` and `completed_tasks` -- the TodoWrite store.
+///     `core/todos.zig` `write` is its only writer, `snapshot.open_tasks` IS
+///     the list, and `/todos`, the `open_tasks` CONTEXT block and `/snapshot`
+///     all read it straight back out.
+///   * `activated_conditional_skills` -- sticky `paths`-gated skill
+///     activation, which its own declaration in `core/types.zig` says is
+///     "persisted on the snapshot so activation survives compaction and
+///     resume".
+///
+/// A caller that installs a compaction result's snapshot over a live one
+/// without this carry deletes the user's checklist as a side effect of
+/// summarising the conversation -- `/compact`, the in-turn auto compaction and
+/// `zcode session compact` (which writes the emptied buckets to disk) all go
+/// through such an install. Compaction frees CONVERSATION; it is not a reset
+/// of session state.
+///
+/// The returned snapshot BORROWS these three slices from `live`: deep-copy it
+/// (`cloneSnapshot`) or serialise it before `live` is freed.
+pub fn carryStructuredStores(
+    compacted: types.SessionSnapshot,
+    live: *const types.SessionSnapshot,
+) types.SessionSnapshot {
+    var out = compacted;
+    out.open_tasks = live.open_tasks;
+    out.completed_tasks = live.completed_tasks;
+    out.activated_conditional_skills = live.activated_conditional_skills;
+    return out;
 }
 
 fn extractSignals(
@@ -1631,14 +1745,29 @@ const StubAdapter = struct {
     /// can ask the same question the provider's body writer asks.
     seen_model: []const u8 = "",
     seen_overrides: []const types.ModelOverride = &.{},
+    /// bench-r18: and what it put in the two fields that decide whether the
+    /// request is a conversation turn -- `tools` and `tool_choice`.
+    seen_tool_schemas: []const types.ToolSchema = &.{},
+    seen_tool_choice: ?[]const u8 = null,
 
+    /// `raw` and `text` are two SEPARATE allocations, as in every real
+    /// adapter: `send` runs the body through
+    /// `providers/common.extractFirstTextOrDupeRaw`, which allocates the
+    /// extracted text of its own. The stub used to alias them to one buffer,
+    /// which is why it never noticed that `llmCompact` released only `raw` --
+    /// `testing.allocator` saw every byte handed out come back. With them
+    /// split, this stub is the leak's regression test.
     fn vtableSend(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror!types.ModelResponse {
         const self: *StubAdapter = @ptrCast(@alignCast(ctx));
         self.seen_model = request.model;
         self.seen_overrides = request.model_overrides;
+        self.seen_tool_schemas = request.tool_schemas;
+        self.seen_tool_choice = request.tool_choice;
+        const raw = try allocator.dupe(u8, self.scripted);
+        errdefer allocator.free(raw);
         const text = try allocator.dupe(u8, self.scripted);
         return .{
-            .raw = text,
+            .raw = raw,
             .text = text,
             .usage_input_tokens = 0,
             .usage_output_tokens = 0,
@@ -1654,6 +1783,7 @@ const StubAdapter = struct {
     }
     fn vtableStream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror![]const u8 {
         const resp = try vtableSend(ctx, allocator, request);
+        allocator.free(resp.raw);
         return resp.text;
     }
     fn vtableHealthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!void {
@@ -1677,6 +1807,7 @@ const StubAdapter = struct {
 const AdapterSummarizerCtx = struct {
     adapter: *types.ProviderAdapter,
     model: []const u8,
+    tool_schemas: []const types.ToolSchema = &.{},
 
     fn call(
         ctx: *anyopaque,
@@ -1685,7 +1816,7 @@ const AdapterSummarizerCtx = struct {
         custom_instructions: []const u8,
     ) ?[]u8 {
         const self: *AdapterSummarizerCtx = @ptrCast(@alignCast(ctx));
-        return llmCompact(allocator, self.adapter, history, self.model, custom_instructions);
+        return llmCompact(allocator, self.adapter, history, self.model, custom_instructions, self.tool_schemas);
     }
 };
 
@@ -1713,6 +1844,118 @@ test "maybeCompact round-trips a provider adapter summary through llmCompact" {
     try testing.expect(std.mem.indexOf(u8, result.conversation_summary, "draft") == null);
 }
 
+test "the summarisation request is a conversation turn: tools present, tool_choice none" {
+    const allocator = testing.allocator;
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "keep src/main.zig stable", .timestamp = 0 },
+        .{ .role = .assistant, .content = "noted", .timestamp = 0 },
+    };
+    const tools = [_]types.ToolSchema{
+        .{ .name = "Bash", .description = "run a command", .json_schema = "{}" },
+        .{ .name = "Read", .description = "read a file", .json_schema = "{}", .is_read_only = true },
+    };
+
+    // bench-r18: a compaction IS a turn of the conversation it summarises,
+    // and the request has to look like one -- the `tools` array the session
+    // advertises, with the no-tool-calls instruction expressed as the wire
+    // field that enforces it rather than as prose the model may decline.
+    // Sending no `tools` at all made this request indistinguishable, to
+    // anything that classifies requests by shape, from a background
+    // side-call.
+    var stub = StubAdapter{ .scripted = "<summary>Primary Request: keep main.zig stable</summary>" };
+    var adapter = stub.adapter();
+    const summary = llmCompact(allocator, &adapter, history[0..], "stub-model", "", tools[0..]);
+    defer if (summary) |s| allocator.free(s);
+    try testing.expect(summary != null);
+
+    try testing.expectEqual(@as(usize, 2), stub.seen_tool_schemas.len);
+    try testing.expectEqualStrings("Bash", stub.seen_tool_schemas[0].name);
+    try testing.expectEqualStrings("Read", stub.seen_tool_schemas[1].name);
+    try testing.expect(stub.seen_tool_choice != null);
+    try testing.expectEqualStrings("none", stub.seen_tool_choice.?);
+
+    // With nothing to constrain, the field is omitted: `tool_choice` without
+    // `tools` is a body some endpoints reject.
+    var bare = StubAdapter{ .scripted = "<summary>Primary Request: keep main.zig stable</summary>" };
+    var bare_adapter = bare.adapter();
+    const bare_summary = llmCompact(allocator, &bare_adapter, history[0..], "stub-model", "", &.{});
+    defer if (bare_summary) |s| allocator.free(s);
+    try testing.expect(bare_summary != null);
+    try testing.expectEqual(@as(usize, 0), bare.seen_tool_schemas.len);
+    try testing.expect(bare.seen_tool_choice == null);
+}
+
+test "a compacted snapshot carries the summary, not the turns the summary replaced" {
+    const allocator = testing.allocator;
+    // Every turn here trips one of `extractSignals`' keyword arms: "use"
+    // (facts), "decided" (decisions), "TODO" (open_tasks), and the path in
+    // the first turn (file_focus). Before bench-r18 each one came back VERBATIM in the
+    // compacted snapshot, and `core/context.zig` rendered it into the
+    // `session-memory` block of every later request -- so the conversation
+    // the user had just compacted away was still on the wire, and the
+    // compaction had freed nothing.
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "COMPACTED-AWAY: please use src/main.zig as the entry point", .timestamp = 0 },
+        .{ .role = .assistant, .content = "COMPACTED-AWAY: decided to keep it stable", .timestamp = 0 },
+        .{ .role = .user, .content = "COMPACTED-AWAY: TODO finish the migration", .timestamp = 0 },
+    };
+
+    var budget = types.BudgetPlan.init(100, 10, 10);
+    budget.compaction_thresholds.compact_percent = 0;
+
+    var stub = StubAdapter{ .scripted = "<summary>MODEL-SUMMARY: the migration is in progress</summary>" };
+    var adapter = stub.adapter();
+    var ctx = AdapterSummarizerCtx{ .adapter = &adapter, .model = "stub-model" };
+    const summarizer = Summarizer{ .ctx = &ctx, .call = AdapterSummarizerCtx.call };
+
+    var result = try maybeCompact(allocator, history[0..], budget, summarizer, "");
+    defer result.deinit(allocator);
+
+    try testing.expect(result.did_compact);
+    // The summary is the carrier, and it is the model's.
+    try testing.expect(std.mem.indexOf(u8, result.snapshot.handoff_summary, "MODEL-SUMMARY") != null);
+    // None of the verbatim-turn buckets survive.
+    try testing.expectEqual(@as(usize, 0), result.snapshot.facts.len);
+    try testing.expectEqual(@as(usize, 0), result.snapshot.decisions.len);
+    try testing.expectEqual(@as(usize, 0), result.snapshot.open_tasks.len);
+    // The paths do: they are what the documented post-compaction re-read of
+    // the files the session touched works from, and a path is not prose.
+    try testing.expect(result.snapshot.file_focus.len > 0);
+
+    // `pinned_facts` is the one channel deliberately left as it was: its
+    // needles are the user's own emphasis ("always", "never", "must",
+    // "critical", "important:"), it is capped at 10 short entries, and
+    // `promoteToMemory` writes it through to persistent memory -- the
+    // "always active" lane rather than conversation text. None of the turns
+    // above trip it, which is why this history isolates the three buckets
+    // that did.
+    try testing.expectEqual(@as(usize, 0), result.snapshot.pinned_facts.len);
+
+    // `open_tasks` reads 0 above because this function cannot speak for it,
+    // NOT because a compaction empties it: the field is the TodoWrite store,
+    // and the installing caller carries it across. Asserted here beside the
+    // emptied buckets so the two are never conflated again.
+    const live = types.SessionSnapshot{
+        .facts = &.{"live facts are discarded"},
+        .decisions = &.{},
+        .open_tasks = &.{ "- [-] Wiring the parser", "- [ ] Add the regression test" },
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "live summary is discarded",
+        .completed_tasks = &.{"[done] Read the docs"},
+        .activated_conditional_skills = &.{"zig-review"},
+    };
+    const carried = carryStructuredStores(result.snapshot, &live);
+    try testing.expectEqual(@as(usize, 2), carried.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", carried.open_tasks[0]);
+    try testing.expectEqual(@as(usize, 1), carried.completed_tasks.len);
+    try testing.expectEqual(@as(usize, 1), carried.activated_conditional_skills.len);
+    // Everything else stays the compaction's: the carry is three buckets
+    // wide, not a merge of two snapshots.
+    try testing.expectEqual(@as(usize, 0), carried.facts.len);
+    try testing.expect(std.mem.indexOf(u8, carried.handoff_summary, "MODEL-SUMMARY") != null);
+}
+
 test "an auto-compaction request is billed to the mapped inference profile" {
     const allocator = testing.allocator;
     const model_overrides = @import("model_overrides.zig");
@@ -1738,7 +1981,7 @@ test "an auto-compaction request is billed to the mapped inference profile" {
 
     var stub = StubAdapter{ .scripted = "<summary>Primary Request: keep main.zig stable</summary>" };
     var adapter = stub.adapter();
-    const summary = llmCompact(allocator, &adapter, history[0..], "claude-sonnet-4-5-20250929", "");
+    const summary = llmCompact(allocator, &adapter, history[0..], "claude-sonnet-4-5-20250929", "", &.{});
     defer if (summary) |s| allocator.free(s);
     try testing.expect(summary != null);
 

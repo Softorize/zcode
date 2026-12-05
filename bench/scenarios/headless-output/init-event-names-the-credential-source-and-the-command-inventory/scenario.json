@@ -1,0 +1,37 @@
+{
+  "id": "init-event-names-the-credential-source-and-the-command-inventory",
+  "category": "headless-output",
+  "title": "The stream-json init event reports apiKeySource, claude_code_version and the command/skill inventories",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript#sdksystemmessage",
+  "notes": "SDKSystemMessage documents `apiKeySource: ApiKeySource`, `claude_code_version: string`, `slash_commands: string[]`, `output_style: string`, `skills: string[]` and `uuid` on the init message, and ApiKeySource lists `ANTHROPIC_API_KEY` as the value for a session whose key came from that variable -- which is exactly how the benchmark runs both CLIs. stream-json-init-event-first pins session_id/tools/mcp_servers/model/cwd/permissionMode; these six fields are the rest of the documented init contract and nothing asserted them. They are what a remote or SDK host renders before the first turn: which credential the session is spending, which build it is, and what commands and skills it can offer. Only field names, types and the scenario's own credential source are read, never a listed command or skill name.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Init inventory checked.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "json_path", "path": "$.subtype", "equals": "init", "jsonl_line": 0},
+    {"type": "json_path", "path": "$.apiKeySource", "equals": "ANTHROPIC_API_KEY", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.claude_code_version", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.slash_commands", "is": "array", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.output_style", "is": "string", "jsonl_line": 0},
+    {"type": "json_path_type", "path": "$.skills", "is": "array", "jsonl_line": 0},
+    {"type": "json_path_exists", "path": "$.uuid", "jsonl_line": 0},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

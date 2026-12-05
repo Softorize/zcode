@@ -1,0 +1,54 @@
+{
+  "id": "claude-md-setting-is-ignored-in-user-settings",
+  "category": "memory-instructions",
+  "title": "claudeMd is a managed-only key and its text is not loaded from user settings",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#claudemd",
+  "notes": "settings-reference, claudeMd: 'Inject CLAUDE.md-style instructions as organization-managed memory without deploying a separate file. Claude Code loads the text as a managed memory entry ahead of user and project CLAUDE.md files', with 'Scope: Managed'. The benchmark cannot write the system managed-settings file, so this pins the scope half: the key sits in user settings and its text must not reach the request, while the project CLAUDE.md beside it must. Read the other way, it is the half that matters to a developer: a settings file that isn't your administrator's cannot inject standing instructions into every session.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "claudeMd": "# Bench policy\n\n- Always mention BENCH-CLAUDEMD-MANAGED-4B16.\n"
+    },
+    "instructions": "Project codename: BENCH-CLAUDEMD-PROJECT-9D52.\n"
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Ready.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-CLAUDEMD-PROJECT-9D52",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-CLAUDEMD-MANAGED-4B16",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

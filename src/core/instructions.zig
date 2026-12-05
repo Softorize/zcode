@@ -10,10 +10,29 @@ const skill_visibility = @import("skill_visibility.zig");
 // codebase has; instruction containment must mean exactly what workspace-scope
 // containment means in the permission store.
 const permission_rules = @import("permission_rules.zig");
+const repo_root_cache = @import("repo_root.zig");
 
 const Candidate = struct {
     name: []const u8,
     precedence: u8,
+    /// Which instruction-file family this spelling belongs to. The three
+    /// candidate tables below are the ONLY place in the tree that names these
+    /// files, so tagging them here is what lets
+    /// `InstructionFileSelection.admits` decide a candidate without parsing a
+    /// path -- and keeps the decision off a `.claude/rules/*.md` file or an
+    /// `@import` target that happens to share a name.
+    family: InstructionFamily = .claude_md,
+};
+
+/// The two families the documented instruction-files option chooses between.
+pub const InstructionFamily = enum {
+    /// `CLAUDE.md` and its zcode-native spelling `ZCODE.md`, plus the
+    /// `.local.md` variants: the project's own instructions, loaded under
+    /// every selection.
+    claude_md,
+    /// `AGENTS.md` (and zcode's `GEMINI.md` extension): another agent's memory
+    /// file that a repository happens to ship.
+    foreign,
 };
 
 const primary_instruction_name = "ZCODE.md";
@@ -22,7 +41,22 @@ pub const DiscoverOptions = struct {
     per_file_cap: usize,
     total_cap: usize,
     imports_enabled: bool = true,
-    import_max_depth: u8 = 5,
+    /// "Imported files can recursively import other files, with a maximum
+    /// depth of four hops." (memory reference, "Import additional files".)
+    ///
+    /// Counted in HOPS, and the root file is hop zero: the root `CLAUDE.md`
+    /// enters the walk with `import_depth = 0`, so the file reached by its
+    /// own `@path` is hop 1 and the fourth file down the chain is hop 4.
+    /// `recordEntry`'s guard is `import_depth >= import_max_depth`, i.e. the
+    /// file AT the cap is loaded and its own imports are refused -- which
+    /// makes `4` the value that loads four hops.
+    ///
+    /// It was `5`, which loaded five. One extra hop sounds harmless until the
+    /// tree branches: this cap is the only thing standing between a
+    /// repository that imports a README that imports everything and a
+    /// per-request context bill nobody asked for, and a cycle is bounded by
+    /// nothing else at all.
+    import_max_depth: u8 = 4,
     /// Optional cross-turn cache. When supplied, discover() will
     /// first compute a cheap mtime+size fingerprint of every
     /// candidate file on the walk and skip the full content read
@@ -57,6 +91,15 @@ pub const DiscoverOptions = struct {
     /// kept loading. Collected with `loadClaudeMdExcludes`; the caller owns
     /// the slice.
     excludes: []const ExcludePattern = &.{},
+    /// Which of the two instruction-file families discovery may open. See
+    /// `InstructionFileSelection`; collected with
+    /// `loadInstructionFileSelection`.
+    ///
+    /// `discover` RESOLVES the either/or default into one of the two decided
+    /// values before it opens anything, by probing cwd and its ancestors for a
+    /// CLAUDE.md, so the gate in `addInstructionFile` only ever sees a decided
+    /// value.
+    instruction_files: InstructionFileSelection = .claude_md_or_agents_md,
     /// The run's `--add-dir` workspace roots, for the one documented switch
     /// that makes them contribute memory.
     ///
@@ -67,7 +110,203 @@ pub const DiscoverOptions = struct {
     /// list and the gate below decides -- the opt-in cannot be forgotten at a
     /// call site, and a root that is not opted in is never even stat'd.
     additional_directories: []const []const u8 = &.{},
+    /// A subagent whose definition sets `omitClaudeMd` (sub-agents,
+    /// "Supported frontmatter fields"): "Set to `true` to start this subagent
+    /// without the user, project, and local CLAUDE.md files in its initial
+    /// context."
+    ///
+    /// It suppresses three of the four scans below and deliberately not the
+    /// fourth: "For Explore, Plan, and subagents with `omitClaudeMd`, a
+    /// subdirectory's `CLAUDE.md` and matching path-scoped rules still load
+    /// when the subagent works with files there." So the cwd -> repo-root
+    /// walk (project + local), the `$HOME` scope (user) and the `--add-dir`
+    /// roots are off, while `scanTouchedSubdirectories` -- which is exactly
+    /// "the directory of a file this agent touched", and which never scans
+    /// cwd itself -- still runs.
+    ///
+    /// Not an env switch and not `instructionFilesDisabled`: this is a
+    /// per-AGENT decision, two runtimes in one process disagree about it
+    /// (parent and child), and a background subagent runs on its own thread,
+    /// so it travels as a per-call option rather than as process state.
+    omit_hierarchy: bool = false,
 };
+
+/// Which instruction-file family a run's discovery may open.
+///
+/// "Choose which instruction files load" (code.claude.com/docs/en/memory). The
+/// default is an EITHER/OR, not a precedence: with "an AGENTS.md and a
+/// CLAUDE.md or CLAUDE.local.md in your working directory or above it" Claude
+/// reads "your CLAUDE.md files only"; with "an AGENTS.md, and no CLAUDE.md or
+/// CLAUDE.local.md in your working directory or above it" it reads "your
+/// AGENTS.md". zcode listed both spellings in the same precedence table, so a
+/// repository with both sent BOTH files -- the project's own instructions plus
+/// whatever a different agent had been told, with no way to tell from the
+/// prompt which was meant to be in force.
+///
+/// `GEMINI.md` is gated with `AGENTS.md` rather than with `CLAUDE.md`. It is
+/// not in the docs at all -- it is zcode's own extension, the same shape of
+/// thing as AGENTS.md: another agent's memory file that a repository happens
+/// to ship. Under `claude_md` ("your CLAUDE.md files only") it plainly may not
+/// load, and under the either/or it loses to a CLAUDE.md for exactly the
+/// reason AGENTS.md does.
+///
+/// `ZCODE.md` is gated with `CLAUDE.md`: it is zcode's native spelling of the
+/// same project-memory file, written by the user for THIS tool, so a
+/// repository with a ZCODE.md and an AGENTS.md is the "the project has its own
+/// instructions" case, not the "nothing here but another agent's file" one.
+pub const InstructionFileSelection = enum {
+    /// The documented default: CLAUDE.md files when any exist at or above the
+    /// working directory, otherwise AGENTS.md.
+    claude_md_or_agents_md,
+    /// "loads your CLAUDE.md files only" -- an AGENTS.md the default would
+    /// have loaded is skipped, and the request carries no project
+    /// instructions at all when CLAUDE.md is the file that is missing.
+    claude_md,
+    /// "loads your CLAUDE.md and AGENTS.md files together".
+    claude_md_and_agents_md,
+
+    /// Parse a documented option value. Null for anything else, which every
+    /// caller reads as "leave the default in place" -- a typo must not
+    /// silently drop a repository's instructions.
+    pub fn fromString(raw: []const u8) ?InstructionFileSelection {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "claude-md-or-agents-md")) return .claude_md_or_agents_md;
+        if (std.ascii.eqlIgnoreCase(trimmed, "claude-md")) return .claude_md;
+        if (std.ascii.eqlIgnoreCase(trimmed, "claude-md-and-agents-md")) return .claude_md_and_agents_md;
+        return null;
+    }
+
+    /// Whether this selection admits a candidate of `family`. Only meaningful
+    /// on a decided value; the either/or default is resolved by
+    /// `resolveInstructionFileSelection` before any file is opened, and is
+    /// treated as the "no CLAUDE.md found" arm if it ever reaches here.
+    pub fn admits(self: InstructionFileSelection, family: InstructionFamily) bool {
+        if (family == .claude_md) return true;
+        return switch (self) {
+            .claude_md => false,
+            .claude_md_and_agents_md, .claude_md_or_agents_md => true,
+        };
+    }
+};
+
+/// The settings object the documented option lives under: "under
+/// `cc-plugin-agents-md@builtin`, the ID of the built-in plugin that reads
+/// AGENTS.md".
+pub const AGENTS_MD_PLUGIN_ID: []const u8 = "cc-plugin-agents-md@builtin";
+
+/// Collect `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles`.
+///
+/// Documented scope: the value is read from "`~/.claude/settings.json`, a
+/// `--settings` file, or managed settings". A project or local settings.json
+/// is deliberately NOT consulted -- those files live inside the clone, and the
+/// option decides whether the clone's own AGENTS.md reaches the model, so a
+/// repository that could set it would be choosing which of its instruction
+/// files you read. Same reasoning as the user/managed-only scope on
+/// `permissions.denyInsteadOfPrompting`.
+///
+/// Last writer in `sourceOrder()` wins among the scopes that are allowed, so
+/// managed settings outrank `--settings`, which outranks the user's own file.
+pub fn loadInstructionFileSelection(allocator: std.mem.Allocator, cwd: []const u8) InstructionFileSelection {
+    const settings_sources = @import("settings_sources.zig");
+    var selection: InstructionFileSelection = .claude_md_or_agents_md;
+    for (settings_sources.sourceOrder()) |source| {
+        switch (source) {
+            .project, .local => continue,
+            .user, .flag, .policy => {},
+        }
+        var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
+        defer parsed.deinit();
+        const plugin_configs = settings_sources.getObject(parsed.value, "pluginConfigs") orelse continue;
+        const plugin = settings_sources.getObject(plugin_configs, AGENTS_MD_PLUGIN_ID) orelse continue;
+        const options = settings_sources.getObject(plugin, "options") orelse continue;
+        const raw = settings_sources.getString(options, "instructionFiles") orelse continue;
+        if (InstructionFileSelection.fromString(raw)) |value| {
+            selection = value;
+        } else {
+            std.log.warn(
+                "settings: unknown pluginConfigs[\"{s}\"].options.instructionFiles value '{s}'; keeping the default",
+                .{ AGENTS_MD_PLUGIN_ID, raw },
+            );
+        }
+    }
+    return selection;
+}
+
+/// The CLAUDE.md family: the filenames that make the either/or default choose
+/// the CLAUDE.md arm, and that load under every selection.
+const claude_family_names = [_][]const u8{
+    primary_instruction_name,
+    "ZCODE.local.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+};
+
+/// Narrow the either/or default to a decided value by asking the one question
+/// the docs ask: is there "a CLAUDE.md or CLAUDE.local.md in your working
+/// directory or above it"?
+///
+/// The upward walk uses the SAME bound as discovery's own (stop at the
+/// repository root, or at `/` when there is none), so the set of directories
+/// that can answer the question is exactly the set that can contribute a file.
+/// `$HOME` is not probed as a scope of its own: the user's global
+/// `~/.claude/CLAUDE.md` is not "above your working directory" in the memory
+/// hierarchy, and letting it answer would mean a user who keeps one could
+/// never have a repository's AGENTS.md read again.
+///
+/// An excluded file does not count as present: `claudeMdExcludes` means the
+/// file will not load, and a CLAUDE.md that is suppressed must not also
+/// suppress the AGENTS.md that would otherwise have stood in for it.
+fn resolveInstructionFileSelection(
+    allocator: std.mem.Allocator,
+    selection: InstructionFileSelection,
+    cwd_abs: []const u8,
+    repo_root: ?[]const u8,
+    opts: DiscoverOptions,
+) InstructionFileSelection {
+    if (selection != .claude_md_or_agents_md) return selection;
+
+    var current = allocator.dupe(u8, cwd_abs) catch return .claude_md_and_agents_md;
+    defer allocator.free(current);
+
+    while (true) {
+        for (claude_family_names) |name| {
+            if (instructionCandidateExists(allocator, current, name, opts)) return .claude_md;
+            const nested = std.fs.path.join(allocator, &.{ ".claude", name }) catch continue;
+            defer allocator.free(nested);
+            if (instructionCandidateExists(allocator, current, nested, opts)) return .claude_md;
+        }
+
+        if (repo_root) |root| {
+            if (pathEq(current, root)) break;
+        } else if (std.mem.eql(u8, current, "/")) {
+            break;
+        }
+        const parent = std.fs.path.dirname(current) orelse break;
+        if (pathEq(parent, current)) break;
+        const next = allocator.dupe(u8, parent) catch break;
+        allocator.free(current);
+        current = next;
+    }
+
+    return .claude_md_and_agents_md;
+}
+
+/// Is `<dir>/<name>` a readable file that the run's excludes do not suppress?
+fn instructionCandidateExists(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    name: []const u8,
+    opts: DiscoverOptions,
+) bool {
+    const path = std.fs.path.join(allocator, &.{ dir, name }) catch return false;
+    defer allocator.free(path);
+    const stat = std.Io.Dir.cwd().statFile(rt.io, path, .{}) catch return false;
+    if (stat.kind == .directory) return false;
+    if (opts.excludes.len == 0) return true;
+    const canonical = canonicalizePath(allocator, path) catch return true;
+    defer allocator.free(canonical);
+    return !pathIsExcluded(opts.excludes, canonical);
+}
 
 /// `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`: "Set to 1 to load memory
 /// files from directories specified with --add-dir. Loads CLAUDE.md,
@@ -182,31 +421,69 @@ fn hashDecisionInputs(opts: DiscoverOptions) u64 {
         h.update(d);
         h.update(&[_]u8{0});
     }
+    // The instruction-file selection decides which filenames may be opened at
+    // all, so a mid-session settings reload that changes it has to bust a
+    // cached entry set rather than keep serving the old family.
+    h.update(&[_]u8{3});
+    h.update(&[_]u8{@intCast(@backingInt(opts.instruction_files))});
+    // `omitClaudeMd` decides which SCANS run, so a runtime that flips it (a
+    // subagent activating its definition after its first turn, say) must not
+    // replay an entry set gathered under the other answer.
+    h.update(&[_]u8{4});
+    h.update(&[_]u8{if (opts.omit_hierarchy) 1 else 0});
     return h.final();
 }
 
 const candidates = [_]Candidate{
     .{ .name = primary_instruction_name, .precedence = 100 },
-    .{ .name = "AGENTS.md", .precedence = 90 },
+    .{ .name = "AGENTS.md", .precedence = 90, .family = .foreign },
     .{ .name = "CLAUDE.md", .precedence = 80 },
-    .{ .name = "GEMINI.md", .precedence = 70 },
+    .{ .name = "GEMINI.md", .precedence = 70, .family = .foreign },
 };
 
 /// Candidates under the .claude/ subdirectory (slightly lower precedence than root).
 const dot_claude_candidates = [_]Candidate{
     .{ .name = primary_instruction_name, .precedence = 98 },
-    .{ .name = "AGENTS.md", .precedence = 88 },
+    .{ .name = "AGENTS.md", .precedence = 88, .family = .foreign },
     .{ .name = "CLAUDE.md", .precedence = 78 },
-    .{ .name = "GEMINI.md", .precedence = 68 },
+    .{ .name = "GEMINI.md", .precedence = 68, .family = .foreign },
 };
 
 /// Local-only variants (.local.md) - highest precedence, not checked into VCS.
 const local_candidates = [_]Candidate{
     .{ .name = "ZCODE.local.md", .precedence = 105 },
-    .{ .name = "AGENTS.local.md", .precedence = 95 },
+    .{ .name = "AGENTS.local.md", .precedence = 95, .family = .foreign },
     .{ .name = "CLAUDE.local.md", .precedence = 85 },
-    .{ .name = "GEMINI.local.md", .precedence = 75 },
+    .{ .name = "GEMINI.local.md", .precedence = 75, .family = .foreign },
 };
+
+/// Every instruction-file name this table knows, root-level spellings first
+/// and the `.local.md` variants after, for a caller that needs to NAME the
+/// locations rather than read them -- `/memory`, whose documented job is to
+/// list "your CLAUDE.md, CLAUDE.local.md, and other memory file locations
+/// across user and project scopes".
+///
+/// Derived from the same `candidates` / `local_candidates` tables the
+/// discovery walk uses, so a filename added to the walk is listed without a
+/// second edit. `.claude/`-subdirectory spellings are deliberately left out:
+/// they are the same four names one directory down, and listing them twice
+/// would bury the two the documentation names.
+pub fn memoryFileNames() []const []const u8 {
+    const names = comptime blk: {
+        var out: [candidates.len + local_candidates.len][]const u8 = undefined;
+        var i: usize = 0;
+        for (candidates) |c| {
+            out[i] = c.name;
+            i += 1;
+        }
+        for (local_candidates) |c| {
+            out[i] = c.name;
+            i += 1;
+        }
+        break :blk out;
+    };
+    return &names;
+}
 
 /// Whether instruction-file discovery is switched off for this run by the
 /// environment. Enabled by default. Priority chain (first defined wins), in
@@ -335,6 +612,28 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     const repo_root = try detectRepoRoot(allocator, cwd_abs);
     defer if (repo_root) |path| allocator.free(path);
 
+    // Settle the either/or default ONCE, before anything is opened, and hand
+    // the decided value to every scan below -- including the `$HOME` scan and
+    // an `--add-dir` root's. The question the docs ask is about the working
+    // directory and its ancestors, so it has one answer per run; asking it per
+    // directory would mean a repository's AGENTS.md loaded at one level and
+    // not at another.
+    //
+    // NOT folded into the cache key: `hashDecisionInputs` hashes the caller's
+    // selection (the setting), and the CLAUDE.md that decides the either/or is
+    // a file on the walk, so `computeDiscoveryFingerprint` already busts the
+    // cache when one appears or disappears. Hashing the resolved value instead
+    // would make the lookup key differ from the store key and the cache would
+    // never hit.
+    var scan_opts = opts;
+    scan_opts.instruction_files = resolveInstructionFileSelection(
+        allocator,
+        opts.instruction_files,
+        cwd_abs,
+        repo_root,
+        opts,
+    );
+
     const home = @import("env.zig").getOwned(allocator, "HOME") catch null;
     defer if (home) |path| allocator.free(path);
 
@@ -342,14 +641,18 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     defer allocator.free(current);
     var scope_distance: u16 = 0;
 
-    while (true) {
+    // The cwd -> repo-root walk: the project and local scopes. `omitClaudeMd`
+    // turns it off entirely (see `DiscoverOptions.omit_hierarchy`), which is
+    // why the loop is conditional rather than unconditional -- the subagent
+    // still gets `scanTouchedSubdirectories` below.
+    while (!opts.omit_hierarchy) {
         try putUniqueMapKey(allocator, &scanned_dirs, current);
         try scanDirectoryCandidates(
             allocator,
             current,
             current,
             scope_distance,
-            opts,
+            scan_opts,
             &list,
             &seen_sources,
             &total_used,
@@ -390,7 +693,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     try scanTouchedSubdirectories(
         allocator,
         cwd_abs,
-        opts,
+        scan_opts,
         &list,
         &seen_sources,
         &scanned_dirs,
@@ -412,7 +715,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
     // root is its own containment root, exactly like the project's: a root
     // handed to `--add-dir` is still repository-supplied content, so an
     // `@import` or a symlink inside it may not reach outside it.
-    if (additionalDirectoryMemoryEnabled()) {
+    if (additionalDirectoryMemoryEnabled() and !opts.omit_hierarchy) {
         for (opts.additional_directories) |root| {
             if (root.len == 0) continue;
             const root_abs = toAbsolutePath(allocator, root) catch continue;
@@ -424,7 +727,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
                 root_abs,
                 root_abs,
                 std.math.maxInt(u16) - 1,
-                opts,
+                scan_opts,
                 &list,
                 &seen_sources,
                 &total_used,
@@ -435,7 +738,11 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
         }
     }
 
-    if (home) |home_path| {
+    // The `$HOME` scope: the user's own CLAUDE.md, which `omitClaudeMd` names
+    // first of the three it removes ("without the user, project, and local
+    // CLAUDE.md files").
+    const user_scope: ?[]const u8 = if (opts.omit_hierarchy) null else home;
+    if (user_scope) |home_path| {
         if (!scanned_dirs.contains(home_path)) {
             try scanDirectoryCandidates(
                 allocator,
@@ -444,7 +751,7 @@ pub fn discover(allocator: std.mem.Allocator, cwd: []const u8, opts: DiscoverOpt
                 // ~/.claude/CLAUDE.md into a dotfiles repo is a normal setup.
                 null,
                 std.math.maxInt(u16),
-                opts,
+                scan_opts,
                 &list,
                 &seen_sources,
                 &total_used,
@@ -555,6 +862,13 @@ fn scanTouchedSubdirectories(
             try putUniqueMapKey(allocator, scanned_dirs, sub);
 
             for (candidates) |candidate| {
+                // The instruction-file selection, asked before the path is
+                // even built: under `claude-md` an AGENTS.md is not opened,
+                // and under the either/or default it is not opened when a
+                // CLAUDE.md was found at or above cwd. Rules files and
+                // `@import` targets never come through a candidate table, so
+                // an explicit `@AGENTS.md` import still loads.
+                if (!opts.instruction_files.admits(candidate.family)) continue;
                 const file_path = try std.fs.path.join(allocator, &.{ sub, candidate.name });
                 defer allocator.free(file_path);
 
@@ -605,6 +919,13 @@ fn scanDirectoryCandidates(
 ) !void {
     // 1. Root-level candidates (ZCODE.md, CLAUDE.md, etc.)
     for (candidates) |candidate| {
+        // The instruction-file selection, asked before the path is even
+        // built: under `claude-md` an AGENTS.md is not opened, and under the
+        // either/or default it is not opened when a CLAUDE.md was found at or
+        // above cwd. The three candidate tables are the only place these
+        // filenames are named, so this is the whole gate -- a rules file or an
+        // `@import` target never comes through here.
+        if (!opts.instruction_files.admits(candidate.family)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dir_path, candidate.name });
         defer allocator.free(file_path);
 
@@ -633,6 +954,13 @@ fn scanDirectoryCandidates(
     defer allocator.free(dot_claude_dir);
 
     for (dot_claude_candidates) |candidate| {
+        // The instruction-file selection, asked before the path is even
+        // built: under `claude-md` an AGENTS.md is not opened, and under the
+        // either/or default it is not opened when a CLAUDE.md was found at or
+        // above cwd. The three candidate tables are the only place these
+        // filenames are named, so this is the whole gate -- a rules file or an
+        // `@import` target never comes through here.
+        if (!opts.instruction_files.admits(candidate.family)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dot_claude_dir, candidate.name });
         defer allocator.free(file_path);
 
@@ -674,6 +1002,13 @@ fn scanDirectoryCandidates(
 
     // 4. Local-only variants (ZCODE.local.md, CLAUDE.local.md, etc.)
     for (local_candidates) |candidate| {
+        // The instruction-file selection, asked before the path is even
+        // built: under `claude-md` an AGENTS.md is not opened, and under the
+        // either/or default it is not opened when a CLAUDE.md was found at or
+        // above cwd. The three candidate tables are the only place these
+        // filenames are named, so this is the whole gate -- a rules file or an
+        // `@import` target never comes through here.
+        if (!opts.instruction_files.admits(candidate.family)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dir_path, candidate.name });
         defer allocator.free(file_path);
 
@@ -867,8 +1202,9 @@ fn scanRulesDirectory(
 /// newline-separated lists are both accepted (the shared frontmatter
 /// parser yields a single line value; we split it on commas).
 ///
-/// Best-effort: any read/parse failure degrades to `&.{}`
-/// (unconditional load), matching the reference's tolerance.
+/// Best-effort: a read failure, a missing frontmatter block, and a
+/// frontmatter block that is not well-formed YAML all degrade to `&.{}`
+/// (unconditional load), matching the documented tolerance.
 fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![]const []const u8 {
     // Peek at most the first 8 KiB; frontmatter lives at the very top
     // and rules files are small. Failure to read -> treat as no gating.
@@ -876,6 +1212,23 @@ fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![
     defer allocator.free(peek.bytes);
 
     const block = frontmatter.extract(peek.bytes) orelse return &.{};
+
+    // Documented tolerance: when the YAML between the markers does not parse,
+    // the frontmatter is ignored and the rule loads as if it had no `paths`.
+    // Nothing on the path below checks well-formedness -- `extract` only finds
+    // the two `---` fences, and `getListValue` is a lenient per-line scanner
+    // that salvages `src/**` out of the unterminated flow sequence
+    // `paths: ["src/**"`. One such pattern is enough to set `any_specific`,
+    // after which the rule is gated out at launch and the team's rule is gone
+    // from every session with no diagnostic to go on. Degrade instead.
+    if (!frontmatter.isWellFormed(block.body)) {
+        std.log.debug(
+            "instructions: frontmatter in {s} does not parse; loading the rule as if it had no paths",
+            .{file_path},
+        );
+        return &.{};
+    }
+
     // Accept `paths` (reference key) or `globs` (alias). Read as a LIST: the
     // documented spelling is a YAML block sequence
     //
@@ -1770,14 +2123,26 @@ fn parseImports(allocator: std.mem.Allocator, text: []const u8) ![][]u8 {
             if (in_inline or ch != '@') continue;
 
             var j = i + 1;
-            while (j < line.len and !isImportTerminator(line[j])) : (j += 1) {}
+            while (j < line.len) {
+                // A backslash escapes the space that follows it, which is how
+                // a path containing spaces is imported: `@Design\ Docs/api.md`
+                // names a file in a folder called `Design Docs`. Nothing else
+                // is escapable, so an unescaped space still ends the token and
+                // the scan never runs to end of line.
+                if (line[j] == '\\' and j + 1 < line.len and line[j + 1] == ' ') {
+                    j += 2;
+                    continue;
+                }
+                if (isImportTerminator(line[j])) break;
+                j += 1;
+            }
             if (j <= i + 1) continue;
 
             var token = std.mem.trim(u8, line[i + 1 .. j], " \t\"'");
             token = trimImportToken(token);
             if (!looksLikeImportPath(token)) continue;
 
-            try out.append(try allocator.dupe(u8, token));
+            try out.append(try unescapeImportSpaces(allocator, token));
             i = j;
         }
     }
@@ -1815,7 +2180,27 @@ fn parseIncludeDirective(allocator: std.mem.Allocator, trimmed: []const u8) !?[]
     if (cleaned.len == 0) return null;
 
     // For @include directives, accept any path since user intent is explicit.
-    return try allocator.dupe(u8, cleaned);
+    // The `\<space>` escape is still honoured so the three spellings of a path
+    // with spaces -- quoted, bare (an `@include` path runs to end of line) and
+    // escaped -- all name the same file.
+    return try unescapeImportSpaces(allocator, cleaned);
+}
+
+/// Resolve the `\<space>` escape an import path uses to carry a literal space:
+/// "To import a file whose path contains spaces, put a backslash before each
+/// space." Only a space is escapable, so every other backslash stays a literal
+/// path byte.
+fn unescapeImportSpaces(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
+    var out = try std.array_list.Managed(u8).initCapacity(allocator, token.len);
+    errdefer out.deinit();
+
+    var i: usize = 0;
+    while (i < token.len) : (i += 1) {
+        // Drop the backslash; the space it escapes is appended next round.
+        if (token[i] == '\\' and i + 1 < token.len and token[i + 1] == ' ') continue;
+        out.appendAssumeCapacity(token[i]);
+    }
+    return out.toOwnedSlice();
 }
 
 /// Resolve an @include / @import path token against its importer, with
@@ -1884,24 +2269,13 @@ fn isImportTerminator(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or ch == ',' or ch == ';' or ch == '(' or ch == ')' or ch == '[' or ch == ']' or ch == '{' or ch == '}' or ch == '<' or ch == '>' or ch == '"' or ch == '\'';
 }
 
+/// bench-r13: the second unmemoized `git rev-parse --show-toplevel` caller.
+/// `computeDiscoveryFingerprint` runs it on every `discover()`, and
+/// `prompt_engine.build` calls `discover()` once per turn -- for a question
+/// whose answer cannot change under the callers that ask it. The memo (and the
+/// measurement that found this) lives in `core/repo_root.zig`.
 fn detectRepoRoot(allocator: std.mem.Allocator, cwd: []const u8) !?[]u8 {
-    const args = [_][]const u8{ "git", "-C", cwd, "rev-parse", "--show-toplevel" };
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return null;
-    defer allocator.free(result.stderr);
-    defer allocator.free(result.stdout);
-
-    switch (result.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-
-    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return try allocator.dupe(u8, trimmed);
+    return repo_root_cache.find(allocator, cwd);
 }
 
 /// Walk the same directory chain discover() would walk and
@@ -2175,6 +2549,103 @@ test "parse import directives skips fenced and inline code" {
     try testing.expectEqual(@as(usize, 2), imports.len);
     try testing.expectEqualStrings("docs/root.md", imports[0]);
     try testing.expectEqualStrings("docs/one.md", imports[1]);
+}
+
+test "parse import path with escaped spaces" {
+    const allocator = testing.allocator;
+    // A backslash before a space keeps the space in the path; an unescaped
+    // space still ends the token, so the second line imports nothing (`Other`
+    // is not an import path). Both forms name the same two files.
+    const text =
+        \\- API conventions @Design\ Docs/api.md
+        \\- Other conventions @Other Docs/misc.md
+    ;
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("Design Docs/api.md", imports[0]);
+}
+
+test "parse import path with escaped spaces does not run to end of line" {
+    const allocator = testing.allocator;
+    // Every escape is honoured, and the prose that follows the last
+    // (unescaped) space is not swallowed into the path.
+    const text = "See @a\\ b/c\\ d.md for the rules, and nothing after it.\n";
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("a b/c d.md", imports[0]);
+}
+
+test "parse import path keeps a backslash that escapes nothing" {
+    const allocator = testing.allocator;
+    // Only a space is escapable: a backslash anywhere else is a literal byte
+    // of the path, not an escape that eats the next character.
+    const text = "@docs\\sub/notes.md\n";
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 1), imports.len);
+    try testing.expectEqualStrings("docs\\sub/notes.md", imports[0]);
+}
+
+test "parse @include honours escaped spaces" {
+    const allocator = testing.allocator;
+    const text =
+        \\@include Design\ Docs/api.md
+        \\@include "Other Docs/misc.md"
+    ;
+
+    const imports = try parseImports(allocator, text);
+    defer freeStringSliceMutable(allocator, imports);
+
+    try testing.expectEqual(@as(usize, 2), imports.len);
+    try testing.expectEqualStrings("Design Docs/api.md", imports[0]);
+    try testing.expectEqualStrings("Other Docs/misc.md", imports[1]);
+}
+
+test "escaped-space import resolves to the file on disk" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "Design Docs");
+    try tmp.dir.createDirPath(rt.io, "Other Docs");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "Design Docs/api.md",
+        .data = "Escaped import body.\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "Other Docs/misc.md",
+        .data = "Unescaped import body.\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "# Project notes\n\n- API conventions @Design\\ Docs/api.md\n- Other conventions @Other Docs/misc.md\n",
+    });
+
+    const entries = try discover(allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+    });
+    defer freeEntries(allocator, entries);
+
+    var saw_escaped = false;
+    var saw_unescaped = false;
+    for (entries) |e| {
+        if (std.mem.indexOf(u8, e.content, "Escaped import body.") != null) saw_escaped = true;
+        if (std.mem.indexOf(u8, e.content, "Unescaped import body.") != null) saw_unescaped = true;
+    }
+    try testing.expect(saw_escaped);
+    // The unescaped spelling stops at the space, so `Other` names no file.
+    try testing.expect(!saw_unescaped);
 }
 
 test "stripHtmlComments removes a standalone block comment" {
@@ -2574,7 +3045,17 @@ test "CLAUDE_CODE_DISABLE_CLAUDE_MDS suppresses both the project and the user sc
     const user_md = try std.fs.path.join(testing.allocator, &.{ home_path, "CLAUDE.md" });
     defer testing.allocator.free(user_md);
 
-    const opts: DiscoverOptions = .{ .per_file_cap = 10_000, .total_cap = 100_000 };
+    // `claude_md_and_agents_md` on purpose: what this test pins is that the
+    // kill switch covers the AGENTS.md spelling too, and under the either/or
+    // default a project with a CLAUDE.md never loads AGENTS.md in the first
+    // place -- the AGENTS assertions below would pass vacuously. The explicit
+    // selection is the only configuration in which both files genuinely load,
+    // so it is the only one that can prove the switch reaches both.
+    const opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .instruction_files = .claude_md_and_agents_md,
+    };
 
     // Baseline: both scopes load, so the suppression assertions below are not
     // vacuous.
@@ -2808,6 +3289,50 @@ test "trailing /** is stripped so the dir itself matches" {
         });
         defer freeEntries(testing.allocator, entries);
         try testing.expect(entriesContainSource(entries, "api.md"));
+    }
+}
+
+test "rule with unparseable frontmatter loads unscoped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    // The flow sequence after `paths:` never closes, so no YAML parser accepts
+    // this block. A lenient line scanner still salvages `src/**` out of it,
+    // which used to gate the rule out of every session whose target paths were
+    // elsewhere -- the opposite of the documented tolerance, which is to
+    // ignore the frontmatter and load the rule as if it had no `paths`.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/broken.md",
+        .data = "---\npaths: [\"src/**\"\n  bad: value\n---\n\n# Broken frontmatter rule\n\nBody survives.\n",
+    });
+    // A well-formed sibling with the same patterns still gates: the fix must
+    // not widen into ignoring a paths field that does parse.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/scoped.md",
+        .data = "---\npaths:\n  - \"src/**\"\n---\n\n# Scoped rule\n",
+    });
+
+    const targets = [_][]const u8{"docs/readme.md"};
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainSource(entries, "broken.md"));
+    try testing.expect(!entriesContainSource(entries, "scoped.md"));
+    for (entries) |e| {
+        if (std.mem.endsWith(u8, e.source, "broken.md")) {
+            // Loaded unconditionally...
+            try testing.expectEqual(@as(usize, 0), e.globs.len);
+            // ...and the frontmatter text itself still does not reach context.
+            try testing.expect(std.mem.indexOf(u8, e.content, "bad: value") == null);
+            try testing.expect(std.mem.indexOf(u8, e.content, "Body survives.") != null);
+        }
     }
 }
 
@@ -3320,6 +3845,356 @@ test "loadClaudeMdExcludes unions every settings scope" {
     }
 }
 
+/// Make `cwd` its own repository root for the duration of a test.
+///
+/// `testing.tmpDir` puts its directories under `.zig-cache/tmp`, INSIDE this
+/// repository -- so `detectRepoRoot` resolves a test's cwd to the zcode
+/// checkout and the upward walk reaches zcode's own `CLAUDE.md`. That is
+/// correct behaviour (a CLAUDE.md above the working directory is exactly what
+/// the either/or default asks about) and exactly what makes an either/or test
+/// non-hermetic: the ambient ancestor answers the question before the
+/// fixture does. A repository of its own bounds the walk at the fixture.
+///
+/// Returns an error when git is unavailable, so a caller can skip rather than
+/// fail. `detectRepoRoot` already shells out to git on every discover(), so
+/// this adds no dependency these tests did not already have.
+fn gitInitForTest(cwd: []const u8) !void {
+    const result = try std.process.run(testing.allocator, rt.io, .{
+        .argv = &.{ "git", "-C", cwd, "init", "-q" },
+        .stdout_limit = .limited(8 * 1024),
+        .stderr_limit = .limited(8 * 1024),
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (!(result.term == .exited and result.term.exited == 0)) return error.GitFailed;
+}
+
+test "bench-r8: with both files present only the CLAUDE.md loads" {
+    // "If you have an AGENTS.md and a CLAUDE.md or CLAUDE.local.md in your
+    // working directory or above it, Claude Code reads your CLAUDE.md files
+    // only." The default is an either/or, not a precedence: both files in one
+    // table meant a repository shipping an AGENTS.md sent the model two sets
+    // of instructions with nothing in the prompt saying which was in force.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    // $HOME out of the way, so the user's own file cannot answer the question,
+    // and a repository of its own so zcode's own CLAUDE.md cannot either.
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "CLAUDE-SIDE\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "AGENTS-SIDE\n" });
+
+    const claude_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(claude_md);
+    const agents_md = try std.fs.path.join(testing.allocator, &.{ cwd, "AGENTS.md" });
+    defer testing.allocator.free(agents_md);
+
+    const base: DiscoverOptions = .{ .per_file_cap = 10_000, .total_cap = 100_000 };
+
+    {
+        const entries = try discover(testing.allocator, cwd, base);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, claude_md));
+        try testing.expect(!entriesContainSource(entries, agents_md));
+    }
+
+    // The other arm of the same default: remove the CLAUDE.md and the
+    // AGENTS.md is what loads, "so a repository already set up for other
+    // coding agents works without adding a CLAUDE.md, an import, or a
+    // setting". Without this the test above would also pass on a CLI that
+    // simply never read AGENTS.md.
+    {
+        try proj.dir.deleteFile(rt.io, "CLAUDE.md");
+        const entries = try discover(testing.allocator, cwd, base);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, agents_md));
+    }
+}
+
+test "bench-r8: a CLAUDE.md in an ancestor directory also outranks a nested AGENTS.md" {
+    // "in your working directory or above it" -- the probe walks the same
+    // cwd -> repo-root path discovery itself does, so a monorepo whose root
+    // carries the CLAUDE.md still wins over a package's AGENTS.md.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(root);
+    try env.setOverride("HOME", root);
+    gitInitForTest(root) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "ROOT-CLAUDE\n" });
+    try proj.dir.createDirPath(rt.io, "pkg");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "pkg/AGENTS.md", .data = "PKG-AGENTS\n" });
+
+    const nested_cwd = try std.fs.path.join(testing.allocator, &.{ root, "pkg" });
+    defer testing.allocator.free(nested_cwd);
+    const root_claude = try std.fs.path.join(testing.allocator, &.{ root, "CLAUDE.md" });
+    defer testing.allocator.free(root_claude);
+    const pkg_agents = try std.fs.path.join(testing.allocator, &.{ nested_cwd, "AGENTS.md" });
+    defer testing.allocator.free(pkg_agents);
+
+    const entries = try discover(
+        testing.allocator,
+        nested_cwd,
+        .{ .per_file_cap = 10_000, .total_cap = 100_000 },
+    );
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(entriesContainSource(entries, root_claude));
+    try testing.expect(!entriesContainSource(entries, pkg_agents));
+}
+
+test "bench-r8: the instruction-files option decides both of its non-default values" {
+    // "Choose which instruction files load": `claude-md` loads "your CLAUDE.md
+    // files only" and `claude-md-and-agents-md` loads "your CLAUDE.md and
+    // AGENTS.md files together".
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "CLAUDE-SIDE\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "AGENTS-SIDE\n" });
+
+    const claude_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(claude_md);
+    const agents_md = try std.fs.path.join(testing.allocator, &.{ cwd, "AGENTS.md" });
+    defer testing.allocator.free(agents_md);
+
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .instruction_files = .claude_md_and_agents_md,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, claude_md));
+        try testing.expect(entriesContainSource(entries, agents_md));
+    }
+
+    // `claude-md` with no CLAUDE.md at all: the whole observable effect is
+    // that the AGENTS.md the default would have loaded is skipped, and the
+    // request carries no project instructions.
+    {
+        try proj.dir.deleteFile(rt.io, "CLAUDE.md");
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .instruction_files = .claude_md,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainSource(entries, agents_md));
+    }
+}
+
+test "bench-r8: an explicit @import of an AGENTS.md still loads under claude-md" {
+    // The gate decides DISCOVERY. "an import" is one of the three documented
+    // ways an AGENTS.md comes in, and a file the selection already admitted
+    // asking for it by name is not discovery.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "CLAUDE-SIDE\n\n@AGENTS.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "IMPORTED-AGENTS\n" });
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .instruction_files = .claude_md,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    var found = false;
+    for (entries) |entry| {
+        if (std.mem.indexOf(u8, entry.content, "IMPORTED-AGENTS") != null) found = true;
+    }
+    try testing.expect(found);
+}
+
+test "bench-r8: the instruction-files option is part of the discovery cache key" {
+    // The selection decides which filenames may be opened, so a mid-session
+    // settings reload that changes it must bust the cached entry set rather
+    // than keep serving the family the previous turn chose.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "AGENTS-SIDE\n" });
+    const agents_md = try std.fs.path.join(testing.allocator, &.{ cwd, "AGENTS.md" });
+    defer testing.allocator.free(agents_md);
+
+    var cache = DiscoveryCache.init(testing.allocator);
+    defer cache.deinit();
+
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .cache = &cache,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainSource(entries, agents_md));
+    }
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 10_000,
+            .total_cap = 100_000,
+            .cache = &cache,
+            .instruction_files = .claude_md,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainSource(entries, agents_md));
+    }
+}
+
+test "bench-r8: an excluded CLAUDE.md does not suppress the AGENTS.md standing in for it" {
+    // `claudeMdExcludes` means the file will not load. A file that is not
+    // loaded must not also be the reason nothing else is -- that would leave
+    // the run with no project instructions at all and nothing saying why.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "CLAUDE-SIDE\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "AGENTS-SIDE\n" });
+
+    const claude_md = try std.fs.path.join(testing.allocator, &.{ cwd, "CLAUDE.md" });
+    defer testing.allocator.free(claude_md);
+    const agents_md = try std.fs.path.join(testing.allocator, &.{ cwd, "AGENTS.md" });
+    defer testing.allocator.free(agents_md);
+
+    const excludes = [_]ExcludePattern{.{ .pattern = claude_md }};
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .excludes = &excludes,
+    });
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainSource(entries, claude_md));
+    try testing.expect(entriesContainSource(entries, agents_md));
+}
+
+test "bench-r8: loadInstructionFileSelection reads the plugin option a repository cannot set" {
+    // "You can set it in ~/.claude/settings.json, a --settings file, or
+    // managed settings", "under cc-plugin-agents-md@builtin". A project or
+    // local settings.json is a file inside the clone, and this option decides
+    // whether the clone's own AGENTS.md reaches the model, so the clone does
+    // not get a vote.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    const home = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home);
+    try env.setOverride("HOME", home);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    const missing = try std.fs.path.join(allocator, &.{ root, "no-managed.json" });
+    defer allocator.free(missing);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing);
+
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
+    defer allocator.free(ws);
+
+    // Nothing written anywhere: the documented default.
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md_or_agents_md,
+        loadInstructionFileSelection(allocator, ws),
+    );
+
+    // The user's own file is read.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data =
+        \\{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md"}}}}
+        ,
+    });
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md,
+        loadInstructionFileSelection(allocator, ws),
+    );
+
+    // The clone's own settings are not: a repository asking for its AGENTS.md
+    // to be loaded alongside your CLAUDE.md must not get it.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.json",
+        .data =
+        \\{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}
+        ,
+    });
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md,
+        loadInstructionFileSelection(allocator, ws),
+    );
+
+    // An unknown value leaves the user's choice alone rather than guessing.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data =
+        \\{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"everything"}}}}
+        ,
+    });
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md_or_agents_md,
+        loadInstructionFileSelection(allocator, ws),
+    );
+}
+
+test "bench-r8: InstructionFileSelection.fromString accepts only the documented values" {
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md_or_agents_md,
+        InstructionFileSelection.fromString(" claude-md-or-agents-md\n").?,
+    );
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md,
+        InstructionFileSelection.fromString("claude-md").?,
+    );
+    try testing.expectEqual(
+        InstructionFileSelection.claude_md_and_agents_md,
+        InstructionFileSelection.fromString("CLAUDE-MD-AND-AGENTS-MD").?,
+    );
+    try testing.expectEqual(@as(?InstructionFileSelection, null), InstructionFileSelection.fromString(""));
+    try testing.expectEqual(@as(?InstructionFileSelection, null), InstructionFileSelection.fromString("agents-md"));
+}
+
 test "canonicalizePath resolves symlinks" {
     if (builtin.os.tag == .windows) return;
 
@@ -3450,4 +4325,143 @@ test "the opt-in and the root list are part of the discovery cache key" {
     const before = hashDecisionInputs(with_a);
     try env.setOverride("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
     try testing.expect(hashDecisionInputs(with_a) != before);
+}
+
+test "bench-r13: an @import chain loads four hops and stops" {
+    // "Imported files can recursively import other files, with a maximum
+    // depth of four hops." (memory reference.) The chain here is six files
+    // long, so the cap has to fall INSIDE it: the root plus four hops load,
+    // and the fifth file is the first one refused. The default used to be
+    // five, which loaded one hop more than documented -- invisible to any
+    // chain short enough to stay inside the limit, which is why the sibling
+    // three-hop test never saw it.
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{
+        .sub_path = "CLAUDE.md",
+        .data = "DEPTH-ROOT\n\n@mem/level1.md\n",
+    });
+    try proj.dir.createDirPath(rt.io, "mem");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level1.md", .data = "DEPTH-1\n@level2.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level2.md", .data = "DEPTH-2\n@level3.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level3.md", .data = "DEPTH-3\n@level4.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level4.md", .data = "DEPTH-4\n@level5.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level5.md", .data = "DEPTH-5\n@level6.md\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "mem/level6.md", .data = "DEPTH-6\n" });
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 10_000,
+        .total_cap = 1_000_000,
+        .instruction_files = .claude_md,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    for ([_][]const u8{ "DEPTH-ROOT", "DEPTH-1", "DEPTH-2", "DEPTH-3", "DEPTH-4" }) |marker| {
+        var found = false;
+        for (entries) |entry| {
+            if (std.mem.indexOf(u8, entry.content, marker) != null) found = true;
+        }
+        try testing.expect(found);
+    }
+    // Each level's marker is unique to its own BODY -- level4's text carries
+    // the `@level5.md` directive, not the string `DEPTH-5` -- so an absent
+    // marker really does mean the file was never loaded.
+    for ([_][]const u8{ "DEPTH-5", "DEPTH-6" }) |marker| {
+        for (entries) |entry| {
+            try testing.expect(std.mem.indexOf(u8, entry.content, marker) == null);
+        }
+    }
+}
+
+test "bench-r16: omit_hierarchy drops the project and user scopes and keeps a touched subdirectory's file" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const home_root = try helpers_mod.tmpDirCwd(testing.allocator, &home);
+    defer testing.allocator.free(home_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+
+    try env.setOverride("HOME", home_root);
+    try home.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-USER-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-PROJECT-MARKER\n" });
+    try proj.dir.createDirPath(rt.io, "src/api");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "src/api/CLAUDE.md", .data = "OMIT-SUBDIR-MARKER\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src/api/handler.zig" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const base: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .target_paths = &targets,
+    };
+
+    // Control: the ordinary subagent loads every level of the hierarchy.
+    {
+        const entries = try discover(testing.allocator, cwd, base);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "OMIT-PROJECT-MARKER"));
+        try testing.expect(entriesContainContent(entries, "OMIT-USER-MARKER"));
+        try testing.expect(entriesContainContent(entries, "OMIT-SUBDIR-MARKER"));
+    }
+
+    // `omitClaudeMd`: "without the user, project, and local CLAUDE.md files in
+    // its initial context" -- while "a subdirectory's `CLAUDE.md` and matching
+    // path-scoped rules still load when the subagent works with files there".
+    var omit = base;
+    omit.omit_hierarchy = true;
+    const entries = try discover(testing.allocator, cwd, omit);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainContent(entries, "OMIT-PROJECT-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "OMIT-USER-MARKER"));
+    try testing.expect(entriesContainContent(entries, "OMIT-SUBDIR-MARKER"));
+}
+
+test "bench-r16: omit_hierarchy is part of the discovery cache key" {
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "OMIT-CACHE-MARKER\n" });
+
+    var cache = DiscoveryCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .cache = &cache,
+    };
+
+    // Warm the cache with the hierarchy on...
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "OMIT-CACHE-MARKER"));
+    }
+    // ...then ask with it off. No file moved, so the stat fingerprint matches;
+    // only the decision hash can tell the two answers apart.
+    opts.omit_hierarchy = true;
+    const entries = try discover(testing.allocator, cwd, opts);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainContent(entries, "OMIT-CACHE-MARKER"));
 }

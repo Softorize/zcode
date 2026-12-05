@@ -1,0 +1,44 @@
+{
+  "id": "up-arrow-recalls-a-prompt-from-before-slash-clear",
+  "title": "Up-arrow recall still reaches a prompt sent before /clear",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Running /clear starts a new session: recall then lists the new session's prompts first, with earlier sessions' prompts after them.' So the input history outlives /clear even though the conversation does not. The marker is the scenario's own prompt. The second half of the contract is checked on the wire: the recalled prompt is re-sent, and the request that carries it must NOT also carry the model's reply from before the clear, because /clear dropped the conversation while keeping the history. That combination -- history kept, context dropped -- is the thing a CLI that implements only one of the two gets wrong. Up is pressed three times rather than once because a CLI may record the /clear line itself as a history entry (calibration showed the reference does), and how many of its own commands a CLI keeps in history is not documented. Recall clamps at the oldest entry, so the extra presses land on the same prompt either way.",
+
+  "timeout_sec": 280,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-BEFORECLEAR-REPLY-18", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-AFTERCLEAR-REPLY-19", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Note BENCHTUI-HISTORY-KEPT-17 for me."},
+    {"op": "expect", "value": "BENCHTUI-BEFORECLEAR-REPLY-18", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/clear"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "keys", "names": ["up", "up", "up"], "gap": 0.4},
+    {"op": "expect", "value": "BENCHTUI-HISTORY-KEPT-17", "where": "screen", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-AFTERCLEAR-REPLY-19", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-HISTORY-KEPT-17",
+     "because": "input history survives /clear, so Up still reaches the earlier prompt"},
+    {"type": "request_no_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-BEFORECLEAR-REPLY-18",
+     "because": "/clear dropped the conversation, so the earlier reply is not resent"},
+    {"type": "process_running"}
+  ]
+}

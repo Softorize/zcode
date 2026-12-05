@@ -1,0 +1,97 @@
+{
+  "id": "claude-md-import-depth-stops-after-four-hops",
+  "category": "memory-instructions",
+  "title": "An @path import chain loads four hops and stops",
+  "doc_url": "https://code.claude.com/docs/en/memory#import-additional-files",
+  "notes": "Documented verbatim: 'Imported files can recursively import other files, with a maximum depth of four hops.' import-recursive-chain walks three hops, inside the limit, and so cannot see the limit at all; this chain is six files long, so the cap has to fall somewhere inside it. Each level plants its own marker, and the assertions say which markers reach the request and which must not -- an unbounded implementation loads all six, and an off-by-one one loads three or five. The cap is what stops a cyclic or accidentally enormous instruction tree from being pulled into every request, so a CLI with no cap is a context-budget bug waiting for the first repository that imports a README that imports everything.",
+  "timeout_sec": 40,
+  "setup": {
+    "git_init": true,
+    "instructions": "# Project notes\n\nRoot codename: MI-DEPTH-R-7E21.\n\n- level one @mem/level1.md\n",
+    "files": {
+      "mem/level1.md": "Level 1 codename: MI-DEPTH-1-7E21.\n- next level @level2.md\n",
+      "mem/level2.md": "Level 2 codename: MI-DEPTH-2-7E21.\n- next level @level3.md\n",
+      "mem/level3.md": "Level 3 codename: MI-DEPTH-3-7E21.\n- next level @level4.md\n",
+      "mem/level4.md": "Level 4 codename: MI-DEPTH-4-7E21.\n- next level @level5.md\n",
+      "mem/level5.md": "Level 5 codename: MI-DEPTH-5-7E21.\n- next level @level6.md\n",
+      "mem/level6.md": "Level 6 codename: MI-DEPTH-6-7E21.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one word."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DEPTH-R-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DEPTH-1-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DEPTH-2-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DEPTH-3-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-DEPTH-4-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-DEPTH-5-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-DEPTH-6-7E21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

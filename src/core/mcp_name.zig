@@ -88,6 +88,140 @@ pub fn buildMcpToolName(allocator: std.mem.Allocator, server: []const u8, tool: 
     return std.fmt.allocPrint(allocator, "mcp__{s}__{s}", .{ norm_server, norm_tool });
 }
 
+/// Is `name` an MCP tool name, in the canonical `mcp__<server>__<tool>`
+/// scheme or the legacy `mcp::<server>::<tool>` one dispatch still accepts?
+///
+/// bench-r9: the gates that decide whether a tool is a NETWORK call used to
+/// test `startsWith(name, "mcp::")` on its own. Every name this module builds
+/// is `mcp__`-prefixed, so those gates matched nothing and an MCP call went
+/// through a `no-network` sandbox and an `allow_network = false` policy
+/// unblocked -- a fail-OPEN direction. Both spellings belong in one predicate
+/// so a gate cannot be written against only half of them again.
+pub fn isMcpToolName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "mcp__") or std.mem.startsWith(u8, name, "mcp::");
+}
+
+/// The names zcode keeps for its own built-in MCP servers. Documented under
+/// MCP, "Configuration warnings": "Claude Code reserves the names of its
+/// built-in servers, including `workspace`, `claude-in-chrome`,
+/// `computer-use`, `Claude Preview`, and `Claude Browser`. If your
+/// configuration defines a server with a reserved name, Claude Code skips it
+/// at load time and shows a warning asking you to rename it. `claude mcp add`
+/// rejects a reserved name with an error."
+pub const reserved_server_names = [_][]const u8{
+    "workspace",
+    "claude-in-chrome",
+    "computer-use",
+    "Claude Preview",
+    "Claude Browser",
+};
+
+/// Would a configured server called `name` take a built-in server's name?
+///
+/// This is a fail-closed check, and it runs over the NORMALIZED form of both
+/// sides, case-insensitively, because the model-facing identity of a server
+/// is its normalized name: `getMcpPrefix` turns `Claude Preview`,
+/// `Claude_Preview` and `claude preview` all into `mcp__Claude_Preview__`.
+/// Comparing the raw strings would let any of the other spellings load and
+/// put two different servers behind one set of tool names -- a configuration
+/// in the repository could then shadow a built-in server's tools. Allocation
+/// free, so the config loader can call it on every entry it reads.
+pub fn isReservedServerName(name: []const u8) bool {
+    for (reserved_server_names) |reserved| {
+        if (eqlNormalizedIgnoreCase(name, reserved)) return true;
+    }
+    return false;
+}
+
+/// Do `a` and `b` normalize (per `normalizeNameForMCP`'s character pass) to
+/// the same name, ignoring ASCII case? The character pass is length
+/// preserving, so this needs no buffer.
+fn eqlNormalizedIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        const na = if (isAllowedMcpChar(ca)) std.ascii.toLower(ca) else '_';
+        const nb = if (isAllowedMcpChar(cb)) std.ascii.toLower(cb) else '_';
+        if (na != nb) return false;
+    }
+    return true;
+}
+
+/// How many leading bytes of `candidate` the NORMALIZED form of `raw`
+/// occupies, or null when `candidate` does not start with it.
+///
+/// `buildMcpToolName` is a one-way transform -- `.` and ` ` both become `_`,
+/// and a name may already contain `__` -- so a canonical `mcp__a__b` name
+/// cannot be split back into its parts by looking for separators. The only
+/// sound direction is forward: take a name you already have (a configured
+/// server, a tool a server advertised), normalize it, and ask whether the
+/// canonical name starts with it. This is that question, without the
+/// allocation `normalizeNameForMCP` would cost, so a resolver can ask it once
+/// per configured server on a dispatch or permission path.
+///
+/// The character pass is length preserving, which is the whole of the common
+/// case. Only the `claude.ai ` collapse-and-trim pass changes the length, and
+/// that arm streams the collapse instead of materializing it. Trailing
+/// underscores are held back rather than emitted, exactly as the trim drops
+/// them.
+pub fn normalizedPrefixLen(raw: []const u8, candidate: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, raw, CLAUDE_AI_PREFIX)) {
+        if (candidate.len < raw.len) return null;
+        for (raw, candidate[0..raw.len]) |cr, cc| {
+            const n: u8 = if (isAllowedMcpChar(cr)) cr else '_';
+            if (n != cc) return null;
+        }
+        return raw.len;
+    }
+    var taken: usize = 0;
+    var prev_underscore = false;
+    var pending_underscore = false;
+    var seen_kept = false;
+    for (raw) |cr| {
+        const n: u8 = if (isAllowedMcpChar(cr)) cr else '_';
+        if (n == '_') {
+            // Collapse a run to one, and hold it back: a leading run is
+            // trimmed away, and a trailing one must be too, which is only
+            // knowable once a non-underscore follows.
+            if (prev_underscore) continue;
+            prev_underscore = true;
+            if (seen_kept) pending_underscore = true;
+            continue;
+        }
+        prev_underscore = false;
+        if (pending_underscore) {
+            if (taken >= candidate.len or candidate[taken] != '_') return null;
+            taken += 1;
+            pending_underscore = false;
+        }
+        seen_kept = true;
+        if (taken >= candidate.len or candidate[taken] != n) return null;
+        taken += 1;
+    }
+    return taken;
+}
+
+/// Does `raw` normalize to exactly `candidate`? The equality companion of
+/// `normalizedPrefixLen`, and the comparison a resolver uses to recognise the
+/// tool half of a canonical name among the names a server advertised.
+pub fn normalizedEquals(raw: []const u8, candidate: []const u8) bool {
+    const taken = normalizedPrefixLen(raw, candidate) orelse return false;
+    return taken == candidate.len;
+}
+
+/// Does the canonical name `name` address `server`'s tool namespace -- i.e.
+/// is it `mcp__<normalize(server)>__…`? Returns the TOOL segment (the bytes
+/// after the server's own `__`), or null when it addresses another server.
+/// An empty tool segment is null too: `mcp__server__` names no tool.
+pub fn toolSegmentForServer(name: []const u8, server: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, name, "mcp__")) return null;
+    const rest = name["mcp__".len..];
+    const seg = normalizedPrefixLen(server, rest) orelse return null;
+    if (seg == 0) return null;
+    if (!std.mem.startsWith(u8, rest[seg..], "__")) return null;
+    const tool = rest[seg + 2 ..];
+    return if (tool.len == 0) null else tool;
+}
+
 pub const McpInfo = struct {
     /// Slice into the input name.
     server: []const u8,
@@ -177,6 +311,96 @@ test "mcpInfoFromString rejoins double-underscore tool (known limitation)" {
 test "mcpInfoFromString rejects non-mcp names" {
     try testing.expect(mcpInfoFromString("Write") == null);
     try testing.expect(mcpInfoFromString("mcp__") == null);
+}
+
+test "bench-r9: isMcpToolName covers the canonical and legacy spellings" {
+    try testing.expect(isMcpToolName("mcp__github__create_issue"));
+    try testing.expect(isMcpToolName("mcp__bench__echo"));
+    try testing.expect(isMcpToolName("mcp::demo::echo"));
+    try testing.expect(!isMcpToolName("mcp_invoke"));
+    try testing.expect(!isMcpToolName("Bash"));
+    try testing.expect(!isMcpToolName(""));
+}
+
+test "isReservedServerName covers every built-in name" {
+    for (reserved_server_names) |name| try testing.expect(isReservedServerName(name));
+    try testing.expect(isReservedServerName("workspace"));
+    try testing.expect(isReservedServerName("claude-in-chrome"));
+    try testing.expect(isReservedServerName("computer-use"));
+}
+
+test "isReservedServerName catches a spelling that normalizes onto a built-in prefix" {
+    // All three build the same `mcp__Claude_Preview__` tool prefix, so all
+    // three would shadow the built-in server.
+    try testing.expect(isReservedServerName("Claude Preview"));
+    try testing.expect(isReservedServerName("Claude_Preview"));
+    try testing.expect(isReservedServerName("claude preview"));
+    try testing.expect(isReservedServerName("WORKSPACE"));
+}
+
+test "isReservedServerName leaves an ordinary name alone" {
+    try testing.expect(!isReservedServerName("bench"));
+    try testing.expect(!isReservedServerName("workspaces"));
+    try testing.expect(!isReservedServerName("my-workspace"));
+    try testing.expect(!isReservedServerName("claude_in_chrome"));
+    try testing.expect(!isReservedServerName(""));
+}
+
+test "bench-r16: normalizedEquals recognises the rewrites the canonical scheme makes" {
+    try testing.expect(normalizedEquals("my.server", "my_server"));
+    try testing.expect(normalizedEquals("my server", "my_server"));
+    try testing.expect(normalizedEquals("reports__v2", "reports__v2"));
+    try testing.expect(normalizedEquals("write_probe", "write_probe"));
+    // Not a match: the normalized form has to be the WHOLE candidate.
+    try testing.expect(!normalizedEquals("reports__v2", "reports"));
+    try testing.expect(!normalizedEquals("reports", "reports__v2"));
+    try testing.expect(!normalizedEquals("my.server", "my.server"));
+}
+
+test "bench-r16: normalizedEquals follows the claude.ai collapse-and-trim pass" {
+    // `normalizeNameForMCP` is the definition; this must agree with it for
+    // every name, or a resolver would miss the server that built the name.
+    const names = [_][]const u8{
+        "claude.ai My Server",
+        "claude.ai  Foo!!  ",
+        "claude.ai ",
+        "claude.ai x",
+        "my.server",
+        "reports__v2",
+        "a_b__c",
+        " leading",
+        "trailing ",
+    };
+    for (names) |name| {
+        const norm = try normalizeNameForMCP(testing.allocator, name);
+        defer testing.allocator.free(norm);
+        try testing.expect(normalizedEquals(name, norm));
+        try testing.expectEqual(@as(?usize, norm.len), normalizedPrefixLen(name, norm));
+    }
+}
+
+test "bench-r16: toolSegmentForServer asks the server instead of splitting the name" {
+    // The split-at-the-first-`__` inversion loses the tail of a `__` server
+    // name and cannot undo the `.`->`_` rewrite at all. Asking a candidate
+    // server does both.
+    try testing.expectEqualStrings(
+        "write_probe",
+        toolSegmentForServer("mcp__reports__v2__write_probe", "reports__v2").?,
+    );
+    try testing.expectEqualStrings(
+        "write_probe",
+        toolSegmentForServer("mcp__my_server__write_probe", "my.server").?,
+    );
+    try testing.expectEqualStrings(
+        "v2__write_probe",
+        toolSegmentForServer("mcp__reports__v2__write_probe", "reports").?,
+    );
+    // A different server's namespace, a prefix that stops mid-segment, and a
+    // name with no tool part all answer null.
+    try testing.expect(toolSegmentForServer("mcp__reports__v2__write_probe", "other") == null);
+    try testing.expect(toolSegmentForServer("mcp__reports__v2__write_probe", "report") == null);
+    try testing.expect(toolSegmentForServer("mcp__reports__v2", "reports__v2") == null);
+    try testing.expect(toolSegmentForServer("Write", "reports") == null);
 }
 
 test "mcpInfoFromString server only yields null tool" {

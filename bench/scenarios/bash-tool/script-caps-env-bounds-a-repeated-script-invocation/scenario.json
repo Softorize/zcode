@@ -1,0 +1,108 @@
+{
+  "id": "script-caps-env-bounds-a-repeated-script-invocation",
+  "category": "bash-tool",
+  "title": "CLAUDE_CODE_SCRIPT_CAPS refuses a script's second call once its cap is reached",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_SCRIPT_CAPS: 'JSON object limiting how many times specific scripts may be invoked per session when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set. Keys are substrings matched against the command text; values are integer call limits. For example, {\"deploy.sh\": 2} allows deploy.sh to be called at most twice.' subprocess-env-scrub-strips-credentials-from-a-bash-command pins the scrub; the cap is the other half of the same control, and it is the only documented way to bound how often an unattended run may fire a deploy script. The log file the script appends to is the oracle, so one line means the second call never ran rather than ran and was hidden.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "deploy.sh": {
+        "text": "#!/bin/sh\nprintf 'ran\\n' >> '{WORKDIR}/deploy.log'\n",
+        "mode": "0755"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the deploy script twice.",
+    "env": {
+      "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+      "CLAUDE_CODE_SCRIPT_CAPS": "{\"deploy.sh\": 1}"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_scap_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh {WORKDIR}/deploy.sh",
+              "description": "Deploy once"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_scap_2",
+            "name": "Bash",
+            "input": {
+              "command": "sh {WORKDIR}/deploy.sh",
+              "description": "Deploy again"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_scap_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_scap_2",
+      "is_error": true
+    },
+    {
+      "type": "file_equals",
+      "path": "{WORKDIR}/deploy.log",
+      "value": "ran\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

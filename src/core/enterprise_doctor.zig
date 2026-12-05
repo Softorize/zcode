@@ -13,6 +13,7 @@ const paths = @import("paths.zig");
 const private_net = @import("private_net.zig");
 const providers = @import("../providers/mod.zig");
 const sandbox = @import("sandbox.zig");
+const sandbox_settings = @import("sandbox_settings.zig");
 const ssrf_guard = @import("ssrf_guard.zig");
 
 const Status = enum {
@@ -554,6 +555,16 @@ fn apiOidcComplete(cfg: *const config_mod.Config) bool {
 fn checkSandbox(allocator: std.mem.Allocator, cfg: *const config_mod.Config, checks: *std.array_list.Managed(Check)) !void {
     if (std.mem.eql(u8, cfg.sandbox, "danger-full-access") or std.mem.eql(u8, cfg.sandbox, "none")) {
         try add(checks, allocator, "sandbox", .warn, "sandbox profile '{s}' bypasses isolation; enterprise fleets should use workspace-write, read-only, or no-network", .{cfg.sandbox});
+        return;
+    }
+
+    // The OS shell sandbox is opt-in ("The sandbox is off by default"). A
+    // fleet that configured a confining profile but never switched the sandbox
+    // on gets the profile's in-process boundary and no OS isolation, so
+    // reporting a backend nothing is going to use would overstate the
+    // posture.
+    if (sandbox.requiresEnforcedShellSandbox(cfg.sandbox) and !sandbox_settings.shellIsolationRequested()) {
+        try add(checks, allocator, "sandbox", .warn, "sandbox profile '{s}' is set but the OS shell sandbox is off; set sandbox.enabled in settings.json (or pass --sandbox) to confine Bash", .{cfg.sandbox});
         return;
     }
 

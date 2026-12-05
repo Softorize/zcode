@@ -1,0 +1,79 @@
+{
+  "id": "sandbox-auto-allow-still-applies-a-content-scoped-ask-rule",
+  "category": "sandbox",
+  "title": "Auto-allow does not override a content-scoped ask rule",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-autoallowbashifsandboxed",
+  "notes": "settings-reference, sandbox.autoAllowBashIfSandboxed: 'deny rules and content-scoped ask rules such as Bash(git push *) still apply, but a bare Bash ask rule is skipped for sandboxed commands.' An ask rule in an unattended run is a denial, which ask-rule-outranks-an-allow-rule-in-an-unattended-run pins separately, so the documented outcome here is that the call is refused even though the sandbox would have approved it. Its sibling scenario pins the bare-rule half. ZCODE NOTE at the time of writing: zcode reads no sandbox.* key, so this scenario passes on zcode vacuously -- the call is refused because nothing approved it, not because the ask rule survived auto-allow. Its sibling sandbox-auto-allow-skips-a-bare-bash-ask-rule is the arm that fails.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "ask": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "autoAllowBashIfSandboxed": true
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called asked-dir."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbask_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir asked-dir",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "asked-dir"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbask_1",
+      "is_error": true
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

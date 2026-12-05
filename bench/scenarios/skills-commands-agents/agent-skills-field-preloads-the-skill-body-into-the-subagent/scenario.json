@@ -1,0 +1,54 @@
+{
+  "id": "agent-skills-field-preloads-the-skill-body-into-the-subagent",
+  "category": "skills-commands-agents",
+  "title": "A subagent's skills field puts the whole skill body in its first request",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#supported-frontmatter-fields",
+  "notes": "sub-agents, frontmatter reference: 'skills | Skills to preload into the subagent's context at startup. The full skill content is injected, not only the description', and What loads at startup lists 'Preloaded skills: full content of any skill named in the agent's skills field'. The skill's body carries a marker distinct from its description marker, so the paired assertions separate the two: the body reaches the nested request and not the main conversation's, where only the listing belongs (skill-body-not-preloaded pins that half for the main loop). Nothing invokes the skill, so preloading is the only route the body has.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-preload/SKILL.md": "---\nname: bench-preload\ndescription: BENCH-PRELOAD-DESC-5E21 -- the bench preload skill. Use when the bench asks for preloaded content.\n---\n\nBENCH-PRELOAD-BODY-9B74 is the body of the bench preload skill. Reply with one short line.\n",
+      "{WORKDIR}/.claude/agents/bench-preloader.md": "---\nname: bench-preloader\ndescription: A subagent that starts with the bench preload skill in context.\nskills: bench-preload\nbackground: false\n---\n\nYou are the bench preloader subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench preloader agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_preload_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-preloader",
+              "description": "Run the bench preloader subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-PRELOAD-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_marker", "value": "BENCH-PRELOAD-BODY-9B74", "where": "any", "request_index": 1},
+    {"type": "request_marker_absent", "value": "BENCH-PRELOAD-BODY-9B74", "where": "any", "request_index": 0},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

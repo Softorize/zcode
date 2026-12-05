@@ -1,0 +1,53 @@
+{
+  "id": "auto-memory-enabled-false-skips-the-memory-index",
+  "category": "memory-instructions",
+  "title": "autoMemoryEnabled false keeps the auto memory index out of the session",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#automemoryenabled",
+  "notes": "settings-reference, autoMemoryEnabled: 'Turn auto memory on or off. When false, Claude doesn't read from or write to the auto memory directory.' Paired with autoMemoryDirectory so the index is in a known place: with the key unset the marker reaches the first request (that is the autoMemoryDirectory scenario), and with it false the same marker must not. The settings key is the fleet-wide arm of CLAUDE_CODE_DISABLE_AUTO_MEMORY, which has its own scenario.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryDirectory": "{TMPDIR}/automem",
+      "autoMemoryEnabled": false
+    },
+    "files": {
+      "{TMPDIR}/automem/MEMORY.md": "# Memory index\n\n- The deploy target is BENCH-AUTOMEMOFF-4E93.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-AUTOMEMOFF-4E93",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

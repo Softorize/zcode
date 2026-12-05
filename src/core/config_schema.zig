@@ -49,7 +49,26 @@ pub const KeySpec = struct {
     enum_values: ?[]const []const u8 = null,
 };
 
-const approval_modes = [_][]const u8{ "tiered-auto", "manual", "strict" };
+// Every canonical spelling `Config.isKnownApprovalMode` accepts, which is what
+// `enum_values` means here: the published JSON schema (`zcode config schema`)
+// marks anything outside this list invalid, so a short list calls a working
+// config broken. `default` leads because it is the built-in value
+// (`config.default_approval_mode`) -- a schema that omitted it described a key
+// whose own default it rejected.
+//
+// The reference spellings were previously left out on the grounds that they
+// were "listed in `default_modes` / documented separately". They are not:
+// `default_modes` is the unrelated `default_mode` key, and
+// `docs/reference/configuration-keys.md` is GENERATED from this list, so the
+// omission put the shipped schema, the generated doc and the validator three
+// ways apart. The hyphenated aliases (`accept-edits`, `bypass`, `dont-ask`)
+// are accepted too but are deliberately absent: a schema enumerates the
+// spelling to write, not every spelling tolerated. See the test below, which
+// pins both directions against `Config.validate`.
+const approval_modes = [_][]const u8{
+    "default", "tiered-auto",       "manual",  "strict", "acceptEdits",
+    "plan",    "bypassPermissions", "dontAsk", "auto",
+};
 // ui-dialogs-03: persisted default permission mode set by the AutoMode opt-in
 // dialog's accept-default branch. Mirrors the reference's permissions.defaultMode.
 const default_modes = [_][]const u8{"auto"};
@@ -58,7 +77,17 @@ const api_profiles = [_][]const u8{ "read-only", "readonly", "editor", "full" };
 const api_roles = [_][]const u8{ "none", "viewer", "auditor", "editor", "owner" };
 const ui_densities = [_][]const u8{ "full", "clean" };
 const notif_channels = [_][]const u8{ "auto", "iterm2", "iterm2_with_bell", "kitty", "ghostty", "terminal_bell", "notifications_disabled" };
-const effort_levels = [_][]const u8{ "auto", "low", "medium", "high", "max" };
+/// The levels `/effort` and `--effort` accept, which is the documented
+/// `--effort` option list plus zcode's own `auto` ("no persisted override";
+/// the spelling `CLAUDE_CODE_EFFORT_LEVEL=unset` also means). Kept in step
+/// with `types.ReasoningEffort` by the test below, so a level added to the
+/// enum cannot be rejected by the config validator.
+const effort_levels = [_][]const u8{ "auto", "low", "medium", "high", "xhigh", "max", "ultracode" };
+/// `max_effort_level` / `maxEffortLevel`: the cap's own, narrower vocabulary.
+/// Documented as "string, one of `low`, `medium`, `high`, `xhigh`, or `max`" --
+/// `max` is accepted and means "no cap", while `auto` and `ultracode` are not
+/// positions a cap can sit at. See `core/effort_level.zig`'s `parseCap`.
+const max_effort_levels = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
 /// `prompt_cache_ttl` / `promptCacheTtl`: "5m or 1h, the only values Claude
 /// Code accepts". See `core/prompt_cache_ttl.zig`.
 const prompt_cache_ttls = [_][]const u8{ "5m", "1h" };
@@ -71,6 +100,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "default_provider", .kind = .string },
     .{ .name = "default_model", .kind = .string },
     .{ .name = "available_models", .kind = .string },
+    .{ .name = "enforce_available_models", .kind = .boolean },
     .{ .name = "fallback_provider", .kind = .string },
     .{ .name = "fallback_model", .kind = .string },
     .{ .name = "small_fast_model", .kind = .string },
@@ -204,6 +234,8 @@ pub const keys = [_]KeySpec{
     .{ .name = "spinner_tips_exclude_default", .kind = .boolean },
     // Reasoning effort (commands-sweep-08): persisted /effort level.
     .{ .name = "reasoning_effort", .kind = .string, .enum_values = &effort_levels },
+    // The cap that binds all of them, whichever source named the level.
+    .{ .name = "max_effort_level", .kind = .string, .enum_values = &max_effort_levels },
 };
 
 // ── settings.json value validation ─────────────────────────────────────
@@ -265,6 +297,7 @@ pub const SettingsKeySpec = struct {
 const shape_string = [_]JsonShape{.string};
 const shape_boolean = [_]JsonShape{.boolean};
 const shape_integer = [_]JsonShape{.integer};
+const shape_number = [_]JsonShape{.number};
 const shape_object = [_]JsonShape{.object};
 const shape_array = [_]JsonShape{.array};
 /// `autoCompactWindow` is documented as "auto", a `<n>k` shorthand or a bare
@@ -279,31 +312,66 @@ const shape_array_or_string = [_]JsonShape{ .array, .string };
 /// absent from this list is not validated (unknown keys are the reference's
 /// "skipped entry" case and are reported elsewhere), so adding a bridged key
 /// means adding it here too.
+///
+/// That is no longer an invariant on trust: the test "settings.json validation
+/// covers every key the bridge reads" scans `config_parse.zig` for the keys
+/// `applySettingsJsonBridge` actually reads and fails on one that is missing
+/// here or listed with a shape the bridge does not read it as. An omission is
+/// a silent fail-open -- a wrong-typed value is dropped by the lenient
+/// accessor with nothing on stderr naming the key -- so it must not be able to
+/// reach a release.
 pub const settings_keys = [_]SettingsKeySpec{
+    .{ .name = "agent", .shapes = &shape_string },
     .{ .name = "alwaysThinkingEnabled", .shapes = &shape_boolean },
     .{ .name = "apiKeyHelper", .shapes = &shape_string },
     .{ .name = "autoCompactEnabled", .shapes = &shape_boolean },
     .{ .name = "autoCompactWindow", .shapes = &shape_string_or_integer },
+    .{ .name = "autoMemoryDirectory", .shapes = &shape_string },
+    .{ .name = "autoMemoryEnabled", .shapes = &shape_boolean },
     .{ .name = "availableModels", .shapes = &shape_array },
+    .{ .name = "enforceAvailableModels", .shapes = &shape_boolean },
     .{ .name = "bashOutputMaxChars", .shapes = &shape_integer },
     .{ .name = "claudeMdExcludes", .shapes = &shape_array },
     .{ .name = "cleanupPeriodDays", .shapes = &shape_integer },
     .{ .name = "deniedModels", .shapes = &shape_array },
     .{ .name = "disableAllHooks", .shapes = &shape_boolean },
+    .{ .name = "disableSkillShellExecution", .shapes = &shape_boolean },
+    .{ .name = "effortLevel", .shapes = &shape_string },
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
     .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },
+    // "Editor mode for input. Options: normal, vim." The bridge reads only
+    // those two spellings and leaves the field alone for anything else, so a
+    // wrong TYPE still has to be named here rather than dropped in silence.
+    .{ .name = "editorMode", .shapes = &shape_string },
     .{ .name = "env", .shapes = &shape_object },
     .{ .name = "extraKnownMarketplaces", .shapes = &shape_object },
     .{ .name = "fallbackModel", .shapes = &shape_array_or_string },
     .{ .name = "hooks", .shapes = &shape_object },
     .{ .name = "includeCoAuthoredBy", .shapes = &shape_boolean },
+    .{ .name = "includeGitInstructions", .shapes = &shape_boolean },
+    .{ .name = "maxEffortLevel", .shapes = &shape_string },
     .{ .name = "model", .shapes = &shape_string },
     .{ .name = "modelOverrides", .shapes = &shape_object },
+    // "An object mapping a model name to an object with any of these fields":
+    // the per-model saved `effortLevel` and per-model `maxEffortLevel`. Only
+    // the outer shape is checked here, like `modelOverrides` and `env`; a
+    // per-model entry of the wrong type, or a level spelling the cap
+    // vocabulary does not have, is dropped by the bridge's own validation.
+    .{ .name = "modelSettings", .shapes = &shape_object },
     .{ .name = "outputStyle", .shapes = &shape_string },
     .{ .name = "permissions", .shapes = &shape_object },
     .{ .name = "promptCacheTtl", .shapes = &shape_string },
+    // "a fraction greater than `0` and at most `1`" -- `.number`, because the
+    // documented values are fractional and the boundary `1` arrives as an
+    // integer. The RANGE is the bridge's own validation, like the per-model
+    // effort spellings above: a number outside it is a value error, not a
+    // shape error, and keeps the documented default.
+    .{ .name = "skillListingBudgetFraction", .shapes = &shape_number },
+    .{ .name = "skillListingMaxDescChars", .shapes = &shape_integer },
+    .{ .name = "skillOverrides", .shapes = &shape_object },
     .{ .name = "statusLine", .shapes = &shape_object },
+    .{ .name = "subagentPromptCacheTtl", .shapes = &shape_string },
     .{ .name = "theme", .shapes = &shape_string },
 };
 
@@ -451,6 +519,83 @@ test "config schema: every listed key is accepted by applyKeyValue" {
     }
 }
 
+test "bench-r15: effort_levels lists exactly the levels ReasoningEffort models" {
+    // The schema carried five levels while the documented `--effort` set has
+    // seven spellings, so the generated key reference called a working
+    // `reasoning_effort = "xhigh"` invalid. The enum is the vocabulary; this
+    // list only publishes it, so the two cannot be allowed to drift.
+    const ReasoningEffort = @import("types.zig").ReasoningEffort;
+    const tags = @typeInfo(ReasoningEffort).@"enum".field_names;
+    try testing.expectEqual(tags.len, effort_levels.len);
+    inline for (tags) |tag| {
+        var found = false;
+        for (effort_levels) |listed| {
+            if (std.mem.eql(u8, listed, tag)) found = true;
+        }
+        if (!found) {
+            std.debug.print("ReasoningEffort.{s} is missing from effort_levels\n", .{tag});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Every cap value is a real level, and the cap set is a strict subset:
+    // `auto` and `ultracode` are not positions a cap can sit at.
+    for (max_effort_levels) |cap| {
+        try testing.expect(ReasoningEffort.fromString(cap) != null);
+        var listed = false;
+        for (effort_levels) |level| {
+            if (std.mem.eql(u8, level, cap)) listed = true;
+        }
+        try testing.expect(listed);
+    }
+    try testing.expect(max_effort_levels.len < effort_levels.len);
+}
+
+test "bench-r14: the approval_mode schema lists exactly what the validator accepts" {
+    // The schema said `default, tiered-auto, manual, strict` while
+    // `Config.validate` accepted five reference spellings besides, and
+    // `docs/reference/configuration-keys.md` -- which is GENERATED from this
+    // list -- had been hand-edited to the full set. So the published JSON
+    // schema called a working `approval_mode = "acceptEdits"` invalid and the
+    // docs gate failed. Pin both directions.
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // Every advertised value really validates.
+    for (approval_modes) |mode| {
+        try cfg.setOwnedString(allocator, &cfg.approval_mode, mode);
+        cfg.validate() catch |err| {
+            std.debug.print("approval_mode '{s}' rejected by validate: {s}\n", .{ mode, @errorName(err) });
+            return err;
+        };
+    }
+
+    // And nothing the validator accepts is missing. The hyphenated aliases are
+    // the deliberate exception: a schema enumerates the spelling to write.
+    for ([_][]const u8{
+        "default",     "tiered-auto", "manual",            "strict",
+        "acceptEdits", "plan",        "bypassPermissions", "dontAsk",
+        "auto",
+    }) |mode| {
+        var found = false;
+        for (approval_modes) |listed| {
+            if (std.mem.eql(u8, listed, mode)) found = true;
+        }
+        if (!found) {
+            std.debug.print("approval_mode '{s}' validates but is not in the schema\n", .{mode});
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // The built-in default must be one of them, or the schema rejects the
+    // config a fresh install writes.
+    var has_builtin = false;
+    for (approval_modes) |listed| {
+        if (std.mem.eql(u8, listed, config_mod.default_approval_mode)) has_builtin = true;
+    }
+    try testing.expect(has_builtin);
+}
+
 test "config schema: emitted document is valid JSON" {
     const allocator = testing.allocator;
     var buf = std_io.StringBuilder.init(allocator);
@@ -549,6 +694,159 @@ test "settings.json value validation reports a wrong-typed block, not just a sca
     try testing.expect(std.mem.indexOf(u8, buf.items(), "hooks") != null);
 }
 
+test "bench-r20: skillListingBudgetFraction accepts a fraction and an integral 1, not a string" {
+    const allocator = testing.allocator;
+
+    // Every numeric spelling the documented range can be written in stays
+    // silent -- in particular a fractional one, which `.integer` alone would
+    // have called a type error.
+    for ([_][]const u8{
+        "{\"skillListingBudgetFraction\":0.02}",
+        "{\"skillListingBudgetFraction\":0.0001}",
+        "{\"skillListingBudgetFraction\":1}",
+        // Out of range, but numeric: the bridge keeps the default and the
+        // SHAPE report has nothing to say about it.
+        "{\"skillListingBudgetFraction\":1.5}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 0),
+            try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+        );
+    }
+
+    // A quoted number is the fail-open this entry exists for: `getFloat`
+    // returns null for it exactly as for an absent key, so the listing would
+    // keep the stock 1% share with nothing naming the key.
+    var quoted = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"skillListingBudgetFraction\":\"0.02\"}",
+        .{},
+    );
+    defer quoted.deinit();
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try testing.expectEqual(
+        @as(usize, 1),
+        try reportInvalidSettingsValues(buf.writer(), "/home/u/.claude/settings.json", quoted.value),
+    );
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "skillListingBudgetFraction") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "expected number") != null);
+}
+
+test "settings.json value validation reports a non-boolean autoMemoryEnabled" {
+    // The fail-open this guards: `getBool` returns null for a wrong-typed
+    // value exactly as it does for an absent key, so `auto_memory_enabled`
+    // stays null and `memory_gate.isAutoMemoryEnabled` falls through to its
+    // default-ON step. Auto memory then stays on although the user wrote it
+    // off, and without this entry nothing on stderr names the key.
+    const allocator = testing.allocator;
+    for ([_][]const u8{
+        "{\"autoMemoryEnabled\":\"false\"}",
+        "{\"autoMemoryEnabled\":0}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 1),
+            try reportInvalidSettingsValues(buf.writer(), "/home/u/.claude/settings.json", parsed.value),
+        );
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "autoMemoryEnabled") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "expected boolean") != null);
+    }
+
+    // The boolean spelling of the same key stays silent in both directions.
+    for ([_][]const u8{
+        "{\"autoMemoryEnabled\":false}",
+        "{\"autoMemoryEnabled\":true}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 0),
+            try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+        );
+    }
+}
+
+/// The accessor families `applySettingsJsonBridge` reads keys with, paired
+/// with the JSON shape each one accepts. The bridge calls them in one uniform
+/// shape -- `settings_sources.get<Family>(parsed.value, "<key>")` -- which is
+/// what makes the guard below able to read the bridge back out of its own
+/// source.
+const bridge_accessors = [_]struct { call: []const u8, shape: JsonShape }{
+    .{ .call = "settings_sources.getString(parsed.value, \"", .shape = .string },
+    .{ .call = "settings_sources.getBool(parsed.value, \"", .shape = .boolean },
+    .{ .call = "settings_sources.getInt(parsed.value, \"", .shape = .integer },
+    .{ .call = "settings_sources.getFloat(parsed.value, \"", .shape = .number },
+    .{ .call = "settings_sources.getObject(parsed.value, \"", .shape = .object },
+    .{ .call = "settings_sources.getArray(parsed.value, \"", .shape = .array },
+};
+
+test "settings.json validation covers every key the bridge reads" {
+    // `settings_keys` carries an invariant its doc comment states and nothing
+    // enforced: adding a bridged key means adding it here too. The sibling
+    // tests above only run schema -> parser for the TOML keys, so a bridged
+    // settings.json key left out of this table was invisible to the suite --
+    // and the omission is a silent fail-open, because a wrong-typed value is
+    // then dropped with no diagnostic at all.
+    //
+    // Read the bridge back out of its own source rather than restating the
+    // key list: a restated list would need the same edit the omission forgot.
+    const bridge_source = @embedFile("config_parse.zig");
+
+    var found: usize = 0;
+    for (bridge_accessors) |accessor| {
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, bridge_source, cursor, accessor.call)) |hit| {
+            const key_start = hit + accessor.call.len;
+            const key_len = std.mem.indexOfScalar(u8, bridge_source[key_start..], '"') orelse
+                return error.UnterminatedKeyLiteral;
+            const key = bridge_source[key_start .. key_start + key_len];
+            cursor = key_start + key_len;
+            found += 1;
+
+            const spec = for (settings_keys) |s| {
+                if (std.mem.eql(u8, s.name, key)) break s;
+            } else {
+                std.debug.print(
+                    "settings.json key '{s}' is bridged in config_parse.zig but absent from" ++
+                        " config_schema.settings_keys, so a wrong-typed value is dropped silently\n",
+                    .{key},
+                );
+                return error.UnvalidatedBridgedKey;
+            };
+
+            // The table must also accept the shape the bridge actually reads,
+            // or the diagnostic would name the wrong expected type.
+            const shape_ok = for (spec.shapes) |s| {
+                if (s == accessor.shape) break true;
+            } else false;
+            if (!shape_ok) {
+                std.debug.print(
+                    "settings.json key '{s}' is read as {s} but settings_keys does not accept that shape\n",
+                    .{ key, accessor.shape.name() },
+                );
+                return error.BridgedShapeNotAccepted;
+            }
+        }
+    }
+
+    // Guard the guard: if the bridge is ever refactored away from the uniform
+    // call shape the scan would silently find nothing and pass vacuously.
+    try testing.expect(found >= 15);
+}
+
 test "config schema: enum keys carry their value set" {
     const allocator = testing.allocator;
     var buf = std_io.StringBuilder.init(allocator);
@@ -562,8 +860,14 @@ test "config schema: enum keys carry their value set" {
     const approval = props.get("approval_mode").?.object;
     const en = approval.get("enum") orelse return error.MissingEnum;
     try testing.expect(en == .array);
-    try testing.expectEqual(@as(usize, 3), en.array.items.len);
-    try testing.expectEqualStrings("tiered-auto", en.array.items[0].string);
+    try testing.expectEqual(approval_modes.len, en.array.items.len);
+    // The built-in value leads: a schema that omitted it would call the key's
+    // own default invalid.
+    try testing.expectEqualStrings(
+        @import("config.zig").default_approval_mode,
+        en.array.items[0].string,
+    );
+    try testing.expectEqualStrings("tiered-auto", en.array.items[1].string);
 
     // A free-form string key must NOT carry an enum.
     const base_url = props.get("provider_base_url").?.object;

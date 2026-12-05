@@ -127,7 +127,14 @@ pub const Emitter = struct {
     }
 
     /// Emit a `started` event for a hook run (reference `emitHookStarted`).
+    ///
+    /// Four events never produce one, "even with this flag"
+    /// (`hook_event.emitsStartedEvent`). The carve-out lives HERE rather than
+    /// at the call site because it is a property of the stream event, not of
+    /// any one runner: a second emitter of starts -- a background drain, a
+    /// future prompt-hook path -- must inherit it rather than re-derive it.
     pub fn emitStarted(self: *Emitter, event: hook_event.Event, hook_id: []const u8, hook_name: []const u8) void {
+        if (!hook_event.emitsStartedEvent(event)) return;
         self.dispatch(event, .{
             .phase = .started,
             .hook_id = hook_id,
@@ -288,6 +295,30 @@ test "hook_events: SessionStart emits even when SDK toggle is off" {
     instance.emitResponse(.session_start, "id-3", "boot", "", "", 0, .success);
     try testing.expectEqual(@as(usize, 1), Capture.started_count);
     try testing.expectEqual(@as(usize, 1), Capture.response_count);
+}
+
+test "bench-r17: SessionEnd emits no started event even with every event on" {
+    Capture.reset();
+    resetForTest();
+    defer resetForTest();
+
+    instance.setListener(Capture.onEvent);
+    // `--include-hook-events` is on, which is exactly the case the docs carve
+    // out: "never produce a hook_started event, even with this flag."
+    instance.setAllEnabled(true);
+    instance.emitStarted(.session_end, "se1", "/tmp/hook.sh");
+    instance.emitStarted(.notification, "n1", "/tmp/hook.sh");
+    instance.emitStarted(.pre_compact, "pc1", "/tmp/hook.sh");
+    instance.emitStarted(.post_compact, "pc2", "/tmp/hook.sh");
+    try testing.expectEqual(@as(usize, 0), Capture.started_count);
+
+    // `hook_progress` is NOT carved out for those events, so it still flows.
+    instance.emitProgress(.session_end, "se1", "/tmp/hook.sh", "working", "");
+    try testing.expectEqual(@as(usize, 1), Capture.progress_count);
+
+    // And an event outside the set is unaffected.
+    instance.emitStarted(.pre_tool_use, "pt1", "/tmp/guard.sh");
+    try testing.expectEqual(@as(usize, 1), Capture.started_count);
 }
 
 test "hook_events: statusMessage invokes the spinner callback" {

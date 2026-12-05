@@ -1,0 +1,50 @@
+{
+  "id": "slash-mcp-lists-a-configured-server",
+  "title": "/mcp lists a configured MCP server by the name the config gave it",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "Documented: '/mcp ... Run with no argument to open the interactive list'. The server name is the scenario's own, so finding it on the screen proves the list is built from the configuration rather than matching anything either CLI wrote; nothing is asserted about the connection state shown beside it, because that is each CLI's own wording. The server is a real stdio MCP server (the scripted tier's fixture) passed with --mcp-config rather than through a project .mcp.json, so the session opens on its prompt instead of on a project-approval dialog. Nothing may reach the model: listing servers is local.",
+
+  "timeout_sec": 240,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {"copy": "../scenarios/mcp/.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "benchtuisrv": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"}
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {"args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]},
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "/mcp"},
+    {"op": "expect", "value": "benchtuisrv", "timeout_sec": 60},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 45},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "benchtuisrv",
+     "because": "the list names the server the configuration declared"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "listing servers is local work"},
+    {"type": "process_running",
+     "because": "the list has to be closable"}
+  ]
+}

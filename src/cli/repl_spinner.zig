@@ -5,6 +5,7 @@ const clock = @import("../core/clock.zig");
 const http_common = @import("../providers/common.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const spinner_glyph = @import("../core/spinner_glyph.zig");
+const streaming_child = @import("../core/streaming_child.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
 const THINKING_INPUT_POLL_INTERVAL_NS: u64 = 8 * std.time.ns_per_ms;
@@ -32,9 +33,36 @@ fn currentGlyphSet() [spinner_glyph.SET_LEN][]const u8 {
     return spinner_glyph.defaultCharacters(term, is_darwin);
 }
 
+/// A block of lines appended as one unit, named so it can be taken back
+/// later -- Ctrl+O's expanded tool detail.
+///
+/// It is a pair of positions in the transcript's LIFETIME, not indices and
+/// not a count from either end, because neither of those survives the two
+/// things that happen between appending a block and collapsing it: the front
+/// evicts once `max_lines` is reached (so a saved `lines.items.len`, and the
+/// difference between two of them, name different rows afterwards -- when the
+/// transcript is already full the difference is a flat zero), and a turn can
+/// append under the block (so "the last N lines" is somebody else's content).
+pub const LineSpan = struct {
+    /// Lifetime position of the first line in the block.
+    start: usize = 0,
+    /// One past the lifetime position of the last line.
+    end: usize = 0,
+
+    pub const none: LineSpan = .{ .start = 0, .end = 0 };
+
+    pub fn isEmpty(self: LineSpan) bool {
+        return self.end <= self.start;
+    }
+};
+
 pub const UiTranscript = struct {
     lines: std.array_list.Managed([]u8),
     max_lines: usize,
+    /// How many lines have left the transcript from the front over its
+    /// lifetime (front eviction, plus `clear`). `evicted + index` is a line's
+    /// lifetime position, which is what a `LineSpan` records.
+    evicted: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_lines: usize) UiTranscript {
         return .{
@@ -53,7 +81,18 @@ pub const UiTranscript = struct {
     /// doesn't share screen space with the cheat-sheet banner.
     pub fn clear(self: *UiTranscript, allocator: std.mem.Allocator) void {
         for (self.lines.items) |line| allocator.free(line);
+        // Everything that was here left from the front as far as lifetime
+        // positions are concerned, so `end()` stays monotonic and any span
+        // recorded before the clear now names rows that are gone -- which is
+        // the truth, and makes `removeSpan` on a stale span a no-op.
+        self.evicted += self.lines.items.len;
         self.lines.clearRetainingCapacity();
+    }
+
+    /// One past the lifetime position of the last line: the `start` a block
+    /// appended next would get.
+    pub fn end(self: *const UiTranscript) usize {
+        return self.evicted + self.lines.items.len;
     }
 
     pub fn appendLine(self: *UiTranscript, allocator: std.mem.Allocator, line: []const u8) !void {
@@ -75,7 +114,37 @@ pub const UiTranscript = struct {
                 const dropped = self.lines.orderedRemove(0);
                 allocator.free(dropped);
             }
+            self.evicted += overflow;
         }
+    }
+
+    /// Drop the lines a `LineSpan` names, and report how many were still
+    /// there to drop. Whatever of the span has already been evicted from the
+    /// front is simply not there to remove, and a span from before a `clear`
+    /// removes nothing.
+    ///
+    /// The span is CONSUMED -- reset to `.none` -- because removing lines
+    /// from the middle shifts the lifetime positions of every line after
+    /// them. A span recorded before this call would therefore name the wrong
+    /// rows, including this span itself on a second call, so only one span
+    /// may be live at a time: record a span, remove it, record the next. A
+    /// span recorded AFTER this call is unaffected, since `end()` moves down
+    /// with the lines.
+    pub fn removeSpan(self: *UiTranscript, allocator: std.mem.Allocator, span_ref: *LineSpan) usize {
+        const span = span_ref.*;
+        span_ref.* = .none;
+        if (span.isEmpty()) return 0;
+        const lo_pos = @max(span.start, self.evicted);
+        const hi_pos = @min(span.end, self.end());
+        if (hi_pos <= lo_pos) return 0;
+        const lo = lo_pos - self.evicted;
+        const hi = hi_pos - self.evicted;
+        var i = hi;
+        while (i > lo) : (i -= 1) {
+            const dropped = self.lines.orderedRemove(i - 1);
+            allocator.free(dropped);
+        }
+        return hi - lo;
     }
 
     pub fn appendText(self: *UiTranscript, allocator: std.mem.Allocator, text: []const u8) !void {
@@ -760,6 +829,81 @@ fn sleepWithInputPolling(done: *std.atomic.Value(bool), state: *SpinnerState, du
     }
 }
 
+/// Does this key, pressed while the agent is working, abort the in-flight
+/// turn?
+///
+/// Documented, and both halves are single-press:
+///   * "`Esc` | Interrupt Claude, or close a dialog | Stop the current
+///     response or tool call mid-turn so you can redirect."
+///   * "`Ctrl+C` | Interrupt, or clear input | Interrupts a running
+///     operation."
+/// (code.claude.com/docs/en/interactive-mode, General controls.)
+///
+/// The press count is deliberately not an input. A bare Esc used to need
+/// `count >= 2`, so the first press only printed "press Esc or Ctrl+C again to
+/// cancel" and the turn ran to completion -- the reply it was told to abandon
+/// still arrived, was still billed and still landed in the transcript. The
+/// second Esc has its own documented job ("`Esc` + `Esc` | Clear input draft,
+/// or rewind"), so it was never a confirmation of the first.
+///
+/// Pure: the caller owns the counter, the write and the cancel.
+fn thinkingKeyInterruptsTurn(is_cancel_key: bool, is_bare_escape: bool) bool {
+    return is_cancel_key or is_bare_escape;
+}
+
+/// How long `pollInputDuringThinking` waits for the rest of an escape
+/// sequence before concluding the Escape byte was BARE, split into rounds.
+///
+/// A single 30 ms window was good enough while a bare Esc merely printed
+/// "[press Esc or Ctrl+C again to cancel]" and the cancel needed a second
+/// press: a false positive cost one stray hint line. One Esc now cancels the
+/// turn outright -- `cancel_requested` plus `http_common.requestCancel(.hard)`,
+/// which kills the provider's curl child -- so the same false positive
+/// silently destroys a reply nobody asked to abandon. Any CSI sequence whose
+/// bytes straggle across the window reads as a bare Escape: an arrow key, a
+/// mouse-wheel event or a Kitty-encoded key over ssh, tmux or a loaded pty.
+///
+/// So the predicate is made as strong as the action it feeds: the wait is
+/// re-polled until the whole budget is spent, and only an entirely empty
+/// budget counts as bare. A sequence that arrives on time still costs just
+/// the first round, and a genuinely bare Esc costs the full budget once --
+/// imperceptible next to the turn it is cancelling. The single-press
+/// semantics are unchanged (`thinkingKeyInterruptsTurn`); this tightens only
+/// what gets to call itself a press.
+const ESC_FOLLOWUP_ROUND_MS: i32 = 30;
+const ESC_FOLLOWUP_ROUNDS: usize = 5;
+
+/// Is stdin still silent after the whole follow-up budget, i.e. was the
+/// Escape really bare?
+///
+/// `poll_once` answers "did a byte become ready within `timeout_ms`?" and is
+/// a parameter so the budget logic is testable without a pty. It is polled at
+/// most `ESC_FOLLOWUP_ROUNDS` times and stops at the first ready round, so an
+/// ordinary escape sequence pays nothing for the longer budget.
+fn bareEscapeConfirmed(
+    ctx: *anyopaque,
+    poll_once: *const fn (ctx: *anyopaque, timeout_ms: i32) bool,
+) bool {
+    var round: usize = 0;
+    while (round < ESC_FOLLOWUP_ROUNDS) : (round += 1) {
+        if (poll_once(ctx, ESC_FOLLOWUP_ROUND_MS)) return false;
+    }
+    return true;
+}
+
+/// `bareEscapeConfirmed`'s real poll: one `poll(2)` on stdin for `timeout_ms`.
+/// `ctx` is unused (the fd is process-global); it exists so the fake in the
+/// test can carry state through the same signature.
+fn pollStdinReadable(ctx: *anyopaque, timeout_ms: i32) bool {
+    _ = ctx;
+    var fds = [1]std.posix.pollfd{.{
+        .fd = std.Io.File.stdin().handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&fds, timeout_ms) catch 0) != 0;
+}
+
 /// Non-blocking poll of stdin for ESC, Ctrl+C, arrow keys, and typed text
 /// while the agent is working. Called from both the idle (spinner) path
 /// and the streaming path so interrupts work in all thinking states.
@@ -781,15 +925,29 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     const is_escape = byte[0] == 0x1b;
     var is_bare_escape = false;
 
+    // Ctrl+B: "Press Ctrl+B to move a regular Bash tool invocation to the
+    // background ... Claude Code can respond to new prompts while the command
+    // continues executing" (code.claude.com/docs/en/interactive-mode).
+    //
+    // It has to be handled HERE and nowhere else: while a tool call is in
+    // flight this poll is the only thing reading the keyboard, so a chord the
+    // prompt's own input loop owns is simply never seen. `requestBackground`
+    // is read by the `streaming_child.run` loop that is driving the command.
+    if (byte[0] == 0x02) {
+        streaming_child.requestBackground();
+        state.write_mutex.lock(rt.io) catch {};
+        const msg = "\r\x1b[2K\x1b[33m[moving the command to the background]\x1b[0m\n";
+        _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+        state.write_mutex.unlock(rt.io);
+        return;
+    }
+
     if (is_escape) {
-        // Check if bare Escape (no CSI follow-up within 30ms)
-        var poll2 = [1]std.posix.pollfd{.{
-            .fd = std.Io.File.stdin().handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready2 = std.posix.poll(&poll2, 30) catch 0;
-        if (ready2 == 0) {
+        // Bare Escape only when the WHOLE follow-up budget stayed empty --
+        // see `ESC_FOLLOWUP_ROUND_MS` for why one 30 ms window is no longer
+        // enough now that a single press cancels the turn.
+        var poll_token: u8 = 0;
+        if (bareEscapeConfirmed(@ptrCast(&poll_token), pollStdinReadable)) {
             is_bare_escape = true;
         } else {
             // Read the rest of the escape sequence (arrow keys, mouse, Kitty keys).
@@ -940,7 +1098,25 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         return;
     }
 
-    if (is_cancel_key or is_bare_escape) {
+    if (thinkingKeyInterruptsTurn(is_cancel_key, is_bare_escape)) {
+        // ONE Esc interrupts the turn. Documented: "`Esc` | Interrupt Claude,
+        // or close a dialog | Stop the current response or tool call mid-turn
+        // so you can redirect. Claude keeps the work done so far."
+        // (code.claude.com/docs/en/interactive-mode). The second press is what
+        // the docs give its own row to, and it does something else entirely --
+        // "`Esc` + `Esc` | Clear input draft, or rewind" -- so it was never a
+        // confirmation of the first.
+        //
+        // This used to need `count >= 2` for a bare Esc, so a single press
+        // only printed "press Esc or Ctrl+C again to cancel" and the turn ran
+        // to completion. That is not a cosmetic difference: the reply it was
+        // asked to abandon still arrives, is still billed, and still lands in
+        // the transcript. `requestCancel` kills the in-flight curl child
+        // (`providers/common.killActiveChild`), so the bytes after the
+        // interrupt never reach the client at all.
+        //
+        // The press count is still tracked, because the force-exit path above
+        // reads `cancel_requested` and a second Ctrl+C there is the hard exit.
         const now_s = clock.nowSeconds();
         const last = state.last_escape_ts.load(.acquire);
         if (now_s - last > 3) {
@@ -950,20 +1126,13 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         }
         state.last_escape_ts.store(now_s, .release);
 
-        const count = state.escape_press_count.load(.acquire);
-        if (count >= 2 or is_cancel_key) {
-            state.cancel_requested.store(true, .release);
-            // Esc-Esc / Ctrl+C is a hard interrupt: record the reason so the
-            // agent loop's abort path emits the interruption message (task 22.1).
-            http_common.requestCancel(.hard);
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
-            state.write_mutex.unlock(rt.io);
-        } else {
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").len);
-            state.write_mutex.unlock(rt.io);
-        }
+        state.cancel_requested.store(true, .release);
+        // Esc / Ctrl+C is a hard interrupt: record the reason so the agent
+        // loop's abort path emits the interruption message (task 22.1).
+        http_common.requestCancel(.hard);
+        state.write_mutex.lock(rt.io) catch {};
+        _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
+        state.write_mutex.unlock(rt.io);
         return;
     }
 
@@ -1797,6 +1966,32 @@ pub fn sanitizePromptText(input: []const u8, out: []u8) []const u8 {
     return normalizeFileUriTokens(clean, out);
 }
 
+/// `sanitizePromptText` with no length ceiling.
+///
+/// The fixed-buffer form above silently truncates at 16 KiB -- both its own
+/// `tmp` and whatever `out` the caller supplied -- because `sanitizeTextInternal`
+/// and `normalizeFileUriTokens` both stop when the output is full. For the hint
+/// lines and labels that is fine, and for the prompt the user is about to SEND
+/// it is not: a large pasted log would be cut off with nothing said. The
+/// submit path uses this variant so what the model gets is what the user
+/// typed.
+///
+/// Sizing is exact rather than guessed: `sanitizeTextInternal` only ever drops
+/// bytes or expands one tab into `TAB_WIDTH` spaces, and
+/// `normalizeFileUriTokens` only ever drops bytes (a percent escape shrinks
+/// three bytes to one).
+pub fn sanitizePromptTextAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const tmp = try allocator.alloc(u8, input.len * TAB_WIDTH + 1);
+    defer allocator.free(tmp);
+    const clean = sanitizeTextInternal(input, tmp, true, true);
+
+    const scratch = try allocator.alloc(u8, clean.len + 1);
+    defer allocator.free(scratch);
+    const normalized = normalizeFileUriTokens(clean, scratch);
+
+    return allocator.dupe(u8, normalized);
+}
+
 pub fn sanitizeTextInternal(input: []const u8, out: []u8, keep_newlines: bool, trim_edges: bool) []const u8 {
     var o: usize = 0;
     var i: usize = 0;
@@ -1896,6 +2091,104 @@ pub fn hexNibble(ch: u8) ?u8 {
 }
 
 const testing = std.testing;
+
+// Bench tui `ctrl-o-toggles-the-transcript-and-returns`: Ctrl+O appends the
+// expanded tool detail and a second press has to take back exactly what it
+// appended -- no more, and nothing that was there before.
+test "removeSpan drops only the block it names" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "kept one");
+    try t.appendLine(allocator, "kept two");
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    try t.appendLine(allocator, "detail c");
+
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try std.testing.expectEqual(@as(usize, 3), t.removeSpan(allocator, &span));
+    try std.testing.expect(span.isEmpty());
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("kept one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("kept two", t.lines.items[1]);
+}
+
+// The Ctrl+O accounting used to measure the block it appended as
+// `lines.items.len` after minus before. A FULL transcript evicts one line
+// from the front for every line appended, so that difference is a flat zero:
+// the second press collapsed nothing and appended a second copy of the whole
+// detail store instead, pushing the real transcript out the front.
+test "a detail block appended to a full transcript is taken back exactly" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 4);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "turn one");
+    try t.appendLine(allocator, "turn two");
+    try t.appendLine(allocator, "turn three");
+    try t.appendLine(allocator, "turn four");
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    // The transcript was already at its cap, so the append freed nothing up:
+    // the two detail lines are there and two turns were evicted for them.
+    try std.testing.expectEqual(@as(usize, 4), t.lines.items.len);
+
+    try std.testing.expectEqual(@as(usize, 2), t.removeSpan(allocator, &span));
+    for (t.lines.items) |line| {
+        try std.testing.expect(std.mem.indexOf(u8, line, "detail ") == null);
+    }
+    try std.testing.expectEqualStrings("turn three", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn four", t.lines.items[1]);
+}
+
+// Eviction can take part of the block, or all of it, before the second press
+// arrives. What is gone is not removed twice, and the lines that outlived it
+// are left alone.
+test "removeSpan survives the block itself being partly evicted" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 3);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try t.appendLine(allocator, "turn after one");
+    try t.appendLine(allocator, "turn after two");
+
+    // "detail a" was evicted to make room; only "detail b" is left of the
+    // block, and the two later lines must survive.
+    try std.testing.expectEqual(@as(usize, 1), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("turn after one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn after two", t.lines.items[1]);
+
+    // Asking again removes nothing rather than eating the survivors: the
+    // span was consumed by the call that removed it.
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+}
+
+test "removeSpan on a span from before a clear removes nothing" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    t.clear(allocator);
+    try t.appendLine(allocator, "fresh session line");
+
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 1), t.lines.items.len);
+    try std.testing.expectEqualStrings("fresh session line", t.lines.items[0]);
+}
 
 test "deriveThinkingTopicTitle maps common progress text" {
     var out: [96]u8 = undefined;
@@ -2306,6 +2599,94 @@ test "clearPromptQueueLocked drops everything" {
     state.clearPromptQueueLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+}
+
+test "bench-r14: one Esc interrupts a streaming reply" {
+    // "`Esc` | Interrupt Claude, or close a dialog | Stop the current response
+    // or tool call mid-turn so you can redirect."
+    // (code.claude.com/docs/en/interactive-mode)
+    //
+    // The regression: a bare Esc needed a SECOND press, so the first one only
+    // printed "press Esc or Ctrl+C again to cancel" and the turn ran to
+    // completion -- the reply arrived, was billed, and landed in the
+    // transcript, which is the opposite of what the key is for.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
+    // Ctrl+C was always single-press and stays so.
+    try testing.expect(thinkingKeyInterruptsTurn(true, false));
+    // Anything that is neither key is typed text, not an interrupt.
+    try testing.expect(!thinkingKeyInterruptsTurn(false, false));
+}
+
+test "bench-r14: a straggling escape sequence is not a bare Escape" {
+    // Now that ONE Esc cancels the turn (killing the provider's curl child),
+    // mis-reading an arrow key / mouse wheel / Kitty key whose bytes arrive
+    // split across the follow-up window destroys a reply nobody asked to
+    // abandon. The old detector was a single 30 ms poll: one empty window and
+    // it committed. So the budget has to outlast a straggling sequence.
+    const Fake = struct {
+        rounds: usize = 0,
+        ready_on_round: usize,
+        last_timeout_ms: i32 = -1,
+
+        fn poll(ctx: *anyopaque, timeout_ms: i32) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.rounds += 1;
+            self.last_timeout_ms = timeout_ms;
+            return self.rounds == self.ready_on_round;
+        }
+    };
+
+    // The regression itself: the sequence's next byte lands in the third
+    // window. One 30 ms poll called this bare and cancelled the turn.
+    var late = Fake{ .ready_on_round = 3 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&late), Fake.poll));
+    try testing.expectEqual(@as(usize, 3), late.rounds);
+
+    // A prompt sequence costs exactly one round, so the longer budget is free
+    // for every well-behaved terminal.
+    var prompt_seq = Fake{ .ready_on_round = 1 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&prompt_seq), Fake.poll));
+    try testing.expectEqual(@as(usize, 1), prompt_seq.rounds);
+
+    // Nothing ever arrives: a genuine bare Escape, after the whole budget.
+    var never = Fake{ .ready_on_round = 0 };
+    try testing.expect(bareEscapeConfirmed(@ptrCast(&never), Fake.poll));
+    try testing.expectEqual(ESC_FOLLOWUP_ROUNDS, never.rounds);
+    try testing.expectEqual(ESC_FOLLOWUP_ROUND_MS, never.last_timeout_ms);
+
+    // The budget must be strictly longer than the single window it replaced,
+    // or this is the old detector with extra steps.
+    try testing.expect(ESC_FOLLOWUP_ROUNDS > 1);
+
+    // And the single-press semantics the budget feeds are untouched.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
+}
+
+test "bench-r14: the allocating prompt sanitizer does not truncate at 16 KiB" {
+    const allocator = testing.allocator;
+    // The fixed-buffer form silently stops at 16 KiB, which for the prompt
+    // about to be SENT means a large pasted block is cut off with nothing
+    // said. Build one comfortably past that and check it survives whole.
+    const line = "filler line with enough text to matter\n";
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(allocator);
+    try big.appendSlice(allocator, "HEAD-MARKER\n");
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) try big.appendSlice(allocator, line);
+    try big.appendSlice(allocator, "TAIL-MARKER");
+
+    const cleaned = try sanitizePromptTextAlloc(allocator, big.items);
+    defer allocator.free(cleaned);
+
+    try testing.expect(cleaned.len > 16 * 1024);
+    try testing.expect(std.mem.startsWith(u8, cleaned, "HEAD-MARKER\n"));
+    try testing.expect(std.mem.endsWith(u8, cleaned, "TAIL-MARKER"));
+
+    // The fixed-buffer form is what loses the tail -- kept here so the
+    // difference is a fact rather than a claim.
+    var small: [16 * 1024]u8 = undefined;
+    const truncated = sanitizePromptText(big.items, small[0..]);
+    try testing.expect(!std.mem.endsWith(u8, truncated, "TAIL-MARKER"));
 }
 
 var debug_log_spinner: ?std.Io.File = null;

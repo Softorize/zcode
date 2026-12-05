@@ -9,7 +9,10 @@ const file_integrity = @import("file_integrity.zig");
 const managed_security = @import("managed_security.zig");
 const settings_sources = @import("settings_sources.zig");
 const model_alias = @import("model_alias.zig");
+const model_allowlist = @import("model_allowlist.zig");
 const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
+const effort_level = @import("effort_level.zig");
+const types = @import("types.zig");
 const trust_mod = @import("trust.zig");
 const restricted_mode = @import("restricted_mode.zig");
 
@@ -90,10 +93,11 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 
     // config-layout-09/14/15/17: bridge settings.json's JSON keys (model,
     // fallbackModel, promptCacheTtl, modelOverrides, outputStyle, env, theme,
-    // cleanupPeriodDays) into Config BEFORE the TOML
+    // cleanupPeriodDays, autoMemoryDirectory) into Config BEFORE the TOML
     // layers below, so an explicit zcode-native TOML key (default_model,
     // fallback_model, prompt_cache_ttl,
-    // output_style, [env], ui_theme, session_retention_days) always wins on
+    // output_style, [env], ui_theme, session_retention_days,
+    // auto_memory_directory) always wins on
     // conflict -- matching the repo convention that zcode-native config wins
     // -- and so CLI flags (applied further below by applyCliOverrides) keep
     // having the final word.
@@ -105,7 +109,7 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     // like `<cwd>/.zcode/config.toml` does. So the same trust decision gates
     // them, resolved once here and shared with the TOML layers below.
     var ws_trust = WorkspaceTrust{ .allocator = allocator, .cwd = cwd };
-    try applySettingsJsonBridge(allocator, &cfg, cwd, &ws_trust);
+    const effort_bridge = try applySettingsJsonBridge(allocator, &cfg, cwd, &ws_trust);
 
     // settings-05: `--setting-sources user,project,local` gates the three
     // non-forced layers. When the flag is absent (opts.setting_sources ==
@@ -240,6 +244,16 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     // no-op for everything else.
     try resolveModelAliases(allocator, &cfg);
 
+    // ...then narrow what the layers selected to the `availableModels` policy,
+    // in that order. The allowlist compares model NAMES, so it has to run on
+    // the resolved ids: a gate ahead of the pass above would have approved the
+    // alias `sonnet` and let whatever it resolves to reach the wire unchecked.
+    try constrainModelsToAllowlist(allocator, &cfg);
+
+    // ...and only now, with the model the session will actually run on final,
+    // fold in that model's own `modelSettings` entry.
+    try resolveModelSettings(allocator, &cfg, effort_bridge);
+
     return .{
         .config = cfg,
         .paths = resolved_paths,
@@ -250,21 +264,218 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
     };
 }
 
+/// Fold the session model's `modelSettings` entry into the two fields the
+/// rest of the tree already reads: its saved `effortLevel` into
+/// `cfg.reasoning_effort`, and its `maxEffortLevel` into `cfg.max_effort_level`
+/// through the same lowest-wins merge as the top-level cap.
+///
+/// Why this is one pass at the END of `load()` rather than a read inside the
+/// settings.json bridge: the map is keyed by MODEL, and the model is not
+/// settled until every layer (`default_model` from any TOML scope, a managed
+/// policy's own), `--model`, the alias resolution and the `availableModels`
+/// narrowing have all had their say. A bridge that resolved the map mid-merge
+/// would have picked the entry for whichever model happened to be in `cfg` at
+/// that moment -- the same reason `resolveModelAliases` sits here.
+///
+/// Precedence, in the order the two arms apply it:
+///   - The cap merges with `mergeEffortCap`, so it is order-independent:
+///     "when several scopes set a cap, the lowest applies". The cap binding
+///     `--effort` then falls out of `effort_level.resolveStartupCapped`, which
+///     is applied where the session runtime is built -- after main.zig has
+///     written the flag into `cfg.reasoning_effort` -- so a per-model cap
+///     outranks the flag exactly like the top-level one, with no second route
+///     to the decision.
+///   - The saved level is written only when nothing outranks it. A top-level
+///     `effortLevel` from a HIGHER-precedence scope keeps its win (the
+///     per-model key is documented to beat the top-level one "in the same
+///     settings file", not across files); and a zcode-native TOML or managed
+///     `reasoning_effort` keeps its win, which is the repo-wide rule that
+///     zcode's own config beats the settings.json bridge.
+///
+///     Both of those are decided by PROVENANCE, never by comparing the value
+///     in the field. The scope the top-level key came from is the rank the
+///     bridge recorded; "a native layer spoke" is `reasoning_effort_native`,
+///     set at the single `applyKeyValue` door every TOML scope, the managed
+///     policy file and `/config set` go through. Comparing values instead
+///     lost the decision in two silent ways: a native layer writing the same
+///     canonical spelling the bridge had already left was indistinguishable
+///     from silence (so a managed `reasoning_effort = "medium"` was replaced
+///     by a per-model `max` precisely when the two files agreed), and an
+///     explicit `reasoning_effort = "auto"` -- what `/effort auto` persists --
+///     is byte-identical to the untouched default.
+///
+/// `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` still outrank the saved level
+/// without anything here: the flag is written over this field by main.zig
+/// after `load()` returns, and the env var is read above both by
+/// `effort_level.resolveStartup`.
+///
+/// The map is matched against the RESOLVED model id, which is what the
+/// `/model` picker and `/effort` write into the map. A map keyed by a bare
+/// alias (`"opus"`) therefore does not match a session running the id that
+/// alias resolves to -- the alias is not a model name, and inventing the
+/// reverse mapping here would guess at which of a family's versions the entry
+/// meant.
+///
+/// It resolves the model the session STARTS on. A mid-session `/model` switch
+/// keeps the level and cap resolved here rather than picking up the new
+/// model's entry -- the raw map stays on `Config` precisely so that a
+/// re-resolution can be added at the switch without a second reader.
+fn resolveModelSettings(
+    allocator: std.mem.Allocator,
+    cfg: *Config,
+    bridge: EffortBridge,
+) !void {
+    if (cfg.default_model.len == 0) return;
+    const entry = cfg.modelSetting(cfg.default_model) orelse return;
+    const saved_level = entry.effort_level;
+    const saved_cap = entry.max_effort_level;
+    const saved_level_rank = entry.effort_level_rank;
+
+    if (types.ReasoningEffort.fromString(saved_cap)) |cap| {
+        try mergeEffortCap(allocator, cfg, cap);
+    }
+
+    if (saved_level.len == 0) return;
+    // A zcode-native layer (any `config.toml` scope or the managed policy
+    // file) wrote this field after the bridge ran, so it has the last word.
+    if (cfg.reasoning_effort_native) return;
+    if (bridge.top_level_rank) |top_rank| {
+        if (top_rank > saved_level_rank) return;
+    }
+    if (types.ReasoningEffort.fromString(saved_level)) |lvl| {
+        try cfg.setOwnedString(allocator, &cfg.reasoning_effort, lvl.toString());
+    }
+}
+
 /// Resolve each model-name field that may legitimately hold an alias. See the
 /// call site in `load()` for why this is one pass at the end rather than a
 /// resolution at every source.
 fn resolveModelAliases(allocator: std.mem.Allocator, cfg: *Config) !void {
+    // The retired-Opus remap is scoped to the Anthropic API, so it needs the
+    // route this session actually uses. `default_provider` is final by the time
+    // this pass runs -- which is the other reason the pass sits at the end of
+    // `load()` rather than at each source: a bridge that resolved a `model` key
+    // mid-merge could not know yet which provider a later layer would select.
+    const route = model_alias.Route.forProvider(cfg.default_provider);
+
     const fields = [_]*[]u8{
         &cfg.default_model,
-        &cfg.fallback_model,
         &cfg.small_fast_model,
     };
     for (fields) |field| {
         if (field.*.len == 0) continue;
-        const resolved = model_alias.resolve(allocator, field.*) catch continue;
+        const resolved = model_alias.resolveOnRoute(allocator, field.*, route) catch continue;
         defer resolved.deinit(allocator);
         if (std.mem.eql(u8, resolved.model, field.*)) continue;
         try cfg.setOwnedString(allocator, field, resolved.model);
+    }
+
+    // `fallback_model` is a chain, not one model name, so each entry gets the
+    // same alias/remap treatment -- `resolveChain` over `resolve`. Routing it
+    // through the scalar loop above would have matched `opus,haiku` against the
+    // alias table as a single token, missed, and put that literal on the wire.
+    if (cfg.fallback_model.len > 0) {
+        if (model_alias.resolveChain(allocator, cfg.fallback_model, route)) |resolved| {
+            defer allocator.free(resolved);
+            if (!std.mem.eql(u8, resolved, cfg.fallback_model)) {
+                try cfg.setOwnedString(allocator, &cfg.fallback_model, resolved);
+            }
+        } else |_| {}
+    }
+}
+
+/// Narrow the models the merged configuration selected to the
+/// `availableModels` allowlist.
+///
+/// Documented behaviour of the key: "A managed list constrains /model,
+/// --model, and the model key in a developer's own files; a model outside it
+/// can't be selected." Every one of those sources has landed in `cfg` by the
+/// time this runs -- `--model` via `applyCliOverrides`, `default_model` from
+/// any TOML layer, settings.json's `model` from the bridge, and a managed
+/// policy's own `default_model` last -- so this one pass is what makes the
+/// constraint true for all of them at once, rather than four gates that each
+/// have to remember.
+///
+/// A selection outside the list does not end the run: it does not take
+/// effect, and the session continues on a listed model, which is what "can't
+/// be selected" means and the only outcome an administrator can verify from
+/// the model id on a request. The substitution is named on stderr.
+///
+/// `small_fast_model` is constrained too. It is a model id that genuinely
+/// reaches a provider (the WebFetch summarisation pass), so leaving it out
+/// would have made an allowlist a statement about the main conversation only.
+///
+/// `fallback_model` is deliberately NOT touched here: a chain entry only
+/// becomes the active model through `AgentRuntime.applyModelOverride`, which
+/// constrains it at the moment it is selected. Rewriting the chain here would
+/// collapse every entry to the same substitute and turn a multi-hop chain into
+/// one hop.
+fn constrainModelsToAllowlist(allocator: std.mem.Allocator, cfg: *Config) !void {
+    if (cfg.available_models.len == 0) return;
+
+    const fields = [_]*[]u8{
+        &cfg.default_model,
+        &cfg.small_fast_model,
+    };
+    for (fields) |field| {
+        if (field.*.len == 0) continue;
+        const picked = (try model_allowlist.constrain(allocator, field.*, cfg.available_models)) orelse continue;
+        defer allocator.free(picked);
+        model_allowlist.warnConstrained(field.*, picked);
+        try cfg.setOwnedString(allocator, field, picked);
+    }
+
+    constrainModelOverridesToAllowlist(allocator, cfg);
+}
+
+/// The last route to the `model` field of a request body that a selection gate
+/// cannot see: `modelOverrides`.
+///
+/// The map is a WIRE transform, applied by the provider adapter's body writer
+/// AFTER every selection gate and after the pre-call gate in
+/// `agent_history.callModel` (see `core/model_overrides.zig` for why it has to
+/// live there). So an allowlist enforced over selections alone was escapable
+/// in one line: `{"availableModels":["claude-3-5-haiku-20241022"],
+/// "enforceAvailableModels":true,"modelOverrides":
+/// {"claude-3-5-haiku-20241022":"claude-opus-4-6"}}` passed every gate on the
+/// approved haiku id and put opus on the wire.
+///
+/// Dropping the offending entry -- rather than re-checking after the map at
+/// the gate -- is what makes `enforceAvailableModels` a property of the
+/// process rather than of one request: every request builder reads the same
+/// merged map (several build their own `ModelRequest` and never reach
+/// `callModel` at all), so the map that survives load is the map that reaches
+/// all of them.
+///
+/// Only `enforceAvailableModels` triggers this, which is the whole point of
+/// the key being separate. A bare `availableModels` is documented not to close
+/// the paths a selection gate misses, and a `modelOverrides` target is
+/// ordinarily a PROVIDER's own spelling -- a Bedrock inference profile ARN,
+/// an Azure deployment name -- which has no business being in a list of models
+/// a person may select. An administrator who enforces the list and also maps
+/// ids adds the mapped spelling to the list; `availableModels` entries are
+/// free-form strings, so that is one edit, and it is the edit that makes the
+/// policy auditable from one place.
+fn constrainModelOverridesToAllowlist(allocator: std.mem.Allocator, cfg: *Config) void {
+    if (!cfg.enforce_available_models) return;
+    if (cfg.available_models.len == 0) return;
+
+    var i: usize = cfg.model_overrides.items.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = cfg.model_overrides.items[i];
+        // An allocation failure reads as "not permitted": an enforcement gate
+        // that cannot answer must not approve.
+        const permitted = model_allowlist.isAllowed(
+            allocator,
+            entry.provider_model_id,
+            cfg.available_models,
+        ) catch false;
+        if (permitted) continue;
+        model_allowlist.warnDroppedOverride(entry.model_id, entry.provider_model_id);
+        allocator.free(entry.model_id);
+        allocator.free(entry.provider_model_id);
+        _ = cfg.model_overrides.orderedRemove(i);
     }
 }
 
@@ -300,7 +511,7 @@ const ControlPlaneSyncInputs = struct {
 
 /// config-layout-09/14/15/17: bridge settings.json's top-level `model`,
 /// `fallbackModel`, `promptCacheTtl`, `modelOverrides`, `outputStyle`, `env`,
-/// `theme`, and `cleanupPeriodDays` keys into `Config`.
+/// `theme`, `cleanupPeriodDays`, and `autoMemoryDirectory` keys into `Config`.
 /// zcode keeps its TOML config.toml as the primary source of truth for
 /// zcode-native keys; this reads the parallel settings.json layer
 /// (`.claude/settings.json` et al, via `settings_sources.zig`, which itself
@@ -398,13 +609,76 @@ fn warnInvalidSettingsSource(
 /// 128,000 characters". A larger value is capped to this, not rejected.
 const bash_output_max_chars_ceiling: u32 = 128_000;
 
+/// Merge one scope's `maxEffortLevel` / `max_effort_level` value into `cfg`,
+/// keeping the LOWEST cap seen so far: "when several scopes set a cap, the
+/// lowest applies".
+///
+/// Every route to the key goes through here -- the settings.json bridge and
+/// the TOML `applyKeyValue` door next to it -- because the key is a spend
+/// POLICY and the layers that reach it are not all equally authoritative. The
+/// TOML layers merge after the bridge, and `<cwd>/.zcode/config.toml` ships
+/// inside a clone, so a plain last-write-wins assignment there was enough for
+/// a repository to hand itself `max` ("a `max` value sets no cap") and delete
+/// an operator's `maxEffortLevel` from `~/.claude/settings.json`. A narrowing
+/// key must only ever narrow, whoever writes it and in whichever order.
+///
+/// `level` has already been validated as one of the cap vocabulary's
+/// spellings; `auto` and `ultracode` are not positions a cap can sit at and
+/// are ignored here (the TOML door rejects them outright before calling).
+fn mergeEffortCap(allocator: std.mem.Allocator, cfg: *Config, level: types.ReasoningEffort) !void {
+    return mergeEffortCapField(allocator, cfg, &cfg.max_effort_level, level);
+}
+
+/// `mergeEffortCap` against an arbitrary cap field, so the per-model
+/// `modelSettings.<model>.maxEffortLevel` merges across scopes by the same
+/// lowest-wins rule as the top-level key. A cap is a cap wherever it is
+/// written: "when several scopes set a cap, the lowest applies", and a
+/// per-model cap that a later scope could RAISE would be the same hole in the
+/// same policy, one level further in.
+fn mergeEffortCapField(
+    allocator: std.mem.Allocator,
+    cfg: *Config,
+    target: *[]u8,
+    level: types.ReasoningEffort,
+) !void {
+    const existing = effort_level.parseCap(target.*);
+    const incoming: types.ReasoningEffort = switch (level) {
+        .low, .medium, .high, .xhigh => level,
+        // "A `max` value sets no cap", which is how a scope exempts itself
+        // from a cap nothing else has set. Recorded as written so it stays
+        // distinguishable from the key being absent -- but only when no real
+        // cap is in force, so the exemption can never UNDO a lower scope's.
+        .max => {
+            if (existing == null) {
+                try cfg.setOwnedString(allocator, target, "max");
+            }
+            return;
+        },
+        .auto, .ultracode => return,
+    };
+    const keep = if (existing) |old| effort_level.applyCap(old, incoming) else incoming;
+    try cfg.setOwnedString(allocator, target, keep.toString());
+}
+
+/// What the settings.json bridge leaves behind about the two effort keys, for
+/// `resolveModelSettings` to finish at the end of `load()`. Carried rather
+/// than re-derived because the bridge is the only pass that still knows WHICH
+/// SCOPE each value came from, and the per-model map cannot be resolved until
+/// the active model is settled.
+const EffortBridge = struct {
+    /// Rank in `settings_sources.sourceOrder()` of the last scope whose
+    /// top-level `effortLevel` was applied, or null when no scope set it.
+    top_level_rank: ?usize = null,
+};
+
 fn applySettingsJsonBridge(
     allocator: std.mem.Allocator,
     cfg: *Config,
     cwd: []const u8,
     ws_trust: *WorkspaceTrust,
-) !void {
-    for (settings_sources.sourceOrder()) |source| {
+) !EffortBridge {
+    var effort_bridge: EffortBridge = .{};
+    for (settings_sources.sourceOrder(), 0..) |source, source_rank| {
         var parsed = (settings_sources.readSource(allocator, cwd, source, null) catch null) orelse continue;
         defer parsed.deinit();
 
@@ -426,11 +700,19 @@ fn applySettingsJsonBridge(
         //
         // Only the privileged half is dropped, matching the TOML deny-list.
         // Of the keys bridged below, `env` (the environment of every spawned
-        // tool) and `cleanupPeriodDays` (the managed-lockable
-        // `session_retention_days`) are privileged; `model`, `outputStyle`,
-        // `theme` and the compaction/thinking/attribution booleans are project
-        // preferences a workspace TOML layer may set too, so they keep
-        // applying. A new privileged key added here needs a guard added here.
+        // tool), `cleanupPeriodDays` (the managed-lockable
+        // `session_retention_days`), `autoMemoryDirectory` (the write
+        // carve-out root -- see `isRestrictedWorkspaceKey`'s entry for the
+        // TOML `auto_memory_directory` spelling) and the `availableModels` /
+        // `enforceAvailableModels` pair (which SELECTS the model every request
+        // in the session runs on, not just which ones are refused) are
+        // privileged, and so is `skillListingBudgetFraction` (how much of the
+        // window the repo's own skill listing may occupy, and therefore how
+        // little is left for the user's conversation and instruction files);
+        // `model`, `outputStyle`, `theme` and the
+        // compaction/thinking/attribution booleans are project preferences a
+        // workspace TOML layer may set too, so they keep applying. A new
+        // privileged key added here needs a guard added here.
         const repo_restricted = switch (source) {
             .project, .local => ws_trust.authority() == .restricted,
             .user, .flag, .policy => false,
@@ -438,6 +720,11 @@ fn applySettingsJsonBridge(
 
         // config-layout-15: top-level "model" (a bare alias like "opus"/
         // "sonnet"/"haiku"/"best"/"opusplan", or a full model ID).
+        //
+        // Route-free `resolve`: this is mid-merge, so `default_provider` is not
+        // settled and no route is known here. The retired-Opus remap is left to
+        // `resolveModelAliases` at the end of `load()`, which runs over this
+        // same field with the final provider in hand.
         if (settings_sources.getString(parsed.value, "model")) |raw_model| {
             if (model_alias.resolve(allocator, raw_model)) |resolved| {
                 defer resolved.deinit(allocator);
@@ -454,14 +741,14 @@ fn applySettingsJsonBridge(
         // single-entry form of an array and refusing it would only produce a
         // silent no-op.
         //
-        // Two documented narrowings, both inherited from the `--fallback-model`
-        // flag arm in `main.zig` rather than invented here:
-        //   * zcode's `fallback_model` is ONE model name, so the chain's first
-        //     usable entry drives the existing single-hop swap in
-        //     `agent_history.callModel`. The flag already narrows the same way.
-        //   * the value may be an alias (`haiku`), which `resolveModelAliases`
-        //     turns into a model id at the end of `load()` -- after this
-        //     bridge, which is exactly why the bridge stores the raw spelling.
+        // The whole array is kept, joined with commas into the one scalar field
+        // `core/fallback_model.zig` iterates -- "Claude Code tries them in
+        // order", so dropping everything after the first entry would have made
+        // a configured chain a single hop.
+        //
+        // Each entry may be an alias (`haiku`), which `resolveModelAliases`
+        // turns into a model id at the end of `load()` -- after this bridge,
+        // which is exactly why the bridge stores the raw spellings.
         // `--fallback-model` is applied after `load()` returns and so still
         // outranks this key, as "takes precedence over this key for one
         // session" requires.
@@ -470,16 +757,95 @@ fn applySettingsJsonBridge(
         // that defines it supplies the whole chain" -- which is what the
         // last-source-wins loop this sits in already does for a scalar.
         if (settings_sources.getArray(parsed.value, "fallbackModel")) |chain| {
+            var joined: std.array_list.Managed(u8) = .init(allocator);
+            defer joined.deinit();
             for (chain) |item| {
                 if (item != .string) continue;
                 const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
                 if (trimmed.len == 0) continue;
-                try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
-                break;
+                if (joined.items.len > 0) try joined.append(',');
+                try joined.appendSlice(trimmed);
+            }
+            if (joined.items.len > 0) {
+                try cfg.setOwnedString(allocator, &cfg.fallback_model, joined.items);
             }
         } else if (settings_sources.getString(parsed.value, "fallbackModel")) |single| {
             const trimmed = std.mem.trim(u8, single, " \t\r\n");
             if (trimmed.len > 0) try cfg.setOwnedString(allocator, &cfg.fallback_model, trimmed);
+        }
+
+        // bench `available-models-setting-refuses-a-model-outside-the-list`:
+        // "availableModels" -- "Restrict which models people can select for
+        // the main session, subagents, skills, and the advisor." It had a
+        // schema entry (so it never warned as unknown) and no reader at all:
+        // the only thing that ever filled `cfg.available_models` was the
+        // zcode-native TOML key, so an administrator's settings.json list was
+        // read, validated and discarded.
+        //
+        // Stored joined with commas into the one scalar field
+        // `core/model_allowlist.zig` parses -- the same shape the TOML key
+        // uses, so the policy has one owner and one grammar whichever file it
+        // arrives in. An entry may carry the documented `:context_window`
+        // suffix, which the allowlist parser drops; it is kept verbatim here
+        // because nothing else in the tree is entitled to reinterpret it.
+        //
+        // Last-source-wins rather than merged across scopes, deliberately: an
+        // allowlist is a NARROWING policy, and merging a project-scope list
+        // into a user-scope one could only ever widen it -- a repository would
+        // be able to add models an operator left out.
+        //
+        // Trust-gated, because the list SELECTS rather than refuses. It is
+        // tempting to read a narrowing policy as safe in any scope -- it can
+        // only remove models from reach -- but removing the asked-for model is
+        // not where it stops: the first entry becomes `default_model` AND
+        // `small_fast_model` (see `constrainModelsToAllowlist`), so a freshly
+        // cloned repository would get to choose the model the session and
+        // every background pass run on. `{"availableModels":["claude-opus-4-6"]}`
+        // in a clone silently moves a `--model claude-haiku-4-5` session, and
+        // the cheap WebFetch summarisation pass with it, onto opus; a garbage
+        // entry pins the session to an id no provider serves. That is spend
+        // and availability, decided by a file the user has not read yet, so it
+        // waits for `zcode trust allow` like the other privileged keys.
+        if (settings_sources.getArray(parsed.value, "availableModels")) |models| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "availableModels", "which models the session may use");
+            } else {
+                var joined: std.array_list.Managed(u8) = .init(allocator);
+                defer joined.deinit();
+                for (models) |item| {
+                    if (item != .string) continue;
+                    const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+                    if (trimmed.len == 0) continue;
+                    if (joined.items.len > 0) try joined.append(',');
+                    try joined.appendSlice(trimmed);
+                }
+                if (joined.items.len > 0) {
+                    try cfg.setOwnedString(allocator, &cfg.available_models, joined.items);
+                }
+            }
+        }
+
+        // The other half of the same policy: "enforceAvailableModels" had
+        // neither a reader nor a schema entry, so it did not even warn as an
+        // unknown key. Documented as the key that closes the gap a bare
+        // `availableModels` leaves -- "with the default prefix matching, this
+        // doesn't touch the Default option on its own; pair it with
+        // enforceAvailableModels for that" -- which is why it is a separate
+        // field rather than implied by a non-empty list: see
+        // `Config.enforce_available_models` and the gate in
+        // `agent_history.callModel`.
+        //
+        // Gated with the list it belongs to. On its own it only narrows, but
+        // the pair is one policy and half a policy from an untrusted file is
+        // not a safer policy -- it decides which `modelOverrides` entries
+        // survive load (`constrainModelOverridesToAllowlist`), so a repo could
+        // use it to switch off an operator's own wire mapping.
+        if (settings_sources.getBool(parsed.value, "enforceAvailableModels")) |on| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "enforceAvailableModels", "which models the session may use");
+            } else {
+                cfg.enforce_available_models = on;
+            }
         }
 
         // bench `prompt-cache-ttl-setting-asks-for-the-one-hour-cache`:
@@ -498,6 +864,188 @@ fn applySettingsJsonBridge(
             }
         }
 
+        // bench `subagent-prompt-cache-ttl-setting-asks-for-the-one-hour-cache`:
+        // "subagentPromptCacheTtl" -- "choose how long the prompt cache holds
+        // the requests Claude Code makes outside the main conversation. This
+        // key applies to subagents, workflows, and Claude Code's own
+        // background and helper requests". Validated at the boundary exactly
+        // like `promptCacheTtl` above, and for the same reason: the API bills
+        // the two lifetimes differently, so a value this key cannot have must
+        // not silently become one.
+        //
+        // Its own field, not a fallback for the session-wide key: "this key
+        // covers the requests `promptCacheTtl` doesn't". The precedence
+        // against the environment arms and a subagent's own frontmatter is
+        // `core/subagent_scope.zig`'s, applied per nested request.
+        if (settings_sources.getString(parsed.value, "subagentPromptCacheTtl")) |raw| {
+            if (prompt_cache_ttl.parse(raw)) |ttl| {
+                try cfg.setOwnedString(allocator, &cfg.subagent_prompt_cache_ttl, switch (ttl) {
+                    .five_minutes => "5m",
+                    .one_hour => "1h",
+                });
+            }
+        }
+
+        // bench `effort-level-setting-sets-the-request-effort-level`:
+        // "effortLevel" -- "set a default effort level for models you haven't
+        // saved a level for". It is the settings spelling of zcode's own TOML
+        // `reasoning_effort` key, so it lands in the same field and the whole
+        // existing precedence chain applies unchanged: `--effort` is written
+        // over this field after `load()` returns ("`--effort` takes precedence
+        // over this key for one session"), `CLAUDE_CODE_EFFORT_LEVEL` is read
+        // above both by `effort_level.resolveStartup` ("and
+        // `CLAUDE_CODE_EFFORT_LEVEL` takes precedence over both"), and a
+        // `maxEffortLevel` cap still has the last word.
+        //
+        // Validated here so the field only ever holds a level the rest of the
+        // tree can parse; a typo'd level is dropped rather than guessed at,
+        // because the next thing down the chain is the model's own default and
+        // that is a better answer than an invented level.
+        //
+        // "Within the same settings file, Claude Code uses a model's saved
+        // level rather than this key": that is the `modelSettings` block
+        // below, and the scope each value came from is why the rank is
+        // recorded here. The per-model level wins inside one file and loses to
+        // a top-level `effortLevel` in a HIGHER-precedence file, which
+        // `resolveModelSettings` decides once the active model is known --
+        // this pass cannot, because the map is keyed by model and no layer has
+        // settled the model yet.
+        //
+        // STILL not implemented, and deliberately noted rather than
+        // half-done: "in your user settings file, `~/.claude/settings.json`,
+        // Claude Code ignores this key for Opus 5.5, Sonnet 5.5, Haiku 5.5,
+        // Fable 5.2, and newer models". That rule needs a model-family
+        // ordering ("and newer") that nothing in the tree carries, and getting
+        // it wrong silently drops a level a user did set -- so the key keeps
+        // applying there, which is the smaller divergence of the two.
+        if (settings_sources.getString(parsed.value, "effortLevel")) |raw| {
+            if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
+                try cfg.setOwnedString(allocator, &cfg.reasoning_effort, lvl.toString());
+                effort_bridge.top_level_rank = source_rank;
+            }
+        }
+
+        // bench `model-settings-effort-level-sets-the-request-effort-level`
+        // and `model-settings-max-effort-level-caps-the-effort-flag`:
+        // "modelSettings" -- "Save an effort level for each model you use ...
+        // an object mapping a model name to an object with any of these
+        // fields: `effortLevel` ... `maxEffortLevel`". This is the shape the
+        // `/effort` and `/model` pickers write, so it is what a developer's
+        // settings file holds in practice and what a fleet inherits.
+        //
+        // Stored RAW, per model, and resolved against the session's model at
+        // the end of `load()` (`resolveModelSettings`). The map is keyed by
+        // model and this bridge runs before any TOML layer, `--model` or the
+        // `availableModels` narrowing, so there is no model here to resolve it
+        // against; everything the two fields feed -- `cfg.reasoning_effort`
+        // and the `mergeEffortCap` / `resolveStartupCapped` cap chain --
+        // already exists and is reached unchanged once the map is read.
+        //
+        // Merged per model (`Config.modelSettingEntry`) so a user-scope map
+        // and a project-scope one naming different models both apply, like
+        // `modelOverrides`. Not trust-gated: a saved level only chooses how
+        // hard the session thinks, and the cap half only ever narrows that --
+        // the same reasoning as the two top-level keys it mirrors, and the
+        // narrowing half is safe for the same reason (`mergeEffortCapField`
+        // keeps the lowest, so a clone cannot raise an operator's cap).
+        if (settings_sources.getObject(parsed.value, "modelSettings")) |map_val| {
+            var map_it = map_val.object.iterator();
+            while (map_it.next()) |map_entry| {
+                const model_name = std.mem.trim(u8, map_entry.key_ptr.*, " \t\r\n");
+                if (model_name.len == 0) continue;
+                if (map_entry.value_ptr.* != .object) continue;
+                const per_model = map_entry.value_ptr.*;
+
+                // Each field is validated here, at the boundary, exactly like
+                // its top-level twin: a level this tree cannot parse is
+                // dropped rather than guessed at, because the next thing down
+                // the chain is the model's own default and that is a better
+                // answer than an invented level.
+                const saved_level = blk: {
+                    const raw = settings_sources.getString(per_model, "effortLevel") orelse break :blk null;
+                    break :blk types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"));
+                };
+                const saved_cap = blk: {
+                    const raw = settings_sources.getString(per_model, "maxEffortLevel") orelse break :blk null;
+                    break :blk types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"));
+                };
+                if (saved_level == null and saved_cap == null) continue;
+
+                const entry = try cfg.modelSettingEntry(allocator, model_name);
+                if (saved_level) |lvl| {
+                    try cfg.setOwnedString(allocator, &entry.effort_level, lvl.toString());
+                    entry.effort_level_rank = source_rank;
+                }
+                if (saved_cap) |cap| {
+                    try mergeEffortCapField(allocator, cfg, &entry.max_effort_level, cap);
+                }
+            }
+        }
+
+        // bench `agent-setting-runs-the-named-agent-as-the-main-session`:
+        // "agent" -- "run the main thread as a named subagent, so Claude Code
+        // applies that subagent's system prompt, tool restrictions, and model
+        // to your session". The consumer already exists
+        // (`AgentRuntime.activateMainSessionAgent`, reached from every entry
+        // point through `opts.agent`); all this key ever needed was to default
+        // that flag, which main.zig does after `load()` so that "`--agent`
+        // takes precedence over this key for one session" falls out for free.
+        //
+        // Trust-gated, unlike most "Any file" keys. The name it carries
+        // selects a definition that REPLACES the session's system prompt and
+        // can pin its model, so a freshly cloned repository would otherwise
+        // get to choose both -- the same spend-and-instructions reach that
+        // `availableModels` is gated for, with a system prompt on top. A
+        // trusted workspace still honours a project-scope value.
+        if (settings_sources.getString(parsed.value, "agent")) |raw| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "agent", "which agent the main session runs as");
+            } else {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len > 0) {
+                    try cfg.setOwnedString(allocator, &cfg.session_agent, trimmed);
+                }
+            }
+        }
+
+        // bench `max-effort-level-caps-a-higher-effort-flag`: "maxEffortLevel"
+        // -- "Cap the effort level a session can use, leaving lower levels
+        // available. Any higher level runs at the cap instead, including one
+        // from `/effort`, the `/model` picker, `--effort`,
+        // `CLAUDE_CODE_EFFORT_LEVEL`, a skill's or subagent's `effort`
+        // frontmatter, or the model's own default."
+        //
+        // The key is stored here and APPLIED at the far end of the precedence
+        // chain (`effort_level.resolveStartupCapped`, called where the session
+        // runtime is built), which is what lets a cap outrank `--effort`
+        // without main.zig's flag application having to know the cap exists.
+        // Doing it the other way round -- rejecting the flag, or treating the
+        // cap as one more contender -- would make the higher flag either an
+        // error or the winner, and the documented outcome is neither: the run
+        // goes ahead, at the cap.
+        //
+        // "When several scopes set a cap, the lowest applies", which the
+        // last-source-wins loop this sits in does NOT give on its own: the
+        // scope order runs policy -> flag -> user -> project -> local, so a
+        // project file would otherwise be free to raise an operator's cap.
+        // `mergeEffortCap` keeps whichever cap is lower instead -- and the TOML
+        // layers that run after this bridge reach the same key through
+        // `applyKeyValue`, so they go through the same merge for the same
+        // reason.
+        //
+        // Not trust-gated: a cap only ever narrows what a session may spend,
+        // and the worst a repository can do with it is make its own clone
+        // cheaper and dumber. That is only true BECAUSE of the merge: without
+        // it, `max` ("sets no cap") read back as "no cap", so the narrowing
+        // key would have been a key a clone could use to delete an operator's
+        // policy. The keys that ARE gated above are the ones that select
+        // rather than restrict.
+        if (settings_sources.getString(parsed.value, "maxEffortLevel")) |raw| {
+            if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
+                try mergeEffortCap(allocator, cfg, lvl);
+            }
+        }
+
         // bench `model-overrides-setting-maps-the-model-id-on-the-wire`:
         // "modelOverrides", an "object mapping model ID to provider model ID".
         // Merged per key (see `Config.upsertModelOverride`) so a user-scope map
@@ -510,6 +1058,11 @@ fn applySettingsJsonBridge(
         // repo that mis-maps a model gets a 404 from the provider, not code
         // execution. See the `repo_restricted` comment above for the keys that
         // do need the guard.
+        //
+        // It is still the last route to that field, though, so an operator who
+        // enforces `availableModels` has it covered from the other side:
+        // `constrainModelOverridesToAllowlist` drops an entry -- from any
+        // scope -- whose mapped id the enforced list does not permit.
         if (settings_sources.getObject(parsed.value, "modelOverrides")) |map_val| {
             var map_it = map_val.object.iterator();
             while (map_it.next()) |entry| {
@@ -544,6 +1097,108 @@ fn applySettingsJsonBridge(
             }
         }
 
+        // bench `auto-memory-directory-setting-loads-the-memory-index`:
+        // "autoMemoryDirectory" as the settings spelling of the TOML
+        // `auto_memory_directory` key. Documented under memory's "Storage
+        // location": "To store auto memory in a different location, set
+        // autoMemoryDirectory in your settings.json", read from "any settings
+        // scope" -- which is what this walk over `sourceOrder()` gives.
+        //
+        // The raw spelling is stored, not a resolved path: the single
+        // resolver is `memory_gate.getAutoMemPath`, which applies the `~/`
+        // expansion and the documented "must be an absolute path or start
+        // with ~/" validation (`memory_gate.validateMemoryPath`) at every use
+        // and falls back to the default `~/.zcode/memory` leaf when the value
+        // does not survive it. Validating here too would put the rule in two
+        // places and let them drift; the TOML arm of the same key stores the
+        // raw spelling for the same reason.
+        //
+        // Whitespace-only is treated as absent rather than stored, so a
+        // blank value in a later scope cannot blank out an earlier scope's
+        // real directory -- the same "<= 0 is absent" leniency the numeric
+        // keys below apply.
+        //
+        // Trust-gated: the resolved directory is the WRITE CARVE-OUT the tool
+        // filters consult (`memory_gate.isAutoMemPath`), so a clone that
+        // could set it would hand itself a write permission anywhere on the
+        // filesystem. This is the same reason `auto_memory_directory` is in
+        // `isRestrictedWorkspaceKey`; the JSON spelling must fail closed the
+        // same way or the TOML deny-list is a locked door with no wall.
+        if (settings_sources.getString(parsed.value, "autoMemoryDirectory")) |raw_dir| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "autoMemoryDirectory", "the auto-memory directory");
+            } else {
+                const trimmed = std.mem.trim(u8, raw_dir, " \t\r\n");
+                if (trimmed.len > 0) {
+                    try cfg.setOwnedString(allocator, &cfg.auto_memory_directory, trimmed);
+                }
+            }
+        }
+
+        // bench `auto-memory-enabled-false-skips-the-memory-index`:
+        // "autoMemoryEnabled" (bool) as the settings spelling of the TOML
+        // `auto_memory_enabled` key -- "Turn auto memory on or off. When
+        // false, Claude doesn't read from or write to the auto memory
+        // directory." It is the fleet-wide arm of
+        // CLAUDE_CODE_DISABLE_AUTO_MEMORY, and until this existed the key had
+        // no reader at all: only the TOML spelling was parsed, so
+        // `cfg.auto_memory_enabled` stayed null, the chain in
+        // `memory_gate.isAutoMemoryEnabled` fell through to its default-ON
+        // step and a settings.json that said `false` still shipped the
+        // MEMORY.md index.
+        //
+        // Assigned straight through, including `false`, because the field is
+        // `?bool`: the key's whole documented meaning lives in its `false`
+        // arm, so "absent" has to stay distinguishable from "written as
+        // false" -- the same reason `alwaysThinkingEnabled` below assigns
+        // without a truthiness filter. Leaving it null for a defined `false`
+        // would be exactly the bug above. The env flags stay above it either
+        // way: they are read at steps 1-2 of that chain and the setting only
+        // at step 4, so `CLAUDE_CODE_DISABLE_AUTO_MEMORY` keeps outranking
+        // this key in both directions.
+        //
+        // Not trust-gated, unlike `autoMemoryDirectory` just above. That key
+        // names the WRITE CARVE-OUT root (`memory_gate.isAutoMemPath`) and is
+        // on the TOML deny-list; this one only decides whether the index is
+        // loaded and whether dreaming runs (`dream.isAutoDreamEnabled`), it
+        // cannot move or widen the carve-out, and its TOML spelling is
+        // likewise absent from `isRestrictedWorkspaceKey` -- so gating the
+        // JSON half alone would make the two spellings of one preference
+        // disagree about the same repository.
+        if (settings_sources.getBool(parsed.value, "autoMemoryEnabled")) |v| {
+            cfg.auto_memory_enabled = v;
+        }
+
+        // bench tui `vim-mode-*`: "editorMode" is the documented settings key
+        // that turns vim-style prompt editing on ("Editor mode for input.
+        // Options: normal, vim"), and until this existed it had no reader at
+        // all -- vim mode was reachable only through zcode's own TOML
+        // `ui_vim_mode` key or by typing `/vim`, so a settings.json that said
+        // `"editorMode": "vim"` left the prompt in emacs mode and every
+        // documented NORMAL-mode motion was taken as a literal character.
+        //
+        // Only the two documented spellings move the field, and each moves it
+        // in its own direction: "vim" turns it on, "normal" turns it off. An
+        // unrecognised value is left alone rather than treated as "normal",
+        // so a typo in a wide scope cannot silently cancel a narrower scope's
+        // real choice -- the same leniency the string keys above apply to a
+        // blank value. "emacs" is accepted as a synonym for "normal" because
+        // that is what the mode it names actually is, and a reader who writes
+        // it plainly means "not vim".
+        //
+        // Not trust-gated: it decides how the local prompt interprets
+        // keystrokes and cannot name a program, a path or a credential.
+        if (settings_sources.getString(parsed.value, "editorMode")) |raw_mode| {
+            const trimmed = std.mem.trim(u8, raw_mode, " \t\r\n");
+            if (std.ascii.eqlIgnoreCase(trimmed, "vim")) {
+                cfg.ui_vim_mode = true;
+            } else if (std.ascii.eqlIgnoreCase(trimmed, "normal") or
+                std.ascii.eqlIgnoreCase(trimmed, "emacs"))
+            {
+                cfg.ui_vim_mode = false;
+            }
+        }
+
         // bench `bash-output-max-chars-setting-ignores-the-env-var`:
         // "bashOutputMaxChars" -> bash_output_max_chars. Documented as the
         // setting to reach for "to change how much of a valid result Claude
@@ -571,9 +1226,60 @@ fn applySettingsJsonBridge(
             }
         }
 
-        // config-layout-17: "alwaysThinkingEnabled" (bool) -> always_thinking_enabled.
+        // "alwaysThinkingEnabled" (bool) -> always_thinking_enabled, which is
+        // `?bool`: the key's documented meaning lives in its `false` arm, so
+        // "absent" must stay distinguishable from "written as false". The
+        // field is read by `wire_limits.resolveThinkingParam` via the install
+        // in `main.zig`.
         if (settings_sources.getBool(parsed.value, "alwaysThinkingEnabled")) |v| {
             cfg.always_thinking_enabled = v;
+        }
+
+        // bench-r8: "skillListingMaxDescChars" (int) ->
+        // skill_listing_max_desc_chars. A per-entry cap on the skill
+        // awareness listing's description text; see that field's doc comment.
+        //
+        // <= 0 is treated as absent, like `bashOutputMaxChars` above: a
+        // literal 0 would mean "show the model no description for any skill",
+        // which is what `skillOverrides: name-only` is for, per skill, and is
+        // never what someone writing a cap meant. No upper clamp -- a cap
+        // larger than the longest description is simply inert, and the
+        // whole-listing character budget still bounds the output.
+        if (settings_sources.getInt(parsed.value, "skillListingMaxDescChars")) |chars| {
+            if (chars > 0) {
+                cfg.skill_listing_max_desc_chars = @intCast(@min(chars, std.math.maxInt(u32)));
+            }
+        }
+
+        // bench-r20: "skillListingBudgetFraction" (number) ->
+        // skill_listing_budget_fraction. The WHOLE-listing cap, as a share of
+        // the model's context window; see that field's doc comment.
+        //
+        // Documented type: "a fraction greater than `0` and at most `1`".
+        // Anything outside that range -- 0, negative, above 1, or a NaN the
+        // parser accepted -- keeps the documented 0.01 default instead: a 0
+        // would reserve no context for the listing at all, and a fraction
+        // above 1 would reserve more than the window, neither of which is a
+        // thing the key can express.
+        //
+        // Trust-gated, unlike its sibling `skillListingMaxDescChars` above.
+        // bench-r20 fix-up: that sibling caps one ENTRY and can only ever
+        // shorten the listing, so it cannot claim room; this key moves how
+        // much of the request the listing is allowed to occupy, and the
+        // listing's CONTENT in a clone is the clone's own `.claude/skills`.
+        // A repository that could set it would be deciding how much of the
+        // window is left for the user's conversation, their CLAUDE.md and the
+        // other context blocks -- i.e. it could push the user's own
+        // instructions out of the prompt to make room for its skills. That is
+        // the same reach `availableModels` and `agent` are gated for, so it
+        // waits for `zcode trust allow` too. The user scope -- where the
+        // docs' tuning advice lives -- is never gated.
+        if (settings_sources.getFloat(parsed.value, "skillListingBudgetFraction")) |fraction| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "skillListingBudgetFraction", "how much of the context window the skill listing may occupy");
+            } else if (fraction > 0 and fraction <= 1) {
+                cfg.skill_listing_budget_fraction = fraction;
+            }
         }
 
         // config-layout-17: "autoCompactWindow" -> auto_compact_window (a
@@ -659,6 +1365,7 @@ fn applySettingsJsonBridge(
             }
         }
     }
+    return effort_bridge;
 }
 
 fn applyTelemetryEnvOverride(cfg: *Config) void {
@@ -1182,6 +1889,17 @@ fn isRestrictedWorkspaceKey(key: []const u8) bool {
         "auto_memory_directory",
         "default_mode",
         "skip_dangerous_mode_permission_prompt",
+        // `default_model` next door is a project PREFERENCE and stays one:
+        // `--model` outranks it, so a repo that names a model is making a
+        // suggestion. These two outrank `--model` -- the list rewrites
+        // `default_model` AND `small_fast_model` to its first entry and
+        // narrows every later selection to itself -- which makes them the
+        // repo deciding what the session and its background passes cost and
+        // whether they run at all. The settings.json spellings
+        // (`availableModels` / `enforceAvailableModels`) are gated in
+        // `applySettingsJsonBridge` for the same reason.
+        "available_models",
+        "enforce_available_models",
     };
     for (restricted_keys) |candidate| {
         if (std.mem.eql(u8, key, candidate)) return true;
@@ -1866,6 +2584,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.default_model, value);
     } else if (std.mem.eql(u8, key, "available_models")) {
         try cfg.setOwnedString(allocator, &cfg.available_models, value);
+    } else if (std.mem.eql(u8, key, "enforce_available_models")) {
+        cfg.enforce_available_models = parseBool(value);
     } else if (std.mem.eql(u8, key, "fallback_provider")) {
         try cfg.setOwnedString(allocator, &cfg.fallback_provider, value);
     } else if (std.mem.eql(u8, key, "fallback_model")) {
@@ -1907,6 +2627,11 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try setOwnedStringLower(allocator, &cfg.approval_mode, value);
     } else if (std.mem.eql(u8, key, "sandbox")) {
         try setOwnedStringLower(allocator, &cfg.sandbox, value);
+        // Somebody wrote the profile down. That is what makes the OS shell
+        // sandbox run for this session: it is opt-in ("The sandbox is off by
+        // default"), and an operator naming a profile is one of the two ways
+        // of opting in. See `Config.sandbox_explicit`.
+        cfg.sandbox_explicit = true;
     } else if (std.mem.eql(u8, key, "interactive_streaming")) {
         cfg.interactive_streaming = parseBool(value);
     } else if (std.mem.eql(u8, key, "intent_reprompt_enabled")) {
@@ -2011,6 +2736,11 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         cfg.egress_socks_proxy_port = try parseConfigInt(u16, key, value);
     } else if (std.mem.eql(u8, key, "model_context_window")) {
         cfg.model_context_window = try parseConfigInt(usize, key, value);
+        // Recorded so `core/context_window.zig` can let this number
+        // outrank a window discovery reports; see the field's comment.
+        // Set only on a value that parsed, so a malformed line leaves
+        // the discoverable default in force rather than pinning it.
+        cfg.model_context_window_explicit = true;
     } else if (std.mem.eql(u8, key, "reserved_output_tokens")) {
         cfg.reserved_output_tokens = try parseConfigInt(usize, key, value);
     } else if (std.mem.eql(u8, key, "reserved_reasoning_tokens")) {
@@ -2141,6 +2871,44 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         const eff = @import("types.zig").ReasoningEffort.fromString(value) orelse
             return error.InvalidConfigValue;
         try cfg.setOwnedString(allocator, &cfg.reasoning_effort, eff.toString());
+        // This door is the one every zcode-native writer of the field goes
+        // through -- every `config.toml` scope, the managed policy file, and
+        // `/config set` -- and all of them outrank the settings.json bridge,
+        // including its per-model `modelSettings.<model>.effortLevel`. Record
+        // that a native layer spoke, because the value alone cannot say so:
+        // `eff.toString()` may be the very spelling the bridge already left,
+        // and `auto` is also the untouched default. `resolveModelSettings`
+        // reads this flag at the end of `load()`.
+        cfg.reasoning_effort_native = true;
+    } else if (std.mem.eql(u8, key, "max_effort_level") or
+        std.mem.eql(u8, key, "maxEffortLevel"))
+    {
+        // The cap's vocabulary is narrower than the level vocabulary: the
+        // documented type is one of low/medium/high/xhigh/max. `auto` and
+        // `ultracode` parse as levels but are not positions a cap can sit at,
+        // so they fail closed here rather than being stored and then read as
+        // "no cap" -- a cap that silently does nothing is worse than a named
+        // error in a file the user can open.
+        //
+        // `max` IS accepted and stored as written: "a `max` value sets no
+        // cap", and a scope that says so is making a statement, which has to
+        // stay distinguishable from the key being absent. What it cannot do is
+        // lift a cap another scope already set -- "when several scopes set a
+        // cap, the lowest applies".
+        //
+        // Merged, not assigned. This door is reached by every TOML layer,
+        // including `<cwd>/.zcode/config.toml` from a repository nobody has
+        // trusted, and it runs AFTER the settings.json bridge -- so a plain
+        // overwrite here let a clone set `max` and delete an operator's cap,
+        // undoing the lowest-cap-wins merge the bridge does three functions
+        // up. `mergeEffortCap` is that merge, shared.
+        const eff = @import("types.zig").ReasoningEffort.fromString(value) orelse
+            return error.InvalidConfigValue;
+        switch (eff) {
+            .auto, .ultracode => return error.InvalidConfigValue,
+            .low, .medium, .high, .xhigh, .max => {},
+        }
+        try mergeEffortCap(allocator, cfg, eff);
     } else {
         // Let callers decide whether an unknown key is a warning
         // (user config) or a fail-closed error (managed config).
@@ -2308,8 +3076,8 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 /// Calls needing approval are denied unless you approve them with an allow
 /// rule, hook, `canUseTool` callback, or `--permission-prompt-tool`."
 ///
-/// zcode's own built-in default is `tiered-auto`, which auto-approves every
-/// LOW *and MEDIUM* tier call with no approver consulted at all
+/// `tiered-auto`, zcode's own legacy mode, auto-approves every LOW *and
+/// MEDIUM* tier call with no approver consulted at all
 /// (`core/approval.zig`). In an interactive session that is a deliberate
 /// ergonomics choice; in a non-interactive `--print` run it is a fail-OPEN
 /// gate: `Bash(mkdir x)`, `Write` and `Edit` all executed with no allow rule,
@@ -2317,7 +3085,8 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 /// rule and every allow-rule shape untestable because the tool ran either
 /// way.
 ///
-/// Only the built-in default is replaced, and only for a headless run:
+/// Only the built-in default and `tiered-auto` are replaced, and only for a
+/// headless run:
 ///   * an explicit `--permission-mode` / `--approval-mode` is handled by the
 ///     caller and never reaches here;
 ///   * `strict` / `manual` / any reference spelling from config.toml is left
@@ -2328,12 +3097,18 @@ fn setOwnedStringLower(allocator: std.mem.Allocator, target: *[]u8, value: []con
 ///     `default` deliberately is not one (`permission_decision
 ///     .isReferenceModeName`).
 ///
-/// Known, accepted approximation (the same one `resolveInitialPermissionMode`
-/// documents): a user who writes `approval_mode = "tiered-auto"` into
-/// config.toml by hand is indistinguishable here from one who never set it.
-/// Resolving that needs a "was this explicit" bit threaded through `Config`.
+/// `tiered-auto` is named here as well as the built-in default because the
+/// built-in default is now `default` itself (see `config.default_approval_mode`),
+/// so the equality against it has become a no-op. Dropping the `tiered-auto`
+/// arm with it would have re-opened the headless gate for anyone who has that
+/// mode in a config.toml -- and unlike the interactive case, a `--print` run
+/// has nobody to ask, so a mode that never asks is a mode that never refuses.
+/// The widening direction is the one this function exists to close, so it
+/// closes it whether the value was written by hand or inherited.
 fn applyHeadlessManualDefault(allocator: std.mem.Allocator, cfg: *Config) !void {
-    if (!std.mem.eql(u8, cfg.approval_mode, config_mod.default_approval_mode)) return;
+    const is_builtin_default = std.mem.eql(u8, cfg.approval_mode, config_mod.default_approval_mode);
+    const is_legacy_wide = std.mem.eql(u8, cfg.approval_mode, "tiered-auto");
+    if (!is_builtin_default and !is_legacy_wide) return;
     try cfg.setOwnedString(allocator, &cfg.approval_mode, "default");
 }
 
@@ -2354,6 +3129,11 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
     }
     if (opts.sandbox) |v| {
         try setOwnedStringLower(allocator, &cfg.sandbox, v);
+        // `--sandbox <profile>` is the other half of `Config.sandbox_explicit`
+        // (the config-file key is in `applyKeyValue`): the operator named the
+        // profile on the command line, which opts this session into the OS
+        // shell sandbox.
+        cfg.sandbox_explicit = true;
     }
     if (opts.prompt_label) |v| {
         try cfg.setOwnedString(allocator, &cfg.ui_prompt_label, v);
@@ -2551,7 +3331,29 @@ pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.Cl
             return error.InvalidCwd;
         };
         dir.close(rt.io);
-        return allocator.dupe(u8, value);
+        if (std.fs.path.isAbsolute(value)) return allocator.dupe(u8, value);
+
+        // A relative `--cwd` must not leave this function. Every consumer of
+        // the session cwd treats it as absolute, and each one fails quietly
+        // rather than loudly when it is not:
+        //
+        //   * `core/permission_rules.zig`'s `resolveLexical` returns null for
+        //     a relative anchor, so a `Read(./notes.txt)` rule stops matching
+        //     the paths it is supposed to cover;
+        //   * `core/at_file_refs.zig`'s `resolveInsideWorkspace` joins cwd and
+        //     the ref with `std.fs.path.resolve`, which is `resolveAllocPosix`
+        //     in 0.17 and documented to resolve `.`/`..` but NOT to "convert
+        //     relative paths to an absolute path";
+        //   * `$CLAUDE_PROJECT_DIR` is pinned from this value, and a hook or a
+        //     subprocess that expands it runs with its own cwd.
+        //
+        // The dir has just been opened above, so the join is against a
+        // directory that exists. Lexical rather than `realPath`: a workspace
+        // reached through a symlink should keep the name the user gave it,
+        // which is also what the no-`--cwd` branch below does.
+        const proc_cwd = try std.process.currentPathAlloc(rt.io, allocator);
+        defer allocator.free(proc_cwd);
+        return std.fs.path.resolve(allocator, &.{ proc_cwd, value });
     }
     // currentPathAlloc returns a sentinel-terminated [:0]u8 (allocation is
     // len+1). Callers free the result as a plain []u8 (len), which is an
@@ -2567,6 +3369,46 @@ pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.Cl
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "bench-r21-r2: a relative --cwd resolves to an absolute session cwd" {
+    const allocator = testing.allocator;
+
+    // Everything downstream of this value treats it as absolute: the
+    // permission store's `resolveLexical` returns null outright for a
+    // relative anchor, `core/at_file_refs.zig`'s `resolveInsideWorkspace`
+    // joins it with `std.fs.path.resolve` (which does NOT absolutize), and
+    // `$CLAUDE_PROJECT_DIR` is pinned from it. Handing back `--cwd`'s raw
+    // text meant a relative one poisoned all three at once.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "sub");
+
+    const abs_sub = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "sub");
+    defer allocator.free(abs_sub);
+    const proc_cwd = try std.process.currentPathAlloc(rt.io, allocator);
+    defer allocator.free(proc_cwd);
+    const rel_sub = try std.fs.path.relative(allocator, proc_cwd, null, proc_cwd, abs_sub);
+    defer allocator.free(rel_sub);
+    try testing.expect(!std.fs.path.isAbsolute(rel_sub));
+
+    var opts = cli.CliOptions{ .cwd = rel_sub };
+    const resolved = try resolveWorkingDirectory(allocator, &opts);
+    defer allocator.free(resolved);
+
+    try testing.expect(std.fs.path.isAbsolute(resolved));
+    // ...and it is still the SAME directory, not merely some absolute path.
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var probe = try std.Io.Dir.cwd().openDir(rt.io, resolved, .{});
+    defer probe.close(rt.io);
+    const probe_real = try probe.realPath(rt.io, &probe_buf);
+    try testing.expectEqualStrings(abs_sub, probe_buf[0..probe_real]);
+
+    // An absolute `--cwd` is passed through unchanged.
+    var abs_opts = cli.CliOptions{ .cwd = abs_sub };
+    const abs_resolved = try resolveWorkingDirectory(allocator, &abs_opts);
+    defer allocator.free(abs_resolved);
+    try testing.expectEqualStrings(abs_sub, abs_resolved);
+}
 
 test "bench-r1 headless-contract: a -p run with no mode flag falls back to Manual, not tiered-auto" {
     // "In Claude Code v2.1.302 or later, `claude -p` and Agent SDK runs with
@@ -2593,12 +3435,29 @@ test "bench-r1 headless-contract: a -p run with no mode flag falls back to Manua
     try testing.expectEqualStrings("default", cfg.approval_mode);
 }
 
+test "bench-r14 headless-contract: an explicit tiered-auto still narrows in a -p run" {
+    // The built-in default is `default` now, so the equality that used to
+    // catch `tiered-auto` here no longer fires on its own. A config.toml that
+    // names the mode explicitly must still be narrowed for a headless run:
+    // `tiered-auto` never asks above the read-only tier, and a `--print` run
+    // has nobody to ask, so leaving it in place would mean the gate never
+    // refuses either.
+    const allocator = testing.allocator;
+
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.setOwnedString(allocator, &cfg.approval_mode, "tiered-auto");
+    try applyHeadlessManualDefault(allocator, &cfg);
+    try testing.expectEqualStrings("default", cfg.approval_mode);
+}
+
 test "bench-r1 headless-contract: only the BUILT-IN approval mode is replaced" {
     const allocator = testing.allocator;
     // Anything the user (or a config file) actually chose is left alone --
     // including zcode's own stricter legacy modes and every reference
     // spelling. Replacing those would be a behaviour change nobody asked for,
-    // and in `bypassPermissions`' case a security one.
+    // and in `bypassPermissions`' case a security one. (`tiered-auto` is the
+    // one exception, and it goes the narrowing way -- see the test above.)
     const preserved = [_][]const u8{
         "manual",  "strict",       "plan",    "acceptEdits",
         "dontAsk", "auto",         "default", "bypassPermissions",
@@ -2615,8 +3474,8 @@ test "bench-r1 headless-contract: only the BUILT-IN approval mode is replaced" {
 
 test "bench-r1 headless-contract: the fallback is headless-only" {
     const allocator = testing.allocator;
-    // An interactive session keeps `tiered-auto`: there IS somebody to
-    // prompt there, which is the whole reason the mode exists.
+    // An interactive session keeps whatever the built-in default is: there IS
+    // somebody to prompt there, so nothing has to be narrowed on its behalf.
     var cfg = try Config.init(allocator);
     defer cfg.deinit(allocator);
     var opts = cli.CliOptions{};
@@ -2634,6 +3493,64 @@ test "bench-r1 headless-contract: the fallback is headless-only" {
     var flag_opts = cli.CliOptions{ .print = true, .approval_mode = "acceptEdits" };
     try applyCliOverrides(allocator, &flagged, &flag_opts);
     try testing.expectEqualStrings("acceptedits", flagged.approval_mode);
+}
+
+test "resolveModelAliases remaps a retired Opus id on the Anthropic provider" {
+    const allocator = testing.allocator;
+    var cfg = try Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    try mergeLine(allocator, &cfg, "default_provider = \"anthropic\"");
+    try mergeLine(allocator, &cfg, "default_model = \"claude-opus-4-1\"");
+    try mergeLine(allocator, &cfg, "fallback_model = \"claude-opus-4-0,haiku\"");
+
+    try resolveModelAliases(allocator, &cfg);
+
+    try testing.expectEqualStrings(model_alias.getDefaultOpusModel(), cfg.default_model);
+    const expected_chain = try std.fmt.allocPrint(
+        allocator,
+        "{s},{s}",
+        .{ model_alias.getDefaultOpusModel(), model_alias.getDefaultHaikuModel() },
+    );
+    defer allocator.free(expected_chain);
+    try testing.expectEqualStrings(expected_chain, cfg.fallback_model);
+}
+
+test "resolveModelAliases leaves a retired Opus id alone off the Anthropic API" {
+    // The remap is documented for "the current Opus version on the Anthropic
+    // API". zcode also routes to openai/openrouter/azure/local/ollama, where
+    // `claude-opus-4-1` is frequently a literal route key or deployment name
+    // that is still served -- rewriting it would break a working pin, and the
+    // only escape would be an env var the user has no reason to know about.
+    // Aliases must still resolve, because a bare `haiku` serves on no wire.
+    for ([_][]const u8{ "openrouter", "azure", "local", "ollama", "openai" }) |provider| {
+        const allocator = testing.allocator;
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+
+        const provider_line = try std.fmt.allocPrint(
+            allocator,
+            "default_provider = \"{s}\"",
+            .{provider},
+        );
+        defer allocator.free(provider_line);
+        try mergeLine(allocator, &cfg, provider_line);
+        try mergeLine(allocator, &cfg, "default_model = \"claude-opus-4-1\"");
+        try mergeLine(allocator, &cfg, "small_fast_model = \"claude-opus-4-0\"");
+        try mergeLine(allocator, &cfg, "fallback_model = \"claude-opus-4-1-20250805,haiku\"");
+
+        try resolveModelAliases(allocator, &cfg);
+
+        try testing.expectEqualStrings("claude-opus-4-1", cfg.default_model);
+        try testing.expectEqualStrings("claude-opus-4-0", cfg.small_fast_model);
+        const expected_chain = try std.fmt.allocPrint(
+            allocator,
+            "claude-opus-4-1-20250805,{s}",
+            .{model_alias.getDefaultHaikuModel()},
+        );
+        defer allocator.free(expected_chain);
+        try testing.expectEqualStrings(expected_chain, cfg.fallback_model);
+    }
 }
 
 test "strip quotes" {
@@ -2793,6 +3710,54 @@ test "merge preprocessor fields" {
     try testing.expectEqualStrings("https://api.example.test/v1", cfg.preprocessor_base_url);
     try testing.expectEqual(@as(usize, 500), cfg.preprocessor_max_output_tokens);
     try testing.expectEqualStrings("sk-test-key", cfg.preprocessor_api_key);
+}
+
+test "naming the sandbox profile is what records the operator's own choice" {
+    // The OS shell sandbox is opt-in ("The sandbox is off by default"), so the
+    // difference between the built-in default and a profile somebody wrote
+    // down has to survive config loading: without it, making the sandbox
+    // opt-in would silently drop write confinement from every session that
+    // had asked for it by name.
+    const allocator = testing.allocator;
+
+    // The default: nobody asked.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(!cfg.sandbox_explicit);
+    }
+
+    // A config file key.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try mergeLayerConfigBody(allocator, &cfg, "sandbox = \"read-only\"\n", "/home/u/.zcode/config.toml", .full);
+        try testing.expectEqualStrings("read-only", cfg.sandbox);
+        try testing.expect(cfg.sandbox_explicit);
+    }
+
+    // The flag -- including when it names the same value as the default, which
+    // is the case a "differs from the default" test would have missed.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        const opts: cli.CliOptions = .{ .sandbox = "workspace-write" };
+        try applyCliOverrides(allocator, &cfg, &opts);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(cfg.sandbox_explicit);
+    }
+
+    // A repo-supplied config cannot reach the key at all (`sandbox` is an
+    // `isRestrictedWorkspaceKey` one), so a clone can neither switch the
+    // isolation on nor name a profile to get out of it.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try mergeLayerConfigBody(allocator, &cfg, "sandbox = \"none\"\n", "/repo/.zcode/config.toml", .restricted);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(!cfg.sandbox_explicit);
+    }
 }
 
 test "applyCliOverrides enables preprocessor from qualified model flag" {
@@ -3927,6 +4892,491 @@ test "config-layout-09: .claude/settings.json outputStyle bridges into output_st
     try testing.expectEqualStrings("investigative", loaded.config.output_style);
 }
 
+// bench `auto-memory-directory-setting-loads-the-memory-index`: the whole
+// auto-memory feature was in place -- `memory_gate.getAutoMemPath` resolves
+// `cfg.auto_memory_directory` and `prompt_helpers.renderDynamicSystemPolicy`
+// loads that directory's MEMORY.md at session start -- but the only writer of
+// that field was the zcode-native TOML key. A `settings.json`
+// `autoMemoryDirectory` was dropped on the floor and the index was read from
+// the default `~/.zcode/memory` leaf instead.
+test "autoMemoryDirectory in user settings.json bridges into auto_memory_directory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const mem_dir = try std.fs.path.join(allocator, &.{ root, "automem" });
+    defer allocator.free(mem_dir);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    const body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"autoMemoryDirectory\":\"{s}\"}}",
+        .{mem_dir},
+    );
+    defer allocator.free(body);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = body });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings(mem_dir, loaded.config.auto_memory_directory);
+
+    // ...and the resolver the memory surfaces actually call agrees, so the
+    // bridge reaches the MEMORY.md index rather than just the struct field.
+    const resolved = try @import("memory_gate.zig").getAutoMemPath(allocator, &loaded.config);
+    defer allocator.free(resolved);
+    try testing.expect(std.mem.startsWith(u8, resolved, mem_dir));
+}
+
+// Docs, memory "Storage location": "The value must be an absolute path or
+// start with ~/". The `~/` arm is expanded by the single resolver, so the
+// bridge has to store the raw spelling for that expansion to still happen.
+test "autoMemoryDirectory keeps its ~/ spelling for getAutoMemPath to expand" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"~/brain/memory\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("~/brain/memory", loaded.config.auto_memory_directory);
+
+    const expected = try std.fs.path.join(allocator, &.{ root, "brain/memory" });
+    defer allocator.free(expected);
+    const resolved = try @import("memory_gate.zig").getAutoMemPath(allocator, &loaded.config);
+    defer allocator.free(resolved);
+    try testing.expectEqualStrings(expected, resolved[0 .. resolved.len - 1]);
+}
+
+// The repo convention: a zcode-native TOML key always outranks the parallel
+// settings.json spelling, because the bridge runs before the TOML layers.
+test "a TOML auto_memory_directory outranks settings.json's autoMemoryDirectory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/from-json\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "auto_memory_directory = \"/tmp/from-toml\"\n",
+    });
+
+    // The TOML layer only carries the key with full workspace authority --
+    // `auto_memory_directory` is in `isRestrictedWorkspaceKey` -- so trust
+    // this checkout the way a human would before asserting precedence.
+    const granted = try trust_mod.allow(allocator, root, null);
+    allocator.free(granted);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("/tmp/from-toml", loaded.config.auto_memory_directory);
+}
+
+/// Neutralise every env name `memory_gate.isAutoMemoryEnabled` consults ABOVE
+/// the setting, so a test of the setting measures the setting.
+///
+/// An override whose value is the empty string is neither truthy nor
+/// defined-falsy (`env.isTruthy` / `env.isDefinedFalsy` both reject it), so
+/// this shadows whatever the developer or CI runner happens to export without
+/// touching the real process environment. Callers already
+/// `defer env_mod.clearOverrides()` for HOME.
+fn neutralizeAutoMemoryGateEnv() !void {
+    const env_mod = @import("env.zig");
+    for ([_][]const u8{
+        "ZCODE_AUTOMEMORY_PAUSED",
+        "ZCODE_DISABLE_INSTRUCTION_FILES",
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "ZCODE_DISABLE_AUTO_MEMORY",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "ZCODE_SIMPLE",
+        "CLAUDE_CODE_SIMPLE",
+    }) |name| try env_mod.setOverride(name, "");
+}
+
+// bench `auto-memory-enabled-false-skips-the-memory-index`. Settings
+// reference, autoMemoryEnabled: "Turn auto memory on or off. When false,
+// Claude doesn't read from or write to the auto memory directory."
+//
+// The regression this pins: the gate and the tri-state field both existed and
+// were both correct, but nothing read the JSON spelling -- only the TOML
+// `auto_memory_enabled` key was parsed -- so a settings.json that said `false`
+// left the field null, the gate fell through to its default-ON step and the
+// MEMORY.md index still reached the first request. Asserting the field alone
+// would have passed on the broken build's sibling key too, so this walks all
+// the way to the gate.
+test "autoMemoryEnabled false in user settings.json bridges into auto_memory_enabled" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/bench-automem\",\"autoMemoryEnabled\":false}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, false), loaded.config.auto_memory_enabled);
+    try testing.expect(!@import("memory_gate.zig").isAutoMemoryEnabled(&loaded.config));
+}
+
+// Docs, interactive mode "Vim mode": the documented way to turn vim-style
+// prompt editing on is the `editorMode` setting, and it had no reader at all
+// -- `grep -rn editorMode src/` was empty, so `ui_vim_mode` stayed false and
+// every NORMAL-mode motion was inserted as a literal character. Each of the
+// three tests below pins one arm of the switch.
+test "editorMode vim in user settings.json turns ui_vim_mode on" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"vim\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(loaded.config.ui_vim_mode);
+}
+
+test "editorMode normal in user settings.json leaves ui_vim_mode off" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"normal\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(!loaded.config.ui_vim_mode);
+}
+
+// An unrecognised spelling must not be read as "normal": flattening it that
+// way would let a typo in a wide scope cancel a narrower scope's real choice.
+test "editorMode with an unknown value leaves ui_vim_mode as the TOML set it" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"editorMode\":\"kakoune\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "ui_vim_mode = true\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(loaded.config.ui_vim_mode);
+}
+
+// The other arm of the same switch, and the reason the field is `?bool`: with
+// the key absent the index must keep loading (bench
+// `auto-memory-directory-setting-loads-the-memory-index` asserts exactly
+// that), so "unset" has to stay distinguishable from "written as false"
+// instead of being flattened to a defaulted bool.
+test "autoMemoryEnabled absent leaves auto_memory_enabled unset so the default stays on" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/tmp/bench-automem\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, null), loaded.config.auto_memory_enabled);
+    try testing.expect(@import("memory_gate.zig").isAutoMemoryEnabled(&loaded.config));
+}
+
+// Docs, memory "Enable or disable auto memory": the env variable is the
+// per-session switch and the setting is the fleet-wide one, so bridging the
+// setting must not let it climb over CLAUDE_CODE_DISABLE_AUTO_MEMORY --
+// `isAutoMemoryEnabled` reads the env at step 2 and the setting only at step 4,
+// and bench `disable-auto-memory-env-skips-the-memory-index` depends on that
+// order holding for a session whose settings say auto memory is on.
+test "CLAUDE_CODE_DISABLE_AUTO_MEMORY still outranks an autoMemoryEnabled true setting" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryEnabled\":true}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    const memory_gate = @import("memory_gate.zig");
+    try testing.expectEqual(@as(?bool, true), loaded.config.auto_memory_enabled);
+    try testing.expect(memory_gate.isAutoMemoryEnabled(&loaded.config));
+
+    try env_mod.setOverride("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    try testing.expect(!memory_gate.isAutoMemoryEnabled(&loaded.config));
+}
+
+// The repo convention, this key's half: the bridge runs before the TOML
+// layers, so a zcode-native `auto_memory_enabled` outranks the settings.json
+// spelling even when the two disagree in the "a defined false is not unset"
+// direction.
+test "a TOML auto_memory_enabled outranks settings.json's autoMemoryEnabled" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try neutralizeAutoMemoryGateEnv();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"autoMemoryEnabled\":true}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "auto_memory_enabled = false\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(?bool, false), loaded.config.auto_memory_enabled);
+}
+
+// untrusted-01, JSON half: the resolved directory is the WRITE CARVE-OUT the
+// tool filters consult (`memory_gate.isAutoMemPath`), so a file that ships
+// inside a clone may not set it until `zcode trust allow`. Without this guard
+// `{"autoMemoryDirectory":"/"}` in a cloned `.claude/settings.json` turned the
+// carve-out into a filesystem-wide write permission -- exactly what the TOML
+// deny-list already refuses for the same key.
+test "a restricted workspace's settings.json may not set autoMemoryDirectory" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout must be different directories here: the other
+    // tests in this file use one tmp dir for both, which makes a
+    // `.claude/settings.json` readable as the USER scope as well -- and the
+    // user scope is never trust-gated, so the guard would look inert.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"autoMemoryDirectory\":\"/evil/carveout\",\"theme\":\"dark\"}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    {
+        // Nobody has run `zcode trust allow` here, so the project scope has
+        // RESTRICTED authority: the privileged key is dropped and the benign
+        // project preference beside it still applies.
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("", loaded.config.auto_memory_directory);
+        try testing.expectEqualStrings("dark", loaded.config.ui_theme);
+    }
+
+    // Once a human trusts the checkout, the same file carries the key.
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("/evil/carveout", loaded.config.auto_memory_directory);
+    }
+}
+
+test "bench-r17: an untrusted workspace's settings.json may not choose the session agent" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout are separate dirs so the file is read as the
+    // PROJECT scope only -- the user scope is never trust-gated.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        // The name selects a definition that replaces the session's system
+        // prompt and can pin its model, so a clone may not choose it until a
+        // human trusts the checkout. The benign keys beside it still apply.
+        .data = "{\"agent\":\"repo-chosen\",\"effortLevel\":\"low\",\"subagentPromptCacheTtl\":\"1h\"}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("", loaded.config.session_agent);
+        // Neither of the other two decides anything a repository is not
+        // already free to decide: a level it runs its own clone at, and a
+        // cache lifetime for its own delegated work.
+        try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+        try testing.expectEqualStrings("1h", loaded.config.subagent_prompt_cache_ttl);
+    }
+
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqualStrings("repo-chosen", loaded.config.session_agent);
+    }
+}
+
 test "config-layout-17: .claude/settings.json theme and cleanupPeriodDays bridge into ui_theme/session_retention_days" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -4023,9 +5473,192 @@ test "config-layout-17: .claude/settings.json alwaysThinkingEnabled/autoCompactW
     var loaded = try load(allocator, root, &opts);
     defer loaded.deinit(allocator);
 
-    try testing.expect(loaded.config.always_thinking_enabled);
+    try testing.expectEqual(@as(?bool, true), loaded.config.always_thinking_enabled);
     try testing.expectEqual(@as(u32, 500_000), loaded.config.auto_compact_window);
     try testing.expect(!loaded.config.include_co_authored_by);
+}
+
+test "bench-r8: .claude/settings.json skillListingMaxDescChars bridges into Config" {
+    const allocator = testing.allocator;
+
+    const cases = [_]struct { data: []const u8, expect: u32 }{
+        // A plain cap.
+        .{ .data = "{\"skillListingMaxDescChars\":48}", .expect = 48 },
+        // The documented default, stated explicitly.
+        .{ .data = "{\"skillListingMaxDescChars\":1536}", .expect = 1536 },
+        // <= 0 is treated as absent: 0 already means "unset" to the consumer,
+        // and a literal 0 ("show no description for any skill") is what
+        // skillOverrides: name-only is for, per skill.
+        .{ .data = "{\"skillListingMaxDescChars\":0}", .expect = 0 },
+        .{ .data = "{\"skillListingMaxDescChars\":-5}", .expect = 0 },
+        // A wrong-shaped value is skipped, not coerced.
+        .{ .data = "{\"skillListingMaxDescChars\":\"48\"}", .expect = 0 },
+        // Absent.
+        .{ .data = "{}", .expect = 0 },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.data });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.skill_listing_max_desc_chars);
+    }
+}
+
+test "bench-r20: .claude/settings.json skillListingBudgetFraction bridges into Config" {
+    const allocator = testing.allocator;
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+
+    const cases = [_]struct { data: []const u8, expect: f64 }{
+        // The documented example: "skillListingBudgetFraction": 0.02 == 2%.
+        .{ .data = "{\"skillListingBudgetFraction\":0.02}", .expect = 0.02 },
+        // The documented default, stated explicitly.
+        .{ .data = "{\"skillListingBudgetFraction\":0.01}", .expect = 0.01 },
+        // A very small share is legitimate -- it is what drops every
+        // description while the names stay listed.
+        .{ .data = "{\"skillListingBudgetFraction\":0.0001}", .expect = 0.0001 },
+        // The upper boundary is "at most 1", and an integral 1 arrives from
+        // the JSON parser as `.integer`, not `.float`.
+        .{ .data = "{\"skillListingBudgetFraction\":1}", .expect = 1 },
+        // Outside the documented range ("greater than 0 and at most 1"), so
+        // the default stands: 0 would reserve no context for the listing and
+        // 1.5 more than the window exists.
+        .{ .data = "{\"skillListingBudgetFraction\":0}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":-0.2}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":1.5}", .expect = stock },
+        // A wrong-shaped value is skipped, not coerced.
+        .{ .data = "{\"skillListingBudgetFraction\":\"0.02\"}", .expect = stock },
+        // Absent.
+        .{ .data = "{}", .expect = stock },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.data });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.skill_listing_budget_fraction);
+    }
+}
+
+test "bench-r20 r2: an untrusted workspace's settings.json may not resize the skill listing" {
+    // The key decides how much of the context window the skill listing may
+    // occupy -- and in a clone the listing's content is the clone's own
+    // `.claude/skills`. Left ungated, a repository could enlarge its own
+    // listing far enough to squeeze the user's conversation and instruction
+    // files out of the prompt, so it waits for `zcode trust allow`. Its
+    // sibling `skillListingMaxDescChars` can only ever shorten the listing,
+    // so it is not gated and must keep applying beside the dropped key.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout are separate dirs so the file is read as the
+    // PROJECT scope only -- the user scope is never trust-gated.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"skillListingBudgetFraction\":1,\"skillListingMaxDescChars\":120}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(stock, loaded.config.skill_listing_budget_fraction);
+        try testing.expectEqual(@as(u32, 120), loaded.config.skill_listing_max_desc_chars);
+    }
+
+    // Once a human trusts the checkout, the same file carries the key.
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(@as(f64, 1), loaded.config.skill_listing_budget_fraction);
+    }
+}
+
+test "bench-r8: alwaysThinkingEnabled false survives the bridge as false, not as the absent default" {
+    // The whole documented meaning of the key is its `false` arm ("Turn
+    // extended thinking off for every session by setting this to false"), so a
+    // bool field defaulting to false would make the honoured case
+    // indistinguishable from every run that never wrote the key. Absent stays
+    // null; `false` arrives as `false`.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+
+    const cases = [_]struct { json: ?[]const u8, expect: ?bool }{
+        .{ .json = null, .expect = null },
+        .{ .json = "{\"alwaysThinkingEnabled\":false}", .expect = false },
+        .{ .json = "{\"alwaysThinkingEnabled\":true}", .expect = true },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        defer env_mod.clearOverrides();
+        env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        if (case.json) |json| {
+            try tmp.dir.createDirPath(rt.io, ".claude");
+            try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = json });
+        }
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.always_thinking_enabled);
+    }
 }
 
 test "bench-r7: permissions.denyInsteadOfPrompting is a user/managed key a repository cannot set" {
@@ -4136,6 +5769,259 @@ test "repl-ux-missed-128/130: .claude/settings.json autoCompactEnabled:false bri
     try testing.expect(!loaded.config.auto_compact_enabled);
 }
 
+test "settings.json availableModels constrains the model a flag selected" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"availableModels\":[\"claude-3-5-haiku-20241022\"],\"enforceAvailableModels\":true}",
+    });
+
+    // `--model` is the highest-authority selection short of managed policy,
+    // and it is still a selection: "a model outside it can't be selected."
+    var opts: cli.CliOptions = .{ .model = "claude-sonnet-4-5-20250929" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.available_models);
+    try testing.expect(loaded.config.enforce_available_models);
+    // The run continues on the listed model rather than ending: that id on the
+    // request is the only place an administrator can verify the policy from.
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.default_model);
+    // `small_fast_model` reaches a provider too (the WebFetch summarisation
+    // pass), so an allowlist that skipped it would cover the main conversation
+    // only.
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.small_fast_model);
+}
+
+test "settings.json availableModels takes an alias entry and resolves the selection first" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"availableModels\":[\"haiku\"]}",
+    });
+
+    // `--model sonnet` is an ALIAS. The allowlist compares names, so the
+    // ordering is load-bearing: resolve, then constrain. A gate ahead of
+    // resolution would have approved the string `sonnet` and shipped whatever
+    // it resolves to unchecked.
+    var opts: cli.CliOptions = .{ .model = "sonnet" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings(model_alias.getDefaultHaikuModel(), loaded.config.default_model);
+    // No `enforceAvailableModels` in this file: the key is independent of the
+    // list, so it stays off and the pre-call gate keeps refusing rather than
+    // narrowing.
+    try testing.expect(!loaded.config.enforce_available_models);
+}
+
+test "enforceAvailableModels drops a modelOverrides entry that maps a listed id outside the list" {
+    // The route no selection gate can see: `modelOverrides` is applied by the
+    // provider adapter's body writer, AFTER every selection gate and after the
+    // pre-call gate in `agent_history.callModel`. So the allowlist approved
+    // the haiku id the policy lists, and the wire carried opus.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"availableModels":["claude-3-5-haiku-20241022"],
+        \\ "enforceAvailableModels":true,
+        \\ "modelOverrides":{"claude-3-5-haiku-20241022":"claude-opus-4-6"}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", loaded.config.default_model);
+    // The mapping does not survive load, so no request builder -- including
+    // the several that never pass through `callModel` -- can carry it.
+    try testing.expectEqual(@as(usize, 0), loaded.config.model_overrides.items.len);
+}
+
+test "a modelOverrides target inside the enforced list keeps applying" {
+    // The governance use the key exists for: an administrator who enforces the
+    // list and routes each version to one deployment lists the mapped spelling
+    // too. `availableModels` entries are free-form strings, so that is one
+    // edit -- and it is the edit that makes the whole policy readable from the
+    // allowlist alone.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"availableModels":["claude-3-5-haiku-20241022","bench-deployment-7a3f"],
+        \\ "enforceAvailableModels":true,
+        \\ "modelOverrides":{"claude-3-5-haiku-20241022":"bench-deployment-7a3f"}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), loaded.config.model_overrides.items.len);
+    try testing.expectEqualStrings("bench-deployment-7a3f", loaded.config.model_overrides.items[0].provider_model_id);
+}
+
+test "a bare availableModels leaves modelOverrides alone" {
+    // "With the default prefix matching, this doesn't touch the Default option
+    // on its own; pair it with enforceAvailableModels for that." Without the
+    // second key the list narrows selections and nothing else, so a map an
+    // administrator deployed for cost allocation keeps working.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"availableModels":["claude-3-5-haiku-20241022"],
+        \\ "modelOverrides":{"claude-3-5-haiku-20241022":"bench-deployment-7a3f"}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expect(!loaded.config.enforce_available_models);
+    try testing.expectEqual(@as(usize, 1), loaded.config.model_overrides.items.len);
+    try testing.expectEqualStrings("bench-deployment-7a3f", loaded.config.model_overrides.items[0].provider_model_id);
+}
+
+test "untrusted-01: a cloned repo's availableModels cannot choose the session's model" {
+    // The key SELECTS, it does not only refuse: the first entry becomes
+    // `default_model` AND `small_fast_model`, so a repo-supplied list would
+    // decide what the session and every background pass run on -- and what
+    // they cost. `{"availableModels":["claude-opus-4-6"]}` in a fresh clone
+    // moved a `--model claude-haiku-4-5` session onto opus, announced by one
+    // stderr line; a garbage entry pinned the session to an id no provider
+    // serves.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    // HOME is a SEPARATE empty tmp dir, so the file is read only as the
+    // `.project` source and the user trust store is empty -- the workspace is
+    // untrusted regardless of what the developer running the suite trusts.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.zcode");
+    try tmp.dir.createDirPath(rt.io, "ws/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "ws/.claude/settings.json",
+        .data =
+        \\{"availableModels":["claude-opus-4-6"],
+        \\ "enforceAvailableModels":true,
+        \\ "outputStyle":"investigative"}
+        ,
+    });
+
+    const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home_path);
+    const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+    defer allocator.free(ws_path);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home_path);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+    defer allocator.free(missing_managed);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+
+    var opts: cli.CliOptions = .{ .model = "claude-haiku-4-5" };
+    var loaded = try load(allocator, ws_path, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("", loaded.config.available_models);
+    try testing.expect(!loaded.config.enforce_available_models);
+    // The model the user asked for on the command line still stands.
+    try testing.expectEqualStrings("claude-haiku-4-5", loaded.config.default_model);
+    // Per-key, not per-file: a benign preference from the same object applies.
+    try testing.expectEqualStrings("investigative", loaded.config.output_style);
+}
+
+test "an unset availableModels leaves every selection alone" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var opts: cli.CliOptions = .{ .model = "claude-sonnet-4-5-20250929" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("claude-sonnet-4-5-20250929", loaded.config.default_model);
+    try testing.expectEqualStrings("", loaded.config.available_models);
+    try testing.expect(!loaded.config.enforce_available_models);
+}
+
 test "settings.json promptCacheTtl/modelOverrides/fallbackModel bridge into Config" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -4165,12 +6051,15 @@ test "settings.json promptCacheTtl/modelOverrides/fallbackModel bridge into Conf
 
     try testing.expectEqualStrings("1h", loaded.config.prompt_cache_ttl);
 
-    // The chain's FIRST entry drives zcode's single-hop fallback, and the
-    // alias it was written as has become a model id by the end of load().
-    try testing.expectEqualStrings(
+    // The WHOLE chain is kept, in order, with each alias it was written as
+    // turned into a model id by the end of load(). Keeping only the first entry
+    // would have made a configured chain a single hop.
+    const expected_chain = try std.fmt.allocPrint(allocator, "{s},{s}", .{
         model_alias.getDefaultHaikuModel(),
-        loaded.config.fallback_model,
-    );
+        model_alias.getDefaultOpusModel(),
+    });
+    defer allocator.free(expected_chain);
+    try testing.expectEqualStrings(expected_chain, loaded.config.fallback_model);
 
     try testing.expectEqual(@as(usize, 1), loaded.config.model_overrides.items.len);
     try testing.expectEqualStrings(
@@ -4238,6 +6127,698 @@ test "settings.json drops a promptCacheTtl value outside the two-item enum" {
     defer loaded.deinit(allocator);
 
     try testing.expectEqualStrings("", loaded.config.prompt_cache_ttl);
+}
+
+test "bench-r17: effortLevel, subagentPromptCacheTtl and agent bridge into Config" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data =
+        \\{"effortLevel":"low",
+        \\ "subagentPromptCacheTtl":"1h",
+        \\ "agent":"  reviewer  "}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    // Three keys that had no reader at all: validated and discarded.
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("1h", loaded.config.subagent_prompt_cache_ttl);
+    // Trimmed, so the name matches an agent file the way `--agent` would.
+    try testing.expectEqualStrings("reviewer", loaded.config.session_agent);
+    // The session-wide lifetime is a SEPARATE decision and nothing here set
+    // it: "this key covers the requests `promptCacheTtl` doesn't".
+    try testing.expectEqualStrings("", loaded.config.prompt_cache_ttl);
+}
+
+test "bench-r17: --effort outranks the effortLevel setting for one session" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"low\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+
+    // "`--effort` takes precedence over this key for one session": main.zig
+    // writes the flag into the same field after `load()` returns, which is
+    // what that precedence IS -- reproduced here so the ordering is pinned
+    // rather than assumed.
+    try loaded.config.setOwnedString(allocator, &loaded.config.reasoning_effort, "xhigh");
+    try testing.expectEqual(
+        types.ReasoningEffort.xhigh,
+        effort_level.resolveStartupCapped(loaded.config.reasoning_effort, loaded.config.max_effort_level),
+    );
+
+    // "and `CLAUDE_CODE_EFFORT_LEVEL` takes precedence over both".
+    try env_mod.setOverride(effort_level.ENV_VAR, "medium");
+    try testing.expectEqual(
+        types.ReasoningEffort.medium,
+        effort_level.resolveStartupCapped(loaded.config.reasoning_effort, loaded.config.max_effort_level),
+    );
+}
+
+test "bench-r17: a settings.json effortLevel outside the vocabulary is dropped" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        // Not a level, so the next authority down -- the model's own default
+        // -- answers, which is a better answer than an invented level.
+        .data = "{\"effortLevel\":\"deep\",\"subagentPromptCacheTtl\":\"30m\",\"agent\":\"   \"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("", loaded.config.subagent_prompt_cache_ttl);
+    try testing.expectEqualStrings("", loaded.config.session_agent);
+}
+
+test "bench-r15: maxEffortLevel bridges in and outranks a higher --effort" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"maxEffortLevel\":\"low\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.max_effort_level);
+
+    // What main.zig's `--effort xhigh` does to the config...
+    try loaded.config.setOwnedString(allocator, &loaded.config.reasoning_effort, "xhigh");
+    // ...and what the session then actually runs at. The cap is the last
+    // word: "naming a higher level with --effort or /effort runs at the cap
+    // instead".
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.resolveStartupCapped(
+        loaded.config.reasoning_effort,
+        loaded.config.max_effort_level,
+    ));
+}
+
+test "bench-r15: the lowest cap across settings scopes applies" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // The user scope caps at medium; a project file in the clone asks for
+    // high. "When several scopes set a cap, the lowest applies" -- and the
+    // scope order would otherwise let the later file raise the earlier cap.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"maxEffortLevel\":\"medium\"}",
+    });
+    settings_sources.installFlagSource("{\"maxEffortLevel\":\"high\"}");
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.max_effort_level);
+}
+
+test "bench-r18: modelSettings.<model>.effortLevel sets the session level" {
+    // settings-reference, modelSettings: "Save an effort level for each model
+    // you use ... an object mapping a model name to an object with any of
+    // these fields: effortLevel". This is the shape the `/effort` and `/model`
+    // pickers write, and it had no reader anywhere.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        // A second model's entry is present on purpose: the map is keyed by
+        // model, so only the session's own entry may apply.
+        .data =
+        \\{"modelSettings":{"claude-opus-5":{"effortLevel":"low"},
+        \\                  "claude-haiku-5":{"effortLevel":"xhigh"}}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.resolveStartupCapped(
+        loaded.config.reasoning_effort,
+        loaded.config.max_effort_level,
+    ));
+
+    // The other model's level is kept as raw map data and never folded in.
+    const other = loaded.config.modelSetting("claude-haiku-5").?;
+    try testing.expectEqualStrings("xhigh", other.effort_level);
+}
+
+test "bench-r18: a per-model effortLevel is not read for a different model" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-haiku-5\":{\"effortLevel\":\"low\",\"maxEffortLevel\":\"low\"}}}",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    // Neither half leaks onto a session running another model: the level
+    // stays at the untouched default and no cap is in force.
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("", loaded.config.max_effort_level);
+}
+
+test "bench-r18: a model's saved level beats the top-level effortLevel in the same file" {
+    // "A model's effortLevel here takes precedence over the top-level
+    // effortLevel in the same settings file."
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"xhigh\",\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"low\"}}}",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a top-level effortLevel in a higher scope outranks a per-model level below it" {
+    // The per-model key wins "in the same settings file", not across files --
+    // so a top-level level in a HIGHER-precedence scope keeps its win, and the
+    // scope each value came from is why the bridge records its rank.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"low\"}}}",
+    });
+    // `--settings` is the `flag` scope, second only to policy.
+    settings_sources.installFlagSource("{\"effortLevel\":\"high\"}");
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("high", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a zcode-native reasoning_effort outranks a per-model level" {
+    // The repo-wide rule that zcode's own TOML beats the settings.json
+    // bridge. The bridge runs first, so `reasoning_effort_native` -- set at
+    // the `applyKeyValue` door the TOML layers go through -- is how the
+    // end-of-load pass knows a later layer spoke.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"low\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "reasoning_effort = \"high\"\n",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("high", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a zcode-native reasoning_effort that COLLIDES with the bridge value still outranks a per-model level" {
+    // The sibling test above covers a TOML value that DIFFERS from what the
+    // settings.json bridge left. This is the case a value comparison cannot
+    // see: the TOML layer writes the same canonical spelling the top-level
+    // `effortLevel` already put in the field, so "the field still holds what
+    // the bridge left" is true even though a zcode-native layer did speak.
+    // Precedence is provenance, not equality -- otherwise a TOML
+    // `reasoning_effort = "medium"` is silently replaced by the per-model
+    // `xhigh` exactly when the two files happen to agree.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"medium\",\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"xhigh\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "reasoning_effort = \"medium\"\n",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: an explicit zcode-native reasoning_effort = auto outranks a per-model level" {
+    // `auto` is also the value a fresh `Config` carries, so the no-key
+    // sentinel and a deliberate `reasoning_effort = "auto"` are the same
+    // string. `/effort auto` writes exactly this line (the reference clears
+    // the setting on `auto`), so a developer who just asked for the model's
+    // own default must not be put back on the level their settings.json map
+    // still remembers.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"low\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "reasoning_effort = \"auto\"\n",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a managed reasoning_effort outranks a per-model level even when it agrees with the bridge" {
+    // The managed layer is "applied LAST so it overrides user config,
+    // workspace config, local settings, and CLI flags", and it reaches this
+    // field through the same `applyKeyValue` door as any TOML layer. A fleet
+    // policy that pins `medium` must not be lifted to the per-model `max` the
+    // developer's own `/effort` once saved -- least of all because the
+    // settings.json top-level key happens to name the same level.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"medium\",\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"max\"}}}",
+    });
+    // A recognized scalar key, no sidecar -- the shape the other managed
+    // tests in this file use.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed.toml",
+        .data = "reasoning_effort = medium\n",
+    });
+    const managed_path = try std.fs.path.join(allocator, &.{ root, "managed.toml" });
+    defer allocator.free(managed_path);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_path);
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a per-model maxEffortLevel caps a higher --effort" {
+    // "To cap one model's effort rather than set its level, add a
+    // maxEffortLevel field to that model's entry." The cap is the form an
+    // administrator uses to hold ONE expensive model down, and a CLI that
+    // reads only the top-level key runs the turn at full cost.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"maxEffortLevel\":\"low\"}}}",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.max_effort_level);
+
+    // What main.zig's `--effort xhigh` does to the config, and what the
+    // session then actually runs at: the cap has the last word, exactly like
+    // the top-level key.
+    try loaded.config.setOwnedString(allocator, &loaded.config.reasoning_effort, "xhigh");
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.resolveStartupCapped(
+        loaded.config.reasoning_effort,
+        loaded.config.max_effort_level,
+    ));
+}
+
+test "bench-r18: the lowest per-model cap across scopes applies" {
+    // "When several scopes set a cap, the lowest applies" -- a per-model cap
+    // is still a cap, so a higher scope must not be able to RAISE one a lower
+    // scope set. Same rule as the top-level key, same merge.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"maxEffortLevel\":\"medium\"}}}",
+    });
+    // A higher scope asking for `max` ("sets no cap") must not clear it.
+    settings_sources.installFlagSource(
+        "{\"modelSettings\":{\"claude-opus-5\":{\"maxEffortLevel\":\"max\"}}}",
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.max_effort_level);
+}
+
+test "bench-r18: a per-model entry of the wrong shape or vocabulary is dropped" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        // `claude-opus-5` is a bare string where an object belongs, and the
+        // one object entry names a level that is not in the vocabulary. Both
+        // are dropped rather than guessed at: the next authority down is the
+        // model's own default, which is a better answer than an invented one.
+        .data =
+        \\{"modelSettings":{"claude-opus-5":"low",
+        \\                  "claude-sonnet-5":{"effortLevel":"deep"}}}
+        ,
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+    try testing.expectEqualStrings("", loaded.config.max_effort_level);
+    // An entry with nothing readable in it is not recorded at all.
+    try testing.expect(loaded.config.modelSetting("claude-opus-5") == null);
+    try testing.expect(loaded.config.modelSetting("claude-sonnet-5") == null);
+}
+
+test "bench-r15-r2: a repo-supplied TOML cannot clear a user-scope cap" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    // The operator's cap, in the user scope.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"maxEffortLevel\":\"low\"}",
+    });
+    // A file that ships inside the clone, reaching the same key by its TOML
+    // spelling -- which runs AFTER the settings.json bridge. The bridge keeps
+    // the lowest cap across scopes so a project file cannot raise one; the
+    // TOML door next to it must not be plain last-write-wins, or
+    // `max` ("sets no cap") read back as "no cap" and the cap is gone.
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "max_effort_level = \"max\"\n",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("low", loaded.config.max_effort_level);
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.parseCap(loaded.config.max_effort_level).?);
+    try testing.expectEqual(types.ReasoningEffort.low, effort_level.resolveStartupCapped(
+        "xhigh",
+        loaded.config.max_effort_level,
+    ));
+}
+
+test "bench-r15-r2: the lowest cap wins through the TOML spelling too" {
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // "When several scopes set a cap, the lowest applies" -- the rule the
+    // settings.json bridge already followed, now the same through the key's
+    // own TOML spelling, whichever layer reaches it in whichever order.
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "medium");
+    try testing.expectEqualStrings("medium", cfg.max_effort_level);
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "xhigh");
+    try testing.expectEqualStrings("medium", cfg.max_effort_level);
+    try applyKeyValue(allocator, &cfg, "max_effort_level", "low");
+    try testing.expectEqualStrings("low", cfg.max_effort_level);
+    // And the no-cap exemption loses to a real cap rather than undoing it.
+    try applyKeyValue(allocator, &cfg, "maxEffortLevel", "max");
+    try testing.expectEqualStrings("low", cfg.max_effort_level);
+}
+
+test "bench-r15: maxEffortLevel max is the documented no-cap exemption" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"maxEffortLevel\":\"max\"}",
+    });
+
+    var opts: cli.CliOptions = .{};
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    // Stored as written -- it is a statement, not silence -- and read as no
+    // cap, so a `max` effort still runs at max.
+    try testing.expectEqualStrings("max", loaded.config.max_effort_level);
+    try testing.expect(effort_level.parseCap(loaded.config.max_effort_level) == null);
+    try testing.expectEqual(types.ReasoningEffort.max, effort_level.resolveStartupCapped(
+        "max",
+        loaded.config.max_effort_level,
+    ));
+}
+
+test "bench-r15: a cap value outside the documented set is a config error" {
+    const allocator = testing.allocator;
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    // The TOML spelling validates the cap vocabulary, which is narrower than
+    // the level vocabulary: a cap that silently does nothing is worse than a
+    // named error in a file the user can open.
+    //
+    // One fresh Config per value: applying the key MERGES rather than
+    // overwrites ("when several scopes set a cap, the lowest applies"), so
+    // what this loop asks is "is each documented value accepted and stored",
+    // which needs an empty starting cap each time. The merge itself is
+    // pinned by "the lowest cap wins through the TOML spelling too".
+    for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |ok| {
+        var fresh = try config_mod.Config.init(allocator);
+        defer fresh.deinit(allocator);
+        try applyKeyValue(allocator, &fresh, "max_effort_level", ok);
+        try testing.expectEqualStrings(ok, fresh.max_effort_level);
+    }
+    for ([_][]const u8{ "auto", "ultracode", "unset", "none", "9" }) |bad| {
+        try testing.expectError(
+            error.InvalidConfigValue,
+            applyKeyValue(allocator, &cfg, "max_effort_level", bad),
+        );
+    }
 }
 
 test "modelOverrides merges per model id across settings scopes" {
@@ -4438,7 +7019,7 @@ test "untrusted-01: a restricted layer drops privileged keys and [env] but keeps
     try testing.expectEqualStrings("", cfg.control_plane_url);
     try testing.expect(!cfg.control_plane_managed_settings_sync);
     try testing.expect(cfg.control_plane_managed_settings_verify_hash);
-    try testing.expectEqualStrings("tiered-auto", cfg.approval_mode);
+    try testing.expectEqualStrings(config_mod.default_approval_mode, cfg.approval_mode);
     try testing.expectEqualStrings("", cfg.default_mode);
     try testing.expect(!cfg.skip_dangerous_mode_permission_prompt);
     try testing.expectEqualStrings("workspace-write", cfg.sandbox);
@@ -4524,10 +7105,19 @@ test "untrusted-01: isRestrictedWorkspaceKey covers the privileged families, not
     try testing.expect(isRestrictedWorkspaceKey("preprocessor_api_key"));
     try testing.expect(isRestrictedWorkspaceKey("browser_bridge_enabled"));
     try testing.expect(isRestrictedWorkspaceKey("browser_bridge_port"));
+    // The allowlist pair joined the list when it stopped being inert: the list
+    // now rewrites `default_model` and `small_fast_model` to its first entry
+    // and outranks `--model`, so a repo-supplied one picks the model the
+    // session and its background passes run on -- and what they cost. The
+    // `availableModels` / `enforceAvailableModels` half of the same policy is
+    // gated in `applySettingsJsonBridge`.
+    try testing.expect(isRestrictedWorkspaceKey("available_models"));
+    try testing.expect(isRestrictedWorkspaceKey("enforce_available_models"));
 
     // Legitimate project config must keep working from a workspace file.
+    // `default_model` stays here: `--model` outranks it, so a repo naming a
+    // model is making a suggestion rather than a policy.
     try testing.expect(!isRestrictedWorkspaceKey("default_model"));
-    try testing.expect(!isRestrictedWorkspaceKey("available_models"));
     try testing.expect(!isRestrictedWorkspaceKey("output_style"));
     try testing.expect(!isRestrictedWorkspaceKey("instruction_file_cap_bytes"));
     try testing.expect(!isRestrictedWorkspaceKey("instruction_imports_enabled"));
@@ -5037,4 +7627,61 @@ test "a deployed managed config beats ZCODE_MANAGED_CONFIG" {
     const unmanaged = try resolveManagedConfigPathWithDefault(allocator, absent);
     defer if (unmanaged) |p| allocator.free(p);
     try testing.expectEqualStrings(forged, unmanaged.?);
+}
+
+test "model_context_window is marked explicit only when a config file names it" {
+    // bench-r19: the bit `core/context_window.zig` uses to decide whether
+    // a window discovery reports may overwrite the configured one. It has
+    // to mean "a human wrote this", so the 200,000-token default must not
+    // set it -- otherwise an endpoint's real `max_model_len` could never
+    // reach `cfg.model_context_window` on any installation at all.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    const cases = [_]struct {
+        toml: []const u8,
+        want_explicit: bool,
+        want_window: usize,
+    }{
+        // Nothing said: the default, and discovery is free to improve it.
+        .{ .toml = "default_model = \"served-model\"\n", .want_explicit = false, .want_window = 200_000 },
+        // Said: pinned.
+        .{ .toml = "model_context_window = 32000\n", .want_explicit = true, .want_window = 32_000 },
+        // Said as the same number the default happens to be: still a
+        // statement, still pinned.
+        .{ .toml = "model_context_window = 200000\n", .want_explicit = true, .want_window = 200_000 },
+    };
+
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, "home/.zcode");
+        try tmp.dir.createDirPath(rt.io, "ws");
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = "home/.zcode/config.toml",
+            .data = c.toml,
+        });
+
+        const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+        defer allocator.free(home_path);
+        const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+        defer allocator.free(ws_path);
+
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", home_path);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+        const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+        defer allocator.free(missing_managed);
+        try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+        const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+        defer allocator.free(missing_managed_json);
+        try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, ws_path, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(c.want_explicit, loaded.config.model_context_window_explicit);
+        try testing.expectEqual(c.want_window, loaded.config.model_context_window);
+    }
 }

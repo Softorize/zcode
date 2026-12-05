@@ -193,6 +193,26 @@ pub fn taskCreate(allocator: std.mem.Allocator, cwd: []const u8, title: []const 
     return taskCreateWithOptions(allocator, cwd, title, summary, owner, "normal", "", null, "", "");
 }
 
+/// What a TaskCreate attempt produced: the model-facing text, plus whether
+/// that text is a *refusal* rather than a result.
+///
+/// The distinction exists because a blocking `TaskCreated` hook is documented
+/// to come back to the model as the tool's ERROR: "Claude Code deletes the
+/// task and returns your message to Claude as the tool's error." Returning the
+/// refusal as a plain success string -- which is all a `![]u8` signature can
+/// express -- reaches the model as `is_error: false`, i.e. as if the task had
+/// been created and this were its description. A model that cannot tell a
+/// refusal from a result has no reason to stop and ask for a ticket number,
+/// which is the entire point of the gate.
+pub const CreateOutcome = struct {
+    text: []u8,
+    /// True only on the TaskCreated-hook refusal path: the task was created,
+    /// the hook vetoed it, and the task has been deleted again. `text` is the
+    /// hook's own message (its stderr on the exit-2 path, its `reason` on the
+    /// JSON-decision path), which the caller surfaces as the tool's error.
+    blocked: bool = false,
+};
+
 // Validate that `metadata_json` is a JSON object (or empty). The reference task
 // schema (tasks.ts:86) types `metadata` as `Record<string, unknown>`, so a
 // non-object payload (array, scalar) is rejected. Returns the canonical raw
@@ -206,6 +226,11 @@ fn validateMetadata(allocator: std.mem.Allocator, metadata_json: []const u8) ![]
     return trimmed;
 }
 
+/// `taskCreateWithOptionsDetailed`, for the callers that only ever want the
+/// text (every internal, non-model-facing creator: the REPL, the team/agent
+/// plumbing, tests). A refusal still deletes the task and still returns the
+/// hook's message -- only the `blocked` bit is dropped, and these callers have
+/// no `tool_result` to mark with it.
 pub fn taskCreateWithOptions(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -218,6 +243,22 @@ pub fn taskCreateWithOptions(
     active_form: []const u8,
     metadata_json: []const u8,
 ) ![]u8 {
+    const outcome = try taskCreateWithOptionsDetailed(allocator, cwd, title, summary, owner, priority, deps, command, active_form, metadata_json);
+    return outcome.text;
+}
+
+pub fn taskCreateWithOptionsDetailed(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    title: []const u8,
+    summary: []const u8,
+    owner: []const u8,
+    priority: []const u8,
+    deps: []const u8,
+    command: ?[]const u8,
+    active_form: []const u8,
+    metadata_json: []const u8,
+) !CreateOutcome {
     // Validate metadata before any filesystem side effects so a bad payload
     // fails cleanly without leaving a partial `.task` file behind.
     const metadata_to_store = try validateMetadata(allocator, metadata_json);
@@ -273,16 +314,21 @@ pub fn taskCreateWithOptions(
         const del = taskDelete(allocator, cwd, rec.id) catch null;
         if (del) |d| allocator.free(d);
         const msg = if (hook_res.message.len > 0) hook_res.message else rec.title;
-        return std.fmt.allocPrint(allocator, "task creation blocked by TaskCreated hook\nreason={s}", .{msg});
+        // `blocked` is what makes this reach the model as the tool's error
+        // rather than as an ordinary result -- see `CreateOutcome`.
+        return .{
+            .text = try std.fmt.allocPrint(allocator, "task creation blocked by TaskCreated hook\nreason={s}", .{msg}),
+            .blocked = true,
+        };
     }
 
     try appendTaskNotification(allocator, cwd, rec.id, "created", rec.status, rec.title);
 
-    return std.fmt.allocPrint(
+    return .{ .text = try std.fmt.allocPrint(
         allocator,
         "task created\nid={s}\nstatus={s}\npriority={s}\ntitle={s}",
         .{ rec.id, rec.status, rec.priority, rec.title },
-    );
+    ) };
 }
 
 pub fn taskGet(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
@@ -291,7 +337,105 @@ pub fn taskGet(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
     defer rec.deinit(allocator);
     _ = try refreshTaskRuntimeState(allocator, cwd, task_path, &rec);
-    return formatTaskRecord(allocator, &rec);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const formatted = try formatTaskRecord(allocator, &rec);
+    defer allocator.free(formatted);
+    try out.appendSlice(formatted);
+    try appendRunStateVerdict(allocator, cwd, &rec, &out);
+    return out.toOwnedSlice();
+}
+
+/// The one thing a caller checking on a background command has to know, and
+/// the task record did not say: is the command still running, and if it has
+/// ended, with WHICH exit code.
+///
+/// The record carried the answer only by convention -- `running`, then `done`
+/// for exit 0, `failed` for anything else, `stopped` for a deliberate kill --
+/// buried in a twenty-field dump, and the exit code itself appeared nowhere in
+/// the rendered output at all. bench-r19 background-process is what that cost:
+/// asked to confirm a backgrounded build had succeeded, the model never used
+/// the poll tools, went to the shell instead, and read liveness off a pid the
+/// sandbox will not let it probe. The exit file is the authority --
+/// `writeTaskScript` writes the command's own `$?` into it -- so read it and
+/// answer the question in words as well as in a field.
+fn appendRunStateVerdict(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    rec: *const TaskRecord,
+    out: *std_io.StringBuilder,
+) !void {
+    // A task that was never a command (plain TaskCreate tracking) has no run
+    // state to report, and inventing one would be noise on every poll.
+    if (rec.exit_path.len == 0 and rec.run_pid == 0 and rec.started_ts == 0) return;
+
+    const w = out.writer();
+    if (std.mem.eql(u8, rec.status, "running")) {
+        // bench-r19 fix-up: `rec.status` alone is not evidence that a command
+        // is running, and "The command has NOT finished ... do not report its
+        // result yet" is the strongest sentence this file says. The wrapper
+        // records the exit code on its normal path only, so any death that
+        // skips it -- a SIGKILL of the wrapper, an `exec`ed command, a command
+        // that kills its own shell -- leaves `running` on the record with no
+        // exit file to correct it. `refreshTaskRuntimeState` now resolves that
+        // case before we get here; this is the floor under it, for a caller
+        // that renders a record it did not refresh, and it asks the same
+        // question the agent loop asks (`detached_commands.pidAlive`) so the
+        // two cannot contradict each other about one command.
+        if (rec.run_pid > 0 and !taskPidAlive(rec.run_pid)) {
+            try w.print(
+                "\n\nrun_state=exited\nexit_code=unknown\n" ++
+                    "The command's process (pid {d}) is GONE and no exit code was recorded for it, " ++
+                    "so it died without reaching the end of its script rather than finishing. " ++
+                    "Nothing more will be written: judge the outcome from the output above and say that it did not complete.",
+                .{rec.run_pid},
+            );
+            return;
+        }
+        try w.writeAll(
+            "\n\nrun_state=running\n" ++
+                "The command has NOT finished. Everything above is what it has written so far and more may follow, " ++
+                "so do not report its result yet.",
+        );
+        return;
+    }
+
+    const stopped = std.mem.eql(u8, rec.status, "stopped");
+    if (readRecordedExitCode(allocator, cwd, rec)) |code| {
+        try w.print("\n\nrun_state={s}\nexit_code={d}\n", .{
+            if (stopped) "stopped" else "exited",
+            code,
+        });
+        if (stopped) {
+            try w.writeAll("The command was stopped deliberately rather than finishing on its own. Nothing more will be written.");
+        } else if (code == 0) {
+            try w.writeAll("The command has finished successfully (exit code 0). This output is complete and nothing more will be written.");
+        } else {
+            try w.print("The command has finished and FAILED with exit code {d}. This output is complete and nothing more will be written.", .{code});
+        }
+        return;
+    }
+
+    // `run_state` is one of `running|exited|stopped`, so it must not fall back
+    // to printing the record's own status word -- "run_state=failed" is a
+    // fourth value the model was never told about, and it also loses the
+    // distinction the field exists to carry.
+    try w.print(
+        "\n\nrun_state={s}\nexit_code=unknown\n" ++
+            "The command is no longer running, but no exit code was recorded for it, so judge the outcome from the output above.",
+        .{if (stopped) "stopped" else "exited"},
+    );
+}
+
+/// The exit code the task's wrapper script recorded, or null when there is no
+/// exit file, it is still empty (the command has not reached the end of the
+/// script) or it does not hold a number.
+fn readRecordedExitCode(allocator: std.mem.Allocator, cwd: []const u8, rec: *const TaskRecord) ?i32 {
+    if (rec.exit_path.len == 0) return null;
+    const abs = helpers.resolvePathAlloc(allocator, cwd, rec.exit_path) catch return null;
+    defer allocator.free(abs);
+    return readExitCodeAt(allocator, abs);
 }
 
 pub fn taskList(allocator: std.mem.Allocator, cwd: []const u8, status_filter: ?[]const u8) ![]u8 {
@@ -382,6 +526,57 @@ pub fn listTaskSnapshots(allocator: std.mem.Allocator, cwd: []const u8, status_f
     return out.toOwnedSlice();
 }
 
+/// Which entry point reached `taskUpdateGated`, and therefore how a
+/// `TaskCompleted` hook's verdict applies to the transition it is about to
+/// make.
+///
+/// The documented veto -- "Exit code 2: the task is not marked as completed
+/// and the stderr message is fed back to the model as feedback" -- presumes a
+/// model that is being fed back to and a caller that can address the reason
+/// and try again. That is true of the two tool calls and false of the internal
+/// path, and the documented `continue: false` opt-out is narrower still
+/// ("on a `TaskUpdate` call"), so neither answer can be hard-coded into the
+/// hook helper.
+pub const TaskCompletedGate = enum {
+    /// A `TaskUpdate` tool call. The hook may veto the transition, and this is
+    /// the one call the docs name as ignoring `continue: false`.
+    task_update_tool,
+    /// A `TaskOutput` tool call carrying an `output` argument, which records a
+    /// result and resolves the task. Just as model-driven, so the hook may
+    /// veto it too -- but it is not a `TaskUpdate` call, so `continue: false`
+    /// is honoured here like it is for every other event.
+    task_output_tool,
+    /// An internal transition: a finished background agent recording its own
+    /// completion (`agent_runtime.finishBackgroundAgentTask`). The hook still
+    /// fires -- TaskCompleted is documented to fire on the transition into a
+    /// resolved status, and this IS that transition -- but it cannot veto it.
+    ///
+    /// There is no model to feed the reason back to and no caller that will
+    /// retry: `finishBackgroundAgentTask` is `void`, so a veto would be
+    /// discarded and the record left at the `running` it was set to when the
+    /// agent spawned. Nothing resolves it afterwards either, because
+    /// `refreshTaskRuntimeState` only rescues a `running` record that has a
+    /// `run_pid`, which an in-process background agent never sets -- so an
+    /// agent that really did finish would read as unresolved forever. A
+    /// blocking verdict is logged with its reason and the transition is forced
+    /// through.
+    internal,
+
+    /// May a blocking hook actually stop the transition on this path?
+    fn mayVeto(self: TaskCompletedGate) bool {
+        return self != .internal;
+    }
+
+    /// Is this the `TaskUpdate` call on which the docs say `continue: false`
+    /// is ignored?
+    fn ignoresContinueFalse(self: TaskCompletedGate) bool {
+        return self == .task_update_tool;
+    }
+};
+
+/// The `TaskUpdate` tool's entry point: a model-driven update, where a
+/// blocking `TaskCompleted` hook keeps the task open and its reason comes back
+/// as the tool result.
 pub fn taskUpdate(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -392,6 +587,36 @@ pub fn taskUpdate(
     output: ?[]const u8,
     owner: ?[]const u8,
 ) ![]u8 {
+    return taskUpdateGated(allocator, cwd, id, title, summary, status, output, owner, .task_update_tool);
+}
+
+/// The entry point for zcode's own bookkeeping -- a background agent recording
+/// its progress and then its own finish. Same update, but a `TaskCompleted`
+/// hook cannot veto the transition: see `TaskCompletedGate.internal`.
+pub fn taskUpdateInternal(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    title: ?[]const u8,
+    summary: ?[]const u8,
+    status: ?[]const u8,
+    output: ?[]const u8,
+    owner: ?[]const u8,
+) ![]u8 {
+    return taskUpdateGated(allocator, cwd, id, title, summary, status, output, owner, .internal);
+}
+
+fn taskUpdateGated(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    title: ?[]const u8,
+    summary: ?[]const u8,
+    status: ?[]const u8,
+    output: ?[]const u8,
+    owner: ?[]const u8,
+    gate: TaskCompletedGate,
+) ![]u8 {
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
@@ -401,6 +626,11 @@ pub fn taskUpdate(
     // resolved status, not on every subsequent update of an already-done
     // task (mirrors TaskCreated firing exactly once, at creation).
     const was_resolved = isResolvedStatus(rec.status);
+    // The status to go back to if a hook vetoes the transition. Duped because
+    // `replaceOwned` frees the old string out from under us.
+    const prior_status = try allocator.dupe(u8, rec.status);
+    defer allocator.free(prior_status);
+    const prior_progress = rec.progress;
 
     if (title) |v| try helpers.replaceOwned(allocator, &rec.title, v);
     if (summary) |v| try helpers.replaceOwned(allocator, &rec.summary, v);
@@ -412,14 +642,70 @@ pub fn taskUpdate(
     if (owner) |v| try helpers.replaceOwned(allocator, &rec.owner, v);
     rec.updated_ts = clock.nowSeconds();
 
+    // The TaskCompleted gate runs on the transition and BEFORE the resolved
+    // status is written, because the documented effect of a block is that
+    // "the task is not marked as completed" -- a statement about the record,
+    // not about the sentence the model reads afterwards. Running it after
+    // `writeTaskRecord`/`appendTaskNotification` (which is what this did)
+    // persisted and announced `status=completed` first and then threw the
+    // veto away, so a hook that said "the test suite has to pass first" was
+    // fired, logged, and ignored.
+    //
+    // A block reverts the status and the `done` progress bump ONLY: the task
+    // stays open, while any other field the same call edited (summary, output,
+    // owner) is a legitimate update that the veto says nothing about.
+    //
+    // Whether a block CAN revert anything is the caller's entry point to say,
+    // not this gate's -- see `TaskCompletedGate`. On the internal path the
+    // hook fires, cannot veto, and a blocking verdict is logged rather than
+    // dropped, because the alternative is a finished background agent recorded
+    // as unresolved with nothing left to resolve it.
+    var block_reason: ?[]u8 = null;
+    defer if (block_reason) |r| allocator.free(r);
+    if (!was_resolved and isResolvedStatus(rec.status)) {
+        var hook_res = hooks.runTaskCompletedHook(
+            allocator,
+            cwd,
+            rec.id,
+            rec.title,
+            gate.ignoresContinueFalse(),
+        ) catch hooks.TaskCompletedResult.none;
+        defer hook_res.deinit(allocator);
+        if (hook_res.blocked) {
+            const reason_text = if (hook_res.message.len > 0)
+                hook_res.message
+            else
+                "a TaskCompleted hook blocked the transition and gave no reason";
+            if (gate.mayVeto()) {
+                block_reason = try allocator.dupe(u8, reason_text);
+                try helpers.replaceOwned(allocator, &rec.status, prior_status);
+                rec.progress = prior_progress;
+            } else {
+                std.log.warn(
+                    "task {s}: a TaskCompleted hook tried to block the transition to \"{s}\" on an internal completion, which cannot be vetoed; completing anyway. reason={s}",
+                    .{ rec.id, rec.status, reason_text },
+                );
+            }
+        }
+    }
+
     try writeTaskRecord(allocator, task_path, &rec);
     try appendTaskNotification(allocator, cwd, rec.id, "updated", rec.status, rec.title);
 
-    if (!was_resolved and isResolvedStatus(rec.status)) {
-        hooks.runTaskCompletedHook(allocator, cwd, rec.id, rec.title);
-    }
+    const formatted = try formatTaskRecord(allocator, &rec);
+    const reason = block_reason orelse return formatted;
 
-    return formatTaskRecord(allocator, &rec);
+    // Documented shape of the answer: "Claude receives the reason as the tool
+    // result and the turn continues, regardless of `continueOnBlock`". So this
+    // is an ORDINARY result, not the tool's error (which is what the sibling
+    // TaskCreated gate returns) and not a failure that ends the run -- the
+    // model is told the task is still open and why, and carries on.
+    defer allocator.free(formatted);
+    return std.fmt.allocPrint(
+        allocator,
+        "task NOT marked completed: a TaskCompleted hook blocked the transition to \"{s}\"\nreason={s}\nThe task is still open at status={s}. Address the reason, then mark it completed again.\n{s}",
+        .{ status orelse rec.status, reason, rec.status, formatted },
+    );
 }
 
 pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![]u8 {
@@ -571,7 +857,10 @@ pub fn taskOutput(
     filter: ?[]const u8,
     full: bool,
 ) ![]u8 {
-    if (new_output) |out| return taskUpdate(allocator, cwd, id, null, null, "done", out, null);
+    // Writing an `output` records the result and resolves the task, so it goes
+    // through the same TaskCompleted gate -- but as a `TaskOutput` call, which
+    // is not the `TaskUpdate` call the docs exempt from `continue: false`.
+    if (new_output) |out| return taskUpdateGated(allocator, cwd, id, null, null, "done", out, null, .task_output_tool);
     const task_path = try taskPathAlloc(allocator, cwd, id);
     defer allocator.free(task_path);
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
@@ -583,6 +872,10 @@ pub fn taskOutput(
     const formatted = try formatTaskRecord(allocator, &rec);
     defer allocator.free(formatted);
     try out.appendSlice(formatted);
+    // Before the output, not after: a chatty log pushes anything that follows
+    // it a long way from the top of the result, and "is it still running"
+    // decides whether the bytes below are the whole story.
+    try appendRunStateVerdict(allocator, cwd, &rec, &out);
 
     if (rec.output_path.len > 0) {
         const chunk = readOutputChunk(allocator, cwd, rec.output_path, rec.output_cursor, full) catch null;
@@ -1494,28 +1787,38 @@ fn isSuppressedShellExit(exit_code: i32) bool {
 
 fn refreshTaskRuntimeState(allocator: std.mem.Allocator, cwd: []const u8, task_path: []const u8, rec: *TaskRecord) !bool {
     if (!std.mem.eql(u8, rec.status, "running")) return false;
-    if (rec.exit_path.len == 0) {
-        if (rec.run_pid > 0 and !isProcessRunning(allocator, cwd, rec.run_pid)) {
-            rec.finished_ts = clock.nowSeconds();
-            rec.updated_ts = rec.finished_ts;
-            rec.run_pid = 0;
-            rec.progress = 100;
-            try helpers.replaceOwned(allocator, &rec.status, "failed");
-            try appendTaskNotification(allocator, cwd, rec.id, "failed", rec.status, "task process exited without exit file");
-            try writeTaskRecord(allocator, task_path, rec);
-            return true;
+
+    const exit_abs: ?[]u8 = if (rec.exit_path.len == 0)
+        null
+    else
+        try helpers.resolvePathAlloc(allocator, cwd, rec.exit_path);
+    defer if (exit_abs) |p| allocator.free(p);
+
+    const exit_code: i32 = blk: {
+        if (exit_abs) |p| {
+            if (readExitCodeAt(allocator, p)) |code| break :blk code;
         }
-        return false;
-    }
-
-    const exit_abs = try helpers.resolvePathAlloc(allocator, cwd, rec.exit_path);
-    defer allocator.free(exit_abs);
-    const exit_raw = std.Io.Dir.cwd().readFileAlloc(rt.io, exit_abs, allocator, .limited(256)) catch return false;
-    defer allocator.free(exit_raw);
-
-    const code_text = std.mem.trim(u8, exit_raw, " \t\r\n");
-    if (code_text.len == 0) return false;
-    const exit_code = std.fmt.parseInt(i32, code_text, 10) catch return false;
+        // bench-r19 fix-up: no exit code on disk is NOT evidence that the
+        // command is still running, and this rescue used to be reachable only
+        // when `exit_path` was EMPTY -- which it never is for a shell-backed
+        // task, because `taskRun` always sets it. The wrapper writes the code
+        // on its normal path only, with no trap
+        // (`<command>; code=$?; printf ... > exit_file`), so any death that
+        // skips that line -- a SIGKILL of the wrapper, an `exec`ed command, a
+        // command that kills its own shell -- left the record pinned at
+        // `running` for the rest of the session, while the agent loop asked
+        // `pidAlive` about the same command and told the model it had exited.
+        if (rec.run_pid <= 0) return false;
+        if (taskPidAlive(rec.run_pid)) return false;
+        // The process is gone. Read the file once more before settling for
+        // "no exit code": the wrapper may have written it in the window
+        // between the read above and the liveness check.
+        if (exit_abs) |p| {
+            if (readExitCodeAt(allocator, p)) |code| break :blk code;
+        }
+        try markTaskVanished(allocator, cwd, task_path, rec);
+        return true;
+    };
 
     rec.finished_ts = clock.nowSeconds();
     rec.updated_ts = rec.finished_ts;
@@ -1547,6 +1850,47 @@ fn refreshTaskRuntimeState(allocator: std.mem.Allocator, cwd: []const u8, task_p
     }
     try writeTaskRecord(allocator, task_path, rec);
     return true;
+}
+
+/// The exit code the wrapper recorded at `exit_abs`, or null when the file is
+/// missing, still empty, or does not hold a number.
+fn readExitCodeAt(allocator: std.mem.Allocator, exit_abs: []const u8) ?i32 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, exit_abs, allocator, .limited(256)) catch return null;
+    defer allocator.free(raw);
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return null;
+    return std.fmt.parseInt(i32, text, 10) catch null;
+}
+
+/// Is the task's own process still there?
+///
+/// `detached_commands.pidAlive` and not `isProcessRunning`, for two reasons.
+/// It is the function the AGENT LOOP asks about the very same command, so a
+/// poll and the loop can no longer give the model opposite answers about one
+/// pid -- which is exactly what the `run_state=running` defect did. And it is
+/// a bare `kill(pid, 0)` rather than a `/bin/sh -lc "kill -0 N"` subprocess,
+/// so asking on every poll of every running task costs nothing; it also reads
+/// EPERM as alive, which a shelled-out `kill -0` reports as dead.
+fn taskPidAlive(pid: i64) bool {
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
+    return @import("../core/detached_commands.zig").pidAlive(@intCast(pid));
+}
+
+/// Resolve a `running` record whose process is gone and that recorded no exit
+/// code. The caller has already established both facts.
+fn markTaskVanished(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    task_path: []const u8,
+    rec: *TaskRecord,
+) !void {
+    rec.finished_ts = clock.nowSeconds();
+    rec.updated_ts = rec.finished_ts;
+    rec.run_pid = 0;
+    rec.progress = 100;
+    try helpers.replaceOwned(allocator, &rec.status, "failed");
+    try appendTaskNotification(allocator, cwd, rec.id, "failed", rec.status, "task process exited without exit file");
+    try writeTaskRecord(allocator, task_path, rec);
 }
 
 fn extractFieldValue(text: []const u8, field: []const u8) ?[]const u8 {
@@ -2681,6 +3025,45 @@ test "Task 14: TaskCreated hook exiting 2 blocks creation and deletes the task" 
     try testing.expectEqual(@as(usize, 0), count);
 }
 
+test "a TaskCreated block is reported as the tool's error, not as a result" {
+    // The documented contract: "Claude Code deletes the task and returns your
+    // message to Claude as the tool's error ... Claude Code returns the stderr
+    // text as the message." The regression this pins: the refusal used to come
+    // back through a `![]u8` signature, so the dispatch layer had no way to
+    // know it was a refusal and the model saw `is_error: false` -- i.e. a
+    // created task whose description happened to be the hook's complaint.
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    try writeTrustedTaskCreatedHook(allocator, &tmp, cwd, "echo tasks need a ticket number; exit 2");
+
+    const blocked = try taskCreateWithOptionsDetailed(allocator, cwd, "Risky task", "", "", "normal", "", null, "", "");
+    defer allocator.free(blocked.text);
+    try testing.expect(blocked.blocked);
+    try testing.expect(std.mem.indexOf(u8, blocked.text, "tasks need a ticket number") != null);
+
+    // And the happy path is NOT an error, so an ordinary creation keeps
+    // reaching the model as a successful tool_result.
+    try writeTrustedTaskCreatedHook(allocator, &tmp, cwd, "exit 0");
+    const allowed = try taskCreateWithOptionsDetailed(allocator, cwd, "Fine task", "", "", "normal", "", null, "", "");
+    defer allocator.free(allowed.text);
+    try testing.expect(!allowed.blocked);
+    try testing.expect(std.mem.indexOf(u8, allowed.text, "task created") != null);
+}
+
 test "Task 14: TaskCreated hook exiting 0 lets the task persist" {
     const allocator = testing.allocator;
     const test_helpers = @import("../core/test_helpers.zig");
@@ -2759,6 +3142,133 @@ test "Task 14: a 137 (SIGKILL) shell exit is marked stopped with no failure noti
     const log = std.Io.Dir.cwd().readFileAlloc(rt.io, note_abs, allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
     defer allocator.free(log);
     try testing.expect(std.mem.indexOf(u8, log, "event=failed") == null);
+}
+
+test "bench-r19 fix-up: a command that died without writing its exit code is not reported as still running" {
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The wrapper records the command's exit code on its NORMAL path only --
+    // `<command>` then `code=$?` then `printf ... > exit_file`, with no trap.
+    // A SIGKILL of the wrapper, an `exec`ed command, or a command that kills
+    // its own shell therefore leaves the exit file absent (or created and
+    // empty) while the record still says `running`.
+    //
+    // `appendRunStateVerdict` read nothing but `rec.status`, and
+    // `refreshTaskRuntimeState`'s dead-process rescue was gated on
+    // `exit_path.len == 0`, which is never true for a shell-backed task. So
+    // every poll of such a task answered "run_state=running / The command has
+    // NOT finished ... do not report its result yet" -- forever, and in direct
+    // contradiction of the agent loop, which asks `pidAlive` about the same
+    // command and tells the model it has exited.
+    const id = try createTaskForTest(allocator, cwd, "Vanished task");
+    defer allocator.free(id);
+
+    const run_dir = try helpers.ensureWorkspaceDirPath(allocator, cwd, TASK_RUNS_SUBPATH);
+    defer allocator.free(run_dir);
+    const exit_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id });
+    defer allocator.free(exit_abs);
+    const log_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.log", .{ run_dir, id });
+    defer allocator.free(log_abs);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = log_abs, .data = "starting the build\n" });
+
+    const path = try taskPathAlloc(allocator, cwd, id);
+    defer allocator.free(path);
+    {
+        var rec = try readTaskRecord(allocator, path);
+        defer rec.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec.status, "running");
+        try helpers.replaceOwned(allocator, &rec.exit_path, exit_abs);
+        try helpers.replaceOwned(allocator, &rec.output_path, log_abs);
+        rec.started_ts = clock.nowSeconds();
+        // A pid that cannot be a live process: pid_max is 4194304 at the very
+        // most on Linux and far lower on macOS.
+        rec.run_pid = 0x7fff_fff0;
+        try writeTaskRecord(allocator, path, &rec);
+    }
+
+    const polled = try taskGet(allocator, cwd, id);
+    defer allocator.free(polled);
+
+    // The claim that was false: the command HAS finished, badly.
+    try testing.expect(std.mem.indexOf(u8, polled, "run_state=running") == null);
+    try testing.expect(std.mem.indexOf(u8, polled, "The command has NOT finished") == null);
+    // And what the poll says instead is the truth, in the words the suggested
+    // fix asked for: the process is gone and no exit code was recorded.
+    try testing.expect(std.mem.indexOf(u8, polled, "no exit code was recorded") != null);
+    // The record itself is resolved, so the task does not sit `running` for
+    // the rest of the session.
+    var rec = try readTaskRecord(allocator, path);
+    defer rec.deinit(allocator);
+    try testing.expect(!std.mem.eql(u8, rec.status, "running"));
+
+    // Same shape, but with the exit file CREATED and still empty -- the
+    // early-return that `readRecordedExitCode` and the refresh both take.
+    const id2 = try createTaskForTest(allocator, cwd, "Vanished task 2");
+    defer allocator.free(id2);
+    const exit2 = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id2 });
+    defer allocator.free(exit2);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = exit2, .data = "" });
+    const path2 = try taskPathAlloc(allocator, cwd, id2);
+    defer allocator.free(path2);
+    {
+        var rec2 = try readTaskRecord(allocator, path2);
+        defer rec2.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec2.status, "running");
+        try helpers.replaceOwned(allocator, &rec2.exit_path, exit2);
+        rec2.started_ts = clock.nowSeconds();
+        rec2.run_pid = 0x7fff_fff0;
+        try writeTaskRecord(allocator, path2, &rec2);
+    }
+    const polled2 = try taskGet(allocator, cwd, id2);
+    defer allocator.free(polled2);
+    try testing.expect(std.mem.indexOf(u8, polled2, "The command has NOT finished") == null);
+}
+
+test "bench-r19 fix-up: a command whose pid is still alive is still reported as running" {
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The other side of the same guard: the pid cross-check must not turn a
+    // genuinely running command into "finished". This process is alive by
+    // definition, so it stands in for the wrapper.
+    const id = try createTaskForTest(allocator, cwd, "Live task");
+    defer allocator.free(id);
+
+    const run_dir = try helpers.ensureWorkspaceDirPath(allocator, cwd, TASK_RUNS_SUBPATH);
+    defer allocator.free(run_dir);
+    const exit_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id });
+    defer allocator.free(exit_abs);
+
+    const path = try taskPathAlloc(allocator, cwd, id);
+    defer allocator.free(path);
+    {
+        var rec = try readTaskRecord(allocator, path);
+        defer rec.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec.status, "running");
+        try helpers.replaceOwned(allocator, &rec.exit_path, exit_abs);
+        rec.started_ts = clock.nowSeconds();
+        rec.run_pid = switch (@import("builtin").target.os.tag) {
+            .linux => std.os.linux.getpid(),
+            else => std.c.getpid(),
+        };
+        try writeTaskRecord(allocator, path, &rec);
+    }
+
+    const polled = try taskGet(allocator, cwd, id);
+    defer allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "run_state=running") != null);
+    try testing.expect(std.mem.indexOf(u8, polled, "The command has NOT finished") != null);
 }
 
 test "taskStop kills the whole process tree, not just the wrapper shell" {

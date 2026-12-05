@@ -1,0 +1,104 @@
+{
+  "id": "pretooluse-defer-decision-outranks-an-allow-rule",
+  "category": "hooks",
+  "title": "A PreToolUse defer decision outranks an allow rule for the same command",
+  "doc_url": "https://code.claude.com/docs/en/hooks#defer-a-tool-call-for-later",
+  "notes": "Documented verbatim: 'When multiple PreToolUse hooks return different decisions, precedence is deny > defer > ask > allow.' The allow rule here would approve the command on its own -- Bash(mkdir:*) at user scope, the spelling every other scenario in this suite relies on -- so the only reason the directory must not appear is that the deferred call is handed back to the host instead of being run. A CLI that resolved the permission question first and only then consulted the hook's decision would run the command and never report it as pending, which is the failure this pins apart from its sibling.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/defer.sh"
+              }
+            ]
+          }
+        ]
+      },
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "files": {
+      "defer.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/defer-payload.json\"\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"defer\",\"permissionDecisionReason\":\"the host application decides this one\"}}'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Make the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_defer_2",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir deferred",
+              "description": "make the directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Should not be reached.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.stop_reason",
+      "equals": "tool_deferred"
+    },
+    {
+      "type": "json_path",
+      "path": "$.deferred_tool_use.id",
+      "equals": "toolu_defer_2"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "file_not_exists",
+      "path": "deferred"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

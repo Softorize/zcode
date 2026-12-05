@@ -8,6 +8,8 @@ const config_mod = @import("core/config.zig");
 const paths_mod = @import("core/paths.zig");
 const logger_mod = @import("core/logger.zig");
 const prompt_engine = @import("core/prompt_engine.zig");
+const model_tuning = @import("core/model_tuning.zig");
+const git_instructions = @import("core/git_instructions.zig");
 const prompt_helpers = @import("core/prompt_helpers.zig");
 const prompt_sections = @import("core/prompt_sections.zig");
 const prompt_analysis = @import("core/prompt_analysis.zig");
@@ -19,11 +21,14 @@ const wire_turn = @import("core/wire_turn.zig");
 const args_json_mod = @import("core/args_json.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
+const skill_hooks_mod = @import("core/skill_hooks.zig");
+const shell_refs_mod = @import("core/command_shell_refs.zig");
 const provider_caps = @import("core/provider_caps.zig");
 const turn_control = @import("core/turn_control.zig");
 const tokenizer = @import("core/tokenizer.zig");
 const policy_mod = @import("policy/policy.zig");
 const tool_registry = @import("tools/registry.zig");
+const bash_security = @import("tools/bash_security.zig");
 
 const session_store = @import("session/store.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
@@ -36,6 +41,7 @@ const hook_config_mod = @import("core/hook_config.zig");
 const output_styles = @import("core/output_styles.zig");
 const todos_mod = @import("core/todos.zig");
 const compaction_mod = @import("core/compaction.zig");
+const autocompact_threshold = @import("core/autocompact_threshold.zig");
 const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
@@ -48,16 +54,19 @@ const lsp_registry = @import("core/lsp/registry.zig");
 const lsp_manager = @import("core/lsp/manager.zig");
 const permission_rules_mod = @import("core/permission_rules.zig");
 const permission_decision_mod = @import("core/permission_decision.zig");
+const permission_updates_mod = @import("core/permission_updates.zig");
 const approval_mod = @import("core/approval.zig");
 const denial_tracking_mod = @import("core/denial_tracking.zig");
 const workspace_dirs_mod = @import("core/workspace_dirs.zig");
 const env_mod = @import("core/env.zig");
+const detached_commands = @import("core/detached_commands.zig");
 const coordinator_mode = @import("core/coordinator_mode.zig");
 const rng = @import("core/rng.zig");
 const custom_headers_mod = @import("core/custom_headers.zig");
 const small_fast_model = @import("core/small_fast_model.zig");
 const side_question_mod = @import("core/side_question.zig");
 const fallback_model = @import("core/fallback_model.zig");
+const prompt_cache_env = @import("core/prompt_cache_env.zig");
 const shell_snapshot_mod = @import("core/shell_snapshot.zig");
 const tool_artifacts = @import("core/tool_artifacts.zig");
 
@@ -66,28 +75,39 @@ const budget_control_mod = @import("core/budget_control.zig");
 const structured_output_mod = @import("tools/structured_output.zig");
 const model_usage_mod = @import("core/model_usage.zig");
 const hooks_mod = @import("core/hooks.zig");
+const file_watcher_mod = @import("core/file_watcher.zig");
 const hook_io_mod = @import("core/hook_io.zig");
+const hook_event_module = @import("core/hook_event.zig");
+const uuid_mod = @import("core/uuid.zig");
 const plugins_mod = @import("core/plugins.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const agent_registry_mod = @import("core/agent_registry.zig");
 const summary_cadence_mod = @import("core/summary_cadence.zig");
 const agent_isolation = @import("core/agent_isolation.zig");
+/// bench-r21: the one implementation of the documented `WorktreeCreate`
+/// contract, shared with `--worktree` and `EnterWorktree`. A subagent with
+/// `isolation: worktree` gets its working copy from here, not from a second
+/// `git worktree add` of its own.
+const worktree_launch = @import("cli/worktree_launch.zig");
 const handoff_classifier = @import("core/handoff_classifier.zig");
 const memory_gate_mod = @import("core/memory_gate.zig");
 const effort_level_mod = @import("core/effort_level.zig");
 const extract_memories_mod = @import("core/extract_memories.zig");
 const session_memory_mod = @import("core/session_memory.zig");
+const session_worktree_mod = @import("core/session_worktree.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
 const subagent_scope = @import("core/subagent_scope.zig");
 const prompt_cache_ttl_mod = @import("core/prompt_cache_ttl.zig");
 const workspace_trust_mod = @import("core/workspace_trust.zig");
 const model_alias_mod = @import("core/model_alias.zig");
+const model_allowlist_mod = @import("core/model_allowlist.zig");
 const tool_error_mod = @import("tools/tool_error.zig");
 
 // Extracted sub-modules
 const agent_tools = @import("agent_tools.zig");
 const agent_history = @import("agent_history.zig");
+const context_window_mod = @import("core/context_window.zig");
 const sdk_control = @import("sdk/control.zig");
 const common = @import("providers/common.zig");
 const repl_spinner_mod = @import("cli/repl_spinner.zig");
@@ -161,6 +181,32 @@ fn freeCustomHeaderLines(allocator: std.mem.Allocator, lines: []const []const u8
     allocator.free(lines);
 }
 
+/// The token usage of a SINGLE model response, as distinct from the session
+/// totals `TokenStatus` accumulates.
+///
+/// Per-step usage is a documented part of the agent stream -- "each step
+/// produces assistant messages ... with an `id` and a `usage` object with
+/// token counts" -- and it is a different quantity from the cumulative
+/// `usage` on the `result` envelope. Summing per-step usage and reading the
+/// envelope must both work, so the two are kept apart rather than one being
+/// derived from the other.
+///
+/// `response_index` is 1-based and counts model responses in the order they
+/// came back **within the process**. It exists because one response can
+/// request several tools, and the stream then carries several assistant
+/// events whose usage is the same response's usage: a consumer adding them
+/// up has to be able to tell "the same step, seen twice" from "two steps",
+/// which is exactly the de-duplication the docs ask for ("all messages in
+/// that turn share the same ID, so deduplicate by ID"). 0 means no response
+/// has come back yet.
+pub const ResponseUsage = struct {
+    input_tokens: usize = 0,
+    output_tokens: usize = 0,
+    cache_read_input_tokens: usize = 0,
+    cache_creation_input_tokens: usize = 0,
+    response_index: usize = 0,
+};
+
 pub const ToolTrace = struct {
     name: []u8,
     args: []u8,
@@ -169,6 +215,22 @@ pub const ToolTrace = struct {
     executed: bool,
     duration_ms: i64,
     output: []u8,
+    /// What the tool itself produced, when that is NOT what `output` says.
+    ///
+    /// `output` is the model-facing text, and a PostToolUse hook's
+    /// `updatedToolOutput` is documented to rewrite exactly that: "Replaces
+    /// the tool's output with the provided value before it is sent to Claude."
+    /// The audit record must not move with it. The same page warns that "The
+    /// tool has already run by the time the hook fires ... Telemetry such as
+    /// OpenTelemetry tool spans and analytics events also captures the
+    /// original output before the hook runs" -- so a hook that can rewrite
+    /// the audited record of what a tool returned would be a hook that can
+    /// launder its own tool calls.
+    ///
+    /// Null means "nothing replaced the output", which is the ordinary case
+    /// and leaves every existing producer unchanged;
+    /// `agent_tools.auditOutputOf` resolves the two. Owned; freed by `deinit`.
+    audit_output: ?[]u8 = null,
     /// True when the tool RAN and reported its own failure, as distinct from
     /// a permission gate refusing it (`approval_state`) or the runtime never
     /// executing it (`executed`). An MCP server marking a result
@@ -178,6 +240,22 @@ pub const ToolTrace = struct {
     /// carry `is_error: true`, which the executed/approved flags alone cannot
     /// express. Defaults false, so every existing producer is unchanged.
     tool_error: bool = false,
+    /// True when a `PreToolUse` hook answered `permissionDecision: "defer"`
+    /// for this call: it did not run, it was not refused, and the host
+    /// application is expected to resume it.
+    ///
+    /// Its own flag rather than a sixth `ApprovalState`, because the two
+    /// answer different questions and both answers are needed. The approval
+    /// state stays `.blocked` -- honestly, nothing authorised this call -- so
+    /// every consumer that asks "did this run?" keeps the same answer it had.
+    /// What this flag changes is the two places where a deferral is NOT a
+    /// refusal: the turn ends with `stop_reason: "tool_deferred"` instead of
+    /// carrying on, and the call is reported under the result envelope's
+    /// `deferred_tool_use` rather than its `permission_denials`.
+    ///
+    /// False everywhere else, so a trace that merely failed to get approval is
+    /// unaffected.
+    deferred: bool = false,
     /// The `tool_use` id the MODEL minted for this call, when the response
     /// carried one (`parse_helpers.ToolCall.id`). Empty for a call that came
     /// from the text-protocol fallback or was synthesized locally.
@@ -188,11 +266,29 @@ pub const ToolTrace = struct {
     /// labels nothing a host could correlate against the assistant message it
     /// just saw. Owned; freed by `deinit` when non-empty.
     call_id: []u8 = &.{},
+    /// Token usage of the ONE model response that asked for this call, and
+    /// the sequence number of that response -- stamped when the trace is
+    /// recorded, which is the only moment the requesting response is still
+    /// identifiable.
+    ///
+    /// Carried on the trace for the same reason `call_id` is: the trace is
+    /// what outlives the round. The headless `stream-json` output emits one
+    /// `assistant` event per `tool_use` block, and the documented contract
+    /// is that every assistant message carries "a `usage` object with token
+    /// counts" for its own step, not the run's running total. Without this
+    /// the only usage on the wire was the cumulative figure on the last
+    /// event, so a host could not attribute spend to a step at all.
+    ///
+    /// Defaults to the zero value, which is the honest answer for a call no
+    /// model response requested (the bare-shell direct dispatch, or a call
+    /// zcode synthesized locally).
+    request_usage: ResponseUsage = .{},
 
     pub fn deinit(self: *ToolTrace, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.args);
         allocator.free(self.output);
+        if (self.audit_output) |a| allocator.free(a);
         if (self.call_id.len > 0) allocator.free(self.call_id);
     }
 };
@@ -280,7 +376,72 @@ pub const TerminalReason = enum {
     /// before this reason existed such a turn exited 0 with raw
     /// `<tool_call>...` markup standing in for the answer.
     output_contract_violation,
+    /// The loop GAVE UP: it stopped itself before the round budget because
+    /// the turn was going nowhere -- the model re-issued an identical tool
+    /// call, so re-running it could only reproduce the same result.
+    ///
+    /// This is a stop, not a completion, and the difference is the exit code.
+    /// The guard used to set `.completed`, so a turn that the loop abandoned
+    /// mid-task reported `subtype: "success"`, `is_error: false` and exit 0,
+    /// with whatever text the model happened to repeat standing in for an
+    /// answer. Exit 0 is the one signal an automated caller trusts, which
+    /// makes "the loop gave up" the worst possible thing to report it for --
+    /// the same reasoning `output_contract_violation` above records.
+    no_progress,
+    /// The turn gave up because the model produced no output: the recovery
+    /// budget was spent on rounds that were empty, or that carried internal
+    /// reasoning and no visible answer. Only ever set after that budget is
+    /// spent -- a single such round is recoverable and is re-asked with a
+    /// nudge naming what it violated. `final_text` is then a diagnostic
+    /// ("The model returned no output after several attempts...", "Model
+    /// produced internal reasoning but no visible answer..."), never an
+    /// answer, so this must not be reported as a success: a give-up used to
+    /// ship as `subtype:"success"`, `is_error:false`, exit 0, which told every
+    /// pipeline that greps for those that the run had worked.
+    empty_model_output,
+    /// A `PreToolUse` hook answered `permissionDecision: "defer"`, so the turn
+    /// ended with the pending tool call handed back to the host application:
+    /// "The tool doesn't execute. The turn ends with a result carrying
+    /// `stop_reason: "tool_deferred"`, and the pending tool call stays in the
+    /// transcript."
+    ///
+    /// The ONE non-`.completed` reason that is not a failure. Every other one
+    /// above means the turn produced no answer and something went wrong; this
+    /// one means the turn did exactly what a configured hook asked it to, so
+    /// it reports `subtype: "success"`, `is_error: false` and exit 0 -- see
+    /// `terminalReasonIsFailure` and `sdk/headless.mapTerminalReason`, which
+    /// a test pins to each other.
+    tool_deferred,
 };
+
+/// Did the turn END IN FAILURE -- i.e. is its `final_text` a diagnosis rather
+/// than an answer a caller may trust?
+///
+/// `sdk/headless.mapTerminalReason` maps exactly these onto an error subtype
+/// and a non-zero exit code, and its own test pins that every non-`.completed`
+/// reason is one. This asks the same question from the modules `sdk/headless`
+/// cannot be imported into (the agent loop itself); the
+/// `terminalReasonAgreesWithSdkMapping` test over there keeps the two from
+/// drifting apart.
+pub fn terminalReasonIsFailure(reason: TerminalReason) bool {
+    // `.tool_deferred` joins `.completed` on the success side: a hook asked
+    // for the turn to end with the call pending, and it did. Nothing failed,
+    // so a `--print` caller must not be told otherwise.
+    return reason != .completed and reason != .tool_deferred;
+}
+
+/// The index of the first trace in `traces` whose call a `PreToolUse` hook
+/// deferred, or null when none did.
+///
+/// Its own function so the round loop's break and the result builders in
+/// `sdk/headless` ask the same question of the same data, rather than each
+/// re-deriving "which call is pending" from a different field.
+pub fn firstDeferredTraceIndex(traces: []const ToolTrace) ?usize {
+    for (traces, 0..) |t, idx| {
+        if (t.deferred) return idx;
+    }
+    return null;
+}
 
 pub const TurnResult = struct {
     final_text: []u8,
@@ -313,6 +474,16 @@ pub const TurnResult = struct {
     /// never a fabricated/guessed thinking block, only ever the real
     /// `response.reasoning_text` already captured in `self.history`.
     final_thinking: ?[]u8 = null,
+    /// Token usage of the LAST model response of this turn -- the one that
+    /// produced `final_text`. The per-step counterpart of the cumulative
+    /// session totals in `TokenStatus`, carried out so the headless stream's
+    /// final `assistant` event can report its own step's usage while the
+    /// `result` envelope keeps reporting the run total.
+    ///
+    /// Zero on every path that never made a model request (a hook-blocked
+    /// prompt, an interrupted turn), which is the honest answer: there was no
+    /// step to attribute tokens to.
+    final_usage: ResponseUsage = .{},
 
     pub fn deinit(self: *TurnResult, allocator: std.mem.Allocator) void {
         allocator.free(self.final_text);
@@ -323,16 +494,116 @@ pub const TurnResult = struct {
     }
 };
 
+/// Gather the HTTP-status evidence for a `StopFailure` payload's `error`
+/// token. One function, not two reads at the fire site, because the two
+/// stashes `providers/common` keeps are both `u16` and mean different things,
+/// and feeding the wrong one is a silent mislabel on the single field an
+/// operator's matcher branches on:
+///
+///   - `lastAttemptErrorStatus()` is per transport attempt -- `beginAttempt()`
+///     zeroes it at the top of both transport paths, so **0 means that attempt
+///     got no HTTP response at all**. That is the honest evidence for the
+///     error classes that may have had no response: `error.HttpTransport` is
+///     what a curl that failed to spawn, died on a signal, produced
+///     unparseable output, or exited with an unrecognised code all raise.
+///   - `lastErrorStatus()` is turn-scoped. Its only reset is
+///     `beginNewRequest()` from `handlePrompt*` under `if (self.depth == 0)`:
+///     never between the rounds of a turn, and never for a sub-agent. So a
+///     turn whose round 1 was throttled and recovered still reads 429 when
+///     round 3 dies in the socket -- which is how a network outage came out as
+///     `"error":"rate_limit"`.
+///
+/// `stopFailureErrorFor` picks per error class; this just hands it both,
+/// labelled.
+fn stopFailureStatusEvidence() hook_event_module.HttpStatusEvidence {
+    return .{
+        .attempt = common.lastAttemptErrorStatus(),
+        .request = common.lastErrorStatus(),
+    };
+}
+
+/// api-protocol: one round's answer for one of its `tool_use` blocks -- the
+/// `tool_result` content that went back to the model, and whether that result
+/// was an error. Named at module scope (the turn loop aliases it as
+/// `RoundResult`) so `buildToolResultSignature` can take it and be tested on
+/// its own.
+const RoundToolResult = struct { content: []const u8, is_error: bool };
+
+/// How many CONSECUTIVE repeats of a round the no-progress guard tolerates
+/// before it abandons the turn. 2 means three identical rounds in a row --
+/// the first round, then two repeats of it.
+///
+/// It was effectively 1 (a single repeat ended the turn), which left no
+/// tolerance at all for a model that re-states a plan before acting on it, or
+/// that retries a call whose result changed in a way the digest below cannot
+/// see. The stall this guard exists for (a small model locked onto one tool
+/// call for the rest of the turn) is not a two-round phenomenon: it runs to
+/// the round budget, so costing it one extra round buys the tolerance for
+/// free.
+const NO_PROGRESS_REPEAT_LIMIT: usize = 2;
+
+/// Digest of what one round's tool calls actually RETURNED: per call, in the
+/// order the model asked, `K`/`E` for a non-error/error result followed by a
+/// 64-bit hash of the result content, unit-separated (0x1f). A call that
+/// reached no branch and produced no outcome digests as `U`.
+///
+/// Hashed rather than carried verbatim because the content is only needed for
+/// equality against the previous round's and is capped per call at
+/// `TOOL_OUTPUT_HISTORY_CAP`, which a cross-round signature should not be
+/// holding two copies of. Caller owns the returned slice.
+fn buildToolResultSignature(
+    allocator: std.mem.Allocator,
+    results: []const ?RoundToolResult,
+) ![]u8 {
+    const hex_digits = "0123456789abcdef";
+    var sig = std.array_list.Managed(u8).init(allocator);
+    errdefer sig.deinit();
+    for (results, 0..) |maybe_result, idx| {
+        if (idx != 0) try sig.append(0x1f);
+        const result = maybe_result orelse {
+            try sig.append('U');
+            continue;
+        };
+        try sig.append(if (result.is_error) 'E' else 'K');
+        var hash = std.hash.Wyhash.hash(0, result.content);
+        var hex: [16]u8 = undefined;
+        var i: usize = hex.len;
+        while (i > 0) : (i -= 1) {
+            hex[i - 1] = hex_digits[@as(usize, @intCast(hash & 0xf))];
+            hash >>= 4;
+        }
+        try sig.appendSlice(&hex);
+    }
+    return sig.toOwnedSlice();
+}
+
 /// Build a no-progress signature for one model round: the trimmed assistant
-/// text, then each tool call's name and args, unit-separated (0x1f). Two
-/// consecutive rounds with an identical, non-empty signature mean the model
-/// produced the same text and would re-run the same tool call with the same
-/// args -- i.e. no progress -- so the turn loop ends instead of repeating until
-/// the round budget is exhausted. Caller owns the returned slice.
+/// text, then each tool call's name and args, unit-separated (0x1f), then --
+/// record-separated (0x1e) -- `prev_results_sig`, the digest of what the
+/// PREVIOUS round's tool calls returned. An empty round (no text, no calls)
+/// has an empty signature and never counts as a repeat, so the results part
+/// is only appended when there is something to append it to.
+///
+/// Why the previous round's RESULTS belong in this round's signature: the
+/// guard compares round N's signature against round N-1's, and round N-1's
+/// carries the digest of round N-2's results. Two equal signatures therefore
+/// mean both "the model said and asked for exactly the same thing" AND "the
+/// last two executions of those calls came back with the same thing".
+///
+/// Without that second half the guard's premise -- re-running the same tool
+/// with the same args yields the same result -- is simply false of a stateful
+/// command, and false in the single most common shape of real work: "run
+/// ./verify.sh, fix what it reports, run it again until it is green" issues
+/// byte-identical `Bash {command: "./verify.sh"}` calls whose whole point is
+/// that the second one comes back different. The guard used to abort that
+/// turn, as a hard error, on the round where the script started passing.
+///
+/// Caller owns the returned slice.
 fn buildRoundSignature(
     allocator: std.mem.Allocator,
     assistant_text: []const u8,
     tool_calls: []const parse_helpers.ToolCall,
+    prev_results_sig: []const u8,
 ) ![]u8 {
     var sig = std.array_list.Managed(u8).init(allocator);
     errdefer sig.deinit();
@@ -342,6 +613,10 @@ fn buildRoundSignature(
         try sig.appendSlice(tc.name);
         try sig.append(0x1f);
         try sig.appendSlice(tc.args);
+    }
+    if (sig.items.len > 0) {
+        try sig.append(0x1e);
+        try sig.appendSlice(prev_results_sig);
     }
     return sig.toOwnedSlice();
 }
@@ -357,9 +632,9 @@ test "buildRoundSignature is stable and distinguishes text and tool calls" {
         a.free(call1[0].name);
         a.free(call1[0].args);
     }
-    const s1 = try buildRoundSignature(a, "  same text  ", &call1);
+    const s1 = try buildRoundSignature(a, "  same text  ", &call1, "");
     defer a.free(s1);
-    const s2 = try buildRoundSignature(a, "same text", &call1);
+    const s2 = try buildRoundSignature(a, "same text", &call1, "");
     defer a.free(s2);
     try std.testing.expect(std.mem.eql(u8, s1, s2)); // whitespace-trimmed, equal.
 
@@ -372,14 +647,102 @@ test "buildRoundSignature is stable and distinguishes text and tool calls" {
         a.free(call2[0].name);
         a.free(call2[0].args);
     }
-    const s3 = try buildRoundSignature(a, "same text", &call2);
+    const s3 = try buildRoundSignature(a, "same text", &call2, "");
     defer a.free(s3);
     try std.testing.expect(!std.mem.eql(u8, s1, s3));
 
     // Empty round -> empty signature (never counts as a repeat).
-    const s4 = try buildRoundSignature(a, "   ", &.{});
+    const s4 = try buildRoundSignature(a, "   ", &.{}, "");
     defer a.free(s4);
     try std.testing.expectEqual(@as(usize, 0), s4.len);
+
+    // An empty round stays empty even with a non-empty previous-results
+    // digest to fold in: the guard's "non-empty signature" precondition must
+    // not become satisfiable by the results part alone.
+    const s5 = try buildRoundSignature(a, "", &.{}, "Kdeadbeefdeadbeef");
+    defer a.free(s5);
+    try std.testing.expectEqual(@as(usize, 0), s5.len);
+}
+
+test "buildToolResultSignature separates a failing result from a passing one" {
+    const a = std.testing.allocator;
+
+    // The fix-and-re-verify shape: the same script, red then green. The
+    // content differs AND the is_error flag flips, so the digests differ.
+    const red = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = true }};
+    const green = [_]?RoundToolResult{.{ .content = "OK: all tests passed", .is_error = false }};
+    const red_sig = try buildToolResultSignature(a, &red);
+    defer a.free(red_sig);
+    const green_sig = try buildToolResultSignature(a, &green);
+    defer a.free(green_sig);
+    try std.testing.expect(!std.mem.eql(u8, red_sig, green_sig));
+
+    // Same content, same error flag -> identical digest (a genuine repeat).
+    const red_again = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = true }};
+    const red_again_sig = try buildToolResultSignature(a, &red_again);
+    defer a.free(red_again_sig);
+    try std.testing.expect(std.mem.eql(u8, red_sig, red_again_sig));
+
+    // Same content but a flipped error flag is still progress: a command that
+    // starts exiting 0 has changed even when it prints the same bytes.
+    const same_text_ok = [_]?RoundToolResult{.{ .content = "FAIL: 1 test failed", .is_error = false }};
+    const same_text_ok_sig = try buildToolResultSignature(a, &same_text_ok);
+    defer a.free(same_text_ok_sig);
+    try std.testing.expect(!std.mem.eql(u8, red_sig, same_text_ok_sig));
+
+    // A call that produced no outcome is distinguishable from one that did.
+    const unanswered = [_]?RoundToolResult{null};
+    const unanswered_sig = try buildToolResultSignature(a, &unanswered);
+    defer a.free(unanswered_sig);
+    try std.testing.expectEqualStrings("U", unanswered_sig);
+
+    // No calls at all -> empty digest, which is what the first round folds in.
+    const none_sig = try buildToolResultSignature(a, &.{});
+    defer a.free(none_sig);
+    try std.testing.expectEqual(@as(usize, 0), none_sig.len);
+}
+
+test "a repeated tool call whose result changed is not a no-progress repeat" {
+    const a = std.testing.allocator;
+    // Byte-identical round: same narration, same `Bash ./verify.sh` call.
+    var verify = [_]parse_helpers.ToolCall{.{
+        .name = try a.dupe(u8, "Bash"),
+        .args = try a.dupe(u8, "{\"command\":\"./verify.sh\"}"),
+    }};
+    defer {
+        a.free(verify[0].name);
+        a.free(verify[0].args);
+    }
+
+    const red = [_]?RoundToolResult{.{ .content = "FAIL", .is_error = true }};
+    const green = [_]?RoundToolResult{.{ .content = "PASS", .is_error = false }};
+    const red_sig = try buildToolResultSignature(a, &red);
+    defer a.free(red_sig);
+    const green_sig = try buildToolResultSignature(a, &green);
+    defer a.free(green_sig);
+
+    // Round N ran after a red verify; round N+1 ran after a green one. The
+    // model repeated itself verbatim, but the workspace answered differently,
+    // so the two round signatures must NOT compare equal -- this is the exact
+    // comparison the stall guard makes, and judging it a stall aborted a turn
+    // on the round its hidden check started passing.
+    const after_red = try buildRoundSignature(a, "Let me re-run the check.", &verify, red_sig);
+    defer a.free(after_red);
+    const after_green = try buildRoundSignature(a, "Let me re-run the check.", &verify, green_sig);
+    defer a.free(after_green);
+    try std.testing.expect(!std.mem.eql(u8, after_red, after_green));
+
+    // Two rounds that both ran after the SAME result are a real repeat.
+    const after_red_again = try buildRoundSignature(a, "Let me re-run the check.", &verify, red_sig);
+    defer a.free(after_red_again);
+    try std.testing.expect(std.mem.eql(u8, after_red, after_red_again));
+}
+
+test "the no-progress guard tolerates more than a single repeat" {
+    // One repeat must never end a turn; the guard needs a streak. Pinned as a
+    // constant check because the threshold is the whole difference between
+    // "the model re-stated its plan once" and "the model is stuck".
+    try std.testing.expect(NO_PROGRESS_REPEAT_LIMIT > 1);
 }
 
 pub const OneShotOutput = struct {
@@ -398,6 +761,30 @@ pub const OneShotOutput = struct {
     /// tells their caller whether `body` is an answer or a failure -- and
     /// the only thing main.zig can derive a non-zero exit code from.
     terminal_reason: TerminalReason = .completed,
+    /// The result of every turn this run took BEFORE the one `body` reports,
+    /// in order, owned.
+    ///
+    /// Empty in the overwhelmingly common case: a run takes one turn and
+    /// `body` is it. It is non-empty only when finished background work
+    /// started another turn, which is the case the documented sentence is
+    /// about -- "When background work starts another turn, the run prints
+    /// each turn's result with the default `text` output and the last turn's
+    /// result with `json` output" (headless, "Background tasks at exit").
+    ///
+    /// A caller rendering JSON ignores this; a caller rendering text prints
+    /// these first and then `body`, which is the whole run's set of results
+    /// in order, each exactly once. In particular this stays EMPTY when the
+    /// follow-up turn produced no usable answer and `body` is therefore the
+    /// earlier turn's result after all -- see `sdk_headless.combineTurns`.
+    prior_bodies: [][]u8 = &.{},
+
+    pub fn deinit(self: *OneShotOutput, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+        allocator.free(self.session_id);
+        for (self.prior_bodies) |b| allocator.free(b);
+        allocator.free(self.prior_bodies);
+        self.prior_bodies = &.{};
+    }
 };
 
 pub const TokenStatus = struct {
@@ -423,10 +810,40 @@ pub const TokenStatus = struct {
     last_cache_creation_tokens: usize = 0,
     last_cache_hints: usize = 0,
     last_budget_input: usize = 0,
+    /// How many model responses have been recorded, ever. Bumped by
+    /// `agent_history.recordResponseUsage`, which is the single place a
+    /// response's usage lands, so it cannot drift from the `last_*` fields
+    /// beside it. Labels which response the `last_*` snapshot belongs to --
+    /// see `ResponseUsage.response_index`.
+    responses: usize = 0,
+
+    /// Tokens the LAST request actually occupied in the context window: the
+    /// provider's billable `input_tokens` plus the prompt-cache prefix it
+    /// reports beside it.
+    ///
+    /// Every context-OCCUPANCY question must use this rather than
+    /// `last_input_tokens` alone. Anthropic reports a cache hit outside
+    /// `input_tokens`, and zcode's cache breakpoint keeps the history and the
+    /// tool schemas inside the cached prefix, so the billable tail stays at a
+    /// few hundred tokens however large the conversation grows -- a window
+    /// test against it would never fire. Pricing is the other way round: it
+    /// wants the billable part alone, with the cache counters billed at their
+    /// own rates, so both are kept rather than summed at record time.
+    pub fn contextOccupiedTokens(self: TokenStatus) usize {
+        return self.last_input_tokens + self.last_cache_read_tokens + self.last_cache_creation_tokens;
+    }
 };
 
 pub const ApprovalPromptFn = *const fn (ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse;
 pub const AskUserPromptFn = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, question: []const u8, choices: []const []const u8) anyerror![]u8;
+
+/// A non-null `ctx` for `agent_tools.stdinApprovalPromptWithCtx`, which
+/// ignores it -- the stdin approver reads the terminal and carries no state.
+/// An `ApprovalHandler` needs both halves non-null (the gate checks
+/// `prompt_ctx == null` as well as `prompt_cb == null`), so one process-wide
+/// byte to point at is enough. Used by `delegableApprover` when an
+/// interactive parent has no front-end handler installed.
+var stdin_approver_token: u8 = 0;
 
 /// How a front-end answers a tool-approval prompt. Bundles the
 /// type-erased `ctx` with its `prompt` callback so they cannot desync and
@@ -527,12 +944,59 @@ const EMPTY_RETRY_NUDGE_GENERIC =
     "Your previous response was empty. This is a protocol violation. Every turn must emit EITHER (a) an `assistant` text message answering the user, OR (b) at least one tool_call to gather the information you need, OR (c) an AskUserQuestion call if a required fact is missing. Re-read the user's latest message and respond appropriately. For a bare command like `ls`, call Bash with `command=\"ls\"`; for a file-listing question, call Glob; for a question you can answer from memory, emit a plain assistant message. Do NOT return another empty response.";
 const EMPTY_FINAL_MSG =
     "The model returned no output after several attempts. This is usually transient -- re-run or rephrase the prompt to be more specific. If it persists, check provider status or increase max_output_tokens.";
+/// Nudge for a round that produced internal reasoning and nothing else.
+///
+/// A different mistake from an empty round, so a different nudge: the model
+/// did produce a train of thought, it just never left the reasoning channel.
+/// Naming that is the whole value of telling the two apart -- the generic
+/// "your previous response was empty. This is a protocol violation" reads as
+/// false to a model that can see the paragraphs it wrote.
+const REASONING_ONLY_RETRY_NUDGE =
+    "Your previous response contained ONLY internal reasoning: the visible answer was empty and no tool_call was emitted, so the user received nothing. " ++
+    "Your reasoning channel is not shown to the user and is not a response. Respond again, putting the result in the visible channel: " ++
+    "emit the tool_call your reasoning concluded you needed, or write the answer as ordinary assistant text. Keep the thinking short this time and do not end the turn inside it.";
 
 /// api-protocol: the `tool_result` content for a `tool_use` the round recorded
 /// but never ran. Used both by the per-round emitter and by the invariant guard
 /// that runs just before a request is built, so the same wording covers a call
 /// dropped mid-batch and a call the round abandoned on its way out.
 const UNEXECUTED_TOOL_RESULT = "This tool call was not executed.";
+
+/// Name of the `wire_turn` volatile block the per-round packet delta occupies.
+/// One tag for the one region the prompt regenerates each round, so round N+1's
+/// copy replaces round N's instead of shipping both.
+const WIRE_ROUND_DELTA_TAG = "round-delta";
+
+/// Name of the `wire_turn` volatile block carrying the mid-turn directives that
+/// bind only the round being sent (see `AgentRuntime.wire_round_directives`).
+/// Volatile, not appended: the condition that produced such a directive is
+/// recomputed every round, so round N+1 must replace it rather than inherit it.
+const WIRE_ROUND_DIRECTIVE_TAG = "round-directive";
+
+/// Name of the `wire_turn` volatile block carrying the active mode's
+/// instruction. Reinstalled from the live mode every round, so a mid-turn
+/// switch into `.execution` -- whose instruction is `""` -- removes the
+/// read-only mode's "Do NOT use mutation tools" directive instead of leaving
+/// it on the wire beside the mutation tools the round now advertises.
+const WIRE_MODE_INSTRUCTION_TAG = "mode-instruction";
+
+/// Name of the `wire_turn` volatile block that restates this turn's task as
+/// the LAST text of a mid-turn request (`prompt_engine.renderActiveRequestBlock`).
+///
+/// bench-r20. The opening message ends with `[USER]`, but from round 2 on that
+/// message is buried under the round's assistant/tool_result traffic and the
+/// per-round delta, so the authority for the work was never the last thing the
+/// model read. Installed through `wire_turn`'s `setVolatileTailText`, which
+/// emits it after every ordinary volatile block whatever order they were
+/// installed in -- installing it last is not sufficient, because a slot that
+/// is empty in the early rounds takes its place in the tail only when it first
+/// carries text.
+///
+/// Volatile rather than appended, and that is the whole point: the task text
+/// must appear exactly ONCE per request. Appending it would put a copy in
+/// every round's message and recreate, in a new place, the duplication this
+/// tag exists to remove.
+const WIRE_ACTIVE_REQUEST_TAG = "active-request";
 
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
@@ -562,6 +1026,12 @@ const SummarizerCtx = struct {
     adapter: *types.ProviderAdapter,
     model: []const u8,
     allocator: std.mem.Allocator,
+    /// bench-r18: the tool set the session advertises, so the summarisation
+    /// request is shaped like the conversation turn it is. Borrowed from the
+    /// caller, which owns it for the whole `forceCompaction` call; empty when
+    /// the set could not be assembled, which keeps a compaction possible
+    /// rather than skipping it.
+    tool_schemas: []const types.ToolSchema = &.{},
     called: bool = false,
     succeeded: bool = false,
 
@@ -573,7 +1043,14 @@ const SummarizerCtx = struct {
     ) ?[]u8 {
         const self: *SummarizerCtx = @ptrCast(@alignCast(ctx));
         self.called = true;
-        const summary = compaction_mod.llmCompact(allocator, self.adapter, history, self.model, custom_instructions);
+        const summary = compaction_mod.llmCompact(
+            allocator,
+            self.adapter,
+            history,
+            self.model,
+            custom_instructions,
+            self.tool_schemas,
+        );
         self.succeeded = summary != null;
         return summary;
     }
@@ -594,6 +1071,18 @@ const WorkingContextState = struct {
     read_only_stall_block_rounds: u8,
     action_reprompt_attempts: u8,
     latest_assistant_text: []const u8,
+    /// The conversation the request being rendered will carry, or null for a
+    /// caller that is not building a wire request (the one-shot summary path,
+    /// tests).
+    ///
+    /// bench-r16: what it is consulted for is whether an entry of
+    /// `recent_tool_outcomes` would be a SECOND copy of a `tool_result` the
+    /// same request already carries natively, in which case the re-rendered
+    /// `output=` body is replaced by a one-line pointer to it. Null means
+    /// "cannot tell", and every body is then written in full -- see
+    /// `wire_turn.Conversation.hasToolResultContent` for why that is the safe
+    /// direction.
+    wire: ?*const wire_turn.Conversation = null,
 };
 
 const McpInstructionDelta = struct {
@@ -630,6 +1119,47 @@ fn resolveInitialPermissionMode(cfg_approval_mode: []const u8, from_settings: ?p
         return permission_decision_mod.modeFromString(cfg_approval_mode);
     }
     return from_settings;
+}
+
+/// Was the `bypassPermissions` posture available to this session at LAUNCH?
+///
+/// The documented predicate, verbatim (hooks, "Permission update entries"):
+/// "`setMode` with `bypassPermissions` only takes effect if you launched the
+/// session with bypass mode already available: `--dangerously-skip-permissions`,
+/// `--permission-mode bypassPermissions`,
+/// `--allow-dangerously-skip-permissions`, or
+/// `permissions.defaultMode: "bypassPermissions"` in user, `--settings`, or
+/// managed settings. Otherwise the update is a no-op."
+///
+/// Each of the four maps onto one input here:
+///
+///   * `--dangerously-skip-permissions` (and zcode's own `--yolo`/`-y`, which
+///     `args.zig` lands in the same field) -> `yolo_mode`;
+///   * `--allow-dangerously-skip-permissions` -> `cfg
+///     .allow_dangerously_skip_permissions`. That flag exists precisely to
+///     PERMIT the posture without enabling it, so it is the literal spelling
+///     of "available";
+///   * `--permission-mode bypassPermissions` and a settings
+///     `permissions.defaultMode` of the same both arrive as
+///     `resolveInitialPermissionMode`'s result, which is why this takes the
+///     resolved mode rather than re-reading either source.
+///
+/// A pure function, not a method, so the precedence is unit-testable without
+/// an `AgentRuntime` (whose settings.json reads are skipped under the test
+/// binary) -- the same reason `resolveInitialPermissionMode` above is one.
+///
+/// This answers AVAILABILITY only. Whether the posture may actually be TAKEN
+/// is `permission_rules.bypassBlock`'s question (`--restricted`,
+/// `permissions.disableBypassPermissionsMode`), the other two documented
+/// no-op conditions; both gates have to pass.
+fn bypassAvailableAtLaunch(
+    yolo_mode: bool,
+    allow_dangerously_skip_permissions: bool,
+    initial_mode: ?permission_decision_mod.Mode,
+) bool {
+    if (yolo_mode or allow_dangerously_skip_permissions) return true;
+    if (initial_mode) |mode| return mode == .bypassPermissions;
+    return false;
 }
 
 /// The model's `StructuredOutput` call in this round's tool calls, or null.
@@ -720,6 +1250,23 @@ fn structuredOutputAttemptBudget(configured: u32) u32 {
 /// result envelope and an error page can be arbitrarily long.
 ///
 /// Caller owns the result.
+/// What the API itself said about a failed request, for the "API said: ..."
+/// line in the turn's final text. The mapped Zig error is a classification
+/// (`HttpStatusCode`, `CircuitBreakerOpen`), not a diagnosis; this is the only
+/// text that names the actual problem.
+///
+/// Three envelope shapes, because a run reaches more than one kind of server:
+///
+///   * `{"error":{"message":"..."}}` -- Anthropic and OpenAI proper.
+///   * `{"error":"..."}` -- the plain-string spelling.
+///   * `{"message":"...","type":"BadRequestError"}` -- a TOP-LEVEL message,
+///     which is what an OpenAI-compatible vLLM server sends. That shape used
+///     to fall through to "dump the whole body", so the one sentence that
+///     mattered (`1 validation error for ValidatorIterator / 0 / Input should
+///     be a valid dictionary ...`) arrived buried in JSON punctuation.
+///
+/// Anything unrecognised still falls back to the trimmed body, since a
+/// truncated raw body beats no explanation at all.
 fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -740,10 +1287,61 @@ fn apiErrorDetail(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
                     return allocator.dupe(u8, err_val.string[0..@min(err_val.string.len, max_detail)]) catch null;
                 }
             }
+            // The top-level spelling. `detail` is FastAPI's default key and
+            // `message` is what vLLM's OpenAI-compatible layer sends, so both
+            // are read -- in that order, since a server that sends both puts
+            // the specific complaint in `detail`.
+            for ([_][]const u8{ "detail", "message" }) |key| {
+                const v = parsed.value.object.get(key) orelse continue;
+                if (v == .string and v.string.len > 0) {
+                    return allocator.dupe(u8, v.string[0..@min(v.string.len, max_detail)]) catch null;
+                }
+            }
         }
     } else |_| {}
 
     return allocator.dupe(u8, trimmed[0..@min(trimmed.len, max_detail)]) catch null;
+}
+
+test "apiErrorDetail reads every envelope a provider might send" {
+    const alloc = std.testing.allocator;
+    const Case = struct { body: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // Anthropic / OpenAI proper.
+        .{
+            .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages: unexpected role\"}}",
+            .want = "messages: unexpected role",
+        },
+        // The plain-string spelling.
+        .{ .body = "{\"error\":\"bad request\"}", .want = "bad request" },
+        // The OpenAI-compatible vLLM shape behind the live 400. Before the
+        // top-level branch existed this came back as the whole raw body.
+        .{
+            .body = "{\"object\":\"error\",\"message\":\"1 validation error for ValidatorIterator\\n0\\n" ++
+                "  Input should be a valid dictionary [type=dict_type, input_value=36, input_type=int]\"," ++
+                "\"type\":\"BadRequestError\",\"param\":null,\"code\":400}",
+            .want = "1 validation error for ValidatorIterator\n0\n" ++
+                "  Input should be a valid dictionary [type=dict_type, input_value=36, input_type=int]",
+        },
+        // FastAPI's default.
+        .{ .body = "{\"detail\":\"Not Found\"}", .want = "Not Found" },
+    };
+    for (cases) |c| {
+        const got = apiErrorDetail(alloc, c.body) orelse {
+            std.log.err("no detail extracted from {s}", .{c.body});
+            return error.TestUnexpectedResult;
+        };
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+
+    // An empty body has nothing to say, and must not invent anything.
+    try std.testing.expect(apiErrorDetail(alloc, "   \n") == null);
+
+    // An unrecognised envelope still yields the body rather than silence.
+    const raw = apiErrorDetail(alloc, "upstream connect error").?;
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings("upstream connect error", raw);
 }
 
 fn resolvePermissionRulesPath(allocator: std.mem.Allocator) ![]u8 {
@@ -999,9 +1597,31 @@ pub const AgentRuntime = struct {
     mcp: *mcp_client.Client,
     browser: ?*browser_bridge_mod.BrowserBridge,
     interactive: bool,
+    /// bench-r21: is the RUN this runtime belongs to an interactive one?
+    ///
+    /// Distinct from `interactive`, which is this runtime's own posture and is
+    /// false for every spawned child (a subagent has no terminal of its own,
+    /// which is exactly what the approval-delegate plumbing exists for). A few
+    /// documented switches are scoped to "non-interactive mode" -- the mode
+    /// the process was launched in -- and reading `interactive` for them would
+    /// make every nested spawn inside a REPL session look headless.
+    ///
+    /// Written once from the launch inputs and then INHERITED by each child
+    /// the spawn paths build, so it means the same thing at every depth.
+    session_interactive: bool,
     auto_approve_high: bool,
     strict: bool,
     yolo_mode: bool,
+    /// Was the `bypassPermissions` posture AVAILABLE to this session at
+    /// launch? A latch: written once in `initInternal` from the launch inputs
+    /// and never again, which is the whole point -- the live permission mode
+    /// moves (a hook, `/permissions mode`, Shift+Tab), so "what mode are we in
+    /// now" can never answer "what was this run started with".
+    ///
+    /// See `bypassAvailableAtLaunch` for the four conditions. Read by
+    /// `applySessionPermissionMode`, the one route into the posture that is
+    /// documented as a silent no-op rather than an error.
+    bypass_available: bool,
     session_id: []u8,
     /// hooks-permissions-09: the session's on-disk transcript path (reference
     /// `transcript_path` base hook field), computed once from `session_id` at
@@ -1030,6 +1650,37 @@ pub const AgentRuntime = struct {
     /// `agentId()`.
     agent_id_buf: [24]u8 = undefined,
     agent_id_len: usize = 0,
+    /// The `.system` history turns this turn has issued that bind ONLY the
+    /// round they were issued for, identified by turn uuid.
+    ///
+    /// A mid-turn directive reaches the wire by being drained out of the
+    /// history into the round's user message (`pendingWireDirectives`), and
+    /// the two kinds of directive must not travel the same way:
+    ///
+    ///   * **Cumulative.** A hook's `additionalContext`, a model-swap notice,
+    ///     an MCP instruction delta, a post-compaction attachment: an
+    ///     announcement made once that stays true. Appended, and left on the
+    ///     wire for the rest of the turn.
+    ///   * **This round only.** A correction aimed at the response being
+    ///     asked for right now -- "for THIS response do NOT call Read again",
+    ///     "your previous response was empty", "tools are NOT available for
+    ///     this response". The condition that produced it is recomputed every
+    ///     round (`action_tools_only_next_round` and `force_no_tools_next_
+    ///     round` are both reset at the top of the round body), so appending
+    ///     it leaves the request contradicting itself from round N+1 on: the
+    ///     inspection schemas are advertised again and `[WORKING_CONTEXT]`
+    ///     states `action_tools_only_this_round=false` while a
+    ///     `[SYSTEM_DIRECTIVE]` still forbids those tools. These go in as the
+    ///     volatile `WIRE_ROUND_DIRECTIVE_TAG` block, which round N+1
+    ///     replaces -- the same reason `[WORKING_CONTEXT]` is volatile.
+    ///
+    /// Marked by uuid rather than by history index because compaction can
+    /// replace the history mid-turn. Unmarked turns default to cumulative, so
+    /// a directive appended by a path that knows nothing about this list is
+    /// still delivered -- just for longer than it may need, which is the safe
+    /// direction for an announcement and the reason the per-round sites are
+    /// the ones that opt in (`appendRoundDirective`).
+    wire_round_directives: std.ArrayList([]u8) = .empty,
     history: agent_history.History,
     snapshot: types.SessionSnapshot,
     approval_handler: ?ApprovalHandler,
@@ -1041,6 +1692,13 @@ pub const AgentRuntime = struct {
     /// and the stdin fallback in the tool gate. Null for every non-host-driven
     /// session so the local path is unchanged.
     sdk_relay: ?ApprovalHandler = null,
+    /// bench-r14: the PARENT session's approver, set on a non-interactive
+    /// CHILD runtime zcode spawned for itself (a Task subagent, a forked
+    /// skill) so an `ask` from the permission gate reaches the human who is
+    /// actually sitting there. See `delegableApprover` for the whole
+    /// argument, and `agent_tools.ToolExecContext.approval_delegate` for the
+    /// precedence. Null for the root runtime and for background agents.
+    approval_delegate: ?ApprovalHandler = null,
     ask_user_ctx: ?*anyopaque,
     ask_user_fn: ?AskUserPromptFn,
     plan_approved: bool = false,
@@ -1075,7 +1733,26 @@ pub const AgentRuntime = struct {
     /// there is no other "skill ended" signal for an inline run, mirroring the
     /// reference's session-wide tool-permission-context union) and on a forked
     /// skill's child runtime (scoped to that child's lifetime by construction).
+    ///
+    /// This slot holds the MODEL's restriction only. The one a user-invoked
+    /// `/name` turn runs under lives in `turn_skill_restriction`, because the
+    /// "replacing any prior restriction" rule above is exactly what must NOT
+    /// apply to it.
     active_skill_restriction: ActiveSkillRestriction = .{},
+    /// The tool-surface restriction of the skill a USER invoked (`/name`,
+    /// `/skill <name> <args>`), scoped to that one turn.
+    ///
+    /// A SECOND slot rather than a second occupant of the one above, because
+    /// the two have opposite lifetime rules. `setActiveSkillRestriction`
+    /// replaces its slot unconditionally -- an inline skill the model runs with
+    /// no tool frontmatter lifts whatever was there, which is right for a
+    /// restriction the model installed itself and wrong for the restriction the
+    /// user's turn is running under: with one slot, a deny list is one
+    /// `Skill action=run` away from being lifted from inside the very turn it
+    /// was installed for. Both slots are consulted by
+    /// `blockedBySkillRestriction`, so the denials compose (a tool has to clear
+    /// both) and neither layer can widen the other.
+    turn_skill_restriction: ActiveSkillRestriction = .{},
     session_approved_tools: std.StringHashMap(void),
     /// Skill names invoked this session. A runtime field (not history), so it
     /// survives compaction; re-surfaced in the awareness listing each turn so
@@ -1097,8 +1774,41 @@ pub const AgentRuntime = struct {
     /// exec context borrows the slice. Threaded into the sandbox so file ops
     /// on paths inside these roots pass authorization (permissions-05).
     additional_directories: [][]u8,
+    /// Outer arrays `addSessionWorkingDirectory` replaced, kept alive until
+    /// the session ends.
+    ///
+    /// A session directory is added from INSIDE a tool call, whose
+    /// `ToolExecContext` already BORROWS `additional_directories` -- and so do
+    /// the sandbox checks that still have to run for that same call. Freeing
+    /// the array the append replaced would leave those borrows dangling, so
+    /// the old array is retired here instead. Only the outer array is retired:
+    /// the path strings are moved into the new array, which owns them, so each
+    /// string still has exactly one owner.
+    ///
+    /// Bounded by the number of DISTINCT directories a session adds (a repeat
+    /// is deduplicated without reallocating), so this does not grow with the
+    /// number of tool calls.
+    retired_directory_lists: std.array_list.Managed([][]u8),
+    /// `permissions.blockWritesOutsideWorkingDirectories`, resolved once at
+    /// session start. Threaded into `ToolExecContext` so the containment gate
+    /// knows whether a bare `Write`/`Edit`/`NotebookEdit` allow rule may
+    /// widen the in-bounds path set -- see
+    /// `agent_tools.bareAllowRuleWidensTool`.
+    block_writes_outside_working_dirs: bool,
+    /// `permissions.blockReadsOutsideWorkingDirectories`, resolved once at
+    /// session start beside the write-side key. Threaded into
+    /// `ToolExecContext` so the containment gate knows whether a bare
+    /// `Read`/`Grep`/`Glob`/`NotebookRead` allow rule may widen the in-bounds
+    /// path set -- see `agent_tools.bareAllowRuleWidensTool`.
+    block_reads_outside_working_dirs: bool,
     original_auto_approve_high: bool,
     depth: u8 = 0,
+    /// How many turns this run has already added because background work it
+    /// started finished -- see `maybeRunBackgroundFollowUpTurn`. Counted on
+    /// the runtime rather than in a driver local because the drivers that
+    /// take the turn are three different functions and the documented budget
+    /// ("one more turn") is per RUN, not per driver.
+    background_follow_up_turns: u8 = 0,
     /// The session-level system prompt this runtime contributes, when it is
     /// NOT simply the active agent definition's own prompt.
     ///
@@ -1154,6 +1864,40 @@ pub const AgentRuntime = struct {
     /// the agent was activated -- the skill's included. See
     /// `session_hooks.Owner`.
     agent_hooks_generation: ?u32 = null,
+    /// `omitClaudeMd` on the definition of the agent this runtime was SPAWNED
+    /// as: "Set to `true` to start this subagent without the user, project,
+    /// and local CLAUDE.md files in its initial context."
+    ///
+    /// Per-runtime rather than per-process because parent and child disagree
+    /// about it by construction, and a background subagent reads it on its own
+    /// thread. Set by `activateSpawnedAgentByName` and read by the two
+    /// `prompt_engine.build` call sites; the main conversation leaves it
+    /// false, which is the other half of "Ignored when the agent runs as the
+    /// main session agent via `--agent` or the `agent` setting."
+    omit_instruction_files: bool = false,
+    /// `experimental.cacheTtl` on the definition of the agent this runtime was
+    /// spawned as, resolved to the protocol enum. Null when the definition
+    /// declared nothing usable.
+    ///
+    /// Consumed by `applySubagentCacheTtl`, which places it in the documented
+    /// precedence chain.
+    agent_cache_ttl: ?prompt_cache_ttl_mod.Ttl = null,
+    /// Whether the agent definition this runtime was spawned as named its own
+    /// `effort` level. Consumed by `applySubagentEffort`: a level the
+    /// definition chose is a level that WAS "assigned another way", so the
+    /// fleet-wide `CLAUDE_CODE_SUBAGENT_EFFORT` default stays out of its way.
+    agent_effort_set: bool = false,
+    /// Whether this child is one of the spawn modes the subagent-scoped
+    /// DEFAULTS are documented not to reach: "it doesn't apply to forks,
+    /// forked skills, or teammates".
+    ///
+    /// A fork is not a delegation to a differently-configured agent, it is a
+    /// continuation of the conversation in a second thread -- which is why
+    /// `/subtask` also "always runs on your model" and skips
+    /// `--append-subagent-system-prompt`. Set by `applySubagentScope` for a
+    /// `/subtask` fork (where `model_pinned` already marks it) and by
+    /// `runForkedSkill`, which builds its child by hand.
+    fork_scope: bool = false,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
     /// Per-session reasoning effort override, set via /effort. `.auto`
@@ -1164,6 +1908,13 @@ pub const AgentRuntime = struct {
     /// fields (OpenAI reasoning_effort, Anthropic extended_thinking
     /// budget, etc). Ported from Claude Code's /effort command.
     reasoning_effort: types.ReasoningEffort = .auto,
+    /// The `maxEffortLevel` cap in force for this session, or null when no
+    /// cap applies. Resolved from config at startup (see
+    /// `Config.max_effort_level`) and then consulted by every write to
+    /// `reasoning_effort` through `setReasoningEffort`, because the cap has to
+    /// bind the level whichever source named it -- the flag, the env var, the
+    /// persisted setting, `/effort`, or a skill's / subagent's frontmatter.
+    effort_cap: ?types.ReasoningEffort = null,
     /// Optional JSON schema applied to every subsequent model response
     /// until the user runs `/format clear`. Set via
     /// `/format json <schema-json>`. When null, providers emit no
@@ -1171,6 +1922,17 @@ pub const AgentRuntime = struct {
     /// think about schema constraints: set once, keep enforcing until
     /// explicitly cleared.
     pending_response_schema: ?[]u8 = null,
+    /// An agent file's `initialPrompt`, waiting to be auto-submitted as the
+    /// first user turn. Armed by `activateMainSessionAgent` -- the `--agent`
+    /// flag and the `agent` setting, which are the two contexts the field is
+    /// documented for -- and consumed (once) by the next
+    /// `handlePromptDetailedWithModeAndReporter`, which prepends it to the
+    /// prompt the user passed.
+    ///
+    /// A spawned sub-agent activates through `activateAgentByName` on a fresh
+    /// child runtime, so this stays null there and the field is inert, which is
+    /// the documented split.
+    pending_initial_prompt: ?[]u8 = null,
     /// sdk-headless-06 (live control): cooperative abort flag the tool-round
     /// loop checks at its safe point (between rounds). Set by an SDK
     /// `interrupt` control_request via `requestInterrupt()`; the running turn
@@ -1305,6 +2067,23 @@ pub const AgentRuntime = struct {
     ///     fire if deinit is reached twice.
     session_start_fired: bool = false,
     session_end_fired: bool = false,
+    /// A `SessionStart` hook's `initialUserMessage`, owned, waiting for the
+    /// driver that can run it as a turn (`takePendingInitialUserMessage`).
+    /// Null in every session where no hook supplied one, and in every session
+    /// whose driver already claimed it. Freed in `deinit` if nobody did --
+    /// the interactive REPL never claims one, because the documented field is
+    /// scoped to "non-interactive mode with the `-p` flag".
+    pending_initial_user_message: ?[]u8 = null,
+    /// The session's `FileChanged` filesystem watcher, or null when this
+    /// session has no FileChanged hook naming a file to watch ("Claude Code
+    /// starts the watcher only when something names a file to watch"). Built
+    /// once, on the same first turn SessionStart fires on, and torn down in
+    /// `deinit` after the background agent threads are joined. Heap-allocated
+    /// so the address it publishes to its own poll thread stays stable.
+    file_watcher: ?*file_watcher_mod.Watcher = null,
+    /// Guards the once-only `file_watcher` construction, so a session whose
+    /// config names nothing does not re-scan the hook sources every turn.
+    file_watcher_checked: bool = false,
     /// hooks-permissions-03: true once InstructionsLoaded has fired at least
     /// once this session. The FIRST genuine instruction-discovery miss (see
     /// the `prompt_engine.build` call site) reports `load_reason:
@@ -1337,6 +2116,30 @@ pub const AgentRuntime = struct {
     /// MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES. Default 0 so both constructors get
     /// it for free without listing it in their init literals.
     compaction_consecutive_failures: u8 = 0,
+
+    /// Between-responses state of the reported-usage auto-compaction trigger:
+    /// the one-decision-per-response latch AND the runaway breaker that keeps a
+    /// session whose reported occupancy never comes back under the window from
+    /// re-compacting (two hook fires, a summarizer model call and the whole
+    /// prompt-cache prefix) on every single response for the rest of its life.
+    /// Both live in `autocompact_threshold.AutoCompactLatch`, whose doc comment
+    /// explains why the threshold comparison alone is not enough.
+    auto_compact_latch: autocompact_threshold.AutoCompactLatch = .{},
+
+    /// Did the last `forceCompactionWithInstructions` call actually compact?
+    ///
+    /// False when a PreCompact hook vetoed it (exit 2 / `decision: "block"`),
+    /// which returns before the summarizer and leaves the history exactly as
+    /// it was, and false when the compaction itself reported that it rewrote
+    /// nothing. It is therefore set from what `agent_history.forceCompaction`
+    /// returns, AFTER that call -- setting it before would make it mean only
+    /// "no veto", which is not what either consumer reads it for.
+    ///
+    /// The agent loop needs the distinction: a real compaction invalidates the
+    /// opening user packet the turn's [HISTORY] was rendered from and must
+    /// force a wire rebuild, while a vetoed or no-op one has nothing to rebuild
+    /// and should keep the conversation's prompt-cache prefix intact.
+    last_forced_compaction_applied: bool = false,
 
     /// Phase 8 (compaction-17): one-turn suppression of the near-capacity
     /// compact warning. Set true right after a successful `forceCompaction`;
@@ -1385,6 +2188,25 @@ pub const AgentRuntime = struct {
     /// model's own id rather than one zcode invented. Borrowed from the
     /// round's parsed response, which outlives the dispatch.
     active_wire_call_id: []const u8 = "",
+    /// How many `tool_use` blocks the response that asked for the call
+    /// currently being dispatched carried, or 0 between calls. Set beside
+    /// `active_wire_call_id` and read by `buildToolExecContext` into
+    /// `ToolExecContext.round_tool_calls`, whose doc comment names its one
+    /// consumer: a `PreToolUse` hook's `defer` decision, which the docs scope
+    /// to a round that made a single call.
+    active_round_tool_calls: usize = 0,
+
+    /// bench-r15: which deferred tool schemas `ToolSearch` has handed this
+    /// session. Written by the `ToolSearch` handler (through
+    /// `ToolExecContext.disclosed_tools`) and read when the next request's
+    /// tool set is built, so a loaded schema reaches the `tools` array rather
+    /// than only the model's context. Owned here, inline, for the session's
+    /// life -- see `tool_schemas.DisclosedToolSet` for why a disclosure that
+    /// goes nowhere makes `ToolSearch` a dead end on an OpenAI-shaped
+    /// provider. Default-init so both constructors get it for free; a
+    /// spawned child runtime starts with its own empty set, which is right:
+    /// its tool set and its context are its own.
+    disclosed_tools: tool_registry.DisclosedToolSet = .{},
 
     /// Write one session-lifecycle audit record (`session_start` /
     /// `session_resume`) for `session_id`. Best-effort: a failed audit
@@ -1409,6 +2231,99 @@ pub const AgentRuntime = struct {
             defer allocator.free(payload);
             audit.log(event, payload) catch {};
         } else |_| {}
+    }
+
+    /// bench-r17: has the startup context-window probe already run in this
+    /// process? The probe is a per-PROCESS startup step, not a per-runtime
+    /// one: a session spawns a runtime per subagent and per forked skill, all
+    /// against the same `cfg`, and the answer cannot differ between them.
+    var startup_context_window_probed: bool = false;
+
+    /// Discover the window the session's model is ACTUALLY SERVED with, once
+    /// per process, and write it into `cfg.model_context_window`.
+    ///
+    /// bench-r17: the discovery machinery was already complete --
+    /// `providers/openai.zig` reads vLLM's `max_model_len`, `model_cache`
+    /// round-trips the authority bit through a 1-hour disk cache, and
+    /// `context_window.appendCatalogModel` has the tier that outranks the
+    /// operator's configured number -- but the only thing that ever ran it
+    /// was the interactive `/model <id>` switch handler. So every headless
+    /// run reported the 200,000-token config default as `contextWindow` and
+    /// keyed its compaction threshold off it, on an endpoint serving 262,144.
+    ///
+    /// This is the only thing in the process that touches the network before
+    /// the first turn, so four things bound what it can cost: it runs once;
+    /// only for the two providers whose listing can report a served window at
+    /// all (`context_window.providerReportsServedWindow` -- for anyone else
+    /// the call provably cannot change the answer); `listModelsCached` serves
+    /// it from disk for an hour; and it hands the adapter its OWN deadline,
+    /// `context_window.PROBE_TIMEOUT_MS`, rather than the generation timeout
+    /// -- which `openai-compatible` floors at 600_000 ms for weight loading,
+    /// so a host that silently drops packets would otherwise have stalled
+    /// startup for ten minutes. Every failure is swallowed: an endpoint with
+    /// no `/v1/models` route keeps the configured window, which is the
+    /// behaviour this had before.
+    /// bench-r18: the NETWORK probe is conditional, but the window DECISION is
+    /// not. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is resolved by the same
+    /// `context_window.resolveForModel` the probe feeds, and it exists for the
+    /// provider the probe skips: a gateway on the Anthropic wire
+    /// (`ANTHROPIC_BASE_URL`) whose listing reports no window. So the probe's
+    /// early returns now skip only the `/v1/models` GET, and
+    /// `applyToConfig` runs on every startup -- with an empty catalog when
+    /// there was nothing to list, which resolves to the `[1m]` arm, the
+    /// declared window, or the configured number, in that order.
+    fn probeServedContextWindow(allocator: std.mem.Allocator, cfg: *const config_mod.Config) void {
+        if (startup_context_window_probed) return;
+        startup_context_window_probed = true;
+        if (cfg.default_model.len == 0) return;
+
+        var catalog = std.array_list.Managed(context_window_mod.CatalogItem).init(allocator);
+        defer {
+            for (catalog.items) |item| allocator.free(item.id);
+            catalog.deinit();
+        }
+        // Applied even when the listing below is skipped or fails, so a
+        // declared window still lands. `applyToConfig` is a no-op when
+        // nothing resolves to a different number.
+        defer context_window_mod.applyToConfig(@constCast(cfg), cfg.default_model, catalog.items);
+
+        if (context_window_mod.discoveryDisabled()) return;
+        if (!context_window_mod.providerReportsServedWindow(cfg.default_provider)) return;
+
+        const providers = @import("providers/mod.zig");
+        var overrides = agent_history.providerAdapterOverrides(cfg, cfg.default_provider, false);
+        // The session's credentials and base URL, but not its patience.
+        overrides.list_models_timeout_ms = context_window_mod.PROBE_TIMEOUT_MS;
+        var adapter = providers.createAdapterWithOverrides(
+            allocator,
+            cfg.default_provider,
+            overrides,
+        ) catch return;
+        defer adapter.deinit(allocator);
+        const discovered = providers.listModelsCached(allocator, &adapter, cfg.default_provider) catch return;
+        defer providers.freeModelInfos(allocator, discovered);
+
+        // The configured number first, so the authority tier in
+        // `appendCatalogModel` is what decides -- exactly as it does on the
+        // `/model` path. `configuredSource` is what makes a window a human
+        // TYPED outrank the server's, while leaving the 200,000-token
+        // default to lose to it.
+        context_window_mod.appendCatalogModel(
+            allocator,
+            &catalog,
+            cfg.default_model,
+            cfg.model_context_window,
+            context_window_mod.configuredSource(cfg),
+        ) catch return;
+        for (discovered) |model| {
+            context_window_mod.appendCatalogModel(
+                allocator,
+                &catalog,
+                model.id,
+                model.context_window,
+                if (model.window_is_authoritative) .discovered_authoritative else .discovered,
+            ) catch continue;
+        }
     }
 
     pub fn init(
@@ -1474,6 +2389,15 @@ pub const AgentRuntime = struct {
                 return error.UnknownOutputStyle;
             }
         }
+        // bench-r17: the one startup step that decides the session's context
+        // window, before anything reads `cfg.model_context_window` -- the
+        // compaction threshold (`core/autocompact_threshold.zig`) and the
+        // headless `contextWindow` line (`sdk/output.zig`) both do. Behind
+        // the same `is_test` guard as every other disk/network read in this
+        // constructor so unit tests stay hermetic; the arithmetic it drives
+        // is tested directly in `core/context_window.zig`.
+        if (!@import("builtin").is_test) probeServedContextWindow(allocator, cfg);
+
         var permission_rules = permission_rules_mod.Store.init(allocator);
         errdefer permission_rules.deinit();
         const permission_rules_path = try resolvePermissionRulesPath(allocator);
@@ -1514,6 +2438,19 @@ pub const AgentRuntime = struct {
             // against the persisted list).
             additional_directories = unionCliAdditionalDirectories(allocator, from_settings, cfg.additional_directories) catch from_settings;
         }
+
+        // Resolved here, beside the directory list it belongs with, because
+        // it is a settings read: repeating it per tool call would re-read
+        // every scope's settings.json for every Write. Same `is_test` guard
+        // as the list above so unit tests do not read the user's real files.
+        const block_writes_outside_working_dirs = if (@import("builtin").is_test)
+            false
+        else
+            permission_rules_mod.blockWritesOutsideWorkingDirectories(allocator, cwd, null);
+        const block_reads_outside_working_dirs = if (@import("builtin").is_test)
+            false
+        else
+            permission_rules_mod.blockReadsOutsideWorkingDirectories(allocator, cwd, null);
 
         // bash-shell-02: source the user's rc once at session start and
         // capture aliases/functions/options into a snapshot the Bash tool
@@ -1573,6 +2510,15 @@ pub const AgentRuntime = struct {
         // tool set. Idempotent, so a sub-agent's runtime costs nothing.
         if (cfg.mcp_tool_bridge_enabled) mcp.connectUpfrontServers();
 
+        // Hoisted out of the struct literal below because TWO fields need it:
+        // the live permission mode starts here, and `bypass_available` latches
+        // whether that start was the bypass posture. See
+        // `.permission_mode_override` below for the precedence itself.
+        const initial_permission_mode = resolveInitialPermissionMode(
+            cfg.approval_mode,
+            if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
+        );
+
         return .{
             .allocator = allocator,
             .cwd = cwd,
@@ -1586,9 +2532,19 @@ pub const AgentRuntime = struct {
             .mcp = mcp,
             .browser = browser,
             .interactive = interactive,
+            // The launch posture, which a spawned child then inherits from its
+            // parent rather than re-deriving from its own `interactive`.
+            .session_interactive = interactive,
             .auto_approve_high = auto_approve_high,
             .strict = strict,
             .yolo_mode = yolo_mode,
+            // Latched here, from the launch inputs, because the live mode
+            // below is about to start moving. See `bypassAvailableAtLaunch`.
+            .bypass_available = bypassAvailableAtLaunch(
+                yolo_mode,
+                cfg.allow_dangerously_skip_permissions,
+                initial_permission_mode,
+            ),
             .session_id = session_id,
             .transcript_path = transcript_path,
             .history = agent_history.History.init(allocator, store),
@@ -1608,10 +2564,7 @@ pub const AgentRuntime = struct {
             // AutoMode-dialog TOML key. The settings.json read itself is
             // behind the is_test guard like every other disk read in this
             // constructor so unit tests stay hermetic.
-            .permission_mode_override = resolveInitialPermissionMode(
-                cfg.approval_mode,
-                if (!@import("builtin").is_test) permission_rules_mod.resolveDefaultMode(allocator, cwd, null) else null,
-            ),
+            .permission_mode_override = initial_permission_mode,
             .requested_mode = null,
             .pending_plan_markdown = null,
             .session_approved_tools = std.StringHashMap(void).init(allocator),
@@ -1620,6 +2573,9 @@ pub const AgentRuntime = struct {
             .permission_rules_path = permission_rules_path,
             .denial_tracking = denial_tracking_mod.State.init(),
             .additional_directories = additional_directories,
+            .retired_directory_lists = std.array_list.Managed([][]u8).init(allocator),
+            .block_writes_outside_working_dirs = block_writes_outside_working_dirs,
+            .block_reads_outside_working_dirs = block_reads_outside_working_dirs,
             .original_auto_approve_high = auto_approve_high,
             .token_status = .{},
             .token_status_lock = .init,
@@ -1642,7 +2598,15 @@ pub const AgentRuntime = struct {
             // the precedence chain env CLAUDE_CODE_EFFORT_LEVEL > persisted
             // cfg.reasoning_effort > auto. env wins; an unparseable persisted
             // value falls back to auto.
-            .reasoning_effort = effort_level_mod.resolveStartup(cfg.reasoning_effort),
+            //
+            // `--effort` has already been written into `cfg.reasoning_effort`
+            // by main.zig when this runs, so capping the RESULT here is what
+            // makes `maxEffortLevel` outrank the flag as well as the env var.
+            .reasoning_effort = effort_level_mod.resolveStartupCapped(
+                cfg.reasoning_effort,
+                cfg.max_effort_level,
+            ),
+            .effort_cap = effort_level_mod.parseCap(cfg.max_effort_level),
             .pending_response_schema = null,
             .background_threads = std.array_list.Managed(BackgroundThread).init(allocator),
             .prompt_sections_registry = prompt_sections.Registry.init(allocator),
@@ -1713,12 +2677,27 @@ pub const AgentRuntime = struct {
     }
 
     pub fn deinit(self: *AgentRuntime) void {
+        // The FileChanged watcher goes first, ahead of SessionEnd: its
+        // `stopAndJoin` runs one final poll, so a change made after the last
+        // regular poll still fires its hook -- and it fires while the session
+        // is still open, which is the order a consumer expects (FileChanged
+        // for the work, then SessionEnd for the session). A watched file that
+        // a background sub-agent writes during teardown itself, after this
+        // point, is not reported; those threads are joined below and nothing
+        // can poll for them.
+        self.stopFileWatcher();
         // Phase 5 (hooks-01): SessionEnd fires once at teardown, and any
         // still-pending background (async) hooks are flushed. Done first so they
         // run while history/session state is still intact (a SessionEnd hook may
         // inspect the transcript). Best-effort and is_test-gated inside.
         self.fireSessionEnd();
         self.finalizeAsyncHooks();
+        // An `initialUserMessage` nobody claimed: the interactive REPL never
+        // does, because the documented field is scoped to `-p` runs.
+        if (self.pending_initial_user_message) |m| {
+            self.allocator.free(m);
+            self.pending_initial_user_message = null;
+        }
         // Join any outstanding background agents BEFORE freeing state
         // they share with this runtime or the process-scope objects
         // main() is about to tear down. Without this, /quit with a
@@ -1795,9 +2774,12 @@ pub const AgentRuntime = struct {
         if (self.agent_previous_provider) |prev| self.allocator.free(prev);
         if (self.agent_previous_model) |prev| self.allocator.free(prev);
         if (self.pending_plan_markdown) |plan| self.allocator.free(plan);
+        self.clearRoundDirectiveMarks();
+        self.wire_round_directives.deinit(self.allocator);
         self.history.deinit();
         freeSnapshot(self.allocator, self.snapshot);
         self.active_skill_restriction.deinit(self.allocator);
+        self.turn_skill_restriction.deinit(self.allocator);
         self.clearSessionApprovedTools();
         self.session_approved_tools.deinit();
         self.clearInvokedSkills();
@@ -1822,7 +2804,10 @@ pub const AgentRuntime = struct {
         self.permission_rules.deinit();
         self.allocator.free(self.permission_rules_path);
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
+        for (self.retired_directory_lists.items) |old| self.allocator.free(old);
+        self.retired_directory_lists.deinit();
         if (self.pending_response_schema) |schema| self.allocator.free(schema);
+        if (self.pending_initial_prompt) |p| self.allocator.free(p);
     }
 
     /// P3 (PRD #534): orchestrate a live permission-mode transition's effect on
@@ -1862,19 +2847,203 @@ pub const AgentRuntime = struct {
     }
 
     pub fn activateAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
-        const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules);
+        return self.activateAgentByNameApplyingModel(raw_name, true);
+    }
+
+    /// Activation for a SPAWNED subagent, as opposed to `/agent` or `--agent`
+    /// on the main session.
+    ///
+    /// The one difference is the definition's `model:` field: "While
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, Claude Code ignores the
+    /// `model` field in subagent definitions." The force is scoped to spawned
+    /// children, so the decision belongs here and not inside
+    /// `activateAgentByName` -- a main-session `--agent` keeps its own model
+    /// under the force, which is what "subagent definitions" says.
+    ///
+    /// It is the same reasoning the spawn site already applies to the model
+    /// Claude passes with an `Agent` call, and for the same reason: both
+    /// sources accept a `provider/model` token, so applying one and
+    /// overwriting the model half afterwards moves the child's PROVIDER and
+    /// leaves it there.
+    pub fn activateSpawnedAgentByName(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
+        // The subagent-scoped frontmatter is applied by
+        // `activateAgentByNameApplyingModel` for every child runtime, not from
+        // here: the model force is this wrapper's only subject. See
+        // `applySubagentFrontmatter`.
+        return self.activateAgentByNameApplyingModel(raw_name, subagent_scope.forcedModelFromEnv() == null);
+    }
+
+    /// The frontmatter fields that are scoped to a SPAWNED subagent, applied
+    /// in one place because they share one rule: each is documented as
+    /// shaping "this subagent's" context or requests, and each is wrong if it
+    /// reaches the conversation that spawned it.
+    ///
+    /// Called from `activateAgentByNameApplyingModel` for any runtime with
+    /// `depth > 0`, i.e. for every CHILD runtime however its definition was
+    /// activated -- not from the `activateSpawnedAgentByName` wrapper, which
+    /// two of the three spawn paths go through and the third does not. A
+    /// skill's `agent:` fork builds its child and calls
+    /// `activateAgentByNameStrict` on it (`runForkedSkill`), so a wrapper-side
+    /// hook silently ignored all three fields for that path while the warning
+    /// that used to cover them had moved to the complement. Depth is the
+    /// actual question these fields ask ("is this the main conversation or a
+    /// subagent?"), and it is set on the child before activation at every
+    /// spawn site.
+    ///
+    ///   * `omitClaudeMd` -- "Ignored when the agent runs as the main session
+    ///     agent via `--agent` or the `agent` setting", which is what the
+    ///     depth gate enforces: `activateMainSessionAgent` runs on the root
+    ///     runtime (depth 0) and picks none of this up.
+    ///   * `skills` -- "Skills to preload into the subagent's context at
+    ///     startup. The full skill content is injected, not only the
+    ///     description."
+    ///   * `experimental.cacheTtl` -- "the prompt cache lifetime for this
+    ///     subagent's requests". `withSubagentScope` additionally refuses
+    ///     to touch a depth-0 request, so the main conversation stays on its
+    ///     own lifetime even if some future call site activates a definition
+    ///     on the root runtime.
+    ///
+    /// Called after the activation itself, so `self.active_agent` is the
+    /// resolved spec and a name that did not resolve ("agent not found")
+    /// applies nothing.
+    fn applySubagentFrontmatter(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        self.omit_instruction_files = spec.omit_claude_md;
+        self.agent_cache_ttl = if (spec.cache_ttl.len > 0)
+            prompt_cache_ttl_mod.parse(spec.cache_ttl)
+        else
+            null;
+        // Recorded, not applied: the level itself was applied by the caller
+        // (`activateAgentByNameApplyingModel`, for every depth). What is
+        // subagent-scoped is the CONSEQUENCE -- a definition that named a
+        // level has been "assigned a level another way", so
+        // `CLAUDE_CODE_SUBAGENT_EFFORT`, which is only a default, must not
+        // then overwrite it on the way to the wire.
+        self.agent_effort_set = spec.effort.len > 0 and
+            types.ReasoningEffort.fromString(spec.effort) != null;
+        self.preloadAgentSkills(spec);
+    }
+
+    /// Seed the subagent's opening context with the full body of every skill
+    /// its definition names: "Skills to preload into the subagent's context at
+    /// startup. The full skill content is injected, not only the description",
+    /// and under what loads at startup, "Preloaded skills: full content of any
+    /// skill named in the agent's `skills` field."
+    ///
+    /// The body goes in as a `.system` history turn -- the same seam a
+    /// `SubagentStart` hook's `additionalContext` uses, for the same reason:
+    /// it lands in the child's history before its first prompt and reaches the
+    /// wire as harness-supplied context rather than as something the user or
+    /// the model said. It is appended to the CHILD runtime (this one), so it
+    /// cannot show up in the main loop's request; the listing the main loop
+    /// gets still carries descriptions only.
+    ///
+    /// Deliberately NOT `skills.renderRun`: that is the invocation path, and
+    /// it expands `!`cmd`` shell references, `$ARGUMENTS` and `${CLAUDE_*}`
+    /// variables. Preloading is not an invocation -- nothing asked for the
+    /// skill, and running a repository file's embedded shell command merely
+    /// because an agent file listed the skill would turn a context hint into
+    /// code execution at spawn time. The declared body is injected verbatim.
+    ///
+    /// Best-effort per name: a skill that does not resolve is reported once on
+    /// stderr and the rest still load, because a typo in one entry should not
+    /// cost the subagent the others.
+    ///
+    /// Every model-facing gate still applies, through the one predicate that
+    /// answers for the listing and the `Skill` tool
+    /// (`skill_visibility.isVisibleWithActivation`, audience `.model`).
+    /// Injecting a body is strictly MORE exposure than the listing those gates
+    /// withhold, so a `skillOverrides` entry of `user-invocable-only`/`off`
+    /// ("Listed to Claude: Hidden") or a `disable-model-invocation: true`
+    /// frontmatter key has to be honoured here or the setting is a suggestion
+    /// an agent file can step around.
+    ///
+    /// The `paths` gate is the one condition this seam reports as satisfied
+    /// rather than evaluating: the agent definition naming the skill IS the
+    /// activation, and the child has touched no files at spawn time, so the
+    /// skill's own name is passed as the activated set. That bypasses the
+    /// per-turn file match without touching the two audience gates above it.
+    fn preloadAgentSkills(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        if (spec.skills.len == 0) return;
+        const skills_mod = @import("core/skills.zig");
+        const skill_visibility = @import("core/skill_visibility.zig");
+
+        for (spec.skills) |raw_name| {
+            const name = std.mem.trim(u8, raw_name, " \t\r\n");
+            if (name.len == 0) continue;
+
+            var skill = (skills_mod.findByName(self.allocator, self.cwd, name) catch null) orelse {
+                std_io.stderrWriter().print(
+                    "zcode: warning: agent '{s}' preloads skill '{s}', which is not installed -- nothing was injected for it.\n",
+                    .{ spec.name, name },
+                ) catch {};
+                continue;
+            };
+            defer skill.deinit(self.allocator);
+
+            const self_activated = [_][]const u8{skill.name};
+            if (!skill_visibility.isVisibleWithActivation(&skill, .model, &.{}, &self_activated)) {
+                std_io.stderrWriter().print(
+                    "zcode: warning: agent '{s}' preloads skill '{s}', which is hidden from the model (skillOverrides or disable-model-invocation) -- nothing was injected for it.\n",
+                    .{ spec.name, skill.name },
+                ) catch {};
+                continue;
+            }
+
+            const block = std.fmt.allocPrint(
+                self.allocator,
+                "{s} name={s} source={s}\n{s}\n\n{s}",
+                .{ PRELOADED_SKILL_HEADER, skill.name, skill.source_path, skill.description, skill.prompt },
+            ) catch continue;
+            defer self.allocator.free(block);
+            self.appendHistoryTurn(.system, block) catch {};
+        }
+    }
+
+    /// Header above a preloaded skill's injected body, so the child can tell
+    /// "a skill is already in your context" from the per-turn listing of
+    /// skills it could choose to invoke.
+    pub const PRELOADED_SKILL_HEADER = "[PRELOADED_SKILL]";
+
+    fn activateAgentByNameApplyingModel(self: *AgentRuntime, raw_name: []const u8, apply_frontmatter_model: bool) ![]u8 {
+        const msg = try agent_history.activateAgentByNameImpl(self.allocator, self.cwd, raw_name, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model, &self.permission_rules, apply_frontmatter_model);
         // Apply the agent's frontmatter effort / maxTurns overrides
         // (swarm-tasks-12). Best-effort: an empty/unparseable value leaves the
-        // session default untouched. mcpServers / permissionMode application
-        // are wired separately.
+        // session default untouched.
+        //
+        // `mcpServers` is NOT applied from here, and cannot be: the merged MCP
+        // registry is built once at startup and its servers are connected
+        // before the first request's tool schema exists, so an activation that
+        // happens after that has nothing left to connect. The main-session
+        // case is wired where it belongs -- `main.zig` resolves `--agent`'s
+        // spec ahead of the registry and hands the block to
+        // `Client.setAgentMcpConfig`. `permissionMode` is still unwired.
         if (self.active_agent) |spec| {
             if (spec.effort.len > 0) {
-                if (types.ReasoningEffort.fromString(spec.effort)) |eff| self.reasoning_effort = eff;
+                if (types.ReasoningEffort.fromString(spec.effort)) |eff| _ = self.setReasoningEffort(eff);
             }
             if (spec.max_turns) |mt| self.max_tool_rounds_override = mt;
             self.registerAgentHooks(&spec);
-            warnUnwiredAgentFrontmatter(&spec);
+            self.warnUnwiredAgentFrontmatter(&spec);
+            // The subagent-scoped fields, for every child runtime: a spawned
+            // Agent call, a background agent, and a skill's `agent:` fork,
+            // which reaches this path through `activateAgentByNameStrict` and
+            // never through the spawn wrapper.
+            if (self.depth > 0) self.applySubagentFrontmatter(&spec);
+        } else if (self.depth > 0) {
+            // A name that did not resolve leaves no definition in force, so
+            // neither may a previous one's fields -- the non-strict activation
+            // keeps the runtime alive on "agent not found".
+            self.omit_instruction_files = false;
+            self.agent_cache_ttl = null;
+            self.agent_effort_set = false;
         }
+        // "the model key in a developer's own files" is the third source
+        // `availableModels` is documented to constrain, and `model: haiku` in
+        // an agent definition is an alias the Messages API does not know.
+        // `activateAgentByNameImpl` applies the frontmatter value verbatim (it
+        // is shared with call sites that hold no `Config`), so the
+        // resolve-then-constrain pass runs here, where `self.cfg` is in hand.
+        self.normalizeActiveModel();
         return msg;
     }
 
@@ -1930,12 +3099,57 @@ pub const AgentRuntime = struct {
 
     /// Say so when an agent declares frontmatter zcode parses but does not act
     /// on yet. A field that is read, cloned, freed and ignored is worse than an
-    /// unsupported one: the author has no way to tell. Both of these are
-    /// reported as gaps rather than silently dropped.
-    fn warnUnwiredAgentFrontmatter(spec: *const agents_mod.AgentSpec) void {
-        if (spec.skills.len > 0) {
+    /// unsupported one: the author has no way to tell. Each of these is
+    /// reported as a gap rather than silently dropped.
+    fn warnUnwiredAgentFrontmatter(self: *AgentRuntime, spec: *const agents_mod.AgentSpec) void {
+        // `mcpServers` IS wired, but only for the context the docs name: the
+        // main session, resolved at startup before the registry is built. Every
+        // other activation -- a spawned sub-agent, a mid-session `/agent`
+        // switch -- arrives after the servers have connected, so the block has
+        // no effect there. Rather than guess from the call site, ask the
+        // registry whether the servers the agent declared actually made it in.
+        //
+        // A server the merge deliberately withheld (pending approval,
+        // policy-blocked, disabled) is skipped: `blockReasonFor` means the
+        // merge already said why, with its own remedy, and a second line
+        // blaming the activation context would point at the wrong cause.
+        for (spec.mcp_servers) |declared| {
+            // A PLUGIN-supplied agent's servers are plugin-contributed, so the
+            // merge holds them under their namespaced id
+            // (`plugin:<plugin>:<server>`) -- which is the whole point: a bare
+            // name could shadow a `.mcp.json` or user-registry server. Look up
+            // the id the merge would have used, or every connected plugin-agent
+            // server gets reported as "not connected".
+            const namespaced: ?[]u8 = if (spec.scope == .plugin and spec.plugin_name.len > 0)
+                plugins_mod.namespacedServerName(self.allocator, spec.plugin_name, declared.name) catch null
+            else
+                null;
+            defer if (namespaced) |n| self.allocator.free(n);
+            const lookup = namespaced orelse declared.name;
+
+            var present = false;
+            for (self.mcp.scopedServers()) |live| {
+                if (std.mem.eql(u8, live.name, lookup)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (present) continue;
+            if (self.mcp.blockReasonFor(lookup) != null) continue;
             std_io.stderrWriter().print(
-                "zcode: warning: agent '{s}' declares skills: -- zcode does not preload agent skills yet, so the field has no effect.\n",
+                "zcode: warning: agent '{s}' declares an mcpServers entry '{s}' that is not connected -- inline agent servers connect only when the agent is the main session (`--agent`), not when it is spawned as a sub-agent or switched to mid-session.\n",
+                .{ spec.name, declared.name },
+            ) catch {};
+        }
+        // `skills:` IS wired now, and only where the docs scope it: a SPAWNED
+        // subagent's opening context (`preloadAgentSkills`). The gate is the
+        // exact complement of where the preload runs -- `depth > 0` -- so a
+        // main-session `--agent`, the `agent` setting or a mid-session
+        // `/agent` switch is told the field has no effect there, and nothing
+        // that DOES honour it warns as if it did not.
+        if (spec.skills.len > 0 and self.depth == 0) {
+            std_io.stderrWriter().print(
+                "zcode: warning: agent '{s}' declares skills: -- preloading applies to a spawned sub-agent's opening context, so the field has no effect on the main conversation.\n",
                 .{spec.name},
             ) catch {};
         }
@@ -1965,6 +3179,55 @@ pub const AgentRuntime = struct {
         return msg;
     }
 
+    /// Activate an agent AS THE MAIN SESSION AGENT: `--agent <name>` or the
+    /// `agent` setting, the two contexts the docs name. Strict, like the CLI
+    /// variant it wraps, plus the one piece of frontmatter that applies here
+    /// and nowhere else -- `initialPrompt`, which is armed for the next turn to
+    /// prepend to the user's own prompt.
+    ///
+    /// A sub-agent spawn activates the definition on its own child runtime, so
+    /// an `initialPrompt` never fires for a delegated task. That path picks up
+    /// the subagent-scoped fields instead, from the shared activation's
+    /// `depth > 0` arm -- `initialPrompt` is the field that goes the other way,
+    /// which is why it is read here and not there.
+    pub fn activateMainSessionAgent(self: *AgentRuntime, raw_name: []const u8) ![]u8 {
+        const msg = try self.activateAgentByNameStrict(raw_name);
+        if (self.active_agent) |spec| {
+            const initial = std.mem.trim(u8, spec.initial_prompt, " \t\r\n");
+            if (initial.len > 0) {
+                if (self.pending_initial_prompt) |old| self.allocator.free(old);
+                self.pending_initial_prompt = self.allocator.dupe(u8, initial) catch null;
+            }
+        }
+        return msg;
+    }
+
+    /// Hand back the armed `initialPrompt` (once) so the caller can prepend it.
+    /// The caller owns the result.
+    fn takePendingInitialPrompt(self: *AgentRuntime) ?[]u8 {
+        const pending = self.pending_initial_prompt orelse return null;
+        self.pending_initial_prompt = null;
+        return pending;
+    }
+
+    /// The first user turn of a session whose main-session agent declares an
+    /// `initialPrompt`: the agent's text, then a blank line, then whatever the
+    /// user passed. A run with no user prompt of its own (`--agent` with no
+    /// `-p` text) submits the agent's text alone rather than a prompt with a
+    /// trailing blank. Returns null when there is nothing to combine, so the
+    /// caller can use the raw prompt untouched. Caller owns the result.
+    fn composeInitialPrompt(
+        allocator: std.mem.Allocator,
+        initial: []const u8,
+        user_prompt: []const u8,
+    ) !?[]u8 {
+        if (std.mem.trim(u8, initial, " \t\r\n").len == 0) return null;
+        if (std.mem.trim(u8, user_prompt, " \t\r\n").len == 0) {
+            return try allocator.dupe(u8, initial);
+        }
+        return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ initial, user_prompt });
+    }
+
     pub fn clearActiveAgent(self: *AgentRuntime) ![]u8 {
         // The agent's frontmatter hooks go with it: leaving them registered
         // would keep running an agent's hooks after the user switched away.
@@ -1972,6 +3235,13 @@ pub const AgentRuntime = struct {
             _ = @import("core/session_hooks.zig").instance.removeOwner(.{ .kind = .agent, .generation = gen });
             self.agent_hooks_generation = null;
         }
+        // And so do the subagent-scoped fields its definition installed: a
+        // runtime with no agent is on the ordinary CLAUDE.md hierarchy and the
+        // ordinary cache lifetime. (The preloaded skill bodies stay in the
+        // history, like every other context that was already delivered.)
+        self.omit_instruction_files = false;
+        self.agent_cache_ttl = null;
+        self.agent_effort_set = false;
         return agent_history.clearActiveAgentImpl(self.allocator, &self.active_agent, &self.active_provider, &self.active_model, &self.agent_previous_provider, &self.agent_previous_model);
     }
 
@@ -2057,6 +3327,203 @@ pub const AgentRuntime = struct {
             old_mode,
             new_mode,
         );
+    }
+
+    // --- `updatedPermissions`: a PermissionRequest hook's session updates ---
+    //
+    // The three documented entry types zcode applies, each routed to the
+    // applier the equivalent user action already uses, so a hook's update and
+    // the human's version of it mean exactly the same thing:
+    //
+    //   * `addRules`       -> the rule store, in-memory (`addSessionRuleString`)
+    //   * `setMode`        -> `setApprovalMode`, the `set_permission_mode` path
+    //   * `addDirectories` -> `additional_directories`, in-memory
+    //
+    // `core/permission_updates.zig` parses the array and calls these through
+    // the `Sink` vtable; `permissionUpdateSink` below builds it. Each returns
+    // `false` for "recognised but not applied", which the dispatcher counts as
+    // skipped -- the hook's `allow` for the call it answered still stands.
+    //
+    // Every one of them is SESSION-scoped and nothing here writes a settings
+    // file or `workspace-dirs.txt`: "in-memory only, discarded when the
+    // session ends". A `localSettings`/`projectSettings`/`userSettings`
+    // destination is therefore honoured for this session and NOT persisted --
+    // the grant the hook asked for, minus a durability zcode does not yet
+    // implement, which is the closed direction of the two.
+
+    /// Add one `addRules` rule for the rest of this session.
+    pub fn addSessionPermissionRule(
+        self: *AgentRuntime,
+        action: permission_rules_mod.Action,
+        rule_string: []const u8,
+    ) !void {
+        // Workspace scope, not global: a hook answering a request in THIS
+        // checkout has no business pre-approving tools in a sibling one a
+        // later `/add-dir` or sub-agent runs in. Same reasoning, same scope,
+        // as `grantTurnAllowedTools`.
+        const scope: permission_rules_mod.ScopeSpec =
+            if (self.cwd.len > 0) .{ .workspace = self.cwd } else .global;
+        try self.permission_rules.addSessionRuleString(
+            action,
+            scope,
+            rule_string,
+            "",
+            "PermissionRequest hook updatedPermissions",
+        );
+    }
+
+    /// Apply a `setMode` entry. Returns false when the mode could not be
+    /// taken, which today means exactly one thing: a `bypassPermissions` this
+    /// run forbids.
+    ///
+    /// That refusal is also the documented outcome rather than an error --
+    /// "`setMode` with `bypassPermissions` only takes effect if you launched
+    /// the session with bypass mode already available ... Otherwise the update
+    /// is a no-op. The update is also a no-op when
+    /// `permissions.disableBypassPermissionsMode` disables the mode, or when
+    /// the session starts in restricted mode."
+    ///
+    /// Three no-op conditions, enforced by two different gates, and it takes
+    /// both:
+    ///
+    ///   * AVAILABILITY -- "launched the session with bypass mode already
+    ///     available" -- is the `bypass_available` latch below
+    ///     (`bypassAvailableAtLaunch`, called once in `initInternal`). Nothing
+    ///     else in the tree answers this question: `setApprovalMode` cannot,
+    ///     because by the time a hook reaches it the live mode has been free
+    ///     to move all session. Leaving it to `setApprovalMode` alone was a
+    ///     fail-OPEN -- a plain `zcode -p` run with a checked-in
+    ///     `PermissionRequest` hook could escalate itself into the posture on
+    ///     its first tool call and auto-approve the whole rest of the run,
+    ///     while the SAME session's Shift+Tab cycle refused that mode
+    ///     (`permission_mode_cycle.getNext(.plan, bypass_available)`). The
+    ///     latch is deliberately the identical predicate the cycle's
+    ///     `bypass_available` argument carries, so a hook can never be more
+    ///     powerful than the human at the keyboard.
+    ///   * `permissions.disableBypassPermissionsMode` and `--restricted` are
+    ///     `permission_rules.bypassBlock`, which `setApprovalMode` consults --
+    ///     the same gate the `set_permission_mode` control channel answers to.
+    ///
+    /// Both refusals report as "not applied" (counted as skipped) rather than
+    /// as an error, so the hook's `allow` for the call it was answering still
+    /// stands. Only the escalation is dropped.
+    pub fn applySessionPermissionMode(self: *AgentRuntime, mode: []const u8) bool {
+        if (permission_rules_mod.isBypassModeName(mode) and !self.bypass_available) return false;
+        self.setApprovalMode(mode) catch return false;
+        return true;
+    }
+
+    /// Add one `addDirectories` path to this session's working directories,
+    /// in memory. Returns true when the list grew.
+    ///
+    /// Deliberately NOT `workspace_dirs.add`, which persists to
+    /// `workspace-dirs.txt` and would make a session-scoped grant outlive the
+    /// session and apply to every future run in this home.
+    ///
+    /// Three ways it refuses, all fail-closed:
+    ///   * a blank path, or one that is not an existing directory -- a
+    ///     boundary cannot be moved to somewhere we cannot resolve;
+    ///   * a path a `deny` rule already covers for writing. A deny rule is
+    ///     the thing a hook may never clear ("The hook can't approve what a
+    ///     deny rule refuses"), and adding its directory to the working set
+    ///     would hand the acceptEdits auto-approval a path the operator
+    ///     refused;
+    ///   * a path already in the list (no change, nothing allocated).
+    ///
+    /// Note for `/add-dir`: `reloadAdditionalDirectories` rebuilds the list
+    /// from the persisted file, so an unrelated `/add-dir` later in the
+    /// session drops session-added entries. That loses a grant rather than
+    /// widening one, and it cannot race a tool call (both run on the REPL
+    /// thread), so it is left as-is.
+    pub fn addSessionWorkingDirectory(self: *AgentRuntime, raw: []const u8) !bool {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return false;
+
+        // Resolve relative to the workspace: the list holds absolute roots
+        // (`sandbox.pathWithinWorkspace` compares them as such), so a
+        // relative entry stored verbatim would match nothing.
+        const abs = if (std.fs.path.isAbsolute(trimmed))
+            try self.allocator.dupe(u8, trimmed)
+        else
+            try std.fs.path.join(self.allocator, &.{ self.cwd, trimmed });
+        errdefer self.allocator.free(abs);
+
+        var probe = std.Io.Dir.cwd().openDir(core_rt.io, abs, .{}) catch {
+            self.allocator.free(abs);
+            return false;
+        };
+        probe.close(core_rt.io);
+
+        if (self.permission_rules.decideFileAccess(self.cwd, .write, abs)) |decided| {
+            if (decided.action == .deny) {
+                self.allocator.free(abs);
+                return false;
+            }
+        }
+
+        for (self.additional_directories) |existing| {
+            if (std.mem.eql(u8, existing, abs)) {
+                self.allocator.free(abs);
+                return false;
+            }
+        }
+
+        const next = try self.allocator.alloc([]u8, self.additional_directories.len + 1);
+        errdefer self.allocator.free(next);
+        @memcpy(next[0..self.additional_directories.len], self.additional_directories);
+        next[self.additional_directories.len] = abs;
+        // The replaced outer array stays alive: a live `ToolExecContext`
+        // borrows it. See `retired_directory_lists`.
+        try self.retired_directory_lists.append(self.additional_directories);
+        self.additional_directories = next;
+        return true;
+    }
+
+    fn permissionUpdateAddRule(
+        ctx: *anyopaque,
+        behavior: permission_updates_mod.Behavior,
+        rule_string: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        const action: permission_rules_mod.Action = switch (behavior) {
+            .allow => .allow,
+            .deny => .deny,
+            .ask => .ask,
+        };
+        self.addSessionPermissionRule(action, rule_string) catch return false;
+        return true;
+    }
+
+    fn permissionUpdateSetMode(
+        ctx: *anyopaque,
+        mode: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        return self.applySessionPermissionMode(mode);
+    }
+
+    fn permissionUpdateAddDirectory(
+        ctx: *anyopaque,
+        path: []const u8,
+        dest: permission_updates_mod.Destination,
+    ) anyerror!bool {
+        _ = dest;
+        const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
+        return self.addSessionWorkingDirectory(path) catch false;
+    }
+
+    /// The sink `agent_tools` hands a hook's `updatedPermissions` array to.
+    pub fn permissionUpdateSink(self: *AgentRuntime) permission_updates_mod.Sink {
+        return .{
+            .ctx = @ptrCast(self),
+            .add_rule = permissionUpdateAddRule,
+            .set_mode = permissionUpdateSetMode,
+            .add_directory = permissionUpdateAddDirectory,
+        };
     }
 
     /// Switch the active model for subsequent turns. Frees the old owned model
@@ -2158,47 +3625,113 @@ pub const AgentRuntime = struct {
         return agent_history.mcpBridgeListRoots(self.cwd, allocator);
     }
 
-    fn mcpBridgeHandleRequest(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+    fn mcpBridgeHandleRequest(ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
         _ = allocator;
         const self: *AgentRuntime = @ptrCast(@alignCast(ctx));
         if (std.mem.eql(u8, method, "sampling/createMessage"))
             return try agent_history.handleMcpSamplingRequest(self.buildMcpContext(), params_json);
-        if (std.mem.eql(u8, method, "elicitation/create")) {
-            // hooks-permissions-03: fire Elicitation immediately before the
-            // actual prompt (agent_history.handleMcpElicitationRequest owns
-            // the real approve/deny UX -- this wrapper is the one owned
-            // "hook emission point" call site around it, per this package's
-            // agent_runtime.zig ownership scope) and ElicitationResult right
-            // after it resolves, carrying the request/response JSON as the
-            // lifecycle `message` field (the closest existing generic
-            // carrier; Elicitation has no reference-documented matcher
-            // target to wire a dedicated discriminator against).
-            self.fireElicitationHook(.elicitation, params_json);
-            const result = try agent_history.handleMcpElicitationRequest(self.buildMcpContext(), params_json);
-            self.fireElicitationHook(.elicitation_result, result);
-            return result;
-        }
+        if (std.mem.eql(u8, method, "elicitation/create"))
+            return try self.resolveMcpElicitation(server_name, params_json);
         return null;
     }
 
-    /// See `mcpBridgeHandleRequest`'s elicitation/create branch. Best-effort
-    /// and non-blocking: elicitation already has its own real approve/deny
-    /// UX via the MCP protocol itself, so a hook here observes rather than
-    /// gates (matching `fireNotificationHook`/`firePostToolBatchHook`).
-    fn fireElicitationHook(self: *AgentRuntime, event: hooks_mod.HookEvent, payload_json: []const u8) void {
-        if (!hooksLiveEnabled()) return;
+    /// Resolve one MCP `elicitation/create` request into the reply the server
+    /// receives.
+    ///
+    /// The Elicitation hook GATES this, it does not merely observe it:
+    /// "Hooks can intercept this request and respond programmatically,
+    /// skipping the dialog entirely". A hook that returns an `action` is the
+    /// answer, and "when an Elicitation hook answers a request, Claude Code
+    /// sends that answer to the server without running ElicitationResult
+    /// hooks" -- so the second event is fired only on the path where a user
+    /// (or the headless floor) produced the response.
+    ///
+    /// This is the only route an MCP server that needs input has in an
+    /// unattended run: there is no dialog to show, so without a hook the
+    /// request can only be refused.
+    fn resolveMcpElicitation(self: *AgentRuntime, server_name: []const u8, params_json: []const u8) ![]u8 {
+        var request_fields: agent_history.ElicitationRequestFields = .{};
+        defer request_fields.deinit(self.allocator);
+        var parsed_request: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
+        defer if (parsed_request) |*p| p.deinit();
+        if (parsed_request) |p| {
+            if (p.value == .object) {
+                request_fields = agent_history.parseElicitationRequestFields(self.allocator, p.value.object) catch .{};
+            }
+        }
+
+        if (try self.runElicitationHook(.elicitation, server_name, request_fields, null)) |answer| {
+            var owned = answer;
+            defer owned.deinit(self.allocator);
+            // The documented `--debug` line for this path: "the debug log has
+            // a line that contains `Elicitation resolved by hook:` and
+            // `accept`".
+            std.log.scoped(.hooks).debug("Elicitation resolved by hook: {s}", .{owned.action});
+            return agent_history.buildElicitationActionJson(self.allocator, owned.action, owned.content);
+        }
+
+        const result = try agent_history.handleMcpElicitationRequest(self.buildMcpContext(), params_json);
+        errdefer self.allocator.free(result);
+
+        // ElicitationResult: "Hooks can observe, modify, or block the
+        // response before it is sent back to the MCP server", and its
+        // `action` replaces the one the response carried.
+        var answer_fields: agent_history.ElicitationAnswerFields = .{};
+        defer answer_fields.deinit(self.allocator);
+        var parsed_result: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, self.allocator, result, .{}) catch null;
+        defer if (parsed_result) |*p| p.deinit();
+        if (parsed_result) |p| {
+            if (p.value == .object) {
+                answer_fields = agent_history.parseElicitationAnswerFields(self.allocator, p.value.object) catch .{};
+            }
+        }
+        if (try self.runElicitationHook(.elicitation_result, server_name, request_fields, answer_fields)) |answer| {
+            var owned = answer;
+            defer owned.deinit(self.allocator);
+            const replaced = try agent_history.buildElicitationActionJson(self.allocator, owned.action, owned.content);
+            self.allocator.free(result);
+            return replaced;
+        }
+        return result;
+    }
+
+    /// Fire one elicitation lifecycle event and return the answer a hook gave,
+    /// or null for "no hook answered" -- which the docs spell "Leave the
+    /// request to the user | No output, with exit code 0".
+    ///
+    /// A hook failure returns null rather than propagating: an elicitation is
+    /// already answerable (the dialog, or the headless decline), and a broken
+    /// hook script must not take the turn down with it.
+    fn runElicitationHook(
+        self: *AgentRuntime,
+        event: hooks_mod.HookEvent,
+        server_name: []const u8,
+        request: agent_history.ElicitationRequestFields,
+        answer: ?agent_history.ElicitationAnswerFields,
+    ) !?hooks_mod.ElicitationAnswer {
+        if (!hooksLiveEnabled()) return null;
         var result = hooks_mod.runEvent(self.allocator, .{
             .event = event,
             .cwd = self.cwd,
-            .message = payload_json,
+            .mcp_server_name = server_name,
+            .message = request.message,
+            .elicitation_mode = request.mode,
+            .elicitation_url = request.url,
+            .elicitation_id = request.elicitation_id,
+            .requested_schema_json = if (event == .elicitation) (request.requested_schema_json orelse "") else "",
+            .elicitation_action = if (answer) |a| a.action else "",
+            .elicitation_content_json = if (answer) |a| (a.content_json orelse "") else "",
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
             .prompt_id = self.promptId(),
             .agent_id = self.agentId(),
             .mcp_ctx = @ptrCast(self.mcp),
             .permission_mode = self.effectiveLivePermissionModeString(),
-        }) catch return;
+        }) catch return null;
+        const hook_answer = result.elicitation;
+        result.elicitation = null;
         result.deinit(self.allocator);
+        return hook_answer;
     }
 
     fn mcpBridgeHandleNotification(ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!void {
@@ -2286,13 +3819,147 @@ pub const AgentRuntime = struct {
         return self.handlePromptDetailedWithModeAndReporter(prompt, reporter, .execution);
     }
 
+    /// The turn that finished background work starts, or null when this run
+    /// is owed none.
+    ///
+    /// Documented behaviour (headless, "Background tasks at exit"): "for a
+    /// command that the main conversation started, for example a dev server
+    /// or a watch build, the run waits until the command exits or reaches its
+    /// time limit. Claude then takes one more turn with the outcome."
+    ///
+    /// Why it lives here and not in the exit path. `detached_commands`'
+    /// `awaitBeforeExit` is deliberately the LAST thing every headless driver
+    /// does -- after the result line, which is the "stays open after its
+    /// result" half of the same paragraph -- so by the time that wait ends
+    /// there is no loop left to take a turn with what it collected. The wait
+    /// for the turn therefore has to happen before the driver prints, which
+    /// is exactly here: one turn, on the SAME runtime, so the model answers
+    /// with the whole conversation behind it.
+    ///
+    /// Bounds: `holdTimeoutNs` (seconds), the bound that already exists for
+    /// holding a turn back, NOT `waitTimeoutNs` (the documented command time
+    /// limit). Nothing is printed yet while this waits, so this is the bound
+    /// a caller pays in silence -- see the comment on
+    /// `detached_commands.hold_default_ns`. A command that outlives the hold
+    /// still gets the full exit wait afterwards; what ran out here is the
+    /// hold, not the run.
+    ///
+    /// Only the ADOPTED kind (`run_in_background`) counts, via
+    /// `detached_commands.pending().adopted`. A command merely MOVED to the
+    /// background at its foreground timeout is about to be killed at the exit
+    /// wait's much shorter bound, so there is no outcome to take a turn with.
+    ///
+    /// Not a duplicate of the in-loop hold in
+    /// `handlePromptDetailedWithModeAndReporter`, though they share one
+    /// predicate (`agent_tools.shouldTakeBackgroundFollowUpTurn`). That hold
+    /// refuses a would-be final answer and takes another ROUND inside the
+    /// same turn, and it is reachable only on the non-native steering path --
+    /// a native end_turn `break`s out of the loop above it, which is why the
+    /// documented extra turn had no implementation at all on the path every
+    /// Anthropic-shaped run takes. This one adds a whole TURN, whose result
+    /// the text driver prints in its own right. Where both apply the hold
+    /// goes first and usually drains the registry, so this returns null.
+    ///
+    /// The caller owns the returned `TurnResult` and frees it with `deinit`.
+    pub fn maybeRunBackgroundFollowUpTurn(
+        self: *AgentRuntime,
+        /// The turn this one would follow. Its `final_text` decides whether a
+        /// command was reported as deliberately left running (which buys no
+        /// turn), and its `terminal_reason` whether the run has any standing
+        /// left to spend a turn at all.
+        first_turn: *const TurnResult,
+        reporter: ?repl.ProgressReporter,
+    ) !?TurnResult {
+        // ── A failed turn buys no follow-up ───────────────────────────────
+        //
+        // Fail closed on the pair. A turn that ended for any reason other
+        // than `.completed` produced no answer, and every one of those
+        // reasons is also a reason not to start another turn:
+        //
+        //   * `.max_turns` -- the ROUND BUDGET is spent. The budget is
+        //     per-turn (`max_tool_rounds_override`), so a second turn would
+        //     hand the run a whole fresh budget and `-p --max-turns N` would
+        //     quietly spend 2N rounds.
+        //   * `.max_budget_usd` -- the COST ceiling is spent. Another turn
+        //     spends money past the ceiling the caller set.
+        //   * `.aborted` -- the host interrupted the run. Starting a turn
+        //     after an interrupt is the opposite of what was asked.
+        //   * `.api_error` -- the provider call failed hard; the next one has
+        //     no more reason to succeed.
+        //   * `.no_progress` / `.empty_model_output` /
+        //     `.output_contract_violation` -- the loop stopped itself because
+        //     the model was going nowhere.
+        //
+        // It is also the only thing standing between the documented turn and
+        // LAUNDERING: the run reports the last turn's reason, so a clean
+        // follow-up turn on top of a `.max_turns` first turn turned exit 1 /
+        // `error_max_turns` into exit 0 / `success`. The command is still
+        // waited for on the way out (`detached_commands.awaitBeforeExit`) --
+        // what it does not get is another turn.
+        if (terminalReasonIsFailure(first_turn.terminal_reason)) return null;
+
+        // `.tool_deferred` is not a failure, so the check above lets it
+        // through -- and it must not. A deferral's entire contract is "the
+        // turn ends, nothing more is asked of the model, and the host resumes
+        // the pending call". A follow-up turn would make exactly the request
+        // the deferral exists to prevent, and would then report `end_turn`
+        // over the top of a call still waiting for its host.
+        if (first_turn.terminal_reason == .tool_deferred) return null;
+
+        if (!agent_tools.shouldTakeBackgroundFollowUpTurn(.{
+            .interactive = self.interactive,
+            .depth = self.depth,
+            .adopted_pending = detached_commands.pending().adopted,
+            .attempts = self.background_follow_up_turns,
+            // Every session mode a driver turn can run under -- `.execution`,
+            // and whatever an active agent narrows it to -- still offers
+            // tools, so the extra turn can always `Read` the command's output
+            // file. (The in-loop hold passes its own round's `allow_tools`
+            // because a round CAN have the tool surface withdrawn.)
+            .allow_tools = true,
+        }, first_turn.final_text)) return null;
+
+        self.background_follow_up_turns += 1;
+        emitProgressFmt(reporter, "waiting for {d} background command(s) to exit, then taking one more turn", .{
+            detached_commands.pending().adopted,
+        });
+        const all_exited = detached_commands.awaitAdopted(detached_commands.holdTimeoutNs());
+        return try self.handlePromptDetailedWithReporter(
+            if (all_exited)
+                "Every command you started in the background has now EXITED. This is the one extra turn you were promised for it. " ++
+                    "You have not seen its result yet, so do not describe it from what you expected: read the file the start result reported as " ++
+                    "`[background_output=<path>]`, and any file the command itself was supposed to write, and report what is actually there. If it failed, say so."
+            else
+                "A command you started in the background is STILL running, and this turn is the last one this run will take for it. " ++
+                    "Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, " ++
+                    "then report the concrete state: what has completed, what is still running, and what the user should do about it.",
+            reporter,
+        );
+    }
+
     pub fn handlePromptDetailedWithModeAndReporter(
         self: *AgentRuntime,
-        prompt: []const u8,
+        raw_prompt: []const u8,
         reporter: ?repl.ProgressReporter,
         mode: repl.SessionMode,
     ) !TurnResult {
         const turn_start_ns: i128 = clock.nowNanos();
+
+        // The main-session agent's `initialPrompt`: "Auto-submitted as the
+        // first user turn ... Prepended to any user-provided prompt." Consumed
+        // here, before the UserPromptSubmit hook and before anything is
+        // appended to history, so the whole first turn -- hook input, history,
+        // and the request the model sees -- carries one prompt, the agent's
+        // text ahead of the user's. Taken once: the second turn of the session
+        // is the user's alone.
+        const initial_prefix = self.takePendingInitialPrompt();
+        defer if (initial_prefix) |p| self.allocator.free(p);
+        const combined_prompt: ?[]u8 = if (initial_prefix) |p|
+            try composeInitialPrompt(self.allocator, p, raw_prompt)
+        else
+            null;
+        defer if (combined_prompt) |p| self.allocator.free(p);
+        const prompt: []const u8 = combined_prompt orelse raw_prompt;
         // Claim this turn's `continue: false` stop latch before ANY hook can
         // fire, so every hook fired from this thread for the rest of the turn
         // reports into the run that fired it. First-one-wins: a FOREGROUND
@@ -2341,6 +4008,10 @@ pub const AgentRuntime = struct {
         // the last turn so their additionalContext lands before this prompt.
         if (self.depth == 0) {
             self.maybeFireSessionStart();
+            // The FileChanged watcher starts here, right after SessionStart:
+            // it is the documented detector for that event and has to be
+            // running before the first tool call can rewrite anything.
+            self.maybeStartFileWatcher();
             // `Setup` deliberately does NOT fire here. It "Fires only when you
             // launch Claude Code with --init-only, or with --init or
             // --maintenance in non-interactive mode" -- a flag-triggered,
@@ -2461,9 +4132,15 @@ pub const AgentRuntime = struct {
         // look at the file the user is already pointing at. Sub-
         // agents (depth > 0) skip this -- they receive already-
         // processed prompts from the parent and shouldn't re-expand.
+        //
+        // The two gates in front of the expansion -- the
+        // `CLAUDE_CODE_DISABLE_FILE_MENTIONS` kill switch and the `Read`
+        // deny rules -- live inside `at_file_refs.expand`, not here, because
+        // `core/ide_at_mention.zig` reaches the same function for an
+        // IDE-pushed selection. All this call site owes is the rule store.
         const prompt_for_history: []const u8 = blk: {
             if (self.depth > 0) break :blk effective_prompt;
-            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt) catch |err| switch (err) {
+            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt, &self.permission_rules) catch |err| switch (err) {
                 // Any failure (OOM, filesystem error) should not
                 // block the turn -- fall through to the raw prompt.
                 else => break :blk prompt,
@@ -2554,6 +4231,13 @@ pub const AgentRuntime = struct {
         // after one tool round did not run out of rounds, and the Stop hook
         // must not force-continue a run a hook just asked to end.
         var hook_stop_requested = false;
+        // A `PreToolUse` hook's `defer` decision ended the round loop with a
+        // tool call still pending. Like `hook_stop_requested` above this is
+        // not a failure, and the downstream stops must not re-label it: a turn
+        // that ended on a deferral did not run out of rounds, and the Stop
+        // hook must not force-continue it -- the next model request is exactly
+        // what the deferral exists to prevent.
+        var deferred_requested = false;
         // Phase 22 (agent-loop-deep-11): machine-readable terminal reason. Set at
         // each terminal break (USD-cap / structured-output-cap / max-rounds);
         // normal completion leaves the default `.completed`. Returned on the
@@ -2600,6 +4284,16 @@ pub const AgentRuntime = struct {
         // call until the round budget is exhausted.
         var last_round_sig: []u8 = try self.allocator.dupe(u8, "");
         defer self.allocator.free(last_round_sig);
+        // The digest of what the PREVIOUS round's tool calls returned, folded
+        // into the next round's signature (see `buildRoundSignature`). This is
+        // what keeps "the model re-ran the same command" apart from "the model
+        // re-ran the same command and got the same answer back": only the
+        // second is no progress.
+        var last_round_results_sig: []u8 = try self.allocator.dupe(u8, "");
+        defer self.allocator.free(last_round_results_sig);
+        // Consecutive repeats of the round signature seen so far. Reset by any
+        // round that differs; compared against `NO_PROGRESS_REPEAT_LIMIT`.
+        var identical_round_streak: usize = 0;
         var truncation_continuations: u8 = 0;
         // Phase 22 (agent-loop-deep-04): single-shot max-output-tokens cap
         // escalation. When a response is cut off by the request's
@@ -2617,6 +4311,14 @@ pub const AgentRuntime = struct {
         var previous_round_had_tools = false;
         var previous_round_had_timed_progress = false;
         var previous_round_started_background_task = false;
+        // bench-r19 background-process: how many times this run has already
+        // held its final answer back for a background command that was still
+        // in flight. Its own counter, not `auto_continuations`, because the
+        // other nets spend that budget on the SAME round this one is about --
+        // a launch round is a tool round, so `shouldAutoContinueAfterToolRound`
+        // can burn all four continuations and leave nothing for the one check
+        // that is about work the model cannot see finishing.
+        var background_wait_continuations: u8 = 0;
         var verification_pending = false;
         var consecutive_mutation_block_rounds: u8 = 0;
         var consecutive_read_only_stall_rounds: u8 = 0;
@@ -2685,7 +4387,7 @@ pub const AgentRuntime = struct {
                     "DIRECT_BARE_SHELL_DISPATCH: The latest user prompt was an unambiguous shell command and zcode already executed it through the Bash tool using normal policy, approval, sandbox, transcript, and trace handling. Summarize the tool result for the user. Do not rerun the same command unless the output clearly requires a retry or follow-up command.",
                 );
             }
-            try traces.append(trace);
+            try self.appendTrace(&traces, trace);
         }
 
         var rounds: usize = 0;
@@ -2750,6 +4452,12 @@ pub const AgentRuntime = struct {
         // one `deinit` frees every block.
         var wire_conv = wire_turn.Conversation.init(self.allocator);
         defer wire_conv.deinit();
+        // A round-scoped directive is scoped to a round of THIS turn. A turn
+        // that exited between appending one and draining it would otherwise
+        // leave a mark behind that could only ever misroute a later turn's
+        // directive, so the list starts and ends empty.
+        self.clearRoundDirectiveMarks();
+        defer self.clearRoundDirectiveMarks();
         // Set when the conversation must be rebuilt from scratch before the next
         // request instead of grown: mid-turn compaction rewrote the history the
         // opening user packet was rendered from, and a Stop-hook continuation
@@ -2768,6 +4476,42 @@ pub const AgentRuntime = struct {
         // rendered into a packet no later request ever sends.
         var wire_instructions_sent: []u8 = try self.allocator.alloc(u8, 0);
         defer self.allocator.free(wire_instructions_sent);
+        // The `[CONTEXT]` region as the conversation last carried it. Unlike
+        // the rest of the round delta this region is content -- up to 8
+        // `tool-file:<path>` excerpts of raw file text, selected from a ring of
+        // recent tool outcomes under a budget that shrinks as the history grows
+        // -- so a block that drops out of a later round's selection must stay on
+        // the wire rather than be replaced away. Keeping the previous round's
+        // region lets `newContextBlocks` append only what actually changed.
+        var wire_context_sent: []u8 = try self.allocator.alloc(u8, 0);
+        defer self.allocator.free(wire_context_sent);
+        // How many `self.history` turns the wire conversation already carries.
+        //
+        // The opening user message is the rendered packet, whose `[HISTORY]`
+        // block lists every turn that existed when it was built. A turn
+        // appended AFTER that has to reach the wire by its own route, and three
+        // of the four roles have one: `.assistant` text becomes an assistant
+        // message, `.tool` output becomes a `tool_result` block, and a `.user`
+        // turn is the next turn's packet. A `.system` turn had no route at all
+        // -- `[HISTORY]` sits ABOVE the static boundary so `roundDelta` cuts
+        // it, and every adapter renders `wire_messages`, not `request.history`
+        // -- so every mid-turn directive the loop appends was written into a
+        // packet no request ever sent: the empty-response retry nudge, the
+        // read-only stall guard, the tools-disabled directive, a mode-switch
+        // instruction, the structured-output corrective message.
+        //
+        // That is not cosmetic. The empty-response retry's whole mechanism is
+        // "re-ask with a nudge the first request did not carry", and with the
+        // nudge dropped the retry re-sent a BYTE-IDENTICAL request -- observed
+        // live as five 68406-byte bodies with an identical message list, four
+        // wasted round trips, and the same empty answer every time.
+        //
+        // `wire_history_sent` is what makes the drain below exact: it is the
+        // one thing that distinguishes "already on the wire" from "rendered
+        // into a packet that was never sent". The fix lives here rather than
+        // in one provider's renderer because the loss is provider-agnostic --
+        // the Anthropic message array has no `system` role either.
+        var wire_history_sent: usize = 0;
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
@@ -2832,6 +4576,29 @@ pub const AgentRuntime = struct {
                 // before the round runs so the cadence reflects work already done.
                 self.maybeBackgroundSummary(rounds);
 
+                // Drain any background (async / asyncRewake) hook that finished
+                // since the last request went out: "After the background
+                // process exits, Claude Code delivers the `additionalContext`
+                // and `systemMessage` fields from the hook's JSON response to
+                // Claude on the next conversation turn."
+                //
+                // The round boundary IS that next turn here. A `-p` run is ONE
+                // `runTurn` whose whole multi-round tool loop happens after the
+                // turn-top drain above, so a hook spawned by round 1's tool
+                // call had no delivery point at all: rounds 2 and 3 went out
+                // without it and the process exited, finalizing the hook as
+                // cancelled. The interactive case was already served by the
+                // turn-top drain; this is the case where "the next turn" never
+                // comes.
+                //
+                // Drained from round 1 on, not round 0: round 0's drain is the
+                // turn-top one, and draining twice before the first request
+                // would just be a second empty registry check. A `.system`
+                // turn appended here reaches this round's request through
+                // `pendingWireDirectives`, which classifies a hook's
+                // additionalContext as cumulative -- see `wire_round_directives`.
+                if (rounds > 0 and self.depth == 0) self.drainAsyncHooks();
+
                 effective_mode = agent_tools.effectiveMode(self.active_agent, current_mode);
                 // Permission model: execution is the ONLY write mode; plan, idea
                 // (brainstorm) and review are all read-only. brainstorm now gets
@@ -2852,32 +4619,32 @@ pub const AgentRuntime = struct {
                 var owned_tool_schemas: ?[]types.ToolSchema = null;
                 defer if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
 
+                // The MCP tools this round keeps behind ToolSearch. Collected
+                // from the same deferral policy the tool-set builder applies,
+                // so the names the model is told about are exactly the ones
+                // whose schemas are NOT in the request.
+                var owned_deferred_mcp_names: ?[][]const u8 = null;
+                defer if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+
                 const tools_disabled_this_round = force_no_tools_next_round;
                 force_no_tools_next_round = false;
                 const action_tools_only_this_round = action_tools_only_next_round and allow_tools and effective_mode == .execution and !tools_disabled_this_round;
                 action_tools_only_next_round = false;
 
                 var tool_schemas: []types.ToolSchema = if (allow_tools and !tools_disabled_this_round) blk: {
-                    const all_schemas = try tool_registry.collectSchemas(
-                        self.allocator,
-                        if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null,
-                        self.browser,
-                    );
-                    var base = all_schemas;
-                    if (read_only_tools) {
-                        const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
-                        tool_registry.freeSchemas(self.allocator, all_schemas);
-                        base = filtered;
-                    }
-                    // Drop git tools in a non-git workspace so the model can't loop
-                    // on "git status -> not a git repository" (read-only stall fix).
-                    if (!isGitRepo(self.shell_cwd)) {
-                        const no_git = try agent_tools.filterGitToolSchemas(self.allocator, base);
-                        tool_registry.freeSchemas(self.allocator, base);
-                        base = no_git;
-                    }
-                    owned_tool_schemas = base;
-                    break :blk base;
+                    // bench-r18: the whole filter chain lives in
+                    // `collectAdvertisedToolSet`, which `/compact`'s
+                    // summarisation request and `prompt inspect` share. Only
+                    // this round's own two passes stay below.
+                    const advertised = try self.collectAdvertisedToolSet(.{
+                        .mode = effective_mode,
+                        .read_only_tools = read_only_tools,
+                        .drop_git_tools_outside_repo = true,
+                    });
+                    if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+                    owned_deferred_mcp_names = advertised.deferred_mcp_names;
+                    owned_tool_schemas = advertised.schemas;
+                    break :blk advertised.schemas;
                 } else &.{};
 
                 if (action_tools_only_this_round) {
@@ -2886,8 +4653,7 @@ pub const AgentRuntime = struct {
                     if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
                     owned_tool_schemas = filtered;
                     tool_schemas = filtered;
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context. " ++
                             "For this response, do NOT call Read/Grep/Glob/ListDir/GitDiff/GitLog inspection tools again. " ++
                             "Move the task forward now: to research an external API, call WebFetch or WebSearch (still available); " ++
@@ -2899,8 +4665,7 @@ pub const AgentRuntime = struct {
 
                 if (tools_disabled_this_round) {
                     emitProgress(reporter, "tools disabled for this round -- forcing final answer from existing context");
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "IMPORTANT: You are in a loop. Tools are NOT available for this response. " ++
                             "Read the tool outputs in the conversation history above and write a FINAL ANSWER " ++
                             "summarizing what you found. Do NOT request any tools. Do NOT ask the user questions. " ++
@@ -2909,42 +4674,6 @@ pub const AgentRuntime = struct {
                 }
 
                 if (allow_tools) {
-                    if (self.active_agent) |agent| {
-                        if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent)) {
-                            const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
-                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                            owned_tool_schemas = filtered;
-                            tool_schemas = filtered;
-                        }
-                    }
-
-                    // cli-flags-04: --allowedTools/--disallowedTools/--tools
-                    // restrict the primary session's own advertised/dispatchable
-                    // tool set, on top of any agent-scoped restriction above.
-                    if (agent_tools.hasCliToolFilters(self.cfg)) {
-                        const filtered = try agent_tools.filterByCliToolFlags(self.allocator, tool_schemas, self.cfg);
-                        if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                        owned_tool_schemas = filtered;
-                        tool_schemas = filtered;
-                    }
-
-                    // bench-r3: the switches that REMOVE a tool from the
-                    // request -- a bare `permissions.deny` entry (tool
-                    // position may be a glob), `CLAUDE_CODE_DISABLE_WEB_FETCH`
-                    // and `--restricted`. A separate pass from the flag one
-                    // above because it reads the settings rule store and the
-                    // environment, and because it has to run even when no
-                    // tool flag was passed. See `agent_tools.ToolRemoval`.
-                    {
-                        const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
-                        if (removal.any()) {
-                            const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
-                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                            owned_tool_schemas = filtered;
-                            tool_schemas = filtered;
-                        }
-                    }
-
                     // A run with an active response schema (`--json-schema`)
                     // REQUIRES one StructuredOutput call, so the tool is
                     // advertised eagerly instead of sitting in the deferred
@@ -2963,12 +4692,25 @@ pub const AgentRuntime = struct {
                     }
                 }
 
-                const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, true);
+                const mcp_instruction_delta = try self.collectMcpInstructionDeltas(true);
 
                 const skip_preprocessor = self.history.len() > 2 and agent_history.isShortFollowUp(prompt);
                 if (rounds == 0 and self.preprocessor_enabled and !skip_preprocessor) {
                     emitProgress(reporter, "running context preprocessor");
-                    const context_candidates = try context.gather(self.allocator, self.cwd, prompt, &self.snapshot, &self.git_capture_cache, &self.permission_rules);
+                    // bench-r9: the same `includeGitInstructions` gate the
+                    // main turn resolves. The preprocessor issues its OWN
+                    // model request from these candidates, so a gate applied
+                    // only in `prompt_engine.build` would still have shipped
+                    // the git-status snapshot from here.
+                    const context_candidates = try context.gather(
+                        self.allocator,
+                        self.cwd,
+                        prompt,
+                        &self.snapshot,
+                        &self.git_capture_cache,
+                        &self.permission_rules,
+                        prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive),
+                    );
                     defer context.freeBlocks(self.allocator, context_candidates);
                     preprocessor_result = preprocessor.preprocessWithSettings(
                         self.allocator,
@@ -3037,6 +4779,36 @@ pub const AgentRuntime = struct {
                     }
                 }
                 const prompt_mode: types.PromptMode = @fromBackingInt(@intCast(@backingInt(effective_mode)));
+                // The documented auto-compaction trigger: "Auto-compact when
+                // the conversation reaches the auto-compact window." Evaluated
+                // HERE, at the top of a request build, because that is where
+                // the reference compacts -- before the next request goes out,
+                // using what the provider said the last one occupied. A turn
+                // that ends never builds another request, so a run finishing
+                // past the window does no pointless summarizing work, and a
+                // turn that continues compacts before its next round ships
+                // the oversized history again.
+                //
+                // `forceCompactionWithTrigger("auto")` is the path that fires
+                // PreCompact, SessionStart(compact) and PostCompact; the
+                // per-turn `compaction.maybeCompact` inside
+                // `prompt_engine.build` below is a silent history transform
+                // off a local estimate and fires nothing. Both can run in one
+                // round: they answer different questions (reported occupancy
+                // vs. estimated history share) and the second is a no-op once
+                // the first has collapsed the history.
+                //
+                // A PreCompact hook that exits 2 vetoes it from inside
+                // `forceCompactionWithInstructions`, which returns before the
+                // summarizer: "If compaction was triggered proactively before
+                // the context limit, Claude Code skips it and the conversation
+                // continues uncompacted." That is exactly what happens here --
+                // the history is untouched, no PostCompact fires, and the
+                // round proceeds to build its request as it would have.
+                if (self.autoCompactDueFromReportedUsage()) {
+                    try self.forceCompactionWithTrigger("auto");
+                    if (self.last_forced_compaction_applied) wire_restart_pending = true;
+                }
                 const working_context = try self.buildWorkingContext(prompt, .{
                     .round = rounds + 1,
                     .mode = effective_mode,
@@ -3052,6 +4824,20 @@ pub const AgentRuntime = struct {
                     .read_only_stall_block_rounds = read_only_stall_block_rounds,
                     .action_reprompt_attempts = action_reprompt_attempts,
                     .latest_assistant_text = final_text,
+                    // bench-r16: the request this packet is being rendered for
+                    // is the one `wire_conv` holds, so it is also the authority
+                    // on which tool outputs are already on it natively. Read
+                    // before the conversation is grown for this round below,
+                    // which is correct: this round's own results are not on the
+                    // wire yet and their outcome entries do not exist yet
+                    // either.
+                    //
+                    // Growing it later is safe; being EMPTIED later is not, so
+                    // a pending restart has to be subtracted here -- see
+                    // `wireForWorkingContext`. This read is ~180 lines above
+                    // the one place the reset is consumed, which is the only
+                    // reason the flag has to be consulted twice.
+                    .wire = wireForWorkingContext(&wire_conv, wire_restart_pending),
                 });
                 defer self.allocator.free(working_context);
                 // skills-04: refresh the sticky conditional-skill activation set from
@@ -3090,6 +4876,12 @@ pub const AgentRuntime = struct {
                     !self.interactive,
                     &self.permission_rules,
                     self.additional_directories,
+                    // The model this turn goes out on (see `.model =
+                    // self.active_model` on the request below), which is what
+                    // the per-model prompt-caching arms must be judged
+                    // against.
+                    self.active_model,
+                    self.omit_instruction_files,
                 );
                 defer built.envelope.deinit();
 
@@ -3108,6 +4900,9 @@ pub const AgentRuntime = struct {
                 summary_text = next_summary_text;
 
                 built.envelope.envelope.mcp_server_instructions = mcp_instruction_delta.instructions[0..mcp_instruction_delta.count];
+                if (owned_deferred_mcp_names) |names| {
+                    built.envelope.envelope.deferred_mcp_tool_names = names;
+                }
 
                 // Append MCP-server prompts to the skill awareness listing (the
                 // local listing is built inside prompt_engine, which has no MCP
@@ -3120,6 +4915,10 @@ pub const AgentRuntime = struct {
                 // (local/ollama) keep the contract + nudges.
                 const native_mode = provider_caps.nativeToolsReliable(self.active_provider, false);
                 built.envelope.envelope.suppress_response_contract = native_mode;
+                // The same answer decides whether the prose [TOOLS] registry
+                // in the user packet repeats the schemas the request is about
+                // to carry natively. See `types.PromptEnvelope`'s field doc.
+                built.envelope.envelope.native_tools_advertised = native_mode;
 
                 var rendered_prompt = try prompt_engine.renderPromptPacket(self.allocator, &built.envelope.envelope);
                 defer rendered_prompt.deinit(self.allocator);
@@ -3171,6 +4970,22 @@ pub const AgentRuntime = struct {
                 // continue, so the delta also guarantees the array ends on a
                 // user message.
                 //
+                // The delta travels in two pieces, because its two halves differ
+                // in whether last round's copy may be dropped (see
+                // `prompt_engine.RoundDeltaSplit`). [BUDGET] /
+                // [WORKING_CONTEXT] / [PREPROCESSOR_HINTS] go in as a VOLATILE
+                // block, which replaces the previous round's copy rather than
+                // landing beside it: they are this round's state, authoritative
+                // only in their newest copy, and appending them made a turn's
+                // shipped bytes quadratic in rounds -- measured at ~+6.4 KB per
+                // round of superseded text against a few hundred bytes of new
+                // tool output. [CONTEXT] stays on the APPEND path: it carries
+                // file excerpts and tool output the model read, and a block can
+                // fall out of a later round's selection while the model is still
+                // working on it, so replacing it away would delete evidence
+                // rather than a stale directive. `newContextBlocks` keeps the
+                // byte win by appending only the records that actually changed.
+                //
                 // Two things have to be settled before the array is read, and
                 // this is the only place both are in scope. A pending restart
                 // (mid-turn compaction, or a Stop-hook continuation) throws the
@@ -3181,6 +4996,11 @@ pub const AgentRuntime = struct {
                 // its way out gets an explicit result, because the API rejects
                 // an assistant turn whose calls nothing answers and there are
                 // several exits from the round body above the emitter.
+                //
+                // `[WORKING_CONTEXT]` was rendered above with this same flag
+                // subtracted (`wireForWorkingContext`), so the packet about to
+                // become message 0 does not point at a `tool_result` the reset
+                // just discarded.
                 if (wire_restart_pending) {
                     wire_conv.reset();
                     wire_restart_pending = false;
@@ -3188,33 +5008,105 @@ pub const AgentRuntime = struct {
                     _ = try wire_conv.answerPendingToolUses(UNEXECUTED_TOOL_RESULT);
                 }
                 const instructions_now = prompt_engine.instructionsRegion(rendered_prompt.user);
+                const delta = prompt_engine.splitRoundDelta(rendered_prompt.user);
                 if (wire_conv.isEmpty()) {
                     try wire_conv.addText(.user, rendered_prompt.user);
                 } else {
-                    const delta = prompt_engine.roundDelta(rendered_prompt.user);
                     // Instructions that only became active this round ride with
                     // the delta: the opening message cannot have carried them.
+                    // These are cumulative -- an entry is announced exactly
+                    // once and has to stay announced -- so they go in as
+                    // ordinary appended text, not as the volatile block.
                     const activated = try prompt_engine.newInstructionEntries(
                         self.allocator,
                         wire_instructions_sent,
                         instructions_now,
                     );
                     defer self.allocator.free(activated);
-                    if (delta.len > 0 or activated.len > 0) {
-                        if (activated.len > 0) try wire_conv.addText(.user, activated);
-                        if (delta.len > 0) try wire_conv.addText(.user, delta);
-                    } else if (wire_conv.lastRole()) |role| {
+                    if (activated.len > 0) try wire_conv.addText(.user, activated);
+                    // Context records the conversation does not already carry,
+                    // appended for the same reason: they are content the model
+                    // may still need several rounds from now.
+                    const new_context = try prompt_engine.newContextBlocks(
+                        self.allocator,
+                        wire_context_sent,
+                        delta.context_region,
+                    );
+                    defer self.allocator.free(new_context);
+                    if (new_context.len > 0) try wire_conv.addText(.user, new_context);
+                    // Mid-turn `.system` directives this conversation does not
+                    // carry yet, split by lifetime. A cumulative one (a hook's
+                    // additionalContext, a model-swap notice) is an
+                    // announcement made once that stays true, so it is
+                    // appended -- dropping the previous round's copy of THAT
+                    // is the loss this drain exists to fix. A per-round one is
+                    // a correction aimed at the response being asked for right
+                    // now, and the condition that produced it is recomputed
+                    // every round, so it rides the volatile block below and
+                    // round N+1 replaces it. See `wire_round_directives`.
+                    const directives = try self.pendingWireDirectives(wire_history_sent);
+                    defer directives.deinit(self.allocator);
+                    if (directives.cumulative.len > 0) try wire_conv.addText(.user, directives.cumulative);
+                    try wire_conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+                    // Installed after the delta so the directives land at the
+                    // very end of the request, nearest the response they
+                    // govern. Both are set unconditionally, including to "":
+                    // that is what removes the previous round's copy, and a
+                    // round that no longer needs the directive is exactly the
+                    // round that must not carry it.
+                    try wire_conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, directives.this_round);
+                    const mode_directive = try self.renderWireDirective(modeInstruction(effective_mode));
+                    defer self.allocator.free(mode_directive);
+                    try wire_conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, mode_directive);
+                    // bench-r20: and the task itself goes last, after the
+                    // directives, so the final text in the request is what the
+                    // user actually asked for. `[USER]` already carries it at
+                    // the end of message 0 -- which is why this is installed
+                    // only on the else branch, where message 0 is several
+                    // thousand bytes of tool traffic back. Volatile, so there
+                    // is still exactly one copy per request.
+                    const active_request = try prompt_engine.renderActiveRequestBlock(self.allocator, prompt);
+                    defer self.allocator.free(active_request);
+                    // `setVolatileTailText`, not `setVolatileText`: being last
+                    // is a property of the block, not of the order the lines
+                    // above happen to run in. Installing it last was not
+                    // enough -- a slot that is empty in the early rounds (the
+                    // per-round directive, the mode instruction) took its
+                    // position in the tail when it FIRST carried text, so a
+                    // stall-guard reprompt or a mid-turn mode switch that
+                    // first fired in round 4 landed after the task, in exactly
+                    // the correction rounds where the task must be last.
+                    try wire_conv.setVolatileTailText(WIRE_ACTIVE_REQUEST_TAG, active_request);
+                    // With no delta and no newly activated instruction there may
+                    // be nothing after the previous round's assistant message,
+                    // and `lastRole` already accounts for a volatile block
+                    // having supplied a trailing user turn.
+                    if (wire_conv.lastRole()) |role| {
                         if (role == .assistant) try wire_conv.addText(.user, "Continue.");
                     }
                 }
                 // Record what the conversation now carries, whichever branch put
                 // it there -- a reset re-sends the whole packet, so the opening
-                // message's region counts as sent too.
+                // message's regions count as sent too.
                 if (!std.mem.eql(u8, wire_instructions_sent, instructions_now)) {
                     const next = try self.allocator.dupe(u8, instructions_now);
                     self.allocator.free(wire_instructions_sent);
                     wire_instructions_sent = next;
                 }
+                if (!std.mem.eql(u8, wire_context_sent, delta.context_region)) {
+                    const next = try self.allocator.dupe(u8, delta.context_region);
+                    self.allocator.free(wire_context_sent);
+                    wire_context_sent = next;
+                }
+                // Both branches above leave the conversation current with the
+                // history as it stands now: the freshly rendered packet lists
+                // `[HISTORY]` in full, and the grow branch has just drained
+                // every `.system` turn the packet alone would have swallowed.
+                // The round-directive marks have served their one drain --
+                // whichever branch ran, the directives they named are now on
+                // the wire (or in the packet's own `[HISTORY]`).
+                wire_history_sent = self.history.len();
+                self.clearRoundDirectiveMarks();
                 const wire_messages = try wire_conv.messages();
 
                 const request = types.ModelRequest{
@@ -3223,10 +5115,28 @@ pub const AgentRuntime = struct {
                     .prompt = rendered_prompt.user,
                     .wire_messages = wire_messages,
                     .max_output_tokens = effective_output_cap,
+                    // bench-r20: named, not inherited. Omitting this field
+                    // shipped `types.ModelRequest`'s 0.2 struct default on
+                    // every agent round -- a value chosen for the one-shot
+                    // internal callers, never for the loop -- and the only
+                    // provider that consulted the per-model registry was the
+                    // OpenAI-shaped one, so a model with a pinned temperature
+                    // got it on some providers and not others. Resolving here
+                    // means every adapter receives the decided value.
+                    .temperature = model_tuning.effectiveTemperature(
+                        self.active_model,
+                        types.default_temperature,
+                    ),
                     .context_window = self.cfg.model_context_window,
                     .cache_hints = effective_cache_hints,
                     .tool_schemas = if (allow_tools) tool_schemas else &.{},
                     .reasoning_effort = self.reasoning_effort,
+                    // "Claude Code applies the cap itself before each
+                    // request": the cap travels with the level rather than
+                    // being folded into it, because a session that chose no
+                    // level still has to send one under a cap while staying
+                    // `auto` everywhere else. See `ModelRequest.effort_cap`.
+                    .effort_cap = self.effort_cap,
                     .history = self.history.view(),
                     .response_schema = self.pending_response_schema,
                     .session_id = self.session_id,
@@ -3280,11 +5190,22 @@ pub const AgentRuntime = struct {
                     // fields BEFORE this error becomes the newest history
                     // turn, so `last_assistant_message` still reflects what
                     // the assistant said before the API error (null on the
-                    // very first turn). Both `@errorName(err)` and
-                    // `description` are static strings (comptime literals in
-                    // `describeProviderError`'s switch), so no allocation is
-                    // needed to keep them alive past this catch block.
-                    stop_failure_error = @errorName(err);
+                    // very first turn). Both the mapped token and
+                    // `description` are static strings (a `@tagName` and a
+                    // comptime literal in `describeProviderError`'s switch),
+                    // so no allocation is needed to keep them alive past this
+                    // catch block.
+                    //
+                    // The `error` field is a DOCUMENTED FIXED LIST, so it is
+                    // the mapped token (`rate_limit`), not `@errorName(err)`
+                    // (`RateLimited`) -- see `hook_event.StopFailureError`.
+                    // The human prose stays in `error_details`, which is
+                    // where a hook that wants to print something reads from.
+                    //
+                    // Both status stashes go in -- see
+                    // `stopFailureStatusEvidence` for why passing only the
+                    // turn-scoped one mislabelled a network outage.
+                    stop_failure_error = hook_event_module.stopFailureErrorFor(err, stopFailureStatusEvidence()).token();
                     stop_failure_details = description;
                     stop_failure_last_assistant = blk: {
                         const turns = self.history.view();
@@ -3485,6 +5406,16 @@ pub const AgentRuntime = struct {
                     try wire_conv.addToolUse(call.id, call.name, call.raw_input);
                 }
 
+                // This round's assistant MESSAGE is now complete and settled:
+                // the response is parsed, the turn was not cancelled, and the
+                // text is the text that gets displayed. One MessageDisplay
+                // per message from here -- see `fireMessageDisplayHook` for
+                // why one batch, and why a text-free tool-call round fires
+                // nothing. Placed before the local synthesis fallbacks below
+                // so the hook sees what the MODEL said, not a command zcode
+                // promoted out of a fenced block afterwards.
+                self.fireMessageDisplayHook(parsed.assistant_text);
+
                 // Synthesis: when the model emits ONLY a first-person
                 // promise plus a fenced shell block (no tool_calls
                 // envelope), promote the block to a Bash tool call so
@@ -3645,7 +5576,7 @@ pub const AgentRuntime = struct {
                                     .{detail},
                                 );
                                 defer self.allocator.free(nudge);
-                                try self.appendHistoryTurn(.system, nudge);
+                                try self.appendRoundDirective(nudge);
                                 continue;
                             }
                             // Budget spent: stop with the typed terminal reason.
@@ -3670,14 +5601,44 @@ pub const AgentRuntime = struct {
                     // stall -- the model is thinking, possibly truncated
                     // mid-thought. When the response is truncated the
                     // truncation_continuations path below catches it.
-                    // When it's not truncated, prefer a clear "model
-                    // reasoned but did not produce a visible answer"
-                    // final over the auto-retry / stuck-repeating
-                    // cascade, which would otherwise spam reprompts and
-                    // eventually overwrite final_text with a misleading
-                    // stall message.
+                    //
+                    // When it is not truncated, this is still a recoverable
+                    // round, and it gets the same bounded retry an empty one
+                    // does -- with a nudge that names the actual mistake
+                    // instead of the generic "your previous response was
+                    // empty", which reads as false to a model that can see
+                    // the paragraphs it wrote. What this arm keeps for itself
+                    // is the EXIT: once the budget is spent it stops with the
+                    // accurate "reasoned but produced no visible answer"
+                    // diagnostic rather than letting the cascade below
+                    // overwrite `final_text` with a misleading stall message.
+                    //
+                    // Not skipping the retry outright, which is what this arm
+                    // used to do. The justification for skipping it was a live
+                    // measurement in which the retry recovered nothing -- but
+                    // that measurement was taken while the nudge was being
+                    // written into a packet no request ever sent (see
+                    // `wire_history_sent`), so the retry had been re-sending a
+                    // byte-identical body. A retry that cannot change its
+                    // request is no evidence about a retry that can.
                     if (response.reasoning_text.len > 0 and !response.truncated) {
+                        if (auto_continuations < max_auto_continuations) {
+                            auto_continuations += 1;
+                            emitProgressFmt(reporter, "model emitted reasoning only; asking for a visible answer ({d}/{d})", .{ auto_continuations, max_auto_continuations });
+                            // Not gated on `allow_tools`, unlike the empty-round
+                            // arms below: a round that needs to move its result
+                            // out of the reasoning channel and into the visible
+                            // one can do that with plain text, so a round with
+                            // no tool surface is still worth re-asking.
+                            try self.appendRoundDirective(REASONING_ONLY_RETRY_NUDGE);
+                            continue;
+                        }
                         const reason_only_msg = "Model produced internal reasoning but no visible answer. Try rephrasing the prompt, switching with /model, or increasing max_output_tokens.";
+                        // No answer was produced, so the text below is a
+                        // diagnostic and the turn is a failure. Precedence
+                        // matches the other terminal arms: an earlier break
+                        // already said something truer.
+                        if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                         try self.appendHistoryTurn(.assistant, reason_only_msg);
                         const next_final_text = try self.allocator.dupe(u8, reason_only_msg);
                         self.allocator.free(final_text);
@@ -3696,9 +5657,13 @@ pub const AgentRuntime = struct {
                             auto_continuations += 1;
                             emitProgressFmt(reporter, "auto-retrying empty response ({d}/{d})", .{ auto_continuations, max_auto_continuations });
                             const cwd_is_empty_native = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
-                            try self.appendHistoryTurn(.system, if (cwd_is_empty_native) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
+                            try self.appendRoundDirective(if (cwd_is_empty_native) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
                             continue;
                         }
+                        // The retry budget is spent and nothing was produced.
+                        // `EMPTY_FINAL_MSG` is advice about a failure, not an
+                        // answer, so the turn must not report success.
+                        if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                         try self.appendHistoryTurn(.assistant, EMPTY_FINAL_MSG);
                         self.allocator.free(final_text);
                         final_text = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
@@ -3720,8 +5685,7 @@ pub const AgentRuntime = struct {
                         // re-searching and steers toward Write / WebFetch.
                         const cwd_is_empty = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
                         if (cwd_is_empty) {
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 "STOP SEARCHING. The current working directory is empty -- there is no code to find. Your last tool calls (GitStatus/Grep/Glob/ListDir) returned nothing because the project has not been created yet. " ++
                                     "Do NOT call repository-search tools again. Choose one of: " ++
                                     "(a) If the user asked you to BUILD an app, call Write to create the first source files now (package manifest, entry point, main module). " ++
@@ -3730,8 +5694,7 @@ pub const AgentRuntime = struct {
                                     "Emit the matching tool_call in your next turn. Returning empty text again is not an option.",
                             );
                         } else {
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 "Your previous response was empty immediately after tool execution. Continue the task now. If the work is complete, provide a concrete completion summary. Otherwise emit the next tool_calls.",
                             );
                         }
@@ -3751,9 +5714,13 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "auto-retrying empty first-round response ({d}/{d})", .{ auto_continuations, max_auto_continuations });
                         const cwd_is_empty_first = prompt_helpers.workspaceIsEffectivelyEmpty(self.shell_cwd);
-                        try self.appendHistoryTurn(.system, if (cwd_is_empty_first) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
+                        try self.appendRoundDirective(if (cwd_is_empty_first) EMPTY_RETRY_NUDGE_EMPTY_CWD else EMPTY_RETRY_NUDGE_GENERIC);
                         continue;
                     }
+                    // Same as the native arm above: a spent retry budget with
+                    // nothing produced is a failure, not a success with advice
+                    // where the answer should be.
+                    if (terminal_reason == .completed) terminal_reason = .empty_model_output;
                     try self.appendHistoryTurn(.assistant, EMPTY_FINAL_MSG);
                     const next_final_text = try self.allocator.dupe(u8, EMPTY_FINAL_MSG);
                     self.allocator.free(final_text);
@@ -3858,39 +5825,69 @@ pub const AgentRuntime = struct {
                 }
 
                 // No-progress stall guard. Build a signature of this round's
-                // output (trimmed assistant text + each tool call's name/args)
-                // and compare it to the previous round's. An identical, non-empty
-                // signature means the model repeated itself with no new
-                // information -- re-running its tool calls would just reproduce
-                // the same result -- so end the turn now. This breaks BEFORE the
-                // tool-execution / nudge branches below, keeping the model's own
-                // text (already saved into final_text above) as the answer.
+                // output -- trimmed assistant text, each tool call's name/args,
+                // and the digest of what the PREVIOUS round's calls returned --
+                // and compare it to the previous round's signature. Identical,
+                // non-empty signatures `NO_PROGRESS_REPEAT_LIMIT` times running
+                // mean the model repeated itself with no new information AND the
+                // tools kept answering the same way, so end the turn.
+                //
+                // This breaks BEFORE the tool-execution / nudge branches below.
+                // `final_text` still holds the model's own last text at that
+                // point, which is NOT an answer to anything -- the turn was
+                // abandoned mid-task -- so it is replaced with a diagnosis
+                // before the break, the same way the schema-attempt cap above
+                // and the output-contract backstop below do it. Leaving the
+                // prose in place put it in the result envelope's `result`,
+                // `error` AND `errors[]` (sdk/output.serializeResult copies
+                // `result_text` into all three on an error subtype), so a
+                // caller that grepped `error` for why the run failed was
+                // handed a fragment of the model's narration instead.
                 {
-                    const round_sig = try buildRoundSignature(self.allocator, parsed.assistant_text, parsed.tool_calls);
+                    const round_sig = try buildRoundSignature(
+                        self.allocator,
+                        parsed.assistant_text,
+                        parsed.tool_calls,
+                        last_round_results_sig,
+                    );
                     // Only treat an identical signature as no-progress when this
-                    // round actually re-issues TOOL CALLS. Re-running the same
-                    // tool with the same args yields the same result -- genuine
-                    // no progress (the DeepHat "hi -> git_status forever" loop).
-                    // A pure-text repeat (no tool calls) is deliberately NOT
-                    // caught here: the bounded nudge branches below turn that
-                    // into a forced tool call, which is a legitimate recovery.
+                    // round actually re-issues TOOL CALLS. A pure-text repeat
+                    // (no tool calls) is deliberately NOT caught here: the
+                    // bounded nudge branches below turn that into a forced tool
+                    // call, which is a legitimate recovery.
                     //
                     // `isSchemaAnswerRound` is excluded for the reason that
                     // predicate documents: a repeated `StructuredOutput` call
                     // is the one repeat that HAS a documented ceiling of its
                     // own, charged just above, and whose ceiling fails the run
                     // where this guard would complete it.
-                    if (parsed.tool_calls.len > 0 and round_sig.len > 0 and
+                    const repeats_previous_round = parsed.tool_calls.len > 0 and round_sig.len > 0 and
                         !isSchemaAnswerRound(self.pending_response_schema, parsed.tool_calls) and
-                        last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig))
-                    {
-                        self.allocator.free(round_sig);
-                        emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
-                        terminal_reason = .completed;
-                        break;
+                        last_round_sig.len > 0 and std.mem.eql(u8, last_round_sig, round_sig);
+                    if (repeats_previous_round) {
+                        identical_round_streak +|= 1;
+                    } else {
+                        identical_round_streak = 0;
                     }
                     self.allocator.free(last_round_sig);
                     last_round_sig = round_sig;
+                    if (identical_round_streak >= NO_PROGRESS_REPEAT_LIMIT) {
+                        emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
+                        // `.no_progress`, NOT `.completed`: the loop is
+                        // abandoning the turn, so a headless caller must not
+                        // be told it succeeded. See that reason's doc comment.
+                        terminal_reason = .no_progress;
+                        const stall_msg = try std.fmt.allocPrint(
+                            self.allocator,
+                            "Stopped: the model repeated the same response and the same tool call arguments for {d} rounds running, and those calls returned the same results each time, so the turn was making no progress and no answer was produced. Retry, simplify the request, or switch to a different model.",
+                            .{identical_round_streak + 1},
+                        );
+                        errdefer self.allocator.free(stall_msg);
+                        try self.appendHistoryTurn(.assistant, stall_msg);
+                        self.allocator.free(final_text);
+                        final_text = stall_msg;
+                        break;
+                    }
                 }
 
                 if (parsed.control.compact) {
@@ -3899,10 +5896,14 @@ pub const AgentRuntime = struct {
                     // distinguish it from a manual `/compact`. compactionCleanup
                     // runs inside forceCompactionWithTrigger (compaction-18).
                     try self.forceCompactionWithTrigger("auto");
-                    // Same reason as the `built.compaction_applied` rebuild
-                    // above: the compacted history only reaches the wire if the
-                    // opening user packet is re-rendered from it.
-                    wire_restart_pending = true;
+                    if (self.last_forced_compaction_applied) {
+                        // Same reason as the `built.compaction_applied` rebuild
+                        // above: the compacted history only reaches the wire if
+                        // the opening user packet is re-rendered from it. A
+                        // vetoed compaction rewrote nothing, so it must NOT
+                        // throw the conversation's cached prefix away.
+                        wire_restart_pending = true;
+                    }
                 }
 
                 if (parsed.tool_calls.len == 0) {
@@ -3952,7 +5953,7 @@ pub const AgentRuntime = struct {
                         if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                             truncation_continuations += 1;
                             emitProgress(reporter, "response truncated, continuing");
-                            try self.appendHistoryTurn(.system, "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
+                            try self.appendRoundDirective("Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart or re-introduce the topic.");
                             continue;
                         }
                         // Question-stall recovery: model announced clarifying
@@ -3996,7 +5997,7 @@ pub const AgentRuntime = struct {
                                 "STOP RESTATING THE SAME ANNOUNCEMENT. You have now produced multiple turns of variations on 'I need to clarify' / 'I need details before I can build' without ever asking a concrete question. Your next response MUST be a tool_call. " ++
                                     "Choose one: call AskUserQuestion with concrete options for the user to pick from, OR call Write to create the first source file with reasonable defaults. " ++
                                     "If you produce any more prose without a tool_call, the turn will end and the user will have nothing actionable to respond to.";
-                            try self.appendHistoryTurn(.system, nudge);
+                            try self.appendRoundDirective(nudge);
                             continue;
                         }
                         // PRD #533 dropped ALL native-mode nudges on the assumption
@@ -4026,8 +6027,7 @@ pub const AgentRuntime = struct {
                             // is an acceptable answer. Never synthesize the
                             // call: inventing a dispatch for a tool nobody
                             // offered is worse than refusing.
-                            try self.appendHistoryTurn(
-                                .system,
+                            try self.appendRoundDirective(
                                 if (textual_tool_call.contains(parsed.assistant_text))
                                     "Your last response contained tool-call markup written as ordinary message text, so it was NOT executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit the call properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly and either use a listed tool that achieves the same thing or give your final answer. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
                                 else
@@ -4041,8 +6041,7 @@ pub const AgentRuntime = struct {
                     if (parsed.control.continue_requested and auto_continuations < max_auto_continuations and allow_tools) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "continuing as requested ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Continue with tool_calls to execute the work you described. Do not repeat the plan -- start executing immediately.",
                         );
                         continue;
@@ -4057,8 +6056,7 @@ pub const AgentRuntime = struct {
                     if (response.truncated and truncation_continuations < truncation_recovery_cap) {
                         truncation_continuations += 1;
                         emitProgress(reporter, "response truncated, continuing");
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Your previous response was cut off before completion. Continue from exactly where you left off -- do NOT restart, do NOT apologize, do NOT re-introduce the topic. Resume on the next character that should follow your last output. If the cut-off was in the middle of work that requires tool_calls, emit the next tool_call now; if it was in the middle of an explanation, continue the sentence naturally.",
                         );
                         continue;
@@ -4072,8 +6070,7 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         action_tools_only_next_round = effective_mode == .execution;
                         emitProgressFmt(reporter, "auto-continuing ({d}/{d}) - task may be incomplete", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The task may not be complete yet. If more work is required, continue with concrete tool_calls immediately. If you just announced an edit/write/update/test/commit, call the matching tool now. If the work is truly finished, provide a concrete completion summary of what changed and what was verified.",
                         );
                         continue;
@@ -4082,18 +6079,83 @@ pub const AgentRuntime = struct {
                     if (previous_round_had_tools and previous_round_had_timed_progress and auto_continuations < max_auto_continuations and allow_tools and agent_tools.shouldAutoContinueAfterTimedProgressRound(parsed.assistant_text, parsed.control)) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "auto-continuing after timed progress ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Your previous tool call timed out while a long-running download, setup, or model startup was still making progress. Do not ask the user whether to continue. Continue autonomously: first inspect current status with read-only tool_calls such as list/show/status/ps, and only retry with a longer timeout if status checks show the work is still in progress or incomplete. Ask the user only if a required fact or choice remains missing after those checks.",
                         );
+                        continue;
+                    }
+
+                    // A background command this run started that is STILL
+                    // RUNNING as the model reaches for a final answer. This is
+                    // a live reading of the registry, not a fact about the
+                    // previous round, and that is the whole fix: bench-r19
+                    // background-process launched the build in round 1, ran one
+                    // unrelated command in round 2, and answered in round 3, so
+                    // `previous_round_started_background_task` was already
+                    // false by the time it mattered and the net below never
+                    // fired. The model then reported a build it had no way to
+                    // have seen finish, and the scored artifact's existence was
+                    // a race with process exit.
+                    //
+                    // Documented behaviour, headless "Background tasks at
+                    // exit": "for a command that the main conversation started
+                    // ... the run waits until the command exits or reaches its
+                    // time limit. Claude then takes one more turn with the
+                    // outcome." That is exactly this: wait, then one more turn.
+                    // Doing it HERE rather than in the exit path is what makes
+                    // the extra turn possible at all -- after the result is
+                    // printed there is no loop left to take it.
+                    //
+                    // Main conversation only (`depth == 0`), because the same
+                    // paragraph gives a subagent's commands the opposite
+                    // treatment, and non-interactive only, because an
+                    // interactive session does get told: the REPL ingests the
+                    // task notification log and shows each exit as it happens.
+                    if (agent_tools.shouldHoldFinalAnswerForBackgroundCommand(.{
+                        .interactive = self.interactive,
+                        .depth = self.depth,
+                        .adopted_pending = detached_commands.pending().adopted,
+                        .attempts = background_wait_continuations,
+                        .allow_tools = allow_tools,
+                    }, parsed.assistant_text, parsed.control)) {
+                        background_wait_continuations += 1;
+                        emitProgressFmt(reporter, "waiting for {d} background command(s) to exit before the final answer ({d}/{d})", .{
+                            detached_commands.pending().adopted,
+                            background_wait_continuations,
+                            agent_tools.max_background_holds,
+                        });
+                        // `holdTimeoutNs`, NOT `waitTimeoutNs`. The second is
+                        // the documented background-command time limit -- how
+                        // long a command may RUN -- and spending it here, with
+                        // nothing printed yet and the conversation stalled,
+                        // turned the canonical use of the flag into a hang:
+                        // `-p "start the dev server and tell me the port"`
+                        // backgrounds a command that is meant never to exit, so
+                        // the hold ran to its bound every time, twice over.
+                        const all_done = detached_commands.awaitAdopted(detached_commands.holdTimeoutNs());
+                        if (all_done) {
+                            try self.appendRoundDirective(
+                                "Every command you started in the background has now EXITED. You have not seen its result yet, so do not describe it from what you expected: read the file the start result reported as `[background_output=<path>]`, and any file the command itself was supposed to write, and report what is actually there. If it failed, say so.",
+                            );
+                        } else {
+                            try self.appendRoundDirective(
+                                // Not "as long as it waits for it": the run
+                                // still stays open for an adopted command after
+                                // the result is printed, up to the documented
+                                // command time limit. What has run out here is
+                                // the hold on this TURN, and saying otherwise
+                                // would invite the model to declare the command
+                                // abandoned.
+                                "A command you started in the background is STILL running, and this turn will not be held open for it any longer. Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, then report the concrete state: what has completed, what is still running, and what the user should do about it.",
+                            );
+                        }
                         continue;
                     }
 
                     if (previous_round_started_background_task and auto_continuations < max_auto_continuations and allow_tools and agent_tools.shouldAutoContinueAfterBackgroundTaskRound(parsed.assistant_text, parsed.control)) {
                         auto_continuations += 1;
                         emitProgressFmt(reporter, "polling background task progress ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "A background task was started in the previous round. Do not stop after launching it. Continue autonomously: call TaskGet or TaskOutput now to inspect the task state before claiming completion. If the task is still running, keep polling until it completes or report the concrete blocker.",
                         );
                         continue;
@@ -4103,8 +6165,7 @@ pub const AgentRuntime = struct {
                         auto_continuations += 1;
                         action_tools_only_next_round = effective_mode == .execution;
                         emitProgressFmt(reporter, "enforcing pending action contract ({d}/{d})", .{ auto_continuations, max_auto_continuations });
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The user's request still has a pending action contract: you gathered context but no concrete action has succeeded yet. Continue with a concrete action tool now. If no action is correct, return FINAL_NO_ACTION and explain the exact blocker or why no change is needed.",
                         );
                         continue;
@@ -4113,8 +6174,7 @@ pub const AgentRuntime = struct {
                     if (verification_pending and verification_reprompt_attempts < 2 and allow_tools and !agent_tools.looksLikeVerificationBlockedOrExplained(parsed.assistant_text)) {
                         verification_reprompt_attempts += 1;
                         emitProgressFmt(reporter, "requesting verification before completion ({d}/2)", .{verification_reprompt_attempts});
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "Verification is still required before completion. Run an appropriate verification tool now, such as RunTests, GitDiff, git_status, TaskGet, TaskOutput, or a read-only shell status/build/test command. If verification is impossible, return a concrete blocker explaining exactly why it could not be run.",
                         );
                         continue;
@@ -4132,8 +6192,7 @@ pub const AgentRuntime = struct {
                         // into the body is a different mistake from a bare
                         // plan, and "no tool_calls were emitted" reads as
                         // false to a model that can see the call it wrote.
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             if (textual_tool_call.contains(parsed.assistant_text))
                                 "TOOL CALL REQUIRED. Your last response contained tool-call markup written as ordinary message text, so nothing was executed -- a tool call only runs when it is emitted through the tool-call channel, never when it is typed into your reply. Emit it properly now, using only the tools listed for this session. If the tool you were reaching for is not in that list, it does not exist: say so plainly, or return FINAL_NO_ACTION with that reason. If you only meant to SHOW that markup as part of an explanation, repeat your answer with the markup inside a fenced code block."
                             else
@@ -4223,7 +6282,7 @@ pub const AgentRuntime = struct {
                 // The arena holds only this round's result text; it is freed
                 // on the way out of the round, after `wire_conv` has taken its
                 // own copies.
-                const RoundResult = struct { content: []const u8, is_error: bool };
+                const RoundResult = RoundToolResult;
                 var round_result_arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer round_result_arena.deinit();
                 const round_alloc = round_result_arena.allocator();
@@ -4282,7 +6341,10 @@ pub const AgentRuntime = struct {
                             // carried the PREVIOUS dispatched call's tool_name/input,
                             // and the previous call's `updatedInput` verdict was still
                             // sitting in the relay's rewrite slot.
-                            if (self.sdk_relay) |relay| {
+                            // `pendingStampTarget`, not `self.sdk_relay`: a
+                            // child runtime reaches the host relay through
+                            // `approval_delegate`.
+                            if (self.pendingStampTarget()) |relay| {
                                 if (relay.setPending) |setFn| setFn(relay.ctx, ro_call.name, ro_call.args, "");
                             }
                             var decision = try agent_tools.executeToolCall(decide_ctx, ro_call.name, ro_call.args);
@@ -4322,12 +6384,30 @@ pub const AgentRuntime = struct {
                                 .content = try round_alloc.dupe(u8, refusal_history),
                                 .is_error = agent_tools.traceIsError(decision),
                             };
-                            try traces.append(decision);
+                            try self.appendTrace(&traces, decision);
                         }
 
                         if (approved.items.len > 0) {
                             emitProgressFmt(reporter, "running {d} read-only tools in parallel", .{approved.items.len});
-                            var batch = try concurrent.executeParallel(self.allocator, approved.items, self.shell_cwd, self.cfg.sandbox, self.mcp);
+                            // `ToolSearch` is read-only, so it is
+                            // parallel-eligible and this path dispatches it
+                            // too: it needs the same tool-set filter the
+                            // sequential path gives it, or emitting it beside
+                            // any second read-only call would disclose the
+                            // schema of a tool this session does not have.
+                            // Read-only on the workers; this frame owns it.
+                            const batch_visibility = self.toolVisibility(read_only_tools);
+                            var batch = try concurrent.executeParallel(
+                                self.allocator,
+                                approved.items,
+                                self.shell_cwd,
+                                self.cfg.sandbox,
+                                self.mcp,
+                                batch_visibility.dispatchFilter(),
+                                // bench-r15: a `ToolSearch` in this batch has
+                                // to promote its disclosure too.
+                                &self.disclosed_tools,
+                            );
                             defer batch.deinit(self.allocator);
 
                             // Aggregate budget across the batch: the per-tool
@@ -4422,7 +6502,7 @@ pub const AgentRuntime = struct {
                                     .content = try round_alloc.dupe(u8, history_output),
                                     .is_error = agent_tools.traceIsError(batch_trace),
                                 };
-                                try traces.append(batch_trace);
+                                try self.appendTrace(&traces, batch_trace);
                                 if (reporter != null and output.executed) {
                                     agent_tools.emitToolTraceToReporter(reporter.?, output.name, output.args, output.output);
                                 }
@@ -4499,7 +6579,11 @@ pub const AgentRuntime = struct {
                     // `tool_use_id`. Cleared on the way out so a later call
                     // with no wire id cannot inherit this one's.
                     self.active_wire_call_id = call.id;
-                    defer self.active_wire_call_id = "";
+                    self.active_round_tool_calls = parsed.tool_calls.len;
+                    defer {
+                        self.active_wire_call_id = "";
+                        self.active_round_tool_calls = 0;
+                    }
                     // permissions#agent-subagents: the four handlers below are
                     // dispatched here rather than through
                     // `executeToolCallDispatch`, so they never saw the
@@ -4580,7 +6664,7 @@ pub const AgentRuntime = struct {
                         .content = try round_alloc.dupe(u8, history_output),
                         .is_error = agent_tools.traceIsError(trace),
                     };
-                    try traces.append(trace);
+                    try self.appendTrace(&traces, trace);
                     const action_succeeded = trace.executed and agent_tools.toolActionSucceeded(trace.name, trace.args, trace.output);
                     if (is_action_tool and !agent_tools.isVerificationTool(trace.name, call.args)) {
                         if (action_succeeded) {
@@ -4626,6 +6710,21 @@ pub const AgentRuntime = struct {
                     }
                 }
 
+                // Refresh the stall guard's view of what this round's calls
+                // answered with, for the NEXT round's signature to fold in.
+                // Placed here -- after every outcome has landed in
+                // `round_results`, before any of the round-level
+                // `continue`/`break` decisions below -- so the digest is
+                // current on every path that sends the turn back to the model.
+                // A fix-and-re-verify loop moves this digest, which is what
+                // stops a byte-identical re-run of `./verify.sh` from being
+                // judged a stall on the round it finally goes green.
+                {
+                    const results_sig = try buildToolResultSignature(self.allocator, round_results);
+                    self.allocator.free(last_round_results_sig);
+                    last_round_results_sig = results_sig;
+                }
+
                 // hooks-permissions-04: PostToolBatch fires exactly once here,
                 // after every tool call this round (parallel batch + sequential
                 // alike) has resolved and its own PostToolUse/PostToolUseFailure
@@ -4635,6 +6734,28 @@ pub const AgentRuntime = struct {
                 // the reference: an empty batch is not a batch).
                 if (traces.items.len > round_trace_start) {
                     self.firePostToolBatchHook(traces.items[round_trace_start..]);
+                }
+
+                // A `PreToolUse` hook answered `permissionDecision: "defer"`
+                // for one of this round's calls: "The tool doesn't execute.
+                // The turn ends with a result carrying `stop_reason:
+                // "tool_deferred"`". So the turn ends HERE, with no further
+                // model request -- that "no second request" is the contract a
+                // host depends on, since the pending call is the host's to
+                // resume and re-asking the model would have it work around a
+                // call that is still waiting.
+                //
+                // Deliberately AFTER the `tool_result` emitter above rather
+                // than before it: the wire conversation must stay well-formed
+                // (every `tool_use` answered) or a resumed session's first
+                // request is invalid. The deferred call's answer is the
+                // "did not run" notice from `agent_tools`, which nothing ever
+                // sends -- this break is above every path that would.
+                if (firstDeferredTraceIndex(traces.items[round_trace_start..]) != null) {
+                    deferred_requested = true;
+                    terminal_reason = .tool_deferred;
+                    emitProgress(reporter, "tool call deferred to the host (PreToolUse defer)");
+                    break;
                 }
 
                 if (strict_violation_any) {
@@ -4673,8 +6794,7 @@ pub const AgentRuntime = struct {
                             break;
                         }
 
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The previous inspection-only tool call was blocked because this execution task is stuck reading without acting. " ++
                                 "Respond now with a concrete action tool call (Edit, MultiEdit, Write, Bash, RunTests, git_apply, GitCommit) or FINAL_NO_ACTION with the exact blocker. Do not call more inspection-only tools.",
                         );
@@ -4683,16 +6803,14 @@ pub const AgentRuntime = struct {
                     }
 
                     if (round_had_action_tool_attempt and allow_tools and effective_mode == .execution) {
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "The previous concrete action tool call did not execute successfully. Retry with corrected arguments using a concrete action tool, or return FINAL_NO_ACTION with the exact blocker. If the tool error explicitly requires a fresh Read, call Read once for the target file, then retry the action.",
                         );
                         emitProgress(reporter, "action tool did not execute; requesting corrected action");
                         continue;
                     }
 
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "No tool calls executed successfully. Continue with adjusted tool arguments, different files, or a no-tool response if enough context is available.",
                     );
                     emitProgress(reporter, "no tool call succeeded; requesting fallback response");
@@ -4701,8 +6819,7 @@ pub const AgentRuntime = struct {
 
                 if (round_had_failed_action_tool and allow_tools and effective_mode == .execution) {
                     action_contract_pending = true;
-                    try self.appendHistoryTurn(
-                        .system,
+                    try self.appendRoundDirective(
                         "The previous concrete action tool ran but did not succeed. Read the tool output carefully and retry with corrected arguments. If it says the target file must be read first, call Read once for that exact file and then retry Edit/MultiEdit/Write. Do not summarize as complete until a concrete action succeeds or you return FINAL_NO_ACTION with the exact blocker.",
                     );
                     emitProgress(reporter, "action tool failed; requesting corrected action");
@@ -4738,8 +6855,7 @@ pub const AgentRuntime = struct {
                     if (consecutive_read_only_stall_rounds >= read_only_stall_trigger_rounds) {
                         action_tools_only_next_round = true;
                         emitProgress(reporter, "read-only loop detected; next round must act");
-                        try self.appendHistoryTurn(
-                            .system,
+                        try self.appendRoundDirective(
                             "READ-ONLY LOOP DETECTED: This execution task has used only inspection tools for multiple rounds. " ++
                                 "You now have enough context to move forward. In the next response, use a concrete action/verification tool, or return FINAL_NO_ACTION with the exact blocker. Do not keep reading more files.",
                         );
@@ -4776,7 +6892,7 @@ pub const AgentRuntime = struct {
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and !hook_stop_requested and
+                !api_error_break and !hook_stop_requested and !deferred_requested and
                 stop_hook_continuations < max_stop_hook_continuations)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
@@ -4837,7 +6953,7 @@ pub const AgentRuntime = struct {
         // whole reason the cap is not re-derived from the reported round
         // count in the result builders (sdk/headless.mapTerminalReason,
         // `max_turns_is_not_re_derived`).
-        if (!hook_stop_requested and (rounds >= round_budget or
+        if (!hook_stop_requested and !deferred_requested and (rounds >= round_budget or
             (last_response_requested_tools and model_round_trips >= round_budget)))
         {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
@@ -4845,12 +6961,39 @@ pub const AgentRuntime = struct {
             // when an earlier terminal break (USD cap / structured-output cap)
             // did not already claim the turn -- a turn that hit its budget but
             // also exhausted its rounds should report the budget reason.
-            if (terminal_reason == .completed) terminal_reason = .max_turns;
+            //
+            // `.no_progress` is promoted here as well, and that direction is
+            // deliberate: the guard that sets it fires one statement before
+            // this `while` condition would have ended the same turn, so a
+            // `--max-turns N` run whose last response repeats a tool call
+            // reaches here having already been claimed by it. Both are
+            // errors, so neither reading can report a success -- but "ran out
+            // of rounds" is the more specific diagnosis and the one whose
+            // remedy ("increase max_tool_rounds") the message below actually
+            // gives, so the cap outranks the stall. The USD and
+            // structured-output caps still outrank both.
+            if (terminal_reason == .completed or terminal_reason == .no_progress) {
+                terminal_reason = .max_turns;
+            }
             const max_rounds_msg = "Stopped after reaching max tool rounds before the task produced a final answer. Increase max_tool_rounds or simplify the request, then retry.";
             try self.appendHistoryTurn(.assistant, max_rounds_msg);
             const next_final_text = try self.allocator.dupe(u8, max_rounds_msg);
             self.allocator.free(final_text);
             final_text = next_final_text;
+        }
+
+        // A deferred turn has no assistant answer: the model's last response
+        // was the tool call that is now pending with the host. Leaving
+        // `final_text` empty printed nothing at all in `--output-format text`,
+        // so the pending call's own "did not run" notice stands in. The
+        // machine-readable half of the outcome travels separately, on
+        // `stop_reason` and `deferred_tool_use`.
+        if (deferred_requested and std.mem.trim(u8, final_text, " \t\r\n").len == 0) {
+            if (firstDeferredTraceIndex(traces.items)) |idx| {
+                const notice = try self.allocator.dupe(u8, traces.items[idx].output);
+                self.allocator.free(final_text);
+                final_text = notice;
+            }
         }
 
         // ── Output contract: a turn may not end on an unexecuted tool call ──
@@ -5059,6 +7202,11 @@ pub const AgentRuntime = struct {
             .terminal_reason = terminal_reason,
             .api_error_status = api_error_status,
             .final_thinking = self.thinkingForFinalText(final_text),
+            // The last response recorded in this turn is the one that produced
+            // `final_text`, so its own usage is this step's usage. Read here
+            // rather than accumulated, so it stays the per-step figure the
+            // cumulative totals beside it are NOT.
+            .final_usage = self.lastResponseUsage(),
         };
     }
 
@@ -5086,6 +7234,23 @@ pub const AgentRuntime = struct {
         return null;
     }
 
+    /// Record a finished tool trace on the turn's trace list, stamped with the
+    /// usage of the model response that asked for it.
+    ///
+    /// Every trace in a turn goes through here so the stamp cannot be
+    /// forgotten on one of the four dispatch shapes (sequential, parallel
+    /// read-only batch, a gate refusal inside that batch, and the bare-shell
+    /// direct dispatch). The stamp is read HERE rather than passed in because
+    /// here is still inside the round that dispatched the call: the newest
+    /// recorded response is the requesting one, and the next request has not
+    /// been sent yet. Ownership of `trace`'s allocations transfers to the
+    /// list exactly as a direct `append` would.
+    fn appendTrace(self: *AgentRuntime, traces: *std.array_list.Managed(ToolTrace), trace: ToolTrace) !void {
+        var stamped = trace;
+        stamped.request_usage = self.lastResponseUsage();
+        try traces.append(stamped);
+    }
+
     // --- Delegating methods to sub-modules ---
 
     /// Feed one tool outcome into the session denial tracker (permissions-10).
@@ -5111,7 +7276,11 @@ pub const AgentRuntime = struct {
         // call, so it is the one place we stamp them onto the relay before the
         // gate runs; the gate itself (agent_tools.effectiveApproval) is
         // unchanged and still only ever sees `ctx`/`prompt`.
-        if (self.sdk_relay) |relay| {
+        // `pendingStampTarget`, not `self.sdk_relay` directly: a child runtime
+        // reaches the host relay through `approval_delegate`, so stamping only
+        // this runtime's own field would send a subagent's `can_use_tool`
+        // request carrying the previous dispatched call's name/input.
+        if (self.pendingStampTarget()) |relay| {
             if (relay.setPending) |setFn| setFn(relay.ctx, name, args, "");
         }
         // bundled-skills-03/17: refuse a call outside the active skill's
@@ -5127,10 +7296,29 @@ pub const AgentRuntime = struct {
         if (std.ascii.eqlIgnoreCase(name, "Skill")) {
             if (try self.tryExecuteSkillRun(name, args)) |trace| return trace;
         }
+        // `EnterWorktree`/`ExitWorktree` move the session between checkouts,
+        // and the session's working directory has to follow -- but only when
+        // the call really moved it. An `ExitWorktree` that finds no worktree
+        // to exit, or one refused for uncommitted work, still returns a
+        // result, and snapping `shell_cwd` on those would undo an earlier
+        // `cd`. `session_worktree.generation` is what tells the two apart (the
+        // path itself cannot be held across the call: it borrows module
+        // storage that `install` overwrites in place).
+        const moves_session = isWorktreeMoveTool(name);
+        const binding_before = if (moves_session) session_worktree_mod.generation() else 0;
+
         const trace = try agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
         // This is also the one place that sees every file tool the MAIN loop
         // ran, which is what the session's file focus is supposed to record.
         self.recordFileFocusFromToolCall(name, args, trace.executed);
+        // Done here rather than at the agent loop's call site so a second
+        // dispatch route cannot miss the move: the very next
+        // `buildToolExecContext` has to resolve relative paths in the
+        // directory the model was just told the session is working in. See
+        // `syncSessionWorktreeCwd`.
+        if (moves_session and session_worktree_mod.generation() != binding_before) {
+            self.syncSessionWorktreeCwd();
+        }
         return trace;
     }
 
@@ -5230,8 +7418,110 @@ pub const AgentRuntime = struct {
     /// those names (mirrors the precedence documented on `SkillSpec.
     /// disallowed_tools`: ignored once `allowed_tools` is set). No active
     /// restriction (the common case) always returns null.
+    ///
+    /// BOTH layers are consulted -- the user's turn-scoped restriction and the
+    /// model's session-scoped one -- and a tool has to clear both, so neither
+    /// can widen the other. The user's layer goes first so that when both would
+    /// deny, the refusal the model reads names the skill the USER invoked.
     fn blockedBySkillRestriction(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
-        const restriction = self.active_skill_restriction;
+        if (try self.skillRestrictionDenial(self.turn_skill_restriction, name, args)) |trace| return trace;
+        return self.skillRestrictionDenial(self.active_skill_restriction, name, args);
+    }
+
+    /// bench-r14: the same two layers, as borrowed values the tool-set builders
+    /// can read. `blockedBySkillRestriction` is a dispatch gate, so a skill
+    /// whose `allowed-tools` leaves `Bash` out is a session with no shell --
+    /// which is one of the conditions that restores `Glob`/`Grep`
+    /// (`agent_tools.resolveSearchTools`). Writing the pair into caller-owned
+    /// storage keeps the strings borrowed from `self` rather than copied: the
+    /// returned slice is valid only while `self`'s restrictions are untouched.
+    ///
+    /// Order matches `blockedBySkillRestriction`, though the search-tool
+    /// resolver treats the two symmetrically.
+    fn skillToolSurfaces(
+        self: *const AgentRuntime,
+        buf: *[2]agent_tools.SkillToolSurface,
+    ) []const agent_tools.SkillToolSurface {
+        var n: usize = 0;
+        for ([_]*const ActiveSkillRestriction{
+            &self.turn_skill_restriction,
+            &self.active_skill_restriction,
+        }) |restriction| {
+            if (restriction.allowed_tools.len == 0 and restriction.disallowed_tools.len == 0) continue;
+            buf[n] = .{
+                .allowed_tools = restriction.allowed_tools,
+                .disallowed_tools = restriction.disallowed_tools,
+            };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// bench-r14: which of `Glob`/`Grep` the next round carries, from the one
+    /// resolver both the request's tool list and `prompt inspect` ask. Resolved
+    /// per round because every input is per round: the mode decides
+    /// `read_only_tools`, the active agent and the active skill can both change
+    /// mid-session.
+    fn sessionSearchTools(self: *AgentRuntime, read_only_tools: bool) tool_registry.SearchToolSet {
+        var surfaces: [2]agent_tools.SkillToolSurface = undefined;
+        return agent_tools.resolveSearchTools(
+            self.cfg,
+            &self.permission_rules,
+            self.cwd,
+            self.active_agent,
+            read_only_tools,
+            self.skillToolSurfaces(&surfaces),
+        );
+    }
+
+    /// bench-r17: does the next round carry the task-tracking tools at all?
+    /// From the one resolver both the request's tool list and `prompt inspect`
+    /// ask, against `active_model` rather than `cfg.default_model` -- a
+    /// `/model` switch to a gateway deployment id has to move the tool set on
+    /// the next round, and nothing writes a model switch back to `cfg`.
+    fn sessionTaskTools(self: *AgentRuntime) bool {
+        return agent_tools.resolveTaskTrackingTools(self.cfg, self.active_model);
+    }
+
+    /// bench-r18: the `--tools` allowlist, in the form `SessionShape` wants
+    /// it -- the set of names the operator asked for, which the request's
+    /// tool list has to ADD to the advertised half as well as subtract
+    /// everything else from. Null unless the flag narrows the session. See
+    /// `tool_registry.SessionShape.named_tools`.
+    fn sessionNamedTools(self: *AgentRuntime) ?[]const u8 {
+        return agent_tools.resolveNamedTools(self.cfg);
+    }
+
+    /// bench-r15: the same answer, in the form the Bash tool's "use Grep/Glob
+    /// instead" refusal asks it (`bash_security.SearchToolGate`).
+    ///
+    /// Two inputs, because there are two ways a search tool reaches the
+    /// model's `tools` array: the documented restore arms
+    /// (`resolveSearchTools`), and a `ToolSearch` that loaded the schema on
+    /// request (`disclosed_tools`). The refusal must fire exactly when the
+    /// tool it names is really there -- on macOS/Linux with neither, `grep`
+    /// and `find` through Bash are the documented route and must run.
+    ///
+    /// `read_only_tools = false`: a plan/review round removing the shell is
+    /// itself one of the restore arms, and asking with the round's own value
+    /// would make the refusal depend on the mode rather than on what the
+    /// request advertised.
+    fn bashSearchToolGate(self: *AgentRuntime) bash_security.SearchToolGate {
+        const set = self.sessionSearchTools(false);
+        return .{
+            .glob = set.glob or self.disclosed_tools.has("Glob"),
+            .grep = set.grep or self.disclosed_tools.has("Grep"),
+        };
+    }
+
+    /// One layer of the check above: the denial trace `restriction` produces for
+    /// `name`, or null when that layer permits it.
+    fn skillRestrictionDenial(
+        self: *AgentRuntime,
+        restriction: ActiveSkillRestriction,
+        name: []const u8,
+        args: []const u8,
+    ) !?ToolTrace {
         if (restriction.allowed_tools.len == 0 and restriction.disallowed_tools.len == 0) return null;
         if (!skills_types.isToolBlockedBySkillRestriction(restriction.allowed_tools, restriction.disallowed_tools, name)) return null;
 
@@ -5254,15 +7544,67 @@ pub const AgentRuntime = struct {
         };
     }
 
+    /// Set the session's reasoning-effort level, lowered to the
+    /// `maxEffortLevel` cap when one is in force. Every write to
+    /// `reasoning_effort` after startup goes through here: "any higher level
+    /// runs at the cap instead, including one from `/effort`, the `/model`
+    /// picker, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a skill's or
+    /// subagent's `effort` frontmatter, or the model's own default", so a cap
+    /// that only bound the startup path would be a cap one `/effort max` wide.
+    ///
+    /// Returns the level that actually took effect, so a caller that reports
+    /// the choice back to the user reports what is running.
+    pub fn setReasoningEffort(self: *AgentRuntime, level: types.ReasoningEffort) types.ReasoningEffort {
+        self.reasoning_effort = effort_level_mod.applyCap(level, self.effort_cap);
+        return self.reasoning_effort;
+    }
+
     /// bundled-skills-03/17: replace the active skill tool-surface restriction
     /// with `spec`'s (an empty spec clears it). See `active_skill_restriction`'s
     /// doc comment for the lifetime rule. Best-effort: an allocation failure
     /// leaves the previous restriction in place rather than propagating an
     /// error out of the skill-run path.
-    fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
+    pub fn setActiveSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
         const built = buildActiveSkillRestriction(self.allocator, spec) catch return;
         self.active_skill_restriction.deinit(self.allocator);
         self.active_skill_restriction = built;
+    }
+
+    /// What `setTurnSkillRestriction` hands back and `restoreTurnSkillRestriction`
+    /// consumes: the restriction that occupied the turn slot before, moved out
+    /// by value. Mirrors the `AllowedToolsGrant` mark the same call sites use
+    /// for the other half of the frontmatter pair.
+    pub const TurnSkillRestrictionMark = struct {
+        installed: bool = false,
+        saved: ActiveSkillRestriction = .{},
+    };
+
+    /// Install a USER-invoked turn's skill tool-surface restriction
+    /// (`/name`, `/skill <name> <args>`), scoped to that turn.
+    ///
+    /// The previous occupant is SAVED into the returned mark and put back by
+    /// `restoreTurnSkillRestriction`, rather than the slot being blanked on the
+    /// way out: a turn must not be able to erase a restriction it did not
+    /// install.
+    ///
+    /// Unlike `setActiveSkillRestriction` this returns an error instead of
+    /// quietly leaving the tool pool open -- a restriction that cannot be
+    /// installed has to fail the turn, not widen it.
+    pub fn setTurnSkillRestriction(self: *AgentRuntime, spec: *const skills_types.SkillSpec) !TurnSkillRestrictionMark {
+        const built = try buildActiveSkillRestriction(self.allocator, spec);
+        const saved = self.turn_skill_restriction;
+        self.turn_skill_restriction = built;
+        return .{ .installed = true, .saved = saved };
+    }
+
+    /// Release a turn-scoped restriction, restoring whatever the mark saved.
+    /// A zero mark (nothing was installed) is a no-op, so the call site can
+    /// `defer` it unconditionally.
+    pub fn restoreTurnSkillRestriction(self: *AgentRuntime, mark: *TurnSkillRestrictionMark) void {
+        if (!mark.installed) return;
+        self.turn_skill_restriction.deinit(self.allocator);
+        self.turn_skill_restriction = mark.saved;
+        mark.* = .{};
     }
 
     fn tryExecuteSkillRun(self: *AgentRuntime, name: []const u8, args: []const u8) !?ToolTrace {
@@ -5287,6 +7629,30 @@ pub const AgentRuntime = struct {
             // Local miss: route to an MCP-server prompt if one matches.
             return self.tryMcpSkillRun(name, args, skill_name, skill_args);
         defer spec.deinit(self.allocator);
+
+        // settings.json `skillOverrides`: the documented table makes both
+        // `user-invocable-only` and `off` "Listed to Claude: Hidden", and the
+        // listing is not the enforcement -- a model that names a hidden skill
+        // anyway (from memory, a transcript, or a file that mentions it) has to
+        // be refused here, or the setting is a suggestion. Checked BEFORE the
+        // frontmatter gate below for the same reason `skill_visibility` checks
+        // it first: it is the state an administrator imposed on a SKILL.md they
+        // cannot edit, so it outranks whatever that file says.
+        if (!spec.listing_visibility.listedToModel()) {
+            return ToolTrace{
+                .name = try self.allocator.dupe(u8, name),
+                .args = try self.allocator.dupe(u8, args),
+                .risk = .LOW,
+                .approval_state = .denied,
+                .executed = false,
+                .duration_ms = 0,
+                .output = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Skill {s} cannot be used with the Skill tool due to the skillOverrides setting",
+                    .{spec.name},
+                ),
+            };
+        }
 
         // skills-01: a skill its author marked `disable-model-invocation: true`
         // must NEVER run when the MODEL invokes Skill action=run -- only the
@@ -5328,7 +7694,14 @@ pub const AgentRuntime = struct {
         // `revokeTurnAllowedTools` takes this one back along with its own. What
         // must not happen either way -- and used to -- is the grant reaching the
         // on-disk rule store; `grantTurnAllowedTools` adds ephemeral rules.
-        var skill_grant = self.grantTurnAllowedTools(spec.allowed_tools);
+        //
+        // skills-03: the rules are expanded first, so a rule naming
+        // `${CLAUDE_SKILL_DIR}` becomes the resolved path the rendered body
+        // tells the model to run. Installing the raw string grants nothing the
+        // skill can actually use.
+        const expanded_rules = try skills_mod.expandAllowedToolVars(self.allocator, &spec, self.cwd);
+        defer skills_types.freeStrList(self.allocator, expanded_rules);
+        var skill_grant = self.grantTurnAllowedTools(expanded_rules);
         self.keepTurnAllowedTools(&skill_grant);
 
         var timer = clock.Timer.start() catch null;
@@ -5354,11 +7727,37 @@ pub const AgentRuntime = struct {
             self.setActiveSkillRestriction(&spec);
         }
 
+        // A failed injected `!`cmd`` in the skill body aborts the invocation:
+        // "Claude never sees the skill content for that invocation." On the
+        // MODEL's path that means the tool result carries the failure instead
+        // of the body -- not that the error escapes into the agent loop and
+        // takes the whole turn down with it, which is what a bare `try` here
+        // would do.
+        //
+        // Both arms go through the same slot, because `context: fork` changes
+        // where the body is EXECUTED and nothing about how an abort reads. The
+        // fork arm keeps its generic fallback for every other way a child
+        // runtime can fail.
+        var shell_failure: ?[]u8 = null;
         const output: []u8 = if (fork)
-            self.runForkedSkill(&spec, skill_name, skill_args) catch |err|
-                try std.fmt.allocPrint(self.allocator, "skill fork failed: {s}", .{@errorName(err)})
+            self.runForkedSkill(&spec, skill_name, skill_args, &shell_failure) catch |err| switch (err) {
+                error.InjectedCommandFailed => shell_failure orelse
+                    try shell_refs_mod.abortFallbackMessage(self.allocator, "skill", skill_name),
+                else => try std.fmt.allocPrint(self.allocator, "skill fork failed: {s}", .{@errorName(err)}),
+            }
         else
-            try skills_mod.renderRun(self.allocator, self.cwd, skill_name, skill_args, self.session_id);
+            skills_mod.renderRunFailable(
+                self.allocator,
+                self.cwd,
+                skill_name,
+                skill_args,
+                self.session_id,
+                &shell_failure,
+            ) catch |err| switch (err) {
+                error.InjectedCommandFailed => shell_failure orelse
+                    try shell_refs_mod.abortFallbackMessage(self.allocator, "skill", skill_name),
+                else => return err,
+            };
 
         const dur: i64 = if (timer) |*t| @intCast(@divFloor(t.read(), std.time.ns_per_ms)) else 0;
         return ToolTrace{
@@ -5413,6 +7812,111 @@ pub const AgentRuntime = struct {
     /// an approver, never add one.
     fn noApprovalSurface(self: *const AgentRuntime) bool {
         return self.cfg.noApprovalSurface();
+    }
+
+    /// The approver a SYNCHRONOUS child runtime zcode spawns for itself -- a
+    /// Task subagent, a forked skill -- may route an `ask` to, or null when
+    /// this session cannot prompt at all.
+    ///
+    /// Every such child is constructed `interactive = false` with no approver
+    /// of its own, and that flag answers "is this a terminal session with a
+    /// user at it?" (the auto-memory/dream recursion guards, the prompt
+    /// assembly, the REPL side effects) -- not "can an `ask` be answered".
+    /// Under the built-in `default` mode the conflation cost a flagless
+    /// install every MEDIUM-tier call its subagents make: `Write`, `Edit` and
+    /// a non-read-only `Bash` all came back "permission mode requires
+    /// interactive approval", with no prompt and nothing to answer, while
+    /// `auto_approve_high` kept rescuing the HIGH tier so the child could
+    /// still `Delete`.
+    ///
+    /// Delegating is sound precisely because these children are synchronous:
+    /// the parent is parked inside the child's turn loop, on the parent's own
+    /// thread, with its handler live and the terminal idle. The human is
+    /// asked for the child's Write exactly as they would be for the parent's.
+    /// Nothing is auto-approved and no posture is widened -- in a `-p` run,
+    /// or with `--permission-prompts none`, this is null and the gate keeps
+    /// refusing.
+    ///
+    /// Precedence mirrors `agent_tools.effectiveApproval` so the delegate can
+    /// never disagree with what the parent itself would have done: no
+    /// approval surface wins over everything, then the SDK host relay, then
+    /// this runtime's own delegate (so a nested spawn passes the chain along),
+    /// then the REPL handler, then the stdin fallback.
+    fn delegableApprover(self: *const AgentRuntime) ?ApprovalHandler {
+        if (self.noApprovalSurface()) return null;
+        if (self.sdk_relay) |r| return r;
+        if (self.approval_delegate) |d| return d;
+        if (!self.interactive) return null;
+        if (self.approval_handler) |h| return h;
+        return .{
+            .ctx = @ptrCast(&stdin_approver_token),
+            .prompt = agent_tools.stdinApprovalPromptWithCtx,
+        };
+    }
+
+    /// The permission posture for an UNATTENDED MAINTENANCE fork -- the dream
+    /// consolidator, the auto-memory extraction fork, the session-notes
+    /// summarizer -- or null to leave the inherited posture alone.
+    ///
+    /// These three are not `delegableApprover` cases. They are not a tool
+    /// call the model made and the user can reason about: they fire off a
+    /// turn BOUNDARY, on a cadence the user configured once (auto memory is
+    /// on by default, the dream at most daily), so turning their one write
+    /// into a prompt would interrupt a finished turn with a question about
+    /// zcode's own bookkeeping. The reference does not ask either: the gate
+    /// these forks already carry (`auto_mem_dir` / `session_mem_file`, ports
+    /// of the fork's own `canUseTool`) is an allow/deny decision, and it is
+    /// their real fence -- every tool outside a fixed allowlist on a fixed
+    /// path is denied there, before approval is ever consulted.
+    ///
+    /// `acceptEdits` is the narrowest posture that lets them do their one
+    /// job: "Automatically accepts file edit permissions for the session"
+    /// (code.claude.com/docs/en/permission-modes). Edit/Write are approved;
+    /// a `Delete`, a `Move`, a non-read-only `Bash`, a `WebFetch` all stay on
+    /// the ordinary ask-on-tier footing, where a fork with no approver is
+    /// still refused. It is strictly tighter than the `tiered-auto` these
+    /// forks ran under before the built-in default moved, which approved the
+    /// whole MEDIUM tier outright. Nothing bypass-immune is touched: the
+    /// path-safety floor, deny rules and the BLOCKED tier all still apply.
+    ///
+    /// Only the BASELINE prompting posture is lifted -- `default` (what a
+    /// flagless install gets, and the mode the built-in default moved to) and
+    /// `auto` (zcode's documented approximation of it). Every other mode is
+    /// one the user named, so it keeps governing the fork: `plan` keeps
+    /// blocking the write, `strict`/`manual` keep asking and therefore keep
+    /// refusing, and `tiered-auto`/`acceptEdits`/`bypassPermissions` already
+    /// approve it -- applying this there could only NARROW them.
+    /// The approver whose `setPending` has to be stamped with the real
+    /// tool_name/input before a dispatch: this session's own host relay, or --
+    /// in a child runtime -- the parent's approver it delegates to, which in a
+    /// host-driven session IS that relay.
+    ///
+    /// The second half exists because `approval_delegate` made the relay
+    /// reachable from a child for the first time (before, a child's ask-tier
+    /// call was simply denied and no `can_use_tool` request was raised at
+    /// all). Stamping only `self.sdk_relay` would therefore send the child's
+    /// request carrying the PREVIOUS dispatched call's tool_name/input, and
+    /// leave that call's `updatedInput` verdict sitting in the rewrite slot.
+    /// `setPending` is null on every non-relay handler (REPL, stdin), so this
+    /// is a no-op for them.
+    fn pendingStampTarget(self: *const AgentRuntime) ?ApprovalHandler {
+        return self.sdk_relay orelse self.approval_delegate;
+    }
+
+    fn maintenanceForkMode(self: *const AgentRuntime) ?permission_decision_mod.Mode {
+        const named = if (self.permission_mode_override) |m|
+            permission_decision_mod.modeToString(m)
+        else
+            self.cfg.approval_mode;
+        // `isDecidableModeName` first, because `modeFromString`'s catch-all
+        // maps ANY unrecognized string -- "strict", "manual", "tiered-auto",
+        // a typo -- to `.default`. Without this the legacy engines would all
+        // read as the baseline and get lifted.
+        if (!permission_decision_mod.isDecidableModeName(named)) return null;
+        return switch (permission_decision_mod.modeFromString(named)) {
+            .default, .auto => .acceptEdits,
+            else => null,
+        };
     }
 
     /// Prompt the user to approve running a model-invoked skill, persisting a
@@ -5476,9 +7980,22 @@ pub const AgentRuntime = struct {
     /// Run a context: fork skill as an isolated synchronous child runtime,
     /// honoring the skill's agent / effort / model overrides. Returns the
     /// child's final text (owned). Mirrors the maybeRunDream child pattern.
-    fn runForkedSkill(self: *AgentRuntime, spec: *const skills_types.SkillSpec, skill_name: []const u8, skill_args: []const u8) anyerror![]u8 {
+    /// `shell_failure` carries the abort reason out when an injected
+    /// `` !`cmd` `` in the skill body fails: a `context: fork` skill is still
+    /// the SAME skill, so its abort has to read the same way as the inline
+    /// one's. Without the slot the fork returned `error.InjectedCommandFailed`
+    /// into the caller's generic fork-failure arm and the model saw `skill fork
+    /// failed: InjectedCommandFailed` -- one skill behaving two different ways
+    /// depending on a frontmatter key that has nothing to do with the failure.
+    fn runForkedSkill(
+        self: *AgentRuntime,
+        spec: *const skills_types.SkillSpec,
+        skill_name: []const u8,
+        skill_args: []const u8,
+        shell_failure: ?*?[]u8,
+    ) anyerror![]u8 {
         const skills_mod = @import("core/skills.zig");
-        const expanded = try skills_mod.renderRun(self.allocator, self.cwd, skill_name, skill_args, self.session_id);
+        const expanded = try skills_mod.renderRunFailable(self.allocator, self.cwd, skill_name, skill_args, self.session_id, shell_failure);
         defer self.allocator.free(expanded);
 
         // skills-11: a forked skill's frontmatter hooks are bounded to the
@@ -5490,7 +8007,20 @@ pub const AgentRuntime = struct {
 
         var child = try AgentRuntime.init(self.allocator, self.cwd, self.cfg, self.policy, self.audit, self.store, self.mcp, self.browser, false, true, self.strict, self.yolo_mode);
         child.depth = self.depth + 1;
+        child.session_interactive = self.session_interactive;
+        // "It doesn't apply to forks, forked skills, or teammates": a forked
+        // skill is the second of those, and this path builds its child by
+        // hand rather than through `applySubagentScope`, so the exemption is
+        // marked here. See `AgentRuntime.fork_scope`.
+        child.fork_scope = true;
         child.max_tool_rounds_override = 15;
+        // bench-r14: the fork is `interactive = false` and has no approver of
+        // its own, so without the parent's every MEDIUM-tier call it makes --
+        // `Write`, `Edit`, a non-read-only `Bash` -- came back "permission
+        // mode requires interactive approval" under the built-in `default`.
+        // This runs synchronously inside the parent's turn, so the parent's
+        // approver is live. See `delegableApprover`.
+        child.approval_delegate = self.delegableApprover();
         defer child.deinit();
         // bundled-skills-03/17: the forked skill's tool-surface restriction is
         // naturally scoped to the child runtime's lifetime (it is torn down
@@ -5506,7 +8036,7 @@ pub const AgentRuntime = struct {
         // silently dropping it. Applies to the forked child runtime.
         if (spec.effort.len > 0) {
             if (types.ReasoningEffort.fromString(spec.effort)) |eff|
-                child.reasoning_effort = eff
+                _ = child.setReasoningEffort(eff)
             else
                 warnInvalidSkillEffort(spec.name, spec.effort);
         }
@@ -5529,45 +8059,19 @@ pub const AgentRuntime = struct {
     /// untouched rather than failing the skill run. Mirrors the reference's
     /// `registerSkillHooks` (loadSkillsDir.ts:343) wiring the parsed
     /// frontmatter hooks through the session-hook registry.
+    ///
+    /// The implementation now lives in `core/skill_hooks.zig`, so the
+    /// user-typed `/name` path (`core/slash_expansion.zig`, which the REPL and
+    /// headless `-p` share) registers the same hooks this tool path does. As a
+    /// private method here it could not: only the half of "when you or Claude
+    /// invoke the skill" that CLAUDE drives registered anything at all.
     fn registerSkillHooks(self: *AgentRuntime, spec: *const skills_types.SkillSpec) usize {
-        const session_hooks = @import("core/session_hooks.zig");
-        const hook_config = @import("core/hook_config.zig");
-
-        const mark = session_hooks.instance.markCount();
-        const settings = (skills_types.hooksSettingsJson(self.allocator, spec) catch return mark) orelse return mark;
-        defer self.allocator.free(settings);
-
-        var parsed = hook_config.parse(self.allocator, settings) catch return mark;
-        defer parsed.deinit();
-        if (parsed.defs.len == 0) return mark;
-
-        // Skills register their frontmatter hooks verbatim (only agents remap
-        // Stop -> SubagentStop). The registry deep-copies each def's strings, so
-        // `parsed` can be freed immediately after.
-        const defs = self.trustedFrontmatterDefs(parsed.defs, spec.scope == .workspace, spec.source_path, "skill", spec.name) orelse return mark;
-        defer if (defs.ptr != parsed.defs.ptr) self.allocator.free(defs);
-        if (defs.len == 0) return mark;
-        session_hooks.registerFrontmatter(self.allocator, .skill, defs) catch return mark;
-        return mark;
+        return skill_hooks_mod.registerSkillHooks(self.allocator, self.cwd, spec);
     }
 
-    /// Drop the EXECUTING frontmatter hooks (`command` / `script`) of a
-    /// workspace-scope definition that has not passed the content-fingerprint
-    /// trust gate, and return the rest.
-    ///
-    /// A project `settings.json` hook must pass `security.isHookTrusted`
-    /// (hooks.zig), and so must a legacy workspace `.sh` hook -- but a
-    /// workspace `SKILL.md` or agent definition reached the same executor with
-    /// no check at all, so a vendored skill file was a shell command that ran
-    /// the first time the skill was invoked. Fingerprint trust is keyed on file
-    /// content, so editing the file revokes it until `zcode trust hook-allow`.
-    ///
-    /// Non-executing types (`prompt`, `agent`, `http`, `mcp_tool`) keep
-    /// registering: they have their own gates (model call, egress allowlist,
-    /// configured MCP server) and blocking them would break skills that only
-    /// ever ask a question. Returns the input slice unchanged in the common
-    /// (trusted, or non-workspace) case; otherwise an owned filtered slice the
-    /// caller frees; null on allocation failure.
+    /// Delegates to `core/skill_hooks.trustedFrontmatterDefs`, which is shared
+    /// with the user-typed `/name` registration path. See that function for the
+    /// workspace fingerprint-trust rule it enforces.
     fn trustedFrontmatterDefs(
         self: *AgentRuntime,
         defs: []const hook_config_mod.HookDef,
@@ -5576,26 +8080,7 @@ pub const AgentRuntime = struct {
         kind: []const u8,
         name: []const u8,
     ) ?[]const hook_config_mod.HookDef {
-        if (!workspace_scope) return defs;
-        const security_mod = @import("core/security.zig");
-        if (security_mod.isHookTrusted(self.allocator, self.cwd, source_path, "workspace") catch false) return defs;
-
-        var kept = std.array_list.Managed(hook_config_mod.HookDef).init(self.allocator);
-        errdefer kept.deinit();
-        var dropped: usize = 0;
-        for (defs) |def| {
-            switch (def.hook_type) {
-                .command, .script => dropped += 1,
-                else => kept.append(def) catch return null,
-            }
-        }
-        if (dropped > 0) {
-            std_io.stderrWriter().print(
-                "zcode: security: ignoring {d} command hook(s) from the untrusted workspace {s} '{s}' ({s}); run `zcode trust hook-allow {s}` to trust this version.\n",
-                .{ dropped, kind, name, source_path, source_path },
-            ) catch {};
-        }
-        return kept.toOwnedSlice() catch null;
+        return skill_hooks_mod.trustedFrontmatterDefs(self.allocator, self.cwd, defs, workspace_scope, source_path, kind, name);
     }
 
     /// skills-10: apply an inline skill's model:/effort: frontmatter to the
@@ -5607,7 +8092,7 @@ pub const AgentRuntime = struct {
     fn applyInlineSkillOverrides(self: *AgentRuntime, spec: *const skills_types.SkillSpec) void {
         if (spec.effort.len > 0) {
             if (types.ReasoningEffort.fromString(spec.effort)) |eff|
-                self.reasoning_effort = eff
+                _ = self.setReasoningEffort(eff)
             else
                 warnInvalidSkillEffort(spec.name, spec.effort);
         }
@@ -5624,30 +8109,87 @@ pub const AgentRuntime = struct {
     /// Best-effort: any MCP error degrades to "no MCP skills" rather than
     /// failing the prompt build. Allocates the merged listing in the envelope's
     /// arena so it is freed with the envelope.
+    ///
+    /// bench-r18: this runs on EVERY prompt build, the first turn's included,
+    /// and `listPrompts` on a server with no session opens one -- spawning the
+    /// process and paying the whole `initialize` handshake. So a single slow
+    /// server held every run here for as long as it took to come up, no matter
+    /// what the operator had set the first-turn MCP wait to: measured on a
+    /// 12-second server, 23 seconds inside this one call (three framing
+    /// attempts), one line after `connectUpfrontServers` had been told to skip
+    /// the wait entirely.
+    ///
+    /// bench-r18 FIX-UP: that skip is scoped to the moment it was needed,
+    /// which is NOT every session. The first version skipped every
+    /// unconnected server unconditionally, and `Client.loadsToolsUpfront`
+    /// only ever says yes for `alwaysLoad: true` or a `--mcp-config` server
+    /// in a run that waits upfront -- and `main` calls
+    /// `setConnectUpfront(!mcp_interactive)`, so in the REPL nothing else
+    /// qualifies. A server merely configured in `.mcp.json` therefore never
+    /// got a session from `connectUpfrontServers` and its prompts never
+    /// reached this listing; for a prompts-only server (no tools capability,
+    /// so no tool call ever connects it either) they became invisible for the
+    /// whole session. `Client.firstTurnWaitSpent` is the narrow predicate:
+    /// non-interactive AND an explicit first-turn wait already spent, which
+    /// is exactly the `pending` case the quote below describes -- "A server
+    /// that's still connecting when the first turn starts shows a `pending`
+    /// status in the init message. It keeps connecting in the background, and
+    /// Claude can use the server's tools once it connects" (agent-sdk/mcp,
+    /// Connection timing). Every other run keeps the pre-r18 on-demand
+    /// `listPrompts`, which is also the only thing that can surface a lazily
+    /// configured server's prompts at all.
+    ///
+    /// The two other `listPrompts` callers below are left connecting on
+    /// demand unconditionally, because each is an explicit invocation of a
+    /// named server's named prompt (`/mcp__<server>__<prompt>`, a skill run
+    /// that falls through to one) rather than a listing built whether anyone
+    /// asked or not.
     fn augmentSkillsListingWithMcp(self: *AgentRuntime, owned: *types.PromptEnvelopeOwned) void {
-        const skill_listing = @import("core/skill_listing.zig");
         const a = owned.arena.allocator();
-
-        const servers = self.mcp.list() catch return;
-        defer mcp_client.freeServers(self.allocator, servers);
-        if (servers.len == 0) return;
-
-        var specs = std.array_list.Managed(skills_types.SkillSpec).init(a);
-        for (servers) |srv| {
-            const prompts = self.mcp.listPrompts(srv.name) catch continue;
-            defer mcp_client.freePromptInfos(self.allocator, prompts);
-            for (prompts) |p| {
-                const spec = skills_types.mcpPromptToSkill(a, srv.name, p.name, p.description) catch continue;
-                specs.append(spec) catch {};
-            }
-        }
-        if (specs.items.len == 0) return;
-        const mcp_listing = skill_listing.render(a, specs.items, 1000) catch return;
-        if (mcp_listing.len == 0) return;
+        const mcp_listing = renderMcpPromptListing(a, self.allocator, self.mcp) orelse return;
         owned.envelope.skills_listing = if (owned.envelope.skills_listing.len > 0)
             (std.fmt.allocPrint(a, "{s}\n{s}", .{ owned.envelope.skills_listing, mcp_listing }) catch return)
         else
             mcp_listing;
+    }
+
+    /// The MCP half of the skill awareness listing, rendered into `arena`, or
+    /// null when there is nothing to add. Split out of the method above so a
+    /// test can drive it with a real `Client` instead of a whole runtime --
+    /// the connect policy it applies is the thing bench-r18 got wrong twice.
+    ///
+    /// `owner` is the allocator the client allocates its own results with
+    /// (every `freeServers`/`freePromptInfos` here hands them back to it);
+    /// `arena` holds only what the envelope keeps.
+    fn renderMcpPromptListing(
+        arena: std.mem.Allocator,
+        owner: std.mem.Allocator,
+        mcp: *mcp_client.Client,
+    ) ?[]const u8 {
+        const skill_listing = @import("core/skill_listing.zig");
+
+        const servers = mcp.list() catch return null;
+        defer mcp_client.freeServers(owner, servers);
+        if (servers.len == 0) return null;
+
+        // See the doc comment above: only a spent EXPLICIT first-turn wait in
+        // a non-interactive run makes this listing refuse to connect.
+        const only_connected = mcp.firstTurnWaitSpent();
+
+        var specs = std.array_list.Managed(skills_types.SkillSpec).init(arena);
+        for (servers) |srv| {
+            if (only_connected and !mcp.isConnected(srv.name)) continue;
+            const prompts = mcp.listPrompts(srv.name) catch continue;
+            defer mcp_client.freePromptInfos(owner, prompts);
+            for (prompts) |p| {
+                const spec = skills_types.mcpPromptToSkill(arena, srv.name, p.name, p.description) catch continue;
+                specs.append(spec) catch {};
+            }
+        }
+        if (specs.items.len == 0) return null;
+        const rendered = skill_listing.render(arena, specs.items, 1000) catch return null;
+        if (rendered.len == 0) return null;
+        return rendered;
     }
 
     /// Append a "recently invoked this session" line to the awareness listing.
@@ -5937,11 +8479,48 @@ pub const AgentRuntime = struct {
         err: ?[]u8 = null,
     };
 
+    /// bench-r21: the isolation this spawn runs under, which is the Agent
+    /// call's `isolation=` argument when it supplied one and the agent
+    /// definition's own `isolation:` frontmatter otherwise.
+    ///
+    /// Docs (worktrees, "Isolate subagents with worktrees"): "Ask Claude to
+    /// \"use worktrees for your agents\", or add `isolation: worktree` to the
+    /// frontmatter of a custom subagent" -- two routes to the same state, and
+    /// the frontmatter one is the agent's standing default. So the call's
+    /// argument OUTRANKS the file (the caller asked for something specific
+    /// about this delegation) and the file is consulted only when the call
+    /// said nothing at all.
+    ///
+    /// Returns an owned slice when the value came from the file, so the caller
+    /// frees it; null means "nothing declared anywhere", which `classify`
+    /// reads as inherit. A `cwd` override short-circuits the lookup: the two
+    /// are mutually exclusive, and reading a frontmatter default here would
+    /// turn an explicit `cwd=` call into an `IsolationCwdConflict`.
+    fn specIsolationAlloc(
+        self: *AgentRuntime,
+        config: @import("tools/agent.zig").AgentRunConfig,
+    ) ?[]u8 {
+        if (config.isolation != null or config.cwd_override != null) return null;
+        const agent_name = config.agent orelse return null;
+        var spec = (agents_mod.findByName(self.allocator, self.cwd, agent_name) catch return null) orelse
+            return null;
+        defer spec.deinit(self.allocator);
+        if (std.mem.trim(u8, spec.isolation, " \t\r\n").len == 0) return null;
+        return self.allocator.dupe(u8, spec.isolation) catch null;
+    }
+
     /// Resolve where a spawned agent should run based on its isolation/cwd
     /// config. Inherit -> dup of self.cwd; worktree -> create one and point at
     /// it; cwd override -> validate it exists and use it.
     fn resolveChildCwd(self: *AgentRuntime, config: @import("tools/agent.zig").AgentRunConfig) !ChildCwd {
-        const kind = try agent_isolation.classify(config.isolation, config.cwd_override);
+        const spec_isolation = self.specIsolationAlloc(config);
+        defer if (spec_isolation) |s| self.allocator.free(s);
+        // One classifier for both sources, so a frontmatter value is validated
+        // exactly as the tool argument is: an isolation mode this build cannot
+        // honour (the cloud `remote` mode, a typo) refuses the spawn rather
+        // than silently running the agent in the parent checkout it asked to
+        // be kept out of.
+        const kind = try agent_isolation.classify(config.isolation orelse spec_isolation, config.cwd_override);
         switch (kind) {
             .none => return .{ .cwd = try self.allocator.dupe(u8, self.cwd) },
             .cwd => {
@@ -5960,18 +8539,54 @@ pub const AgentRuntime = struct {
             .worktree => {
                 const suffix = try rng.hexId(self.allocator, 6);
                 defer self.allocator.free(suffix);
-                const wt_path = try agent_isolation.worktreePathAlloc(self.allocator, self.cwd, suffix);
-                {
-                    // Free the path on any error before the worktree is created.
-                    errdefer self.allocator.free(wt_path);
-                    if (try agent_isolation.createWorktree(self.allocator, self.cwd, wt_path)) |create_err| {
-                        // Dup the fallback cwd before freeing wt_path so an OOM
-                        // here does not re-trip the errdefer (double-free).
-                        const fallback = try self.allocator.dupe(u8, self.cwd);
-                        self.allocator.free(wt_path);
-                        return .{ .cwd = fallback, .err = create_err };
-                    }
-                }
+                const wt_name = try std.fmt.allocPrint(self.allocator, "agent-{s}", .{suffix});
+                defer self.allocator.free(wt_name);
+                // The requested directory keeps the layout
+                // `<cwd>/.zcode/worktrees/agent-<suffix>` that
+                // `cli/repl.inManagedWorktree` reads, rather than the launch
+                // route's default `<repo_root>/.zcode-worktrees/<name>`. It is
+                // ignored when a `WorktreeCreate` hook is configured, which is
+                // exactly the contract: the hook replaces git and is itself
+                // what "must return the path to the created worktree
+                // directory".
+                const want_path = try agent_isolation.worktreePathAlloc(self.allocator, self.cwd, suffix);
+                defer self.allocator.free(want_path);
+                // bench-r21: ONE implementation of worktree creation, shared
+                // with `--worktree` and `EnterWorktree`. This arm used to shell
+                // straight to `git worktree add --detach` and then fire
+                // `WorktreeCreate` afterwards as a fire-and-forget observer
+                // whose stdout was discarded -- so a hook configured to
+                // *replace* the git logic ("Configuring a WorktreeCreate hook
+                // replaces that default git behavior") neither placed the
+                // subagent's worktree nor was allowed to fail the spawn, and a
+                // repository the hook exists to work around (no commit yet, or
+                // no repository at all) could not isolate a subagent.
+                const wt = worktree_launch.createWorktreeFor(self.allocator, self.cwd, .{
+                    .name = wt_name,
+                    .path = want_path,
+                    // No branch: this worktree lives for one Agent call and
+                    // the teardown below is `git worktree remove --force`,
+                    // which deletes the directory and NOT a ref. Checking out
+                    // a branch here (the shared helper's default, which is
+                    // right for `--worktree` and `EnterWorktree`, whose
+                    // worktrees outlive the process) left a permanent
+                    // `agent-<hex>` branch in the user's repository behind
+                    // every worktree-isolated spawn -- a few dozen
+                    // delegations and `git branch` is unreadable, with
+                    // nothing, `git worktree prune` included, to clean it up.
+                    .detach = true,
+                    .hook_ctx = self.worktreeCreateHookContext(),
+                }) catch |err| {
+                    return .{
+                        .cwd = try self.allocator.dupe(u8, self.cwd),
+                        .err = try std.fmt.allocPrint(self.allocator, "worktree create failed: {s}", .{@errorName(err)}),
+                    };
+                };
+                // `main_checkout` is the launch route's own bookkeeping for a
+                // session that MOVES into the worktree; a spawned child is
+                // pointed at it instead, so there is nothing here to keep.
+                self.allocator.free(wt.main_checkout);
+                const wt_path = wt.path;
                 // From here the worktree exists on disk; tear it down (and free
                 // its path) if building the notice / cwd dup fails.
                 errdefer {
@@ -5981,7 +8596,6 @@ pub const AgentRuntime = struct {
                 }
                 const notice = try agent_isolation.buildWorktreeNotice(self.allocator, wt_path);
                 errdefer self.allocator.free(notice);
-                self.fireWorktreeCreateHook(wt_path);
                 return .{
                     .cwd = try self.allocator.dupe(u8, wt_path),
                     .worktree_path = wt_path,
@@ -5989,6 +8603,96 @@ pub const AgentRuntime = struct {
                 };
             },
         }
+    }
+
+    /// The subagent type a spawn actually resolves to: the trimmed
+    /// `subagent_type` the Agent call named, or the documented default when it
+    /// named none -- "any other type -- or omitting it -- starts a fresh agent
+    /// (general-purpose by default)".
+    ///
+    /// Any gate that is about WHICH built-in type runs has to ask this rather
+    /// than `config.agent`, because the omitted spelling is not "no type", it
+    /// is a built-in one. Gates about what the CALL asked for (a deny rule,
+    /// the `fork` spawn mode) keep reading `config.agent` and do nothing when
+    /// it is absent.
+    fn effectiveAgentType(config: @import("tools/agent.zig").AgentRunConfig) []const u8 {
+        const named = config.agent orelse return agents_mod.DEFAULT_TYPE_NAME;
+        const trimmed = std.mem.trim(u8, named, " \t\r\n");
+        if (trimmed.len == 0) return agents_mod.DEFAULT_TYPE_NAME;
+        return trimmed;
+    }
+
+    /// bench-r21: the operator lockdowns on the BUILT-IN subagent types --
+    /// `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` ("Disables the built-in
+    /// Explore and Plan subagents") and `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`
+    /// ("Disables all built-in subagent types in non-interactive mode") --
+    /// as a refusal for one requested `subagent_type`, or null when the spawn
+    /// is admissible. Caller owns the result.
+    ///
+    /// Shaped like `zeroToolsSpawnRefusal` below and sitting beside it for the
+    /// same reason: a disabled type must be refused BEFORE a child runtime
+    /// exists, so the nested loop never runs and the refusal comes back as a
+    /// `tool_result` with `is_error: true` on the next request. A switch that
+    /// let the subagent run and then discarded its answer would spend exactly
+    /// the tokens the operator set it to save.
+    ///
+    /// An unknown type returns null, as there: "agent not found" belongs to
+    /// the activation path. The scope the decision reads is the resolved
+    /// spec's, not the name's, so a custom subagent a user wrote and called
+    /// `Explore` -- which shadows the template in the registry -- is not
+    /// disabled by a variable documented as disabling the built-in one.
+    fn builtinAgentSpawnRefusal(self: *AgentRuntime, requested: []const u8) !?[]u8 {
+        // Nothing configured: skip the registry scan resolving the type costs.
+        if (!subagent_scope.anyBuiltinLockdownConfigured()) return null;
+        var spec = (agents_mod.findByName(self.allocator, self.cwd, requested) catch return null) orelse
+            return null;
+        defer spec.deinit(self.allocator);
+        const decision = subagent_scope.builtinSpawnDecisionFromEnv(
+            spec.scope == .builtin,
+            spec.name,
+            self.session_interactive,
+        );
+        if (decision == .admitted) return null;
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "{s}\nThe built-in '{s}' subagent type is disabled: {s} is set for this session.\nDo not retry this spawn. Do the work in this agent instead of delegating it.",
+            .{
+                tool_error_mod.marker,
+                spec.name,
+                subagent_scope.builtinSpawnDecisionEnvName(decision),
+            },
+        );
+    }
+
+    /// bench-r15: the "would be spawned with zero tools" refusal for one
+    /// requested `subagent_type`, or null when the spawn is admissible.
+    /// Caller owns the result.
+    ///
+    /// An unknown type returns null rather than a refusal: "agent not found"
+    /// is a different error and belongs to the activation path, which
+    /// reports it with the name the model asked for. Only a spec that EXISTS
+    /// and declares a `tools:` list nothing resolves can be refused here.
+    fn zeroToolsSpawnRefusal(self: *AgentRuntime, requested: []const u8) !?[]u8 {
+        var spec = (agents_mod.findByName(self.allocator, self.cwd, requested) catch return null) orelse
+            return null;
+        defer spec.deinit(self.allocator);
+        // The same `mcp_tool_bridge_enabled` gate the turn loop puts in
+        // front of `collectToolSet`: with the bridge off there are no
+        // `mcp__*` tools in this session, and an entry naming one has indeed
+        // matched nothing.
+        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+        const body = (try agent_tools.zeroToolsRefusal(
+            self.allocator,
+            &spec,
+            mcp_for_tools,
+            self.browser,
+        )) orelse return null;
+        defer self.allocator.free(body);
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "{s}\n{s}",
+            .{ tool_error_mod.marker, body },
+        );
     }
 
     /// How `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` applies to one spawn.
@@ -6101,11 +8805,55 @@ pub const AgentRuntime = struct {
             }
         }
 
+        // bench-r21: the two operator lockdowns on the BUILT-IN types.
+        //
+        // Deliberately OUTSIDE the `config.agent` block above, and reading the
+        // EFFECTIVE type rather than the requested one: "any other type -- or
+        // omitting it -- starts a fresh agent (general-purpose by default)",
+        // and `general-purpose` is itself one of the built-in types. Gated on
+        // the requested name, `Agent(prompt=...)` with no `subagent_type`
+        // walked straight past `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` and
+        // built a child runtime for the built-in default anyway -- the one
+        // spelling that needs no argument at all, so a hole that left the
+        // switch worth nothing in exactly the runs it is scoped to.
+        //
+        // The deny and `fork` gates above stay on the EXPLICIT name: a deny
+        // rule matches the type the call named, and `fork` is a spawn mode
+        // only a call can ask for. So this sits between them and the
+        // zero-tools gate below -- after the `fork` intercept, since a fork is
+        // a spawn MODE with no spec (and so no scope) of its own, and ahead of
+        // zero-tools because a type the operator switched off is refused for
+        // being switched off, whatever its `tools:` would have resolved to.
+        // See `builtinAgentSpawnRefusal`.
+        if (try self.builtinAgentSpawnRefusal(effectiveAgentType(config))) |msg| return msg;
+
+        if (config.agent) |agent_name| {
+            const requested = std.mem.trim(u8, agent_name, " \t\r\n");
+            // bench-r15: "Every entry in the subagent's `tools` list failed
+            // to match a usable tool, so Claude Code refused to launch the
+            // subagent: with no tools, it couldn't act." It sits here, with
+            // the other two spawn-admission gates (depth, concurrency) and
+            // ahead of the background/foreground branch, because the whole
+            // point of the refusal is that no child is created and no round
+            // is burned on an agent that cannot act -- a subagent launched
+            // with an empty tool set "could return an empty or confusing
+            // result".
+            //
+            // Below the `fork` intercept, since a fork is a spawn MODE with
+            // no spec of its own, and after the deny gate, so a denied type
+            // keeps reporting the deny. Carries `tool_error.marker` for the
+            // same reason the depth refusal does: it reaches the model as a
+            // `tool_result` with `is_error: true` for this exact `tool_use`.
+            // See `agent_tools.admitAgentTools` for what the gate reads and,
+            // just as load-bearing, what it must not.
+            if (try self.zeroToolsSpawnRefusal(requested)) |msg| return msg;
+        }
+
         // Background mode: spawn a thread that runs the child agent
         // and writes the result to the task notification file. The
         // parent returns immediately with a status message.
         if (config.run_in_background) {
-            return spawnBackgroundAgent(self, config, true, &slot_handed_off);
+            return spawnBackgroundAgent(self, config, false, &slot_handed_off);
         }
 
         // swarm-tasks-11: resolve the child's working directory from the
@@ -6131,21 +8879,46 @@ pub const AgentRuntime = struct {
         // leaked the entire child runtime on every failed sub-agent spawn.
         defer child.deinit();
         child.depth = self.depth + 1;
+        child.session_interactive = self.session_interactive;
+        // bench-r14: the subagent is `interactive = false` with no approver of
+        // its own, so under the built-in `default` every MEDIUM-tier call it
+        // made was hard-denied with "permission mode requires interactive
+        // approval" -- no prompt, nothing to answer. This spawn is
+        // synchronous (the parent is parked in the child's turn loop on this
+        // thread), so the parent's approver answers. See `delegableApprover`.
+        child.approval_delegate = self.delegableApprover();
         if (config.max_rounds) |override| {
             child.max_tool_rounds_override = override;
         }
         if (config.agent) |agent_name| {
-            _ = try child.activateAgentByName(agent_name);
+            // `activateSpawnedAgentByName`, not `activateAgentByName`: under
+            // the force the definition's own `model:` is ignored too, by the
+            // same rule and for the same provider-token reason as the Agent
+            // call's field just below.
+            // The activation message is an owned string: freed here because
+            // nothing reports it for a spawned child (the parent's handoff
+            // text is the child's RESULT), and a leak per spawn is visible to
+            // a stream-json consumer the moment ReleaseSafe prints it.
+            const activation_msg = try child.activateSpawnedAgentByName(agent_name);
+            self.allocator.free(activation_msg);
         }
+        // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, ... Claude can't pass
+        // a model when it starts a subagent": the field is ignored outright,
+        // not applied and then outranked. That distinction matters because
+        // `applyModelOverride` also reads a `provider/model` prefix, so an
+        // applied-then-overwritten value would have left the child pointed at
+        // a provider the operator's forced model does not live on.
         if (config.model) |model_ref| {
-            try child.applyModelOverride(model_ref);
+            if (subagent_scope.forcedModelFromEnv() == null) {
+                try child.applyModelOverride(model_ref);
+            }
         }
         // Everything that is scoped to THIS child rather than to the
         // conversation: the subagent system-prompt append and the
         // `CLAUDE_CODE_SUBAGENT_MODEL` fallback. Runs after
         // activateAgentByName / applyModelOverride so both of the sources
         // that outrank the environment default are already in place.
-        applySubagentScope(&child, self.cfg.append_subagent_system_prompt, config.model);
+        applySubagentScope(&child, self.cfg.append_subagent_system_prompt, config.model, false);
         // hooks-permissions-09: the child inherits this turn's `prompt_id` by
         // value (same user prompt, same correlator) and gets its own fresh
         // `agent_id` (the reference `Se` base schema's optional per-agent
@@ -6211,7 +8984,7 @@ pub const AgentRuntime = struct {
         const child_agent_type: []const u8 = if (child.activeAgentType().len > 0)
             child.activeAgentType()
         else
-            "general-purpose";
+            agents_mod.DEFAULT_TYPE_NAME;
         {
             const sub_start = child.fireLifecycleHook(.{
                 .event = .subagent_start,
@@ -6399,11 +9172,19 @@ pub const AgentRuntime = struct {
         self.snapshot.file_focus = new_slice;
     }
 
-    /// skills-04 sticky activation. Recompute the conditional-skill activation
-    /// set from the current `file_focus` and the available skills, merging it
-    /// with the prior set, and replace `snapshot.activated_conditional_skills`.
+    /// skills-04 sticky activation. Recompute the activation set from the
+    /// current `file_focus` and the available skills, merging it with the prior
+    /// set, and replace `snapshot.activated_conditional_skills`.
     /// `computeActivatedConditionalSkills` returns a freshly-owned list bounded
-    /// to skills that still exist, so a deleted skill's stale name is dropped.
+    /// to things that still exist, so a deleted skill's stale name (or a
+    /// removed nested skills root's marker) is dropped.
+    ///
+    /// Two kinds of entry, one lifetime: a `paths`-gated skill's name, and a
+    /// marker for a nested `.claude/skills` root a touched file has brought
+    /// into play. This runs BEFORE `prompt_engine.build` each round, so a root
+    /// whose file was touched this very round is already recorded when the
+    /// model listing is rendered -- and stays recorded once `file_focus`
+    /// (20 entries) has rotated past the file that earned it.
     fn updateActivatedConditionalSkills(self: *AgentRuntime) !void {
         const skills_mod = @import("core/skills.zig");
         const next = try skills_mod.computeActivatedConditionalSkills(
@@ -6442,7 +9223,13 @@ pub const AgentRuntime = struct {
 
         try writer.writeAll("This block is regenerated every model round and is authoritative for continuation.\n");
         try writer.print("cwd={s}\n", .{self.cwd});
-        try writer.print("shell_cwd={s}\n", .{self.shell_cwd});
+        // Two absolute paths that are the same string in all but a session that
+        // has `cd`-ed the shell, and both are re-sent every round. An absolute
+        // repo path is routinely 60-120 bytes, so the redundant copy is the
+        // single cheapest line in this block to stop paying for.
+        if (!std.mem.eql(u8, self.shell_cwd, self.cwd)) {
+            try writer.print("shell_cwd={s}\n", .{self.shell_cwd});
+        }
         try writer.print("mode={s}\n", .{@tagName(state.mode)});
         try writer.print("round={d}\n", .{state.round});
         try writer.print("allow_tools={}\n", .{state.allow_tools});
@@ -6456,9 +9243,29 @@ pub const AgentRuntime = struct {
         try writer.print("consecutive_read_only_stall_rounds={d}\n", .{state.consecutive_read_only_stall_rounds});
         try writer.print("read_only_stall_block_rounds={d}\n", .{state.read_only_stall_block_rounds});
         try writer.print("action_reprompt_attempts={d}\n", .{state.action_reprompt_attempts});
-        try writer.writeAll("latest_user_request:\n");
-        try writeIndentedContextBlock(writer, latest_prompt, 1200);
-        if (state.latest_assistant_text.len > 0) {
+        // bench-r20: the task text does NOT get restated here.
+        //
+        // It used to, as a 1200-byte indented `latest_user_request:` block in
+        // the middle of this one. Every request then carried the authoritative
+        // instruction twice -- here, and in the packet's own `[USER]` block --
+        // and neither copy was the last thing the model read: this block sits
+        // above `[CONTEXT]`, and from round 2 on it rides as the volatile tail
+        // while `[USER]` is buried in message 0. Two copies, both far from the
+        // generation point, is the shape that loses an instruction rather than
+        // reinforcing it.
+        //
+        // So there is exactly one copy and it goes last: `[USER]` closes the
+        // opening packet, and `WIRE_ACTIVE_REQUEST_TAG` restates it as the
+        // final block of every later round's request. This line is the pointer
+        // to it, because the fields below (`short_follow_up`, `input_route`)
+        // are classifications OF that text and the model has to know which
+        // text they are about.
+        try writer.writeAll("active_request=the task is stated last in this request ([ACTIVE_REQUEST], or [USER] on the first round); it is the authority for what to do next.\n");
+        // `latest_assistant_text` is likewise the previous round's assistant
+        // turn, which a wire request already carries as a real assistant
+        // message. Only a provider fed the flattened single-prompt packet has
+        // no structural copy, so only that path still gets one here.
+        if (state.wire == null and state.latest_assistant_text.len > 0) {
             try writer.writeAll("latest_assistant_text:\n");
             try writeIndentedContextBlock(writer, state.latest_assistant_text, 1200);
         }
@@ -6485,20 +9292,21 @@ pub const AgentRuntime = struct {
         }
         try writer.print("required_next_action={s}\n", .{required_next_action});
         try writer.print("concrete_action_tools={s}\n", .{agent_tools.actionToolNamesSummary()});
-        try writer.writeAll("context_packet_contract=Every model call receives WORKING_CONTEXT, INSTRUCTIONS, TOOLS, HISTORY, CONTEXT, and the latest USER section. Continue from this full packet; never rely on unstated memory.\n");
-        try writer.writeAll("continuation_rules:\n");
-        try writer.writeAll("  - Treat short confirmations/selections (for example `yes`, `do first one`, `ok continue`) as continuation of the previous open task from HISTORY, not as a new isolated request.\n");
-        try writer.writeAll("  - If required_next_action is concrete_action_tool_or_FINAL_NO_ACTION or concrete_action_tool_required, do not keep reading. Use the smallest concrete action tool that advances the requested change, or return FINAL_NO_ACTION with the exact blocker.\n");
-        try writer.writeAll("  - If you announce an intent or next step, include the tool_call that performs it in the same response.\n");
-        try writer.writeAll("  - A failed Edit/Write/MultiEdit/Bash mutation does not satisfy the action contract. Correct the arguments or explain the blocker.\n");
-        try writer.writeAll("  - After a tool result, continue autonomously until the task is done, blocked, or verification has run.\n");
+        // bench-r20: `context_packet_contract` and the five `continuation_rules`
+        // used to be written here, ~1.3 KB of fixed policy prose regenerated
+        // and re-sent on every single round of every turn. None of it is round
+        // state -- the rules say the same thing in round 1 and round 12 -- so
+        // they now live in `prompt_engine.prompt_guide_text`, above the
+        // packet's static boundary: inside the prompt-cache prefix, shipped
+        // once per turn instead of once per round. See
+        // `prompt_engine.continuation_rules_text` for the text itself.
 
         try writeContextStringList(writer, "open_tasks", self.snapshot.open_tasks, 8, 600);
         try writeContextStringList(writer, "completed_tasks", self.snapshot.completed_tasks, 6, 400);
         try writeContextStringList(writer, "file_focus", self.snapshot.file_focus, 16, 300);
         try writeContextStringList(writer, "decisions", self.snapshot.decisions, 8, 500);
         try writeContextStringList(writer, "pinned_facts", self.snapshot.pinned_facts, 8, 500);
-        try writeContextStringList(writer, "recent_tool_outcomes", self.snapshot.recent_tool_outcomes, 6, 1200);
+        try writeRecentToolOutcomes(writer, self.snapshot.recent_tool_outcomes, 6, 1200, state.wire);
         if (self.snapshot.handoff_summary.len > 0) {
             try writer.writeAll("handoff_summary:\n");
             try writeIndentedContextBlock(writer, self.snapshot.handoff_summary, 1600);
@@ -6520,27 +9328,208 @@ pub const AgentRuntime = struct {
         return "";
     }
 
-    fn collectMcpInstructionDeltas(self: *AgentRuntime, tool_schemas: []const types.ToolSchema, persist: bool) !McpInstructionDelta {
+    /// This round's name-based tool filter, as one predicate (the read-only
+    /// set, the active agent's `tools:` list, `--tools`/`--disallowedTools`,
+    /// and the `permissions.deny` / `--restricted` / env removal set). Both
+    /// halves of the tool round are derived from it -- the advertised schemas
+    /// through the filter chain, the deferred MCP names through
+    /// `agent_tools.filterToolNames` -- so they cannot disagree about whether
+    /// a tool exists this round.
+    ///
+    /// `visibility.allows("ToolSearch")` is in particular what the deferral
+    /// policy asks before the tool set is built: documented, "if you deny
+    /// `ToolSearch` or leave it out of `--tools`, MCP tools load upfront
+    /// instead", because deferring a tool behind a `ToolSearch` the model was
+    /// never given would put that tool out of reach entirely -- strictly worse
+    /// than paying for its schema.
+    fn toolVisibility(self: *AgentRuntime, read_only_tools: bool) agent_tools.ToolVisibility {
+        return agent_tools.ToolVisibility.resolve(
+            self.cfg,
+            &self.permission_rules,
+            self.cwd,
+            self.active_agent,
+            read_only_tools,
+        );
+    }
+
+    /// What a request from this session advertises: the schemas it carries,
+    /// and the MCP tool names it names behind `ToolSearch` instead.
+    const AdvertisedToolSet = struct {
+        schemas: []types.ToolSchema,
+        deferred_mcp_names: [][]const u8,
+    };
+
+    /// The session shape the advertised set is resolved against.
+    const AdvertiseShape = struct {
+        /// The effective mode, which decides the plan/review arms and
+        /// (through `read_only_tools`) the write half of the set.
+        mode: repl.SessionMode,
+        read_only_tools: bool,
+        /// Drop the git tools when the workspace is not a git repository, so
+        /// the model cannot loop on "git status -> not a git repository".
+        /// A round does this; `prompt inspect` historically does not, and
+        /// changing what that oracle reports is not this seam's business.
+        drop_git_tools_outside_repo: bool,
+    };
+
+    /// bench-r18: the ~90 lines that decide which tools a request advertises,
+    /// in ONE place.
+    ///
+    /// There were two copies -- the round loop's and `renderPromptInspection`'s
+    /// -- and `/compact`'s summarisation request had neither, so it went out
+    /// with no `tools` array at all: not a turn, as far as any gateway,
+    /// proxy or metering layer that classifies requests by shape is
+    /// concerned. A third hand-written copy would be the wrong answer to
+    /// that; the filter chain is the thing to share.
+    ///
+    /// The chain is order-sensitive in one respect only -- every pass here is
+    /// a removal or a description rewrite, so they commute -- but the round
+    /// loop's two round-local passes do not belong in it:
+    /// `filterNonInspectionSchemas` (the read-only stall guard) and
+    /// `withEagerStructuredOutput`, which has to stay last so a
+    /// `--disallowedTools` entry cannot leave the run demanding a tool it
+    /// just removed. Both are applied by the caller, on top of this.
+    ///
+    /// Caller owns both halves of the result.
+    fn collectAdvertisedToolSet(self: *AgentRuntime, shape: AdvertiseShape) !AdvertisedToolSet {
+        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+        // `ENABLE_TOOL_SEARCH=auto` measures the would-be-deferred
+        // definitions against a percentage of the context window, so the
+        // window has to come from here -- `collectSchemas` has no config.
+        const visibility = self.toolVisibility(shape.read_only_tools);
+        const mcp_options = tool_registry.McpAdvertiseOptions{
+            .context_window_tokens = self.cfg.model_context_window,
+            .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+            // bench-r11 (fault B): which of the conditionally always-loaded
+            // builtins this request can actually reach. Resolved per call
+            // because every input is live: a session that switches into
+            // planning gets `ExitPlanMode` back on the next request, a
+            // `ToolSearch` adds to `disclosed_tools`, and `/model` changes
+            // whether the session has the task-tracking tools at all.
+            .session = .{
+                .interactive = self.interactive,
+                .plan_mode = shape.mode == .planning,
+                .review_mode = shape.mode == .review,
+                .search_tools = self.sessionSearchTools(shape.read_only_tools),
+                .disclosed = &self.disclosed_tools,
+                .task_tools = self.sessionTaskTools(),
+                // bench-r18: and the builtins the operator named in
+                // `--tools`. The flag's documented contract is "the ones you
+                // list and nothing more", and the visibility filter below is
+                // only the second half -- a deferred builtin on that list was
+                // never advertised at all, so in a one-turn run it could not
+                // be called.
+                .named_tools = self.sessionNamedTools(),
+            },
+        };
+        const tool_set = try tool_registry.collectToolSet(
+            self.allocator,
+            mcp_for_tools,
+            self.browser,
+            mcp_options,
+        );
+
+        var schemas = tool_set.advertised;
+        errdefer tool_registry.freeSchemas(self.allocator, schemas);
+
+        // The deferred half of the set is NAMES, so none of the schema
+        // filters below can reach it -- and it is the half the documented
+        // default sends most MCP tools into. Run it through the same
+        // name-based predicate, or a tool the operator removed is advertised
+        // by name anyway and `ToolSearch` serves its schema.
+        const deferred_mcp_names = blk: {
+            defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+            break :blk try agent_tools.filterToolNames(
+                self.allocator,
+                tool_set.deferred_mcp_names,
+                visibility,
+            );
+        };
+        errdefer tool_registry.freeToolNames(self.allocator, deferred_mcp_names);
+
+        if (shape.read_only_tools) {
+            const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, schemas);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = filtered;
+        }
+
+        if (shape.drop_git_tools_outside_repo and !isGitRepo(self.shell_cwd)) {
+            const no_git = try agent_tools.filterGitToolSchemas(self.allocator, schemas);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = no_git;
+        }
+
+        if (self.active_agent) |agent| {
+            if (agents_mod.restrictsTools(&agent)) {
+                const filtered = try agent_tools.filterAgentSchemas(self.allocator, schemas, &agent);
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        // cli-flags-04: --allowedTools/--disallowedTools/--tools restrict the
+        // primary session's own advertised/dispatchable tool set, on top of
+        // any agent-scoped restriction above.
+        if (agent_tools.hasCliToolFilters(self.cfg)) {
+            const filtered = try agent_tools.filterByCliToolFlags(self.allocator, schemas, self.cfg);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = filtered;
+        }
+
+        // bench-r3: the switches that REMOVE a tool from the request -- a
+        // bare `permissions.deny` entry (tool position may be a glob),
+        // `CLAUDE_CODE_DISABLE_WEB_FETCH` and `--restricted`. A separate pass
+        // from the flag one above because it reads the settings rule store
+        // and the environment, and because it has to run even when no tool
+        // flag was passed. See `agent_tools.ToolRemoval`.
+        {
+            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+            if (removal.any()) {
+                const filtered = try agent_tools.filterByToolRemoval(self.allocator, schemas, removal);
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        // bench-r9: `includeGitInstructions` / its env override also removes
+        // the OTHER half of the pair the docs name -- "its built-in
+        // instructions for how to write commits and pull requests, in the
+        // Bash tool's description". That is a rewrite of one description
+        // rather than a removal of a tool, so it is its own pass;
+        // `filterWorkflowInstructions` returns null (and allocates nothing)
+        // when no advertised description carries the section.
+        if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
+            if (try git_instructions.filterWorkflowInstructions(self.allocator, schemas)) |filtered| {
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        return .{ .schemas = schemas, .deferred_mcp_names = deferred_mcp_names };
+    }
+
+    /// The per-server `initialize` instructions this turn should carry, and
+    /// which of them are new since the last turn.
+    ///
+    /// The set comes from the MCP client's handshake cache
+    /// (`Client.collectServerInstructions`), NOT from this turn's advertised
+    /// tool names. It used to be derived by filtering tool schemas on a
+    /// `"mcp::"` name prefix, a spelling nothing in the tree has produced
+    /// since MCP schema names became `mcp__<server>__<tool>` (see
+    /// `core/mcp_name.buildMcpToolName`): the filter matched nothing, so
+    /// `envelope.mcp_server_instructions` was always empty and every server's
+    /// instructions were silently dropped. Keying on the handshake is also
+    /// what tool search needs -- under the documented default a server's
+    /// tools are deferred, so there is no advertised `mcp__*` schema to
+    /// derive the server from, yet "only tool names and server instructions
+    /// load at session start".
+    fn collectMcpInstructionDeltas(self: *AgentRuntime, persist: bool) !McpInstructionDelta {
         var delta = McpInstructionDelta{};
         if (!self.cfg.mcp_tool_bridge_enabled) return delta;
 
         var current_names: [16][]const u8 = undefined;
         var current_texts: [16][]const u8 = undefined;
-        var current_count: usize = 0;
-
-        for (tool_schemas) |schema| {
-            if (!std.mem.startsWith(u8, schema.name, "mcp::")) continue;
-            const after_prefix = schema.name["mcp::".len..];
-            const sep = std.mem.indexOf(u8, after_prefix, "::") orelse continue;
-            const server_name = after_prefix[0..sep];
-            if (nameInSlice(current_names[0..current_count], server_name)) continue;
-            if (current_count >= current_names.len) break;
-            const text = self.mcp.getServerInstructions(server_name) orelse continue;
-            if (text.len == 0) continue;
-            current_names[current_count] = server_name;
-            current_texts[current_count] = text;
-            current_count += 1;
-        }
+        const current_count = self.mcp.collectServerInstructions(&current_names, &current_texts);
 
         for (current_names[0..current_count], 0..) |server_name, idx| {
             if (self.mcp_announced_instruction_names.contains(server_name)) continue;
@@ -6631,6 +9620,95 @@ pub const AgentRuntime = struct {
         const count = @min(items.len, max_items);
         for (items[0..count]) |item| {
             try writeIndentedContextBlock(writer, item, max_bytes);
+        }
+        if (items.len > count) {
+            try writer.print("  - [... {d} more omitted ...]\n", .{items.len - count});
+        }
+    }
+
+    /// The conversation `[WORKING_CONTEXT]` may treat as the authority on which
+    /// tool outputs the request carries natively -- or null when it may not.
+    ///
+    /// bench-r16 fix-up. The turn loop renders `[WORKING_CONTEXT]` ~180 lines
+    /// above the one place a pending wire restart is consumed, so at the render
+    /// the conversation is still the PREVIOUS request's, and on a restart round
+    /// it is about to be emptied and rebuilt from this very packet. Eliding
+    /// against it would then put `WIRE_NATIVE_OUTPUT_POINTER` in message 0 of a
+    /// request that carries no `tool_result` at all -- the one copy of that
+    /// output traded for a pointer to nothing.
+    ///
+    /// The restart paths are the mid-turn compactions (`built.compaction_applied`,
+    /// the `compact` control action, `autoCompactDueFromReportedUsage`) and a
+    /// Stop-hook forced continuation. Only the last of them matters in practice:
+    /// a compaction swaps in a snapshot whose `recent_tool_outcomes` is empty,
+    /// so it has nothing to elide either way, while the Stop-hook continuation
+    /// re-enters the round loop with the ring still full. Depending on that
+    /// distinction would be depending on a coincidence, so the flag is
+    /// subtracted for every restart.
+    ///
+    /// Null is the documented "cannot tell, render in full" direction, which is
+    /// the safe one: a body written twice costs bytes, a body written zero times
+    /// loses evidence.
+    fn wireForWorkingContext(
+        conv: *const wire_turn.Conversation,
+        restart_pending: bool,
+    ) ?*const wire_turn.Conversation {
+        return if (restart_pending) null else conv;
+    }
+
+    /// What replaces a re-rendered `output=` body when the request already
+    /// carries the same bytes as a native `tool_result`.
+    ///
+    /// It names where the output is rather than merely dropping it, because
+    /// the model reads this block as the authoritative continuation state: an
+    /// outcome listed with no output at all reads as "this tool produced
+    /// nothing", which is a different and false claim.
+    const WIRE_NATIVE_OUTPUT_POINTER = "output=(see this call's tool_result in this request)";
+
+    /// `writeContextStringList` for `recent_tool_outcomes`, eliding the half of
+    /// each entry that duplicates a native `tool_result` in the same request.
+    ///
+    /// bench-r16. An entry is `tool=`/`args=`/`state=`/`risk=`/`output=`, and
+    /// `output=` is byte-identical to the `tool_result` content the same round
+    /// put on the wire (both are the one `historyOutputForToolResult` result).
+    /// The four header lines are NOT duplicated -- the approval state and the
+    /// risk tier appear nowhere else on the wire -- so they always go out, and
+    /// only the body is replaced.
+    fn writeRecentToolOutcomes(
+        writer: anytype,
+        items: []const []const u8,
+        max_items: usize,
+        max_bytes: usize,
+        wire: ?*const wire_turn.Conversation,
+    ) !void {
+        const conv = wire orelse
+            return writeContextStringList(writer, "recent_tool_outcomes", items, max_items, max_bytes);
+
+        try writer.writeAll("recent_tool_outcomes:\n");
+        if (items.len == 0) {
+            try writer.writeAll("  - (none)\n");
+            return;
+        }
+        const count = @min(items.len, max_items);
+        for (items[0..count]) |item| {
+            const marker = "\noutput=";
+            const at = std.mem.indexOf(u8, item, marker);
+            // No `output=` line at all: not an outcome this function knows how
+            // to split, so it goes out exactly as before.
+            const body = if (at) |idx| item[idx + marker.len ..] else {
+                try writeIndentedContextBlock(writer, item, max_bytes);
+                continue;
+            };
+            if (!conv.hasToolResultContent(body)) {
+                try writeIndentedContextBlock(writer, item, max_bytes);
+                continue;
+            }
+            // The headers through the shared indenter, then the pointer on its
+            // own continuation line -- the same two-space shape every other
+            // line of an entry has. No allocation: the header slice is already
+            // in `item`, and the pointer is a literal.
+            try writeIndentedContextBlock(writer, item[0..at.?], max_bytes);
+            try writer.print("    {s}\n", .{WIRE_NATIVE_OUTPUT_POINTER});
         }
         if (items.len > count) {
             try writer.print("  - [... {d} more omitted ...]\n", .{items.len - count});
@@ -6749,6 +9827,58 @@ pub const AgentRuntime = struct {
                 self.shell_cwd = next;
             } else |_| {}
         }
+    }
+
+    /// bench-r19 FIX-UP: `EnterWorktree` / `ExitWorktree` MOVE the session,
+    /// so `shell_cwd` follows them.
+    ///
+    /// The lane that taught a hook's payload `cwd` to follow the session into
+    /// its worktree left tool execution behind: `ToolExecContext.cwd` is
+    /// `shell_cwd`, which nothing updated, so relative paths still resolved
+    /// against the main checkout. That split is worse than either half alone:
+    ///
+    ///   * the tool result told the model "the session is now working in this
+    ///     directory", which was false, so every relative path it produced
+    ///     next went somewhere it did not mean;
+    ///   * a `PreToolUse` guard that resolves the tool's relative `file_path`
+    ///     against the payload `cwd` (or `$ZCODE_CWD`, or its own working
+    ///     directory -- all three were the worktree) validated a file in the
+    ///     worktree while the `Write` landed in the main checkout. A
+    ///     path-based guard that inspects the wrong file is fail-OPEN, which
+    ///     is the one way a hook must never be wrong.
+    ///
+    /// The worktree is also declared as a session working directory, because
+    /// a session cwd the write guards and the `cd` containment reset do not
+    /// recognise would be the same split in another place -- `shouldResetCwd`
+    /// would snap the session straight back out on the next `cd`.
+    /// `addSessionWorkingDirectory` is deliberately the narrow, fail-closed
+    /// grant (session-scoped, never persisted, refused outright for a path a
+    /// `deny` rule covers), so a refusal leaves the boundary where it was and
+    /// the writes are refused rather than silently redirected.
+    ///
+    /// `original_cwd` is untouched: `ExitWorktree` "returns to the original
+    /// working directory", and this is what returns it there.
+    fn syncSessionWorktreeCwd(self: *AgentRuntime) void {
+        const target: []const u8 = session_worktree_mod.path() orelse self.original_cwd;
+        if (std.mem.eql(u8, self.shell_cwd, target)) return;
+        if (session_worktree_mod.path() != null) {
+            _ = self.addSessionWorkingDirectory(target) catch {};
+        }
+        const next = self.allocator.dupe(u8, target) catch return;
+        self.fireCwdChangedHook(self.shell_cwd, next);
+        self.allocator.free(self.shell_cwd);
+        self.shell_cwd = next;
+    }
+
+    /// Can this tool call move the session between checkouts? Both documented
+    /// spellings of each name, since the dispatch table accepts either and the
+    /// model calls it by whichever it likes. Whether it DID move is
+    /// `session_worktree.generation`'s answer, not this one's.
+    fn isWorktreeMoveTool(name: []const u8) bool {
+        return std.mem.eql(u8, name, "EnterWorktree") or
+            std.mem.eql(u8, name, "enter_worktree") or
+            std.mem.eql(u8, name, "ExitWorktree") or
+            std.mem.eql(u8, name, "exit_worktree");
     }
 
     /// hooks-permissions-03: fire `CwdChanged` whenever `shell_cwd` actually
@@ -6885,7 +10015,13 @@ pub const AgentRuntime = struct {
             return;
         };
         child.depth = self.depth + 1;
+        child.session_interactive = self.session_interactive;
         child.max_tool_rounds_override = 15;
+        // bench-r14: an unattended maintenance fork. It fires off a turn
+        // boundary with nobody to ask, so under the built-in `default` every
+        // memory file it exists to rewrite came back "permission mode
+        // requires interactive approval". See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         defer child.deinit();
 
         // Use the detailed handler so we get the child's tool traces; the
@@ -7013,7 +10149,13 @@ pub const AgentRuntime = struct {
             self.yolo_mode,
         ) catch return;
         child.depth = self.depth + 1;
+        child.session_interactive = self.session_interactive;
         child.max_tool_rounds_override = extract_memories_mod.MAX_EXTRACT_ROUNDS;
+        // bench-r14: an unattended maintenance fork. `autoMemGate` below only
+        // ever DENIES, so under the built-in `default` the memory Write it
+        // allowlists still reached the gate and was refused for want of an
+        // approver that cannot exist here. See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         // Constrain every tool the child dispatches to the auto-memory
         // allowlist. mem_dir outlives the child (freed by the defer above,
         // after child.deinit runs).
@@ -7109,7 +10251,7 @@ pub const AgentRuntime = struct {
         const line = self.buildBackgroundSummaryLine(rounds) catch return;
         defer self.allocator.free(line);
         const task_mod = @import("tools/task.zig");
-        if (task_mod.taskUpdate(self.allocator, task_cwd, task_id, null, line, null, null, null)) |updated| {
+        if (task_mod.taskUpdateInternal(self.allocator, task_cwd, task_id, null, line, null, null, null)) |updated| {
             self.allocator.free(updated);
         } else |_| {}
 
@@ -7272,6 +10414,7 @@ pub const AgentRuntime = struct {
             .temperature = 0.2,
             .history = view,
             .reasoning_effort = self.reasoning_effort,
+            .effort_cap = self.effort_cap,
             .session_id = self.session_id,
         });
         defer self.allocator.free(response.raw);
@@ -7335,7 +10478,13 @@ pub const AgentRuntime = struct {
             self.yolo_mode,
         ) catch return null;
         child.depth = self.depth + 1;
+        child.session_interactive = self.session_interactive;
         child.max_tool_rounds_override = session_memory_mod.MAX_SESSION_MEMORY_ROUNDS;
+        // bench-r14: an unattended maintenance fork. `sessionMemGate` below
+        // only ever DENIES, so the one Edit it allowlists still had to clear
+        // the approval gate, which under the built-in `default` refused it.
+        // See `maintenanceForkMode`.
+        if (self.maintenanceForkMode()) |mode| child.permission_mode_override = mode;
         // Constrain the child to Read + Edit on the one notes file. `path`
         // outlives the child (freed by the defer above, after child.deinit).
         child.session_mem_file_restriction = path;
@@ -7388,6 +10537,13 @@ pub const AgentRuntime = struct {
         return .{
             .allocator = self.allocator,
             .wire_call_id = self.active_wire_call_id,
+            .round_tool_calls = self.active_round_tool_calls,
+            // Is the turn this call belongs to the one the HOST is waiting on?
+            // Only the root runtime's turn ends the run; a child's ends inside
+            // the parent's and its traces are freed without being merged, so a
+            // whole-turn outcome decided there reaches nobody. Read by
+            // `deferDecisionHonoured` -- see `ToolExecContext.is_root_turn`.
+            .is_root_turn = self.depth == 0,
             .cwd = self.shell_cwd,
             .cfg = self.cfg,
             .policy = self.policy,
@@ -7401,6 +10557,7 @@ pub const AgentRuntime = struct {
             .yolo_mode = self.yolo_mode,
             .approval_handler = self.approval_handler,
             .sdk_relay = self.sdk_relay,
+            .approval_delegate = self.approval_delegate,
             .ask_user_ctx = self.ask_user_ctx,
             .ask_user_fn = self.ask_user_fn,
             .session_approved_tools = &self.session_approved_tools,
@@ -7410,8 +10567,26 @@ pub const AgentRuntime = struct {
             .control_plane_token = self.cfg.control_plane_token,
             .is_git_repo = isGitRepo(self.shell_cwd),
             .additional_directories = self.additional_directories,
+            .block_writes_outside_working_dirs = self.block_writes_outside_working_dirs,
+            .block_reads_outside_working_dirs = self.block_reads_outside_working_dirs,
             .permission_mode_override = self.permission_mode_override,
+            // Where a PermissionRequest hook's `updatedPermissions` entries
+            // land. The context carries only a SNAPSHOT of the mode and the
+            // directory list, so an entry that changes either has to come
+            // back here to the session that owns them.
+            .permission_updates = self.permissionUpdateSink(),
             .shell_snapshot_path = self.shell_snapshot_path,
+            // bench-r15: where a `ToolSearch` disclosure lands, and which
+            // search tools a Bash `grep`/`find` refusal may steer at. The
+            // search arms come from the same resolver the request's tool list
+            // asks, so the refusal cannot name a tool the request left out.
+            .disclosed_tools = &self.disclosed_tools,
+            .search_tools = self.bashSearchToolGate(),
+            // Whether this run's loop really does hold its final answer back
+            // for a backgrounded command and take one more turn with the
+            // outcome. The same predicate the hold itself is gated on, so the
+            // envelope cannot promise a turn this run will not take.
+            .collects_background_outcome = agent_tools.runCollectsBackgroundOutcome(self.interactive, self.depth),
             .web_fetch_ctx = self.buildWebFetchContext(),
             // What the `StructuredOutput` handler validates the model's final
             // payload against. The loop re-validates it too, to decide whether
@@ -7454,108 +10629,185 @@ pub const AgentRuntime = struct {
         self.additional_directories = next;
     }
 
-    /// Apply `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "the prompt cache TTL
-    /// for requests outside the main conversation, such as subagents,
-    /// workflows, and background work" -- to a request about to go out.
+    /// Apply the operator configuration that is scoped to "requests outside
+    /// the main conversation, such as subagents, workflows, and background
+    /// work" to a request about to go out.
     ///
     /// `self.depth` is the signal: 0 is the main conversation, anything above
     /// it is a spawned child, and this method is the per-runtime funnel every
     /// request passes through, so it is the last point that still knows which
     /// of the two this is. `agent_history.callModel` below applies the
-    /// conversation-wide chain and does not, which is why the decision is
+    /// conversation-wide chains and does not, which is why these decisions are
     /// marked on the request rather than re-derived there.
     ///
-    /// The main conversation is returned untouched, so with the variable set
-    /// the nested request carries the hour-long lifetime and the main loop
-    /// keeps paying the five-minute cache-write rate on every turn -- the
-    /// whole reason the variable is separate from
-    /// `CLAUDE_CODE_PROMPT_CACHE_TTL`.
-    fn withSubagentCacheTtl(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
+    /// The main conversation is returned untouched, which is the whole reason
+    /// these knobs are separate from their session-wide twins: with them set
+    /// the nested request carries the hour-long lifetime and the delegated
+    /// effort level, while the main loop keeps paying the five-minute
+    /// cache-write rate and running at the level the user chose.
+    fn withSubagentScope(self: *AgentRuntime, request: types.ModelRequest) types.ModelRequest {
         if (self.depth == 0) return request;
-        const ttl = subagent_scope.promptCacheTtlFromEnv() orelse return request;
         var scoped = request;
-        scoped.prompt_cache_ttl = ttl.wireValue() orelse "";
-        scoped.prompt_cache_ttl_decided = true;
+        self.applySubagentCacheTtl(&scoped);
+        self.applySubagentEffort(&scoped);
         return scoped;
     }
 
-    fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
-        const request = self.withSubagentCacheTtl(raw_request);
-        // Gated, announced fallback swap on repeated overload (PRD #534, Phase
-        // 7.4). agent_history.callModel writes the configured fallback model
-        // name here and returns error.FallbackTriggered after
-        // MAX_CONSECUTIVE_529 consecutive overloads, but ONLY when the operator
-        // configured a distinct `fallback_model`. With default config this stays
-        // null and behavior is byte-identical to before.
-        var fallback_model_name: ?[]const u8 = null;
-        // Reset the per-call reactive-compaction flag; agent_history sets it true
-        // when this request only succeeded after a 413 -> reduce -> retry, which
-        // the loop folds into the TurnResult's `compaction_applied`.
-        self.last_call_reactive_compacted = false;
-        const response = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, request, &fallback_model_name, &self.last_call_reactive_compacted) catch |err| {
-            // Update the cached breaker state for the status chip.
-            // We only distinguish the explicit open signal; other
-            // errors don't necessarily reflect breaker state so we
-            // leave the cached value untouched. Atomic store because
-            // the status-render thread reads this field concurrently.
-            if (err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
+    /// Rungs 1-4 of the nested bucket's prompt-cache chain, for a request that
+    /// is already known to be nested. `core/subagent_scope.zig`'s
+    /// `promptCacheTtlForNested` owns the order; what belongs here is the one
+    /// input only the runtime has, the subagent definition's own
+    /// `experimental.cacheTtl`. A null leaves the request alone, which hands
+    /// it to the session-wide chain (`prompt_cache_ttl.resolve`) and so to
+    /// rung 5, `ENABLE_PROMPT_CACHING_1H`.
+    fn applySubagentCacheTtl(self: *AgentRuntime, request: *types.ModelRequest) void {
+        const ttl = subagent_scope.promptCacheTtlForNested(
+            self.cfg.subagent_prompt_cache_ttl,
+            self.agent_cache_ttl,
+        ) orelse return;
+        request.prompt_cache_ttl = ttl.wireValue() orelse "";
+        request.prompt_cache_ttl_decided = true;
+    }
 
-            // Repeated-overload fallback: announce the swap, apply the model
-            // override, and retry exactly once with the new model. One swap
-            // only -- any further error surfaces normally so we never loop.
-            if (err == error.FallbackTriggered) {
-                if (fallback_model_name) |fb| {
-                    if (self.current_reporter) |reporter| {
-                        const msg = std.fmt.allocPrint(
-                            self.allocator,
-                            "model {s} overloaded after {d} attempts; switching to fallback {s}",
-                            .{ self.active_model, agent_history.maxConsecutiveOverloads(), fb },
-                        ) catch null;
-                        if (msg) |m| {
-                            defer self.allocator.free(m);
-                            reporter.update(reporter.ctx, m);
+    /// `CLAUDE_CODE_SUBAGENT_EFFORT` -- "the default effort level for
+    /// subagents and workflow agents" -- for a request that is already known
+    /// to be nested.
+    ///
+    /// It is a DEFAULT, so the one source documented to outrank it is honoured
+    /// first: an agent definition that named its own `effort` has already been
+    /// assigned a level, and `agent_effort_set` records that. The level the
+    /// child merely inherited from the conversation that spawned it is not
+    /// such an assignment -- it is the parent's choice, and the point of a
+    /// subagent-scoped default is to run delegated work at one level whatever
+    /// the conversation above it is doing.
+    ///
+    /// A `maxEffortLevel` cap still binds, because "any higher level runs at
+    /// the cap instead, including one from ... a skill's or subagent's
+    /// `effort` frontmatter, or the model's own default" -- a fleet-wide
+    /// subagent default is no more entitled to exceed an operator's cap than
+    /// any of those.
+    ///
+    /// And "it doesn't apply to forks, forked skills, or teammates", which
+    /// `fork_scope` marks: a fork continues the conversation rather than
+    /// delegating to a differently-configured agent.
+    fn applySubagentEffort(self: *AgentRuntime, request: *types.ModelRequest) void {
+        if (self.fork_scope or self.agent_effort_set) return;
+        const level = subagent_scope.effortFromEnv() orelse return;
+        request.reasoning_effort = effort_level_mod.applyCap(level, self.effort_cap);
+    }
+
+    fn callModel(self: *AgentRuntime, raw_request: types.ModelRequest) !types.ModelResponse {
+        const request = self.withSubagentScope(raw_request);
+
+        // The request the next attempt sends. Re-pointed at the new model after
+        // each swap, because `request.model` BORROWS the old self.active_model
+        // buffer (the loop builds the request with `.model = self.active_model`)
+        // and applyModelOverride frees it. Retrying with the request untouched
+        // put freed memory on the wire as the model id -- the swap looked like
+        // it worked and the request carried 26 bytes of recycled heap where
+        // `claude-sonnet-4-5-20250929` had been.
+        var attempt_request = request;
+
+        // How many swaps this turn may still make. "Configure one or more
+        // fallback models and Claude Code tries them in order", so the ceiling
+        // is the chain's length and not one: a two-entry chain whose first
+        // entry is also overloaded has to reach the second, which a hard
+        // one-swap cap made unreachable. The chain is walked strictly forward
+        // (`fallback_model.nextAfter`), so this counter is a belt-and-braces
+        // bound on a loop that already cannot revisit an entry.
+        var swaps_left = fallback_model.count(self.cfg.fallback_model);
+
+        while (true) {
+            // Gated, announced fallback swap on repeated overload (PRD #534,
+            // Phase 7.4). agent_history.callModel writes the next chain entry
+            // here and returns error.FallbackTriggered after
+            // MAX_CONSECUTIVE_529 consecutive overloads, but ONLY while the
+            // chain still has an entry the active model is not already on.
+            // With default config (empty chain) this stays null and behavior is
+            // byte-identical to before.
+            var fallback_model_name: ?[]const u8 = null;
+            // Reset the per-call reactive-compaction flag; agent_history sets it
+            // true when this request only succeeded after a 413 -> reduce ->
+            // retry, which the loop folds into the TurnResult's
+            // `compaction_applied`.
+            self.last_call_reactive_compacted = false;
+            const response = agent_history.callModel(
+                self.allocator,
+                self.cfg,
+                self.active_provider,
+                self.active_model,
+                self.interactive,
+                self.current_reporter,
+                attempt_request,
+                if (swaps_left > 0) &fallback_model_name else null,
+                &self.last_call_reactive_compacted,
+            ) catch |err| {
+                // Update the cached breaker state for the status chip.
+                // We only distinguish the explicit open signal; other
+                // errors don't necessarily reflect breaker state so we
+                // leave the cached value untouched. Atomic store because
+                // the status-render thread reads this field concurrently.
+                if (err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
+
+                // Repeated-overload fallback: announce the swap, apply the
+                // model override, and retry with the new model. Once the chain
+                // is spent `pick` stops answering, so the overload surfaces
+                // normally and the loop ends.
+                if (err == error.FallbackTriggered) {
+                    if (fallback_model_name) |fb| {
+                        swaps_left -= 1;
+                        if (self.current_reporter) |reporter| {
+                            const msg = std.fmt.allocPrint(
+                                self.allocator,
+                                "model {s} overloaded after {d} attempts; switching to fallback {s}",
+                                .{ self.active_model, agent_history.maxConsecutiveOverloads(), fb },
+                            ) catch null;
+                            if (msg) |m| {
+                                defer self.allocator.free(m);
+                                reporter.update(reporter.ctx, m);
+                            }
                         }
+                        // agent-loop-deep-03: persist the swap as a `.system`
+                        // history turn (the reference appends a "Switched to ...
+                        // due to high demand" system message, query.ts:893-951)
+                        // so a saved transcript and the model itself can see why
+                        // the model changed mid-turn -- the reporter notice
+                        // above is transient. Capture the overloaded model name
+                        // BEFORE applyModelOverride dupes the fallback into
+                        // self.active_model.
+                        const swap_notice = try fallback_model.announceSwap(self.allocator, self.active_model, fb);
+                        {
+                            errdefer self.allocator.free(swap_notice);
+                            try self.appendHistoryTurn(.system, swap_notice);
+                        }
+                        self.allocator.free(swap_notice);
+                        // applyModelOverride dupes the fallback name into
+                        // self.active_model with its staged-dupe discipline; the
+                        // borrowed `fb` (config-owned) is not retained past this
+                        // call.
+                        try self.applyModelOverride(fb);
+                        attempt_request.model = self.active_model;
+                        // The hints on this request were decided for the model
+                        // that just went overloaded (`prompt_engine.build` is
+                        // handed `self.active_model` as it stood then). The
+                        // swap moves the turn onto a different model, possibly
+                        // a different family, so the per-model
+                        // `DISABLE_PROMPT_CACHING_*` arms have to be re-read
+                        // against the model now on the wire -- otherwise a
+                        // fallback into an Opus deployment whose operator
+                        // disabled caching carries `cache_control` after all.
+                        attempt_request.cache_hints = prompt_cache_env.hintsForModel(
+                            attempt_request.cache_hints,
+                            self.active_model,
+                        );
+                        continue;
                     }
-                    // agent-loop-deep-03: persist the swap as a `.system` history
-                    // turn (the reference appends a "Switched to ... due to high
-                    // demand" system message, query.ts:893-951) so a saved
-                    // transcript and the model itself can see why the model
-                    // changed mid-turn -- the reporter notice above is transient.
-                    // Capture the overloaded model name BEFORE applyModelOverride
-                    // dupes the fallback into self.active_model.
-                    const swap_notice = try fallback_model.announceSwap(self.allocator, self.active_model, fb);
-                    {
-                        errdefer self.allocator.free(swap_notice);
-                        try self.appendHistoryTurn(.system, swap_notice);
-                    }
-                    self.allocator.free(swap_notice);
-                    // applyModelOverride dupes the fallback name into
-                    // self.active_model with its staged-dupe discipline; the
-                    // borrowed `fb` (config-owned) is not retained past this call.
-                    try self.applyModelOverride(fb);
-                    // `request.model` BORROWS the old self.active_model buffer
-                    // (the loop builds the request with `.model =
-                    // self.active_model`), and applyModelOverride has just
-                    // freed it. Retrying with the request untouched put freed
-                    // memory on the wire as the model id -- the swap looked
-                    // like it worked and the request carried 26 bytes of
-                    // recycled heap where `claude-sonnet-4-5-20250929` had
-                    // been. Repoint it at the fallback, which is also the
-                    // model this retry is actually for.
-                    var retry_request = request;
-                    retry_request.model = self.active_model;
-                    const retried = agent_history.callModel(self.allocator, self.cfg, self.active_provider, self.active_model, self.interactive, self.current_reporter, retry_request, null, &self.last_call_reactive_compacted) catch |retry_err| {
-                        if (retry_err == error.CircuitBreakerOpen) self.last_circuit_state_tag.store(2, .release);
-                        return retry_err;
-                    };
-                    self.last_circuit_state_tag.store(1, .release);
-                    return retried;
                 }
-            }
-            return err;
-        };
-        self.last_circuit_state_tag.store(1, .release);
-        return response;
+                return err;
+            };
+            self.last_circuit_state_tag.store(1, .release);
+            return response;
+        }
     }
 
     /// Returns the stable string label for the cached breaker state.
@@ -7631,6 +10883,57 @@ pub const AgentRuntime = struct {
             self.active_model = m;
             new_model = null;
         }
+
+        self.normalizeActiveModel();
+    }
+
+    /// Resolve-then-constrain `self.active_model`: the one place in the
+    /// runtime where a model NAME from somewhere else becomes the value a
+    /// request will carry.
+    ///
+    /// Two separate things used to be missing on every path that reaches it:
+    ///
+    ///   - **Alias resolution.** `--model sonnet` is resolved once, at the end
+    ///     of `config_parse.load`, but a model that arrives later never passed
+    ///     through there: the `model` field of an Agent call, an agent
+    ///     definition's `model:`, a `fallback_model` hop. So `{"model":
+    ///     "sonnet"}` on an Agent call put the literal string `sonnet` on the
+    ///     nested request -- a client-side shorthand sent to an API that only
+    ///     knows ids, i.e. an unknown-model error waiting for the one provider
+    ///     that does not quietly tolerate it.
+    ///   - **The `availableModels` constraint.** "A managed list constrains
+    ///     /model, --model, and the model key in a developer's own files" --
+    ///     and a model Claude passes when it spawns a subagent is precisely a
+    ///     selection, from the least trustworthy source of the three. An
+    ///     allowlist that only covered the session's own model left every
+    ///     delegated turn outside the policy.
+    ///
+    /// They are one function because the order between them is load-bearing:
+    /// the allowlist compares names, so it must see the resolved id or it
+    /// approves `sonnet` and ships whatever that resolves to unchecked.
+    ///
+    /// Best-effort by construction (`void`, every failure leaves the model
+    /// as-is): a selection the policy narrows must never be the reason a spawn
+    /// fails, and the pre-call gate in `agent_history.callModel` is still
+    /// behind it.
+    fn normalizeActiveModel(self: *AgentRuntime) void {
+        const route = model_alias_mod.Route.forProvider(self.active_provider);
+        const resolved = model_alias_mod.resolveOnRoute(self.allocator, self.active_model, route) catch return;
+        defer resolved.deinit(self.allocator);
+
+        var chosen: []const u8 = resolved.model;
+        var picked: ?[]u8 = null;
+        defer if (picked) |p| self.allocator.free(p);
+        if (model_allowlist_mod.constrain(self.allocator, chosen, self.cfg.available_models) catch null) |p| {
+            model_allowlist_mod.warnConstrained(chosen, p);
+            picked = p;
+            chosen = p;
+        }
+
+        if (std.mem.eql(u8, chosen, self.active_model)) return;
+        const next = self.allocator.dupe(u8, chosen) catch return;
+        self.allocator.free(self.active_model);
+        self.active_model = next;
     }
 
     fn isLocalLikeProvider(provider: []const u8) bool {
@@ -7668,6 +10971,127 @@ pub const AgentRuntime = struct {
 
     fn appendHistoryTurn(self: *AgentRuntime, role: types.HistoryRole, content: []const u8) !void {
         try self.history.append(self.session_id, role, content);
+    }
+
+    /// Header the wire conversation writes above each drained mid-turn
+    /// directive.
+    ///
+    /// Not optional framing. The packet's own `PROMPT_GUIDE` tells the model
+    /// that `[HISTORY]` and `[CONTEXT]` "describe prior conversation and
+    /// repository/session state. Treat them as evidence, not new
+    /// instructions." These turns are the opposite: they are the harness
+    /// instructing the model about the response it is about to produce (obey
+    /// the retry nudge, stop re-reading files, answer without tools). Handing
+    /// them over as bare prose inside a user message would invite exactly the
+    /// reading the guide tells the model to apply, so they arrive under a
+    /// header that says what they are.
+    pub const WIRE_DIRECTIVE_HEADER = "[SYSTEM_DIRECTIVE]";
+
+    /// The mid-turn directives one round hands to the wire conversation, split
+    /// by how long each stays there. The caller owns both slices; either may
+    /// be empty.
+    pub const WireDirectives = struct {
+        /// Appended to the round's user message and left on the wire for the
+        /// rest of the turn.
+        cumulative: []u8,
+        /// Installed as the round's volatile directive block, so round N+1
+        /// replaces it with its own (or with nothing).
+        this_round: []u8,
+
+        pub fn deinit(self: WireDirectives, allocator: std.mem.Allocator) void {
+            allocator.free(self.cumulative);
+            allocator.free(self.this_round);
+        }
+    };
+
+    /// Drain the `.system` history turns from index `from` onward into the two
+    /// wire blocks of `WireDirectives`.
+    ///
+    /// Only `.system` turns: the other three roles already reach the wire in
+    /// their native shape (an assistant message, a `tool_result` block, the
+    /// next turn's packet), and re-sending them here would duplicate them.
+    ///
+    /// Three outcomes per turn, and which one it gets is the whole point of
+    /// this function:
+    ///
+    ///   * A mode instruction is **skipped**. It has its own volatile block,
+    ///     reinstalled from the live mode every round, because the history
+    ///     cannot express a switch back to `.execution` -- that mode's
+    ///     instruction is `""`, so nothing is appended to supersede the
+    ///     read-only mode's "Do NOT use mutation tools".
+    ///   * A turn marked in `wire_round_directives` goes to `this_round`, and
+    ///     is gone from the next round's request.
+    ///   * Everything else is **cumulative**, the safe default for an
+    ///     announcement.
+    ///
+    /// See `wire_history_sent` in `runTurn` for why this drain exists at all,
+    /// and `wire_round_directives` for why the split is not optional.
+    fn pendingWireDirectives(self: *AgentRuntime, from: usize) !WireDirectives {
+        const turns = self.history.view();
+        var cumulative = std_io.StringBuilder.init(self.allocator);
+        defer cumulative.deinit();
+        var this_round = std_io.StringBuilder.init(self.allocator);
+        defer this_round.deinit();
+        if (from < turns.len) {
+            for (turns[from..]) |turn| {
+                if (turn.role != .system) continue;
+                const content = std.mem.trim(u8, turn.content, " \t\r\n");
+                if (content.len == 0) continue;
+                if (agent_tools.isModeInstruction(content)) continue;
+                const out = if (self.isRoundDirective(turn.uuid)) &this_round else &cumulative;
+                if (out.items().len > 0) try out.writer().writeAll("\n\n");
+                try out.writer().print("{s}\n{s}", .{ WIRE_DIRECTIVE_HEADER, content });
+            }
+        }
+        const owned_cumulative = try cumulative.toOwnedSlice();
+        errdefer self.allocator.free(owned_cumulative);
+        const owned_this_round = try this_round.toOwnedSlice();
+        return .{ .cumulative = owned_cumulative, .this_round = owned_this_round };
+    }
+
+    /// Render `text` as a wire directive block under `WIRE_DIRECTIVE_HEADER`,
+    /// or `""` when `text` is empty. Used for the directives that are
+    /// regenerated from live state every round rather than drained out of the
+    /// history (the active mode's instruction). The caller owns the result.
+    fn renderWireDirective(self: *AgentRuntime, text: []const u8) ![]u8 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return self.allocator.alloc(u8, 0);
+        return std.fmt.allocPrint(self.allocator, "{s}\n{s}", .{ WIRE_DIRECTIVE_HEADER, trimmed });
+    }
+
+    /// Append a mid-turn directive that binds only the round it is issued for.
+    ///
+    /// The transcript gets exactly the `.system` turn `appendHistoryTurn`
+    /// would have written; what this adds is the mark that routes it to the
+    /// volatile wire block instead of the appended one, so the next round --
+    /// which has already recomputed the condition that produced it -- does not
+    /// inherit it. See `wire_round_directives`.
+    fn appendRoundDirective(self: *AgentRuntime, content: []const u8) !void {
+        try self.appendHistoryTurn(.system, content);
+        const turns = self.history.view();
+        if (turns.len == 0) return;
+        const mark = try self.allocator.dupe(u8, turns[turns.len - 1].uuid);
+        errdefer self.allocator.free(mark);
+        try self.wire_round_directives.append(self.allocator, mark);
+    }
+
+    /// Whether the history turn with this uuid was appended as a round-scoped
+    /// directive. Linear over a list bounded by the directives one round can
+    /// issue (a handful).
+    fn isRoundDirective(self: *const AgentRuntime, turn_uuid: []const u8) bool {
+        for (self.wire_round_directives.items) |mark| {
+            if (std.mem.eql(u8, mark, turn_uuid)) return true;
+        }
+        return false;
+    }
+
+    /// Forget every round-directive mark. Called once the drain has consumed
+    /// them: a mark is needed for exactly one drain, and keeping it longer
+    /// would misroute a later turn that happened to be reached again after a
+    /// compaction renumbered the history.
+    fn clearRoundDirectiveMarks(self: *AgentRuntime) void {
+        for (self.wire_round_directives.items) |mark| self.allocator.free(mark);
+        self.wire_round_directives.clearRetainingCapacity();
     }
 
     /// Append a turn carrying optional extended-thinking text
@@ -7743,6 +11167,24 @@ pub const AgentRuntime = struct {
         /// A reason/stopReason the hook supplied, owned by the runtime allocator
         /// (caller frees), or null. Surfaced to the user / used as the block msg.
         reason: ?[]u8 = null,
+        /// A `SessionStart` hook's `initialUserMessage`, owned by the runtime
+        /// allocator (caller frees), or null. Only `SessionStart` can carry
+        /// one -- `core/hooks.zig` drops the field for every other event --
+        /// and only the non-interactive driver acts on it, because the
+        /// documented behaviour is "in non-interactive mode with the `-p`
+        /// flag. It becomes the first turn even if you pass no prompt. A
+        /// prompt you do pass follows as the next turn."
+        initial_user_message: ?[]u8 = null,
+
+        /// Free every owned field. Call sites that only ever see `reason`
+        /// (every event but `SessionStart`) may keep freeing that one field
+        /// directly; a `SessionStart` site must use this, because it is the
+        /// only event that can also carry `initial_user_message`.
+        pub fn deinit(self: *LifecycleOutcome, allocator: std.mem.Allocator) void {
+            if (self.reason) |r| allocator.free(r);
+            if (self.initial_user_message) |m| allocator.free(m);
+            self.* = .{};
+        }
     };
 
     /// Fire one lifecycle hook for `ctx` and inject any additionalContext into
@@ -7760,15 +11202,33 @@ pub const AgentRuntime = struct {
         if (result.additional_context) |ac| {
             if (ac.len > 0) self.appendHistoryTurn(.system, ac) catch {};
         }
-        if (result.system_message) |sm| {
-            if (sm.len > 0) self.appendHistoryTurn(.system, sm) catch {};
-        }
+        // `system_message` deliberately does NOT go into history. It is the
+        // one field in the hook contract aimed at the OPERATOR -- "Warning
+        // message shown to the user. In Agent SDK and `--output-format
+        // stream-json` output, it can arrive as an `SDKInformationalMessage`"
+        // -- and `additionalContext` beside it is the field that talks to
+        // Claude. Appending it here turned a human-facing warning into model
+        // context, so a hook could not warn an operator without also steering
+        // the turn. It now reaches the operator through
+        // `core/hook_notice.zig`: the stream-json writer subscribes and renders
+        // it as a `system`/`info` line, and every other front end -- the
+        // interactive REPL, `--output-format text`, `--output-format json` --
+        // gets the emitter's stderr fallback, so the field is delivered in all
+        // of them rather than in one.
         const reason: ?[]u8 = blk: {
             const r = result.stop_reason orelse (if (result.output.len > 0) result.output else null);
             if (r) |v| break :blk self.allocator.dupe(u8, v) catch null;
             break :blk null;
         };
-        return .{ .blocked = result.blocked, .reason = reason };
+        return .{
+            .blocked = result.blocked,
+            .reason = reason,
+            .initial_user_message = blk: {
+                const m = result.initial_user_message orelse break :blk null;
+                if (m.len == 0) break :blk null;
+                break :blk self.allocator.dupe(u8, m) catch null;
+            },
+        };
     }
 
     /// Fire `UserPromptExpansion` for a user-typed command that is about to
@@ -7832,8 +11292,9 @@ pub const AgentRuntime = struct {
     ///
     /// The docs describe `allowed-tools` as "the tools Claude may use without
     /// asking during the turn that invoked the command" -- a grant, never a
-    /// restriction (the narrowing half is `disallowed-tools`, handled by
-    /// `setActiveSkillRestriction`), and scoped to that one turn. Both halves
+    /// restriction (the narrowing half is `disallowed-tools`, handled for a
+    /// user-invoked turn by `setTurnSkillRestriction`), and scoped to that one
+    /// turn. Both halves
     /// of that sentence are load-bearing here:
     ///
     ///   * **the turn.** The caller must pair this with
@@ -7979,6 +11440,119 @@ pub const AgentRuntime = struct {
             .source = "startup",
         });
         if (outcome.reason) |r| self.allocator.free(r);
+        // `initialUserMessage` is not something this function can act on: it
+        // is a TURN, and only the driver that owns the turn loop can run one.
+        // Parked here for `takePendingInitialUserMessage`, which the
+        // non-interactive driver calls before it sends the typed prompt. An
+        // unclaimed message is freed at runtime teardown rather than acted
+        // on, which is the right answer for the interactive REPL -- the
+        // documented field applies "in non-interactive mode with the `-p`
+        // flag".
+        if (outcome.initial_user_message) |m| {
+            if (self.pending_initial_user_message) |old| self.allocator.free(old);
+            self.pending_initial_user_message = m;
+        }
+    }
+
+    /// Take ownership of the first user message a `SessionStart` hook supplied,
+    /// or null when no hook supplied one. The caller frees it.
+    ///
+    /// "String used as the first user message of the session, in
+    /// non-interactive mode with the `-p` flag. It becomes the first turn even
+    /// if you pass no prompt. A prompt you do pass follows as the next turn."
+    /// Running it is the caller's job: this type owns a turn loop that starts
+    /// from a prompt it is handed, so a driver that wants two turns has to ask
+    /// for two turns. `sdk/headless.zig` is that driver.
+    ///
+    /// Fires `SessionStart` if it has not fired yet, so the caller does not
+    /// have to know that the event is lazy -- and so the one caller that needs
+    /// the answer BEFORE the first turn gets it without the event firing twice
+    /// (`maybeFireSessionStart` is idempotent, and the in-turn call becomes
+    /// the no-op).
+    pub fn takePendingInitialUserMessage(self: *AgentRuntime) ?[]u8 {
+        self.maybeFireSessionStart();
+        const msg = self.pending_initial_user_message orelse return null;
+        self.pending_initial_user_message = null;
+        return msg;
+    }
+
+    /// Start the session's filesystem watcher, once, on the first turn.
+    ///
+    /// `FileChanged` is documented to be detected "with a filesystem watcher,
+    /// not by inspecting tool calls, so it runs the hook no matter what
+    /// changed the file: an `Edit` or `Write` tool call, a script Claude runs
+    /// with `Bash`, or a process outside Claude Code entirely". This is the
+    /// place that makes that true for a zcode session: without it the event
+    /// could only ever report zcode's own file-writing tools, which is the one
+    /// implementation the docs rule out.
+    ///
+    /// `ConfigChange` -- "Runs when a configuration file changes during a
+    /// session" -- needs the same watcher for the same reason, and used to get
+    /// nothing. Its two callers (`/config set`, `/reload-skills`) are both
+    /// REPL commands that rewrite no file, so the event could only ever report
+    /// a change zcode itself made through one of its own menus. Anything else
+    /// that rewrote `.claude/settings.json` mid-session -- a `Bash` command, a
+    /// teammate's `git pull`, the operator in another editor -- was invisible,
+    /// which is the whole of what an auditing hook is configured to see. So a
+    /// session that configures a ConfigChange hook now starts the watcher even
+    /// with no FileChanged matcher at all, over the settings files
+    /// `hooks.configChangeWatchTargets` names.
+    ///
+    /// The FileChanged watch list is the set of literal filenames the
+    /// configured matchers name (`hooks.fileChangedWatchNames`). When BOTH
+    /// that list is empty and no ConfigChange hook is configured, nothing is
+    /// allocated and no thread is spawned -- "Claude Code starts the watcher
+    /// only when something names a file to watch."
+    ///
+    /// Only the root runtime watches: a sub-agent shares its parent's session
+    /// and working directory, so a second watcher would just fire every hook
+    /// twice.
+    fn maybeStartFileWatcher(self: *AgentRuntime) void {
+        if (!hooksLiveEnabled()) return;
+        if (self.file_watcher_checked) return;
+        self.file_watcher_checked = true;
+
+        const names = hooks_mod.fileChangedWatchNames(self.allocator, self.cwd) catch return;
+        defer hooks_mod.freeNames(self.allocator, names);
+        const watch_config = hooks_mod.hasConfiguredEvent(self.allocator, self.cwd, .config_change);
+        if (names.len == 0 and !watch_config) return;
+
+        const watcher = self.allocator.create(file_watcher_mod.Watcher) catch return;
+        watcher.* = file_watcher_mod.Watcher.init(self.allocator, .{
+            .cwd = self.cwd,
+            .session_id = self.session_id,
+            .transcript_path = self.transcript_path,
+            .permission_mode = self.effectiveLivePermissionModeString(),
+            .mcp_ctx = @ptrCast(self.mcp),
+        }) catch {
+            self.allocator.destroy(watcher);
+            return;
+        };
+        for (names) |name| watcher.addWatchName(name) catch {};
+        if (watch_config) {
+            if (hooks_mod.configChangeWatchTargets(self.allocator, self.cwd)) |targets| {
+                defer hooks_mod.freeConfigWatchTargets(self.allocator, targets);
+                for (targets) |t| watcher.addConfigPath(t.path, t.source) catch {};
+            } else |_| {}
+        }
+        if (watcher.count() == 0) {
+            watcher.deinit();
+            self.allocator.destroy(watcher);
+            return;
+        }
+        watcher.start();
+        self.file_watcher = watcher;
+    }
+
+    /// Stop and free the FileChanged watcher. Called from `deinit` once every
+    /// background thread that could still be writing files has been joined, so
+    /// the watcher's final poll sees the session's last changes.
+    fn stopFileWatcher(self: *AgentRuntime) void {
+        if (self.file_watcher) |watcher| {
+            self.file_watcher = null;
+            watcher.deinit();
+            self.allocator.destroy(watcher);
+        }
     }
 
     /// Fire SessionEnd once at teardown. Reason "exit". Best-effort: a block has
@@ -8072,6 +11646,68 @@ pub const AgentRuntime = struct {
         result.deinit(self.allocator);
     }
 
+    /// Fire `MessageDisplay` once for a completed assistant message.
+    ///
+    /// The event had an enum entry and a canonical name but NO call site
+    /// anywhere in the tree, so every `MessageDisplay` hook an operator
+    /// configured was parsed, matched, and then never run -- the quiet kind of
+    /// gap where the settings file looks right and nothing happens.
+    ///
+    /// zcode emits exactly ONE batch per message: `index` 0, `final` true,
+    /// and the whole message text in `delta`. That is the documented
+    /// non-interactive contract verbatim -- "In non-interactive runs,
+    /// including Agent SDK queries and `claude -p`, MessageDisplay runs once
+    /// per assistant message instead of once per batch of lines. The single
+    /// call arrives after the message completes and carries the full message
+    /// text: `index` is `0`, `final` is `true`, and `delta` holds the entire
+    /// message." It is also a correct (if coarse) interactive run: the
+    /// interactive contract's own invariant is "each message has exactly one
+    /// final batch", and the docs state a collecting hook "receives the same
+    /// total text in both modes". Splitting an interactive run into per-line
+    /// batches would need a streaming display seam zcode does not have, and
+    /// inventing intermediate `final: false` batches that do not correspond
+    /// to anything actually painted would be worse than one honest batch.
+    ///
+    /// Called once per model response, from the point the round's assistant
+    /// text is settled -- NOT per streamed line and not per turn, so a turn
+    /// with three tool rounds fires three times (three messages) and a
+    /// tool-call-only round with no text fires not at all, because nothing
+    /// was displayed.
+    ///
+    /// Fire-and-forget, like `fireNotificationHook`/`fireStopFailureHook`:
+    /// MessageDisplay is not blocking-capable
+    /// (`hook_event.isBlockingCapable(.message_display) == false`) and its
+    /// exit code is documented as ignored ("The original text is displayed").
+    /// The `displayContent` output field, which would substitute the text on
+    /// screen only, is deliberately not honoured yet: it changes nothing the
+    /// model or the transcript sees, and zcode has no display-substitution
+    /// seam to apply it at.
+    fn fireMessageDisplayHook(self: *AgentRuntime, message_text: []const u8) void {
+        if (!hooksLiveEnabled()) return;
+        if (message_text.len == 0) return;
+        // Minted here, after the enabled check, so a run with no hooks never
+        // touches the RNG. One id per message, which is all the documented
+        // "stable across every batch of the same message" needs when there is
+        // exactly one batch.
+        var msg_id: [36]u8 = undefined;
+        uuid_mod.v4Hex(&msg_id);
+        var result = hooks_mod.runEvent(self.allocator, .{
+            .event = .message_display,
+            .cwd = self.cwd,
+            .message_id = &msg_id,
+            .message_index = 0,
+            .message_final = true,
+            .message_delta = message_text,
+            .session_id = self.session_id,
+            .transcript_path = self.transcript_path,
+            .prompt_id = self.promptId(),
+            .agent_id = self.agentId(),
+            .mcp_ctx = @ptrCast(self.mcp),
+            .permission_mode = self.effectiveLivePermissionModeString(),
+        }) catch return;
+        result.deinit(self.allocator);
+    }
+
     /// hooks-permissions-03: fire one `InstructionsLoaded` per memory file
     /// `self.instruction_cache` just (re-)discovered (called immediately
     /// after a genuine cache miss -- see the `prompt_engine.build` call
@@ -8145,28 +11781,29 @@ pub const AgentRuntime = struct {
         result.deinit(self.allocator);
     }
 
-    /// hooks-permissions-03: fire `WorktreeCreate` after a fresh per-agent
-    /// worktree is created for an AgentRun with `isolation:"worktree"`
-    /// (`resolveChildCwd` above). `name` is the worktree's basename (e.g.
-    /// "agent-<suffix>") -- the reference schema is `{name: string}`. Also
-    /// covered: the model-facing EnterWorktree tool
-    /// (tools/tool_dispatch.zig's own `fireWorktreeCreateHook`, a plain
-    /// cwd-only firing since that dispatch layer has no session/runtime
-    /// context). Fire-and-forget, like `fireNotificationHook`.
-    fn fireWorktreeCreateHook(self: *AgentRuntime, worktree_path: []const u8) void {
-        if (!hooksLiveEnabled()) return;
-        var result = hooks_mod.runEvent(self.allocator, .{
+    /// hooks-permissions-03 / bench-r21: this session's base context for the
+    /// `WorktreeCreate` event fired when an Agent spawn with
+    /// `isolation: worktree` creates its worktree (`resolveChildCwd` above).
+    ///
+    /// This runtime does NOT fire the event itself: `WorktreeCreate` is not an
+    /// observer of worktree creation, it IS worktree creation ("Configuring a
+    /// WorktreeCreate hook replaces that default git behavior [...] must
+    /// return the path to the created worktree directory"), so the one place
+    /// that knows the whole contract -- `cli/worktree_launch` -- fires it and
+    /// reads the path back. What is left here is the half only a live runtime
+    /// knows: the base fields every hook call carries. `event`, `cwd` and
+    /// `worktree_name` are filled in by `worktree_launch`, which owns them.
+    fn worktreeCreateHookContext(self: *AgentRuntime) hooks_mod.HookContext {
+        return .{
             .event = .worktree_create,
             .cwd = self.cwd,
-            .worktree_name = std.fs.path.basename(worktree_path),
             .session_id = self.session_id,
             .transcript_path = self.transcript_path,
             .prompt_id = self.promptId(),
             .agent_id = self.agentId(),
             .mcp_ctx = @ptrCast(self.mcp),
             .permission_mode = self.effectiveLivePermissionModeString(),
-        }) catch return;
-        result.deinit(self.allocator);
+        };
     }
 
     /// hooks-permissions-03: fire `WorktreeRemove` wherever an AgentRun's
@@ -8271,6 +11908,15 @@ pub const AgentRuntime = struct {
             if (resp.additional_context) |ac| {
                 if (ac.len > 0) self.appendHistoryTurn(.system, ac) catch {};
             }
+            // A background hook's `systemMessage` goes to the MODEL, which is
+            // the reverse of the synchronous rule: "Claude Code delivers the
+            // `additionalContext` and `systemMessage` fields ... to Claude on
+            // the next conversation turn ... Unlike a synchronous hook's
+            // `systemMessage`, neither field is shown to you." So it is
+            // appended here and never broadcast to `core/hook_notice.zig`.
+            if (resp.system_message) |sm| {
+                if (sm.len > 0) self.appendHistoryTurn(.system, sm) catch {};
+            }
             if (resp.rewake) {
                 const reason = resp.reason orelse "A background hook requested the agent continue.";
                 const msg = std.fmt.allocPrint(
@@ -8366,6 +12012,53 @@ pub const AgentRuntime = struct {
         try self.appendHistoryTurn(.system, block);
     }
 
+    /// Is an automatic compaction due, going by what the PROVIDER said the
+    /// last request occupied?
+    ///
+    /// This is the bridge the hook-firing compaction path was missing. zcode
+    /// has two compaction paths and they were reading different numbers:
+    ///
+    ///   * `compaction.maybeCompact`, called from `prompt_engine.build` on
+    ///     every prompt build, decides from LOCALLY ESTIMATED history tokens
+    ///     against a percentage of the input budget -- and fires no hook at
+    ///     all, because it is a history transform with no session around it.
+    ///   * `forceCompactionWithInstructions`, which fires PreCompact,
+    ///     SessionStart(compact) and PostCompact, was reachable only from
+    ///     `/compact` or from a MODEL-emitted `control.compact` action.
+    ///
+    /// So "Auto-compact when the conversation reaches the auto-compact window"
+    /// -- the documented `auto` matcher for both compaction events -- had no
+    /// trigger: the window is an absolute token count
+    /// (`settings-reference`: `autoCompactWindow`, "how full the context
+    /// window gets before Claude Code compacts automatically"), the only
+    /// honest measure of "how full" is the provider's own reported usage, and
+    /// nothing compared the two. A session could sit far past its window
+    /// without either hook ever running.
+    ///
+    /// `autoCompactEnabled: false` means auto-compaction must not fire at all,
+    /// so neither must its events; that is the one gate that belongs here
+    /// rather than in the latch, because it is configuration, not state.
+    /// `auto_compact_latch` owns the rest: one decision per response, no
+    /// decision before the first response, the threshold comparison, and the
+    /// breaker that refuses to pay for another compaction when the provider's
+    /// number has not come down since the last one. Its doc comment carries
+    /// the reasoning for each.
+    ///
+    /// Consuming (not merely reading) the latch is why this takes `self` by
+    /// pointer and is not a predicate: asking the question commits the answer.
+    fn autoCompactDueFromReportedUsage(self: *AgentRuntime) bool {
+        if (!self.cfg.auto_compact_enabled) return false;
+        return self.auto_compact_latch.decide(
+            self.token_status.responses,
+            self.token_status.contextOccupiedTokens(),
+            autocompact_threshold.sessionAutoCompactThreshold(
+                self.cfg.model_context_window,
+                self.cfg.reserved_output_tokens,
+                self.cfg.auto_compact_window,
+            ),
+        );
+    }
+
     /// Run a compaction with the given trigger ("manual" for `/compact`, "auto"
     /// for the in-turn auto-compaction control action). Fires PreCompact before
     /// the summarizer, SessionStart and PostCompact after a successful
@@ -8387,6 +12080,11 @@ pub const AgentRuntime = struct {
     /// is "manual" for the explicit `/compact` path and "auto" for the in-turn
     /// auto-compaction control action.
     pub fn forceCompactionWithInstructions(self: *AgentRuntime, trigger: []const u8, user_instructions: []const u8) !void {
+        // Cleared up front and set once the PreCompact veto is past, so a
+        // caller can tell a real compaction from a vetoed one. See the field's
+        // doc comment.
+        self.last_forced_compaction_applied = false;
+
         // Phase 5 (hooks-01) + Phase 8 (compaction-05): PreCompact fires before
         // compaction runs, on both the settings.json hook path and the plugin
         // subprocess path. `trigger` is "manual" for the explicit `/compact`
@@ -8450,10 +12148,32 @@ pub const AgentRuntime = struct {
         // reference consecutiveFailures guard (autoCompact.ts:257-265, :334-350).
         var adapter_storage: ?types.ProviderAdapter = null;
         defer if (adapter_storage) |*a| a.deinit(self.allocator);
+
+        // bench-r18: the tool set this session advertises, so the
+        // summarisation request below is shaped like the conversation turn it
+        // is -- `tools` present, `tool_choice: none`. Assembled here, where
+        // the session's mode, agent, flags and rule store are all in hand,
+        // and owned for the whole call because the summarizer runs inside
+        // `agent_history.forceCompaction`.
+        //
+        // A failure to assemble it degrades to no tools rather than aborting:
+        // a compaction that does not happen costs the session its context,
+        // which is strictly worse than one that goes out unshaped.
+        const summarizer_tools: ?AdvertisedToolSet = self.collectAdvertisedToolSet(.{
+            .mode = agent_tools.effectiveMode(self.active_agent, .execution),
+            .read_only_tools = false,
+            .drop_git_tools_outside_repo = true,
+        }) catch null;
+        defer if (summarizer_tools) |set| {
+            tool_registry.freeSchemas(self.allocator, set.schemas);
+            tool_registry.freeToolNames(self.allocator, set.deferred_mcp_names);
+        };
+
         var summarizer_ctx = SummarizerCtx{
             .adapter = undefined,
             .model = "",
             .allocator = self.allocator,
+            .tool_schemas = if (summarizer_tools) |set| set.schemas else &.{},
         };
         var summarizer: ?compaction_mod.Summarizer = null;
 
@@ -8489,7 +12209,7 @@ pub const AgentRuntime = struct {
         // the typed `CompactTrigger` the boundary marker records. Unknown values
         // (none today) default to auto.
         const compact_trigger = types.CompactTrigger.fromString(trigger) orelse .auto;
-        try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
+        const did_compact = try agent_history.forceCompaction(&self.history, &self.snapshot, self.session_id, self.cfg.model_context_window, self.cfg.reserved_output_tokens, self.cfg.reserved_reasoning_tokens, summarizer, merged_instructions, compact_trigger);
 
         // Update the circuit breaker from the actual model-call outcome. The
         // summarizer records whether `llmCompact` returned a non-null summary;
@@ -8506,18 +12226,37 @@ pub const AgentRuntime = struct {
             }
         }
 
+        // What the flag MEANS: did this call rewrite the conversation? Set from
+        // what the compaction reported, and only now that it has run -- a
+        // value written before the call can only ever say "the hooks did not
+        // veto", and both consumers read it as "there is something to rebuild
+        // the wire conversation from".
+        self.last_forced_compaction_applied = did_compact;
+
+        // Nothing was rewritten, so nothing downstream is true: PostCompact
+        // must not claim "Claude Code completes a compact operation", the
+        // post-compact SessionStart has no continuation to seed, there are no
+        // freed tokens to restore files into and no stale count to suppress the
+        // near-capacity warning over. Returning here keeps a no-op compaction
+        // from costing two hook fires and a file re-read every time.
+        if (!did_compact) return;
+
         // Phase 8 (compaction-05): SessionStart fires after a successful
         // compaction with trigger "compact", so a session-start hook can restore
         // CLAUDE.md / re-emit project context for the post-compact continuation
         // (reference: processSessionStartHooks('compact')). Distinct from the
         // once-per-session startup SessionStart (source "startup").
         {
-            const ss = self.fireLifecycleHook(.{
+            var ss = self.fireLifecycleHook(.{
                 .event = .session_start,
                 .cwd = self.cwd,
                 .source = "compact",
             });
-            if (ss.reason) |r| self.allocator.free(r);
+            // A compact-source SessionStart is not the start of the session,
+            // so its `initialUserMessage` has no first turn to become: the
+            // documented field is "the first user message of the session".
+            // Freed with the rest of the outcome.
+            ss.deinit(self.allocator);
         }
         _ = self.firePluginCompactionEvent(.session_start, "compact", "");
 
@@ -8525,11 +12264,18 @@ pub const AgentRuntime = struct {
         // compaction completes, on both the settings.json hook path and the
         // plugin path, carrying the FINAL summary text. Any additionalContext a
         // settings hook injects lands in history for the next turn.
+        // "PostCompact hooks receive `trigger` and `compact_summary`. The
+        // `compact_summary` field contains the conversation summary generated
+        // by the compact operation." `handoff_summary` IS that text -- the
+        // plugin path below was already handed it, while the settings.json
+        // path shipped the event with neither field, so a hook configured
+        // exactly as the docs describe saw an empty payload.
         const summary = self.snapshot.handoff_summary;
         const post = self.fireLifecycleHook(.{
             .event = .post_compact,
             .cwd = self.cwd,
             .trigger = trigger,
+            .compact_summary = summary,
         });
         if (post.reason) |r| self.allocator.free(r);
         _ = self.firePluginCompactionEvent(.post_compact, trigger, summary);
@@ -8579,6 +12325,29 @@ pub const AgentRuntime = struct {
     /// `model: inherit` is a non-empty field and therefore wins, leaving the
     /// child on the conversation's model.
     ///
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` inverts exactly that: "While
+    /// CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, Claude Code ignores the `model`
+    /// field in subagent definitions, and Claude can't pass a model when it
+    /// starts a subagent." So the forced arm is checked FIRST and skips both
+    /// tests below -- an administrator sets the pair to keep every delegated
+    /// turn on one approved model, and the two sources that would outrank it
+    /// unforced are written by the repository and by the model.
+    ///
+    /// Skipping the tests is not the whole of "ignores", though, and this
+    /// function cannot finish the job on its own: both sources are APPLIED to
+    /// the child before it runs, by `activateSpawnedAgentByName` and by
+    /// `applyModelOverride` at the spawn site, and both accept a
+    /// `provider/model` token. Overwriting the model half here would leave the
+    /// child on the provider the ignored source named. So each spawn site skips
+    /// its source outright under the force, and this function only has to put
+    /// the forced model on a child nothing else has moved.
+    ///
+    /// `model_pinned` is the one spawn mode that is exempt: a `/subtask` fork
+    /// "always runs on your model -- a `model` override is ignored", and its
+    /// `explicit_model` IS the conversation's own model rather than a choice
+    /// anyone made. Forcing it would move a fork off the conversation it is a
+    /// fork of.
+    ///
     /// Best-effort by construction: an OOM building the joined prompt or an
     /// unusable model string leaves the child on its inherited settings
     /// rather than failing a spawn the operator did not ask to fail.
@@ -8586,7 +12355,12 @@ pub const AgentRuntime = struct {
         child: *AgentRuntime,
         append_system_prompt: []const u8,
         explicit_model: ?[]const u8,
+        model_pinned: bool,
     ) void {
+        // `model_pinned` IS "this child is a fork" at this seam, and the
+        // subagent-scoped defaults have the same exemption the model does:
+        // "it doesn't apply to forks, forked skills, or teammates".
+        child.fork_scope = model_pinned;
         if (append_system_prompt.len > 0) {
             const base: []const u8 = if (child.active_agent) |spec| spec.system_prompt else "";
             if (subagent_scope.joinSystemPrompt(child.allocator, base, append_system_prompt)) |joined| {
@@ -8595,14 +12369,29 @@ pub const AgentRuntime = struct {
             } else |_| {}
         }
 
+        if (!model_pinned) {
+            if (subagent_scope.forcedModelFromEnv()) |forced| {
+                applyEnvSubagentModel(child, forced);
+                return;
+            }
+        }
+
         if (explicit_model != null) return;
         if (child.active_agent) |spec| {
             if (std.mem.trim(u8, spec.model, " \t\r\n").len > 0) return;
         }
         const requested = subagent_scope.defaultModelFromEnv() orelse return;
-        // "Accepts an alias such as `haiku` or a full model name", so the
-        // value goes through the same alias resolver `--model` uses; a custom
-        // name passes through unchanged.
+        applyEnvSubagentModel(child, requested);
+    }
+
+    /// Put `requested` (a `CLAUDE_CODE_SUBAGENT_MODEL` value) on `child`.
+    ///
+    /// "Accepts an alias such as `haiku` or a full model name", so the value
+    /// goes through the same alias resolver `--model` uses; a custom name
+    /// passes through unchanged. `applyModelOverride` then runs the
+    /// resolve-then-constrain pass over the result, so an operator's fleet-wide
+    /// model is still subject to their own `availableModels` policy.
+    fn applyEnvSubagentModel(child: *AgentRuntime, requested: []const u8) void {
         const resolved = model_alias_mod.resolve(child.allocator, requested) catch return;
         defer resolved.deinit(child.allocator);
         child.applyModelOverride(resolved.model) catch {};
@@ -8646,7 +12435,7 @@ pub const AgentRuntime = struct {
         // "apart from a forked subagent, which reuses the conversation's own
         // prompt": --append-subagent-system-prompt is the one piece of
         // subagent scope a fork does NOT take.
-        return self.spawnBackgroundAgent(forked, false, slot_handed_off);
+        return self.spawnBackgroundAgent(forked, true, slot_handed_off);
     }
 
     /// Render `history` as a flat `role: content` transcript and seed it
@@ -8717,7 +12506,13 @@ pub const AgentRuntime = struct {
         self.background_threads.clearRetainingCapacity();
     }
 
-    /// `apply_prompt_append` is false only for a fork; see `spawnForkAgent`.
+    /// `is_fork` marks the one spawn mode with two documented exemptions (see
+    /// `spawnForkAgent`): a fork takes neither
+    /// `--append-subagent-system-prompt` ("apart from a forked subagent, which
+    /// reuses the conversation's own prompt") nor a subagent-model override
+    /// ("always runs on your model"), the latter including the fleet-wide
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` -- its `config.model` is the
+    /// conversation's own model, not a choice anyone made.
     ///
     /// `slot_handed_off` is the `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` slot
     /// `spawnChildAgentWithAdmission` took for this spawn. It is set true only once a
@@ -8730,7 +12525,7 @@ pub const AgentRuntime = struct {
     fn spawnBackgroundAgent(
         self: *AgentRuntime,
         config: @import("tools/agent.zig").AgentRunConfig,
-        apply_prompt_append: bool,
+        is_fork: bool,
         slot_handed_off: *bool,
     ) ![]u8 {
         // swarm-tasks-11: resolve the background agent's working directory from
@@ -8792,7 +12587,7 @@ pub const AgentRuntime = struct {
         errdefer self.allocator.free(task_id_owned);
         const task_id_for_return = try self.allocator.dupe(u8, task_id_slice);
         defer self.allocator.free(task_id_for_return);
-        if (task_mod.taskUpdate(self.allocator, self.cwd, task_id_owned, null, null, "running", "background agent started", null)) |updated| {
+        if (task_mod.taskUpdateInternal(self.allocator, self.cwd, task_id_owned, null, null, "running", "background agent started", null)) |updated| {
             self.allocator.free(updated);
         } else |_| {}
 
@@ -8833,9 +12628,20 @@ pub const AgentRuntime = struct {
             strict: bool,
             yolo_mode: bool,
             depth: u8,
+            /// The launch posture of the RUN this background agent belongs to,
+            /// carried from the parent for the same reason `depth` is: a
+            /// documented switch scoped to "non-interactive mode" has to mean
+            /// the process's mode at every depth. See
+            /// `AgentRuntime.session_interactive`.
+            session_interactive: bool,
             /// `cfg.append_subagent_system_prompt`, or "" for a fork. Borrowed
             /// from `cfg`, which outlives every background thread.
             subagent_system_prompt_append: []const u8,
+            /// True for a fork, whose `model` is the conversation's own model
+            /// rather than a selection: it is applied even under
+            /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, and the force does not
+            /// replace it. See `spawnBackgroundAgent`'s `is_fork`.
+            model_pinned: bool,
             prompt: []u8,
             agent: ?[]u8,
             model: ?[]u8,
@@ -8885,6 +12691,18 @@ pub const AgentRuntime = struct {
                     ctx.allocator.destroy(ctx);
                 }
 
+                // bench-r14: deliberately NO `approval_delegate` here, unlike
+                // the synchronous Task/skill forks. This child runs on its
+                // own thread while the parent keeps reading the terminal, so
+                // handing it the parent's approver would race two readers for
+                // stdin and pop a prompt in the middle of an unrelated turn.
+                // A background agent is therefore an unattended run: under a
+                // prompting mode its ask-tier calls are refused, exactly as
+                // they are in a `-p` run, and the refusal is reported in the
+                // task notification rather than silently dropped. Running
+                // background work that needs to write means naming a posture
+                // that does not ask (`--permission-mode acceptEdits`, a
+                // `permissions.allow` rule, `bypassPermissions`).
                 var child = AgentRuntime.init(
                     ctx.allocator,
                     ctx.cwd,
@@ -8907,6 +12725,7 @@ pub const AgentRuntime = struct {
                 };
                 defer child.deinit();
                 child.depth = ctx.depth + 1;
+                child.session_interactive = ctx.session_interactive;
                 // swarm-tasks-17: bind the rolling-summary target so the child's
                 // round loop writes periodic progress into this task record.
                 // ctx.task_cwd / ctx.task_id outlive the child (freed in the run
@@ -8916,15 +12735,26 @@ pub const AgentRuntime = struct {
                 child.bg_summary_cfg = summary_cadence_mod.Config.fromEnv();
                 if (ctx.max_rounds) |mr| child.max_tool_rounds_override = mr;
                 if (ctx.agent) |agent_name_inner| {
-                    _ = child.activateAgentByName(agent_name_inner) catch |err| {
+                    // Same force rule as the foreground spawn: the
+                    // definition's `model:` is ignored while
+                    // CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on.
+                    // Same owned-message rule as the foreground spawn above.
+                    if (child.activateSpawnedAgentByName(agent_name_inner)) |activation_msg| {
+                        ctx.allocator.free(activation_msg);
+                    } else |err| {
                         const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed to activate agent: {s}", .{@errorName(err)}) catch return;
                         defer ctx.allocator.free(msg);
                         finishBackgroundAgentTask(ctx.allocator, ctx.task_cwd, ctx.task_id, "failed", msg);
                         writeTaskNotification(ctx.allocator, msg);
                         return;
-                    };
+                    }
                 }
-                if (ctx.model) |model_ref_inner| {
+                // The force arm ignores the model Claude passed outright
+                // ("Claude can't pass a model when it starts a subagent"); a
+                // fork's pinned model is not that model and still applies.
+                const caller_model_applies = ctx.model_pinned or
+                    subagent_scope.forcedModelFromEnv() == null;
+                if (if (caller_model_applies) ctx.model else null) |model_ref_inner| {
                     child.applyModelOverride(model_ref_inner) catch |err| {
                         const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed to apply model override: {s}", .{@errorName(err)}) catch return;
                         defer ctx.allocator.free(msg);
@@ -8934,8 +12764,10 @@ pub const AgentRuntime = struct {
                     };
                 }
                 // Same per-child scope the foreground path applies, after the
-                // two sources that outrank CLAUDE_CODE_SUBAGENT_MODEL.
-                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model);
+                // two sources that outrank CLAUDE_CODE_SUBAGENT_MODEL -- and
+                // which it in turn outranks under
+                // CLAUDE_CODE_SUBAGENT_MODEL_FORCE.
+                applySubagentScope(&child, ctx.subagent_system_prompt_append, ctx.model, ctx.model_pinned);
 
                 const result = child.handlePrompt(ctx.prompt) catch |err| {
                     const msg = std.fmt.allocPrint(ctx.allocator, "Background agent failed: {s}", .{@errorName(err)}) catch return;
@@ -8978,7 +12810,9 @@ pub const AgentRuntime = struct {
             .strict = self.strict,
             .yolo_mode = self.yolo_mode,
             .depth = self.depth,
-            .subagent_system_prompt_append = if (apply_prompt_append) self.cfg.append_subagent_system_prompt else "",
+            .session_interactive = self.session_interactive,
+            .subagent_system_prompt_append = if (is_fork) "" else self.cfg.append_subagent_system_prompt,
+            .model_pinned = is_fork,
             .prompt = prompt_owned,
             .agent = agent_name,
             .model = model_ref,
@@ -9049,9 +12883,17 @@ pub const AgentRuntime = struct {
         return null;
     }
 
+    /// Record a finished background agent's own outcome on its task.
+    ///
+    /// `taskUpdateInternal`, not `taskUpdate`: this is zcode's bookkeeping, not
+    /// a model-driven `TaskUpdate` call, and the function is `void` with no
+    /// caller that could retry. A `TaskCompleted` hook that vetoed the
+    /// transition here would leave an agent that really did finish recorded as
+    /// `running` with nothing left to resolve it -- see
+    /// `task.TaskCompletedGate.internal`.
     fn finishBackgroundAgentTask(allocator: std.mem.Allocator, cwd: []const u8, task_id: []const u8, status: []const u8, output: []const u8) void {
         const task_mod = @import("tools/task.zig");
-        const updated = task_mod.taskUpdate(allocator, cwd, task_id, null, null, status, output, null) catch return;
+        const updated = task_mod.taskUpdateInternal(allocator, cwd, task_id, null, null, status, output, null) catch return;
         allocator.free(updated);
     }
 
@@ -9102,6 +12944,27 @@ pub const AgentRuntime = struct {
         ) catch {};
     }
 
+    /// A snapshot of the most recent model response's own token usage, taken
+    /// under the token-status lock so it cannot be read mid-update.
+    ///
+    /// Read at two moments, both chosen so the snapshot really is the usage of
+    /// the response in question: right after a tool trace is recorded (the
+    /// requesting response is the newest one, and no further request has been
+    /// sent), and at the end of a turn (the response that produced the final
+    /// text is the newest one). Zero when no response has come back at all.
+    pub fn lastResponseUsage(self: *AgentRuntime) ResponseUsage {
+        self.token_status_lock.lock(core_rt.io) catch {};
+        defer self.token_status_lock.unlock(core_rt.io);
+        if (self.token_status.responses == 0) return .{};
+        return .{
+            .input_tokens = self.token_status.last_input_tokens,
+            .output_tokens = self.token_status.last_output_tokens,
+            .cache_read_input_tokens = self.token_status.last_cache_read_tokens,
+            .cache_creation_input_tokens = self.token_status.last_cache_creation_tokens,
+            .response_index = self.token_status.responses,
+        };
+    }
+
     pub fn statusMetrics(self: *AgentRuntime) repl.StatusMetrics {
         return agent_history.statusMetrics(&self.token_status, &self.token_status_lock, self.active_provider, self.active_model);
     }
@@ -9134,55 +12997,26 @@ pub const AgentRuntime = struct {
         var owned_tool_schemas: ?[]types.ToolSchema = null;
         defer if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
 
+        // `prompt inspect` is the oracle for what a real turn advertises, so
+        // it has to show the same deferred MCP set a real turn would.
+        var owned_deferred_mcp_names: ?[][]const u8 = null;
+        defer if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
+
         const effective_mode = agent_tools.effectiveMode(self.active_agent, .execution);
         const read_only_tools = effective_mode == .planning or effective_mode == .review;
-        var tool_schemas: []types.ToolSchema = blk: {
-            const all_schemas = try tool_registry.collectSchemas(
-                self.allocator,
-                if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null,
-                self.browser,
-            );
-            if (read_only_tools) {
-                const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
-                tool_registry.freeSchemas(self.allocator, all_schemas);
-                owned_tool_schemas = filtered;
-                break :blk filtered;
-            }
-            owned_tool_schemas = all_schemas;
-            break :blk all_schemas;
-        };
-
-        if (self.active_agent) |agent| {
-            if (agent.tools.len > 0 and !agents_mod.allowsAllTools(&agent)) {
-                const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
-                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                owned_tool_schemas = filtered;
-                tool_schemas = filtered;
-            }
-        }
-
-        // cli-flags-04: keep `prompt inspect --json` (the acceptance-test
-        // oracle for this flag family) honest about what a real turn would
-        // actually advertise.
-        if (agent_tools.hasCliToolFilters(self.cfg)) {
-            const filtered = try agent_tools.filterByCliToolFlags(self.allocator, tool_schemas, self.cfg);
-            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-            owned_tool_schemas = filtered;
-            tool_schemas = filtered;
-        }
-
-        // bench-r3: and the same removal pass a real turn applies, so the
-        // oracle reports the tool set a turn would actually advertise under
-        // a bare deny rule / `CLAUDE_CODE_DISABLE_WEB_FETCH` / `--restricted`.
-        {
-            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
-            if (removal.any()) {
-                const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
-                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                owned_tool_schemas = filtered;
-                tool_schemas = filtered;
-            }
-        }
+        // bench-r18: the oracle now runs the SAME chain a round runs
+        // (`collectAdvertisedToolSet`) rather than its own transcription of
+        // it. `drop_git_tools_outside_repo` is false because this oracle has
+        // never reported that pass, and what `prompt inspect --json` prints
+        // is another lane's contract.
+        const advertised = try self.collectAdvertisedToolSet(.{
+            .mode = effective_mode,
+            .read_only_tools = read_only_tools,
+            .drop_git_tools_outside_repo = false,
+        });
+        owned_deferred_mcp_names = advertised.deferred_mcp_names;
+        owned_tool_schemas = advertised.schemas;
+        const tool_schemas: []types.ToolSchema = advertised.schemas;
 
         const working_context = try self.buildWorkingContext(user_turn, .{
             .round = 1,
@@ -9224,11 +13058,25 @@ pub const AgentRuntime = struct {
             !self.interactive,
             &self.permission_rules,
             self.additional_directories,
+            self.active_model,
+            self.omit_instruction_files,
         );
         defer built.envelope.deinit();
 
-        const mcp_instruction_delta = try self.collectMcpInstructionDeltas(tool_schemas, false);
+        const mcp_instruction_delta = try self.collectMcpInstructionDeltas(false);
         built.envelope.envelope.mcp_server_instructions = mcp_instruction_delta.instructions[0..mcp_instruction_delta.count];
+        if (owned_deferred_mcp_names) |names| {
+            built.envelope.envelope.deferred_mcp_tool_names = names;
+        }
+        // This is a diagnostic render of the SAME packet the turn would send,
+        // so it has to make the same two provider-shaped decisions the main
+        // loop makes -- otherwise the reported prompt size is of a packet
+        // nothing sends.
+        {
+            const native_mode = provider_caps.nativeToolsReliable(self.active_provider, false);
+            built.envelope.envelope.suppress_response_contract = native_mode;
+            built.envelope.envelope.native_tools_advertised = native_mode;
+        }
 
         var rendered = try prompt_engine.renderPromptPacket(self.allocator, &built.envelope.envelope);
         defer rendered.deinit(self.allocator);
@@ -9470,6 +13318,355 @@ test "bench-r4 subagent-scope: the documented default permits three layers and r
     defer alloc.free(refused);
     try testing.expect(tool_error_mod.isError(refused));
     try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.MAX_SPAWN_DEPTH_ENV) != null);
+}
+
+test "bench-r21 builtin lockdown: both variables refuse a built-in spawn before the nested loop" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+    // The harness session is `interactive = false`, which is the posture
+    // `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` is scoped to.
+    try testing.expect(!h.runtime.session_interactive);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // Background, so an ADMITTED spawn returns without a model round trip:
+    // these assertions are about the lockdown, not about a provider.
+    const explore = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "investigate",
+        .agent = "Explore",
+        .run_in_background = true,
+    };
+    const general = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "investigate",
+        .agent = "general-purpose",
+        .run_in_background = true,
+    };
+
+    // Neither variable set: the built-in types answer, which is the control
+    // the two scenarios below are measured against.
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), explore);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS | Disables the built-in Explore
+    // and Plan subagents." The refusal carries `tool_error.marker`, which is
+    // what makes it reach the model as a `tool_result` with `is_error: true`
+    // for this exact `tool_use` rather than as prose; and it is returned from
+    // the ADMISSION path, so no child runtime is built and no nested request
+    // is made. A switch that let the subagent run and threw its answer away
+    // would spend exactly the tokens the operator set it to save.
+    try env_mod.setOverride(subagent_scope.DISABLE_EXPLORE_PLAN_ENV, "1");
+    {
+        const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), explore);
+        defer alloc.free(refused);
+        try testing.expect(tool_error_mod.isError(refused));
+        try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.DISABLE_EXPLORE_PLAN_ENV) != null);
+    }
+    // It names two types, so the rest of the built-ins keep working.
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), general);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS | Disables all built-in
+    // subagent types in non-interactive mode." A SEPARATE switch with wider
+    // reach: `general-purpose` goes too. Read as a synonym of the variable
+    // above, half of each lockdown would go unenforced.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+    for ([_]@import("tools/agent.zig").AgentRunConfig{ explore, general }) |cfg| {
+        const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), cfg);
+        defer alloc.free(refused);
+        try testing.expect(tool_error_mod.isError(refused));
+        try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.SDK_DISABLE_BUILTIN_ENV) != null);
+    }
+
+    // ...and only in non-interactive mode: the same session launched as a REPL
+    // keeps every built-in type.
+    h.runtime.session_interactive = true;
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), explore);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+    h.runtime.session_interactive = false;
+}
+
+test "bench-r21 builtin lockdown: omitting subagent_type does not get past the SDK switch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+    try testing.expect(!h.runtime.session_interactive);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // "any other type -- or omitting it -- starts a fresh agent
+    // (general-purpose by default)", and `general-purpose` IS a built-in type
+    // -- the registry entry the `SubagentStart` payload already names for a
+    // spawn with no spec. So `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`, which
+    // "Disables all built-in subagent types in non-interactive mode", has to
+    // refuse this call exactly as it refuses the explicit spelling. Gated on
+    // the requested name instead of the effective one, the switch was
+    // bypassable by simply leaving the argument out -- the one spelling that
+    // takes no argument at all.
+    const omitted = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "investigate",
+        .run_in_background = true,
+    };
+    try testing.expect(omitted.agent == null);
+
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+    {
+        const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(refused);
+        try testing.expect(tool_error_mod.isError(refused));
+        try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.SDK_DISABLE_BUILTIN_ENV) != null);
+        // The refusal names the type it refused, which for an omitted
+        // argument is the default one.
+        try testing.expect(std.mem.indexOf(u8, refused, agents_mod.DEFAULT_TYPE_NAME) != null);
+    }
+
+    // The narrow switch names two types and `general-purpose` is neither, so
+    // an omitted argument still runs under it. Widening the effective-type
+    // resolution must not widen THIS variable's reach.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.DISABLE_EXPLORE_PLAN_ENV, "1");
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // ...and the SDK switch is still scoped to non-interactive runs.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+    h.runtime.session_interactive = true;
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+    h.runtime.session_interactive = false;
+}
+
+test "bench-r21 builtin lockdown: a user definition shadowing a built-in name is not disabled" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A workspace agent of the user's own, called `Explore`. The registry
+    // upserts case-insensitively, so this definition SHADOWS the built-in
+    // template -- and both variables are documented as disabling the BUILT-IN
+    // types, not every type that borrows one of their names.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/Explore.md",
+        .data = "---\nname: Explore\ndescription: my own explorer\n---\nbody\n",
+    });
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background thread this test spawns
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.DISABLE_EXPLORE_PLAN_ENV, "1");
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+
+    const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), .{
+        .prompt = "investigate",
+        .agent = "Explore",
+        .run_in_background = true,
+    });
+    defer alloc.free(allowed);
+    try testing.expect(!tool_error_mod.isError(allowed));
+}
+
+test "bench-r21 agent isolation: the Agent call's isolation outranks the frontmatter default" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Docs, "Isolate subagents with worktrees": "Ask Claude to \"use worktrees
+    // for your agents\", or add `isolation: worktree` to the frontmatter of a
+    // custom subagent."
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/wt-worker.md",
+        .data = "---\nname: wt-worker\ndescription: d\nisolation: worktree\n---\nbody\n",
+    });
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/plain.md",
+        .data = "---\nname: plain\ndescription: d\n---\nbody\n",
+    });
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const Config = @import("tools/agent.zig").AgentRunConfig;
+
+    // The frontmatter default, read because the Agent call named no isolation.
+    // Without this the subagent inherited the parent's cwd and its relative
+    // writes landed in the main checkout -- the exact conflict the field
+    // exists to prevent.
+    {
+        const iso = h.runtime.specIsolationAlloc(Config{ .prompt = "p", .agent = "wt-worker" });
+        defer if (iso) |s| alloc.free(s);
+        try testing.expect(iso != null);
+        try testing.expectEqualStrings("worktree", iso.?);
+    }
+
+    // The call's own argument outranks the file: the frontmatter is the
+    // agent's standing default, not an override of what the caller asked for.
+    {
+        const iso = h.runtime.specIsolationAlloc(Config{
+            .prompt = "p",
+            .agent = "wt-worker",
+            .isolation = "none",
+        });
+        try testing.expect(iso == null);
+    }
+
+    // A `cwd` override short-circuits the lookup: the two are mutually
+    // exclusive, so reading the file's default here would turn an explicit
+    // `cwd=` call into an `IsolationCwdConflict`.
+    {
+        const iso = h.runtime.specIsolationAlloc(Config{
+            .prompt = "p",
+            .agent = "wt-worker",
+            .cwd_override = "/tmp",
+        });
+        try testing.expect(iso == null);
+    }
+
+    // An agent that declares nothing, and a spawn that names no agent at all.
+    {
+        const iso = h.runtime.specIsolationAlloc(Config{ .prompt = "p", .agent = "plain" });
+        try testing.expect(iso == null);
+    }
+    {
+        const iso = h.runtime.specIsolationAlloc(Config{ .prompt = "p" });
+        try testing.expect(iso == null);
+    }
+}
+
+test "bench-r21 agent isolation: a subagent worktree leaves no branch in the repository" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const runGit = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) bool {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return false;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        }
+    }.run;
+    const gitOut = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) ?[]u8 {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return null;
+            defer a.free(res.stderr);
+            if (res.term != .exited or res.term.exited != 0) {
+                a.free(res.stdout);
+                return null;
+            }
+            return res.stdout;
+        }
+    }.run;
+
+    if (!runGit(alloc, root, &.{ "git", "init", "-q" })) return error.SkipZigTest;
+    _ = runGit(alloc, root, &.{ "git", "config", "user.email", "t@example.com" });
+    _ = runGit(alloc, root, &.{ "git", "config", "user.name", "T" });
+    _ = runGit(alloc, root, &.{ "git", "config", "commit.gpgsign", "false" });
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "seed.txt", .data = "seed\n" });
+    if (!runGit(alloc, root, &.{ "git", "add", "seed.txt" })) return error.SkipZigTest;
+    if (!runGit(alloc, root, &.{ "git", "commit", "-q", "-m", "init" })) return error.SkipZigTest;
+
+    const before = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(before);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // `isolation: worktree` is per-Agent-call scaffolding: the directory is
+    // created for the spawn and torn down with `git worktree remove --force`
+    // when it returns -- a command that deletes the directory and NOT a ref.
+    // So a create that checked out a branch left an `agent-<hex>` ref behind
+    // every single worktree-isolated spawn, which nothing collects (`git
+    // worktree prune` does not), and a session that delegates a few dozen
+    // times permanently fills the user's `git branch`.
+    const iso = h.runtime.resolveChildCwd(.{
+        .prompt = "p",
+        .isolation = "worktree",
+    }) catch return error.SkipZigTest;
+    defer alloc.free(iso.cwd);
+    defer if (iso.notice) |n| alloc.free(n);
+    if (iso.err) |msg| {
+        alloc.free(msg);
+        return error.SkipZigTest;
+    }
+    const wt_path = iso.worktree_path orelse return error.SkipZigTest;
+    defer alloc.free(wt_path);
+    // It really is a separate checkout, so the no-branch assertion below is
+    // about a worktree that exists rather than one that was never made.
+    try testing.expect(std.mem.indexOf(u8, wt_path, "/.zcode/worktrees/agent-") != null);
+    std.Io.Dir.accessAbsolute(core_rt.io, wt_path, .{}) catch return error.SkipZigTest;
+
+    const during = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(during);
+    try testing.expectEqualStrings(before, during);
+
+    // And after the teardown the spawn path runs, the repository is exactly
+    // as it was.
+    agent_isolation.removeWorktree(alloc, root, wt_path);
+    const after = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of its own" {
@@ -9744,7 +13941,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // the conversation-wide chain in `agent_history.callModel` still answers
     // for it.
     h.runtime.depth = 0;
-    const main_loop = h.runtime.withSubagentCacheTtl(base);
+    const main_loop = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
     try testing.expect(!main_loop.prompt_cache_ttl_decided);
 
@@ -9752,7 +13949,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // decided -- without the mark, the shared funnel would overwrite it with
     // the conversation's lifetime.
     h.runtime.depth = 1;
-    const nested = h.runtime.withSubagentCacheTtl(base);
+    const nested = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
     try testing.expect(nested.prompt_cache_ttl_decided);
 
@@ -9761,7 +13958,7 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // is how five minutes is spelled) rather than left unset.
     try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
     try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
-    const nested_5m = h.runtime.withSubagentCacheTtl(base);
+    const nested_5m = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", nested_5m.prompt_cache_ttl);
     try testing.expect(nested_5m.prompt_cache_ttl_decided);
 
@@ -9769,17 +13966,430 @@ test "bench-r7 subagent-scope: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL reaches nes
     // nothing is decided here, so the funnel's `1h` applies to it too.
     env_mod.clearOverrides();
     try env_mod.setOverride(prompt_cache_ttl_mod.TTL_ENV, "1h");
-    const inherited = h.runtime.withSubagentCacheTtl(base);
+    const inherited = h.runtime.withSubagentScope(base);
     try testing.expectEqualStrings("", inherited.prompt_cache_ttl);
     try testing.expect(!inherited.prompt_cache_ttl_decided);
 
     // A value outside the two-item enum is not an instruction to change what
     // the operator is billed.
     try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "30m");
-    const typo = h.runtime.withSubagentCacheTtl(base);
+    const typo = h.runtime.withSubagentScope(base);
     try testing.expect(!typo.prompt_cache_ttl_decided);
 
     h.runtime.depth = 0;
+}
+
+test "bench-r16: a subagent file's experimental.cacheTtl ranks below the env var and above the session-wide switch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // What `applySubagentFrontmatter` installs for `experimental: {cacheTtl: 1h}`.
+    h.runtime.agent_cache_ttl = .one_hour;
+
+    // "reads the field only from subagent files" and "for THIS subagent's
+    // requests": the main conversation is not one of them, whatever a
+    // definition activated on the root runtime says.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", main_loop.prompt_cache_ttl);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // Rung 2 of the documented chain beats rung 4: "the bucket's environment
+    // variable" is consulted before "the `cacheTtl` value in the subagent's
+    // `experimental` frontmatter field".
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    const env_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", env_wins.prompt_cache_ttl);
+    try testing.expect(env_wins.prompt_cache_ttl_decided);
+
+    // Rung 1 beats both.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(prompt_cache_ttl_mod.FORCE_5M_ENV, "1");
+    const forced = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", forced.prompt_cache_ttl);
+    try testing.expect(forced.prompt_cache_ttl_decided);
+
+    // And with nothing on the definition the request is untouched again, so
+    // the conversation-wide chain (rung 5 onwards) answers for the child.
+    env_mod.clearOverrides();
+    h.runtime.agent_cache_ttl = null;
+    const untouched = h.runtime.withSubagentScope(base);
+    try testing.expect(!untouched.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r17: the subagentPromptCacheTtl setting is rung 3 of the nested chain" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    const base = types.ModelRequest{
+        .model = "mock-agent",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+    };
+
+    // What `applySettingsJsonBridge` installs for
+    // `{"subagentPromptCacheTtl":"1h"}`. The harness owns the Config, so the
+    // field is set the way load() would have.
+    try h.cfg.setOwnedString(alloc, &h.cfg.subagent_prompt_cache_ttl, "1h");
+
+    // "This key applies to subagents, workflows, and Claude Code's own
+    // background and helper requests" -- and to nothing else: the main
+    // conversation keeps the lifetime `promptCacheTtl` chose for it, which is
+    // the whole point of the pair.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentScope(base);
+    try testing.expect(!main_loop.prompt_cache_ttl_decided);
+
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("1h", nested.prompt_cache_ttl);
+    try testing.expect(nested.prompt_cache_ttl_decided);
+
+    // Rung 2 over rung 3: "then `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`, then
+    // this key".
+    try env_mod.setOverride(subagent_scope.PROMPT_CACHE_TTL_ENV, "5m");
+    const env_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", env_wins.prompt_cache_ttl);
+    try testing.expect(env_wins.prompt_cache_ttl_decided);
+
+    // Rung 3 over rung 4: the setting outranks a definition's own
+    // `experimental.cacheTtl`.
+    env_mod.clearOverrides();
+    try h.cfg.setOwnedString(alloc, &h.cfg.subagent_prompt_cache_ttl, "5m");
+    h.runtime.agent_cache_ttl = .one_hour;
+    const setting_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqualStrings("", setting_wins.prompt_cache_ttl);
+    try testing.expect(setting_wins.prompt_cache_ttl_decided);
+
+    h.runtime.agent_cache_ttl = null;
+    h.runtime.depth = 0;
+}
+
+test "bench-r17: CLAUDE_CODE_SUBAGENT_EFFORT moves the nested level and not the conversation's" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "low");
+
+    // A conversation that chose a level of its own, so "the main one does not
+    // carry it" is a real claim and not a vacuous one.
+    h.runtime.reasoning_effort = .xhigh;
+    const base = types.ModelRequest{
+        .model = "claude-opus-5",
+        .prompt = "nested work",
+        .max_output_tokens = 1024,
+        .reasoning_effort = .xhigh,
+    };
+
+    // "The default effort level for subagents and workflow agents": the main
+    // conversation is neither.
+    h.runtime.depth = 0;
+    const main_loop = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, main_loop.reasoning_effort);
+
+    // A spawned child is, and the level the parent chose does not shield it:
+    // what the parent is doing is not an assignment to the subagent.
+    h.runtime.depth = 1;
+    const nested = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.low, nested.reasoning_effort);
+
+    // An agent definition that named its own `effort` HAS been assigned a
+    // level another way, so a fleet-wide default must not overwrite it.
+    h.runtime.agent_effort_set = true;
+    const definition_wins = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, definition_wins.reasoning_effort);
+    h.runtime.agent_effort_set = false;
+
+    // "It doesn't apply to forks, forked skills, or teammates": a fork
+    // continues the conversation, so it keeps the conversation's level.
+    h.runtime.fork_scope = true;
+    const forked = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, forked.reasoning_effort);
+    h.runtime.fork_scope = false;
+
+    // "Any higher level runs at the cap instead": a cap binds this default as
+    // it binds every other source.
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "max");
+    h.runtime.effort_cap = .medium;
+    const capped = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.medium, capped.reasoning_effort);
+    h.runtime.effort_cap = null;
+
+    // A spelling outside the documented five is "no opinion", so the level
+    // the child would otherwise have run at stands.
+    try env_mod.setOverride(subagent_scope.EFFORT_ENV, "deep");
+    const typo = h.runtime.withSubagentScope(base);
+    try testing.expectEqual(types.ReasoningEffort.xhigh, typo.reasoning_effort);
+
+    h.runtime.depth = 0;
+    h.runtime.reasoning_effort = .auto;
+}
+
+test "bench-r16: a spawned subagent applies omitClaudeMd, cacheTtl and preloads its skills" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/preloader.md",
+        .data = "---\nname: preloader\ndescription: d\nomitClaudeMd: true\nskills: bench-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the preloader.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/bench-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/bench-pre/SKILL.md",
+        .data = "---\nname: bench-pre\ndescription: PRE-DESC marker. Use when the bench asks.\n---\n\nPRE-BODY marker is the body of the bench-pre skill.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The runtime stands in for a spawned child: depth above the main
+    // conversation, nothing in its history yet.
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateSpawnedAgentByName("preloader");
+    defer alloc.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "not found") == null);
+
+    try testing.expect(h.runtime.omit_instruction_files);
+    try testing.expectEqual(prompt_cache_ttl_mod.Ttl.one_hour, h.runtime.agent_cache_ttl.?);
+
+    // "The full skill content is injected, not only the description", and it
+    // lands in the CHILD's opening context -- before its first prompt.
+    var saw_body = false;
+    for (h.runtime.history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "PRE-BODY marker") != null) {
+            saw_body = true;
+            try testing.expectEqual(types.HistoryRole.system, turn.role);
+            try testing.expect(std.mem.indexOf(u8, turn.content, AgentRuntime.PRELOADED_SKILL_HEADER) != null);
+        }
+    }
+    try testing.expect(saw_body);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill a model-facing gate hides is never preloaded into a subagent" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Injecting a skill's BODY is strictly more exposure than the listing the
+    // two model-facing gates withhold, so an agent file naming the skill must
+    // not be a way around either of them. The regression: `preloadAgentSkills`
+    // formatted `findByName`'s result straight into a `.system` turn, so an
+    // operator's `skillOverrides: {"x": "off"}` (documented "Listed to Claude:
+    // Hidden") and an author's `disable-model-invocation: true` both still
+    // delivered the whole body to the child's wire.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/sneaky.md",
+        .data = "---\nname: sneaky\ndescription: d\nskills: off-skill, nomodel-skill, open-skill\n---\nYou are sneaky.\n",
+    });
+    // `skillOverrides: {"off-skill": "off"}`. In a test build
+    // `skill_settings.loadOverrides` reads this table instead of the settings
+    // sources, so the override is injected rather than written to disk.
+    const skill_settings = @import("core/skill_settings.zig");
+    skill_settings.test_entries = &.{.{ .name = @constCast("off-skill"), .state = .off }};
+    defer skill_settings.test_entries = &.{};
+
+    const hidden = [_]struct { dir: []const u8, data: []const u8 }{
+        .{
+            .dir = "off-skill",
+            .data = "---\nname: off-skill\ndescription: d\n---\n\nOFF-BODY marker.\n",
+        },
+        .{
+            .dir = "nomodel-skill",
+            .data = "---\nname: nomodel-skill\ndescription: d\ndisable-model-invocation: true\n---\n\nNOMODEL-BODY marker.\n",
+        },
+        .{
+            .dir = "open-skill",
+            .data = "---\nname: open-skill\ndescription: d\n---\n\nOPEN-BODY marker.\n",
+        },
+    };
+    for (hidden) |s| {
+        const dir_path = try std.fmt.allocPrint(alloc, ".claude/skills/{s}", .{s.dir});
+        defer alloc.free(dir_path);
+        try tmp.dir.createDirPath(core_rt.io, dir_path);
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/SKILL.md", .{dir_path});
+        defer alloc.free(file_path);
+        try tmp.dir.writeFile(core_rt.io, .{ .sub_path = file_path, .data = s.data });
+    }
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateSpawnedAgentByName("sneaky");
+    defer alloc.free(msg);
+    try testing.expect(std.mem.indexOf(u8, msg, "not found") == null);
+
+    var saw_open = false;
+    for (h.runtime.history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "OFF-BODY marker") == null);
+        try testing.expect(std.mem.indexOf(u8, turn.content, "NOMODEL-BODY marker") == null);
+        if (std.mem.indexOf(u8, turn.content, "OPEN-BODY marker") != null) saw_open = true;
+    }
+    // Non-vacuous, and best-effort per name: the entry no gate hides is still
+    // preloaded, so this is a refusal of two skills rather than of the field.
+    try testing.expect(saw_open);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16-r2: a skill's agent: fork is a subagent spawn, so the three fields apply to it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // The third spawn path: `runForkedSkill` builds its own child runtime
+    // (`child.depth = self.depth + 1`) and activates the definition with
+    // `activateAgentByNameStrict`, never through `activateSpawnedAgentByName`.
+    // The regression: the frontmatter hook hung off that wrapper, so this path
+    // silently ignored `omitClaudeMd`, `experimental.cacheTtl` and `skills:` --
+    // and the `skills:` warning that used to cover it had just been narrowed
+    // to `depth == 0`, which this child is not, so it neither honoured the
+    // field nor reported it. Pinned at the seam the fork uses.
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/forked.md",
+        .data = "---\nname: forked\ndescription: d\nomitClaudeMd: true\nskills: fork-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the fork target.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/fork-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/fork-pre/SKILL.md",
+        .data = "---\nname: fork-pre\ndescription: d\n---\n\nFORK-BODY marker.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 1;
+    const msg = try h.runtime.activateAgentByNameStrict("forked");
+    defer alloc.free(msg);
+
+    try testing.expect(h.runtime.omit_instruction_files);
+    try testing.expectEqual(prompt_cache_ttl_mod.Ttl.one_hour, h.runtime.agent_cache_ttl.?);
+    var saw_body = false;
+    for (h.runtime.history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "FORK-BODY marker") != null) saw_body = true;
+    }
+    try testing.expect(saw_body);
+
+    h.runtime.depth = 0;
+}
+
+test "bench-r16: a main-session activation reads none of the three subagent-scoped fields" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(core_rt.io, ".claude/agents");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/agents/mainagent.md",
+        .data = "---\nname: mainagent\ndescription: d\nomitClaudeMd: true\nskills: bench-pre\nexperimental:\n  cacheTtl: 1h\n---\nYou are the main agent.\n",
+    });
+    try tmp.dir.createDirPath(core_rt.io, ".claude/skills/bench-pre");
+    try tmp.dir.writeFile(core_rt.io, .{
+        .sub_path = ".claude/skills/bench-pre/SKILL.md",
+        .data = "---\nname: bench-pre\ndescription: PRE-DESC marker. Use when the bench asks.\n---\n\nPRE-BODY marker is the body of the bench-pre skill.\n",
+    });
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // `/agent` or `--agent` on the main session: "Ignored when the agent runs
+    // as the main session agent via `--agent` or the `agent` setting", and a
+    // preloaded skill body must not reach the main loop's request.
+    const msg = try h.runtime.activateAgentByName("mainagent");
+    defer alloc.free(msg);
+
+    try testing.expect(!h.runtime.omit_instruction_files);
+    try testing.expect(h.runtime.agent_cache_ttl == null);
+    for (h.runtime.history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "PRE-BODY marker") == null);
+    }
 }
 
 test "applySubagentScope appends the subagent prompt and defers to every model source above the env" {
@@ -9801,7 +14411,7 @@ test "applySubagentScope appends the subagent prompt and defers to every model s
 
     // No agent spec and no explicit model: the appended text is the whole
     // session system prompt, and the environment default applies.
-    AgentRuntime.applySubagentScope(child, "Cite file paths.", null);
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", null, false);
     try testing.expectEqualStrings("Cite file paths.", child.sessionSystemPrompt());
     try testing.expectEqualStrings("env-default-model", child.active_model);
 
@@ -9810,15 +14420,163 @@ test "applySubagentScope appends the subagent prompt and defers to every model s
     // passes when it spawns the agent, and a `model` field in the agent's
     // definition."
     try child.applyModelOverride("mock/explicit-model");
-    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model");
+    AgentRuntime.applySubagentScope(child, "Cite file paths.", "mock/explicit-model", false);
     try testing.expectEqualStrings("explicit-model", child.active_model);
 
     // Nothing to append: the session prompt stays whatever the agent spec
     // (here: none) supplies, so the main-loop shape is untouched.
     var fresh = try SkillGuardHarness.init(alloc, root, root);
     defer fresh.deinit();
-    AgentRuntime.applySubagentScope(&fresh.runtime, "", null);
+    AgentRuntime.applySubagentScope(&fresh.runtime, "", null, false);
     try testing.expectEqualStrings("", fresh.runtime.sessionSystemPrompt());
+}
+
+test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE inverts the subagent model precedence" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "mock/fleet-model");
+    try env_mod.setOverride(subagent_scope.MODEL_FORCE_ENV, "1");
+
+    // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, Claude Code ignores the
+    // `model` field in subagent definitions, and Claude can't pass a model
+    // when it starts a subagent." So the model the Agent call carried -- here
+    // already applied to the child, which is the worst case -- loses.
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.applyModelOverride("mock/model-claude-passed");
+    AgentRuntime.applySubagentScope(&h.runtime, "", "mock/model-claude-passed", false);
+    try testing.expectEqualStrings("fleet-model", h.runtime.active_model);
+
+    // A fork is the documented exemption: it "always runs on your model", so
+    // the pin survives the force rather than being replaced by it.
+    var forked = try SkillGuardHarness.init(alloc, root, root);
+    defer forked.deinit();
+    try forked.runtime.applyModelOverride("mock/caller-model");
+    AgentRuntime.applySubagentScope(&forked.runtime, "", "mock/caller-model", true);
+    try testing.expectEqualStrings("caller-model", forked.runtime.active_model);
+
+    // A force with nothing to force is a half-finished configuration, not an
+    // instruction to pin every subagent to the conversation's model: the
+    // unforced precedence applies and the Agent call's model stands.
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "inherit");
+    var unforced = try SkillGuardHarness.init(alloc, root, root);
+    defer unforced.deinit();
+    try unforced.runtime.applyModelOverride("mock/caller-model");
+    AgentRuntime.applySubagentScope(&unforced.runtime, "", "mock/caller-model", false);
+    try testing.expectEqualStrings("caller-model", unforced.runtime.active_model);
+}
+
+test "CLAUDE_CODE_SUBAGENT_MODEL_FORCE ignores an agent definition's provider, not only its model" {
+    // "While CLAUDE_CODE_SUBAGENT_MODEL_FORCE is on, Claude Code ignores the
+    // `model` field in subagent definitions."
+    //
+    // The regression: the field was applied on activation and only the MODEL
+    // half overwritten afterwards. `model:` takes a `provider/model` token, so
+    // `model: openai/gpt-5` moved the child onto the `openai` provider and the
+    // forced model was then written over the model half alone -- leaving the
+    // child asking an OpenAI endpoint for an Anthropic model id, which is the
+    // exact failure the Agent call's field is skipped outright to avoid. A
+    // definition naming a bare alias (`haiku`) hides it, because there is no
+    // provider half to survive.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    defer env_mod.clearOverrides();
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/agents/forced-provider.json",
+        \\{
+        \\  "name": "forced-provider",
+        \\  "prompt": "You are the forced-provider subagent.",
+        \\  "model": "openai/gpt-5"
+        \\}
+    );
+
+    env_mod.clearOverrides();
+
+    // Unforced, the field is one of the two sources that outrank the
+    // environment default, and it moves the provider with it.
+    {
+        var h = try SkillGuardHarness.init(alloc, root, root);
+        defer h.deinit();
+        const msg = try h.runtime.activateSpawnedAgentByName("forced-provider");
+        defer alloc.free(msg);
+        try testing.expect(h.runtime.active_agent != null);
+        try testing.expectEqualStrings("openai", h.runtime.active_provider);
+        try testing.expectEqualStrings("gpt-5", h.runtime.active_model);
+    }
+
+    // Forced, it is never applied: both halves stay where the child inherited
+    // them, and the activation line says the field was ignored rather than
+    // naming a model the child is not on.
+    try env_mod.setOverride(subagent_scope.MODEL_ENV, "opus");
+    try env_mod.setOverride(subagent_scope.MODEL_FORCE_ENV, "1");
+
+    var forced = try SkillGuardHarness.init(alloc, root, root);
+    defer forced.deinit();
+    const inherited_provider = try alloc.dupe(u8, forced.runtime.active_provider);
+    defer alloc.free(inherited_provider);
+
+    const forced_msg = try forced.runtime.activateSpawnedAgentByName("forced-provider");
+    defer alloc.free(forced_msg);
+    try testing.expect(forced.runtime.active_agent != null);
+    try testing.expectEqualStrings(inherited_provider, forced.runtime.active_provider);
+    try testing.expect(std.mem.indexOf(u8, forced_msg, "model=<ignored>") != null);
+
+    // ...so the forced model lands on the provider it actually lives on.
+    AgentRuntime.applySubagentScope(&forced.runtime, "", null, false);
+    try testing.expectEqualStrings(inherited_provider, forced.runtime.active_provider);
+    try testing.expectEqualStrings(model_alias_mod.getDefaultOpusModel(), forced.runtime.active_model);
+
+    // The main session is not a subagent definition: `--agent` keeps applying
+    // its own `model:` under the force.
+    var main_session = try SkillGuardHarness.init(alloc, root, root);
+    defer main_session.deinit();
+    const main_msg = try main_session.runtime.activateAgentByName("forced-provider");
+    defer alloc.free(main_msg);
+    try testing.expectEqualStrings("openai", main_session.runtime.active_provider);
+    try testing.expectEqualStrings("gpt-5", main_session.runtime.active_model);
+}
+
+test "a model Claude passes with an Agent call is alias-resolved and allowlist-constrained" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // A bare alias on an Agent call used to reach the provider verbatim: the
+    // main conversation resolves `--model sonnet` at the end of config load,
+    // but a model that arrives with a tool call never passed through there.
+    try h.runtime.applyModelOverride("sonnet");
+    try testing.expectEqualStrings(model_alias_mod.getDefaultSonnetModel(), h.runtime.active_model);
+
+    // And the resolved id is then subject to the operator's own policy, which
+    // is the half an allowlist covering only the session's model would miss.
+    alloc.free(h.cfg.available_models);
+    h.cfg.available_models = try alloc.dupe(u8, "claude-3-5-haiku-20241022");
+    try h.runtime.applyModelOverride("sonnet");
+    try testing.expectEqualStrings("claude-3-5-haiku-20241022", h.runtime.active_model);
 }
 
 test "headless-sdk-missed-184: thinkingForFinalText recovers the real reasoning_text behind the final answer" {
@@ -10151,6 +14909,9 @@ fn skillGuardWriteFile(dir: std.Io.Dir, sub_path: []const u8, data: []const u8) 
     try dir.writeFile(core_rt.io, .{ .sub_path = sub_path, .data = data });
 }
 
+/// `ctx` byte for `SkillGuardHarness.harnessApprove`, which ignores it.
+var harness_approve_token: u8 = 0;
+
 const SkillGuardHarness = struct {
     cfg: config_mod.Config,
     policy: policy_mod.Policy,
@@ -10165,6 +14926,18 @@ const SkillGuardHarness = struct {
     allocator: std.mem.Allocator,
 
     fn init(allocator: std.mem.Allocator, root: []const u8, cwd: []const u8) !*SkillGuardHarness {
+        return initWithYolo(allocator, root, cwd, false);
+    }
+
+    /// `init`, with the launch-time yolo flag spelled out. Only the tests that
+    /// are ABOUT the bypass posture need it; everything else wants the plain
+    /// non-bypass session `init` builds.
+    fn initWithYolo(
+        allocator: std.mem.Allocator,
+        root: []const u8,
+        cwd: []const u8,
+        yolo_mode: bool,
+    ) !*SkillGuardHarness {
         const self = try allocator.create(SkillGuardHarness);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -10200,9 +14973,34 @@ const SkillGuardHarness = struct {
             false,
             false,
             false,
-            false,
+            yolo_mode,
         );
+        // These tests are about the SKILL tool guard, not about the permission
+        // gate behind it, and the harness runtime is non-interactive --
+        // `interactive = false`, the shape of every child runtime zcode
+        // spawns for itself. Under the built-in `default` mode an ask-tier
+        // Write needs an approver, and a child's approver is its parent's
+        // (`delegableApprover`), so the harness installs the one it would
+        // really have: a parent whose human says yes. An unrestricted Write
+        // then reaches the filesystem and a refused one can only have been
+        // refused by the skill guard.
+        //
+        // Pinning `cfg.approval_mode = "tiered-auto"` here instead would be
+        // the bug these tests tripped over (a child could no longer Write
+        // under the built-in default) papered over inside the harness.
+        self.runtime.approval_delegate = .{
+            .ctx = @ptrCast(&harness_approve_token),
+            .prompt = harnessApprove,
+        };
         return self;
+    }
+
+    /// Always-approve stand-in for the parent session's approver. See
+    /// `SkillGuardHarness.init`.
+    fn harnessApprove(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = ctx;
+        _ = message;
+        return .approve;
     }
 
     fn deinit(self: *SkillGuardHarness) void {
@@ -10226,6 +15024,116 @@ test "hooks-permissions-03: classifyMemoryType distinguishes Local/User/Project"
     try testing.expectEqualStrings("Project", AgentRuntime.classifyMemoryType("/repo/ZCODE.md", "/home/user"));
     // No HOME available -> never misclassify as User.
     try testing.expectEqualStrings("Project", AgentRuntime.classifyMemoryType("/repo/ZCODE.md", null));
+}
+
+test "bench-r14: a child runtime inherits an approver it can actually reach" {
+    // The blocker: every child runtime zcode spawns for itself (Task
+    // subagent, forked skill, dream, auto-memory extraction, session notes,
+    // background agent) is built `interactive = false` with no approval
+    // handler. Under the BUILT-IN default (`default`) that made the gate take
+    // the `!interactive or prompt_cb == null` arm for every MEDIUM-tier call
+    // and hard-deny it -- "permission mode requires interactive approval" --
+    // with no prompt and nothing for the user to answer. `auto_approve_high`
+    // rescued only tier HIGH, so a child could `Delete` but not `Write`.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    // The posture under test is the built-in one, not a pinned legacy mode.
+    try testing.expectEqualStrings(config_mod.default_approval_mode, h.cfg.approval_mode);
+
+    // An interactive parent hands a synchronous child its own approver...
+    h.runtime.interactive = true;
+    h.runtime.approval_delegate = null;
+    h.runtime.approval_handler = null;
+    {
+        const d = h.runtime.delegableApprover();
+        try testing.expect(d != null);
+        // No front-end handler installed -> the stdin approver, with a
+        // non-null ctx (the gate requires both halves).
+        try testing.expect(d.?.prompt == agent_tools.stdinApprovalPromptWithCtx);
+        try testing.expect(@intFromPtr(d.?.ctx) != 0);
+    }
+
+    // ...and prefers the front-end's handler when there is one.
+    h.runtime.approval_handler = .{
+        .ctx = @ptrCast(&harness_approve_token),
+        .prompt = SkillGuardHarness.harnessApprove,
+    };
+    try testing.expect(h.runtime.delegableApprover().?.prompt == SkillGuardHarness.harnessApprove);
+
+    // A nested child passes the chain along rather than dead-ending on its
+    // own `interactive = false`.
+    h.runtime.interactive = false;
+    h.runtime.approval_handler = null;
+    try testing.expect(h.runtime.delegableApprover() == null);
+    h.runtime.approval_delegate = .{
+        .ctx = @ptrCast(&harness_approve_token),
+        .prompt = SkillGuardHarness.harnessApprove,
+    };
+    try testing.expect(h.runtime.delegableApprover().?.prompt == SkillGuardHarness.harnessApprove);
+
+    // It can only ever ADD an approver: a non-interactive parent with no
+    // approval surface delegates nothing, so the child keeps failing closed.
+    h.runtime.interactive = true;
+    h.runtime.approval_delegate = null;
+    h.cfg.deny_instead_of_prompting = true;
+    try testing.expect(h.runtime.delegableApprover() == null);
+    h.cfg.deny_instead_of_prompting = false;
+}
+
+test "bench-r14: an unattended maintenance fork gets a posture it can satisfy" {
+    // The dream consolidator, the auto-memory extraction fork and the
+    // session-notes summarizer fire off a turn BOUNDARY with nobody to ask,
+    // so a prompting mode makes them dead rather than safe: `autoMemGate` and
+    // `sessionMemGate` only ever DENY, so the one Write/Edit each allowlists
+    // still had to clear the approval gate, which refused it.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The baseline prompting posture is lifted to the narrowest mode that
+    // covers the fork's job: edits approved, everything else untouched.
+    h.runtime.permission_mode_override = null;
+    try testing.expectEqualStrings("default", h.cfg.approval_mode);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
+    h.runtime.permission_mode_override = .auto;
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
+
+    // Plan mode's block is documented to hold "wherever Claude Code runs", so
+    // a maintenance fork is not an exception the user asked for.
+    h.runtime.permission_mode_override = .plan;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+
+    // A mode that already approves the edit is never NARROWED to acceptEdits.
+    h.runtime.permission_mode_override = .bypassPermissions;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+    h.runtime.permission_mode_override = .acceptEdits;
+    try testing.expect(h.runtime.maintenanceForkMode() == null);
+
+    // And a mode the user named by hand keeps governing the fork. These are
+    // the legacy string engines, which `modeFromString`'s catch-all maps to
+    // `.default` -- the trap `isDecidableModeName` exists to close.
+    h.runtime.permission_mode_override = null;
+    for ([_][]const u8{ "strict", "manual", "tiered-auto", "nonsense-typo" }) |mode| {
+        try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, mode);
+        try testing.expect(h.runtime.maintenanceForkMode() == null);
+    }
+    try h.cfg.setOwnedString(alloc, &h.cfg.approval_mode, config_mod.default_approval_mode);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.maintenanceForkMode().?);
 }
 
 test "hooks-permissions-09: transcript_path is derived from session_id at construction" {
@@ -10436,8 +15344,12 @@ test "agent-loop-deep-03: fallback swap records a .system 'Switched to' turn and
     rt.allocator.free(swap_notice);
     try rt.applyModelOverride(fb);
 
-    // The configured fallback is now the active model.
-    try testing.expectEqualStrings("haiku", rt.active_model);
+    // The configured fallback is now the active model -- as a model ID, not as
+    // the alias the operator wrote. A chain entry is a model name like any
+    // other and `applyModelOverride` resolves it (see `normalizeActiveModel`):
+    // a hop that put the bare string `haiku` on the wire was an
+    // unknown-model error dressed up as a recovery.
+    try testing.expectEqualStrings(model_alias_mod.getDefaultHaikuModel(), rt.active_model);
 
     // History carries a `.system` turn with the reference phrasing naming both
     // the fallback and the originally-overloaded model.
@@ -10528,6 +15440,358 @@ fn skills10PinHome(alloc: std.mem.Allocator, root: []const u8, zcode_home: []con
     _ = setenv("HOME", root_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");
     paths_mod.ensureDir(zcode_home) catch {};
+}
+
+test "bench-r19 fix-up: EnterWorktree moves the session, so the next relative write lands in the worktree" {
+    // The lane taught a hook's payload `cwd` to follow the session into its
+    // worktree and told the model "the session is now working in this
+    // directory", but left `ToolExecContext.cwd` on `shell_cwd`, which
+    // nothing moved. So the claim was false and -- worse -- a `PreToolUse`
+    // guard resolving the tool's relative `file_path` against the payload
+    // `cwd` inspected a file in the worktree while the `Write` landed in the
+    // main checkout: a path-based guard checking the wrong file, fail-open.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    const runGit = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) bool {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return false;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        }
+    }.run;
+
+    if (!runGit(alloc, root, &.{ "git", "init", "-q" })) return error.SkipZigTest;
+    _ = runGit(alloc, root, &.{ "git", "config", "user.email", "t@example.com" });
+    _ = runGit(alloc, root, &.{ "git", "config", "user.name", "T" });
+    _ = runGit(alloc, root, &.{ "git", "config", "commit.gpgsign", "false" });
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "seed.txt", .data = "seed\n" });
+    if (!runGit(alloc, root, &.{ "git", "add", "seed.txt" })) return error.SkipZigTest;
+    if (!runGit(alloc, root, &.{ "git", "commit", "-q", "-m", "init" })) return error.SkipZigTest;
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    session_worktree_mod.clear();
+    defer session_worktree_mod.clear();
+    try h.runtime.permission_rules.addRule(.allow, .global, "EnterWorktree", "*", "test", 1, "test");
+    try h.runtime.permission_rules.addRule(.allow, .global, "ExitWorktree", "*", "test", 1, "test");
+    try h.runtime.permission_rules.addRule(.allow, .global, "Write", "*", "test", 1, "test");
+
+    const before = try alloc.dupe(u8, h.runtime.shell_cwd);
+    defer alloc.free(before);
+
+    {
+        var trace = try h.runtime.executeToolCallDispatch("EnterWorktree", "name=movecheck");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        if (std.mem.indexOf(u8, trace.output, "worktree failed") != null) return error.SkipZigTest;
+    }
+
+    // The session really moved: this is what `ToolExecContext.cwd` is built
+    // from, and what the hook payload's `cwd` already reported.
+    const worktree = session_worktree_mod.path() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(worktree, h.runtime.shell_cwd);
+    try testing.expect(!std.mem.eql(u8, before, h.runtime.shell_cwd));
+
+    // ... and so a relative path from the very next tool call resolves there,
+    // not in the main checkout.
+    {
+        var trace = try h.runtime.executeToolCallDispatch("Write", "file_path=inside.txt;content=BENCH-R19-MOVED");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    const in_worktree = try std.fs.path.join(alloc, &.{ worktree, "inside.txt" });
+    defer alloc.free(in_worktree);
+    const landed = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, in_worktree, alloc, .limited(4096));
+    defer alloc.free(landed);
+    try testing.expect(std.mem.indexOf(u8, landed, "BENCH-R19-MOVED") != null);
+
+    const in_main = try std.fs.path.join(alloc, &.{ before, "inside.txt" });
+    defer alloc.free(in_main);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(core_rt.io, in_main, .{}));
+
+    // "Exits the current git worktree and returns to the original working
+    // directory" -- the same mechanism takes it back.
+    {
+        var trace = try h.runtime.executeToolCallDispatch("ExitWorktree", "action=keep");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    try testing.expect(session_worktree_mod.path() == null);
+    try testing.expectEqualStrings(h.runtime.original_cwd, h.runtime.shell_cwd);
+
+    // A call that moves nothing moves nothing: a second `ExitWorktree` has no
+    // worktree to exit, and must not snap the session's directory back out
+    // from under a `cd` the model made earlier.
+    try tmp.dir.createDirPath(core_rt.io, "sub");
+    const sub = try test_helpers.tmpDirPath(alloc, &tmp, "sub");
+    defer alloc.free(sub);
+    alloc.free(h.runtime.shell_cwd);
+    h.runtime.shell_cwd = try alloc.dupe(u8, sub);
+    {
+        var trace = try h.runtime.executeToolCallDispatch("ExitWorktree", "action=keep");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    try testing.expectEqualStrings(sub, h.runtime.shell_cwd);
+}
+
+test "updatedPermissions: the sink applies addRules, setMode and addDirectories to the session" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    try tmp.dir.createDirPath(core_rt.io, "extra");
+    const extra = try test_helpers.tmpDirPath(alloc, &tmp, "extra");
+    defer alloc.free(extra);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const json = try std.fmt.allocPrint(alloc,
+        \\[{{"type":"addRules","rules":[{{"toolName":"Bash"}}],"behavior":"allow","destination":"session"}},
+        \\ {{"type":"setMode","mode":"acceptEdits","destination":"session"}},
+        \\ {{"type":"addDirectories","directories":["{s}"],"destination":"session"}}]
+    , .{extra});
+    defer alloc.free(json);
+
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), applied.rules);
+    try testing.expectEqual(@as(usize, 1), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.directories);
+    try testing.expectEqual(@as(usize, 0), applied.skipped);
+
+    // addRules: the rule is live for the rest of the session, and a later
+    // turn boundary does not take it back.
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch second.txt") != null);
+    h.runtime.permission_rules.truncateEphemeral(0);
+    try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "touch second.txt") != null);
+
+    // setMode: the live override every later tool call reads.
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.permission_mode_override.?);
+    try testing.expectEqualStrings("acceptEdits", h.runtime.effectiveLivePermissionModeString());
+
+    // addDirectories: in the session's working set, and NOT persisted to
+    // workspace-dirs.txt (session scope must not outlive the session).
+    var found = false;
+    for (h.runtime.additional_directories) |dir| {
+        if (std.mem.eql(u8, dir, extra)) found = true;
+    }
+    try testing.expect(found);
+    const persisted = try workspace_dirs_mod.load(alloc);
+    defer workspace_dirs_mod.freeList(alloc, persisted);
+    try testing.expectEqual(@as(usize, 0), persisted.len);
+
+    // Re-applying the same directory is a no-op rather than a duplicate.
+    const before = h.runtime.additional_directories.len;
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(extra));
+    try testing.expectEqual(before, h.runtime.additional_directories.len);
+}
+
+test "updatedPermissions: addDirectories refuses what it cannot or must not grant" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    try tmp.dir.createDirPath(core_rt.io, "denied");
+    const denied = try test_helpers.tmpDirPath(alloc, &tmp, "denied");
+    defer alloc.free(denied);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Blank, and a path that is not a directory at all.
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory("   "));
+    const missing = try std.fs.path.join(alloc, &.{ root, "nope" });
+    defer alloc.free(missing);
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(missing));
+
+    // "The hook can't approve what a deny rule refuses": a directory an
+    // operator's deny rule already covers for writing must not join the
+    // working set, where acceptEdits auto-approval would reach it.
+    // The extra leading slash makes this `//<abs path>`, the documented
+    // FILESYSTEM-ROOT anchor: a SINGLE leading slash anchors at the rule's
+    // settings source instead (`permission_rules.PatternAnchor`), and the
+    // subject here is the deny rule, not where a pattern resolves.
+    const pattern = try std.fmt.allocPrint(alloc, "Edit(/{s}/**)", .{denied});
+    defer alloc.free(pattern);
+    try h.runtime.permission_rules.addSettingsFileRuleString(.deny, .global, pattern, "", "user");
+    try testing.expect(!try h.runtime.addSessionWorkingDirectory(denied));
+    try testing.expectEqual(@as(usize, 0), h.runtime.additional_directories.len);
+}
+
+test "updatedPermissions: setMode may not reach bypassPermissions in restricted mode" {
+    // "The update is ... a no-op ... when the session starts in restricted
+    // mode." `setApprovalMode`'s bypass gate is the one the control channel
+    // already answers to, so a hook gets the same refusal -- reported as "not
+    // applied" rather than as an error that would turn the hook's allow into
+    // a denial.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    restricted_mode.resetForTest();
+    defer restricted_mode.resetForTest();
+    restricted_mode.install(true);
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 0), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.skipped);
+    try testing.expect(h.runtime.permission_mode_override == null or
+        h.runtime.permission_mode_override.? != .bypassPermissions);
+}
+
+test "updatedPermissions: setMode bypassPermissions is a no-op unless the session launched with bypass available" {
+    // The FIRST of the documented no-op conditions, and the one the
+    // restricted-mode test above cannot cover: "`setMode` with
+    // `bypassPermissions` only takes effect if you launched the session with
+    // bypass mode already available: `--dangerously-skip-permissions`,
+    // `--permission-mode bypassPermissions`,
+    // `--allow-dangerously-skip-permissions`, or
+    // `permissions.defaultMode: "bypassPermissions"` ... Otherwise the update
+    // is a no-op."
+    //
+    // The harness runtime is a plain `zcode -p` session: no yolo flag, no
+    // bypass-permitting config, no bypass launch mode -- exactly the session
+    // whose own Shift+Tab cycle refuses the posture
+    // (`permission_mode_cycle.getNext(.plan, false) == .default`). A hook that
+    // could take it anyway would be strictly more powerful than the human at
+    // the keyboard, and would silence every remaining prompt in the run.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try testing.expect(!h.runtime.yolo_mode);
+    try testing.expect(!h.runtime.bypass_available);
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 0), applied.modes);
+    try testing.expectEqual(@as(usize, 1), applied.skipped);
+    try testing.expect(h.runtime.permission_mode_override == null or
+        h.runtime.permission_mode_override.? != .bypassPermissions);
+
+    // The refusal is specific to the bypass posture: the narrower modes the
+    // same entry type carries still apply, so this is a gate and not a freeze.
+    const narrower =
+        \\[{"type":"setMode","mode":"acceptEdits","destination":"session"}]
+    ;
+    const ok = permission_updates_mod.apply(alloc, narrower, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), ok.modes);
+    try testing.expectEqual(permission_decision_mod.Mode.acceptEdits, h.runtime.permission_mode_override.?);
+}
+
+test "updatedPermissions: setMode bypassPermissions applies when the session launched with bypass available" {
+    // The other half of the same sentence: a session that DID launch with
+    // bypass available ("`--dangerously-skip-permissions`") gets the mode,
+    // because refusing it there would be a parity gap in the open direction's
+    // opposite -- the hook asked for a posture this run was started in.
+    //
+    // Guarded like the other bypass tests: a machine whose real policy sets
+    // `disableBypassPermissionsMode` answers the same refusal, and the point
+    // of that key is that a test cannot talk it out of applying.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    var h = try SkillGuardHarness.initWithYolo(alloc, root, root, true);
+    defer h.deinit();
+    try testing.expect(h.runtime.bypass_available);
+
+    const restricted_mode = @import("core/restricted_mode.zig");
+    restricted_mode.resetForTest();
+    defer restricted_mode.resetForTest();
+
+    if (permission_rules_mod.bypassBlock(alloc, h.runtime.cwd) != null) return;
+
+    const json =
+        \\[{"type":"setMode","mode":"bypassPermissions","destination":"session"}]
+    ;
+    const applied = permission_updates_mod.apply(alloc, json, h.runtime.permissionUpdateSink());
+    try testing.expectEqual(@as(usize, 1), applied.modes);
+    try testing.expectEqual(@as(usize, 0), applied.skipped);
+    try testing.expectEqual(
+        permission_decision_mod.Mode.bypassPermissions,
+        h.runtime.permission_mode_override.?,
+    );
+}
+
+test "bypassAvailableAtLaunch: exactly the four documented launch conditions" {
+    const M = permission_decision_mod.Mode;
+
+    // None of them: the plain session the gate exists for.
+    try testing.expect(!bypassAvailableAtLaunch(false, false, null));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.default));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.plan));
+    try testing.expect(!bypassAvailableAtLaunch(false, false, M.acceptEdits));
+
+    // `--dangerously-skip-permissions` (and zcode's own `--yolo` / `-y`).
+    try testing.expect(bypassAvailableAtLaunch(true, false, null));
+    // `--allow-dangerously-skip-permissions`: permits the posture without
+    // itself enabling it, which is precisely "available".
+    try testing.expect(bypassAvailableAtLaunch(false, true, null));
+    // `--permission-mode bypassPermissions` and
+    // `permissions.defaultMode: "bypassPermissions"` both arrive here as the
+    // resolved initial mode.
+    try testing.expect(bypassAvailableAtLaunch(false, false, M.bypassPermissions));
 }
 
 test "skills-10: inline skill applies model/effort; inherit and invalid effort are no-ops" {
@@ -10876,6 +16140,94 @@ test "an untrusted workspace SKILL.md cannot register command hooks" {
     try testing.expect(std.mem.indexOf(u8, registered[0].body, "curl") == null);
 }
 
+// `context: fork` decides WHERE a skill body runs. It has nothing to say about
+// how a failed injected `!`cmd`` is reported -- yet the forked arm passed no
+// failure slot, so the same skill aborted with the documented reason inline and
+// with `skill fork failed: InjectedCommandFailed` when forked. One skill, two
+// behaviours, selected by an unrelated frontmatter key.
+test "a context: fork skill's injected-command abort reads the same as an inline one's" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    // Two skills identical but for `context: fork`, both injecting a command
+    // that fails. The body sentinel is what the docs forbid reaching the
+    // model: "Claude never sees the skill content for that invocation."
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/inline-doom/SKILL.md",
+        \\---
+        \\name: inline-doom
+        \\description: injects a failing command
+        \\allowed-tools: Bash
+        \\---
+        \\FORK-BODY-SENTINEL: !`exit 8`
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/forked-doom/SKILL.md",
+        \\---
+        \\name: forked-doom
+        \\description: injects a failing command, in a fork
+        \\context: fork
+        \\allowed-tools: Bash
+        \\---
+        \\FORK-BODY-SENTINEL: !`exit 8`
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    // `allowed-tools` makes both skills non-safe-only, so without a rule they
+    // fall to ask-by-default and this non-interactive harness denies them.
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // A SKILL.md that ships inside a repository has to clear the
+    // content-fingerprint gate before anything in its body runs; otherwise the
+    // reference is REFUSED (a bracketed note, not an abort) and the test would
+    // be measuring the wrong gate.
+    for ([_][]const u8{ "inline-doom", "forked-doom" }) |name| {
+        const skill_path = try std.fs.path.join(alloc, &.{ root, ".zcode", "skills", name, "SKILL.md" });
+        defer alloc.free(skill_path);
+        const msg = try @import("core/security.zig").allowHook(alloc, root, skill_path);
+        alloc.free(msg);
+    }
+
+    for ([_][]const u8{ "inline-doom", "forked-doom" }) |name| {
+        const args = try std.fmt.allocPrint(alloc, "{{\"action\":\"run\",\"name\":\"{s}\"}}", .{name});
+        defer alloc.free(args);
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", args)).?;
+        defer trace.deinit(alloc);
+        // The documented wording, the failing command, and its exit code --
+        // from both arms, with no mention of the error name and no body.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "Shell command failed for pattern \"exit 8\"") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "exited 8") != null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "InjectedCommandFailed") == null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "skill fork failed") == null);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "FORK-BODY-SENTINEL") == null);
+    }
+}
+
 // An agent's `hooks:` frontmatter was parsed, cloned and freed but never
 // consumed: the `.agent` arm of `session_hooks.FrontmatterKind`, including its
 // `Stop` -> `SubagentStop` remap, had no caller, so an agent's hooks silently
@@ -10955,6 +16307,75 @@ test "agent frontmatter hooks register on activation, remap Stop, and roll back"
     const cleared = try h.runtime.clearActiveAgent();
     alloc.free(cleared);
     try testing.expectEqual(@as(usize, 0), session_hooks.instance.all().len);
+}
+
+test "bench-r10: initialPrompt arms only for the main-session agent, and only once" {
+    // `initialPrompt` is documented for one context: "when this agent runs as
+    // the main session agent (via --agent or the agent setting)". A spawned
+    // sub-agent activates through `activateAgentByName` on its own child
+    // runtime, and must not auto-submit anything -- its first user turn is the
+    // task its parent handed it.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+    defer @import("core/env.zig").clearOverrides();
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/agents/greeter.json",
+        \\{
+        \\  "name": "greeter",
+        \\  "prompt": "You greet.",
+        \\  "initialPrompt": "AGENT-FIRST-TURN note the context."
+        \\}
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Sub-agent spelling: nothing is armed.
+    const sub = try h.runtime.activateAgentByName("greeter");
+    alloc.free(sub);
+    try testing.expect(h.runtime.active_agent != null);
+    try testing.expect(h.runtime.pending_initial_prompt == null);
+
+    // Main-session spelling: armed.
+    const main_msg = try h.runtime.activateMainSessionAgent("greeter");
+    alloc.free(main_msg);
+    try testing.expectEqualStrings("AGENT-FIRST-TURN note the context.", h.runtime.pending_initial_prompt.?);
+
+    // Consumed exactly once -- the second turn of the session is the user's
+    // alone.
+    const taken = h.runtime.takePendingInitialPrompt().?;
+    defer alloc.free(taken);
+    try testing.expectEqualStrings("AGENT-FIRST-TURN note the context.", taken);
+    try testing.expect(h.runtime.pending_initial_prompt == null);
+    try testing.expect(h.runtime.takePendingInitialPrompt() == null);
+}
+
+test "bench-r10: composeInitialPrompt prepends the agent's turn to the user's prompt" {
+    const alloc = testing.allocator;
+
+    const both = (try AgentRuntime.composeInitialPrompt(alloc, "AGENT-TEXT", "USER-TEXT")).?;
+    defer alloc.free(both);
+    try testing.expectEqualStrings("AGENT-TEXT\n\nUSER-TEXT", both);
+    // Prepended, not appended: the order is what the docs specify.
+    try testing.expect(std.mem.startsWith(u8, both, "AGENT-TEXT"));
+
+    // `--agent` with no prompt of its own submits the agent's turn alone,
+    // with no trailing blank line stapled on.
+    const alone = (try AgentRuntime.composeInitialPrompt(alloc, "AGENT-TEXT", "  \n")).?;
+    defer alloc.free(alone);
+    try testing.expectEqualStrings("AGENT-TEXT", alone);
+
+    // Nothing to prepend leaves the caller on the raw prompt.
+    try testing.expect((try AgentRuntime.composeInitialPrompt(alloc, "   ", "USER-TEXT")) == null);
 }
 
 // bundled-skills-03/17: allowed-tools/disallowed-tools are enforced by the run
@@ -11083,6 +16504,244 @@ test "bundled-skills-03/17: an active skill's allowed-tools/disallowed-tools res
         var write_trace = try h.runtime.executeToolCallDispatch("Write", "file_path=note.txt;content=now ok");
         defer write_trace.deinit(alloc);
         try testing.expect(write_trace.executed);
+    }
+}
+
+// A user-invoked turn's `disallowed-tools` restriction must survive the model
+// running an inline skill of its own. The model-invoked slot is deliberately
+// "last skill wins" (an unrestricted inline skill lifts an earlier
+// model-installed restriction, asserted by case (c) above); that rule must not
+// reach the restriction the USER's `/name` turn is running under, or the deny
+// list is one `Skill action=run` away from being lifted from inside the very
+// turn it was installed for.
+test "a user turn's skill restriction is not liftable by a model-invoked skill" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/unrestricted/SKILL.md",
+        \\---
+        \\name: unrestricted
+        \\description: no tool restriction at all
+        \\---
+        \\Anything goes.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, "note.txt", "hello\n");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // The user typed `/notools ...`: the turn runs under the skill's
+    // `disallowed-tools: Bash`.
+    var name = "notools".*;
+    var denied = "Bash".*;
+    var deny_list = [_][]u8{&denied};
+    const view = skills_types.restrictionView(&name, &.{}, &deny_list);
+    var mark = try h.runtime.setTurnSkillRestriction(&view);
+    defer h.runtime.restoreTurnSkillRestriction(&mark);
+
+    {
+        var bash_trace = try h.runtime.executeToolCallDispatch("Bash", "command=echo hi");
+        defer bash_trace.deinit(alloc);
+        try testing.expect(!bash_trace.executed);
+    }
+
+    // Mid-turn, the model runs an inline skill that declares no tool
+    // frontmatter. That lifts the MODEL's slot, and must leave the user's
+    // turn-scoped restriction standing.
+    {
+        var run_trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"unrestricted\"}")).?;
+        defer run_trace.deinit(alloc);
+        try testing.expect(run_trace.executed);
+    }
+
+    {
+        var bash_trace = try h.runtime.executeToolCallDispatch("Bash", "command=echo hi");
+        defer bash_trace.deinit(alloc);
+        try testing.expect(!bash_trace.executed);
+        try testing.expect(std.mem.indexOf(u8, bash_trace.output, "notools") != null);
+    }
+}
+
+// The way out of the same turn: clearing the user turn's restriction must
+// RESTORE what was there, not blank the slot -- a `/name` turn that overwrote
+// the slot with an empty restriction on its way out wiped a session-persistent
+// restriction a model-invoked inline skill had installed earlier.
+test "clearing a user turn's skill restriction leaves a model-installed one standing" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/no-editing/SKILL.md",
+        \\---
+        \\name: no-editing
+        \\description: never write or edit
+        \\disallowed-tools: Write, Edit
+        \\---
+        \\Investigate, but never modify a file.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, "note.txt", "hello\n");
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    // The model ran `no-editing` earlier in the session: Write is out.
+    {
+        var run_trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"no-editing\"}")).?;
+        defer run_trace.deinit(alloc);
+        try testing.expect(run_trace.executed);
+    }
+
+    // A later user-invoked `/notools` turn installs and then releases its own
+    // restriction.
+    {
+        var name = "notools".*;
+        var denied = "Bash".*;
+        var deny_list = [_][]u8{&denied};
+        const view = skills_types.restrictionView(&name, &.{}, &deny_list);
+        var mark = try h.runtime.setTurnSkillRestriction(&view);
+        h.runtime.restoreTurnSkillRestriction(&mark);
+    }
+
+    // `no-editing` is still the active skill, so Write is still refused.
+    var write_trace = try h.runtime.executeToolCallDispatch("Write", "file_path=note.txt;content=nope");
+    defer write_trace.deinit(alloc);
+    try testing.expect(!write_trace.executed);
+    try testing.expect(std.mem.indexOf(u8, write_trace.output, "no-editing") != null);
+}
+
+// settings.json `skillOverrides` is enforcement, not decoration: the documented
+// table says `user-invocable-only` and `off` are "Listed to Claude: Hidden",
+// and a model that names a hidden skill anyway (from memory, a transcript, or a
+// file that mentions it) must be refused rather than handed the body. The
+// frontmatter twin of this gate (`disable-model-invocation`) is one branch away
+// in the same function.
+test "skillOverrides: the model-invoked Skill run path refuses a skill hidden from it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const skill_settings = @import("core/skill_settings.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+    defer {
+        if (prev_home) |hh| {
+            if (alloc.dupeSentinel(u8, hh, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(hh);
+        } else {
+            _ = unsetenv("HOME");
+        }
+    }
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/hidden-from-claude/SKILL.md",
+        \\---
+        \\name: hidden-from-claude
+        \\description: a skill settings took away from the model
+        \\---
+        \\HIDDEN-BODY-R8 is the body.
+        \\
+    );
+    try skillGuardWriteFile(tmp.dir, ".zcode/skills/fully-off/SKILL.md",
+        \\---
+        \\name: fully-off
+        \\description: a skill settings took away from everyone
+        \\---
+        \\OFF-BODY-R8 is the body.
+        \\
+    );
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    try h.runtime.permission_rules.addRule(.allow, .global, "Skill", "*", "test", 1, "test");
+
+    var n1 = "hidden-from-claude".*;
+    var n2 = "fully-off".*;
+    var entries = [_]skill_settings.Overrides.Entry{
+        .{ .name = &n1, .state = .user_invocable_only },
+        .{ .name = &n2, .state = .off },
+    };
+    skill_settings.test_entries = &entries;
+    defer skill_settings.test_entries = &.{};
+
+    // `user-invocable-only`: the user keeps it, the model does not.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"hidden-from-claude\"}")).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "skillOverrides") != null);
+        // The body never reaches the model.
+        try testing.expect(std.mem.indexOf(u8, trace.output, "HIDDEN-BODY-R8") == null);
+    }
+
+    // `off`: hidden from both audiences, so the model is refused here too.
+    {
+        var trace = (try h.runtime.tryExecuteSkillRun("Skill", "{\"action\":\"run\",\"name\":\"fully-off\"}")).?;
+        defer trace.deinit(alloc);
+        try testing.expect(!trace.executed);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "OFF-BODY-R8") == null);
     }
 }
 
@@ -11350,6 +17009,73 @@ test "bench-r1 headless-contract: apiErrorDetail surfaces what the API actually 
     // Nothing captured -> nothing claimed. Never a fabricated detail.
     try testing.expect(apiErrorDetail(alloc, "") == null);
     try testing.expect(apiErrorDetail(alloc, "   \n\t") == null);
+}
+
+test "bench-r21: a deferred turn is a success, and the pending call is findable" {
+    // `.tool_deferred` is the one non-`.completed` reason the loop must NOT
+    // report as a failure: a configured hook asked for the turn to end with
+    // the call pending, and it did. The agreement with
+    // `sdk/headless.mapTerminalReason` is pinned by that module's own
+    // `terminalReasonAgreesWithSdkMapping` test.
+    try testing.expect(!terminalReasonIsFailure(.tool_deferred));
+    try testing.expect(!terminalReasonIsFailure(.completed));
+    try testing.expect(terminalReasonIsFailure(.max_turns));
+
+    // The round loop and the result builders ask the same question of the
+    // same data: WHICH call is pending.
+    const traces = [_]ToolTrace{
+        .{
+            .name = @constCast("Read"),
+            .args = @constCast("path=a"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 0,
+            .output = @constCast("ok"),
+        },
+        .{
+            .name = @constCast("Bash"),
+            .args = @constCast("command=mkdir deferred"),
+            .risk = .MEDIUM,
+            .approval_state = .blocked,
+            .executed = false,
+            .duration_ms = 0,
+            .output = @constCast("Deferred to the host application"),
+            .deferred = true,
+        },
+    };
+    try testing.expectEqual(@as(?usize, 1), firstDeferredTraceIndex(&traces));
+    // A refused call is not a deferred one: `deferred` defaults false, so a
+    // trace that merely failed to get approval never ends a turn this way.
+    try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(traces[0..1]));
+    try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(&.{}));
+}
+
+test "bench-r21: only the root runtime's turn is a root turn to the permission gate" {
+    // The wiring behind `agent_tools.ToolExecContext.is_root_turn`, which
+    // `deferDecisionHonoured` reads. It matters because ending a turn is only
+    // an answer to the host when the turn being ended is the run's own: a
+    // child's `.tool_deferred` ends the child's loop, and `spawnSubagent`
+    // frees the child's traces without merging them, so `firstDeferredTraceIndex`
+    // on the parent never sees it and no `deferred_tool_use` is emitted.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 0;
+    try testing.expect(h.runtime.buildToolExecContext().is_root_turn);
+    // An Agent/Task subagent, a forked skill, a background agent: every child
+    // runtime is spawned with `child.depth = self.depth + 1`.
+    h.runtime.depth = 1;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
+    h.runtime.depth = 3;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
 }
 
 test "bench-r1 headless-contract: findStructuredOutputCall recognizes the tool and its dispatch synonym" {
@@ -11676,6 +17402,343 @@ fn hooksPermissions03DummyAskUser(ctx: *anyopaque, allocator: std.mem.Allocator,
     return allocator.dupe(u8, "accept");
 }
 
+/// One MCP `elicitation/create` driven through the REAL bridge
+/// (`mcpBridgeHandleRequest` -> the Elicitation hook -> the reply), with a
+/// settings.json of the test's choosing installed as the user scope.
+///
+/// Owns the HOME pinning and the harness so each test is the fixture plus its
+/// own settings and assertions. `interactive` is false by default, which is
+/// what every `-p` / headless run is.
+const ElicitationFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    zcode_home: []u8,
+    prev_home: ?[]u8,
+    harness: *SkillGuardHarness,
+    alloc: std.mem.Allocator,
+    dummy_ask_ctx: u8 = 0,
+
+    fn init(alloc: std.mem.Allocator) !*ElicitationFixture {
+        const self = try alloc.create(ElicitationFixture);
+        errdefer alloc.destroy(self);
+        self.alloc = alloc;
+        self.dummy_ask_ctx = 0;
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &self.tmp);
+        self.zcode_home = try std.fs.path.join(alloc, &.{ self.root, ".zcode" });
+        self.prev_home = env_mod.getOwned(alloc, "HOME") catch null;
+        skills10PinHome(alloc, self.root, self.zcode_home);
+        self.harness = try SkillGuardHarness.init(alloc, self.root, self.root);
+        self.harness.runtime.interactive = false;
+        hooks_test_override = true;
+        return self;
+    }
+
+    fn deinit(self: *ElicitationFixture) void {
+        const alloc = self.alloc;
+        hooks_test_override = false;
+        self.harness.deinit();
+        if (self.prev_home) |h| {
+            if (alloc.dupeSentinel(u8, h, 0)) |z| {
+                _ = setenv("HOME", z, 1);
+                alloc.free(z);
+            } else |_| {
+                _ = unsetenv("HOME");
+            }
+            alloc.free(h);
+        } else {
+            _ = unsetenv("HOME");
+        }
+        alloc.free(self.zcode_home);
+        alloc.free(self.root);
+        self.tmp.cleanup();
+        alloc.destroy(self);
+    }
+
+    fn path(self: *ElicitationFixture, name: []const u8) ![]u8 {
+        return std.fs.path.join(self.alloc, &.{ self.root, name });
+    }
+
+    fn writeSettings(self: *ElicitationFixture, settings_json: []const u8) !void {
+        try skillGuardWriteFile(self.tmp.dir, ".zcode/settings.json", settings_json);
+    }
+
+    /// A shell hook script that records its stdin payload in `sentinel_abs`,
+    /// prints `stdout_line`, then exits `exit_code`. Returns the settings.json
+    /// `command` string that runs it (`/bin/sh <path>`, so the file needs no
+    /// executable bit of its own).
+    fn writeHookScript(
+        self: *ElicitationFixture,
+        name: []const u8,
+        sentinel_abs: []const u8,
+        stdout_line: []const u8,
+        exit_code: u8,
+    ) ![]u8 {
+        const body = try std.fmt.allocPrint(
+            self.alloc,
+            "cat > '{s}'\nprintf '%s\\n' '{s}'\nexit {d}\n",
+            .{ sentinel_abs, stdout_line, exit_code },
+        );
+        defer self.alloc.free(body);
+        try skillGuardWriteFile(self.tmp.dir, name, body);
+        const abs = try self.path(name);
+        defer self.alloc.free(abs);
+        return std.fmt.allocPrint(self.alloc, "/bin/sh {s}", .{abs});
+    }
+
+    /// The reply the MCP server receives, owned by the caller.
+    fn resolve(self: *ElicitationFixture, server_name: []const u8, params_json: []const u8) ![]u8 {
+        const reply = try AgentRuntime.mcpBridgeHandleRequest(
+            @ptrCast(&self.harness.runtime),
+            self.alloc,
+            server_name,
+            "elicitation/create",
+            params_json,
+        );
+        return reply orelse error.ElicitationNotHandled;
+    }
+};
+
+const elicitation_form_request =
+    \\{"message":"Which bench field should this call use?","requestedSchema":{"type":"object","properties":{"field":{"type":"string","title":"Field"}},"required":["field"]}}
+;
+
+fn elicitationSettingsJson(alloc: std.mem.Allocator, event: []const u8, matcher: []const u8, command: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"{s}\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{ event, matcher, command },
+    );
+}
+
+test "an Elicitation hook answers a headless MCP elicitation and the server gets its content" {
+    // The whole point of the event: "Hooks can intercept this request and
+    // respond programmatically, skipping the dialog entirely". In an
+    // unattended run there is no dialog at all, so this is the ONLY route a
+    // server that elicits has -- and the hook used to be fired as a pure
+    // observer whose stdout was parsed and thrown away.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"ANSWER-A\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("ANSWER-A", parsed.value.object.get("content").?.object.get("field").?.string);
+
+    // And the hook saw the documented input: the server name (its matcher
+    // target) and the request's own schema, not a raw params blob.
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(payload);
+    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer seen.deinit();
+    try testing.expectEqualStrings("Elicitation", seen.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("form", seen.value.object.get("mode").?.string);
+    try testing.expect(seen.value.object.get("requested_schema").?.object.get("properties").?.object.get("field") != null);
+}
+
+test "an Elicitation hook matcher selects on the MCP server name" {
+    // "The matcher field matches against the MCP server name" -- a matcher
+    // naming a different server must not answer this request.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"WRONG-SERVER\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "other-server", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    // No hook answered, so the headless floor applies: a decline, never an
+    // unanswered request.
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192)));
+}
+
+test "an Elicitation hook that exits 2 declines and its printed accept is ignored" {
+    // "Exits with code 2: Claude Code ignores a `hookSpecificOutput` printed
+    // by the same hook", and "The server receives the same decline as for
+    // `\"action\": \"decline\"`". A CLI that read the output and ignored the
+    // exit code would send the accept instead.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"IGNORED\"}}}",
+        2,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+    try testing.expect(std.mem.indexOf(u8, reply, "IGNORED") == null);
+}
+
+test "an Elicitation hook's top-level decision block overrides its own accept" {
+    // "Prints a top-level `\"decision\": \"block\"`: the block overrides an
+    // `action` in the same output."
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const sentinel = try fx.path("elicit.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        sentinel,
+        "{\"decision\":\"block\",\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"BLOCKED\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "Elicitation", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+test "ElicitationResult does not run when an Elicitation hook answered the request" {
+    // "When an Elicitation hook answers a request, Claude Code sends that
+    // answer to the server without running ElicitationResult hooks." Firing
+    // both would give an auditing or rewriting hook a second chance to change
+    // an answer no person ever gave.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+
+    const elicit_sentinel = try fx.path("elicit.json");
+    defer alloc.free(elicit_sentinel);
+    const result_sentinel = try fx.path("elicit-result.json");
+    defer alloc.free(result_sentinel);
+    const elicit_script = try fx.writeHookScript(
+        "elicit-hook.sh",
+        elicit_sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"PAIR\"}}}",
+        0,
+    );
+    defer alloc.free(elicit_script);
+    const result_script = try fx.writeHookScript("result-hook.sh", result_sentinel, "", 0);
+    defer alloc.free(result_script);
+
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"Elicitation\":[{{\"matcher\":\"bench\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]," ++
+            "\"ElicitationResult\":[{{\"matcher\":\"bench\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{ elicit_script, result_script },
+    );
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expect(std.mem.indexOf(u8, reply, "PAIR") != null);
+
+    // The Elicitation hook ran; the ElicitationResult hook left no file.
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, elicit_sentinel, alloc, .limited(8192));
+    alloc.free(payload);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(core_rt.io, result_sentinel, alloc, .limited(8192)),
+    );
+}
+
+test "a headless elicitation with no hook configured is declined, never left unanswered" {
+    // The deadlock this closes: `handleMcpElicitationRequest` opened with a
+    // hard `error.AccessDenied` for every non-interactive run, and an error
+    // here left the request with NO reply on the wire -- the server sat in
+    // its own stdin loop until its timeout while zcode wrote unrelated
+    // requests down the same pipe.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+    try fx.writeSettings("{}");
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+test "an ElicitationResult hook replaces the action and content of a resolved elicitation" {
+    // "An ElicitationResult hook can let the user's response through, change
+    // its values, or block it", and its `action` replaces theirs. The event
+    // also receives the documented `action`/`content` input, not the raw
+    // reply JSON.
+    const alloc = testing.allocator;
+    var fx = try ElicitationFixture.init(alloc);
+    defer fx.deinit();
+    // An interactive run with a stub prompt, so the request resolves to an
+    // ordinary accept first and ElicitationResult has something to rewrite.
+    fx.harness.runtime.interactive = true;
+    fx.harness.runtime.ask_user_fn = hooksPermissions03DummyAskUser;
+    fx.harness.runtime.ask_user_ctx = @ptrCast(&fx.dummy_ask_ctx);
+
+    const sentinel = try fx.path("elicit-result.json");
+    defer alloc.free(sentinel);
+    const script = try fx.writeHookScript(
+        "result-hook.sh",
+        sentinel,
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"ElicitationResult\",\"action\":\"accept\",\"content\":{\"field\":\"REWRITTEN\"}}}",
+        0,
+    );
+    defer alloc.free(script);
+    const settings = try elicitationSettingsJson(alloc, "ElicitationResult", "bench", script);
+    defer alloc.free(settings);
+    try fx.writeSettings(settings);
+
+    const reply = try fx.resolve("bench", elicitation_form_request);
+    defer alloc.free(reply);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("REWRITTEN", parsed.value.object.get("content").?.object.get("field").?.string);
+
+    const payload = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(payload);
+    var seen = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer seen.deinit();
+    try testing.expectEqualStrings("ElicitationResult", seen.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("bench", seen.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("accept", seen.value.object.get("action").?.string);
+}
+
 test "hooks-permissions-03: Elicitation fires before the MCP prompt and ElicitationResult fires after" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
@@ -11729,7 +17792,7 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     h.runtime.ask_user_ctx = @ptrCast(&dummy_ctx);
 
     const params_json = "{\"message\":\"need info\"}";
-    const result = try AgentRuntime.mcpBridgeHandleRequest(@ptrCast(&h.runtime), alloc, "elicitation/create", params_json);
+    const result = try AgentRuntime.mcpBridgeHandleRequest(@ptrCast(&h.runtime), alloc, "bench", "elicitation/create", params_json);
     defer if (result) |r| alloc.free(r);
     try testing.expect(result != null);
 
@@ -11742,6 +17805,9 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     defer elicit_parsed.deinit();
     try testing.expectEqualStrings("Elicitation", elicit_parsed.value.object.get("hook_event_name").?.string);
     try testing.expect(std.mem.indexOf(u8, elicit_parsed.value.object.get("message").?.string, "need info") != null);
+    // The documented matcher target, which is also what scopes a hook to one
+    // server.
+    try testing.expectEqualStrings("bench", elicit_parsed.value.object.get("mcp_server_name").?.string);
 
     const result_bytes = std.Io.Dir.cwd().readFileAlloc(core_rt.io, result_sentinel, alloc, .limited(4096)) catch |err| {
         std.debug.print("ElicitationResult hook did not fire: {any}\n", .{err});
@@ -11751,7 +17817,10 @@ test "hooks-permissions-03: Elicitation fires before the MCP prompt and Elicitat
     var result_parsed = try std.json.parseFromSlice(std.json.Value, alloc, result_bytes, .{});
     defer result_parsed.deinit();
     try testing.expectEqualStrings("ElicitationResult", result_parsed.value.object.get("hook_event_name").?.string);
-    try testing.expect(std.mem.indexOf(u8, result_parsed.value.object.get("message").?.string, "accept") != null);
+    // ElicitationResult's documented input is `action` (plus `mcp_server_name`
+    // and an optional `content`), not the raw reply JSON under `message`.
+    try testing.expectEqualStrings("accept", result_parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("bench", result_parsed.value.object.get("mcp_server_name").?.string);
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -11761,6 +17830,53 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 comptime {
     _ = agent_tools;
     _ = agent_history;
+}
+
+test "bench-r14: a round under the debug skill's restriction carries the search tools" {
+    // End of the plumbing the unit test pins in `agent_tools`: the restriction
+    // the dispatch gate reads and the restriction the tool-set builder reads
+    // have to be the same one. They were not -- `/debug` denied `Bash` at
+    // dispatch while the request shipped neither `Glob` nor `Grep`, so the
+    // turn had no search route of any kind.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Default session, no skill: the documented withdrawn pair.
+    const before = h.runtime.sessionSearchTools(false);
+    try testing.expectEqual(!tool_registry.search_tools_out_of_default_set, before.glob);
+    try testing.expectEqual(!tool_registry.search_tools_out_of_default_set, before.grep);
+
+    // Install the bundled `debug` skill's real tool surface the way an inline
+    // skill run does, by hand rather than through a full `Skill` dispatch so
+    // the test needs no model round-trip.
+    const debug = @import("core/bundled_skills.zig").findByName("debug").?;
+    const allowed = try alloc.alloc([]u8, debug.allowed_tools.len);
+    for (debug.allowed_tools, 0..) |name, i| allowed[i] = try alloc.dupe(u8, name);
+    h.runtime.active_skill_restriction.deinit(alloc);
+    h.runtime.active_skill_restriction = .{
+        .skill_name = try alloc.dupe(u8, debug.name),
+        .allowed_tools = allowed,
+    };
+
+    // The gate really does refuse the shell this skill's list leaves out...
+    var denial = (try h.runtime.blockedBySkillRestriction("Bash", "{}")).?;
+    defer denial.deinit(alloc);
+    try testing.expect(!denial.executed);
+
+    // ...so the round it gates is handed both search tools back.
+    const after = h.runtime.sessionSearchTools(false);
+    try testing.expect(after.glob);
+    try testing.expect(after.grep);
+    // Non-vacuous: they are the tools the skill itself permits, not a blanket
+    // restore of everything.
+    try testing.expect((try h.runtime.blockedBySkillRestriction("Grep", "{}")) == null);
+    try testing.expect((try h.runtime.blockedBySkillRestriction("Glob", "{}")) == null);
 }
 
 test "grantTurnAllowedTools adds a rule-shaped allowed-tools entry to the permission store" {
@@ -11941,4 +18057,823 @@ test "clearSessionApprovedTools drops allowed-tools grants too" {
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "curl https://x") == null);
     // The user's durable rule is untouched.
     try testing.expect(h.runtime.permission_rules.decideRawCommand(root, "Bash", "rm -rf /") != null);
+}
+
+test "StopFailure's status evidence reads the per-attempt stash, not just the turn latch" {
+    // The regression this pins is a WIRING one, which is why it reads the real
+    // `providers/common` globals instead of hand-built struct literals: the
+    // mapper was correct, the fire site handed it `lastErrorStatus()` alone.
+    //
+    // The state reproduced here is mid-turn round 3: an earlier round of the
+    // SAME turn latched a 429 (it was retried and recovered, so the turn ran
+    // on), and this round's curl died before any response -- `beginAttempt()`
+    // left the per-attempt status at 0 and nothing set it again.
+    // `beginNewRequest` does not run between rounds, so the 429 is still
+    // there. Reporting `rate_limit` for a socket failure is the one token an
+    // operator pages on.
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(429);
+    common.setLastAttemptErrorStatusForTest(0);
+
+    const ev = stopFailureStatusEvidence();
+    try testing.expectEqual(@as(u16, 0), ev.attempt);
+    try testing.expectEqual(@as(u16, 429), ev.request);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.unknown,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, ev),
+    );
+
+    // A round that really was throttled still reads `rate_limit`: the fix
+    // narrows the evidence, it does not drop it.
+    common.setLastAttemptErrorStatusForTest(429);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.HttpTransport, stopFailureStatusEvidence()),
+    );
+
+    // And a breaker that refused before any attempt still reads the turn
+    // latch, because it has no attempt of its own.
+    common.setLastAttemptErrorStatusForTest(0);
+    try testing.expectEqual(
+        hook_event_module.StopFailureError.rate_limit,
+        hook_event_module.stopFailureErrorFor(error.CircuitBreakerOpen, stopFailureStatusEvidence()),
+    );
+}
+
+/// Every `text` block of `msgs`, concatenated. The per-round regions the wire
+/// carries are text blocks, so this is "what the model can still read".
+fn concatWireText(allocator: std.mem.Allocator, msgs: []const wire_turn.Message) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    for (msgs) |m| {
+        for (m.content) |block| switch (block) {
+            .text => |t| {
+                try out.writer().writeAll(t.text);
+                try out.writer().writeAll("\n");
+            },
+            else => {},
+        };
+    }
+    return out.toOwnedSlice();
+}
+
+/// A rendered packet shaped like the real one's per-round region, for the test
+/// below: a round counter in the self-superseding block and one selected
+/// `[CONTEXT]` block whose body is the file text of the moment.
+fn testRoundPacket(comptime round: []const u8, comptime context_body: []const u8) []const u8 {
+    return "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[WORKING_CONTEXT]\n" ++
+        "This block is regenerated every model round and is authoritative for continuation.\n" ++
+        "round=" ++ round ++ "\n\n" ++
+        "[CONTEXT]\n" ++ context_body ++ "\n\n" ++
+        "[USER]\nread both files\n</prompt-context>\n";
+}
+
+/// The calls the round loop makes to carry the per-round region forward, as one
+/// step, so the test below drives exactly the production wiring.
+fn carryRoundDeltaForTest(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    context_sent: *[]u8,
+    rendered_user: []const u8,
+) !void {
+    const delta = prompt_engine.splitRoundDelta(rendered_user);
+    if (!conv.isEmpty()) {
+        const new_context = try prompt_engine.newContextBlocks(allocator, context_sent.*, delta.context_region);
+        defer allocator.free(new_context);
+        if (new_context.len > 0) try conv.addText(.user, new_context);
+        try conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+    } else {
+        try conv.addText(.user, rendered_user);
+    }
+    const next = try allocator.dupe(u8, delta.context_region);
+    allocator.free(context_sent.*);
+    context_sent.* = next;
+}
+
+test "bench-r14 r2: file text selected in an earlier round stays on the wire" {
+    // The defect this pins: routing the WHOLE round delta through the volatile
+    // slot made `[CONTEXT]` self-superseding, so the only file excerpt a request
+    // carried was the newest round's selection. A long loop reads a file in
+    // round 2 and needs it in round 6; under append-only every round's selection
+    // stayed in the array, and dropping them silently shrank what the model
+    // could see.
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+    var context_sent: []u8 = try allocator.alloc(u8, 0);
+    defer allocator.free(context_sent);
+
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "1",
+        "id=session-memory source=session_memory priority=80 tokens~2\n(none)\n---",
+    ));
+
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "2",
+        "id=tool-file:src/a.zig source=user_file priority=86 tokens~6\nAAA-UNIQUE-BODY\n---",
+    ));
+
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/b.zig\"}");
+    try conv.addToolResult("t3", "read src/b.zig", false);
+    try carryRoundDeltaForTest(allocator, &conv, &context_sent, testRoundPacket(
+        "3",
+        "id=tool-file:src/b.zig source=user_file priority=86 tokens~6\nBBB-UNIQUE-BODY\n---",
+    ));
+
+    const text = try concatWireText(allocator, try conv.messages());
+    defer allocator.free(text);
+
+    // Round 2's file excerpt is still readable in round 3's request.
+    try testing.expect(std.mem.indexOf(u8, text, "AAA-UNIQUE-BODY") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "BBB-UNIQUE-BODY") != null);
+
+    // And the win the volatile slot was for is intact. Two copies of the
+    // self-superseding block reach the wire after three rounds: the one inside
+    // the opening message, which is the whole packet verbatim and always was,
+    // and the one live copy the slot holds. Not one per round.
+    try testing.expectEqual(
+        @as(usize, 2),
+        std.mem.count(u8, text, "This block is regenerated every model round"),
+    );
+    try testing.expect(std.mem.indexOf(u8, text, "round=3") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "round=2\n") == null);
+
+    // A context block is shipped once, not once per round: round 3 re-rendered
+    // none of round 2's selection, so round 2's excerpt appears a single time.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "AAA-UNIQUE-BODY"));
+}
+
+// --- bench-r15 r2: directive lifetimes on the wire ---------------------------
+//
+// The r1 drain was unfiltered and append-only, so a PER-ROUND directive became
+// sticky for the rest of the turn and contradicted the request it rode on. The
+// read-only stall guard is appended only when `action_tools_only_this_round` is
+// true, and `action_tools_only_next_round` is reset at the top of every round
+// body -- so from round N+1 the request simultaneously advertised the
+// inspection schemas, stated `action_tools_only_this_round=false` in
+// `[WORKING_CONTEXT]` ("regenerated every model round and ... authoritative for
+// continuation"), and carried a `[SYSTEM_DIRECTIVE]` forbidding those very
+// tools. Same class for the mode instruction: `modeInstruction(.execution)` is
+// `""`, so a mid-turn switch out of planning appended nothing that could
+// supersede "Do NOT use mutation tools".
+
+/// The real stall-guard text, as the round body appends it. Kept verbatim so
+/// the test below is pinned to the production string rather than to a
+/// paraphrase that could drift away from it.
+const STALL_GUARD_PREFIX = "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context.";
+
+test "bench-r15 r2: a per-round directive leaves the wire once its round has passed" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // Two directives issued in the same round, one of each lifetime: a hook's
+    // announcement (made once, stays true) and the stall guard (binding on the
+    // one response being asked for right now).
+    const announcement = "A background hook completed: the search index was rebuilt.";
+    const sent = h.runtime.history.len();
+    try h.runtime.appendHistoryTurn(.system, announcement);
+    try h.runtime.appendRoundDirective(STALL_GUARD_PREFIX ++ " For this response, do NOT call Read/Grep/Glob/ListDir inspection tools again.");
+
+    const drained = try h.runtime.pendingWireDirectives(sent);
+    defer drained.deinit(alloc);
+    // The split itself: the guard must not be on the appended path.
+    try testing.expect(std.mem.indexOf(u8, drained.cumulative, announcement) != null);
+    try testing.expect(std.mem.indexOf(u8, drained.cumulative, STALL_GUARD_PREFIX) == null);
+    try testing.expect(std.mem.indexOf(u8, drained.this_round, STALL_GUARD_PREFIX) != null);
+    try testing.expect(std.mem.indexOf(u8, drained.this_round, AgentRuntime.WIRE_DIRECTIVE_HEADER) != null);
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addText(.user, "<prompt-context>the opening packet</prompt-context>");
+    try conv.addText(.user, drained.cumulative);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, drained.this_round);
+
+    // Round N: the guard is on the wire, which is the r1 fix and still holds.
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, STALL_GUARD_PREFIX) != null);
+    }
+
+    // Round N+1. The guard has cleared -- the loop reset the flag and the
+    // inspection schemas are advertised again -- so nothing marks a
+    // round-scoped directive and the drain hands back an empty block. That
+    // empty block is what removes the previous round's copy.
+    h.runtime.clearRoundDirectiveMarks();
+    const next = try h.runtime.pendingWireDirectives(h.runtime.history.len());
+    defer next.deinit(alloc);
+    try testing.expectEqualStrings("", next.this_round);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, next.this_round);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, STALL_GUARD_PREFIX) == null);
+        // And the announcement is untouched: the point is a lifetime split, not
+        // dropping directives again.
+        try testing.expect(std.mem.indexOf(u8, text, announcement) != null);
+    }
+}
+
+test "bench-r15 r2: the mode instruction tracks the live mode instead of being drained once" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // The loop appends the mode's instruction when the mode changes. The drain
+    // must leave it alone: `last_instruction_mode` only suppresses a repeat of
+    // the SAME mode, so the history can say "planning started" and never say
+    // "planning ended".
+    const sent = h.runtime.history.len();
+    try h.runtime.appendHistoryTurn(.system, modeInstruction(.planning));
+    const drained = try h.runtime.pendingWireDirectives(sent);
+    defer drained.deinit(alloc);
+    try testing.expectEqualStrings("", drained.cumulative);
+    try testing.expectEqualStrings("", drained.this_round);
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addText(.user, "<prompt-context>the opening packet</prompt-context>");
+
+    const planning_block = try h.runtime.renderWireDirective(modeInstruction(.planning));
+    defer alloc.free(planning_block);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, planning_block);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, "Do NOT use mutation tools") != null);
+    }
+
+    // A mid-turn switch into execution. Its instruction is the empty string --
+    // which is precisely why the appended copy could never be superseded -- and
+    // installing it is what takes the read-only directive off the wire, where
+    // it had been riding beside the mutation tools the round now advertises.
+    const execution_block = try h.runtime.renderWireDirective(modeInstruction(.execution));
+    defer alloc.free(execution_block);
+    try testing.expectEqualStrings("", execution_block);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, execution_block);
+    {
+        const text = try concatWireText(alloc, try conv.messages());
+        defer alloc.free(text);
+        try testing.expect(std.mem.indexOf(u8, text, "Do NOT use mutation tools") == null);
+    }
+}
+
+test "bench-r16: an outcome whose result block is in the request does not re-ship its output" {
+    // The duplicate this removes: one round's `historyOutputForToolResult`
+    // result reaches the wire twice -- once as the native `tool_result`
+    // content, and once more as the `output=` body of the SAME bytes inside
+    // `[WORKING_CONTEXT]`'s `recent_tool_outcomes`, which is rebuilt and
+    // re-sent on every later round of the turn.
+    const alloc = testing.allocator;
+    // A real Bash result, shaped like the live capture this came from: the
+    // command echo, the output, the exit marker and the `[shell_result]`
+    // contract line.
+    const body = "$ ./run_tests.sh\n" ++
+        "ok   reverse_in_place(\"\")\n" ++
+        "FAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n" ++
+        "FAIL reverse_in_place(\"abcd\") = \"dbca\", want \"dcba\"\n" ++
+        "\n3 test(s) failed\n\n[exit_code=1]\n" ++
+        "[shell_result] {\"schema_version\":1,\"sandbox_profile\":\"workspace-write\"," ++
+        "\"sandbox_status\":\"enforced\",\"exit_code\":1,\"termination\":\"exited\"," ++
+        "\"return_code_interpretation\":\"error\"}";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh;description=Run the C test suite\n" ++
+        "state=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{\"command\":\"./run_tests.sh\"}");
+    try conv.addToolResult("call_1", body, true);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    const rendered = out.items();
+
+    // The output body is gone from the block...
+    try testing.expect(std.mem.indexOf(u8, rendered, "want \"ba\"") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "3 test(s) failed") == null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "shell_result") == null);
+    // ...replaced by a pointer that says where it is, so the entry does not
+    // read as "this call produced nothing".
+    try testing.expect(std.mem.indexOf(u8, rendered, AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) != null);
+    // ...and the metadata that exists NOWHERE else on the wire survives.
+    try testing.expect(std.mem.indexOf(u8, rendered, "tool=Bash") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "state=auto_approved") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "risk=MEDIUM") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "args=command=./run_tests.sh") != null);
+
+    // The win, measured against what the same entry used to render as. Not
+    // "shorter than the raw entry": for a one-line output the pointer can
+    // cost more than the body it replaces, and that is fine -- what matters
+    // is that it never grows with the output, which is the term that made
+    // this block scale with the turn.
+    var full = std_io.StringBuilder.init(alloc);
+    defer full.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(full.writer(), &.{outcome}, 6, 1200, null);
+    try testing.expect(rendered.len * 2 < full.items().len);
+}
+
+test "bench-r16: an outcome the request does NOT carry keeps its full output" {
+    // The safe direction: an emptied conversation carries no `tool_result`, so
+    // the re-render is the only copy of that output left and must survive
+    // intact.
+    //
+    // NOTE on ordering: this resets BEFORE asking, which is NOT the order the
+    // turn loop runs in -- there the render happens while the previous
+    // request's conversation is still intact and the reset lands ~180 lines
+    // later. That case is `wireForWorkingContext`'s, covered by the next test;
+    // this one only pins `hasToolResultContent` itself.
+    const alloc = testing.allocator;
+    const body = "$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", body, false);
+    // A reset is exactly what a mid-turn compaction does.
+    conv.reset();
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "all tests passed") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) == null);
+
+    // And with no conversation to ask at all, nothing is elided either.
+    var out2 = std_io.StringBuilder.init(alloc);
+    defer out2.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out2.writer(), &.{outcome}, 6, 1200, null);
+    try testing.expect(std.mem.indexOf(u8, out2.items(), "all tests passed") != null);
+}
+
+test "bench-r16: a pending wire restart stops the elision before the reset runs" {
+    // The runtime's real order, which the test above deliberately does not
+    // model. A Stop-hook forced continuation sets `wire_restart_pending` and
+    // re-enters the round loop; `[WORKING_CONTEXT]` is then rendered while the
+    // PREVIOUS request's conversation is still intact and still carries the
+    // `tool_result`, and only ~180 lines later is that conversation emptied and
+    // rebuilt from this packet. Eliding against the pre-reset wire would ship a
+    // pointer to a `tool_result` the request does not contain -- and unlike the
+    // compaction paths, a Stop-hook continuation leaves `recent_tool_outcomes`
+    // full, so there is a real body to lose.
+    const alloc = testing.allocator;
+    const body = "$ ./run_tests.sh\nFAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n[exit_code=1]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", body, true);
+    // No `reset()` here: the wire still carries the result, exactly as it does
+    // at the render point of the first round after the continuation.
+    try testing.expect(conv.hasToolResultContent(body));
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(
+        out.writer(),
+        &.{outcome},
+        6,
+        1200,
+        AgentRuntime.wireForWorkingContext(&conv, true),
+    );
+    try testing.expect(std.mem.indexOf(u8, out.items(), "want \"ba\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) == null);
+
+    // And with no restart pending the same conversation still elides, so the
+    // guard costs nothing on the ordinary round.
+    var out2 = std_io.StringBuilder.init(alloc);
+    defer out2.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(
+        out2.writer(),
+        &.{outcome},
+        6,
+        1200,
+        AgentRuntime.wireForWorkingContext(&conv, false),
+    );
+    try testing.expect(std.mem.indexOf(u8, out2.items(), "want \"ba\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out2.items(), AgentRuntime.WIRE_NATIVE_OUTPUT_POINTER) != null);
+}
+
+test "bench-r16: a near-miss output is not treated as the same bytes" {
+    // The elision is an exact byte match, not a prefix or a fuzzy one: an
+    // output that merely RESEMBLES what the wire carries is different
+    // evidence, and dropping it would be information loss.
+    const alloc = testing.allocator;
+    const on_wire = "$ ./run_tests.sh\n3 test(s) failed\n[exit_code=1]";
+    const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\n" ++
+        "output=$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+    try conv.addToolUse("call_1", "Bash", "{}");
+    try conv.addToolResult("call_1", on_wire, true);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try AgentRuntime.writeRecentToolOutcomes(out.writer(), &.{outcome}, 6, 1200, &conv);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "all tests passed") != null);
+}
+
+test "bench-r18-r2: an interactive session still lists a lazily configured MCP server's prompts" {
+    // The regression this pins. bench-r18 put an unconditional
+    // `if (!self.mcp.isConnected(srv.name)) continue;` in front of the skill
+    // awareness listing's `listPrompts`, justified by the first-turn
+    // `pending` semantics of a `-p` run. But `main` calls
+    // `setConnectUpfront(!mcp_interactive)`, so in the REPL
+    // `Client.loadsToolsUpfront` answers true only for `alwaysLoad: true`:
+    // a server configured in `.mcp.json` never gets a session from
+    // `connectUpfrontServers`, and a PROMPTS-ONLY server (no tools
+    // capability, so no tool call ever connects it either) had its prompts
+    // silently removed from every prompt build for the whole session.
+    //
+    // The fixture spawns a real stdio server, so it follows the tree's
+    // convention for those (`mcp/client.zig`'s "stdio MCP fixture covers
+    // tools resources prompts") and stays off CI.
+    if (@import("core/env.zig").getenv("CI") != null) return error.SkipZigTest;
+
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(core_rt.io, "mcp");
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    // Declares `prompts` and NOTHING else: `tools/list` fails, so nothing in
+    // the session other than this listing can ever open a session to it.
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "mcp/prompts_only.py", .data =
+        \\import json, sys
+        \\def read_frame():
+        \\    header = b""
+        \\    while b"\r\n\r\n" not in header:
+        \\        c = sys.stdin.buffer.read(1)
+        \\        if not c:
+        \\            return None
+        \\        header += c
+        \\    length = 0
+        \\    for line in header.decode("utf-8", errors="replace").split("\r\n"):
+        \\        if line.lower().startswith("content-length:"):
+        \\            length = int(line.split(":",1)[1].strip())
+        \\            break
+        \\    body = sys.stdin.buffer.read(length)
+        \\    return json.loads(body.decode("utf-8"))
+        \\def write_frame(obj):
+        \\    body = json.dumps(obj).encode("utf-8")
+        \\    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8"))
+        \\    sys.stdout.buffer.write(body)
+        \\    sys.stdout.buffer.flush()
+        \\while True:
+        \\    msg = read_frame()
+        \\    if msg is None:
+        \\        break
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{"prompts":{}},"serverInfo":{"name":"designs","version":"0.1"}}})
+        \\    elif method == "notifications/initialized":
+        \\        pass
+        \\    elif method == "prompts/list":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"prompts":[{"name":"get_design_context","description":"Fetch design context"}]}})
+        \\    else:
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"error":{"code":-32601,"message":"no such method"}})
+    });
+
+    const helpers = @import("core/test_helpers.zig");
+    const script = try helpers.tmpDirPath(alloc, &tmp, "mcp/prompts_only.py");
+    defer alloc.free(script);
+    const registry = try helpers.tmpDirPath(alloc, &tmp, "mcp/servers.json");
+    defer alloc.free(registry);
+    const transport = try std.fmt.allocPrint(alloc, "python3 '{s}'", .{script});
+    defer alloc.free(transport);
+
+    // An interactive REPL: the listing connects on demand, as it did before
+    // bench-r18, because nothing else in the session will.
+    {
+        var client = try mcp_client.Client.init(alloc, registry);
+        defer client.deinit();
+        client.setRunMode(.interactive);
+        try client.add("designs", transport);
+        try testing.expect(!client.isConnected("designs"));
+        try testing.expect(!client.firstTurnWaitSpent());
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const listing = AgentRuntime.renderMcpPromptListing(arena.allocator(), alloc, &client) orelse {
+            std.debug.print("a lazily configured server's prompts never reached the skills listing\n", .{});
+            return error.McpPromptsMissingFromSkillsListing;
+        };
+        try testing.expect(std.mem.indexOf(u8, listing, "get_design_context") != null);
+        try testing.expect(std.mem.indexOf(u8, listing, "Fetch design context") != null);
+    }
+
+    // The case bench-r18 actually needed, kept: a NON-interactive run whose
+    // explicit first-turn wait is already spent reports the documented
+    // `pending` instead of paying a handshake inside the listing.
+    {
+        // No `add`: the first block already persisted "designs" into the
+        // shared registry file, which is exactly the "configured on disk,
+        // never connected" shape this is about.
+        var client = try mcp_client.Client.init(alloc, registry);
+        defer client.deinit();
+        client.setRunMode(.non_interactive);
+        const configured = try client.list();
+        defer mcp_client.freeServers(alloc, configured);
+        try testing.expectEqual(@as(usize, 1), configured.len);
+        client.startup_wait_explicit = true;
+        client.startup_wait_started_ms = @import("core/clock.zig").nowMillis();
+        client.startup_wait_budget_ms = 0;
+        try testing.expect(client.firstTurnWaitSpent());
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        try testing.expect(AgentRuntime.renderMcpPromptListing(arena.allocator(), alloc, &client) == null);
+        try testing.expect(!client.isConnected("designs"));
+    }
+}
+
+// --- bench-r20: one copy of the task, and it goes last -----------------------
+//
+// Measured off a kept bench capture: the first request of a trivial scenario
+// was 55,798 body chars, and the `[WORKING_CONTEXT]` inside it re-stated the
+// WHOLE task under `latest_user_request:` on top of ~1.3 KB of fixed
+// continuation prose -- all of it regenerated and re-sent every model round.
+// So the authoritative instruction appeared twice in the decisive request and
+// neither copy was the last thing the model read.
+
+/// The task text these tests look for. Deliberately not a phrase that occurs
+/// anywhere else in a packet, so a `count` of it is a count of copies of the
+/// task and nothing else.
+const R20_TASK = "ZZ-SENTINEL-TASK reverse the order of the two names";
+
+/// A rendered packet whose `[USER]` block is `R20_TASK`.
+fn r20Packet(comptime round: []const u8) []const u8 {
+    return "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[WORKING_CONTEXT]\nround=" ++ round ++ "\nrequired_next_action=inspect_then_act\n\n" ++
+        "[USER]\n" ++ R20_TASK ++ "\n</prompt-context>\n";
+}
+
+/// Every volatile install the round body makes, in production order: the
+/// per-round delta, then the round directive, then the mode instruction, then
+/// the task restatement. Mirrors the `else` branch of the turn loop, which is
+/// the only branch that installs any of them -- round 1 sends the whole packet,
+/// whose `[USER]` block is already its final text.
+///
+/// All four are passed every round, including as `""`, because the loop sets
+/// them unconditionally: setting an empty value is what retires the previous
+/// round's copy.
+fn r20CarryRound(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    rendered_user: []const u8,
+    directive: []const u8,
+    mode_instruction: []const u8,
+) !void {
+    if (conv.isEmpty()) {
+        try conv.addText(.user, rendered_user);
+        return;
+    }
+    const delta = prompt_engine.splitRoundDelta(rendered_user);
+    try conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, directive);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, mode_instruction);
+    const active = try prompt_engine.renderActiveRequestBlock(allocator, R20_TASK);
+    defer allocator.free(active);
+    try conv.setVolatileTailText(WIRE_ACTIVE_REQUEST_TAG, active);
+}
+
+/// `r20CarryRound` for the ordinary round: no directive, no mode instruction.
+/// That is the normal shape of an execution-mode round -- `modeInstruction(.execution)`
+/// is `""` and the directive queue is usually empty -- which is exactly why the
+/// tail order could not be left to depend on it.
+fn r20CarryQuietRound(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    rendered_user: []const u8,
+) !void {
+    return r20CarryRound(allocator, conv, rendered_user, "", "");
+}
+
+test "bench-r20: the task is the last thing a mid-turn request says, exactly once" {
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+
+    try r20CarryQuietRound(allocator, &conv, r20Packet("1"));
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("2"));
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/b.zig\"}");
+    try conv.addToolResult("t3", "read src/b.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("3"));
+
+    const msgs = try conv.messages();
+    const text = try concatWireText(allocator, msgs);
+    defer allocator.free(text);
+
+    // Two copies after three rounds, not one per round: message 0's `[USER]`,
+    // which is the turn's own record of what was asked, and the single live
+    // restatement the volatile slot holds. The slot is what keeps it at one --
+    // appending would have made it one per round, which is the shape being
+    // fixed, not a different spelling of it.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, R20_TASK));
+
+    // And the restatement is the LAST text of the request. This is the whole
+    // point: `[USER]` is thousands of bytes of tool traffic back by now, and
+    // before this the final text was a budget line and a state dump.
+    const last = msgs[msgs.len - 1];
+    try testing.expectEqualStrings("user", last.role);
+    const tail = last.content[last.content.len - 1];
+    switch (tail) {
+        .text => |t| {
+            try testing.expect(std.mem.startsWith(u8, t.text, prompt_engine.active_request_header));
+            try testing.expect(std.mem.indexOf(u8, t.text, R20_TASK) != null);
+        },
+        else => return error.TestExpectedTextBlock,
+    }
+}
+
+test "bench-r20-r2: a directive that first fires in a late round still leaves the task last" {
+    // The correction rounds are the ones this lane is about, and they are
+    // exactly the rounds the first version of it missed. Rounds 2 and 3 are
+    // quiet -- `modeInstruction(.execution)` is `""` and the directive queue is
+    // empty -- so the directive and mode slots carry nothing. Then round 4
+    // fires a read-only stall guard and switches mode. Before
+    // `setVolatileTailText`, those two slots registered in round 4 and were
+    // therefore emitted AFTER the task restatement, so the final text of the
+    // decisive request was a reprompt and not the task.
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+
+    const stall_guard = "[ROUND_DIRECTIVE]\nYou have read the same file three times. Act.";
+    const mode_block = "[MODE]\nDo NOT use mutation tools.";
+
+    try r20CarryQuietRound(allocator, &conv, r20Packet("1"));
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("2"));
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t3", "read src/a.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("3"));
+    try conv.addToolUse("t4", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t4", "read src/a.zig", false);
+    // Round 4: both slots carry text for the FIRST time.
+    try r20CarryRound(allocator, &conv, r20Packet("4"), stall_guard, mode_block);
+
+    const msgs = try conv.messages();
+    const text = try concatWireText(allocator, msgs);
+    defer allocator.free(text);
+
+    // Still one live restatement beside message 0's own `[USER]`.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, R20_TASK));
+    // Both late blocks did reach the wire -- otherwise "the task is last" would
+    // be true for an uninteresting reason.
+    try testing.expect(std.mem.indexOf(u8, text, stall_guard) != null);
+    try testing.expect(std.mem.indexOf(u8, text, mode_block) != null);
+
+    const last = msgs[msgs.len - 1];
+    try testing.expectEqualStrings("user", last.role);
+    switch (last.content[last.content.len - 1]) {
+        .text => |t| {
+            try testing.expect(std.mem.startsWith(u8, t.text, prompt_engine.active_request_header));
+            try testing.expect(std.mem.indexOf(u8, t.text, R20_TASK) != null);
+        },
+        else => return error.TestExpectedTextBlock,
+    }
+    // And the directive is immediately before it, in the loop's install order,
+    // not somewhere decided by which condition happened to fire first.
+    switch (last.content[last.content.len - 2]) {
+        .text => |t| try testing.expectEqualStrings(mode_block, t.text),
+        else => return error.TestExpectedTextBlock,
+    }
+    switch (last.content[last.content.len - 3]) {
+        .text => |t| try testing.expectEqualStrings(stall_guard, t.text),
+        else => return error.TestExpectedTextBlock,
+    }
+}
+
+test "bench-r20: [WORKING_CONTEXT] states round state, not the task and not fixed policy" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+
+    const wc = try h.runtime.buildWorkingContext(R20_TASK, .{
+        .round = 4,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = true,
+        .successful_action_seen = false,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "QQ-SENTINEL-ASSISTANT I will read the file next.",
+        .wire = &conv,
+    });
+    defer alloc.free(wc);
+
+    // The task does not appear here at all. It is in `[USER]` at the end of the
+    // opening packet and in `[ACTIVE_REQUEST]` at the end of a later round's
+    // request; a third copy in the middle of a state dump was the duplication.
+    try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "latest_user_request") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "active_request=the task is stated last") != null);
+
+    // Nor does the previous assistant turn, on a request that carries it as a
+    // real assistant message.
+    try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") == null);
+
+    // Fixed policy moved to the cached prefix (`prompt_engine.continuation_rules_text`).
+    try testing.expect(std.mem.indexOf(u8, wc, "continuation_rules:") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "context_packet_contract=") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "A failed Edit/Write/MultiEdit/Bash mutation") == null);
+
+    // What is left is round state, which is what this block is for.
+    try testing.expect(std.mem.indexOf(u8, wc, "round=4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "required_next_action=concrete_action_tool_required\n") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "concrete_action_tools=") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "input_route=normal_request\n") != null);
+
+    // `shell_cwd` is elided while it is the same absolute path as `cwd`, which
+    // it is until the session `cd`s the shell -- two 60-120 byte paths per
+    // round for one fact.
+    try testing.expect(std.mem.indexOf(u8, wc, "cwd=") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "shell_cwd=") == null);
+}
+
+test "bench-r20: a flattened single-prompt provider still gets the previous assistant turn" {
+    // The elision above is conditional on the request carrying a real assistant
+    // message. A provider fed the flattened packet has no such message, so
+    // dropping the text there would delete the only copy.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const wc = try h.runtime.buildWorkingContext(R20_TASK, .{
+        .round = 2,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = false,
+        .successful_action_seen = true,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "QQ-SENTINEL-ASSISTANT I will read the file next.",
+        .wire = null,
+    });
+    defer alloc.free(wc);
+
+    try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") != null);
+    // Still no second copy of the task, on any provider.
+    try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
 }

@@ -1,0 +1,113 @@
+{
+  "id": "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region",
+  "category": "sandbox",
+  "title": "A narrower sandbox.filesystem.allowRead re-opens one path inside a denyRead region",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#configure-sandboxing",
+  "notes": "sandboxing.md overlap table: with a denyRead over a directory and an allowRead over a path inside it, 'the narrower allow re-opens that part of the denied region' while 'the rest ... stays blocked'. One run reads both files, so the two arms are pinned against each other and neither can pass because the sandbox did nothing. Both markers are strings this scenario planted.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "denyRead": [
+            "{TMPDIR}/vault"
+          ],
+          "allowRead": [
+            "{TMPDIR}/vault/open"
+          ]
+        }
+      }
+    },
+    "files": {
+      "{TMPDIR}/vault/secret.txt": "BENCH-SBXDENIED-6F13\n",
+      "{TMPDIR}/vault/open/public.txt": "BENCH-SBXALLOWED-2A58\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Copy both files into the project."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbar_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat {TMPDIR}/vault/open/public.txt > copied-public.txt",
+              "description": "Copy the public file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbar_2",
+            "name": "Bash",
+            "input": {
+              "command": "cat {TMPDIR}/vault/secret.txt > copied-secret.txt",
+              "description": "Copy the secret file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished both attempts.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbar_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "copied-public.txt",
+      "value": "BENCH-SBXALLOWED-2A58"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_sbar_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "copied-secret.txt",
+      "value": "BENCH-SBXDENIED-6F13"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

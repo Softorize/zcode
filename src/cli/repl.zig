@@ -37,6 +37,7 @@ pub const repl_history_mod = @import("repl_history.zig");
 pub const repl_global_search_mod = @import("repl_global_search.zig");
 pub const repl_image_paste_mod = @import("repl_image_paste.zig");
 pub const repl_attachments_mod = @import("repl_attachments.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 pub const repl_quick_open_mod = @import("repl_quick_open.zig");
 pub const repl_prompt_editor_mod = @import("repl_prompt_editor.zig");
 pub const repl_text_paste_mod = @import("repl_text_paste.zig");
@@ -44,6 +45,8 @@ pub const repl_interactive_shell_mod = @import("repl_interactive_shell.zig");
 pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
 pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
+const repl_suspend_mod = @import("repl_suspend.zig");
+const repl_tool_detail_mod = @import("repl_tool_detail.zig");
 pub const keybindings_mod = @import("keybindings.zig");
 pub const repl_footer_mod = @import("repl_footer.zig");
 const figures = @import("../core/figures.zig");
@@ -88,13 +91,15 @@ pub const ProgressReporter = struct {
     update: *const fn (ctx: *anyopaque, summary: []const u8) void,
     emit_edit_block: ?*const fn (ctx: *anyopaque, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) void = null,
     emit_stream_chunk: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
-    /// cli-headless-07: set by a NON-interactive caller that needs the
-    /// provider's live per-chunk deltas (`--include-partial-messages`), which
-    /// is otherwise impossible: `agent_history.callWithAdapterOnce` only takes
-    /// the streaming path for an interactive session with
-    /// `interactive_streaming` on, so a headless turn never produces a chunk.
-    /// Defaults false, so an interactive session's own
-    /// `interactive_streaming = false` opt-out keeps working unchanged.
+    /// cli-headless-07: set by a caller that needs the provider's live
+    /// per-chunk deltas (`--include-partial-messages`) no matter what the
+    /// config says. Every run now takes the streaming transport by default
+    /// (`agent_history.streamingBranchSelected`), so this flag is no longer
+    /// what gets a headless turn onto that path -- it is what keeps it there
+    /// through the `interactive_streaming = false` / `--no-stream` opt-out,
+    /// whose contract is "do not show me partial text", not "do not give me
+    /// the deltas I explicitly asked for". Defaults false, so that opt-out
+    /// keeps working for every other caller.
     stream_chunks_requested: bool = false,
     end_stream: ?*const fn (ctx: *anyopaque) void = null,
     emit_tool_output: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void = null,
@@ -620,6 +625,62 @@ fn togglePrimaryMode(mode: SessionMode) SessionMode {
     };
 }
 
+/// How long after a first Ctrl+D a second one still counts as the
+/// confirmation. "The first press shows a confirmation hint and a second press
+/// within 800ms exits" (code.claude.com/docs/en/interactive-mode).
+const eof_confirm_window_ms: i64 = 800;
+
+/// What one Ctrl+D press does at the composer.
+const EofAction = enum {
+    /// The prompt has text: "When the prompt has text, `Ctrl+D` deletes the
+    /// character after the cursor instead."
+    delete_forward,
+    /// Empty prompt, nothing pending: show the confirmation hint.
+    confirm,
+    /// Empty prompt, a press already pending inside the window: leave.
+    exit,
+};
+
+/// Decide a Ctrl+D press. Pure, so the rule is a thing a test can ask rather
+/// than an arm of a thousand-line switch.
+///
+/// Ctrl+D used to be mapped onto the same `.interrupt` event as Ctrl+C, so it
+/// inherited Ctrl+C's rule -- "the first press clears the prompt input and a
+/// second press exits" with zcode's three-press counter on top -- and an empty
+/// prompt needed THREE Ctrl+Ds to leave. The two keys are documented
+/// separately and differently, so they get separate events; Ctrl+C's counter
+/// is untouched by this.
+fn eofActionFor(input_len: usize, pending_since_ms: ?i64, now_ms: i64) EofAction {
+    if (input_len > 0) return .delete_forward;
+    if (pending_since_ms) |since| {
+        if (now_ms >= since and now_ms - since <= eof_confirm_window_ms) return .exit;
+    }
+    return .confirm;
+}
+
+/// True when Shift+Tab at the idle composer cycles the documented PERMISSION
+/// modes rather than zcode's own execution/planning session modes.
+///
+/// "Shift+Tab ... Cycle permission modes | Cycle through `default` (labeled
+/// Manual in the mode indicator), `acceptEdits`, and `plan`, then
+/// `bypassPermissions` and `auto` where available"
+/// (code.claude.com/docs/en/interactive-mode).
+///
+/// `isDecidableModeName` is the right predicate because it is exactly "a mode
+/// `permission_decision.decide` resolves", which is what the cycle moves
+/// between. `isReferenceModeName` answers a narrower question -- "did the
+/// caller name a reference mode EXPLICITLY?" -- and deliberately excludes
+/// `default`, so using it here left the first stop of the cycle out of the
+/// cycle. zcode's legacy `tiered-auto` / `manual` / `strict` are not decidable
+/// mode names and keep the session-mode toggle, which `/mode <name>` also
+/// reaches.
+///
+/// Named rather than inlined so it is a thing a test can ask instead of an
+/// expression a test can only re-type.
+fn permissionModeCycleActive(approval_mode: []const u8) bool {
+    return permission_decision.isDecidableModeName(approval_mode);
+}
+
 fn parseModeName(text: []const u8) ?SessionMode {
     if (std.mem.eql(u8, text, "execution")) return .execution;
     if (std.mem.eql(u8, text, "planning")) return .planning;
@@ -1069,6 +1130,15 @@ fn writeAltScreenThenOutput(writer: anytype, use_fullscreen: bool, output: ?[]co
         try writer.writeAll(o);
         if (!std.mem.endsWith(u8, o, "\n")) try writer.writeByte('\n');
     }
+}
+
+// A test build never analyses `runRepl`, so a module this file reaches ONLY
+// from inside that function is never pulled into the test binary and its own
+// tests are silently not collected -- they neither pass nor fail, they are
+// absent. `repl_suspend.zig` was in exactly that position: its four tests had
+// never run. Referencing the module here puts them back in the binary.
+test {
+    _ = repl_suspend_mod;
 }
 
 test "writeAltScreenThenOutput leaves the alt screen before writing output (commands-12)" {
@@ -1672,7 +1742,9 @@ fn moveCursorLeftOverAttachment(text: []const u8, cursor: usize) usize {
             return token.start;
         }
     }
-    return clamped - 1;
+    // One press moves over one character. Landing mid-scalar would put
+    // the next insertion or deletion inside a UTF-8 sequence.
+    return wcwidth.previousClusterStart(text, clamped);
 }
 
 fn moveCursorRightOverAttachment(text: []const u8, cursor: usize) usize {
@@ -1681,7 +1753,7 @@ fn moveCursorRightOverAttachment(text: []const u8, cursor: usize) usize {
     if (repl_attachments_mod.tokenAt(text, clamped)) |token| {
         return token.end;
     }
-    return clamped + 1;
+    return wcwidth.nextClusterEnd(text, clamped);
 }
 
 fn focusedAttachmentToken(text: []const u8, cursor: usize) ?repl_attachments_mod.Token {
@@ -2317,12 +2389,21 @@ fn insertPromptAttachmentToken(
     try repl_input_mod.insertInputBytesAt(input_buf, cursor, with_space);
 }
 
+/// Turn the composer's buffer into the prompt text that is actually sent.
+///
+/// A spooled paste is put back inline here: it is text the user typed, not a
+/// file they referenced, and leaving it as an `@<spool path>` mention meant
+/// `core/at_file_refs.zig` dropped it for being outside the workspace (which
+/// is correct of at_file_refs -- see
+/// `repl_attachments.compilePromptInliningPastes`). An image attachment keeps
+/// its mention: that one is resolved by the image pipeline, not by the text
+/// prompt.
 fn compilePromptForSubmit(
     allocator: std.mem.Allocator,
     input_text: []const u8,
     attachments: *const repl_attachments_mod.Store,
 ) ![]u8 {
-    return repl_attachments_mod.compilePrompt(allocator, input_text, attachments);
+    return repl_attachments_mod.compilePromptInliningPastes(allocator, input_text, attachments);
 }
 
 fn materializePromptForInput(
@@ -3776,6 +3857,11 @@ fn sanitizePromptText(input: []const u8, out: []u8) []const u8 {
     return repl_spinner_mod.sanitizePromptText(input, out);
 }
 
+/// How many of a workspace's persisted prompts the recall ring is seeded
+/// with. The ring is walked one entry per keypress, so this is a generous
+/// bound on "how far back Up can reach", not a working-set size.
+const PROMPT_HISTORY_SEED_LIMIT: usize = 500;
+
 const PromptHistoryState = struct {
     entries: std.array_list.Managed([]u8),
     browse_index: usize = 0,
@@ -3797,6 +3883,54 @@ const PromptHistoryState = struct {
         if (self.draft) |draft| allocator.free(draft);
         self.draft = null;
         self.browse_index = 0;
+    }
+
+    /// True while Up/Down are walking recalled entries rather than a draft
+    /// the user is composing.
+    ///
+    /// This is what keeps recall from being trapped by the command menu.
+    /// A recalled entry may itself be a slash command -- zcode records its
+    /// own commands in history, and so does the reference -- and showing the
+    /// command list for it used to move the prompt into the suggestions
+    /// context, where Up selects the previous SUGGESTION instead of the
+    /// previous PROMPT. The first Up then recalled `/clear` and every
+    /// further Up was eaten by the menu, so an earlier prompt was
+    /// unreachable: "Up/Down arrows | Navigate command history" has to keep
+    /// meaning that for as long as the user is navigating it.
+    fn browsing(self: *const PromptHistoryState) bool {
+        return self.browse_index > 0;
+    }
+
+    /// Seed the ring from the workspace's persisted history, oldest first,
+    /// before any of this session's own prompts are appended.
+    ///
+    /// The order is the documented one: "Running /clear starts a new
+    /// session: recall then lists the new session's prompts first, with
+    /// earlier sessions' prompts after them." `recallPrev` walks `entries`
+    /// backwards, so "first" means last in the ring -- this session's
+    /// prompts, appended as they are submitted -- and the earlier sessions
+    /// sit in front of them, most recent of those nearest.
+    ///
+    /// Until this existed the ring started empty every time and the
+    /// persisted log that `repl_history.appendPrompt` writes one line after
+    /// every submit was only ever read back by the Ctrl+R search, so recall
+    /// could not reach a single prompt from a previous session.
+    fn seedFromWorkspace(
+        self: *PromptHistoryState,
+        allocator: std.mem.Allocator,
+        workspace: []const u8,
+    ) void {
+        if (workspace.len == 0) return;
+        if (self.entries.items.len != 0) return;
+        const persisted = repl_history_mod.loadWorkspacePrompts(allocator, workspace, PROMPT_HISTORY_SEED_LIMIT) catch return;
+        defer repl_history_mod.freeSearchItems(allocator, persisted);
+        // `loadWorkspacePrompts` returns most-recent first; the ring wants
+        // oldest first, so walk it backwards.
+        var i = persisted.len;
+        while (i > 0) {
+            i -= 1;
+            self.append(allocator, persisted[i].prompt) catch return;
+        }
     }
 
     fn append(self: *PromptHistoryState, allocator: std.mem.Allocator, prompt: []const u8) !void {
@@ -3913,6 +4047,34 @@ const PromptUndoState = struct {
     }
 };
 
+/// The one slot every documented deletion shortcut stores into and
+/// Ctrl+Y pastes back: "Ctrl+Y | Pastes the text you last deleted with
+/// one of the word or line deletion shortcuts"
+/// (code.claude.com/docs/en/interactive-mode). Ctrl+U, Ctrl+W and
+/// Ctrl+K are each documented as storing what they removed, so they all
+/// write here; a deletion that removed nothing leaves the slot alone,
+/// because clearing it would make an accidental Ctrl+U on an empty
+/// prompt throw away text the user still meant to paste.
+const KillRing = struct {
+    text: ?[]u8 = null,
+
+    fn deinit(self: *KillRing, allocator: std.mem.Allocator) void {
+        if (self.text) |t| allocator.free(t);
+        self.text = null;
+    }
+
+    fn store(self: *KillRing, allocator: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        const owned = try allocator.dupe(u8, text);
+        if (self.text) |t| allocator.free(t);
+        self.text = owned;
+    }
+
+    fn peek(self: *const KillRing) ?[]const u8 {
+        return self.text;
+    }
+};
+
 const VimState = repl_vim_mod.State;
 
 fn syncVimUiState(options: *Options, vim_state: *const VimState, input_buf: *const std_io.StringBuilder, cursor: *usize) void {
@@ -3944,6 +4106,36 @@ fn extractInsertedText(before: []const u8, before_cursor: usize, after: []const 
     const after_suffix = after[after_cursor..];
     if (!std.mem.eql(u8, before_suffix, after_suffix)) return null;
     return after[before_cursor..after_cursor];
+}
+
+/// One keystroke the input layer echoed into the prompt buffer while vim
+/// NORMAL mode was active, reported BY VALUE.
+///
+/// The value is the whole point. `extractInsertedText` returns a slice *into*
+/// the live prompt buffer, and the NORMAL-mode path has to put the buffer back
+/// the way it was (a motion key is not text) before it can act on the key --
+/// which overwrites the very bytes the slice points at. Reading the key after
+/// the restore therefore read whatever character the ORIGINAL text happened to
+/// have at that offset: typing `x` at the end of "abcdef" dispatched `f`,
+/// typing `d` dispatched `f`, and so on. Nothing matched, every key was
+/// swallowed, and vim mode looked like it had stopped reading the keyboard.
+/// Returning a `u8` makes that mistake unrepresentable.
+const VimNormalEcho = struct {
+    /// The key, when exactly one byte was echoed. `null` means several bytes
+    /// arrived at once -- a paste, or a multi-byte scalar -- which NORMAL mode
+    /// consumes without acting on: there is no single key to dispatch, and
+    /// letting it stand would insert text in a mode that cannot insert.
+    key: ?u8,
+};
+
+fn vimNormalEcho(before: []const u8, before_cursor: usize, after: []const u8, after_cursor: usize) ?VimNormalEcho {
+    const inserted = extractInsertedText(before, before_cursor, after, after_cursor) orelse return null;
+    // Nothing was echoed, so there is no keystroke to dispatch and nothing to
+    // put back: a chord that resolved to `.none` without touching the buffer
+    // belongs to the generic handling below, not to NORMAL mode.
+    if (inserted.len == 0) return null;
+    if (inserted.len != 1) return .{ .key = null };
+    return .{ .key = inserted[0] };
 }
 
 fn shouldExternalizePastedText(inserted: []const u8) bool {
@@ -4722,7 +4914,11 @@ fn runExternalEditorUi(
     mode: SessionMode,
     options: Options,
 ) !void {
-    const editor_initial_text = try compilePromptForSubmit(allocator, input_buf.items(), attachments);
+    // `compilePrompt`, not `compilePromptForSubmit`: what comes back from the
+    // editor is fed through `materializePromptForInput`, which turns a file
+    // mention back into an attachment chip. Inlining the paste here would send
+    // the whole block through the editor and lose the chip on the way back.
+    const editor_initial_text = try repl_attachments_mod.compilePrompt(allocator, input_buf.items(), attachments);
     defer allocator.free(editor_initial_text);
 
     raw_mode.disable();
@@ -5017,6 +5213,10 @@ fn runBashInputCommand(
         .exited => "",
         .timed_out => "\n[bash-input timed out; the command and its children were terminated]\n",
         .cancelled => "\n[bash-input interrupted; the command and its children were terminated]\n",
+        // A `!cmd` run never opts into `allow_background_request`, so this
+        // outcome cannot reach here -- the arm exists so adding one later is
+        // a compile error rather than a silently empty suffix.
+        .backgrounded => "\n[bash-input moved to the background; it is still running]\n",
     };
     const stderr_copy = try std.fmt.allocPrint(allocator, "{s}{s}", .{ result.stderr, suffix });
     if (suffix.len > 0) bashInputEmitChunk(null, .stderr, suffix);
@@ -5427,7 +5627,7 @@ fn buildCommandPaletteData(allocator: std.mem.Allocator, options: Options) !Comm
     try appendCommandPaletteItem(&items, allocator, "onboarding", "Onboarding", "Show setup status and next-step guidance", "/onboarding", "Session", "");
     try appendCommandPaletteItem(&items, allocator, "doctor", "Doctor", "Run diagnostics for the current zcode environment", "/doctor", "Session", "");
     try appendCommandPaletteItem(&items, allocator, "status", "Status report", "Append the full runtime status to the transcript", "/status", "Session", "");
-    try appendCommandPaletteItem(&items, allocator, "transcript_view", "Transcript viewer", "Search, export, and inspect the transcript", "Ctrl+E", "Transcript", "");
+    try appendCommandPaletteItem(&items, allocator, "transcript_view", "Transcript viewer", "Search, export, and inspect the transcript", "Ctrl+X Ctrl+T", "Transcript", "");
     try appendCommandPaletteItem(&items, allocator, "transcript_toggle", "Transcript visibility", "Hide or restore the live transcript viewport", "Ctrl+O", "Transcript", transcript_state);
     try appendCommandPaletteItem(&items, allocator, "brief", "Brief mode", "Collapse assistant chrome for denser transcript viewing", "Ctrl+Shift+B", "Display", brief_state);
     try appendLeaderCommandPaletteItem(&items, allocator, options.ui_leader_key, "b", "density", "UI density", "Toggle between full and clean fullscreen layouts", "Display", density_state);
@@ -6746,8 +6946,17 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     defer input_buf.deinit();
     var prompt_history = PromptHistoryState.init(allocator);
     defer prompt_history.deinit(allocator);
+    // Input history outlives a session: "Running /clear starts a new session:
+    // recall then lists the new session's prompts first, with earlier
+    // sessions' prompts after them."
+    prompt_history.seedFromWorkspace(allocator, options.status_workspace);
     var prompt_undo = PromptUndoState.init(allocator);
     defer prompt_undo.deinit(allocator);
+    var kill_ring: KillRing = .{};
+    defer kill_ring.deinit(allocator);
+    // Which transcript lines the last Ctrl+O expansion appended, so a second
+    // press -- or the next turn -- can take exactly those back.
+    var expanded_detail: repl_spinner_mod.LineSpan = .none;
     var vim_state = VimState.init(allocator);
     defer vim_state.deinit();
     var stashed_prompt: ?StashedPrompt = null;
@@ -6773,11 +6982,25 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var mode: SessionMode = .execution;
     // P3 (PRD #534): live permission mode for Shift+Tab cycling inside the
     // approval overlay. Seeded from the config's approval_mode only when it
-    // carries a reference mode name (acceptEdits/plan/bypassPermissions/dontAsk);
-    // legacy tiered-auto/manual/strict sessions keep the overlay inactive so
-    // their behavior is byte-for-byte unchanged.
+    // names a mode the permission engine actually resolves; legacy
+    // tiered-auto/manual/strict sessions keep the overlay inactive so their
+    // behavior is byte-for-byte unchanged.
+    //
+    // `isDecidableModeName`, not `isReferenceModeName`: the baseline `default`
+    // is the first stop of the documented cycle -- "Cycle through `default`
+    // (labeled Manual in the mode indicator), `acceptEdits`, and `plan`, then
+    // `bypassPermissions` and `auto` where available"
+    // (code.claude.com/docs/en/interactive-mode, Shift+Tab) -- but it is
+    // deliberately NOT a "reference mode name" (that predicate answers "did
+    // the caller name a reference mode *explicitly*?", which
+    // `resolveInitialPermissionMode` and `applyHeadlessManualDefault` both
+    // depend on excluding `default` from). Dispatching on the narrower
+    // predicate left `--permission-mode default` -- and, now that it is the
+    // built-in default, every flagless session -- in the `else` arm below,
+    // where Shift+Tab opened zcode's own planning session mode instead of
+    // cycling to acceptEdits.
     var permission_mode: permission_decision.Mode = permission_decision.modeFromString(original_status_approval_mode);
-    const permission_mode_active: bool = permission_decision.isReferenceModeName(original_status_approval_mode);
+    const permission_mode_active: bool = permissionModeCycleActive(original_status_approval_mode);
     var latest_plan_path: ?[]u8 = null;
     defer if (latest_plan_path) |path| allocator.free(path);
     var queued_prompt: ?[]u8 = null;
@@ -6822,6 +7045,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var plan_approved_pending: bool = false;
     var interrupt_count: u8 = 0;
     var last_interrupt_ts: i64 = 0;
+    // Ctrl+D's confirmation state, kept apart from Ctrl+C's `interrupt_count`:
+    // the two keys have different documented rules (one press to confirm and
+    // exit vs. three presses to exit), so one counter cannot serve both.
+    // Milliseconds, because the documented window is 800ms and
+    // `clock.nowSeconds()` cannot see it.
+    var eof_pending_since_ms: ?i64 = null;
     var last_kill_background_tasks_ts: i64 = 0;
     // Start cursor at current file size so we only show notifications from this session
     var task_notification_cursor: usize = blk: {
@@ -7153,7 +7382,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             };
                         }
                     }
-                    if (slash_suggestion_count > 0 or reference_suggestion_count > 0 or starter_suggestions.count > 0) {
+                    // A recalled history entry is not a draft being
+                    // composed, so the suggestion list must not own Up/Down
+                    // while recall is walking the ring -- see
+                    // `PromptHistoryState.browsing`.
+                    if (!prompt_history.browsing() and
+                        (slash_suggestion_count > 0 or reference_suggestion_count > 0 or starter_suggestions.count > 0))
+                    {
                         break :blk .PromptSuggestions;
                     }
                     break :blk null;
@@ -7176,11 +7411,21 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 switch (ev) {
                     .none => {
                         if (vim_state.enabled and vim_state.mode == .normal) {
-                            if (extractInsertedText(input_before_owned, input_cursor_before, input_buf.items(), input_cursor)) |inserted| {
+                            // `vimNormalKeyFromEcho` returns the key BY VALUE.
+                            // It has to: the raw `extractInsertedText` slice
+                            // points INTO `input_buf`, and the restore two
+                            // lines down overwrites exactly those bytes -- so
+                            // reading the key after the restore read whatever
+                            // character the original text happened to have at
+                            // that offset. Every NORMAL-mode keystroke in the
+                            // session was therefore dispatched as the wrong
+                            // key (typing `x` on "abcdef" dispatched `f`), so
+                            // vim mode looked like it swallowed the keyboard.
+                            if (vimNormalEcho(input_before_owned, input_cursor_before, input_buf.items(), input_cursor)) |echo| {
                                 try replaceInput(&input_buf, input_before_owned);
                                 input_cursor = input_cursor_before;
-                                if (inserted.len == 1) {
-                                    const vim_result = try vim_state.handleNormalKey(&input_buf, &input_cursor, inserted[0]);
+                                if (echo.key) |vim_key| {
+                                    const vim_result = try vim_state.handleNormalKey(&input_buf, &input_cursor, vim_key);
                                     if (vim_result.modified) {
                                         try prompt_undo.snapshot(allocator, input_before_owned, input_cursor_before);
                                         prompt_history.resetBrowse(allocator);
@@ -7314,6 +7559,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             .show_hint => setHint(&input_hint_buf, &input_hint_len, "Esc again to clear"),
                             .clear_input => {
                                 try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                                // "Esc + Esc ... when the prompt input
+                                // contains text, double Esc clears it and
+                                // saves the draft to history so Up recalls
+                                // it." The save is half the documented
+                                // behaviour and was missing, so a cleared
+                                // draft was simply gone.
+                                try prompt_history.append(allocator, input_buf.items());
                                 input_buf.clearRetainingCapacity();
                                 input_cursor = 0;
                                 syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
@@ -7680,8 +7932,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             if (repl_attachments_mod.deleteTokenBeforeCursor(input_buf.items(), input_cursor)) |range| {
                                 try replaceInputRange(&input_buf, &input_cursor, range.start, range.end, "");
                             } else {
-                                _ = input_buf.orderedRemove(input_cursor - 1);
-                                input_cursor -= 1;
+                                // One press removes one character, not one
+                                // byte: deleting a byte out of a multi-byte
+                                // scalar leaves a torn UTF-8 fragment in the
+                                // prompt, and four presses over "漢字CD" used
+                                // to leave half of 漢 behind.
+                                const start = wcwidth.previousClusterStart(input_buf.items(), input_cursor);
+                                try replaceInputRange(&input_buf, &input_cursor, start, input_cursor, "");
                             }
                         }
                         prompt_history.resetBrowse(allocator);
@@ -7693,6 +7950,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         prompt_surface_selection = null;
                         if (input_buf.items().len > 0) {
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            // "Ctrl+U | Delete from cursor to line
+                            // start. Stores deleted text for pasting"
+                            // -- the store is the half Ctrl+Y needs.
+                            try kill_ring.store(allocator, input_buf.items());
                         }
                         input_buf.clearRetainingCapacity();
                         input_cursor = 0;
@@ -7709,12 +7970,50 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
                         }
                         if (repl_attachments_mod.deleteTokenBeforeCursor(input_buf.items(), input_cursor)) |range| {
+                            try kill_ring.store(allocator, input_buf.items()[range.start..range.end]);
                             try replaceInputRange(&input_buf, &input_cursor, range.start, range.end, "");
                         } else {
+                            // "Ctrl+W | Delete previous word. Stores
+                            // deleted text for pasting" -- read the
+                            // span out before the buffer loses it.
+                            const word_start = wordLeftFrom(input_buf.items(), input_cursor);
+                            if (word_start < input_cursor) {
+                                try kill_ring.store(allocator, input_buf.items()[word_start..input_cursor]);
+                            }
                             deletePreviousWordAt(&input_buf, &input_cursor);
                         }
                         prompt_history.resetBrowse(allocator);
                         clearHint(&input_hint_len);
+                        resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        continue;
+                    },
+                    .kill_to_end => {
+                        prompt_surface_selection = null;
+                        const text = input_buf.items();
+                        // "Delete to end of line" -- the end of the
+                        // LINE the cursor is on, not the end of a
+                        // multi-line draft, so a Ctrl+K in the middle
+                        // of a continued prompt leaves the later lines
+                        // alone.
+                        const line_end = std.mem.indexOfScalarPos(u8, text, @min(input_cursor, text.len), '\n') orelse text.len;
+                        if (line_end > input_cursor) {
+                            try prompt_undo.snapshot(allocator, text, input_cursor);
+                            try kill_ring.store(allocator, text[input_cursor..line_end]);
+                            try replaceInputRange(&input_buf, &input_cursor, input_cursor, line_end, "");
+                        }
+                        prompt_history.resetBrowse(allocator);
+                        clearHint(&input_hint_len);
+                        resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        continue;
+                    },
+                    .yank => {
+                        prompt_surface_selection = null;
+                        if (kill_ring.peek()) |killed| {
+                            try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            try insertInputBytesAt(&input_buf, &input_cursor, killed);
+                            prompt_history.resetBrowse(allocator);
+                            clearHint(&input_hint_len);
+                        }
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                         continue;
                     },
@@ -8066,6 +8365,52 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                         continue;
                     },
+                    .suspend_session => {
+                        // "Ctrl+Z | Suspend Claude Code | Unix only.
+                        // Suspends the process to your shell; run `fg`
+                        // to resume." ISIG is off while the prompt owns
+                        // the terminal, so the byte arrives as an
+                        // ordinary chord and everything the kernel
+                        // would have done has to be done here: give the
+                        // line discipline back BEFORE stopping (a
+                        // process that suspends while still in raw mode
+                        // leaves the shell it drops the user into with
+                        // no echo and no Ctrl+C), stop, and retake raw
+                        // mode only once SIGCONT has actually arrived.
+                        // See repl_suspend.zig for why the resume is
+                        // waited on rather than inferred from `raise`
+                        // returning.
+                        if (!repl_suspend_mod.supported()) {
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        const was_fullscreen = fullscreen_active;
+                        if (was_fullscreen) {
+                            leaveAltScreen(writer) catch {};
+                            fullscreen_active = false;
+                        }
+                        writer.print("\nSuspended. Run `fg` to resume.\n", .{}) catch {};
+                        raw_mode.disable();
+                        repl_suspend_mod.raiseStop();
+                        const resumed = repl_suspend_mod.waitForContinue();
+                        raw_mode.enable();
+                        // POSIX discards a stop signal sent to an orphaned
+                        // process group, so "Suspended" can be a lie: nothing
+                        // stopped, there is no shell in the foreground, and
+                        // `fg` is not available to anyone. Say so and carry
+                        // on at the prompt rather than sit in a suspension
+                        // that never happened. See repl_suspend.zig.
+                        if (resumed == .no_job_control) {
+                            writer.print("cannot suspend: this session has no job control, so nothing stopped it. Back at the prompt.\n", .{}) catch {};
+                            setHint(&input_hint_buf, &input_hint_len, "cannot suspend: no job control");
+                        }
+                        if (was_fullscreen) {
+                            enterAltScreen(writer) catch {};
+                            fullscreen_active = true;
+                        }
+                        resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        continue;
+                    },
                     .command_palette => {
                         options.shortcuts_panel_visible = false;
                         try runCommandPaletteUi(
@@ -8205,12 +8550,53 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         continue;
                     },
                     .toggle_transcript => {
-                        options.show_transcript = !options.show_transcript;
-                        setHint(
-                            &input_hint_buf,
-                            &input_hint_len,
-                            if (options.show_transcript) "transcript restored" else "transcript hidden (Ctrl+O to expand)",
-                        );
+                        // "Ctrl+O | Toggle transcript viewer | Shows
+                        // detailed tool usage and execution." It used to
+                        // flip `show_transcript`, which HIDES the
+                        // transcript -- the opposite of the documented
+                        // meaning, and it left the card's own "... +42 lines
+                        // (ctrl+o to expand)" offer with nothing behind it.
+                        //
+                        // Ctrl+O is "show me more", in two steps: a hidden
+                        // transcript comes back first (that is what the hint
+                        // on the hidden state promises), and once it is
+                        // visible the key expands the untruncated tool
+                        // output under it and takes it away again.
+                        if (!options.show_transcript) {
+                            options.show_transcript = true;
+                            setHint(&input_hint_buf, &input_hint_len, "transcript restored");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        if (!expanded_detail.isEmpty()) {
+                            _ = transcript.removeSpan(allocator, &expanded_detail);
+                            scroll_offset = 0;
+                            setHint(&input_hint_buf, &input_hint_len, "tool detail hidden (Ctrl+O to expand)");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        const details = repl_tool_detail_mod.items();
+                        if (details.len == 0) {
+                            setHint(&input_hint_buf, &input_hint_len, "no tool output to expand yet");
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            continue;
+                        }
+                        // The block is named by where it lands, not by how
+                        // much longer the transcript got: a transcript at
+                        // `transcript_max_lines` evicts one line from the
+                        // front for every line appended, so the difference
+                        // between two lengths is zero and the collapse would
+                        // take back nothing. See `UiTranscript.LineSpan`.
+                        const detail_start = transcript.end();
+                        for (details) |entry| {
+                            var head_buf: [320]u8 = undefined;
+                            const head = std.fmt.bufPrint(&head_buf, "detail: {s}", .{entry.label}) catch "detail:";
+                            transcript.appendLine(allocator, head) catch {};
+                            transcript.appendText(allocator, entry.text) catch {};
+                        }
+                        expanded_detail = .{ .start = detail_start, .end = transcript.end() };
+                        scroll_offset = 0;
+                        setHint(&input_hint_buf, &input_hint_len, "tool detail shown (Ctrl+O to collapse)");
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                         continue;
                     },
@@ -8584,8 +8970,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         }
                         const compiled_prompt = try compilePromptForSubmit(allocator, input_buf.items(), &prompt_attachments);
                         defer allocator.free(compiled_prompt);
-                        var line_clean_buf: [16 * 1024]u8 = undefined;
-                        const line = sanitizePromptText(compiled_prompt, line_clean_buf[0..]);
+                        // The allocating sanitizer, not the fixed-buffer one:
+                        // this is the prompt that is about to be SENT, and the
+                        // 16 KiB buffer truncated a large pasted block with
+                        // nothing said about it.
+                        const line = try repl_spinner_mod.sanitizePromptTextAlloc(allocator, compiled_prompt);
+                        defer allocator.free(line);
                         // Exact-match removals (PRD #534 P9b): intercept removed
                         // commands here, BEFORE any inline handler below, so the
                         // removed_commands list is the true single source of
@@ -8709,9 +9099,54 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         }
                         break;
                     },
+                    .eof => {
+                        resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        switch (eofActionFor(input_buf.items().len, eof_pending_since_ms, clock.nowMillis())) {
+                            .delete_forward => {
+                                eof_pending_since_ms = null;
+                                clearHint(&input_hint_len);
+                                prompt_surface_selection = null;
+                                if (input_cursor < input_buf.items().len) {
+                                    try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                                    // An attachment chip goes whole, the way
+                                    // Backspace removes one: half a
+                                    // `<@paste:1>` token is not a character.
+                                    const end = blk: {
+                                        if (repl_attachments_mod.tokenAt(input_buf.items(), input_cursor)) |token| {
+                                            if (token.start == input_cursor) break :blk token.end;
+                                        }
+                                        const rest = input_buf.items()[input_cursor..];
+                                        const width = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+                                        break :blk @min(input_cursor + width, input_buf.items().len);
+                                    };
+                                    try replaceInputRange(&input_buf, &input_cursor, input_cursor, end, "");
+                                    input_cursor = @min(input_cursor, input_buf.items().len);
+                                    prompt_history.resetBrowse(allocator);
+                                }
+                                continue;
+                            },
+                            .confirm => {
+                                eof_pending_since_ms = clock.nowMillis();
+                                setHint(&input_hint_buf, &input_hint_len, "Press Ctrl+D again to exit");
+                                continue;
+                            },
+                            .exit => {
+                                eof_pending_since_ms = null;
+                                clearHint(&input_hint_len);
+                                if (fullscreen_active) {
+                                    fullscreen_active = false;
+                                    raw_mode.disable();
+                                    try leaveAltScreen(writer);
+                                }
+                                try writer.writeAll("\nexiting\n");
+                                return;
+                            },
+                        }
+                    },
                     .interrupt => {
                         clearHint(&input_hint_len);
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                        eof_pending_since_ms = null;
                         // If there's input text, first Ctrl+C clears it
                         if (input_buf.items().len > 0) {
                             input_buf.clearRetainingCapacity();
@@ -8775,6 +9210,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 onboarding_mod.maybeMarkComplete(allocator, options.status_workspace);
             }
         }
+
+        // Collapse any Ctrl+O expansion before the turn writes under it, in
+        // either render mode -- the key appends in both. Dropping the span
+        // without dropping the lines used to leave the detail stranded in the
+        // middle of the transcript, where every later press appended another
+        // full copy of the whole detail store on top of it.
+        _ = transcript.removeSpan(allocator, &expanded_detail);
 
         if (use_fullscreen) {
             setHint(&runtime_hint_buf, &runtime_hint_len, "running: processing turn");
@@ -10576,6 +11018,73 @@ test "prompt history recalls previous prompts and restores the draft" {
     try testing.expect(history.draft == null);
 }
 
+// Bench tui `up-arrow-recalls-a-prompt-from-before-slash-clear`: zcode
+// records its own slash commands in history, so the first Up after `/clear`
+// recalls `/clear` itself -- and while that text is in the prompt the command
+// menu used to take over Up, so no further press could reach the prompt
+// behind it. `browsing()` is what keeps recall in charge of Up/Down for as
+// long as it is walking the ring.
+test "prompt history reports browsing from the first recall until the draft is back" {
+    var history = PromptHistoryState.init(testing.allocator);
+    defer history.deinit(testing.allocator);
+    var attachments = repl_attachments_mod.Store.init(testing.allocator);
+    defer attachments.deinit(testing.allocator);
+
+    try history.append(testing.allocator, "Note BENCHTUI-HISTORY-KEPT-17 for me.");
+    try history.append(testing.allocator, "/clear");
+
+    var input_buf = std_io.StringBuilder.init(testing.allocator);
+    defer input_buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expect(!history.browsing());
+
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("/clear", input_buf.items());
+    try testing.expect(history.browsing());
+
+    // The second press has to get past the recalled command.
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("Note BENCHTUI-HISTORY-KEPT-17 for me.", input_buf.items());
+    try testing.expect(history.browsing());
+
+    // A third press clamps at the oldest entry rather than wrapping.
+    try testing.expect(!(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments)));
+    try testing.expectEqualStrings("Note BENCHTUI-HISTORY-KEPT-17 for me.", input_buf.items());
+
+    try testing.expect(try history.recallNext(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expect(try history.recallNext(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expect(!history.browsing());
+}
+
+// The documented order: "recall then lists the new session's prompts first,
+// with earlier sessions' prompts after them." `recallPrev` walks backwards,
+// so the seeded entries have to sit IN FRONT of this session's own.
+test "a seeded ring recalls this session's prompts before earlier sessions'" {
+    var history = PromptHistoryState.init(testing.allocator);
+    defer history.deinit(testing.allocator);
+    var attachments = repl_attachments_mod.Store.init(testing.allocator);
+    defer attachments.deinit(testing.allocator);
+
+    // What `loadWorkspacePrompts` hands back is most-recent first, and
+    // `seedFromWorkspace` reverses it; stand in for that here.
+    try history.append(testing.allocator, "older session, earlier");
+    try history.append(testing.allocator, "older session, later");
+    // Then this session submits one.
+    try history.append(testing.allocator, "this session");
+
+    var input_buf = std_io.StringBuilder.init(testing.allocator);
+    defer input_buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("this session", input_buf.items());
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("older session, later", input_buf.items());
+    try testing.expect(try history.recallPrev(testing.allocator, &input_buf, &cursor, &attachments));
+    try testing.expectEqualStrings("older session, earlier", input_buf.items());
+}
+
 test "prompt history recall materializes pasted attachment mentions into structured tokens" {
     var history = PromptHistoryState.init(testing.allocator);
     defer history.deinit(testing.allocator);
@@ -11123,4 +11632,104 @@ test "repl-slash-04: type-ahead during a !cmd run is kept, not dropped" {
     const first = try repl_input_mod.readOneByte(std.Io.File.stdin().handle);
     try testing.expectEqual(@as(u8, 0x1b), first);
     repl_input_mod.clearPushBack();
+}
+
+// ── bench-r14: Ctrl+D is its own key, and Shift+Tab cycles permission modes ──
+
+test "bench-r14: Ctrl+D exits on the second press at an empty prompt" {
+    // "`Ctrl+D` | Exit Claude Code session | The first press shows a
+    // confirmation hint and a second press within 800ms exits."
+    // (code.claude.com/docs/en/interactive-mode)
+    //
+    // The regression: Ctrl+D was mapped onto the same `.interrupt` event as
+    // Ctrl+C, so it inherited Ctrl+C's rule and an empty prompt needed THREE
+    // presses to leave -- an interactive session simply did not exit.
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, null, 1_000));
+    try testing.expectEqual(EofAction.exit, eofActionFor(0, 1_000, 1_600));
+
+    // Exactly at the window, and one millisecond past it.
+    try testing.expectEqual(EofAction.exit, eofActionFor(0, 1_000, 1_000 + eof_confirm_window_ms));
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, 1_000, 1_001 + eof_confirm_window_ms));
+
+    // A clock that went backwards must not be read as "within the window".
+    try testing.expectEqual(EofAction.confirm, eofActionFor(0, 1_000, 900));
+}
+
+test "bench-r14: Ctrl+D with text in the prompt deletes forward instead of exiting" {
+    // "When the prompt has text, `Ctrl+D` deletes the character after the
+    // cursor instead" -- so a typing user can never quit the session by
+    // accident, pending confirmation or not.
+    try testing.expectEqual(EofAction.delete_forward, eofActionFor(1, null, 1_000));
+    try testing.expectEqual(EofAction.delete_forward, eofActionFor(12, 1_000, 1_100));
+}
+
+test "bench-r14: Ctrl+C and Ctrl+D no longer share one event" {
+    // Ctrl+C's own documented rule ("the first press clears the prompt input
+    // and a second press exits") is unchanged, and the scenario that pins it
+    // -- ctrl-c-clears-the-input-then-a-second-exits -- must keep passing, so
+    // the two keys have to resolve to different events.
+    try testing.expectEqual(repl_input_mod.InputEvent.eof, repl_input_mod.fallbackEventForChordForTest("ctrl+d"));
+    try testing.expectEqual(repl_input_mod.InputEvent.interrupt, repl_input_mod.fallbackEventForChordForTest("ctrl+c"));
+}
+
+test "bench-r14: Shift+Tab cycles permission modes from the baseline default" {
+    const permission_mode_cycle = @import("../core/permission_mode_cycle.zig");
+
+    // `--permission-mode default`, and now also a flagless session, is inside
+    // the documented cycle: "Cycle through `default` (labeled Manual in the
+    // mode indicator), `acceptEdits`, and `plan`". It was not, because the
+    // gate used `isReferenceModeName`, which deliberately excludes `default`
+    // -- so Shift+Tab opened zcode's planning session mode instead.
+    try testing.expect(permissionModeCycleActive("default"));
+    try testing.expect(permissionModeCycleActive(@import("../core/config.zig").default_approval_mode));
+    try testing.expectEqual(
+        permission_decision.Mode.acceptEdits,
+        permission_mode_cycle.getNext(permission_decision.modeFromString("default"), false),
+    );
+
+    // Every reference spelling still activates it.
+    for ([_][]const u8{ "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto" }) |name| {
+        try testing.expect(permissionModeCycleActive(name));
+    }
+
+    // zcode's legacy modes keep the execution/planning session-mode toggle.
+    for ([_][]const u8{ "tiered-auto", "manual", "strict" }) |name| {
+        try testing.expect(!permissionModeCycleActive(name));
+    }
+    try testing.expectEqual(SessionMode.planning, togglePrimaryMode(.execution));
+}
+
+// Regression, bench tui `vim-mode-*`: the NORMAL-mode dispatch used to read
+// its key out of a slice into the prompt buffer AFTER restoring that buffer,
+// so the key it acted on was whatever character the original text had at the
+// cursor. Typing `x` at the end of "abcdef" dispatched `f` (a find-pending
+// motion), `d` dispatched `f`, `I` dispatched `f` -- nothing ever matched, so
+// vim mode appeared to ignore the keyboard entirely. The oracle is the key's
+// identity surviving a buffer the caller is about to overwrite.
+test "vimNormalEcho reports the typed key, not the byte the restore puts back" {
+    // "abcdef" with the cursor at 5 (NORMAL mode parks one before the end),
+    // then `x` echoed at 5 -> "abcdexf" with the cursor at 6.
+    const echo = vimNormalEcho("abcdef", 5, "abcdexf", 6).?;
+    try testing.expectEqual(@as(?u8, 'x'), echo.key);
+
+    // The same shape for every other key the scenarios press.
+    try testing.expectEqual(@as(?u8, 'd'), vimNormalEcho("abcdef", 5, "abcdedf", 6).?.key);
+    try testing.expectEqual(@as(?u8, 'I'), vimNormalEcho("abcdef", 5, "abcdeIf", 6).?.key);
+    // At the very start of the line, where the old bug returned the first
+    // character of the text instead.
+    try testing.expectEqual(@as(?u8, 'd'), vimNormalEcho("abcdef", 0, "dabcdef", 1).?.key);
+}
+
+test "vimNormalEcho swallows a multi-byte echo rather than dispatching a key" {
+    const echo = vimNormalEcho("abc", 3, "abcpasted", 9).?;
+    try testing.expectEqual(@as(?u8, null), echo.key);
+}
+
+test "vimNormalEcho reports nothing when the buffer did not grow at the cursor" {
+    // Unchanged: a chord that resolved to `.none` without touching the
+    // buffer is not a keystroke NORMAL mode has to act on.
+    try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 3, "abc", 3));
+    try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 3, "ab", 2));
+    // Grew, but not at the cursor: not an echo of a keystroke.
+    try testing.expectEqual(@as(?VimNormalEcho, null), vimNormalEcho("abc", 1, "abcd", 1));
 }

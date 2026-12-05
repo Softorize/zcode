@@ -1,0 +1,43 @@
+{
+  "id": "slash-compact-replaces-the-history-with-a-summary",
+  "title": "/compact summarises the conversation and the next turn carries the summary",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/compact [instructions] Free up context by summarizing the conversation so far'. The summary is model output, so the mock writes it and the marker in it is the scenario's own. The oracle is entirely on the wire and reads no screen text: the request after the compaction has to carry the summary, and the prompt that was compacted away must no longer be in the history it sends. The second half is what 'free up context' means, and it is the half a CLI that merely prints a notice gets wrong. The summary comes from the mock's FALLBACK rather than a numbered turn on purpose -- calibration showed a compaction can take more than one request, and pinning the summary to turn 2 made the scenario a test of how many requests a CLI spends on it, which is not the documented behaviour.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-PRECOMPACT-REPLY", "stop_reason": "end_turn"}
+    ],
+    "fallback": {"type": "assistant", "text": "BENCHTUI-SUMMARY-74 is the whole summary.",
+                 "stop_reason": "end_turn"}
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Keep BENCHTUI-COMPACTED-AWAY-73 in mind."},
+    {"op": "expect", "value": "BENCHTUI-PRECOMPACT-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "/compact"},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 90},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Now answer once more."},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 90},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "min": 3,
+     "because": "the first prompt, the summarisation /compact asks for, and the prompt after it"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-SUMMARY-74",
+     "because": "the conversation after a compaction is the summary"},
+    {"type": "request_no_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-COMPACTED-AWAY-73",
+     "because": "the compacted prompt is what the summary replaced, so it is no longer sent"},
+    {"type": "process_running"}
+  ]
+}

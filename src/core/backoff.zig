@@ -37,6 +37,34 @@ pub fn delayMs(attempt: u32, base_ms: u64, max_ms: u64) u64 {
     return @min(shifted, max_ms);
 }
 
+/// How much of a computed backoff may be added back as jitter, as a divisor:
+/// the wait becomes `delay + rand(0, delay / JITTER_DIVISOR)`, i.e. up to
+/// +25%. Chosen rather than full jitter (`rand(0, delay)`) because the lower
+/// bound is what makes a schedule *a* schedule: an exponential backoff whose
+/// waits can collapse to zero is no longer a backoff, and the existing
+/// schedule tests would have nothing left to assert.
+pub const JITTER_DIVISOR: u64 = 4;
+
+/// Spread a computed backoff so that N clients that failed on the same
+/// provider hiccup do not all come back on the same millisecond.
+///
+/// Pure: the randomness is an ARGUMENT, not a call into `core/rng.zig`, so the
+/// arithmetic is testable and the one impure call stays at the retry loop.
+///
+/// Only ever applied to a wait this client COMPUTED. A wait the server asked
+/// for -- `retry-after`, `anthropic-ratelimit-unified-reset` -- is an
+/// instruction ("the SDK waits as long as the header says"), so padding it
+/// would be disobeying it and shortening it would be hammering the server
+/// before it said to come back.
+pub fn withJitter(delay_ms: u64, randomness: u64) u64 {
+    if (delay_ms == 0) return 0;
+    const span = delay_ms / JITTER_DIVISOR;
+    if (span == 0) return delay_ms;
+    // `span + 1` so the top of the range is reachable; saturating add so a
+    // delay already at the u64 ceiling cannot wrap to a zero wait.
+    return delay_ms +| (randomness % (span + 1));
+}
+
 /// Base / cap of the overload (529, 503) retry schedule owned by the
 /// turn-level loop. Same numbers the provider adapter's own loop used
 /// (`circuit_breaker.backoffDelayMs(retries, 100, 30_000)`) before overload
@@ -106,6 +134,27 @@ test "overload schedule is the adapter's old exponential one" {
     // ...capped, never linear: the collapsed budget must not also mean a
     // collapsed backoff.
     try testing.expectEqual(OVERLOAD_MAX_DELAY_MS, delayMs(20, OVERLOAD_BASE_DELAY_MS, OVERLOAD_MAX_DELAY_MS));
+}
+
+test "withJitter never shortens a wait and never exceeds +25%" {
+    // The invariant that matters: the computed schedule is the FLOOR, so an
+    // exponential backoff stays exponential however the randomness lands.
+    for ([_]u64{ 0, 1, 3, 4, 100, 500, 30_000, 300_000 }) |base| {
+        for ([_]u64{ 0, 1, 7, 12_345, std.math.maxInt(u64) }) |r| {
+            const got = withJitter(base, r);
+            try testing.expect(got >= base);
+            try testing.expect(got <= base + base / JITTER_DIVISOR);
+        }
+    }
+    // A zero wait stays zero (nothing to spread), and a wait too small to
+    // divide is returned unchanged rather than rounded up.
+    try testing.expectEqual(@as(u64, 0), withJitter(0, 999));
+    try testing.expectEqual(@as(u64, 3), withJitter(3, 999));
+    // The whole jitter range is reachable at both ends.
+    try testing.expectEqual(@as(u64, 500), withJitter(500, 0));
+    try testing.expectEqual(@as(u64, 625), withJitter(500, 125));
+    // A delay at the u64 ceiling must saturate, not wrap to a zero wait.
+    try testing.expect(withJitter(std.math.maxInt(u64), std.math.maxInt(u64)) == std.math.maxInt(u64));
 }
 
 test "shouldRetry honors attempt and 529 caps" {

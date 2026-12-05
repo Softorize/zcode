@@ -1,0 +1,94 @@
+{
+  "id": "sessionstart-hook-persists-an-environment-variable-for-later-bash-commands",
+  "category": "hooks",
+  "title": "A SessionStart hook writing CLAUDE_ENV_FILE exports a variable into every Bash command",
+  "doc_url": "https://code.claude.com/docs/en/hooks#persist-environment-variables",
+  "notes": "hooks reference, 'Persist environment variables': 'SessionStart hooks have access to the CLAUDE_ENV_FILE environment variable, which provides a file path where you can persist environment variables for the shell commands Claude runs later in the session', and 'Each Bash command runs the file's contents as shell code before the command itself.' claude-env-file-exports-reach-every-bash-command pins the pre-launch arm, where the operator sets the variable to a file they wrote; this pins the hook arm, which is the documented way a version-manager or credential-helper setup reaches the session, and it needs the hook to be handed a writable path rather than just a value. The marker is written by the scenario's own hook and read back out of the file the Bash command wrote.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(sh:*)"
+        ]
+      },
+      "hooks": {
+        "SessionStart": [
+          {
+            "matcher": "startup",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/env-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "env-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nif [ -n \"$CLAUDE_ENV_FILE\" ]; then\n  echo 'export BENCH_SESSION_VAR=BENCHENVHOOK-2A75' >> \"$CLAUDE_ENV_FILE\"\nfi\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the variable."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_envhook_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'printf \"%s\\n\" \"$BENCH_SESSION_VAR\" > sessionvar.txt'",
+              "description": "record the session variable"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_envhook_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "sessionvar.txt",
+      "value": "BENCHENVHOOK-2A75"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

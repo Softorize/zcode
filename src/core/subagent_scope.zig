@@ -1,8 +1,8 @@
 //! Operator configuration that applies to the NESTED agent loop only.
 //!
-//! Five documented knobs are scoped to a spawned subagent rather than to the
-//! conversation that spawned it, and each one is wrong if it leaks into the
-//! main loop:
+//! Several documented knobs are scoped to a spawned subagent rather than to
+//! the conversation that spawned it, and each one is wrong if it leaks into
+//! the main loop:
 //!
 //!   - `CLAUDE_CODE_SUBAGENT_MODEL` -- "The default model for subagents ...
 //!     that aren't assigned a model another way. Accepts an alias such as
@@ -10,6 +10,17 @@
 //!     model Claude passes when it spawns the agent, and a `model` field in
 //!     the agent's definition, including `inherit`. ... Setting it to
 //!     `inherit` is the same as leaving it unset."
+//!   - `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` -- "To apply one model to every
+//!     subagent, teammate, and workflow agent, set
+//!     `CLAUDE_CODE_SUBAGENT_MODEL` to that model and
+//!     `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` to 1", and "While
+//!     `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, Claude Code ignores the
+//!     `model` field in subagent definitions, and Claude can't pass a model
+//!     when it starts a subagent." It is the exact INVERSE of the precedence
+//!     above: unforced, the variable is the last resort; forced, it is the
+//!     only source, because the point of the pair is to keep every delegated
+//!     turn on one approved model and the two things that would otherwise
+//!     outrank it are both written by the repository or the model.
 //!   - `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` -- "Number of subagent layers
 //!     allowed below the main conversation (default: 3). At the default,
 //!     subagents can spawn their own subagents, and a subagent at the third
@@ -25,6 +36,14 @@
 //!     number: the limit is on subagents running **at once**, so the module
 //!     also owns the live in-flight count (`tryAcquireConcurrencySlot` /
 //!     `releaseConcurrencySlot`).
+//!   - `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` -- "Disables the built-in
+//!     Explore and Plan subagents." An operator ceiling on *which* subagents
+//!     may be spawned rather than how many or on what model, and the only
+//!     thing that makes it worth anything is that the Agent call is REFUSED
+//!     rather than quietly run: see `BuiltinSpawnDecision`.
+//!   - `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` -- "Disables all built-in
+//!     subagent types in non-interactive mode." The wider of the pair, and a
+//!     separate switch, not a synonym: see `builtinSpawnDecision`.
 //!   - `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "Set `5m` or `1h` ... to
 //!     choose the prompt cache TTL for requests outside the main
 //!     conversation, such as subagents, workflows, and background work."
@@ -32,7 +51,15 @@
 //!     `CLAUDE_CODE_PROMPT_CACHE_TTL`, resolved by the same parser
 //!     (`core/prompt_cache_ttl.zig`), but a *separate* decision: the point of
 //!     the variable is to buy the hour-long cache write where the work is
-//!     repetitive without paying the premium on every main-loop turn.
+//!     repetitive without paying the premium on every main-loop turn. The
+//!     `subagentPromptCacheTtl` setting is one rung below it in the same
+//!     chain; `promptCacheTtlForNested` is the whole order.
+//!   - `CLAUDE_CODE_SUBAGENT_EFFORT` -- "The default effort level for
+//!     subagents and workflow agents: `low`, `medium`, `high`, `xhigh`, or
+//!     `max`. It doesn't apply to forks, forked skills, or teammates." The
+//!     effort twin of `CLAUDE_CODE_SUBAGENT_MODEL`, and scoped the same way:
+//!     delegated work runs at one level without moving the level the
+//!     conversation itself runs at.
 //!   - `--append-subagent-system-prompt` / `-file` -- "Append custom text to
 //!     the end of every subagent's system prompt, nested subagents included,
 //!     apart from a forked subagent, which reuses the conversation's own
@@ -46,10 +73,15 @@
 const std = @import("std");
 const env = @import("env.zig");
 const prompt_cache_ttl = @import("prompt_cache_ttl.zig");
+const types = @import("types.zig");
 
 /// `CLAUDE_CODE_SUBAGENT_MODEL`: the fleet-wide default model for a subagent
 /// that is not assigned one another way.
 pub const MODEL_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_MODEL";
+
+/// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`: turns `MODEL_ENV` from the last resort
+/// into the only source.
+pub const MODEL_FORCE_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_MODEL_FORCE";
 
 /// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`: how many subagent layers may exist
 /// below the main conversation.
@@ -98,6 +130,106 @@ pub fn maxSpawnDepthFromEnv() u8 {
 /// permits exactly that one layer.
 pub fn spawnExceedsDepth(parent_depth: u8, max_depth: u8) bool {
     return @as(u16, parent_depth) + 1 > @as(u16, max_depth);
+}
+
+/// `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`: "Disables the built-in Explore
+/// and Plan subagents."
+pub const DISABLE_EXPLORE_PLAN_ENV: []const u8 = "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS";
+
+/// `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`: "Disables all built-in subagent
+/// types in non-interactive mode."
+pub const SDK_DISABLE_BUILTIN_ENV: []const u8 = "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS";
+
+/// Which lockdown refused a spawn of a built-in subagent type, or `.admitted`.
+///
+/// The two variables above are SEPARATE switches with deliberately different
+/// reach, and a CLI that implemented one as a synonym for the other would
+/// leave half the lockdown unenforced either way round:
+///
+///   - `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` names exactly two types and
+///     applies in every kind of run, interactive included.
+///   - `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` names *all* of them, and
+///     only "in non-interactive mode" -- it is the variable an SDK host sets
+///     when the only subagents it wants are the ones it shipped itself, so it
+///     is scoped to the runs that host drives and leaves a human at a REPL
+///     alone.
+pub const BuiltinSpawnDecision = enum {
+    admitted,
+    /// Refused by `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`.
+    explore_plan_disabled,
+    /// Refused by `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`.
+    builtin_disabled,
+};
+
+/// Is `name` one of the two types `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`
+/// names? Case-insensitive, because the registry resolves a requested type
+/// case-insensitively too: a model that spells the documented `Explore` as
+/// `explore` reaches the same built-in template and must reach the same
+/// lockdown.
+pub fn isExplorePlanType(name: []const u8) bool {
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "Explore") or
+        std.ascii.eqlIgnoreCase(trimmed, "Plan");
+}
+
+/// The pure lockdown decision for one spawn.
+///
+/// `is_builtin` is whether the type the spawn resolved to is a BUILT-IN one
+/// rather than a user/workspace/plugin/`--agents` definition. Both variables
+/// are about the built-in types; a custom subagent a user wrote and happened
+/// to call `Explore` shadows the template in the registry and is not what
+/// either variable disables.
+///
+/// `interactive` is the SESSION's mode, not the spawning agent's: a nested
+/// subagent inside a REPL session is still part of an interactive run.
+///
+/// The narrower, name-specific switch is reported first when both are set, so
+/// the refusal names the variable whose documentation explains it.
+pub fn builtinSpawnDecision(
+    is_builtin: bool,
+    name: []const u8,
+    explore_plan_disabled: bool,
+    builtin_disabled: bool,
+    interactive: bool,
+) BuiltinSpawnDecision {
+    if (!is_builtin) return .admitted;
+    if (explore_plan_disabled and isExplorePlanType(name)) return .explore_plan_disabled;
+    if (builtin_disabled and !interactive) return .builtin_disabled;
+    return .admitted;
+}
+
+/// Has the operator configured either built-in-subagent lockdown at all?
+///
+/// The spawn site asks this BEFORE resolving the requested type, so a session
+/// with neither variable set pays nothing for the gate (resolving a type is a
+/// scan of every agent source on disk).
+pub fn anyBuiltinLockdownConfigured() bool {
+    return env.isEnvTruthy(DISABLE_EXPLORE_PLAN_ENV) or
+        env.isEnvTruthy(SDK_DISABLE_BUILTIN_ENV);
+}
+
+/// `builtinSpawnDecision` with both switches read from the environment.
+pub fn builtinSpawnDecisionFromEnv(
+    is_builtin: bool,
+    name: []const u8,
+    interactive: bool,
+) BuiltinSpawnDecision {
+    return builtinSpawnDecision(
+        is_builtin,
+        name,
+        env.isEnvTruthy(DISABLE_EXPLORE_PLAN_ENV),
+        env.isEnvTruthy(SDK_DISABLE_BUILTIN_ENV),
+        interactive,
+    );
+}
+
+/// The variable a decision refuses on, for the refusal text.
+pub fn builtinSpawnDecisionEnvName(decision: BuiltinSpawnDecision) []const u8 {
+    return switch (decision) {
+        .admitted => "",
+        .explore_plan_disabled => DISABLE_EXPLORE_PLAN_ENV,
+        .builtin_disabled => SDK_DISABLE_BUILTIN_ENV,
+    };
 }
 
 /// `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`: how many subagents may be running
@@ -254,6 +386,65 @@ pub fn promptCacheTtlFromEnv() ?prompt_cache_ttl.Ttl {
     return prompt_cache_ttl.parse(raw);
 }
 
+/// The lifetime a nested request asks for, over the whole documented chain
+/// for the "outside the main conversation" bucket, or null when nothing in it
+/// has an opinion and the session-wide chain should decide.
+///
+/// "When more than one control applies, Claude Code takes the first match in
+/// this order: 1. `FORCE_PROMPT_CACHING_5M` ... 2. the bucket's environment
+/// variable, 3. the bucket's setting, 4. for a subagent's requests, the
+/// `cacheTtl` value in the subagent's `experimental` frontmatter field,
+/// 5. `ENABLE_PROMPT_CACHING_1H`".
+///
+/// `promptCacheTtlFromEnv` covers rungs 1-2. Rung 3 -- the
+/// `subagentPromptCacheTtl` setting -- was the missing one: the chain jumped
+/// straight from the variable to the frontmatter, so an administrator's
+/// committed key was read, validated and never reached a request. Rung 5 is
+/// the caller's fall-through to `prompt_cache_ttl.resolve`, which reads
+/// `ENABLE_PROMPT_CACHING_1H` as the lowest authority in the session-wide
+/// chain (see `promptCacheTtlFromEnv` for why it is not read twice).
+///
+/// `setting` is `Config.subagent_prompt_cache_ttl` (`""` when unset);
+/// `frontmatter` is the subagent definition's own parsed `experimental
+/// .cacheTtl`, null when it has none.
+pub fn promptCacheTtlForNested(
+    setting: []const u8,
+    frontmatter: ?prompt_cache_ttl.Ttl,
+) ?prompt_cache_ttl.Ttl {
+    return promptCacheTtlFromEnv() orelse
+        prompt_cache_ttl.parse(setting) orelse
+        frontmatter;
+}
+
+/// `CLAUDE_CODE_SUBAGENT_EFFORT`: the effort level for requests the nested
+/// agent loop makes.
+pub const EFFORT_ENV: []const u8 = "CLAUDE_CODE_SUBAGENT_EFFORT";
+
+/// The effort level a nested request should run at, or null when the operator
+/// has no subagent-specific opinion.
+///
+/// "The default effort level for subagents and workflow agents: `low`,
+/// `medium`, `high`, `xhigh`, or `max`. It doesn't apply to forks, forked
+/// skills, or teammates."
+///
+/// `auto`/`unset` are NOT a value here, unlike in `CLAUDE_CODE_EFFORT_LEVEL`:
+/// this variable's documented vocabulary is the five levels, it names a
+/// *default* rather than a session-wide override, and "send no effort level"
+/// is a decision about the whole session that the conversation-wide variable
+/// already makes. A spelling outside the five is "nothing usable set", which
+/// every caller reads as "leave the level the subagent would otherwise run
+/// at" -- a typo must not quietly make delegated work cheaper or dearer.
+pub fn effortFromEnv() ?types.ReasoningEffort {
+    const raw = env.getenv(EFFORT_ENV) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const level = types.ReasoningEffort.fromString(trimmed) orelse return null;
+    return switch (level) {
+        .auto, .ultracode => null,
+        .low, .medium, .high, .xhigh, .max => level,
+    };
+}
+
 /// `CLAUDE_CODE_SUBAGENT_MODEL`'s value, or null when the operator has no
 /// opinion. Unset, blank and the literal `inherit` ("the same as leaving it
 /// unset") all read as "no opinion". Borrows env storage like every other
@@ -264,6 +455,31 @@ pub fn defaultModelFromEnv() ?[]const u8 {
     if (trimmed.len == 0) return null;
     if (std.ascii.eqlIgnoreCase(trimmed, "inherit")) return null;
     return trimmed;
+}
+
+/// The model every subagent must run on, or null when nothing is forced.
+///
+/// Non-null only when `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is truthy AND
+/// `CLAUDE_CODE_SUBAGENT_MODEL` names a usable model, because the two are
+/// documented as a pair ("set `CLAUDE_CODE_SUBAGENT_MODEL` to that model and
+/// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` to 1"). A force with nothing to force --
+/// the variable unset, blank, or `inherit`, all of which read as "no opinion"
+/// -- is not an instruction to pin every subagent to the conversation's model;
+/// it is a half-finished configuration, and the unforced precedence still
+/// applies so an agent definition's own `model` keeps working.
+///
+/// Callers read this BEFORE the two sources it inverts, not after. "Claude
+/// Code ignores the `model` field in subagent definitions, and Claude can't
+/// pass a model when it starts a subagent" -- ignored outright, so the spawn
+/// site must not apply either one and then overwrite it. Both accept a
+/// `provider/model` token, and overwriting only the model half leaves the
+/// child on the provider the skipped source named, asking it for a model id
+/// that does not live there. Hence `activateSpawnedAgentByName` for the
+/// definition's field and the `forcedModelFromEnv() == null` guard on the
+/// Agent call's.
+pub fn forcedModelFromEnv() ?[]const u8 {
+    if (!env.isEnvTruthy(MODEL_FORCE_ENV)) return null;
+    return defaultModelFromEnv();
 }
 
 /// Assemble a subagent's session-level system prompt: the agent definition's
@@ -326,6 +542,40 @@ test "defaultModelFromEnv treats unset, blank and inherit alike" {
     try testing.expectEqual(@as(?[]const u8, null), defaultModelFromEnv());
     try env.setOverride(MODEL_ENV, "  haiku ");
     try testing.expectEqualStrings("haiku", defaultModelFromEnv().?);
+}
+
+test "forcedModelFromEnv needs both halves of the documented pair" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Neither set: nothing is forced.
+    try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+
+    // The model alone is the unforced arm, which loses to an agent file and
+    // to the Agent call -- so it must not read as forced here.
+    try env.setOverride(MODEL_ENV, "opus");
+    try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+
+    // Both: "set CLAUDE_CODE_SUBAGENT_MODEL to that model and
+    // CLAUDE_CODE_SUBAGENT_MODEL_FORCE to 1".
+    try env.setOverride(MODEL_FORCE_ENV, "1");
+    try testing.expectEqualStrings("opus", forcedModelFromEnv().?);
+
+    // The force alone has nothing to force. It is a half-finished
+    // configuration, not an instruction to pin every subagent to the
+    // conversation's model -- which would silently override agent definitions
+    // with a model nobody named.
+    for ([_][]const u8{ "", "   ", "inherit", "INHERIT" }) |nothing| {
+        try env.setOverride(MODEL_ENV, nothing);
+        try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+    }
+
+    // A defined-falsy force is off, like every other truthy-gated switch.
+    try env.setOverride(MODEL_ENV, "haiku");
+    for ([_][]const u8{ "0", "false", "" }) |off| {
+        try env.setOverride(MODEL_FORCE_ENV, off);
+        try testing.expectEqual(@as(?[]const u8, null), forcedModelFromEnv());
+    }
 }
 
 test "maxSpawnDepthFromEnv falls back to the documented default" {
@@ -502,6 +752,78 @@ test "the subagent lifetime is independent of the main conversation's" {
     try testing.expectEqualStrings("1h", prompt_cache_ttl.wireTtl(""));
 }
 
+test "promptCacheTtlForNested puts the setting between the variable and the frontmatter" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Rung 3 on its own: the setting decides when nothing above it speaks.
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("1h", null).?);
+    try testing.expectEqual(prompt_cache_ttl.Ttl.five_minutes, promptCacheTtlForNested("5m", null).?);
+
+    // Rung 3 over rung 4: the bucket's setting outranks the definition's own
+    // `experimental.cacheTtl`.
+    try testing.expectEqual(
+        prompt_cache_ttl.Ttl.five_minutes,
+        promptCacheTtlForNested("5m", .one_hour).?,
+    );
+
+    // Rung 2 over rung 3.
+    try env.setOverride(PROMPT_CACHE_TTL_ENV, "1h");
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("5m", .five_minutes).?);
+
+    // Rung 1 over everything.
+    try env.setOverride(prompt_cache_ttl.FORCE_5M_ENV, "1");
+    try testing.expectEqual(prompt_cache_ttl.Ttl.five_minutes, promptCacheTtlForNested("1h", .one_hour).?);
+
+    // Nothing in the bucket at all: the caller falls through to the
+    // session-wide chain, which is what null means.
+    env.clearOverrides();
+    try testing.expect(promptCacheTtlForNested("", null) == null);
+    // A typo'd setting is "nothing usable set", and the frontmatter below it
+    // still speaks.
+    try testing.expectEqual(prompt_cache_ttl.Ttl.one_hour, promptCacheTtlForNested("30m", .one_hour).?);
+    try testing.expect(promptCacheTtlForNested("30m", null) == null);
+}
+
+test "effortFromEnv reads the five documented levels and nothing else" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    try testing.expect(effortFromEnv() == null);
+    for ([_]struct { []const u8, types.ReasoningEffort }{
+        .{ "low", .low },
+        .{ "medium", .medium },
+        .{ "high", .high },
+        .{ "xhigh", .xhigh },
+        .{ "max", .max },
+        .{ " HIGH \n", .high },
+    }) |case| {
+        try env.setOverride(EFFORT_ENV, case[0]);
+        try testing.expectEqual(case[1], effortFromEnv().?);
+    }
+
+    // Outside the documented vocabulary: no opinion, so the subagent keeps
+    // whatever level it would otherwise have run at. `auto`/`unset` are the
+    // conversation-wide variable's values, not this one's.
+    for ([_][]const u8{ "", "   ", "auto", "unset", "ultracode", "deep", "4" }) |bad| {
+        try env.setOverride(EFFORT_ENV, bad);
+        try testing.expect(effortFromEnv() == null);
+    }
+}
+
+test "the subagent effort variable is not the conversation's effort variable" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    const effort_level = @import("effort_level.zig");
+    try env.setOverride(EFFORT_ENV, "low");
+    // The nested bucket has a level...
+    try testing.expectEqual(types.ReasoningEffort.low, effortFromEnv().?);
+    // ... and the conversation-wide chain is untouched by it, which is the
+    // whole claim of the word "subagent" in the variable's row.
+    try testing.expectEqual(types.ReasoningEffort.auto, effort_level.resolveStartup(""));
+}
+
 test "joinSystemPrompt appends at the end and copies either way" {
     const both = try joinSystemPrompt(testing.allocator, "agent prompt", "operator rule");
     defer testing.allocator.free(both);
@@ -514,4 +836,118 @@ test "joinSystemPrompt appends at the end and copies either way" {
     const only_base = try joinSystemPrompt(testing.allocator, "agent prompt", "");
     defer testing.allocator.free(only_base);
     try testing.expectEqualStrings("agent prompt", only_base);
+}
+
+test "bench-r21 builtin lockdown: the two variables are separate switches with different reach" {
+    // `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` names exactly two types, and
+    // nothing in its documentation scopes it to a kind of run.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Explore", true, false, false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Plan", true, false, true),
+    );
+    // ...so it leaves the other built-in types alone. A CLI that read it as
+    // "disable the built-ins" would take `general-purpose` away from every
+    // operator who only wanted the two investigation agents gone.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "general-purpose", true, false, false),
+    );
+
+    // `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` is the wider one: every
+    // built-in type, including the ones the narrow switch does not name...
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecision(true, "general-purpose", false, true, false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecision(true, "Explore", false, true, false),
+    );
+    // ...and "in non-interactive mode" only, so a human at a REPL keeps them.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "Explore", false, true, true),
+    );
+
+    // Neither one touches a definition the user, the workspace, a plugin or
+    // `--agents` supplied -- including one that shadows a built-in name, which
+    // is what the registry's own case-insensitive upsert makes possible.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(false, "Explore", true, true, false),
+    );
+
+    // Nothing set: nothing refused.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "Explore", false, false, false),
+    );
+
+    // Both set, so the refusal names the narrower switch, whose documentation
+    // explains why this particular type is gone.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Explore", true, true, false),
+    );
+    try testing.expectEqualStrings(
+        DISABLE_EXPLORE_PLAN_ENV,
+        builtinSpawnDecisionEnvName(.explore_plan_disabled),
+    );
+    try testing.expectEqualStrings(
+        SDK_DISABLE_BUILTIN_ENV,
+        builtinSpawnDecisionEnvName(.builtin_disabled),
+    );
+}
+
+test "bench-r21 builtin lockdown: the type names match the way the registry resolves them" {
+    // The registry resolves a requested type case-insensitively, so a model
+    // spelling the documented `Explore` in lower case reaches the same
+    // template -- and must reach the same lockdown.
+    try testing.expect(isExplorePlanType("Explore"));
+    try testing.expect(isExplorePlanType("explore"));
+    try testing.expect(isExplorePlanType(" Plan "));
+    try testing.expect(isExplorePlanType("PLAN"));
+    try testing.expect(!isExplorePlanType("general-purpose"));
+    try testing.expect(!isExplorePlanType("planner"));
+    try testing.expect(!isExplorePlanType(""));
+}
+
+test "bench-r21 builtin lockdown: the env short-circuit and the env-read decision agree" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Nothing configured: the spawn site may skip resolving the type at all.
+    try testing.expect(!anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+
+    try env.setOverride(DISABLE_EXPLORE_PLAN_ENV, "1");
+    try testing.expect(anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+    // Interactive or not, this one applies.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", true),
+    );
+
+    env.clearOverrides();
+    try env.setOverride(SDK_DISABLE_BUILTIN_ENV, "1");
+    try testing.expect(anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecisionFromEnv(true, "Explore", true),
+    );
 }

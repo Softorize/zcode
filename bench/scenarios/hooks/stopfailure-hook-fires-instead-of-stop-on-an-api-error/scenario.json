@@ -1,0 +1,38 @@
+{
+  "id": "stopfailure-hook-fires-instead-of-stop-on-an-api-error",
+  "category": "hooks",
+  "title": "StopFailure runs in place of Stop when the turn ends on an API error",
+  "doc_url": "https://code.claude.com/docs/en/hooks",
+  "notes": "Docs, StopFailure: 'Runs instead of Stop when the turn ends due to an API error', and its `error` field is one of a fixed list where a 429 is `rate_limit`. The mock answers every main-loop request with 429 and CLAUDE_CODE_MAX_RETRIES=1 keeps the run short, so the turn can only end on the error. Both hooks write to their own file, which pins the 'instead of' as well as the firing: a CLI that routed every turn end through Stop would create stop.log and fail the absent assertion, and one with no StopFailure call site would create neither.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "StopFailure": [
+          {"hooks": [{"type": "command", "command": "cat > \"{WORKDIR}/stopfailure.json\""}]}
+        ],
+        "Stop": [
+          {"hooks": [{"type": "command", "command": "cat > \"{WORKDIR}/stop.json\""}]}
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Answer in one word.",
+    "env": {"CLAUDE_CODE_MAX_RETRIES": "1"}
+  },
+  "mock": {
+    "turns": [
+      {"type": "rate_limit", "retry_after": "0", "repeat": 8}
+    ],
+    "fallback": {"type": "rate_limit", "retry_after": "0"}
+  },
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "hook_fired", "path": "stopfailure.json", "contains": "StopFailure"},
+    {"type": "file_contains", "path": "stopfailure.json", "value": "rate_limit"},
+    {"type": "file_not_exists", "path": "stop.json"},
+    {"type": "wall_time", "max_sec": 60}
+  ]
+}

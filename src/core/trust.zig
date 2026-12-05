@@ -4,6 +4,7 @@ const clock = @import("clock.zig");
 const std_io = @import("std_io.zig");
 const display_safe = @import("display_safe.zig");
 const paths = @import("paths.zig");
+const repo_root = @import("repo_root.zig");
 
 pub const TrustSource = enum {
     none,
@@ -183,25 +184,18 @@ fn targetRoot(allocator: std.mem.Allocator, cwd: []const u8, target: ?[]const u8
     return projectRoot(allocator, cwd);
 }
 
+/// bench-r13: this used to spawn `git rev-parse --show-toplevel` itself, on
+/// every call. `status()` calls it, and `plugins.listWithErrors` calls
+/// `status()` -- which `hooks.run`, `plugins.run`, `output_styles.list` and
+/// `skills.listWithTouched` all reach -- so a single turn asked the same
+/// unchanged directory the same question about a dozen times and paid for a
+/// child process each time. `core/repo_root.zig` holds the memo and the
+/// measurement; the answer, and the fall back to `cwd` when the directory is
+/// not in a work tree, are unchanged.
 fn projectRoot(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const git_args = [_][]const u8{
-        "git",
-        "-C",
-        cwd,
-        "rev-parse",
-        "--show-toplevel",
-    };
-    const res = std.process.run(allocator, rt.io, .{
-        .argv = &git_args,
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch return realpathOrSelf(allocator, cwd);
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-
-    if (res.term == .exited and res.term.exited == 0) {
-        const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-        if (trimmed.len > 0) return realpathOrSelf(allocator, trimmed);
+    if (try repo_root.find(allocator, cwd)) |root| {
+        defer allocator.free(root);
+        return realpathOrSelf(allocator, root);
     }
     return realpathOrSelf(allocator, cwd);
 }

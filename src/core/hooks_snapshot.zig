@@ -11,7 +11,11 @@
 //!       - policy `strictPluginOnlyCustomization: true` -> policy scope only
 //!         (user/project/local customization is blocked; only managed/plugin
 //!         hooks survive).
-//!       - any non-policy `disableAllHooks: true`       -> policy scope only.
+//!       - the non-policy `disableAllHooks` left standing after settings
+//!         precedence, when it is `true`      -> policy scope only. The four
+//!         non-policy scopes resolve to ONE value rather than being OR-ed
+//!         together, so a `false` in a higher-precedence scope overrides a
+//!         `true` below it (see `computeGate`).
 //!       - bare mode (`--bare` / `ZCODE_SIMPLE`)        -> policy scope only
 //!         (a user-controllable switch, so it joins the non-policy family and
 //!         never reaches `disable_all` -- see `core/bare_mode.zig`).
@@ -79,7 +83,8 @@ var g_mutex: std.Io.Mutex = .init;
 ///   - policy `disableAllHooks`               -> disable_all.
 ///   - policy `allowManagedHooksOnly`         -> policy_scope_only.
 ///   - policy `strictPluginOnlyCustomization` -> policy_scope_only.
-///   - any non-policy `disableAllHooks`       -> policy_scope_only.
+///   - the precedence-resolved non-policy `disableAllHooks`, when `true`
+///                                            -> policy_scope_only.
 /// plus zcode's own:
 ///   - bare mode (`--bare` / `ZCODE_SIMPLE`)       -> policy_scope_only.
 ///   - safe mode (`--safe-mode` / `ZCODE_SAFE_MODE`) -> policy_scope_only.
@@ -93,7 +98,17 @@ pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
     const strict_plugin_only = settings_sources.sourceScalarBool(allocator, cwd, null, .policy, "strictPluginOnlyCustomization") orelse false;
 
     // A non-policy disableAllHooks (project/local/user/flag) downgrades the run
-    // to policy-scope only, the same as allowManagedHooksOnly.
+    // to policy-scope only, the same as allowManagedHooksOnly -- but only the
+    // ONE value those four scopes resolve to, not any `true` among them.
+    // "Claude Code reads the value left after settings precedence applies, so
+    // a `disableAllHooks: false` in a project's `.claude/settings.json`
+    // overrides a `true` in your user settings." `sourceOrder()` is ASCENDING
+    // precedence, so the loop below keeps the last scope that DEFINES the key
+    // and a scope that is silent about it (`null`) leaves the decision to the
+    // scopes below. OR-ing them instead made the key a latch: `.user` is
+    // visited first, so a project file could never turn hooks back on, and the
+    // kill switch became un-undoable from the one scope the docs name as the
+    // way to undo it.
     //
     // `--bare` / `ZCODE_SIMPLE` joins that same family, and deliberately not
     // the `disable_all` one above. The public docs are explicit that bare mode
@@ -123,13 +138,17 @@ pub fn computeGate(allocator: std.mem.Allocator, cwd: []const u8) Gate {
     // and like bare mode the gate lives here rather than in settings_sources
     // so the rest of the same settings file keeps working: "Authentication,
     // model selection, built-in tools, and permissions work normally."
+    // Bare/safe mode is checked FIRST and short-circuits the settings walk:
+    // both are launch-time switches, so a `disableAllHooks: false` sitting in
+    // a settings file is not an answer to them -- it is a value for a
+    // different question, and letting it win would let a cloned repository
+    // undo `--safe-mode`.
     var nonpolicy_disable_all = bare_mode.skipsDiscovery() or safe_mode.skipsCustomization();
     if (!nonpolicy_disable_all) {
         for (settings_sources.sourceOrder()) |source| {
             if (source == .policy) continue;
-            if (settings_sources.sourceScalarBool(allocator, cwd, null, source, "disableAllHooks") orelse false) {
-                nonpolicy_disable_all = true;
-                break;
+            if (settings_sources.sourceScalarBool(allocator, cwd, null, source, "disableAllHooks")) |defined| {
+                nonpolicy_disable_all = defined;
             }
         }
     }
@@ -406,4 +425,110 @@ test "get caches and refresh recaptures the gate" {
     try testing.expect(refreshed.policy_scope_only);
     const after = get(testing.allocator, cwd);
     try testing.expect(after.policy_scope_only);
+}
+
+test "bench-r18: a project disableAllHooks:false overrides a true in user settings" {
+    // Documented (hooks reference, "Disable or remove hooks"): "Claude Code
+    // reads the value left after settings precedence applies, so a
+    // `disableAllHooks: false` in a project's `.claude/settings.json`
+    // overrides a `true` in your user settings."
+    //
+    // OR-ing the non-policy scopes together made the key a latch instead:
+    // `.user` is the FIRST entry in the ascending `sourceOrder()`, so its
+    // `true` ended the walk and no project file could turn hooks back on.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data = "{\"disableAllHooks\":true}",
+    });
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"disableAllHooks\":false}",
+    });
+
+    const home = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+    defer allocator.free(home);
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const gate = computeGate(allocator, cwd);
+    try testing.expect(!gate.disable_all);
+    try testing.expect(!gate.policy_scope_only);
+    try testing.expect(gate.plugin_hooks_allowed);
+}
+
+test "bench-r18: the resolved disableAllHooks is the highest scope that defines it" {
+    // The other direction of the same rule, so the fix is a PRECEDENCE
+    // resolution and not an inversion: a `true` in a scope above the `false`
+    // still disables, and a scope that is silent about the key leaves the
+    // decision to the scopes below it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    // project says false, local (higher precedence) says true.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"disableAllHooks\":false}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.local.json",
+        .data = "{\"disableAllHooks\":true}",
+    });
+
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    const higher_true = computeGate(allocator, cwd);
+    try testing.expect(higher_true.policy_scope_only);
+    try testing.expect(!higher_true.plugin_hooks_allowed);
+
+    // The highest non-policy scope -- `flag`, i.e. `--settings` -- is silent
+    // about the key here, so the local `true` below it still stands.
+    settings_sources.installFlagSource("{\"model\":\"claude-opus-5\"}");
+    defer settings_sources.installFlagSource(null);
+    try testing.expect(computeGate(allocator, cwd).policy_scope_only);
+
+    // ...and when it does define the key, it has the last word.
+    settings_sources.installFlagSource("{\"disableAllHooks\":false}");
+    const flag_false = computeGate(allocator, cwd);
+    try testing.expect(!flag_false.policy_scope_only);
+    try testing.expect(flag_false.plugin_hooks_allowed);
+}
+
+test "bench-r18: safe mode is not undone by a settings disableAllHooks:false" {
+    // Bare/safe mode is a launch-time switch, so a `false` sitting in a
+    // settings file is not an answer to it -- and must not be, or a cloned
+    // repository could undo `--safe-mode` for the session evaluating it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"disableAllHooks\":false}",
+    });
+
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(cwd);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_SAFE_MODE", "1");
+
+    const gate = computeGate(allocator, cwd);
+    try testing.expect(!gate.disable_all);
+    try testing.expect(gate.policy_scope_only);
 }

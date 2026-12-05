@@ -1,0 +1,57 @@
+{
+  "id": "skill-effort-variable-expands-in-the-skill-body",
+  "category": "skills-commands-agents",
+  "title": "${CLAUDE_EFFORT} in a skill body expands to the session's effort level",
+  "doc_url": "https://code.claude.com/docs/en/skills#available-string-substitutions",
+  "notes": "skills.md, 'Available string substitutions': '${CLAUDE_EFFORT} | The current effort level: low, medium, high, xhigh, or max. Use this to adapt skill instructions to the active effort setting.' skill-dir-variable-expands-in-the-allowed-tools-rule pins ${CLAUDE_SKILL_DIR}; the effort substitution is the one that has to be read from the session's resolved effort rather than from the filesystem, and nothing covered it. The scenario launches with --effort high and looks for the marker it planted with the level glued on, so neither half of the string is text the reference authored.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-effort/SKILL.md": "---\nname: bench-effort\ndescription: SKILL-EFFORT-DESC-4C19 -- adapt to the effort level.\n---\n\nSKILL-EFFORT-LEVEL-IS-${CLAUDE_EFFORT}-END is the effort stamp. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-effort",
+    "args": [
+      "--effort",
+      "high"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Noted the effort level.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-EFFORT-LEVEL-IS-high-END",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

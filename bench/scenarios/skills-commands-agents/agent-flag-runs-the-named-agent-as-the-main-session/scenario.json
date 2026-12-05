@@ -1,0 +1,73 @@
+{
+  "id": "agent-flag-runs-the-named-agent-as-the-main-session",
+  "category": "skills-commands-agents",
+  "title": "--agent runs the named agent file as the main session",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference: '--agent | Specify an agent for the current session (overrides the agent setting)', and sub-agents.md describes an agent file running 'As the main session, launched with --agent or the agent setting'. So the agent's own instructions have to reach the main conversation's system prompt, and its tools list has to decide the main conversation's tool set. Both markers are strings this scenario planted.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-main.md": "---\nname: bench-main\ndescription: AGENT-MAIN-DESC-6B21 -- the bench main-session agent.\ntools: Read, Write\n---\n\nAGENT-MAIN-SYSTEM-4D73 You are the bench main-session agent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--agent",
+      "bench-main"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Main agent replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_marker",
+      "value": "AGENT-MAIN-SYSTEM-4D73",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "id": "agent-setting-runs-the-named-agent-as-the-main-session",
+  "category": "settings-config",
+  "title": "The agent setting runs the main thread as the named subagent",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#agent",
+  "notes": "settings-reference, agent: 'Run the main thread as a named subagent, so Claude Code applies that subagent's system prompt, tool restrictions, and model to your session ... Per-session overrides: --agent takes precedence over this key for one session.' agent-flag-runs-the-named-agent-as-the-main-session covers the flag. The settings key is what an administrator or a repository commits, and the two observable halves are the same: the agent file's own system text reaches the request and the tool set is narrowed to the agent's tools: list.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "agent": "bench-setagent"
+    },
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-setagent.md": "---\nname: bench-setagent\ndescription: AGENT-SET-DESC-3F19 -- the bench settings-key agent.\ntools: Read, Write\n---\n\nAGENT-SET-SYSTEM-8C52 You are the bench settings-key agent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Settings agent replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "AGENT-SET-SYSTEM-8C52",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

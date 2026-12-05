@@ -1,0 +1,74 @@
+{
+  "id": "if-field-on-an-event-that-does-not-support-it-stops-the-hook",
+  "category": "hooks",
+  "title": "A hook with an if field does not run on an event that does not evaluate if",
+  "doc_url": "https://code.claude.com/docs/en/hooks#common-fields",
+  "notes": "hooks.md, common fields, `if`: 'Only evaluated on PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, PermissionDenied, and PreSkillShellCommand. On other events, a hook with if set doesn't run.' SessionStart is not on that list, so the handler carrying an if field must stay silent whatever the rule would have matched, while the handler beside it with no if must fire -- which is how the scenario tells 'the hook was skipped' apart from 'the event never fired'.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/plain.sh"
+              },
+              {
+                "type": "command",
+                "command": "{WORKDIR}/conditional.sh",
+                "if": "Bash(echo *)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "plain.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/plain-hook.json\"\nexit 0\n"
+      },
+      "conditional.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/conditional-hook.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Started.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "plain-hook.json",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "conditional-hook.json"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

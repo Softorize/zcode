@@ -1,0 +1,72 @@
+{
+  "id": "hook-exec-form-args-passes-each-argument-verbatim",
+  "category": "hooks",
+  "title": "A command hook with args spawns the executable directly and quotes nothing",
+  "doc_url": "https://code.claude.com/docs/en/hooks#exec-form-and-shell-form",
+  "notes": "Docs, 'Exec form and shell form': 'Exec form runs when args is present. Claude Code resolves command as an executable on PATH and spawns it directly with args as the argument vector. There is no shell, so each args element is one argument exactly as written... Special characters such as apostrophes, $ and backticks pass through verbatim because there is no shell to interpret them.' The single argument holds all three, and the hook writes $1 to a file, so a shell-form implementation would record an expanded or re-split value instead of the literal.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/exec-hook.sh",
+                "args": [
+                  "$BENCH_NOT_EXPANDED 'single quoted' `backtick` $(subshell)"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "exec-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf '%s' \"$1\" > \"{WORKDIR}/argv.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "env": {
+      "BENCH_NOT_EXPANDED": "WRONG"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "argv.txt"
+    },
+    {
+      "type": "file_equals",
+      "path": "argv.txt",
+      "strip": false,
+      "value": "$BENCH_NOT_EXPANDED 'single quoted' `backtick` $(subshell)"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

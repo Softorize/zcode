@@ -1,0 +1,44 @@
+{
+  "id": "json-result-durations-are-measured",
+  "category": "headless-output",
+  "title": "The json result envelope's two durations are measured, not zero",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/cost-tracking",
+  "notes": "duration_ms and duration_api_ms are the pair that lets a scripted caller tell 'the model was slow' from 'our own tools were slow' -- the docs describe duration_api_ms as a figure that moves with the work done, including the wait for background subagents at exit. Its sibling scenario json-result-envelope-fields only asserts the JSON type of each, and 0 is a number: a CLI that declares the fields and never fills them passes that and still reports every run as instantaneous. This asserts the one thing a type check cannot, that the numbers are real. It bounds them from below only; a wall-clock figure is not reproducible enough to assert an exact value, and the scenario deliberately asserts nothing about how long the run took.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line so the run has a duration."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Duration check reply.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 311,
+          "output_tokens": 6,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "json_path", "path": "$.duration_ms", "min": 1},
+    {"type": "json_path", "path": "$.duration_api_ms", "min": 1},
+    {"type": "request_count", "equals": 1},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

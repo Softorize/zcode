@@ -1,0 +1,36 @@
+{
+  "id": "instruction-files-option-claude-md-only-skips-agents-md",
+  "category": "memory-instructions",
+  "title": "The claude-md instruction-files option ignores an AGENTS.md",
+  "doc_url": "https://code.claude.com/docs/en/memory",
+  "notes": "Docs, 'Choose which instruction files load': the Project instructions value claude-md loads 'your CLAUDE.md files only'. There is no CLAUDE.md here, so the whole observable effect of the option is that the AGENTS.md the default would have loaded is skipped and the request carries no project instructions. This is the opt-out arm of agents-md-loads-when-there-is-no-claude-md, which is byte-identical apart from the setting.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "pluginConfigs": {
+        "cc-plugin-agents-md@builtin": {
+          "options": {"instructionFiles": "claude-md"}
+        }
+      }
+    },
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nProject codename AGENTSMD-MARKER-3F60. Reply in one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?"
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Noted.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_marker_absent", "value": "AGENTSMD-MARKER-3F60", "where": "any"},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

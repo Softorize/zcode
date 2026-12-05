@@ -29,6 +29,60 @@ pub fn tmpDirPath(
     return allocator.dupe(u8, buf[0..n]);
 }
 
+/// Point `HOME` at a tmp directory (and clear `XDG_CONFIG_HOME`) for the
+/// lifetime of one test, restoring both on `deinit`.
+///
+/// Needed by any test that touches a per-user store -- the trust store
+/// (`{zcode_home}/trust/repos.json`), `plugin_settings.json`, the user
+/// `settings.json` -- because without it the test reads and WRITES the
+/// developer's real `~`, which makes the test both destructive and
+/// non-deterministic (a repo already in the real trust store silently changes
+/// the premise, since trust status resolves a tmp dir under
+/// `.zig-cache/tmp/...` up to this repo's own root via `git rev-parse`).
+///
+/// `zcode_home` is pinned to `{home}/.zcode` by creating it.
+pub const HomeOverride = struct {
+    prev_home: ?[]u8,
+    prev_xdg: ?[]u8,
+    allocator: std.mem.Allocator,
+
+    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+    pub fn install(allocator: std.mem.Allocator, home: []const u8) !HomeOverride {
+        const env = @import("env.zig");
+        const prev_home = env.getOwned(allocator, "HOME") catch null;
+        const prev_xdg = env.getOwned(allocator, "XDG_CONFIG_HOME") catch null;
+
+        const home_z = try allocator.dupeSentinel(u8, home, 0);
+        defer allocator.free(home_z);
+        _ = setenv("HOME", home_z, 1);
+        _ = unsetenv("XDG_CONFIG_HOME");
+
+        const zcode_home = try std.fs.path.join(allocator, &.{ home, ".zcode" });
+        defer allocator.free(zcode_home);
+        try @import("paths.zig").ensureDir(zcode_home);
+
+        return .{ .prev_home = prev_home, .prev_xdg = prev_xdg, .allocator = allocator };
+    }
+
+    pub fn deinit(self: *HomeOverride) void {
+        restore(self.allocator, "HOME", self.prev_home);
+        restore(self.allocator, "XDG_CONFIG_HOME", self.prev_xdg);
+    }
+
+    fn restore(allocator: std.mem.Allocator, name: [*:0]const u8, prev: ?[]u8) void {
+        const value = prev orelse {
+            _ = unsetenv(name);
+            return;
+        };
+        defer allocator.free(value);
+        const z = allocator.dupeSentinel(u8, value, 0) catch return;
+        defer allocator.free(z);
+        _ = setenv(name, z, 1);
+    }
+};
+
 /// Test-only allocator that (a) fails a chosen allocation on demand and
 /// (b) records any free whose length does not match the length the same
 /// address was allocated with.

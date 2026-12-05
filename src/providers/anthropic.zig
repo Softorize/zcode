@@ -3,6 +3,11 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
@@ -10,24 +15,18 @@ const model_alias = @import("../core/model_alias.zig");
 const prompt_engine = @import("../core/prompt_engine.zig");
 const comptime_str = @import("../core/comptime_str.zig");
 const wire_protocol = @import("../core/wire_protocol.zig");
-const retry_after = @import("../core/retry_after.zig");
 const wire_limits = @import("../core/wire_limits.zig");
 const extra_body = @import("../core/extra_body.zig");
 const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_overrides = @import("../core/model_overrides.zig");
 const prompt_cache_ttl = @import("../core/prompt_cache_ttl.zig");
+const effort_level = @import("../core/effort_level.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
 /// on the wire; without this token the API keeps the standard 200k window even
 /// when the caller believes it has a megatoken.
 const context_1m_beta = "context-1m-2025-08-07";
-
-/// Upper bound on a single header-driven retry wait. A server (or a hostile
-/// endpoint impersonating one) that answers `retry-after: 86400` must not be
-/// able to park the turn for a day; the turn fails and the caller decides.
-/// Generous enough for every real rate-limit window the API hands out.
-const RETRY_DELAY_CEILING_MS: u64 = 60 * 1000;
 
 /// How a model id reaches the wire, and whether this request wants the
 /// 1M-context beta.
@@ -358,7 +357,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     defer allocator.free(endpoint);
 
     var retries: u8 = 0;
-    var try_cache_directive = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    var try_cache_directive = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     while (true) {
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
@@ -382,8 +381,13 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
         defer allocator.free(headers);
 
-        const raw = common.callHttpJson(allocator, endpoint, headers, body_buf.items(), self.timeout_ms) catch |err| {
-            self.cb.recordFailure();
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, headers, body_buf.items(), self.timeout_ms) catch |err| {
+            // The overload class is the one error this loop does not decide
+            // about -- it is handed straight up (see the long note at the
+            // `return err` below) -- so it is not this loop's failure to
+            // record either. `common.breakerCountsFailure` owns that rule and
+            // the reasoning behind it.
+            if (common.breakerCountsFailure(err)) self.cb.recordFailure();
             if (try_cache_directive and err == error.HttpStatusCode) {
                 std.log.warn("anthropic: cache directive unsupported, retrying without cache", .{});
                 try_cache_directive = false;
@@ -420,11 +424,13 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // "do not retry" burned the whole budget.
             const response_headers = common.lastResponseHeaders();
             if (!common.shouldRetryApiError(err, response_headers) or retries >= self.retry_count) return err;
-            const computed_ms: u64 = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
-            const delay_ms: u64 = @min(
-                retry_after.effectiveDelayMs(response_headers, clock.nowMillis(), computed_ms),
-                RETRY_DELAY_CEILING_MS,
-            );
+            // The schedule, the `retry-after` precedence and the clamp are now
+            // `common.adapterRetryDelayMs`, shared with every sibling adapter
+            // -- which is also where the jitter was added, so a fleet of
+            // clients that failed on the same hiccup no longer comes back in
+            // lockstep. The class decision above stays this adapter's, because
+            // only Anthropic's loop hands an overload straight up.
+            const delay_ms: u64 = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -491,7 +497,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
-    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     try writeRequestBody(body_buf.writer(), allocator, request, use_cache);
     // Anthropic requires "stream":true in the request body for SSE.
     // Without it the API returns a single JSON blob and parseSseText
@@ -517,6 +523,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *AnthropicAdapter = @ptrCast(@alignCast(ctx));
 
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
+
     const key = self.api_key orelse return error.MissingApiKey;
     const key_header = try self.authHeader(allocator, key);
     defer allocator.free(key_header);
@@ -526,7 +538,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
 
     var body_buf = std_io.StringBuilder.init(allocator);
     defer body_buf.deinit();
-    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request.prompt);
+    const use_cache = request.cache_hints.len > 0 and shouldApplyCacheDirectives(request);
     try writeRequestBody(body_buf.writer(), allocator, request, use_cache);
     try spliceStreamFlag(&body_buf);
 
@@ -543,7 +555,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     defer freeExtraHeaders(allocator, &extra_headers);
     const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
     defer allocator.free(headers);
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, headers, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, headers, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 /// Append `,"stream":true` before the closing `}` of a JSON request
@@ -572,13 +584,39 @@ const PromptSplit = struct {
 /// per token is the tokenizer module's own rule of thumb.
 const MIN_CACHEABLE_BYTES: usize = 1_024 * 4;
 
-fn shouldApplyCacheDirectives(prompt: []const u8) bool {
-    // Measured on the part that would actually carry the breakpoint, not on
-    // the whole prompt: a 6 KB prompt whose stable head is 200 bytes has
-    // nothing worth caching.
-    const split = splitPromptForCache(prompt);
-    const prefix = if (split.stable_prefix.len > 0) split.stable_prefix else prompt;
-    return prefix.len >= MIN_CACHEABLE_BYTES;
+/// Bytes of the cacheable prefix this request would actually have.
+///
+/// "Prompt caching covers the full prefix: tools, system, and messages (in
+/// that order), up to and including the block designated with cache_control",
+/// so the API minimum applies to that whole cumulative prefix, not to any one
+/// of the three sections. Measuring only the message prefix (which is what
+/// this used to do) understates it by the size of the tool definitions and the
+/// system prompt -- together the large majority of a zcode request -- and a
+/// request whose message head is small then got NO breakpoint at all, system
+/// and tools included, even though the system prefix alone is tens of
+/// kilobytes and eminently cacheable.
+///
+/// Four bytes per token is the tokenizer module's own rule of thumb.
+fn cacheablePrefixBytes(request: types.ModelRequest) usize {
+    var total: usize = 0;
+    for (request.tool_schemas) |schema| {
+        total += schema.name.len + schema.description.len + schema.json_schema.len;
+    }
+    total += request.system_prompt.len;
+    // Only the stable head of the message packet can hold a breakpoint that
+    // survives to the next round; the volatile tail is rewritten every round.
+    const split = splitPromptForCache(request.prompt);
+    total += if (split.stable_prefix.len > 0) split.stable_prefix.len else request.prompt.len;
+    return total;
+}
+
+/// Anthropic will not create a cache entry for a prefix below ~1024 tokens
+/// (the published minimum for Sonnet/Opus), and a `cache_control` on a prefix
+/// under that is simply ignored -- so a request that cannot clear the minimum
+/// should not pay the 1.25x write multiplier for a cache entry that is never
+/// created.
+fn shouldApplyCacheDirectives(request: types.ModelRequest) bool {
+    return cacheablePrefixBytes(request) >= MIN_CACHEABLE_BYTES;
 }
 
 fn splitPromptForCache(prompt: []const u8) PromptSplit {
@@ -662,6 +700,10 @@ fn budgetForEffort(effort: types.ReasoningEffort) u32 {
         .low => 2048,
         .medium => 8192,
         .high => 16000,
+        // Between high and max, where the level itself sits on the dial.
+        // `ultracode` asks for `xhigh` effort (the "ultracode" half is a
+        // local workflow switch, not a deeper level), so it budgets the same.
+        .xhigh, .ultracode => 24000,
         .max => 32000,
     };
 }
@@ -681,10 +723,25 @@ fn budgetForEffort(effort: types.ReasoningEffort) u32 {
 /// `MAX_THINKING_TOKENS` at the default `.auto` effort put a `thinking` block
 /// on the wire with no beta token, so interleaved thinking never applied.
 const ThinkingPlan = struct {
-    /// `thinking.budget_tokens`, or null to omit the parameter entirely.
-    budget: ?u32,
+    /// The `thinking` parameter this request carries: absent, the API's
+    /// `{"type":"disabled"}` off position, or an enabled budget. See
+    /// `wire_limits.ThinkingParam` for why "off" has two spellings.
+    param: wire_limits.ThinkingParam,
     /// Whether to ask for `interleaved-thinking-2025-05-14`.
     interleaved: bool,
+    /// What `output_config.effort` carries, or null when the request carries
+    /// no effort parameter. It rides on the thinking plan because the two
+    /// knobs are not independent: "with thinking turned off on the Anthropic
+    /// API, Claude Code sends effort `high` instead of a higher level to
+    /// models it knows don't accept that combination, such as Opus 5". The
+    /// repair needs the resolved thinking parameter, so resolving the two
+    /// anywhere else is how they drift apart and the API rejects the turn.
+    effort: ?types.ReasoningEffort,
+
+    /// `thinking.budget_tokens` when thinking is actually on, else null.
+    fn budget(self: ThinkingPlan) ?u32 {
+        return self.param.budget();
+    }
 };
 
 /// Resolve `ThinkingPlan` for a request. Reads the operator's env knobs via
@@ -694,22 +751,77 @@ const ThinkingPlan = struct {
 fn planThinking(request: types.ModelRequest) ThinkingPlan {
     // `/effort` is no longer the only way in: an operator-set
     // MAX_THINKING_TOKENS is a budget on its own, so the parameter appears at
-    // the default `.auto` effort too. null means "omit the parameter", which
-    // is what CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS=0 produce.
-    const budget: ?u32 = if (!modelSupportsExtendedThinking(request.model))
-        null
+    // the default `.auto` effort too.
+    //
+    // A model with no extended thinking at all accepts no `thinking` key of
+    // any shape -- not even the off position -- because `thinking` is a
+    // parameter of the extended-thinking feature and the older ids that
+    // predate it reject the key whichever `type` it carries. An off switch is
+    // about turning a feature off, not about teaching an old model to say no.
+    // The adaptive-reasoning families are the mirror image: they know the
+    // parameter and take the off position, but have no fixed `budget_tokens`
+    // mode, so `fixed_budget` and `can_turn_off` are asked separately.
+    const supports_fixed_budget = modelSupportsExtendedThinking(request.model);
+    const knows_thinking_param =
+        supports_fixed_budget or effort_level.modelLevels(request.model) != .none;
+    const support: wire_limits.ThinkingSupport = .{
+        .fixed_budget = supports_fixed_budget,
+        .can_turn_off = knows_thinking_param and
+            effort_level.modelAllowsThinkingOff(request.model),
+    };
+    const param: wire_limits.ThinkingParam = if (!knows_thinking_param)
+        .omit
     else
-        wire_limits.resolveThinkingBudget(
+        wire_limits.resolveThinkingParam(
             wire_limits.thinkingDisabled(),
+            wire_limits.alwaysThinkingSetting(),
             wire_limits.thinkingBudgetOverride(),
-            budgetForEffort(request.reasoning_effort),
+            // Budgeted from the level that actually RUNS: on a model whose
+            // levels stop short of the one asked for, "Claude Code falls back
+            // to the highest supported level at or below" it, and a budget
+            // sized for a level the request does not carry would price the
+            // turn as something it is not. A model with no effort levels at
+            // all keeps budgeting straight from the session level, which is
+            // the behaviour that predates `output_config.effort`.
+            //
+            // The cap narrows this too, so a capped turn cannot be budgeted at
+            // the level it was refused. `applyCap` -- NOT the wire level from
+            // `resolveWireEffort` -- because the two differ in exactly the
+            // case that matters: a session at `.auto` sends the model's
+            // default lowered to the cap but budgets 0, since it asked for no
+            // thinking and a cap exists to lower what a turn costs, never to
+            // switch extended thinking on for a session that had none.
+            budgetForEffort(blk: {
+                const capped = effort_level.applyCap(request.reasoning_effort, request.effort_cap);
+                break :blk effort_level.clampToModel(capped, request.model) orelse capped;
+            }),
             wire_limits.wireMaxOutputTokens(request.max_output_tokens),
+            support,
         );
+    // The session's level, resolved for the wire, then repaired against the
+    // thinking decision just made. The repair fires on exactly one state --
+    // `.disabled`, the API's off position -- because that is what "with
+    // thinking turned off on the Anthropic API" names. `.omit` is not off:
+    // thinking is on by default, so a request with no `thinking` key (the
+    // gateway knob, a model that does not know the parameter) is one where
+    // the model still reasons and the level it was given is the level it may
+    // have.
+    const wire_effort = effort_level.resolveWireEffort(
+        request.reasoning_effort,
+        request.effort_cap,
+        request.model,
+        effort_level.sendsNoEffortLevel(),
+    );
     return .{
-        .budget = budget,
+        .param = param,
         // The beta only advertises thinking that is actually enabled, and only
-        // on the 4.x family that accepts the token.
-        .interleaved = budget != null and modelSupportsInterleavedThinking(request.model),
+        // on the 4.x family that accepts the token. `.disabled` is not
+        // enabled thinking, so it advertises nothing either.
+        .interleaved = param.budget() != null and modelSupportsInterleavedThinking(request.model),
+        .effort = if (param == .disabled)
+            effort_level.loweredForThinkingOff(wire_effort)
+        else
+            wire_effort,
     };
 }
 
@@ -739,7 +851,7 @@ fn writeCacheControl(writer: anytype, ttl: []const u8) !void {
     try writer.writeAll("\"cache_control\":{\"type\":\"ephemeral\"");
     if (ttl.len > 0) {
         try writer.writeAll(",\"ttl\":");
-        try writer.print("{f}", .{std.json.fmt(ttl, .{})});
+        try writer.print("{f}", .{json_text.fmt(ttl)});
     }
     try writer.writeAll("}");
 }
@@ -765,8 +877,9 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // Figure out thinking mode before we write temperature -- extended
     // thinking requires temperature=1.0, and if we committed to some
     // other temperature up front we would have to go back and patch it.
-    const thinking_budget: ?u32 = planThinking(request).budget;
-    const use_thinking = thinking_budget != null;
+    const thinking_plan = planThinking(request);
+    const thinking_param = thinking_plan.param;
+    const use_thinking = thinking_param.budget() != null;
 
     // Collect .system history turns and elevate them into the Anthropic
     // system field. These are reprompt directives injected by zcode's
@@ -788,7 +901,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
     // outright (the suffix becomes the `context-1m` beta token on the header
     // instead); `modelOverrides` then substitutes the provider-specific id an
     // administrator routes this model version to. See `wireModelId`.
-    try writer.print("{f}", .{std.json.fmt(wireModelId(request), .{})});
+    try writer.print("{f}", .{json_text.fmt(wireModelId(request))});
     try writer.print(",\"max_tokens\":{d}", .{wire_max_tokens});
     // Extended thinking demands temperature=1.0 or the API errors with
     // `temperature must be 1.0 when thinking is enabled`. When thinking
@@ -803,8 +916,58 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         const clamped_temp: f32 = if (request.temperature < 0) 0 else if (request.temperature > 1) 1 else request.temperature;
         try writer.print(",\"temperature\":{d:.3}", .{clamped_temp});
     }
-    if (thinking_budget) |budget| {
-        try writer.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{budget});
+    switch (thinking_param) {
+        // No key at all: `CLAUDE_CODE_DISABLE_THINKING`, a model that has no
+        // extended thinking, or simply nothing asking for any.
+        .omit => {},
+        // The Messages API's off position. No `budget_tokens`: the field is
+        // only valid on the `enabled` form, and a budget alongside
+        // `"type":"disabled"` is a 400.
+        .disabled => try writer.writeAll(",\"thinking\":{\"type\":\"disabled\"}"),
+        .enabled => |budget| try writer.print(
+            ",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}",
+            .{budget},
+        ),
+    }
+    // `output_config.effort`: the documented wire form of the session's effort
+    // level, named by the troubleshooting step that tells a user to "remove
+    // any `output_config.effort` key from `CLAUDE_CODE_EXTRA_BODY`".
+    //
+    // This is the second of the two knobs that decide what a turn costs, and
+    // it is NOT the thinking budget above. The level used to be spent entirely
+    // on `budgetForEffort` and never written down, so `--effort low` reached
+    // the provider as a 2048-token thinking budget and nothing else -- the
+    // parameter the API reads for effort was absent from every request zcode
+    // has ever sent. The budget and the level stay independent on purpose; see
+    // `planThinking`'s comment for what collapsing them into one predicate
+    // broke.
+    //
+    // Resolved by `planThinking` rather than here, because the level depends
+    // on the `thinking` parameter written just above it: "with thinking turned
+    // off on the Anthropic API, Claude Code sends effort `high` instead of a
+    // higher level to models it knows don't accept that combination". Reading
+    // the session level again here is how that repair gets lost.
+    //
+    // Gated on the model: "the available effort levels depend on the model.
+    // Models not listed here do not support effort", so an id with no levels
+    // carries no parameter whatever the session asked for -- the same rule
+    // `thinking` follows, and for the same reason (a model that predates the
+    // feature rejects the key outright). `resolveWireEffort` also lowers a
+    // level the model lacks to "the highest supported level at or below" it,
+    // so `xhigh` goes out as `high` on an id that has no `xhigh`.
+    //
+    // It is also where the `maxEffortLevel` cap binds the wire -- "Claude
+    // Code applies the cap itself before each request" -- including the one
+    // case the session level cannot carry: a session that chose no level at
+    // all still sends "the model's default effort", lowered to any cap.
+    // Keeping that there rather than in the session level is what stops a cap
+    // from budgeting a thinking block nobody asked for; see `planThinking`.
+    if (thinking_plan.effort) |eff| {
+        if (eff.wireName()) |level_name| {
+            try writer.writeAll(",\"output_config\":{\"effort\":");
+            try writer.print("{f}", .{json_text.fmt(level_name)});
+            try writer.writeAll("}");
+        }
     }
     if (request.system_prompt.len > 0 or has_reprompt) {
         // The cache boundary is a marker for THIS function, not prompt content.
@@ -832,11 +995,11 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             // the marker is absent.
             if (sp_split) |sys| {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(sys.head, .{})});
+                try writer.print("{f}", .{json_text.fmt(sys.head)});
                 try writer.writeAll(",");
                 try writeCacheControl(writer, cache_ttl);
                 try writer.writeAll("},{\"type\":\"text\",\"text\":");
-                try writer.print("{f}", .{std.json.fmt(sys.tail, .{})});
+                try writer.print("{f}", .{json_text.fmt(sys.tail)});
                 try writer.writeAll("}]");
             } else {
                 try writer.writeAll(",\"system\":[{\"type\":\"text\",\"text\":");
@@ -852,7 +1015,7 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
             try writer.writeAll(",");
             try writeCacheControl(writer, cache_ttl);
             try writer.writeAll("},{\"type\":\"text\",\"text\":");
-            try writer.print("{f}", .{std.json.fmt(reprompt_buf.items()[2..], .{})});
+            try writer.print("{f}", .{json_text.fmt(reprompt_buf.items()[2..])});
             try writer.writeAll("}]");
         } else {
             // No caching: write base + any reprompt addendum as a plain string.
@@ -898,10 +1061,10 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         if (request.tool_schemas.len > 0) {
             try writer.writeAll(",\"tool_choice\":");
             if (std.mem.eql(u8, choice, "auto") or std.mem.eql(u8, choice, "any") or std.mem.eql(u8, choice, "none")) {
-                try writer.print("{{\"type\":{f}}}", .{std.json.fmt(choice, .{})});
+                try writer.print("{{\"type\":{f}}}", .{json_text.fmt(choice)});
             } else {
                 try writer.writeAll("{\"type\":\"tool\",\"name\":");
-                try writer.print("{f}", .{std.json.fmt(choice, .{})});
+                try writer.print("{f}", .{json_text.fmt(choice)});
                 try writer.writeAll("}");
             }
         }
@@ -912,9 +1075,9 @@ fn writeRequestBody(writer: anytype, allocator: std.mem.Allocator, request: type
         for (request.tool_schemas, 0..) |schema, idx| {
             if (idx > 0) try writer.writeAll(",");
             try writer.writeAll("{\"name\":");
-            try writer.print("{f}", .{std.json.fmt(schema.name, .{})});
+            try writer.print("{f}", .{json_text.fmt(schema.name)});
             try writer.writeAll(",\"description\":");
-            try writer.print("{f}", .{std.json.fmt(schema.description, .{})});
+            try writer.print("{f}", .{json_text.fmt(schema.description)});
             try writer.writeAll(",\"input_schema\":");
             // json_schema is already a JSON object literal (string),
             // so embed it raw rather than quoting it into a string.
@@ -982,17 +1145,17 @@ fn writeUserTextContent(
         try common.writeContentWithImagesAnthropic(writer, text);
     } else if (can_cache) {
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.stable_prefix, .{})});
+        try writer.print("{f}", .{json_text.fmt(split.stable_prefix)});
         try writer.writeAll(",");
         try writeCacheControl(writer, cache_ttl);
         try writer.writeAll("},");
 
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(split.volatile_suffix, .{})});
+        try writer.print("{f}", .{json_text.fmt(split.volatile_suffix)});
         try writer.writeAll("}");
     } else {
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try writer.print("{f}", .{std.json.fmt(text, .{})});
+        try writer.print("{f}", .{json_text.fmt(text)});
         try writer.writeAll("}");
     }
 }
@@ -1020,7 +1183,7 @@ fn writeWireMessages(
     try writer.writeAll("[");
     for (msgs, 0..) |msg, msg_index| {
         if (msg_index > 0) try writer.writeByte(',');
-        try writer.print("{{\"role\":{f},\"content\":[", .{std.json.fmt(msg.role, .{})});
+        try writer.print("{{\"role\":{f},\"content\":[", .{json_text.fmt(msg.role)});
         for (msg.content, 0..) |block, block_index| {
             if (block_index > 0) try writer.writeByte(',');
             switch (block) {
@@ -1044,7 +1207,7 @@ fn writeWireMessages(
                     if (common.hasImageSegment(tr.content)) {
                         try writer.print(
                             "{{\"type\":\"tool_result\",\"tool_use_id\":{f},\"content\":[",
-                            .{std.json.fmt(tr.tool_use_id, .{})},
+                            .{json_text.fmt(tr.tool_use_id)},
                         );
                         try common.writeContentWithImagesAnthropic(writer, tr.content);
                         try writer.print("],\"is_error\":{}}}", .{tr.is_error});
@@ -1180,17 +1343,52 @@ test "splitPromptForCache breaks at the static boundary, not after the volatile 
 
 test "shouldApplyCacheDirectives measures the cacheable prefix against the API minimum" {
     const boundary = prompt_engine.user_packet_static_boundary;
-    // Anthropic creates no cache entry below ~1024 tokens, so a prompt whose
-    // stable head is a few hundred bytes must not get a cache_control -- the
-    // old 1024-BYTE gate (~256 tokens) wrote one anyway.
+    // Anthropic creates no cache entry below ~1024 tokens, so a request whose
+    // whole cacheable prefix is a few hundred bytes must not get a
+    // cache_control -- the old 1024-BYTE gate (~256 tokens) wrote one anyway.
     const small_head = "[PROMPT_GUIDE]\nguide\n\n" ++ boundary ++ "\n\n[USER]\n" ++ comptime_str.repeat("x", 8000);
-    try testing.expect(!shouldApplyCacheDirectives(small_head));
+    try testing.expect(!shouldApplyCacheDirectives(.{
+        .model = "claude-sonnet-4-5",
+        .prompt = small_head,
+        .max_output_tokens = 64,
+    }));
 
     // A genuinely large stable head is worth caching even when the volatile
     // tail is tiny.
     const big_head = "[PROMPT_GUIDE]\n" ++ comptime_str.repeat("tool schema line\n", 400) ++ boundary ++ "\n\n[USER]\nhi\n";
     try testing.expect(big_head.len > MIN_CACHEABLE_BYTES);
-    try testing.expect(shouldApplyCacheDirectives(big_head));
+    try testing.expect(shouldApplyCacheDirectives(.{
+        .model = "claude-sonnet-4-5",
+        .prompt = big_head,
+        .max_output_tokens = 64,
+    }));
+
+    // bench-r12: the prefix is tools + system + the message head, in that
+    // documented order, so a request with a small message packet is still
+    // cacheable when the system prompt alone clears the minimum. This is the
+    // shape every native-tools request now has: the prose tool registry no
+    // longer repeats the schemas, so the message head is small while the
+    // system block and the tools array are tens of kilobytes.
+    const system_only = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .system_prompt = comptime_str.repeat("system policy line\n", 400),
+        .prompt = small_head,
+        .max_output_tokens = 64,
+    };
+    try testing.expect(shouldApplyCacheDirectives(system_only));
+
+    var schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "reads a file",
+        .json_schema = comptime_str.repeat("y", 6000),
+    }};
+    const tools_only = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = small_head,
+        .max_output_tokens = 64,
+        .tool_schemas = schemas[0..],
+    };
+    try testing.expect(shouldApplyCacheDirectives(tools_only));
 }
 
 test "writeRequestBody never emits a [1m] suffix in the model id" {
@@ -1211,6 +1409,165 @@ test "writeRequestBody never emits a [1m] suffix in the model id" {
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "[1m]") == null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"model\":\"claude-sonnet-4-6\"") != null);
+}
+
+fn renderBodyForEffortCapped(
+    effort: types.ReasoningEffort,
+    cap: ?types.ReasoningEffort,
+    model: []const u8,
+) ![]u8 {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    errdefer buf.deinit();
+    const req = types.ModelRequest{
+        .model = model,
+        .prompt = "[SYSTEM]\nsys\n\n[USER]\nhello",
+        .max_output_tokens = 256,
+        .reasoning_effort = effort,
+        .effort_cap = cap,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    return buf.toOwnedSlice();
+}
+
+fn renderBodyForEffort(effort: types.ReasoningEffort, model: []const u8) ![]u8 {
+    return renderBodyForEffortCapped(effort, null, model);
+}
+
+test "bench-r15-r2: a cap lowers the level on the wire without turning thinking on" {
+    // The regression: a cap was applied by resolving the SESSION level, so a
+    // session with no effort configured started at the cap -- and the
+    // effort->thinking band budgets 0 for `.auto` but 2048 for `.low`. So
+    // `maxEffortLevel: "low"` alone added a `thinking` block, a budget and
+    // (on the 4.x family) the interleaved-thinking beta to every request that
+    // previously carried none: the key whose whole purpose is to lower what a
+    // turn costs raised it, and changed the response shape.
+    //
+    // What a cap does to an `auto` session is on the WIRE only: "Claude Code
+    // sends its own default for the model, lowered to that cap" (`/effort
+    // status`), while the session level stays `auto`.
+    const body = try renderBodyForEffortCapped(.auto, .low, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"low\"}") != null);
+    if (std.mem.indexOf(u8, body, "\"thinking\"") != null) {
+        std.debug.print("capped auto body carried thinking: {s}\n", .{body});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "bench-r15-r2: an explicit level above the cap goes out at the cap" {
+    // The other half of the same rule: "naming a higher level with --effort
+    // or /effort runs at the cap instead" -- and there the thinking band
+    // follows the level that actually runs, which is a LOWER budget than the
+    // one asked for, never a higher one. 32000 tokens would be max's budget
+    // on a turn the cap refused to run at max.
+    const body = try renderBodyForEffortCapped(.max, .low, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"low\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}") != null);
+}
+
+test "bench-r15-r2: an uncapped auto session carries the model's own default effort" {
+    // Step 5 of the documented chain -- "the model's default effort" -- is a
+    // step that reaches the wire, so the no-cap arm is not an empty one: both
+    // of these models have a default, and send it.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "claude-opus-5", "\"output_config\":{\"effort\":\"high\"}" },
+        .{ "claude-opus-4-6", "\"output_config\":{\"effort\":\"high\"}" },
+    }) |case| {
+        const body = try renderBodyForEffortCapped(.auto, null, case[0]);
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, case[1]) != null);
+        // And it does NOT switch extended thinking on: a session that asked
+        // for no level asked for no thinking budget either.
+        try testing.expect(std.mem.indexOf(u8, body, "\"thinking\"") == null);
+    }
+    // A model with no effort levels carries no parameter, cap or no cap:
+    // "models not listed here do not support effort".
+    for ([_]?types.ReasoningEffort{ null, .low }) |cap| {
+        const body = try renderBodyForEffortCapped(.auto, cap, "claude-3-opus-20240229");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+}
+
+test "bench-r17: CLAUDE_CODE_EFFORT_LEVEL=auto is the one way to send no effort parameter" {
+    // "Set it to `auto` or `unset` to have Claude Code send no effort level,
+    // so that the API applies its own default for the model."
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    for ([_][]const u8{ "auto", "unset" }) |value| {
+        try env_mod.setOverride(effort_level.ENV_VAR, value);
+        const body = try renderBodyForEffortCapped(.auto, null, "claude-opus-5");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // A cap cannot bring the parameter back: a cap only lowers a level that is
+    // being sent.
+    try env_mod.setOverride(effort_level.ENV_VAR, "auto");
+    const capped = try renderBodyForEffortCapped(.auto, .low, "claude-opus-5");
+    defer testing.allocator.free(capped);
+    try testing.expect(std.mem.indexOf(u8, capped, "output_config") == null);
+}
+
+test "bench-r15: the effort level reaches the wire as output_config.effort" {
+    // The regression: the level was parsed, normalised, persisted and plumbed
+    // all the way to the provider -- and then spent only on a thinking
+    // budget. `output_config` appeared nowhere in the tree, so every request
+    // zcode ever sent was missing the parameter the API reads for effort.
+    for ([_]struct { types.ReasoningEffort, []const u8 }{
+        .{ .low, "\"output_config\":{\"effort\":\"low\"}" },
+        .{ .medium, "\"output_config\":{\"effort\":\"medium\"}" },
+        .{ .high, "\"output_config\":{\"effort\":\"high\"}" },
+        .{ .xhigh, "\"output_config\":{\"effort\":\"xhigh\"}" },
+        .{ .max, "\"output_config\":{\"effort\":\"max\"}" },
+        // "`ultracode` requests `xhigh` effort with ultracode turned on": the
+        // wire value is the effort, not the workflow switch's name.
+        .{ .ultracode, "\"output_config\":{\"effort\":\"xhigh\"}" },
+    }) |case| {
+        const body = try renderBodyForEffort(case[0], "claude-opus-5");
+        defer testing.allocator.free(body);
+        if (std.mem.indexOf(u8, body, case[1]) == null) {
+            std.debug.print("effort {s} produced: {s}\n", .{ case[0].toString(), body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "bench-r15: no effort parameter on a model without levels" {
+    // "Models not listed here do not support effort": an id with no levels
+    // carries no parameter however loudly the session asked for one.
+    {
+        const body = try renderBodyForEffort(.max, "claude-3-opus-20240229");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "output_config") == null);
+    }
+    // "`xhigh` runs as `high` on Opus 4.6."
+    {
+        const body = try renderBodyForEffort(.xhigh, "claude-opus-4-6");
+        defer testing.allocator.free(body);
+        try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"high\"}") != null);
+    }
+}
+
+test "bench-r15: effort and the thinking budget stay independent knobs" {
+    // The two are separate parameters and must not be collapsed again: one
+    // asks for a level, the other for a token budget, and the body carries
+    // both. See `planThinking`'s comment for what sharing a predicate broke.
+    const body = try renderBodyForEffort(.max, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"max\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32000}") != null);
+}
+
+test "bench-r15: the thinking budget follows the level the model actually runs" {
+    // `xhigh` runs as `high` on Opus 4.6, so the budget is high's, not one
+    // sized for a level this request does not carry.
+    const body = try renderBodyForEffort(.xhigh, "claude-opus-4-6");
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"output_config\":{\"effort\":\"high\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16000}") != null);
 }
 
 test "buildAnthropicBetaValue asks for the 1M context beta when [1m] is set" {
@@ -1345,6 +1702,41 @@ test "writeRequestBody emits the real message array when wire_messages is set" {
     // The flattened prompt is NOT also sent: that would replay the same call
     // as text beside its structured form.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "[USER]\\ndo it") == null);
+}
+
+test "bench-r12 (r2): the native tools array carries no usage_hint" {
+    // Load-bearing for `prompt_engine.renderUserPromptPacket`: when
+    // `native_tools_advertised` is set it drops the per-tool description and
+    // `schema=` prose because this writer sends exactly those bytes. There is
+    // no `usage_hint` here and the Anthropic tool schema has no field for one,
+    // so the prose `hint:` line is the ONLY copy of a tool's usage steering in
+    // the request and must not be dropped with the duplicates. If this
+    // assertion ever flips, that branch may drop the hint too.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const schemas = [_]types.ToolSchema{.{
+        .name = "Read",
+        .description = "Reads a file from the local filesystem.",
+        .usage_hint = "ONLY-COPY-OF-THE-HINT",
+        .json_schema = "{\"type\":\"object\",\"properties\":{}}",
+    }};
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "[USER]\nhello",
+        .tool_schemas = &schemas,
+        .max_output_tokens = 256,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.items(), .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("tools").?.array.items;
+    try testing.expectEqual(@as(usize, 1), tools.len);
+    try testing.expect(tools[0].object.get("description") != null);
+    try testing.expect(tools[0].object.get("input_schema") != null);
+    try testing.expect(tools[0].object.get("usage_hint") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "ONLY-COPY-OF-THE-HINT") == null);
 }
 
 test "writeRequestBody keeps the single-message shape when wire_messages is empty" {
@@ -2035,7 +2427,7 @@ test "writeRequestBody omits thinking when CLAUDE_CODE_DISABLE_THINKING is set" 
     // anthropic-beta -- which is exactly what the strict gateway this switch
     // exists for still sees, and which the Messages API itself rejects when
     // thinking is not enabled. So the switch turned a working run into a 400.
-    try testing.expect(planThinking(req).budget == null);
+    try testing.expect(planThinking(req).budget() == null);
     // Asserted through the seam the three request entrypoints actually use,
     // so a site that goes back to deciding for itself fails here.
     const beta = try betaValueForRequest(testing.allocator, req, false);
@@ -2058,7 +2450,7 @@ test "planThinking advertises the interleaved beta for a MAX_THINKING_TOKENS bud
         .max_output_tokens = 16384,
         .reasoning_effort = .auto,
     };
-    try testing.expectEqual(@as(?u32, 4096), planThinking(req).budget);
+    try testing.expectEqual(@as(?u32, 4096), planThinking(req).budget());
 
     const beta = try betaValueForRequest(testing.allocator, req, false);
     try testing.expect(beta != null);
@@ -2081,7 +2473,7 @@ test "planThinking keeps the interleaved beta off a model that cannot take it" {
         .max_output_tokens = 16384,
         .reasoning_effort = .high,
     };
-    try testing.expect(planThinking(req).budget != null);
+    try testing.expect(planThinking(req).budget() != null);
     const beta = try betaValueForRequest(testing.allocator, req, false);
     try testing.expect(beta == null);
 }
@@ -2111,7 +2503,10 @@ test "planThinking omits thinking for a caller whose own cap is tiny" {
     try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
 }
 
-test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
+test "bench-r17: MAX_THINKING_TOKENS=0 writes the API's off position, not a missing key" {
+    // "Set to `0` to disable thinking on the Anthropic API" -- the same
+    // request `alwaysThinkingEnabled: false` produces, and over an `/effort`
+    // band that would otherwise have carried a budget.
     const env_mod = @import("../core/env.zig");
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
@@ -2127,6 +2522,261 @@ test "writeRequestBody omits thinking when MAX_THINKING_TOKENS is zero" {
         .reasoning_effort = .high,
     };
     try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    // No `budget_tokens` beside it: the field is only valid on the `enabled`
+    // form. And no temperature clamp -- thinking is not on.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "budget_tokens") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+    // The beta token only advertises thinking that is actually enabled.
+    try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
+}
+
+test "bench-r17: the gateway knob still removes the parameter over MAX_THINKING_TOKENS=0" {
+    // "A compatibility option for proxies and gateways that reject the
+    // parameter": an object is still the parameter such a gateway cannot
+    // parse, so the off position must not reappear here.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+    try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+}
+
+test "bench-r17: a model that cannot turn thinking off gets no thinking key either way" {
+    // "You can't turn thinking off on Opus 5.5, Sonnet 5.5, Haiku 5.5, or the
+    // Fable models ... a saved `alwaysThinkingEnabled: false` or
+    // `MAX_THINKING_TOKENS=0` has no effect there." An object the model
+    // rejects is not a safer way to honour a setting it ignores.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    for ([_][]const u8{ "claude-opus-5-5", "claude-fable-5-2" }) |model| {
+        const req = types.ModelRequest{
+            .model = model,
+            .prompt = "[USER]\nhi",
+            .max_output_tokens = 64000,
+            .temperature = 0.3,
+            .reasoning_effort = .xhigh,
+        };
+
+        env_mod.clearOverrides();
+        try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+        wire_limits.installAlwaysThinkingSetting(null);
+        var by_env = std_io.StringBuilder.init(testing.allocator);
+        defer by_env.deinit();
+        try writeRequestBody(by_env.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, by_env.items(), "\"thinking\"") == null);
+        // And with thinking not actually off, the effort repair does not fire:
+        // the level the session asked for is the level it may have.
+        try testing.expect(std.mem.indexOf(u8, by_env.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+
+        env_mod.clearOverrides();
+        wire_limits.installAlwaysThinkingSetting(false);
+        var by_setting = std_io.StringBuilder.init(testing.allocator);
+        defer by_setting.deinit();
+        try writeRequestBody(by_setting.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"thinking\"") == null);
+        try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+    }
+}
+
+test "bench-r17: an effort level above high goes out as high when thinking is off" {
+    // "With thinking turned off on the Anthropic API, Claude Code sends effort
+    // `high` instead of a higher level to models it knows don't accept that
+    // combination, such as Opus 5." The repair fires on the off position, and
+    // on nothing else.
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    for ([_]types.ReasoningEffort{ .xhigh, .max, .ultracode }) |level| {
+        env_mod.clearOverrides();
+        try env_mod.setOverride(wire_limits.THINKING_BUDGET_ENV, "0");
+        const req = types.ModelRequest{
+            .model = "claude-opus-5",
+            .prompt = "[USER]\nhi",
+            .max_output_tokens = 64000,
+            .temperature = 0.3,
+            .reasoning_effort = level,
+        };
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"output_config\":{\"effort\":\"high\"}") != null);
+    }
+
+    // The settings key is the other spelling of "thinking off", so it repairs
+    // the level too -- the two switches must not disagree about one request.
+    env_mod.clearOverrides();
+    wire_limits.installAlwaysThinkingSetting(false);
+    const req = types.ModelRequest{
+        .model = "claude-opus-5",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 64000,
+        .temperature = 0.3,
+        .reasoning_effort = .xhigh,
+    };
+    var by_setting = std_io.StringBuilder.init(testing.allocator);
+    defer by_setting.deinit();
+    try writeRequestBody(by_setting.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, by_setting.items(), "\"output_config\":{\"effort\":\"high\"}") != null);
+
+    // Thinking left alone: `xhigh` is the level the request carries, because
+    // nothing turned the combination the model refuses into this one.
+    env_mod.clearOverrides();
+    wire_limits.installAlwaysThinkingSetting(null);
+    var untouched = std_io.StringBuilder.init(testing.allocator);
+    defer untouched.deinit();
+    try writeRequestBody(untouched.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, untouched.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+
+    // And `CLAUDE_CODE_DISABLE_THINKING` is NOT thinking off: it removes the
+    // parameter for a gateway's sake, and "thinking is on by default", so the
+    // level stands.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+    var gateway = std_io.StringBuilder.init(testing.allocator);
+    defer gateway.deinit();
+    try writeRequestBody(gateway.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, gateway.items(), "\"thinking\"") == null);
+    try testing.expect(std.mem.indexOf(u8, gateway.items(), "\"output_config\":{\"effort\":\"xhigh\"}") != null);
+}
+
+test "bench-r8: alwaysThinkingEnabled false writes thinking type disabled with no budget" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+    // A band that would otherwise put a budget on the wire, so the `disabled`
+    // object is the setting doing its job and not a vacuous pass.
+    wire_limits.installAlwaysThinkingSetting(false);
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    // `budget_tokens` is only valid on the enabled form; sending one here is a 400.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "budget_tokens") == null);
+    // Thinking is off, so the temperature=1.0 clamp must not apply and the
+    // interleaved beta must not be advertised.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\"temperature\":0.300") != null);
+    try testing.expect(try betaValueForRequest(testing.allocator, req, false) == null);
+}
+
+test "bench-r8: the env switch and the settings key are different shapes on the wire" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+
+    // CLAUDE_CODE_DISABLE_THINKING exists for a gateway that rejects the
+    // parameter, so it removes the key rather than spelling "off" as an
+    // object the gateway would still have to parse.
+    {
+        try env_mod.setOverride(wire_limits.DISABLE_THINKING_ENV, "1");
+        wire_limits.installAlwaysThinkingSetting(null);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    }
+
+    // Both at once: the compatibility knob still wins.
+    {
+        wire_limits.installAlwaysThinkingSetting(false);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
+    }
+
+    // The setting alone: the API's own off position.
+    {
+        env_mod.clearOverrides();
+        wire_limits.installAlwaysThinkingSetting(false);
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try writeRequestBody(buf.writer(), testing.allocator, req, false);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\":{\"type\":\"disabled\"}") != null);
+    }
+}
+
+test "bench-r8: alwaysThinkingEnabled true leaves the request exactly as it was" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5-20250929",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.3,
+        .reasoning_effort = .high,
+    };
+
+    var without = std_io.StringBuilder.init(testing.allocator);
+    defer without.deinit();
+    try writeRequestBody(without.writer(), testing.allocator, req, false);
+
+    wire_limits.installAlwaysThinkingSetting(true);
+    var with = std_io.StringBuilder.init(testing.allocator);
+    defer with.deinit();
+    try writeRequestBody(with.writer(), testing.allocator, req, false);
+
+    // "Thinking is on by default, so true changes nothing."
+    try testing.expectEqualStrings(without.items(), with.items());
+}
+
+test "bench-r8: alwaysThinkingEnabled false stays off a model with no extended thinking" {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    defer wire_limits.installAlwaysThinkingSetting(null);
+    wire_limits.installAlwaysThinkingSetting(false);
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    const req = types.ModelRequest{
+        .model = "claude-3-5-sonnet-latest",
+        .prompt = "[USER]\nhi",
+        .max_output_tokens = 16384,
+        .temperature = 0.5,
+    };
+    try writeRequestBody(buf.writer(), testing.allocator, req, false);
+    // 3.5 rejects `thinking` whichever `type` it carries, and a setting that
+    // turns a feature off must not be the thing that introduces the key.
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"thinking\"") == null);
 }
 
