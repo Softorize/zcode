@@ -142,6 +142,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agents-local-md-is-not-loaded": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "agents-md-loads-when-there-is-no-claude-md": {
       "category": "memory-instructions",
       "status": "pass"
@@ -374,6 +378,10 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-cd-in-a-backgrounded-command-does-not-carry-over": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-command-over-ten-thousand-characters-is-denied": {
       "category": "permissions",
       "status": "pass"
@@ -388,6 +396,10 @@
     },
     "bash-default-timeout-env-stops-a-command-with-no-timeout": {
       "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-deny-rule-removes-the-monitor-tool": {
+      "category": "permissions",
       "status": "pass"
     },
     "bash-diff-exit1-is-not-an-error": {
@@ -443,6 +455,14 @@
       "status": "pass"
     },
     "bash-quotes-and-separators-survive": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-rm-deny-rule-refuses-a-monitor-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-sleep-command-stops-at-its-timeout-instead-of-moving-to-the-background": {
       "category": "bash-tool",
       "status": "pass"
     },
@@ -511,6 +531,10 @@
       "status": "pass"
     },
     "claude-local-md-loads": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-local-md-stops-the-agents-md-from-loading": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -602,6 +626,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "cron-disabled-env-removes-the-croncreate-tool": {
+      "category": "tools",
+      "status": "pass"
+    },
     "custom-headers-forwarded": {
       "category": "api-protocol",
       "status": "pass"
@@ -690,6 +718,14 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-attachments-env-leaves-the-at-path-unexpanded": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-attachments-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-auto-compact-env-skips-the-automatic-compaction": {
       "category": "settings-config",
       "status": "pass"
@@ -704,6 +740,10 @@
     },
     "disable-claude-mds-env-skips-the-memory-files": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-compact-env-skips-the-automatic-compaction": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disable-experimental-betas-env-loads-mcp-tools-upfront": {
@@ -774,12 +814,20 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-workflows-setting-removes-the-workflow-tool": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disabled-mcpjson-servers-rejects-the-named-server": {
       "category": "mcp",
       "status": "pass"
     },
     "disallowed-tools-bare-name-removes-tool": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-bash-restores-the-search-tools": {
+      "category": "search-tools",
       "status": "pass"
     },
     "disallowed-tools-beats-allowed-tools": {
@@ -800,6 +848,10 @@
     },
     "dontask-mode-runs-preapproved-tool": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "dot-claude-agents-md-loads": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "edit-after-file-changed-on-disk": {
@@ -924,6 +976,10 @@
     },
     "env-block-adds-custom-request-header": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "even-more-dangerously-skip-permissions-is-ignored-from-a-settings-env-block": {
+      "category": "permissions",
       "status": "pass"
     },
     "exclude-dynamic-system-prompt-sections-moves-per-user-context": {
@@ -1066,6 +1122,10 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "grep-permission-is-decided-before-the-path-is-checked": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "grep-rejected-pattern-is-an-error": {
       "category": "search-tools",
       "status": "pass"
@@ -1191,6 +1251,10 @@
       "status": "pass"
     },
     "instruction-files-option-loads-claude-md-and-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "instruction-files-option-managed-only-skips-the-project-claude-md": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -1522,6 +1586,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "mcp-tool-idle-timeout-env-aborts-a-silent-tool-call": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-tool-iserror-propagates": {
       "category": "mcp",
       "status": "pass"
@@ -1598,8 +1666,24 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "monitor-websocket-duplicate-subprotocol-is-refused": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "monitor-websocket-to-a-cloud-metadata-address-is-denied": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "monitor-websocket-url-with-embedded-credentials-is-refused": {
+      "category": "tools",
+      "status": "pass"
+    },
     "negation-anchored-at-the-home-directory-carves-nothing-out": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "nested-agents-md-loads-on-demand-after-a-read-in-its-directory": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "nested-claude-md-on-demand": {
@@ -2214,6 +2298,14 @@
       "category": "sandbox",
       "status": "pass"
     },
+    "sandbox-network-denieddomains-blocks-a-websocket-watch": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "script-caps-env-bounds-a-repeated-script-invocation": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -2694,6 +2786,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "workflows-disabled-env-removes-the-workflow-tool": {
+      "category": "tools",
+      "status": "pass"
+    },
     "worktree-flag-outside-a-git-repository-is-refused": {
       "category": "worktrees",
       "status": "pass"
@@ -2767,5 +2863,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-05T16:22:03Z"
+  "updated_at": "2026-12-05"
 }

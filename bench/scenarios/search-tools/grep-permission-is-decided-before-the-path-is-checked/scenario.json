@@ -1,0 +1,76 @@
+{
+  "id": "grep-permission-is-decided-before-the-path-is-checked",
+  "category": "search-tools",
+  "title": "A Grep of a missing path outside the working directories is refused, not reported missing",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#grep-tool-behavior",
+  "notes": "tools-reference, Grep tool behavior: 'Claude Code decides permission for a Grep call before it checks whether the search path exists. It still runs the read-permission check for a missing path outside the working directories, so a permission prompt for a path doesn't mean the path exists.' The order is the point: a tool that checked existence first would answer a denied path with a not-found result, which tells the model whether a file it may not read exists. grep-path-deny-rule-does-not-block-a-search pins the in-tree case; this pins the floor outside it.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Read({TMPDIR}/outside/**)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the other tree.",
+    "args": [
+      "--allowedTools",
+      "Grep,Glob"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grepmissing_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "needle",
+              "path": "{TMPDIR}/outside/missing"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grepmissing_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

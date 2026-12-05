@@ -1,0 +1,84 @@
+{
+  "id": "monitor-websocket-duplicate-subprotocol-is-refused",
+  "category": "tools",
+  "title": "A Monitor WebSocket watch whose protocols list repeats an entry is refused",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#websocket-source",
+  "notes": "tools-reference, Monitor 'WebSocket source', the ws.protocols field: 'Each entry must be a valid subprotocol token, and the list can't contain duplicates.' A duplicate makes an invalid Sec-WebSocket-Protocol header, so the call has to fail on the input rather than on the handshake. Paired with the userinfo scenario, these two pin the two documented input rules of the same field; the host is reserved example.com and is never contacted. Recorded for the next human: zcode passes this vacuously today -- its Monitor tool has no `ws` input at all, so the call fails schema validation with \"missing required field 'command'\" rather than on the documented WebSocket check. The scenario is kept because it pins the check that has to exist once a `ws` input does.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Monitor"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Watch the deploy feed.",
+    "args": [
+      "--tools",
+      "Monitor,Read"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Monitor"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_monproto_1",
+            "name": "Monitor",
+            "input": {
+              "description": "Watch the deploy feed",
+              "ws": {
+                "url": "wss://feed.example.com/socket",
+                "protocols": [
+                  "v1",
+                  "v1"
+                ]
+              },
+              "timeout_ms": 5000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_monproto_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}
