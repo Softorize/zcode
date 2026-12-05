@@ -2080,6 +2080,13 @@ pub const ToolExecContext = struct {
     /// take that grant back. Defaults false so non-main call sites behave as
     /// they did.
     block_writes_outside_working_dirs: bool = false,
+    /// `permissions.blockReadsOutsideWorkingDirectories`, the read-side twin
+    /// of the key above and resolved the same way (once, at session start).
+    /// While it is on, a bare `Read`/`Grep`/`Glob`/`NotebookRead` allow rule
+    /// does NOT widen the in-bounds path set: "the file tools refuse reads
+    /// there ... in every permission mode, including `bypassPermissions`".
+    /// Defaults false so non-main call sites behave as they did.
+    block_reads_outside_working_dirs: bool = false,
     /// Live Claude Code permission mode for this session, threaded from the REPL
     /// (Shift+Tab cycling, Task 3). When set, the gate prefers its reference
     /// spelling over `cfg.approval_mode` so the reference modes
@@ -2630,11 +2637,16 @@ fn sandboxProfileGrantsFullAccess(profile: []const u8) bool {
 ///
 /// `oob_storage` backs the out-of-bounds slice; it must outlive the returned
 /// `Bounds` (every caller declares it on the same stack frame).
-fn toolBounds(ctx: ToolExecContext, tool_name: []const u8, oob_storage: *[1][]const u8) sandbox_mod.Bounds {
+fn toolBounds(
+    ctx: ToolExecContext,
+    tool_name: []const u8,
+    args: []const u8,
+    oob_storage: *[1][]const u8,
+) sandbox_mod.Bounds {
     return .{
         .extra_dirs = ctx.additional_directories,
         .out_of_bounds_dirs = worktree_isolation.outOfBoundsDirs(oob_storage),
-        .tool_unbounded_by_allow_rule = bareAllowRuleWidensTool(ctx, tool_name),
+        .tool_unbounded_by_allow_rule = bareAllowRuleWidensTool(ctx, tool_name, args),
     };
 }
 
@@ -2646,22 +2658,49 @@ fn toolBounds(ctx: ToolExecContext, tool_name: []const u8, oob_storage: *[1][]co
 /// you want, such as `Edit` or `Read`." Writing outside the working
 /// directories is a real grant, so three things must all hold:
 ///
-///   * the call is one of the file-EDIT tools. zcode deliberately stops
-///     short of extending the same reading to the read-side tools (`Read`,
-///     `Grep`, `Glob`): their containment refusal is the only thing keeping
-///     an auto-approved read inside the workspace, and widening it has not
-///     been exercised the way the write side has;
+///   * the call is one of the documented FILE tools -- the edit side
+///     (`sandbox.isolationProtectedTool`) or the read side
+///     (`sandbox.pathReadingFileTool`). The sentence above names one of
+///     each, so the grant was never write-only: with `allow: ["Read"]` in
+///     user settings, the containment refusal turned a documented
+///     pre-approval into "the read is refused anyway", which is also what
+///     made a `/path` deny rule in user settings look like it was working
+///     (the copy it was supposed to leave alone was refused by containment
+///     instead, so the rule's anchor was never exercised at all);
 ///   * an allow rule names that tool bare, not `Tool(*)` --
 ///     `Store.widensToolOutsideWorkspace` is what distinguishes the two
 ///     spellings, and only a settings `permissions.allow` entry carries the
 ///     grant at all (`permission_rules.RuleOrigin`); and
-///   * `permissions.blockWritesOutsideWorkingDirectories` is off. The key
-///     exists precisely to take this grant back, "in every permission mode",
-///     and the docs point at it as the reliable way to keep a file tool
-///     inside the working directories.
-fn bareAllowRuleWidensTool(ctx: ToolExecContext, tool_name: []const u8) bool {
-    if (!sandbox_mod.isolationProtectedTool(tool_name)) return false;
-    if (ctx.block_writes_outside_working_dirs) return false;
+///   * the matching take-back key is off:
+///     `permissions.blockWritesOutsideWorkingDirectories` for the edit side,
+///     `permissions.blockReadsOutsideWorkingDirectories` for the read side.
+///     Each key exists precisely to take its own grant back, "in every
+///     permission mode", and the docs point at them as the reliable way to
+///     keep a file tool inside the working directories. Which key applies is
+///     why this is two questions and not one -- a session that blocked
+///     outside WRITES did not thereby block outside reads, and vice versa.
+///
+/// Nothing here reaches a DENY rule or any other gate: widening the
+/// containment boundary only lets a call be judged by the permission rules,
+/// which still refuse it if one says so (`decide` ranks deny above allow).
+///
+/// One class of path is excluded outright, and the grant's own section says
+/// so: "Some calls still aren't pre-approved, such as writes to protected
+/// paths and reads from network paths." The "Network paths" section is
+/// explicit about which rule it is taking back -- "a rule doesn't pre-approve
+/// the read, including a rule for the whole tool, such as `Read`" -- because
+/// "looking up such a path can contact the host it names", which is the one
+/// thing a pre-approval must not do silently. Protected paths are already
+/// refused above this point by `pathSafetyGate` and the critical-path floor.
+fn bareAllowRuleWidensTool(ctx: ToolExecContext, tool_name: []const u8, args: []const u8) bool {
+    if (sandbox_mod.callNamesNetworkPath(args)) return false;
+    const blocked_by_key = if (sandbox_mod.isolationProtectedTool(tool_name))
+        ctx.block_writes_outside_working_dirs
+    else if (sandbox_mod.pathReadingFileTool(tool_name))
+        ctx.block_reads_outside_working_dirs
+    else
+        return false;
+    if (blocked_by_key) return false;
     const rules = ctx.permission_rules orelse return false;
     return rules.widensToolOutsideWorkspace(ctx.cwd, tool_name);
 }
@@ -3721,7 +3760,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     const sandbox_decision = sandbox_mod.authorizeToolBounds(
         ctx.cfg.sandbox,
         ctx.cwd,
-        toolBounds(ctx, effective_name, &oob_storage),
+        toolBounds(ctx, effective_name, args, &oob_storage),
         effective_name,
         args,
         ctx.yolo_mode,
@@ -4644,7 +4683,7 @@ fn rewrittenArgsRefusal(
     const sandbox_decision = sandbox_mod.authorizeToolBounds(
         ctx.cfg.sandbox,
         ctx.cwd,
-        toolBounds(ctx, tool_name, &oob_storage),
+        toolBounds(ctx, tool_name, rewritten, &oob_storage),
         tool_name,
         rewritten,
         ctx.yolo_mode,
@@ -16010,4 +16049,83 @@ test "bench-r15: once a server's tools ARE known, a miss against them is still a
         defer testing.allocator.free(msg);
         try testing.expect(std.mem.indexOf(u8, msg, "matched no tools in this session") != null);
     }
+}
+
+test "bench-r21: a bare Read allow rule widens the containment boundary, and blockReads takes it back" {
+    // Docs (permissions, "Allow a file tool outside the working
+    // directories"): "To pre-approve paths outside them too, write the bare
+    // name of each tool you want, such as `Edit` or `Read`." The read side
+    // was left out, so `allow: ["Read"]` in user settings was pre-approval
+    // that the containment refusal then overruled -- and with the read
+    // always refused, a `/path` deny rule in user settings could never be
+    // seen to anchor anywhere.
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    var ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+
+    // The serialized kv blob the gate really hands this seam, not a JSON
+    // one: `toolBounds` passes the same `args` string containment reads
+    // through `sandbox.path_arg_keys`, so the two always see one path.
+    const outside = "file_path=/elsewhere/notes.txt";
+
+    // No rule yet: nothing is widened, on either side.
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Read", outside));
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Write", outside));
+
+    try rules.addSettingsFileRuleString(.allow, .global, "Read", "settings.json", "user settings");
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Read", outside));
+    // Per tool, as the docs write it ("the bare name of each tool you
+    // want"): the bare `Read` does not hand the grant to Grep, Glob or the
+    // write side.
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Grep", outside));
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Glob", outside));
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Write", outside));
+    // Nor does a tool that takes no path argument at all.
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Bash", outside));
+
+    // A NETWORK path is pre-approved by nothing, "including a rule for the
+    // whole tool, such as `Read`", because looking one up contacts the host
+    // it names.
+    for ([_][]const u8{
+        "file_path=/net/fileserver/notes.txt",
+        "file_path=//fileserver/share/notes.txt",
+        "path=/net/fileserver",
+    }) |net_args| {
+        try testing.expect(!bareAllowRuleWidensTool(ctx, "Read", net_args));
+    }
+    // A path that merely starts with the same letters is not one.
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Read", "file_path=/network/notes.txt"));
+
+    // The read side's take-back key is the READ one. A session that blocked
+    // outside writes did not thereby block outside reads.
+    ctx.block_writes_outside_working_dirs = true;
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Read", outside));
+    ctx.block_writes_outside_working_dirs = false;
+    ctx.block_reads_outside_working_dirs = true;
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Read", outside));
+
+    // And the write side still answers to its own key only.
+    try rules.addSettingsFileRuleString(.allow, .global, "Write", "settings.json", "user settings");
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Write", outside));
+    ctx.block_writes_outside_working_dirs = true;
+    try testing.expect(!bareAllowRuleWidensTool(ctx, "Write", outside));
 }

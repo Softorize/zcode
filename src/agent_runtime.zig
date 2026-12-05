@@ -1733,6 +1733,12 @@ pub const AgentRuntime = struct {
     /// widen the in-bounds path set -- see
     /// `agent_tools.bareAllowRuleWidensTool`.
     block_writes_outside_working_dirs: bool,
+    /// `permissions.blockReadsOutsideWorkingDirectories`, resolved once at
+    /// session start beside the write-side key. Threaded into
+    /// `ToolExecContext` so the containment gate knows whether a bare
+    /// `Read`/`Grep`/`Glob`/`NotebookRead` allow rule may widen the in-bounds
+    /// path set -- see `agent_tools.bareAllowRuleWidensTool`.
+    block_reads_outside_working_dirs: bool,
     original_auto_approve_high: bool,
     depth: u8 = 0,
     /// How many turns this run has already added because background work it
@@ -2372,6 +2378,10 @@ pub const AgentRuntime = struct {
             false
         else
             permission_rules_mod.blockWritesOutsideWorkingDirectories(allocator, cwd, null);
+        const block_reads_outside_working_dirs = if (@import("builtin").is_test)
+            false
+        else
+            permission_rules_mod.blockReadsOutsideWorkingDirectories(allocator, cwd, null);
 
         // bash-shell-02: source the user's rc once at session start and
         // capture aliases/functions/options into a snapshot the Bash tool
@@ -2493,6 +2503,7 @@ pub const AgentRuntime = struct {
             .additional_directories = additional_directories,
             .retired_directory_lists = std.array_list.Managed([][]u8).init(allocator),
             .block_writes_outside_working_dirs = block_writes_outside_working_dirs,
+            .block_reads_outside_working_dirs = block_reads_outside_working_dirs,
             .original_auto_approve_high = auto_approve_high,
             .token_status = .{},
             .token_status_lock = .init,
@@ -10255,6 +10266,7 @@ pub const AgentRuntime = struct {
             .is_git_repo = isGitRepo(self.shell_cwd),
             .additional_directories = self.additional_directories,
             .block_writes_outside_working_dirs = self.block_writes_outside_working_dirs,
+            .block_reads_outside_working_dirs = self.block_reads_outside_working_dirs,
             .permission_mode_override = self.permission_mode_override,
             // Where a PermissionRequest hook's `updatedPermissions` entries
             // land. The context carries only a SNAPSHOT of the mode and the
@@ -14963,7 +14975,11 @@ test "updatedPermissions: addDirectories refuses what it cannot or must not gran
     // "The hook can't approve what a deny rule refuses": a directory an
     // operator's deny rule already covers for writing must not join the
     // working set, where acceptEdits auto-approval would reach it.
-    const pattern = try std.fmt.allocPrint(alloc, "Edit({s}/**)", .{denied});
+    // The extra leading slash makes this `//<abs path>`, the documented
+    // FILESYSTEM-ROOT anchor: a SINGLE leading slash anchors at the rule's
+    // settings source instead (`permission_rules.PatternAnchor`), and the
+    // subject here is the deny rule, not where a pattern resolves.
+    const pattern = try std.fmt.allocPrint(alloc, "Edit(/{s}/**)", .{denied});
     defer alloc.free(pattern);
     try h.runtime.permission_rules.addSettingsFileRuleString(.deny, .global, pattern, "", "user");
     try testing.expect(!try h.runtime.addSessionWorkingDirectory(denied));

@@ -50,6 +50,50 @@ pub const Action = enum {
 /// `Store.decideFileAccess`: `Read(...)` or `Edit(...)`.
 pub const FileAccess = enum { read, write };
 
+/// Where a SINGLE leading slash in a file-pattern rule resolves.
+///
+/// Documented (permissions, "Where a pattern anchors"): "A `/path` pattern
+/// anchors at a directory associated with the settings source that defines
+/// it, so the same rule matches different locations depending on where you
+/// put it", with its own warning that this is NOT the filesystem root ("A
+/// pattern like `/Users/alice/file` isn't an absolute path. The single
+/// leading slash anchors at the settings source, not the filesystem root.
+/// Use `//Users/alice/file` for absolute paths.").
+///
+/// The documented table has three distinct answers, and this enum is one
+/// variant per answer:
+///
+/// | Rule defined in                       | `/path` resolves to              |
+/// | ------------------------------------- | -------------------------------- |
+/// | Project settings `.claude/settings.json`   | `<primary working directory>/path` |
+/// | Local settings `.claude/settings.local.json` | `<primary working directory>/path` |
+/// | User settings `~/.claude/settings.json`    | `~/.claude/path`                 |
+/// | A file passed with `--settings <file>`     | `<directory of file>/path`       |
+/// | CLI flags or session rules                 | `<primary working directory>/path` |
+///
+/// Note the trap the project row carries, spelled out in the docs' own
+/// example: `Edit(/docs/**)` means "edits in `<primary working
+/// directory>/docs/`, **not** `/docs/` or `<primary working
+/// directory>/.claude/docs/`" -- so the project and local rows are NOT the
+/// directory holding their settings file, while the user and `--settings`
+/// rows are exactly that.
+pub const PatternAnchor = enum {
+    /// The session's primary working directory: project settings, local
+    /// settings, CLI flags, session rules, and every rule that did not come
+    /// from a settings file at all (a `rules.tsv` row, `/permissions add`).
+    working_directory,
+    /// The directory holding the settings file the rule came from, read off
+    /// `Rule.source_path`: user settings (`{zcode_home}`), managed policy,
+    /// and a file passed with `--settings`.
+    settings_directory,
+    /// The filesystem root: the stored content is already an absolute path
+    /// this store resolved itself, which only `~`/`~/` expansion produces
+    /// (`expandRuleTilde`). Without this variant a `Read(~/.zshrc)` rule --
+    /// stored expanded as `/Users/alice/.zshrc` -- would be re-anchored at
+    /// its settings source and match nothing.
+    filesystem_root,
+};
+
 pub const ScopeSpec = union(enum) {
     global,
     workspace: []const u8,
@@ -235,6 +279,10 @@ const RuleFlags = struct {
     ephemeral: bool = false,
     turn_scoped: bool = false,
     widens_outside_workspace: bool = false,
+    /// Where a single leading slash in this rule's file pattern anchors. The
+    /// default is the documented answer for every source that is not a user,
+    /// policy or `--settings` file. See `PatternAnchor`.
+    pattern_anchor: PatternAnchor = .working_directory,
 };
 
 pub const Rule = struct {
@@ -314,6 +362,17 @@ pub const Rule = struct {
     /// `Bash(!foo)` rule has no path to carve out of anything, so its `!`
     /// stays the literal character the command text would have to contain.
     negated: bool = false,
+    /// Where a SINGLE leading slash in `args_contains` resolves, for a
+    /// file-pattern tool. See `PatternAnchor` for the documented table and
+    /// `ruleAnchorDir` for the directory each variant names.
+    ///
+    /// This is a property of the rule's SETTINGS SOURCE, not of the pattern:
+    /// the identical line `Read(/secrets/**)` blocks `{zcode_home}/secrets/**`
+    /// in user settings and `<primary working directory>/secrets/**` in
+    /// project settings. Defaults to the working directory, which is both the
+    /// documented answer for the sources that are not a settings file and the
+    /// fail-closed one: it never reaches outside the session's own tree.
+    pattern_anchor: PatternAnchor = .working_directory,
 
     pub fn deinit(self: *Rule, allocator: std.mem.Allocator) void {
         self.scope.deinit(allocator);
@@ -499,6 +558,21 @@ pub const Store = struct {
             .policy, .flag, .user => .global,
         };
 
+        // Where a `/path` pattern from THIS source anchors. Documented
+        // (permissions, "Where a pattern anchors"): the project and local
+        // rows resolve at "`<primary working directory>/path`" -- explicitly
+        // not at the `.claude` directory the file sits in ("`Edit(/docs/**)`:
+        // edits in `<primary working directory>/docs/`, not `/docs/` or
+        // `<primary working directory>/.claude/docs/`") -- while user
+        // settings resolve at "`~/.claude/path`" and a `--settings` file at
+        // "`<directory of file>/path`", both of which are the directory
+        // holding the file. Managed policy has no row of its own; it is a
+        // settings file like the other two, so it reads the same way.
+        const anchor: PatternAnchor = switch (source) {
+            .project, .local => .working_directory,
+            .user, .policy, .flag => .settings_directory,
+        };
+
         const arrays = [_]struct { key: []const u8, action: Action }{
             .{ .key = "allow", .action = .allow },
             .{ .key = "deny", .action = .deny },
@@ -512,7 +586,7 @@ pub const Store = struct {
                     // Tolerate malformed (non-string) entries: skip, do not fail.
                     else => continue,
                 };
-                self.addSettingsRule(entry.action, scope, rule_str, path, label, .settings_file) catch continue;
+                self.addSettingsRule(entry.action, scope, rule_str, path, label, .settings_file, anchor) catch continue;
             }
         }
     }
@@ -529,6 +603,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
         origin: RuleOrigin,
+        anchor: PatternAnchor,
     ) !void {
         const trimmed = std.mem.trim(u8, rule_str, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidPermissionRule;
@@ -574,7 +649,7 @@ pub const Store = struct {
                         source_path,
                         0,
                         source_label,
-                        .{},
+                        .{ .pattern_anchor = anchor },
                     );
                     return;
                 }
@@ -583,6 +658,7 @@ pub const Store = struct {
             try self.addRuleFlagged(action, scope, trimmed, "", source_path, 0, source_label, .{
                 .ephemeral = originIsEphemeral(origin),
                 .turn_scoped = originIsTurnScoped(origin),
+                .pattern_anchor = anchor,
             });
             return;
         }
@@ -613,6 +689,7 @@ pub const Store = struct {
                 // the rule-string grammar that several surfaces share. See
                 // `RuleOrigin`.
                 .widens_outside_workspace = value.bare_name and origin == .settings_file,
+                .pattern_anchor = anchor,
             },
         );
     }
@@ -638,7 +715,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .cli_flag);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .cli_flag, .working_directory);
     }
 
     /// `addRuleString` for an entry that really came out of a settings file's
@@ -648,6 +725,11 @@ pub const Store = struct {
     ///
     /// `loadSourceRules` is the production caller; it is public so a test can
     /// build the same rule without a settings file on disk.
+    ///
+    /// Anchors a `/path` pattern at the primary working directory, which is
+    /// the documented answer for the project and local rows of
+    /// `PatternAnchor`'s table. A user, policy or `--settings` source anchors
+    /// elsewhere and goes through `addSettingsFileRuleStringAnchored`.
     pub fn addSettingsFileRuleString(
         self: *Store,
         action: Action,
@@ -656,7 +738,23 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .settings_file);
+        return self.addSettingsFileRuleStringAnchored(action, scope, rule_str, source_path, source_label, .working_directory);
+    }
+
+    /// `addSettingsFileRuleString` for a source whose `/path` patterns do NOT
+    /// anchor at the primary working directory: user settings and managed
+    /// policy anchor at their settings directory, and so does a file passed
+    /// with `--settings`. See `PatternAnchor`.
+    pub fn addSettingsFileRuleStringAnchored(
+        self: *Store,
+        action: Action,
+        scope: ScopeSpec,
+        rule_str: []const u8,
+        source_path: []const u8,
+        source_label: []const u8,
+        anchor: PatternAnchor,
+    ) !void {
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .settings_file, anchor);
     }
 
     /// `addRuleString` for a grant that must not outlive this process: the rule
@@ -672,7 +770,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .per_turn_frontmatter);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .per_turn_frontmatter, .working_directory);
     }
 
     /// `addRuleString` for a `PermissionRequest` hook's `updatedPermissions`
@@ -695,7 +793,7 @@ pub const Store = struct {
         source_path: []const u8,
         source_label: []const u8,
     ) !void {
-        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .session_update);
+        return self.addSettingsRule(action, scope, rule_str, source_path, source_label, .session_update, .working_directory);
     }
 
     /// How many TURN-SCOPED ephemeral rules the store currently holds. Taken
@@ -779,7 +877,9 @@ pub const Store = struct {
                 // anything it can detect syntactically.
                 // `.cli_flag`: these flags pre-approve the call, they do not
                 // move the filesystem boundary. See `RuleOrigin`.
-                self.addSettingsRule(list.action, .global, entry, "", list.label, .cli_flag) catch continue;
+                // `.working_directory`: documented as the anchor for "CLI
+                // flags or session rules" (`PatternAnchor`).
+                self.addSettingsRule(list.action, .global, entry, "", list.label, .cli_flag, .working_directory) catch continue;
             }
         }
     }
@@ -864,7 +964,7 @@ pub const Store = struct {
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
                     !std.mem.eql(u8, rule.args_contains, "*") and
-                    !patternCoversPath(rule.args_contains, want, cwd, effective, abs, path)) continue;
+                    !rulePatternCoversPath(rule.args_contains, want, cwd, ruleAnchorDir(rule, cwd), effective, abs, path)) continue;
                 if (rule.args_contains.len > 0) {
                     if (effective orelse abs) |resolved| {
                         if (self.negationCarvesOut(cwd, tool, index, resolved)) continue;
@@ -969,7 +1069,12 @@ pub const Store = struct {
             if (!std.mem.eql(u8, negation.tool, matched.tool)) continue;
             const pattern = negationPattern(negation.args_contains);
             if (pattern.len == 0) continue;
-            if (!pathPatternMatches(pattern, cwd, path)) continue;
+            // `negationPattern` has already stripped any `/`, `~/` or `//`
+            // anchor off the entry: "Claude Code reads a `!` pattern relative
+            // to the current directory even when `/`, `~/`, or `//` follows
+            // the `!`". So the pattern that reaches here is cwd-relative by
+            // construction and `cwd` is its anchor too.
+            if (!pathPatternMatches(pattern, cwd, cwd, path)) continue;
             carved = true;
             break;
         }
@@ -997,7 +1102,7 @@ pub const Store = struct {
                 if (!std.mem.eql(u8, rule.source_label, matched.source_label)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
                 if (!ruleToolCovers(rule, tool, .{})) continue;
-                if (pathPatternMatches(rule.args_contains, cwd, ancestor)) return true;
+                if (pathPatternMatches(rule.args_contains, cwd, ruleAnchorDir(rule, cwd), ancestor)) return true;
             }
             if (ancestor.len == 1 and isPathSep(ancestor[0])) break;
         }
@@ -1099,6 +1204,15 @@ pub const Store = struct {
             .turn_scoped = flags.turn_scoped,
             .widens_outside_workspace = flags.widens_outside_workspace,
             .negated = isNegationContent(canonical_tool, args_contains),
+            // A `~`/`~/` content was just resolved to a real absolute path,
+            // so its leading slash is a FILESYSTEM root and not the settings
+            // source the caller's flag names. Without this the expansion
+            // above would defeat itself: `Read(~/.zshrc)` in user settings
+            // would be re-read as `{zcode_home}/Users/alice/.zshrc`.
+            .pattern_anchor = if (expandRuleTildeApplies(canonical_tool, args_contains))
+                .filesystem_root
+            else
+                flags.pattern_anchor,
         };
         errdefer rule.deinit(self.allocator);
         if (rule.negated) self.noteDeadNegation(&rule, source_label);
@@ -1542,21 +1656,32 @@ fn patternIsCwdRelativeForm(pattern: []const u8) bool {
     return !isPathAbsolute(pattern);
 }
 
+/// Is this content one of the two forms `expandRuleTilde` actually rewrites
+/// -- `~` or `~/...` on a file-pattern tool?
+///
+/// Split out of `expandRuleTilde` because the ANSWER, not just the rewrite,
+/// is needed at the call site: a rewritten content is an absolute filesystem
+/// path, so `addRuleFlagged` has to give it `PatternAnchor.filesystem_root`
+/// rather than the anchor its settings source would otherwise carry. Reading
+/// the condition in two places would let the two drift and silently
+/// re-anchor a home-relative rule at its settings directory.
+///
+/// An unhandled tilde variant (`~user`, `~+`, `~-` --
+/// `path_utils.hasTildeVariant`'s domain) is deliberately not one of them: it
+/// is left literal to avoid a TOCTOU mismatch with what the shell would
+/// actually resolve.
+fn expandRuleTildeApplies(tool: []const u8, content: []const u8) bool {
+    if (!isFilePatternTool(tool)) return false;
+    return std.mem.eql(u8, content, "~") or std.mem.startsWith(u8, content, "~/");
+}
+
 /// Expand a leading `~`/`~/` in file-pattern-tool rule content to the real
-/// home directory. Every other case (a non-file-pattern tool, content that
-/// does not start with `~`, or an unhandled tilde variant like `~user`/`~+`/
-/// `~-` -- `path_utils.hasTildeVariant`'s domain, left literal to avoid a
-/// TOCTOU mismatch with what the shell would actually resolve) is returned as
-/// a plain dupe so the caller always owns the result uniformly. On a
-/// HOME-resolution failure (rare: HOME unset), the content is stored
+/// home directory. Every other case (see `expandRuleTildeApplies`) is
+/// returned as a plain dupe so the caller always owns the result uniformly.
+/// On a HOME-resolution failure (rare: HOME unset), the content is stored
 /// unexpanded rather than failing the whole `addRule` call.
 fn expandRuleTilde(allocator: std.mem.Allocator, tool: []const u8, content: []const u8) ![]u8 {
-    if (!isFilePatternTool(tool)) return allocator.dupe(u8, content);
-    if (content.len == 0 or content[0] != '~') return allocator.dupe(u8, content);
-    if (!(std.mem.eql(u8, content, "~") or std.mem.startsWith(u8, content, "~/"))) {
-        // ~user / ~+ / ~- and similar (path_utils.hasTildeVariant's domain).
-        return allocator.dupe(u8, content);
-    }
+    if (!expandRuleTildeApplies(tool, content)) return allocator.dupe(u8, content);
     const home = path_utils.getHomeDir(allocator) catch return allocator.dupe(u8, content);
     defer allocator.free(home);
     if (std.mem.eql(u8, content, "~")) return allocator.dupe(u8, home);
@@ -1770,11 +1895,43 @@ pub fn blockWritesOutsideWorkingDirectories(
     cwd: []const u8,
     flag_path: ?[]const u8,
 ) bool {
+    return permissionsFlagSetAnyScope(allocator, cwd, flag_path, "blockWritesOutsideWorkingDirectories");
+}
+
+/// `permissions.blockReadsOutsideWorkingDirectories` from ANY settings scope,
+/// the read-side twin of `blockWritesOutsideWorkingDirectories`.
+///
+/// Documented in the same section: with the key `true`, "the file tools
+/// refuse reads there, apart from files Claude Code itself needs" -- again
+/// "in every permission mode, including `bypassPermissions`". It is the key
+/// that takes the bare `Read`/`Grep`/`Glob` allow grant back, so it is read
+/// here and threaded to `agent_tools.bareAllowRuleWidensTool` exactly as the
+/// write-side key is.
+pub fn blockReadsOutsideWorkingDirectories(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+) bool {
+    return permissionsFlagSetAnyScope(allocator, cwd, flag_path, "blockReadsOutsideWorkingDirectories");
+}
+
+/// Does any settings scope set `permissions.<key>` to a true value?
+///
+/// Union across scopes, not last-wins, for the reason the two callers above
+/// document: a key that only ever RESTRICTS cannot be undone by a scope that
+/// leaves it out. Both spellings the two keys accept in the wild (a JSON
+/// `true` and the string `"true"`) count; anything else does not.
+fn permissionsFlagSetAnyScope(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    flag_path: ?[]const u8,
+    key: []const u8,
+) bool {
     for (settings_sources.sourceOrder()) |source| {
         var parsed = (settings_sources.readSource(allocator, cwd, source, flag_path) catch null) orelse continue;
         defer parsed.deinit();
         const perms = settings_sources.getObject(parsed.value, "permissions") orelse continue;
-        const value = perms.object.get("blockWritesOutsideWorkingDirectories") orelse continue;
+        const value = perms.object.get(key) orelse continue;
         switch (value) {
             .bool => |b| if (b) return true,
             .string => |s| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, s, " \t"), "true")) return true,
@@ -1853,8 +2010,27 @@ fn ruleMatches(
     if (!scopeMatches(rule.scope, cwd)) return false;
     if (!ruleToolCovers(rule, tool, call)) return false;
     if (rule.args_contains.len > 0 and
-        !contentMatches(rule.action, tool, rule.args_contains, cwd, args, form)) return false;
+        !contentMatches(rule.action, tool, rule.args_contains, cwd, ruleAnchorDir(rule, cwd), args, form)) return false;
     return true;
+}
+
+/// The directory a single leading slash in `rule`'s file pattern resolves
+/// against. See `PatternAnchor` for the documented table this switch is one
+/// line per row of.
+///
+/// `settings_directory` reads the directory off `Rule.source_path`, which is
+/// the settings file this rule was loaded from
+/// (`settings_sources.sourcePath`). A rule with no source path on it -- an
+/// inline `--settings '{...}'` JSON payload, a test fixture -- has no
+/// directory to name, and falls back to the working directory: the
+/// documented default for every source that is not a settings FILE, and the
+/// one anchor that cannot reach outside the session's own tree.
+fn ruleAnchorDir(rule: *const Rule, cwd: []const u8) []const u8 {
+    return switch (rule.pattern_anchor) {
+        .working_directory => cwd,
+        .filesystem_root => "/",
+        .settings_directory => std.fs.path.dirname(rule.source_path) orelse cwd,
+    };
 }
 
 /// The built-in tools an `Edit(path)` rule governs.
@@ -1947,8 +2123,9 @@ fn pathScopedRuleIsInert(rule: *const Rule) bool {
 ///
 /// The test is a path separator, which is the same one
 /// `filePathIfPatternCovers` uses to decide its "no" carries an anchoring
-/// claim and the same one `pathPatternMatches` uses to pick its basename
-/// branch -- deliberately, so the three cannot drift apart.
+/// claim, the same one `pathContentMatches` uses to decide its anchored "no"
+/// is final, and the same one `pathPatternMatches` uses to pick its basename
+/// branch -- deliberately, so the four cannot drift apart.
 ///
 /// Note what is NOT special-cased: a separator-free `**`. `deny: ["Write(**)"]`
 /// therefore keeps matching, by the unanchored glob, exactly as
@@ -2405,11 +2582,18 @@ fn isDomainRule(tool: []const u8, content: []const u8) bool {
 /// Does `content` (a rule's `args_contains`, never empty here) match this
 /// call? `tool` is the tool actually being invoked, not the rule's tool
 /// pattern, so a `*`-tool rule still gets the right per-tool semantics.
+///
+/// `cwd` and `anchor` are two different directories and both are needed: a
+/// `path`/`./path` pattern resolves against the CURRENT directory, while a
+/// `/path` pattern resolves against the rule's SETTINGS SOURCE
+/// (`ruleAnchorDir`). They coincide for a project-settings rule and differ
+/// for a user-settings one.
 fn contentMatches(
     action: Action,
     tool: []const u8,
     content: []const u8,
     cwd: []const u8,
+    anchor: []const u8,
     args: []const u8,
     form: ArgsForm,
 ) bool {
@@ -2424,7 +2608,7 @@ fn contentMatches(
     if (isDomainRule(tool, content)) {
         return domainContentMatches(action, content["domain:".len..], args, form);
     }
-    if (isFilePatternTool(tool)) return pathContentMatches(action, content, cwd, args, form);
+    if (isFilePatternTool(tool)) return pathContentMatches(action, content, cwd, anchor, args, form);
     if (isBashTool(tool)) return bashContentMatches(action, content, args, form);
     if (isAgentTool(tool)) return agentContentMatches(action, content, args, form);
     // Every other tool keeps the historical text match: its content is free
@@ -2974,6 +3158,7 @@ fn pathContentMatches(
     action: Action,
     content: []const u8,
     cwd: []const u8,
+    anchor: []const u8,
     args: []const u8,
     form: ArgsForm,
 ) bool {
@@ -2995,17 +3180,71 @@ fn pathContentMatches(
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
 
-    if (canonical orelse abs) |effective| {
-        if (pathPatternMatches(content, cwd, effective)) return true;
-    }
-    // Fail closed: an allow rule that cannot resolve the path (or whose
-    // resolved path is not covered) does not fire.
+    if (rulePatternCoversPath(content, action, cwd, anchor, canonical orelse abs, abs, raw)) return true;
+    // A path-shaped pattern has now been judged AGAINST THE PATH, at the
+    // anchor the docs give it, and that answer is the whole answer: the
+    // fallback below is an UNANCHORED glob over the serialized args blob, and
+    // for a pattern carrying a separator it re-admits every path the anchor
+    // just ruled out. `Read(/secrets/**)` in user settings anchors at
+    // `{zcode_home}/secrets/**`, yet `/secrets/` is also a plain substring of
+    // `{"file_path":"<cwd>/secrets/key.txt"}`, so the glob matched the
+    // project's own `secrets/` directory -- the exact trap the docs warn
+    // about ("A deny rule such as `Read(/secrets/**)` in user settings blocks
+    // `~/.claude/secrets/**`, not a `secrets` directory in your project"),
+    // reintroduced one line below the code that gets it right. Every
+    // `dir/**` pattern had the same hole, which is why no single-slash rule
+    // anchored anywhere at all.
+    //
+    // The separator is the test, and it is the SAME test
+    // `filePathIfPatternCovers` already uses to decide that its "no" is
+    // authoritative, and `contentIsPath` to decide a content reads as a path
+    // -- deliberately, so the three cannot drift apart. A separator-FREE
+    // content made no anchoring claim (`"Edit(*API_KEY*)"`, `"Grep(TODO*)"`
+    // are written against the call's other arguments), so its "no" is not one
+    // either and the text match below still runs for deny and ask.
+    if (contentIsPath(content)) return false;
     if (action == .allow) return false;
-    if (abs) |a| {
-        if (pathPatternMatches(content, cwd, a)) return true;
-    }
-    if (pathPatternMatches(content, cwd, raw)) return true;
+    // The gitignore BARE-NAME shape is a path pattern too, separator or no
+    // separator: "Bare filenames follow gitignore semantics and match at any
+    // depth, so `Read(.env)` and `Read(**/.env)` are equivalent", and the
+    // table row beside it says where that stops -- it blocks "any `.env` at
+    // or under the current directory" and not "`.env` in a parent directory
+    // or another project". So when the content is being used as this call
+    // path's FILENAME pattern, the anchored answer above is as final as a
+    // separator-bearing pattern's: reaching here means the name matched and
+    // the containment test did not, and `argsMatch` would re-admit the path
+    // by finding `.env` inside `{"file_path":"<elsewhere>/.env"}`.
+    //
+    // This is the narrow reading, not `contentIsPath`'s: a separator-free
+    // content that does NOT name this path's file (`"Edit(*API_KEY*)"`
+    // against `app.ts`, `"Grep(TODO*)"` against a directory argument) was
+    // never a path pattern for this call, so it keeps the unanchored text
+    // match it is written for.
+    if (patternNamesPathFile(content, canonical orelse abs, abs, raw)) return false;
     return argsMatch(content, args);
+}
+
+/// Is `pattern` -- separator-free, so a candidate for the gitignore
+/// bare-name shape -- being used as the FILENAME pattern of the path this
+/// call names?
+///
+/// Every form of the path `patternCoversPath` judges is asked, for the
+/// reason it asks all three: a deny rule applies "when either the requested
+/// path or the file it resolves to matches", so a symlink cannot make the
+/// answer "this was not a filename pattern" and win back the text match.
+fn patternNamesPathFile(
+    pattern: []const u8,
+    effective: ?[]const u8,
+    abs: ?[]const u8,
+    raw: []const u8,
+) bool {
+    if (effective) |e| {
+        if (pathGlob(pattern, std.fs.path.basename(e))) return true;
+    }
+    if (abs) |a| {
+        if (pathGlob(pattern, std.fs.path.basename(a))) return true;
+    }
+    return pathGlob(pattern, std.fs.path.basename(raw));
 }
 
 /// Does a FILE tool's rule-content path pattern cover the path this call
@@ -3026,11 +3265,13 @@ fn pathContentMatches(
 /// with no path separator in it has nothing to anchor at `cwd`, so there is no
 /// `dir/**` distinction to enforce and no reason to overrule the caller: it
 /// gets the basename reading `pathPatternMatches` gives it (`Read(.env)`
-/// covers any `.env`, through a symlink included) and, failing that, a `null`
-/// that hands the content back as content. Answering a definitive `false`
-/// there is what dropped those guards, and for a blocking `PreToolUse` hook a
-/// dropped guard is fail-OPEN. `pathContentMatches` has the same tail for the
-/// same reason (`return argsMatch(content, args);`).
+/// covers any `.env` at or under `cwd`, through a symlink included) and,
+/// failing that, a `null` that hands the content back as content. Answering a
+/// definitive `false` there is what dropped those guards, and for a blocking
+/// `PreToolUse` hook a dropped guard is fail-OPEN. `pathContentMatches` keeps
+/// the same text-match tail for the same reason, and under the same two
+/// conditions: the content carries no separator (`contentIsPath`) and is not
+/// being used as this path's own filename (`patternNamesPathFile`).
 ///
 /// This exists because permission-rule syntax is used in a second place --
 /// a hook's `if` field, which "filter[s] when this hook runs, such as
@@ -3050,9 +3291,17 @@ fn pathContentMatches(
 /// written, resolved, canonicalized) rather than only the fully resolved one.
 /// A hook that guards `src/**` should still fire for a symlink into `src`;
 /// fail-closed for an `if` means "run the guard", not "skip it".
+///
+/// `anchor` is where a SINGLE leading slash in the pattern resolves, which
+/// for a permission rule is its settings source (`ruleAnchorDir`). A hook's
+/// `if` carries no source of its own that this seam can see, so
+/// `hook_matcher` hands over the working directory -- the documented anchor
+/// for the project and local settings files hooks are configured in, and for
+/// "CLI flags or session rules".
 pub fn filePathIfPatternCovers(
     pattern: []const u8,
     cwd: []const u8,
+    anchor: []const u8,
     tool: []const u8,
     args: []const u8,
     form: ArgsForm,
@@ -3069,7 +3318,7 @@ pub fn filePathIfPatternCovers(
     const abs = resolveLexical(&abs_buf, cwd, raw);
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
-    if (patternCoversPath(pattern, .deny, cwd, canonical, abs, raw)) return true;
+    if (patternCoversPath(pattern, .deny, cwd, anchor, canonical, abs, raw)) return true;
     // A separator-free pattern made no anchoring claim, so its "no" is not
     // one either -- see the `"Edit(*API_KEY*)"` paragraph above. The test is
     // the same one `pathPatternMatches` uses to pick its basename branch, so
@@ -3094,19 +3343,110 @@ fn patternCoversPath(
     pattern: []const u8,
     action: Action,
     cwd: []const u8,
+    anchor: []const u8,
     effective: ?[]const u8,
     abs: ?[]const u8,
     raw: []const u8,
 ) bool {
     if (effective) |e| {
-        if (pathPatternMatches(pattern, cwd, e)) return true;
+        if (pathPatternMatches(pattern, cwd, anchor, e)) return true;
     }
     // Fail closed: an allow rule judges only the fully resolved path.
     if (action == .allow) return false;
     if (abs) |a| {
-        if (pathPatternMatches(pattern, cwd, a)) return true;
+        if (pathPatternMatches(pattern, cwd, anchor, a)) return true;
     }
-    return pathPatternMatches(pattern, cwd, raw);
+    return pathPatternMatches(pattern, cwd, anchor, raw);
+}
+
+/// `patternCoversPath` for a PERMISSION RULE: the anchored reading plus the
+/// one documented widening a rule gets and a hook's `if` condition does not.
+///
+/// Documented (permissions, "How deep a pattern matches"): "A relative
+/// pattern with one directory before `/**`, such as `src/**`, matches deeper
+/// in a deny or ask rule than in an allow rule", and the table below it:
+/// "`Edit(src/**)` as a deny or ask rule" matches `src/app.ts` AND
+/// `vendor/pkg/src/lib.js`, while the same line as an allow rule matches
+/// only the first. Spelled out again under the anchoring examples:
+/// "`Read(src/**)`: as an allow rule, reads from `<current-directory>/src/`
+/// only; as a deny or ask rule, matches a `src` directory at any depth under
+/// the current directory".
+///
+/// The hook seam (`filePathIfPatternCovers`) deliberately calls
+/// `patternCoversPath` instead, because the identical spelling means the
+/// narrow thing there: "In an `if` condition for a file tool, a `dir/**`
+/// pattern such as `"Edit(src/**)"` matches only the `src` directory in the
+/// working directory and the files under it. To match a directory named
+/// `src` at any depth, write `"Edit(**/src/**)"`." Two readings of one
+/// grammar, so the two seams have to be two functions.
+fn rulePatternCoversPath(
+    pattern: []const u8,
+    action: Action,
+    cwd: []const u8,
+    anchor: []const u8,
+    effective: ?[]const u8,
+    abs: ?[]const u8,
+    raw: []const u8,
+) bool {
+    if (patternCoversPath(pattern, action, cwd, anchor, effective, abs, raw)) return true;
+    // Deny and ask only -- widening the ALLOW side is the one direction a
+    // permission gate may never drift, and the docs put the asymmetry here
+    // on purpose.
+    if (action == .allow) return false;
+    const dir = oneDirectoryRelativePattern(pattern) orelse return false;
+    if (effective) |e| {
+        if (dirSegmentUnderCwd(dir, cwd, e)) return true;
+    }
+    if (abs) |a| {
+        if (dirSegmentUnderCwd(dir, cwd, a)) return true;
+    }
+    return dirSegmentUnderCwd(dir, cwd, raw);
+}
+
+/// The single directory name in a `dir/**` relative pattern -- the one shape
+/// the docs widen for a deny or ask rule ("A relative pattern with ONE
+/// directory before `/**`"). Null for every other shape, each of which the
+/// same section pins at its anchored depth: "`Edit(/src/**)` and
+/// `Edit(src/components/**)` match only at their anchored location, while
+/// `Edit(**/src/**)` matches at any depth" -- the first is anchored at its
+/// settings source, the second has two directories before the `/**`, and the
+/// third already says "any depth" in the pattern and needs no widening.
+///
+/// A wildcard in the directory name is out too: `*/**` or `sr?/**` is not
+/// "one directory", and reading it as one would hand a deny rule a
+/// filesystem-wide any-depth match the operator did not write.
+fn oneDirectoryRelativePattern(pattern: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, pattern, "/**")) return null;
+    var dir = pattern[0 .. pattern.len - "/**".len];
+    // `path` and `./path` are documented as the same shape ("`path` or
+    // `./path` | Path relative to current directory"), so `./src/**` is the
+    // one-directory form too and reads the same way.
+    if (std.mem.startsWith(u8, dir, "./")) dir = dir[2..];
+    if (dir.len == 0) return null;
+    if (dir[0] == '~') return null;
+    if (std.mem.indexOfAny(u8, dir, "/\\*?") != null) return null;
+    if (std.mem.eql(u8, dir, ".") or std.mem.eql(u8, dir, "..")) return null;
+    return dir;
+}
+
+/// Does `path` sit at or under a directory named `dir` somewhere under
+/// `cwd`? The "at any depth under the current directory" half of the deny/ask
+/// widening -- "under", so a `dir` outside the working directory is not
+/// reached, and "at or under", because a rule that blocks a directory as a
+/// whole covers the directory itself ("With `Read(secrets/**)` and
+/// `Read(!secrets/public/**)`, Claude Code still blocks `secrets/public`
+/// along with the rest of `secrets`").
+fn dirSegmentUnderCwd(dir: []const u8, cwd: []const u8, path: []const u8) bool {
+    if (!isPathAbsolute(cwd)) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = resolveLexical(&buf, cwd, path) orelse return false;
+    if (!pathWithin(resolved, cwd) or resolved.len <= cwd.len) return false;
+    var it = std.mem.splitAny(u8, resolved[cwd.len..], "/\\");
+    while (it.next()) |segment| {
+        if (segment.len == 0) continue;
+        if (pathEqlCase(segment, dir)) return true;
+    }
+    return false;
 }
 
 /// The single path a tool call touches, resolved the same way
@@ -3130,16 +3470,27 @@ fn callPath(
     return canonicalizePath(real_buf, abs) orelse abs;
 }
 
-/// gitignore-flavored path pattern match: whole-path glob, directory
-/// containment (`Read(/etc)` and `Read(/etc/**)` both cover `/etc/passwd`),
-/// a bare basename pattern (`Read(.env)` covers any `.env`), and a relative
-/// pattern resolved against the workspace root (`Read(./.env)`).
+/// gitignore-flavored path pattern match: the `//` filesystem-root anchor,
+/// the `/` settings-source anchor, a bare basename pattern (`Read(.env)`
+/// covers any `.env` at or under `cwd`), and a relative pattern resolved
+/// against the current directory (`Read(./.env)`). Each shape also matches a
+/// DIRECTORY and everything under it (`Read(/etc)` and `Read(/etc/**)` both
+/// cover `/etc/passwd`), through `dirPatternCovers`.
+///
+/// Two directories, because the documented shapes anchor in two different
+/// places: `cwd` is the current directory a `path`/`./path` pattern resolves
+/// against, and `anchor` is where a single leading slash resolves -- the
+/// rule's SETTINGS SOURCE (`PatternAnchor` / `ruleAnchorDir`). They are the
+/// same directory for a project-settings rule and different for a
+/// user-settings one, which is the whole content of the documented trap: "A
+/// deny rule such as `Read(/secrets/**)` in user settings blocks
+/// `~/.claude/secrets/**`, not a `secrets` directory in your project."
 ///
 /// Rule-type independent: every branch here matches at the same depth for
 /// allow, deny and ask alike. The documented allow/deny depth asymmetry on
 /// single-segment relative patterns is resolved before this point, where the
 /// pattern is anchored.
-fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bool {
+fn pathPatternMatches(pattern: []const u8, cwd: []const u8, anchor: []const u8, path: []const u8) bool {
     // `//path` is the documented FILESYSTEM-ROOT anchor: "`//path` Absolute
     // path from filesystem root -- `Read(//Users/alice/secrets/**)` matches
     // `/Users/alice/secrets/**`", with its own warning that a single leading
@@ -3154,12 +3505,53 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bo
     if (std.mem.startsWith(u8, pattern, "//")) {
         var folded = pattern;
         while (folded.len > 1 and isPathSep(folded[1])) folded = folded[1..];
-        return pathPatternMatches(folded, cwd, path);
+        // The filesystem root is the anchor from here down: a `//` pattern
+        // says where it resolves and no settings source gets to move it.
+        return pathPatternMatches(folded, cwd, "/", path);
+    }
+    // An empty pattern is not a rule content any caller can produce
+    // (`ruleMatches` and `decideFileAccess` both gate on a non-empty
+    // `args_contains`, `negationCarvesOut` on a non-empty pattern), and it
+    // matched nothing before. Checked here so the shape tests below can read
+    // `pattern[0]`.
+    if (pattern.len == 0) return false;
+    // A SINGLE leading slash is the settings-source anchor, not the
+    // filesystem root -- the docs devote a warning to exactly this ("A
+    // pattern like `/Users/alice/file` isn't an absolute path. The single
+    // leading slash anchors at the settings source, not the filesystem root.
+    // Use `//Users/alice/file` for absolute paths.") and a table row per
+    // source to where it lands.
+    //
+    // It returns here rather than falling through, because the branches
+    // below read a leading slash as a filesystem path: the whole-string glob
+    // and `dirPatternCovers` would both match `/secrets/**` against a real
+    // `/secrets/key.txt`, and the relative-resolve branch skips an absolute
+    // pattern outright. That is how a single-slash rule came to mean
+    // "anywhere" -- it missed every anchored branch, and the unanchored
+    // `argsMatch` fallback in `pathContentMatches` answered instead.
+    if (isPathSep(pattern[0])) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        // An anchor that is not itself absolute names no directory to
+        // resolve against (an empty `cwd` in a unit fixture). Reading the
+        // pattern as the filesystem path it looks like is then the only
+        // reading left, and it is the one every caller had before.
+        const resolved = if (isPathAbsolute(anchor))
+            resolveLexical(&buf, anchor, pattern[1..]) orelse return false
+        else
+            pattern;
+        if (pathGlob(resolved, path)) return true;
+        return dirPatternCovers(resolved, path);
     }
     if (pathGlob(pattern, path)) return true;
     if (dirPatternCovers(pattern, path)) return true;
     if (std.mem.indexOfAny(u8, pattern, "/\\") == null) {
-        return pathGlob(pattern, std.fs.path.basename(path));
+        // The gitignore bare-name shape, "any `.env` at or under the current
+        // directory" -- and the same table row names what it must NOT reach:
+        // "`.env` in a parent directory or another project". Globbing the
+        // basename alone said yes to both, so `deny: ["Read(.env)"]` in a
+        // checkout refused a `.env` one directory above it.
+        if (!pathGlob(pattern, std.fs.path.basename(path))) return false;
+        return pathAtOrUnder(cwd, path);
     }
     if (!isPathAbsolute(pattern) and pattern[0] != '*' and pattern[0] != '?') {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3169,6 +3561,25 @@ fn pathPatternMatches(pattern: []const u8, cwd: []const u8, path: []const u8) bo
         }
     }
     return false;
+}
+
+/// Is `path` the directory `root` itself or something under it?
+///
+/// The containment half of the gitignore bare-name shape: `Read(.env)` is
+/// documented as equivalent to `Read(**/.env)` and so covers "any `.env` at
+/// or under the current directory", never one "in a parent directory or
+/// another project".
+///
+/// `path` may be relative (the `raw` form `patternCoversPath` also judges),
+/// so it is resolved against `root` first -- which is what makes a
+/// `../.env` spelling fail the test instead of passing it as a bare
+/// basename. A `root` that is not an absolute directory anchors nothing, and
+/// the answer is then the unanchored one every caller had before.
+fn pathAtOrUnder(root: []const u8, path: []const u8) bool {
+    if (!isPathAbsolute(root)) return true;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = resolveLexical(&buf, root, path) orelse return true;
+    return pathEqlCase(abs, root) or pathWithin(abs, root);
 }
 
 /// A wildcard-free directory pattern (optionally written `dir/`, `dir/*` or
@@ -3817,11 +4228,18 @@ test "permissions-settings-007: the gate reads the path the dispatcher will open
     var store = Store.init(testing.allocator);
     defer store.deinit();
 
-    try store.addRule(.allow, .global, "Read", "/repo/**", "settings.json", 0, "project");
+    // `//repo/**`, not `/repo/**`: the subject here is WHICH path argument
+    // the gate judges, and a single leading slash is the settings-source
+    // anchor rather than the filesystem root ("A pattern like
+    // `/Users/alice/file` isn't an absolute path ... Use `//Users/alice/file`
+    // for absolute paths" -- `PatternAnchor`), so the one-slash spelling
+    // would resolve to `/repo/repo/**` here and say nothing about the
+    // argument order.
+    try store.addRule(.allow, .global, "Read", "//repo/**", "settings.json", 0, "project");
     // `Edit`, not `Write`: a path-scoped `Write(...)` rule matches nothing at
     // all ("use `Edit(docs/**)` in place of `Write(docs/**)`"), and `Edit` is
     // the spelling that reaches a Write call. See the bench-r20 test below.
-    try store.addRule(.allow, .global, "Edit", "/repo/**", "settings.json", 0, "project");
+    try store.addRule(.allow, .global, "Edit", "//repo/**", "settings.json", 0, "project");
 
     // The dispatcher resolves `path` first, so `path` is what the gate judges.
     try testing.expectEqual(Action.allow, store.decide("/repo", "Read", "path=/repo/README.md").?.action);
@@ -3885,7 +4303,12 @@ test "permissions-settings-007: a Read deny rule survives .., a relative path an
     // A symlink the agent could have planted inside the workspace.
     try tmp.dir.symLink(rt.io, "../secrets", "proj/escape", .{});
 
-    const pattern = try std.fmt.allocPrint(testing.allocator, "{s}/secrets/**", .{root});
+    // The extra leading slash makes this `//<abs path>`, the documented
+    // FILESYSTEM-ROOT anchor. A SINGLE leading slash would anchor at the
+    // rule's settings source instead -- see `PatternAnchor` -- and this test
+    // is about path RESOLUTION (`..`, a relative spelling, a planted
+    // symlink), not about anchoring.
+    const pattern = try std.fmt.allocPrint(testing.allocator, "/{s}/secrets/**", .{root});
     defer testing.allocator.free(pattern);
 
     var store = Store.init(testing.allocator);
@@ -3927,7 +4350,8 @@ test "permissions-settings-007: an allow path rule is judged on the resolved pat
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "private/secret.txt", .data = "x" });
     try tmp.dir.symLink(rt.io, "../private/secret.txt", "work/leak.txt", .{});
 
-    const pattern = try std.fmt.allocPrint(testing.allocator, "{s}/work/**", .{root});
+    // `//<abs path>`, the filesystem-root anchor: see the sibling test above.
+    const pattern = try std.fmt.allocPrint(testing.allocator, "/{s}/work/**", .{root});
     defer testing.allocator.free(pattern);
 
     var store = Store.init(testing.allocator);
@@ -6419,11 +6843,16 @@ test "bench-r9: a ! negation cannot reach an anchored rule or reopen a blocked d
     // "Claude Code reads a `!` pattern relative to the current directory
     // even when `/`, `~/`, or `//` follows the `!`, so the pattern can't
     // reach a rule anchored with one of those prefixes."
-    for ([_][]const u8{ "Read(/ws/notes/**)", "Read(//ws/notes/**)" }) |rule_str| {
+    //
+    // Both spellings land on `/ws/notes/**` for this session, by different
+    // anchors: `/notes/**` in project settings resolves at the primary
+    // working directory (`PatternAnchor`), `//ws/notes/**` at the filesystem
+    // root. Neither is reachable by the `!` entry.
+    for ([_][]const u8{ "Read(/notes/**)", "Read(//ws/notes/**)" }) |rule_str| {
         var anchored = Store.init(alloc);
         defer anchored.deinit();
         try anchored.addSettingsFileRuleString(.deny, .global, rule_str, "settings.json", "project");
-        try anchored.addSettingsFileRuleString(.deny, .global, "Read(!/ws/notes/public.md)", "settings.json", "project");
+        try anchored.addSettingsFileRuleString(.deny, .global, "Read(!/notes/public.md)", "settings.json", "project");
         try testing.expect(anchored.readDeniesPath("/ws", "/ws/notes/public.md"));
     }
 
@@ -6798,25 +7227,358 @@ test "bench-r19-r2: filePathIfPatternCovers is tri-state, and a separator-free p
     // nothing deeper.
     const root = "{\"file_path\":\"/repo/src/app.txt\"}";
     const nested = "{\"file_path\":\"/repo/vendor/src/app.txt\"}";
-    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("src/**", "/repo", "Edit", root, .blob));
-    try testing.expectEqual(@as(?bool, false), filePathIfPatternCovers("src/**", "/repo", "Edit", nested, .blob));
+    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("src/**", "/repo", "/repo", "Edit", root, .blob));
+    try testing.expectEqual(@as(?bool, false), filePathIfPatternCovers("src/**", "/repo", "/repo", "Edit", nested, .blob));
 
     // A pattern with no path separator anchors nothing, so a miss is `null`
     // ("ask your fallback"), never `false`. `*API_KEY*` is written against the
     // replacement text and `TODO*` against the search pattern; both sit on a
     // file tool whose call also carries a path.
     const edit = "{\"file_path\":\"/repo/src/app.ts\",\"new_string\":\"API_KEY=sk-1\"}";
-    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("*API_KEY*", "/repo", "Edit", edit, .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("*API_KEY*", "/repo", "/repo", "Edit", edit, .blob));
     const grep = "{\"pattern\":\"TODO\",\"path\":\"src\"}";
-    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("TODO*", "/repo", "Grep", grep, .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("TODO*", "/repo", "/repo", "Grep", grep, .blob));
 
     // The basename reading still answers `true` on its own where it fits, so
     // the fallback is only reached once the path reading has found nothing.
-    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("*.ts", "/repo", "Edit", edit, .blob));
+    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("*.ts", "/repo", "/repo", "Edit", edit, .blob));
 
     // The three pre-existing `null` cases are unchanged.
-    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Bash", root, .blob));
-    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Edit", "{\"command\":\"ls\"}", .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "/repo", "Bash", root, .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "/repo", "Edit", "{\"command\":\"ls\"}", .blob));
     const ambiguous = "{\"path\":\"/etc/hosts\",\"file_path\":\"/repo/src/app.txt\"}";
-    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Read", ambiguous, .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "/repo", "Read", ambiguous, .blob));
+}
+
+test "bench-r21: a /path rule anchors at its settings source, in both directions" {
+    // Documented (permissions, "Where a pattern anchors"): the same
+    // `Read(/secrets/**)` line resolves at a different directory per source
+    // -- "`~/.claude/path`" in user settings, "`<primary working
+    // directory>/path`" in project settings, "`<directory of file>/path`" for
+    // a `--settings` file -- and the trap the section spends a paragraph on
+    // is the OTHER half: "A deny rule such as `Read(/secrets/**)` in user
+    // settings blocks `~/.claude/secrets/**`, not a `secrets` directory in
+    // your project."
+    const alloc = testing.allocator;
+    const cwd = "/ws";
+
+    // User settings: anchored at the directory holding the settings file.
+    var user = Store.init(alloc);
+    defer user.deinit();
+    try user.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(/secrets/**)",
+        "/home/u/.zcode/settings.json",
+        "user settings",
+        .settings_directory,
+    );
+    try testing.expect(user.readDeniesPath(cwd, "/home/u/.zcode/secrets/key.txt"));
+    // The identically named project directory stays readable, and so does
+    // the literal filesystem path the one-slash spelling looks like.
+    try testing.expect(!user.readDeniesPath(cwd, "/ws/secrets/key.txt"));
+    try testing.expect(!user.readDeniesPath(cwd, "/secrets/key.txt"));
+
+    // Project settings: anchored at the primary working directory, NOT at
+    // the `.claude` directory the file sits in.
+    var project = Store.init(alloc);
+    defer project.deinit();
+    try project.addSettingsFileRuleString(
+        .deny,
+        .global,
+        "Read(/vault/**)",
+        "/ws/.claude/settings.json",
+        "shared project settings",
+    );
+    try testing.expect(project.readDeniesPath(cwd, "/ws/vault/key.txt"));
+    try testing.expect(!project.readDeniesPath(cwd, "/ws/.claude/vault/key.txt"));
+    try testing.expect(!project.readDeniesPath(cwd, "/tmp/vault/key.txt"));
+
+    // A `--settings` file: anchored at that file's own directory, which here
+    // is outside the working directory entirely.
+    var flag = Store.init(alloc);
+    defer flag.deinit();
+    try flag.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(/vault/**)",
+        "/policies/extra-settings.json",
+        "command line arguments",
+        .settings_directory,
+    );
+    try testing.expect(flag.readDeniesPath(cwd, "/policies/vault/key.txt"));
+    try testing.expect(!flag.readDeniesPath(cwd, "/ws/vault/key.txt"));
+
+    // A rule that came from no settings file at all (a `rules.tsv` row,
+    // `/permissions add`) anchors at the working directory.
+    var tsv = Store.init(alloc);
+    defer tsv.deinit();
+    try tsv.addRule(.deny, .global, "Read", "/vault/**", "rules.tsv", 1, "user");
+    try testing.expect(tsv.readDeniesPath(cwd, "/ws/vault/key.txt"));
+    try testing.expect(!tsv.readDeniesPath(cwd, "/vault/key.txt"));
+
+    // And the `//` spelling keeps meaning the filesystem root from every
+    // source, so the escape hatch the docs point at still works.
+    var absolute = Store.init(alloc);
+    defer absolute.deinit();
+    try absolute.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(//secrets/**)",
+        "/home/u/.zcode/settings.json",
+        "user settings",
+        .settings_directory,
+    );
+    try testing.expect(absolute.readDeniesPath(cwd, "/secrets/key.txt"));
+    try testing.expect(!absolute.readDeniesPath(cwd, "/home/u/.zcode/secrets/key.txt"));
+}
+
+test "bench-r21: the anchored answer is final -- no unanchored args fallback re-admits the path" {
+    // The defect the anchoring work had to remove to be worth anything: the
+    // rule content was also globbed UNANCHORED over the serialized args blob
+    // (`argsMatch`), and `/secrets/**` is a plain substring of
+    // `{"file_path":"/ws/secrets/key.txt"}`. So every `dir/**` rule matched
+    // every path that merely spelled the directory, and the anchor decided
+    // nothing at all.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(/secrets/**)",
+        "/home/u/.zcode/settings.json",
+        "user settings",
+        .settings_directory,
+    );
+
+    try testing.expect(store.decide("/ws", "Read", "{\"file_path\":\"/ws/secrets/key.txt\"}") == null);
+    try testing.expectEqual(
+        Action.deny,
+        store.decide("/ws", "Read", "{\"file_path\":\"/home/u/.zcode/secrets/key.txt\"}").?.action,
+    );
+
+    // A separator-FREE content is not a path pattern and keeps its
+    // unanchored text match, which is the reading `Edit(*API_KEY*)` is
+    // written for.
+    var content_rule = Store.init(alloc);
+    defer content_rule.deinit();
+    try content_rule.addSettingsFileRuleString(.deny, .global, "Edit(*API_KEY*)", "settings.json", "project");
+    try testing.expectEqual(
+        Action.deny,
+        content_rule.decide("/ws", "Edit", "{\"file_path\":\"/ws/app.ts\",\"new_string\":\"API_KEY=sk-1\"}").?.action,
+    );
+}
+
+test "bench-r21: a bare-name rule reaches at or under the cwd, never a parent or a sibling" {
+    // Documented (permissions, "How deep a pattern matches"): `Read(.env)`
+    // and `Read(**/.env)` are equivalent and block "any `.env` at or under
+    // the current directory", while the same row's "Does not block" column
+    // reads "`.env` in a parent directory or another project". Globbing the
+    // basename alone said yes to all of them.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Read(.env)", "settings.json", "user settings");
+
+    const cwd = "/ws/work";
+    try testing.expect(store.readDeniesPath(cwd, "/ws/work/.env"));
+    try testing.expect(store.readDeniesPath(cwd, "/ws/work/sub/.env"));
+    try testing.expect(!store.readDeniesPath(cwd, "/ws/.env"));
+    try testing.expect(!store.readDeniesPath(cwd, "/ws/other/.env"));
+
+    // Same through the gate, where the unanchored args fallback used to
+    // re-admit the parent copy after containment had ruled it out.
+    try testing.expectEqual(
+        Action.deny,
+        store.decide(cwd, "Read", "{\"file_path\":\"/ws/work/sub/.env\"}").?.action,
+    );
+    try testing.expect(store.decide(cwd, "Read", "{\"file_path\":\"/ws/.env\"}") == null);
+    // `..` cannot walk out either: the relative spelling resolves first.
+    try testing.expect(store.decide(cwd, "Read", "{\"file_path\":\"../.env\"}") == null);
+    try testing.expectEqual(
+        Action.deny,
+        store.decide(cwd, "Read", "{\"file_path\":\"sub/../.env\"}").?.action,
+    );
+}
+
+test "bench-r21: the deny/ask one-directory widening survives, and the allow side still does not get it" {
+    // "A relative pattern with one directory before `/**`, such as `src/**`,
+    // matches deeper in a deny or ask rule than in an allow rule" --
+    // `Edit(src/**)` as a deny rule matches `vendor/pkg/src/lib.js` too,
+    // while as an allow rule it matches only `<cwd>/src`. The widening used
+    // to come from the unanchored args glob; with that gone it has to be
+    // stated, and stated for deny/ask only.
+    const alloc = testing.allocator;
+    const cwd = "/ws";
+
+    var deny = Store.init(alloc);
+    defer deny.deinit();
+    try deny.addSettingsFileRuleString(.deny, .global, "Read(vault/**)", "settings.json", "user settings");
+    try testing.expect(deny.readDeniesPath(cwd, "/ws/vault/key.txt"));
+    try testing.expect(deny.readDeniesPath(cwd, "/ws/nested/vault/key.txt"));
+    try testing.expect(deny.readDeniesPath(cwd, "/ws/nested/vault"));
+    // "under the current directory": a same-named directory outside it is
+    // not reached, and neither is an unrelated path.
+    try testing.expect(!deny.readDeniesPath(cwd, "/elsewhere/vault/key.txt"));
+    try testing.expect(!deny.readDeniesPath(cwd, "/ws/notes/readme.md"));
+
+    var allow = Store.init(alloc);
+    defer allow.deinit();
+    try allow.addSettingsFileRuleString(.allow, .global, "Read(vault/**)", "settings.json", "user settings");
+    try testing.expectEqual(
+        Action.allow,
+        allow.decide(cwd, "Read", "{\"file_path\":\"/ws/vault/key.txt\"}").?.action,
+    );
+    try testing.expect(allow.decide(cwd, "Read", "{\"file_path\":\"/ws/nested/vault/key.txt\"}") == null);
+
+    // `./dir/**` is the same shape written the other legal way ("`path` or
+    // `./path`"), so it reads the same.
+    var dotted = Store.init(alloc);
+    defer dotted.deinit();
+    try dotted.addSettingsFileRuleString(.deny, .global, "Read(./vault/**)", "settings.json", "user settings");
+    try testing.expect(dotted.readDeniesPath(cwd, "/ws/vault/key.txt"));
+    try testing.expect(dotted.readDeniesPath(cwd, "/ws/nested/vault/key.txt"));
+    try testing.expect(!dotted.readDeniesPath(cwd, "/elsewhere/vault/key.txt"));
+
+    // Only ONE directory before the `/**` widens: "`Edit(/src/**)` and
+    // `Edit(src/components/**)` match only at their anchored location".
+    var two = Store.init(alloc);
+    defer two.deinit();
+    try two.addSettingsFileRuleString(.deny, .global, "Read(a/b/**)", "settings.json", "user settings");
+    try testing.expect(two.readDeniesPath(cwd, "/ws/a/b/key.txt"));
+    try testing.expect(!two.readDeniesPath(cwd, "/ws/nested/a/b/key.txt"));
+
+    // And an ANCHORED `/dir/**` never widens, whatever its source: "matches
+    // only at their anchored location".
+    var anchored = Store.init(alloc);
+    defer anchored.deinit();
+    try anchored.addSettingsFileRuleString(.deny, .global, "Read(/vault/**)", "settings.json", "shared project settings");
+    try testing.expect(anchored.readDeniesPath(cwd, "/ws/vault/key.txt"));
+    try testing.expect(!anchored.readDeniesPath(cwd, "/ws/nested/vault/key.txt"));
+}
+
+test "bench-r21: a ~/ rule keeps the filesystem anchor its expansion gave it" {
+    // `expandRuleTilde` stores `Read(~/.ssh/**)` as an absolute path, which
+    // is a SINGLE leading slash -- indistinguishable from the
+    // settings-source anchor without `Rule.pattern_anchor`. Re-anchoring it
+    // at the user settings directory would have made every `~/` rule in user
+    // settings match nothing.
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+    var home_override = try TestHomeOverride.install(home);
+    defer home_override.deinit();
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(~/.ssh/**)",
+        "/home/u/.zcode/settings.json",
+        "user settings",
+        .settings_directory,
+    );
+    const key = try std.fs.path.join(alloc, &.{ home, ".ssh", "id_rsa" });
+    defer alloc.free(key);
+    try testing.expect(store.readDeniesPath("/ws", key));
+    try testing.expect(!store.readDeniesPath("/ws", "/ws/.ssh/id_rsa"));
+}
+
+test "bench-r21: loadFromSettingsJson gives each source the anchor the docs give it" {
+    // The wiring, end to end: the same `/vault/**` line in the project file
+    // and in the user file has to resolve in two different directories.
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "work/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "work/.claude/settings.json",
+        .data = "{\"permissions\":{\"deny\":[\"Read(/vault/**)\"]}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/settings.json",
+        .data = "{\"permissions\":{\"deny\":[\"Read(/secrets/**)\"]}}",
+    });
+
+    const home = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(home);
+    var home_override = try TestHomeOverride.install(home);
+    defer home_override.deinit();
+
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "work");
+    defer alloc.free(cwd);
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.loadFromSettingsJson(alloc, cwd, null);
+
+    const project_hit = try std.fs.path.join(alloc, &.{ cwd, "vault", "key.txt" });
+    defer alloc.free(project_hit);
+    const project_miss = try std.fs.path.join(alloc, &.{ cwd, ".claude", "vault", "key.txt" });
+    defer alloc.free(project_miss);
+    try testing.expect(store.readDeniesPath(cwd, project_hit));
+    try testing.expect(!store.readDeniesPath(cwd, project_miss));
+
+    const user_hit = try std.fs.path.join(alloc, &.{ home, ".zcode", "secrets", "key.txt" });
+    defer alloc.free(user_hit);
+    const user_miss = try std.fs.path.join(alloc, &.{ cwd, "secrets", "key.txt" });
+    defer alloc.free(user_miss);
+    try testing.expect(store.readDeniesPath(cwd, user_hit));
+    try testing.expect(!store.readDeniesPath(cwd, user_miss));
+}
+
+test "bench-r21: blockReadsOutsideWorkingDirectories is read from any scope, like its write-side twin" {
+    // "To make Claude's file tools refuse paths outside the working
+    // directories in every permission mode, including `bypassPermissions`,
+    // set one or both of these keys to `true`". The read key had no reader at
+    // all, so the grant a bare `Read` allow rule carries had nothing to take
+    // it back.
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    const home = try std.fs.path.join(alloc, &.{ cwd, "home" });
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(rt.io, "home");
+    var home_override = try TestHomeOverride.install(home);
+    defer home_override.deinit();
+
+    // Absent: off, and the write-side key is untouched by it.
+    try testing.expect(!blockReadsOutsideWorkingDirectories(alloc, cwd, null));
+    try testing.expect(!blockWritesOutsideWorkingDirectories(alloc, cwd, null));
+
+    // Project settings set the READ key only.
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true}}",
+    });
+    try testing.expect(blockReadsOutsideWorkingDirectories(alloc, cwd, null));
+    try testing.expect(!blockWritesOutsideWorkingDirectories(alloc, cwd, null));
+
+    // The string spelling counts too, and so does a `--settings` file, which
+    // is how a CI job ships the key.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"permissions\":{}}",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "flag.json",
+        .data = "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":\"true\"}}",
+    });
+    const flag = try std.fs.path.join(alloc, &.{ cwd, "flag.json" });
+    defer alloc.free(flag);
+    try testing.expect(blockReadsOutsideWorkingDirectories(alloc, cwd, flag));
+    try testing.expect(!blockReadsOutsideWorkingDirectories(alloc, cwd, null));
 }

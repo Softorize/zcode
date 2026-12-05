@@ -265,6 +265,10 @@ them as well, write the tool's **bare name**:
 { "permissions": { "allow": ["Write"] } }
 ```
 
+The same holds for the read side — `Read`, `Grep`, `Glob`, `NotebookRead` —
+and the bare name is per tool, so `allow: ["Read"]` widens `Read` and not
+`Grep`.
+
 This is the one place the two spellings differ, and it only applies to a
 `permissions.allow` array in a settings source (user, project, local, policy,
 `--settings`). Deliberately *not* carried by:
@@ -278,12 +282,58 @@ This is the one place the two spellings differ, and it only applies to a
 - a `~/.zcode/permissions/rules.tsv` row or `/permissions add Write ''`, which
   store a tool/content pair with no spelling to read.
 
-`permissions.blockWritesOutsideWorkingDirectories: true` takes the grant back
-in every permission mode, and is the reliable way to keep a file tool inside
-the working directories whatever rules a settings source carries. A smaller
-set of paths is refused even with the grant (shell startup files, credential
-and persistence directories, zcode's own config) — see "Always-refused paths"
-below.
+Some calls are not pre-approved even with the grant. A **network path** — a
+UNC path such as `\\server\share\file`, or a `/net` automount path such as
+`/net/fileserver/notes.txt` — is never pre-approved by an allow rule,
+including a bare `Read`, because looking one up can contact the host it
+names.
+
+`permissions.blockWritesOutsideWorkingDirectories: true` takes the write-side
+grant back in every permission mode, and
+`permissions.blockReadsOutsideWorkingDirectories: true` the read-side one.
+Either is the reliable way to keep a file tool inside the working directories
+whatever rules a settings source carries; each takes back only its own side,
+so a session that blocks outside writes has not thereby blocked outside
+reads. A smaller set of paths is refused even with the grant (shell startup
+files, credential and persistence directories, zcode's own config) — see
+"Always-refused paths" below.
+
+### Where a file pattern anchors
+
+A `Read`/`Edit` rule's path is a gitignore pattern, and its first character
+decides what it is measured against:
+
+| Pattern | Anchored at |
+| --- | --- |
+| `//path` | the filesystem root — the spelling to use for an absolute rule |
+| `~/path` | your home directory |
+| `/path` | the rule's **settings source**, not the filesystem root |
+| `path`, `./path` | the current directory |
+
+A **single** leading slash is the one that surprises people. It resolves
+differently depending on which file the rule is written in:
+
+| Rule written in | `/path` resolves to |
+| --- | --- |
+| `.claude/settings.json`, `.claude/settings.local.json` | `<primary working directory>/path` |
+| `~/.zcode/settings.json` (user), managed policy | that settings file's own directory |
+| a file passed with `--settings <file>` | `<directory of file>/path` |
+| a CLI flag, a session rule, a `rules.tsv` row, `/permissions add` | `<primary working directory>/path` |
+
+So `deny: ["Read(/secrets/**)"]` in **user** settings blocks
+`~/.zcode/secrets/**` and leaves a `secrets/` directory in your project
+readable. To write one rule in user settings that applies inside every
+project, use `//` or `~/` instead. Note that the project row is the primary
+working directory and *not* the `.claude` directory the file sits in:
+`Edit(/docs/**)` there means `<primary working directory>/docs/`.
+
+A bare filename follows gitignore semantics: `Read(.env)` and `Read(**/.env)`
+are equivalent and cover any `.env` **at or under the current directory** —
+never one in a parent directory or another project. A relative pattern with
+one directory before `/**` reaches deeper in a `deny` or `ask` rule than in an
+`allow` rule: `Read(vault/**)` denies a `vault` directory at any depth under
+the current directory, while the same line as an `allow` rule approves only
+`<cwd>/vault`.
 
 ### A path-scoped `Write`, `Glob` or `Grep` rule matches nothing
 
