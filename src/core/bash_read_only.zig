@@ -24,8 +24,15 @@
 //! is that nobody sees the call, so every uncertainty is answered "not read
 //! only" (which costs a prompt, never a silent run):
 //!
-//!   * any separator, redirect, pipe, subshell, command group or newline --
-//!     the text then does more than its program word says;
+//!   * any separator, output redirect, pipe, subshell, command group or
+//!     newline -- the text then does more than its program word says. The one
+//!     exception is a single PLAIN INPUT redirect (`cat < seed.txt`), which
+//!     the docs route at the `Read` rules rather than out of this set
+//!     ("Redirections": "for `< file`, the check covers your `Read` allow and
+//!     deny rules and the working directories"), and only when its target is
+//!     a resolvable interior relative path -- a glob target or a target after
+//!     a `cd` is exactly what the same sentence says still needs approval, and
+//!     a `cd` in the command puts a separator in it anyway;
 //!   * any substitution or parameter expansion (`$(...)`, `` ` ``, `${x}`,
 //!     `$x`), a leading `~`, or an unbalanced quote -- the operand the
 //!     command would act on is not knowable from the text;
@@ -44,6 +51,8 @@
 //!     non-numeric attachment, since git attaches a short option's argument
 //!     straight to its letter (`git grep -O/bin/sh`);
 //!   * a `which` flag beyond lookup and display;
+//!   * a `ps` argument that could act as the `e` option, which prints every
+//!     process's environment;
 //!   * a command over `MAX_ANALYZABLE_LENGTH` bytes.
 //!
 //! **Not `repl_commands_parity.isReadOnlyBashCommand`.** That one is a
@@ -86,6 +95,7 @@ const Program = enum {
     du,
     cd,
     git,
+    ps,
 
     /// Programs whose flags can write or exec, so an unquoted glob that
     /// could expand into one of those flags needs approval. Documented
@@ -118,6 +128,11 @@ const NAMES = [_]struct { name: []const u8, program: Program }{
     .{ .name = "du", .program = .du },
     .{ .name = "cd", .program = .cd },
     .{ .name = "git", .program = .git },
+    // Named by the carve-out list rather than the headline set: "`ps` prompts
+    // when one of its arguments could act as the `e` option ... `ps aux` and
+    // `ps -ef` run without a prompt." A command the docs describe as running
+    // without a prompt is in the set, whichever sentence names it.
+    .{ .name = "ps", .program = .ps },
 };
 
 /// `find` primaries that run a command, delete a file or write a file.
@@ -262,11 +277,13 @@ pub fn isReadOnly(command: []const u8) bool {
     if (trimmed.len == 0) return false;
     if (trimmed.len > MAX_ANALYZABLE_LENGTH) return false;
 
-    // One simple command, and nothing around it. `hasUnquotedShellControl`
-    // is the tree's single quote- and escape-aware scan for the separator and
-    // redirection vocabulary; `structure` adds the bracketed constructs and
-    // the unbalanced-quote sentinel it does not cover.
-    if (bash_ast.hasUnquotedShellControl(trimmed)) return false;
+    // One simple command, and nothing around it but at most a plain input
+    // redirect. `hasUnquotedShellControl` is the tree's single quote- and
+    // escape-aware scan for the separator and redirection vocabulary;
+    // `structure` adds the bracketed constructs and the unbalanced-quote
+    // sentinel it does not cover.
+    if (bash_ast.hasUnquotedShellControl(trimmed) and
+        !redirectsAreReadableInput(trimmed)) return false;
     const structure = bash_ast.structure(trimmed);
     if (structure.parse_aborted or structure.has_pipeline or
         structure.has_subshell or structure.has_command_group) return false;
@@ -278,15 +295,147 @@ pub fn isReadOnly(command: []const u8) bool {
     const program = programNamed(first.text) orelse return false;
 
     var state = ArgState{ .program = program };
+    var redirects: usize = 0;
     while (it.next()) |piece| {
-        // `pieces` classifies a redirect and a separator as their own kinds,
-        // so this is a second, independent guard on the same thing
-        // `hasUnquotedShellControl` already refused.
-        if (piece.kind != .word) return false;
-        if (!state.accept(piece.text)) return false;
+        switch (piece.kind) {
+            // A separator means the text does more than this program word
+            // says. `hasUnquotedShellControl` already refused every form of
+            // it; this is a second, independent guard on the same thing.
+            .separator => return false,
+            // A redirect, judged here as well as by the gate above so the
+            // carve-out holds whichever route reached this loop. Its target
+            // is consumed rather than handed to the program's own argument
+            // scan, which would read a path as an operand.
+            .redirect => {
+                redirects += 1;
+                if (redirects > 1) return false;
+                if (!isPlainInputRedirect(piece.text)) return false;
+                const target = it.next() orelse return false;
+                if (target.kind != .word) return false;
+                if (!inputRedirectTargetIsReadable(target.text)) return false;
+            },
+            .word => if (!state.accept(piece.text)) return false,
+        }
     }
     if (it.aborted()) return false;
     return state.complete();
+}
+
+/// Is `operator` a plain input redirect -- `<` or its explicit `0<` spelling?
+///
+/// Not `<<` or `<<<` (inline data, not a path), not `<&` (a file-descriptor
+/// duplication), and not any output direction.
+fn isPlainInputRedirect(operator: []const u8) bool {
+    return std.mem.eql(u8, operator, "<") or std.mem.eql(u8, operator, "0<");
+}
+
+/// Is every top-level redirect in `command` a single plain input redirect
+/// whose target this module can resolve?
+///
+/// The gate in front of `isReadOnly`'s piece loop, so a command that
+/// `hasUnquotedShellControl` flags only for an input redirect still reaches
+/// it. Says nothing about separators: a command carrying one of those passes
+/// here and the piece loop refuses it, which is the fail-closed order.
+fn redirectsAreReadableInput(command: []const u8) bool {
+    var it = bash_ast.pieces(command);
+    var count: usize = 0;
+    while (it.next()) |piece| {
+        if (piece.kind != .redirect) continue;
+        count += 1;
+        if (count > 1) return false;
+        if (!isPlainInputRedirect(piece.text)) return false;
+        const target = it.next() orelse return false;
+        if (target.kind != .word) return false;
+        if (!inputRedirectTargetIsReadable(target.text)) return false;
+    }
+    if (it.aborted()) return false;
+    return count > 0;
+}
+
+/// May an input redirect from `word` stay inside the read-only set?
+///
+/// Documented (permissions, "Redirections"): "Input redirects: for `< file`,
+/// the check covers your `Read` allow and deny rules and the working
+/// directories. A target outside the working directories needs your approval
+/// unless an allow rule covers it. A target that contains a glob pattern, or a
+/// relative path that follows a `cd` in the same command, needs your approval
+/// even when an allow rule covers it."
+///
+/// So the TIER question this module answers is only whether the target is a
+/// path it can name: a plainly interior relative path is one, and the `Read`
+/// rules then decide it in `bash_segment_permission.evaluateFileAccess`. A
+/// glob, an absolute path, a `~`, an expansion or a `..` component is not, and
+/// a `cd` in the same command puts a separator in it, which the piece loop
+/// refuses on its own.
+fn inputRedirectTargetIsReadable(word: []const u8) bool {
+    const literal = literalWord(word) orelse return false;
+    return isInteriorRelativePath(literal);
+}
+
+/// Is `literal` a plainly INTERIOR relative path -- one whose text alone is
+/// enough to know it does not leave the directory the command runs in?
+///
+/// No allocator and no cwd here, so "interior" can only mean: relative, with
+/// no glob to expand and no `..` to climb. Shared by the `cd` operand check
+/// and the input-redirect target check, which ask the same question.
+fn isInteriorRelativePath(literal: []const u8) bool {
+    if (literal.len == 0) return false;
+    if (literal[0] == '/') return false;
+    if (hasGlobChar(literal)) return false;
+    var parts = std.mem.tokenizeAny(u8, literal, "/");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+/// Is `command` a `cd` whose target resolves to the directory it already runs
+/// in -- `cd .`, `cd ./`, `cd ./.`?
+///
+/// Documented (permissions, "Read-only commands"): "**`cd` with `git`**:
+/// prompts when the `cd` changes into a different directory, since running
+/// `git` in a new directory can execute that directory's hooks. A `cd` whose
+/// target resolves to the current working directory is a no-op and doesn't
+/// trigger the prompt." `bash_segment_permission.evaluate` asks this to tell
+/// the no-op apart from the directory change its guard is about.
+///
+/// Fails closed on everything else, which is the direction that keeps the
+/// guard: a bare `cd` goes to `$HOME`, `cd -` to `$OLDPWD`, and a target this
+/// module cannot read literally (`cd $PWD`, `cd "$(pwd)"`) might resolve
+/// anywhere. Only the spellings whose own text says "here" qualify.
+pub fn isNoOpCdCommand(command: []const u8) bool {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (trimmed.len > MAX_ANALYZABLE_LENGTH) return false;
+
+    var it = bash_ast.pieces(trimmed);
+    const first = it.next() orelse return false;
+    if (first.kind != .word) return false;
+    if ((programNamed(first.text) orelse return false) != .cd) return false;
+
+    var target: ?[]const u8 = null;
+    while (it.next()) |piece| {
+        if (piece.kind != .word) return false;
+        const literal = literalWord(piece.text) orelse return false;
+        if (literal.len == 0) continue;
+        if (target != null) return false;
+        target = literal;
+    }
+    if (it.aborted()) return false;
+    return pathIsCurrentDirectory(target orelse return false);
+}
+
+/// Does `literal` name the directory the command already runs in? True only
+/// for a relative path made entirely of `.` components.
+fn pathIsCurrentDirectory(literal: []const u8) bool {
+    if (literal.len == 0 or literal[0] == '/') return false;
+    var parts = std.mem.tokenizeAny(u8, literal, "/");
+    var saw_component = false;
+    while (parts.next()) |part| {
+        if (!std.mem.eql(u8, part, ".")) return false;
+        saw_component = true;
+    }
+    return saw_component;
 }
 
 fn programNamed(word: []const u8) ?Program {
@@ -348,6 +497,10 @@ const ArgState = struct {
     git_sub_judged: bool = false,
     /// `cd`: how many operands it has been given.
     cd_operands: usize = 0,
+    /// `ps`: whether a BSD-style (dashless) option cluster has been seen.
+    ps_saw_bsd_cluster: bool = false,
+    /// `ps`: whether a dashed short-option word carrying an `e` has been seen.
+    ps_saw_dashed_e: bool = false,
 
     fn accept(self: *ArgState, word: []const u8) bool {
         const literal = literalWord(word) orelse return false;
@@ -362,6 +515,7 @@ const ArgState = struct {
             .which => acceptWhichArg(literal),
             .git => self.acceptGitArg(literal),
             .cd => self.acceptCdArg(literal),
+            .ps => self.acceptPsArg(literal),
             // The rest read their operands and print; none of their flags
             // writes a file or runs a program.
             .ls, .cat, .echo, .pwd, .head, .tail, .grep, .wc, .diff, .stat, .du => true,
@@ -373,6 +527,40 @@ const ArgState = struct {
         // `git` with no subcommand prints usage, but an unbounded `git` is
         // not something to auto-approve on the strength of that.
         if (self.program == .git and self.git_subcommand == null) return false;
+        // `ps aux -e`: the dash makes `-e` the UNIX "every process" option on
+        // its own, but next to a BSD-style cluster it can act as the BSD `e`
+        // instead. Decided here rather than word-by-word so the two words
+        // count in either order.
+        if (self.program == .ps and self.ps_saw_bsd_cluster and self.ps_saw_dashed_e) return false;
+        return true;
+    }
+
+    /// Documented (permissions, "Read-only commands"): "**`ps` that could
+    /// print environment variables**: `ps` prompts when one of its arguments
+    /// could act as the `e` option, such as in `ps auxe` or `ps aux -e`,
+    /// because that option prints process environment variables. `ps aux` and
+    /// `ps -ef` run without a prompt."
+    ///
+    /// `e` means "print the environment" only in BSD syntax, which is why
+    /// `ps -ef` -- where `-e` is the UNIX "select every process" option --
+    /// stays read-only while `ps auxe` does not. The two syntaxes are told
+    /// apart the only way the text allows: by the leading dash.
+    ///
+    /// Fails closed on a dashless word that is not an option cluster at all,
+    /// such as the value of a preceding `-o` (`ps -o etime`): the text cannot
+    /// tell an option cluster from an option's argument, and the cheap half of
+    /// that trade is a prompt for a listing that would have run.
+    fn acceptPsArg(self: *ArgState, literal: []const u8) bool {
+        if (literal[0] != '-') {
+            // A BSD-style cluster: every letter is an option of its own.
+            if (std.mem.indexOfScalar(u8, literal, 'e') != null) return false;
+            self.ps_saw_bsd_cluster = true;
+            return true;
+        }
+        // A long option names a whole word, not a letter cluster, and no `ps`
+        // long option is the BSD `e`.
+        if (std.mem.startsWith(u8, literal, "--")) return true;
+        if (std.mem.indexOfScalar(u8, literal[1..], 'e') != null) self.ps_saw_dashed_e = true;
         return true;
     }
 
@@ -424,13 +612,7 @@ const ArgState = struct {
         // read-only". An absolute path or a `..` component can leave it, and
         // this module has no cwd to resolve against, so only a plainly
         // interior relative path qualifies.
-        if (literal[0] == '/') return false;
-        if (hasGlobChar(literal)) return false;
-        var parts = std.mem.tokenizeAny(u8, literal, "/");
-        while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, "..")) return false;
-        }
-        return true;
+        return isInteriorRelativePath(literal);
     }
 };
 
@@ -602,7 +784,6 @@ test "bash_read_only: shell control around a read-only program fails closed" {
         "ls > out.txt",
         "ls >> out.txt",
         "cat seed.txt > copy.txt",
-        "cat < seed.txt",
         "ls | wc -l",
         "ls; rm -rf build",
         "ls && rm -rf build",
@@ -799,6 +980,140 @@ test "bash_read_only: cd qualifies only for a plainly interior relative path" {
     try testing.expect(!isReadOnly("cd ~"));
     try testing.expect(!isReadOnly("cd a b"));
     try testing.expect(!isReadOnly("cd 'src'/*"));
+}
+
+test "bench-r20: ps is read-only until an argument could act as the e option" {
+    // Documented (permissions, "Read-only commands"): "`ps` prompts when one
+    // of its arguments could act as the `e` option, such as in `ps auxe` or
+    // `ps aux -e`, because that option prints process environment variables.
+    // `ps aux` and `ps -ef` run without a prompt."
+    for ([_][]const u8{
+        "ps",
+        "ps aux",
+        "ps -ef",
+        "ps -p 1",
+        "ps -o pid,comm",
+        "ps ax",
+    }) |command| {
+        testing.expect(isReadOnly(command)) catch |err| {
+            std.debug.print("expected read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        // A BSD-style cluster carrying `e`.
+        "ps auxe",
+        "ps e",
+        "ps axe",
+        // A dashed `-e` next to a BSD-style cluster, in either order.
+        "ps aux -e",
+        "ps -e aux",
+        "ps aux -eo pid",
+        // Still refused for the reasons the whole module refuses them.
+        "ps aux | grep zcode",
+        "ps aux > out.txt",
+        "ps $FLAGS",
+        "/bin/ps aux",
+    }) |command| {
+        testing.expect(!isReadOnly(command)) catch |err| {
+            std.debug.print("expected NOT read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "bench-r20: a plain input redirect stays in the read-only set" {
+    // Documented (permissions, "Redirections"): "Input redirects: for
+    // `< file`, the check covers your `Read` allow and deny rules and the
+    // working directories." That is a FILE-rule check, which
+    // `bash_segment_permission.evaluateFileAccess` runs; refusing the command
+    // at the tier instead left an unattended `cat < seed.txt` with nobody to
+    // ask even though no rule objected.
+    for ([_][]const u8{
+        "cat < seed.txt",
+        "cat <seed.txt",
+        "cat 0< seed.txt",
+        "wc -l < src/main.zig",
+        "grep needle < notes/today.md",
+        "cat < './quoted name.txt'",
+    }) |command| {
+        testing.expect(isReadOnly(command)) catch |err| {
+            std.debug.print("expected read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        // "A target that contains a glob pattern ... needs your approval even
+        // when an allow rule covers it."
+        "cat < see*.txt",
+        "cat < seed.tx?",
+        // Targets this module cannot name at all.
+        "cat < ~/.ssh/id_rsa",
+        "cat < /etc/passwd",
+        "cat < ../outside.txt",
+        "cat < $SECRET",
+        "cat <",
+        // Inline data and fd duplication are not a readable path.
+        "cat << EOF",
+        "cat <<< hello",
+        "cat <&3",
+        // The output direction is unchanged, in either order.
+        "cat < seed.txt > copy.txt",
+        "cat > copy.txt",
+        // More than one redirect is more than this carve-out covers.
+        "cat < a.txt < b.txt",
+        // A separator still fails closed, redirect or not.
+        "cat < seed.txt && rm -rf build",
+        "cat < seed.txt; rm -rf build",
+        "cat < seed.txt | sh",
+    }) |command| {
+        testing.expect(!isReadOnly(command)) catch |err| {
+            std.debug.print("expected NOT read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "bench-r20: isNoOpCdCommand names only a cd that stays put" {
+    // Documented (permissions, "Read-only commands"): "A `cd` whose target
+    // resolves to the current working directory is a no-op and doesn't
+    // trigger the prompt."
+    for ([_][]const u8{
+        "cd .",
+        "cd ./",
+        "cd ./.",
+        "  cd .  ",
+        "cd \".\"",
+    }) |command| {
+        testing.expect(isNoOpCdCommand(command)) catch |err| {
+            std.debug.print("expected a no-op cd: {s}\n", .{command});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        // A real directory change, which is what the cd+git guard is about.
+        "cd sub",
+        "cd ./sub",
+        "cd /",
+        "cd ..",
+        "cd ./..",
+        // Targets whose text does not say "here".
+        "cd",
+        "cd -",
+        "cd ~",
+        "cd $PWD",
+        "cd \"$(pwd)\"",
+        "cd . sub",
+        // Not a `cd` at all.
+        "ls .",
+        "git status",
+        "/bin/cd .",
+    }) |command| {
+        testing.expect(!isNoOpCdCommand(command)) catch |err| {
+            std.debug.print("expected NOT a no-op cd: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "bash_read_only: a command over the analyzable length prompts" {

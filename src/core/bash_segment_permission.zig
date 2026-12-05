@@ -11,8 +11,10 @@
 //!   1. Unsafe-compound (subshell / command group): always ask, never
 //!      suggest a rule (an allow-rule could not safely cover it).
 //!   2. Multiple `cd` segments in one command: ask for clarity.
-//!   3. `cd` and `git` co-occurring across pipe sub-segments: ask, to
-//!      defend against the bare-repository fsmonitor attack.
+//!   3. `cd` into a DIFFERENT directory and `git` co-occurring across pipe
+//!      sub-segments: ask, to defend against the bare-repository fsmonitor
+//!      attack. A `cd` whose target resolves to the current working
+//!      directory changes nothing, so it does not arm the guard.
 //!
 //! This module is the testable core of Task 4. It is pure over
 //! `(allocator, *Store, cwd, command)` -- it touches the rule store and
@@ -284,7 +286,7 @@ fn shouldEscalate(
 ///   - parse_aborted              -> ask (fail-closed)
 ///   - unsafe compound            -> ask, no suggestion
 ///   - > 1 cd segment             -> ask
-///   - cd and git co-occur        -> ask
+///   - a cd that CHANGES directory and git co-occur -> ask
 ///   - any segment denies         -> deny (with the denying rule reason)
 ///   - all segments allow         -> allow
 ///   - otherwise                  -> ask, collecting per-segment prefixes
@@ -317,6 +319,7 @@ pub fn evaluate(
     var cd_count: usize = 0;
     var saw_cd = false;
     var saw_git = false;
+    var saw_directory_change = false;
     for (segments) |seg| {
         var pit = PipeSplitter{ .input = seg };
         while (pit.next()) |sub| {
@@ -325,6 +328,14 @@ pub fn evaluate(
             if (command_prefix.isNormalizedCdCommand(trimmed)) {
                 cd_count += 1;
                 saw_cd = true;
+                // The guard below is about running `git` somewhere the text
+                // did not name, so a `cd` that stays put is not it.
+                // Documented (permissions, "Read-only commands"): "A `cd`
+                // whose target resolves to the current working directory is a
+                // no-op and doesn't trigger the prompt." Fails closed on
+                // every other spelling, including one this analyzer cannot
+                // read -- see `bash_read_only.isNoOpCdCommand`.
+                if (!bash_read_only.isNoOpCdCommand(trimmed)) saw_directory_change = true;
             }
             if (command_prefix.isNormalizedGitCommand(trimmed)) saw_git = true;
         }
@@ -333,7 +344,7 @@ pub fn evaluate(
     if (cd_count > 1) {
         return .{ .decision = .ask, .reason = REASON_MULTI_CD };
     }
-    if (saw_cd and saw_git) {
+    if (saw_cd and saw_git and saw_directory_change) {
         return .{ .decision = .ask, .reason = REASON_CD_GIT };
     }
 
@@ -599,6 +610,62 @@ test "evaluate: cd + git across a pipe is still caught" {
     defer v.deinit(testing.allocator);
     try testing.expectEqual(Decision.ask, v.decision);
     try testing.expectEqualStrings(REASON_CD_GIT, v.reason);
+}
+
+test "bench-r20: a no-op cd does not arm the cd+git guard" {
+    // Documented (permissions, "Read-only commands"): "**`cd` with `git`**:
+    // prompts when the `cd` changes into a different directory ... A `cd`
+    // whose target resolves to the current working directory is a no-op and
+    // doesn't trigger the prompt." The guard was a pure co-occurrence check,
+    // so `cd . && git status --short` -- which runs `git` exactly where it
+    // already was -- had nobody to ask on an unattended run.
+    var store = try buildStore(testing.allocator, &.{});
+    defer store.deinit();
+
+    for ([_][]const u8{
+        "cd . && git status --short",
+        "cd ./ && git status",
+        "cd . | git status",
+        "git status && cd .",
+    }) |command| {
+        var v = try evaluate(testing.allocator, &store, "/repo", "Bash", command);
+        defer v.deinit(testing.allocator);
+        testing.expectEqual(Decision.allow, v.decision) catch |err| {
+            std.debug.print("expected allow for: {s} (reason {s})\n", .{ command, v.reason });
+            return err;
+        };
+    }
+
+    // Every spelling that does change directory -- or that this analyzer
+    // cannot read as staying put -- keeps the guard.
+    for ([_][]const u8{
+        "cd sub && git status --short",
+        "cd ./sub && git status",
+        "cd .. && git status",
+        "cd $PWD && git status",
+        "cd \"$(pwd)\" && git status",
+    }) |command| {
+        var v = try evaluate(testing.allocator, &store, "/repo", "Bash", command);
+        defer v.deinit(testing.allocator);
+        testing.expectEqual(Decision.ask, v.decision) catch |err| {
+            std.debug.print("expected ask for: {s}\n", .{command});
+            return err;
+        };
+        testing.expectEqualStrings(REASON_CD_GIT, v.reason) catch |err| {
+            std.debug.print("expected the cd+git reason for: {s}\n", .{command});
+            return err;
+        };
+    }
+
+    // An `ask` rule on the git segment is still the docs' escape hatch, and a
+    // deny still denies -- the carve-out only removed the structural guard.
+    var asking = try buildStore(testing.allocator, &.{
+        .{ .action = .ask, .tool = "Bash", .args = "git status" },
+    });
+    defer asking.deinit();
+    var v = try evaluate(testing.allocator, &asking, "/repo", "Bash", "cd . && git status --short");
+    defer v.deinit(testing.allocator);
+    try testing.expectEqual(Decision.ask, v.decision);
 }
 
 test "evaluate: all segments allowed -> allow" {
@@ -906,6 +973,56 @@ test "bench-r9: a file operand the shell only resolves at run time escalates" {
             return err;
         };
     }
+}
+
+test "bench-r20: a plain input redirect is a file-rule question, not a refusal" {
+    // "Input redirects: for `< file`, the check covers your `Read` allow and
+    // deny rules and the working directories. ... A target that contains a
+    // glob pattern, or a relative path that follows a `cd` in the same
+    // command, needs your approval even when an allow rule covers it."
+    //
+    // A user-scope `Read` ALLOW rule is a file-access grant, not a Bash-tier
+    // grant, so with the blanket "any redirect is unanalyzable" answer in
+    // `bash_read_only` the plain spelling priced at the asking tier and an
+    // unattended run refused it -- while the two spellings the sentence
+    // actually withholds behaved identically, which made the refusal look
+    // like the documented one.
+    const alloc = testing.allocator;
+    var store = permission_rules.Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.allow, .global, "Read", "settings.json", "user");
+
+    // The plain target: nothing here objects, and the tier lets it run.
+    try testing.expect(bash_read_only.isReadOnly("cat < seed.txt"));
+    if (try verdictFor(alloc, &store, "/ws", "Bash", "cat < seed.txt")) |verdict_in| {
+        var verdict = verdict_in;
+        defer verdict.deinit(alloc);
+        try testing.expectEqual(Decision.allow, verdict.decision);
+    }
+
+    // The two the docs withhold regardless of the allow rule.
+    for ([_][]const u8{ "cat < see*.txt", "cd sub && cat < seed.txt" }) |command| {
+        var verdict = (try verdictFor(alloc, &store, "/ws", "Bash", command)) orelse {
+            std.debug.print("expected a verdict for: {s}\n", .{command});
+            return error.NoVerdict;
+        };
+        defer verdict.deinit(alloc);
+        testing.expectEqual(Decision.ask, verdict.decision) catch |err| {
+            std.debug.print("expected ask for: {s}\n", .{command});
+            return err;
+        };
+    }
+
+    // And a `Read` DENY still refuses the plain spelling: the carve-out moved
+    // the question to the file rules, it did not remove it.
+    var denied = permission_rules.Store.init(alloc);
+    defer denied.deinit();
+    try denied.addSettingsFileRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try denied.addSettingsFileRuleString(.deny, .global, "Read(./seed.txt)", "settings.json", "project");
+    var deny_verdict = (try verdictFor(alloc, &denied, "/ws", "Bash", "cat < seed.txt")) orelse
+        return error.NoVerdict;
+    defer deny_verdict.deinit(alloc);
+    try testing.expectEqual(Decision.deny, deny_verdict.decision);
 }
 
 test "bench-r9-r2: an unresolved read operand is checked, but only against a rule that exists" {
