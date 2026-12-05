@@ -4,6 +4,306 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 21 (0.12.100)
+
+Round 21 of the parity loop, six lanes. The scripted suite is 691 ids --
+reference `claude` 2.1.333 passes every one -- and the round closes all 9 open
+failures, taking the score to **691/691 = 100%**. The ratchet went from 684 to
+691 ids and nothing was removed. The interactive tier
+(`bench/tui/`) holds at 66/66 (61/61 scored). Every item below is a zcode
+behaviour change unless its bullet names a benchmark, CI or documentation
+file.
+
+Three of the nine were security-relevant. A file-pattern permission rule
+anchored nowhere: a single leading slash was read as a filesystem-absolute
+path, every anchored branch missed, and the match came instead from an
+unanchored glob over the serialized tool arguments -- so a rule's effective
+anchor was "anywhere that substring appears". `@path` prompt expansion was the
+one file-reading path in the tree with no gate in front of it, so a
+`Read(path)` deny rule enforced in the tool layer never saw the one file read
+that makes no tool call, and the denied bytes went out in the first request
+body. And the OS shell sandbox was on in every session while the docs say it
+is off until something asks for it, which both contradicted the documented
+default and made `ps aux` -- a command the permission docs promise runs without
+a prompt -- fail with exit 126 against set-uid `/bin/ps`.
+
+Three new scenarios were added by the round's own lanes:
+`skills-commands-agents/sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type`,
+`skills-commands-agents/disable-explore-plan-agents-env-leaves-an-agent-call-with-no-subagent-type-alone`
+(the negative half, so resolving the default subagent type does not widen the
+narrow switch) and `hooks/pretooluse-defer-decision-outranks-a-deny-rule`
+(pinning that a deny rule leaves an honoured deferral alone). The reference
+passes all three.
+
+#### A file-pattern permission rule anchors where the docs say it anchors
+
+- Fixed: a single leading slash in a `Read`/`Edit` permission rule now anchors
+  where the docs say it anchors instead of being read as a filesystem-absolute
+  path -- user settings, managed policy and a `--settings` file resolve it at
+  that file's own directory, project and local settings at the primary working
+  directory, and a CLI flag, session rule or `rules.tsv` row at the current
+  directory. `//` remains the filesystem-root anchor and `~/` the home-relative
+  one.
+- Fixed: an anchored file-pattern rule's answer is now final. The unanchored
+  glob over the serialized tool arguments no longer re-admits a path the anchor
+  ruled out, so `deny: ["Read(/secrets/**)"]` in user settings stops blocking a
+  project's own `secrets/` directory, and a `dir/**` rule stops matching every
+  path that merely spells the directory.
+- Fixed: a bare-filename rule follows gitignore semantics only at or under the
+  current directory, so `Read(.env)` covers `work/sub/.env` and leaves a `.env`
+  in a parent directory or another project alone.
+- Added: a bare `Read`, `Grep`, `Glob` or `NotebookRead` allow rule in a
+  settings file now carries the documented outside-the-working-directories
+  grant that the write-side tools already had, and the new
+  `permissions.blockReadsOutsideWorkingDirectories` key takes that grant back
+  in every permission mode.
+- Fixed: a network path -- a UNC path such as `\\server\share\file`, or a `/net`
+  automount path -- is never pre-approved by an allow rule, including a bare
+  `Read`.
+- Security: a bare `Read`/`Grep`/`Glob`/`NotebookRead` allow rule no longer
+  carries the outside-the-working-directories grant onto a protected path. The
+  bypass-immune path-safety floor is write-only at every level, so workspace
+  containment was the only gate between an auto-approved read and
+  `~/.ssh/id_rsa` or `~/.aws/credentials`; the grant now stops there and
+  containment refuses the call. Ordinary files outside the workspace are still
+  pre-approved, and a read inside the working directories is unaffected.
+- Fixed: a `/path` rule in a `--settings` file passed by a *relative* path now
+  anchors at that file's directory. `sourcePath(.flag)` returned the operator's
+  value verbatim, so the anchor came back relative and the matcher fell back to
+  reading the pattern as a filesystem path -- `deny: ["Read(/vault/**)"]` in
+  `cfg/policy.json` left `<cwd>/cfg/vault/` readable and denied an unrelated
+  `/vault/` instead.
+- Docs: `docs/guides/permissions-and-sandbox.md` records where a file pattern
+  anchors, that the always-refused list also bounds the read-side grant, and
+  that it bounds only the grant -- not an ordinary read inside the working
+  directories.
+
+#### `@path` mentions are gated by the kill switch and by `Read` deny rules
+
+- Fixed: `CLAUDE_CODE_DISABLE_FILE_MENTIONS` is now honoured. Set to `1`, an
+  `@path` mention in a prompt is no longer expanded: no mentioned file is
+  opened, and the model gets the mentioned paths with a note to read them using
+  its file tools instead. The variable had no reader at all before, so the kill
+  switch was silently ignored.
+- Security: `Read(path)` deny rules now apply to `@path` file mentions in a
+  prompt and to the selection a connected IDE pushes. The mention is the one
+  file read with no tool call behind it -- it is inlined before the first model
+  request -- so a deny rule enforced only in the tool layer leaked the denied
+  file's bytes in the very first request body, with no refusal anyone could
+  see. The rule is consulted on the resolved absolute path before the file is
+  opened, it fails closed on a path whose deny status cannot be settled, and a
+  dropped mention leaves the literal `@token` in the prompt rather than failing
+  the turn.
+- Fixed: a relative session cwd no longer turns `@path` expansion off.
+  `readMentionDenied` refused every non-absolute path whenever it held a store,
+  and the production call site always passes one, so `--cwd <relative>` dropped
+  every `@path` mention with no rule in the process.
+- Fixed: `resolveWorkingDirectory` now absolutizes a relative `--cwd` against
+  the process cwd, so the permission store's `resolveLexical`,
+  `at_file_refs.resolveInsideWorkspace` and `$CLAUDE_PROJECT_DIR` all get the
+  absolute path they already assumed.
+- `readMentionDenied`'s unsettleable arm gates on
+  `Store.anyFileRuleCouldMatch(cwd, .read)`, keeping fail-closed where a
+  Read-family deny/ask rule exists while leaving an empty rule set alone.
+- Added: `CLAUDE_CODE_DISABLE_FILE_MENTIONS` to the `zcode env` registry.
+
+#### The built-in subagent lockdowns, and `isolation: worktree` frontmatter
+
+- `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` now disables the built-in `Explore`
+  and `Plan` subagents: an Agent call for either type is refused before the
+  nested loop starts, so it comes back to the model as a tool error on the next
+  request instead of quietly spending a delegated turn. A custom subagent of
+  your own that shadows one of those names is your definition, not the built-in
+  one, and still runs.
+- `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` now disables every built-in
+  subagent type in a non-interactive run -- the wider sibling of
+  `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`, for an SDK host whose only
+  subagents are the ones it shipped. The two are separate switches: neither is a
+  synonym for the other, and an interactive session is untouched by this one.
+  Both are now listed by `zcode env`.
+- A custom subagent's `isolation: worktree` frontmatter is now read. The spawn
+  path falls back to it when the Agent call named no isolation of its own (the
+  call still outranks the file), so a subagent that declares the field works
+  inside its own worktree instead of inheriting the parent checkout and writing
+  into it.
+- Subagent worktree creation now goes through the same code as `--worktree` and
+  `EnterWorktree`, so a `WorktreeCreate` hook *replaces* the default
+  `git worktree add` for a subagent too, as documented, rather than being fired
+  afterwards as an observer whose output was thrown away. The hook's path is now
+  what the subagent runs in, its failures fail the spawn, and a subagent can be
+  isolated in a repository with no commit -- or in no repository at all --
+  which the hook exists to make possible.
+- `src/agent_runtime.zig`: new `effectiveAgentType(config)` resolves the
+  subagent type a spawn actually gets (trimmed `config.agent`, else
+  `agents.DEFAULT_TYPE_NAME`); the built-in lockdown gate moved out of the
+  `if (config.agent)` block and now reads it, so an Agent call with no
+  `subagent_type` is refused under `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`
+  before any child runtime exists. The deny rule and the `fork` intercept still
+  read the explicit name.
+- `src/core/agents.zig`: added `pub const DEFAULT_TYPE_NAME = "general-purpose"`
+  and used it for the builtin template's name and for the SubagentStart
+  payload's default `agent_type`, so the gate and the payload cannot disagree.
+- `src/cli/worktree_launch.zig`: `CreateRequest.detach` (default false) and a
+  pure `worktreeAddArgv` that picks `add --detach <path>`,
+  `add <path> <branch>` or `add -b <branch> <path>`; branch validation made
+  optional-aware. The subagent `isolation: worktree` arm passes
+  `.detach = true`, restoring the no-ref worktree the per-call teardown
+  (`git worktree remove --force`) actually cleans up.
+
+#### A `PreToolUse` hook's `permissionDecision: "defer"`
+
+- Hooks: a `PreToolUse` hook's `permissionDecision: "defer"` is now
+  implemented. `core/hook_io.zig` mapped only allow/deny/ask, so `defer` read as
+  `.none` -- "this hook decided nothing" -- and the call fell through to the
+  normal approval flow: without a rule it was refused for lack of approval and
+  the run took a second turn ending `end_turn`, and with a matching
+  `Bash(mkdir:*)` allow rule the rule authorised it and the command ran. The
+  decision now has its own value in `hook_io.PermissionDecision`,
+  `hooks.HookPermission` and `agent_tools.PreToolHookAction`.
+- Hooks: the `defer` arm in `agent_tools.executeToolCall` returns above every
+  gate below it that can authorise a call -- the mode veto, the segmented-Bash
+  evaluator, the rule engine, the acceptEdits and session-grant shortcuts -- so
+  the documented precedence `deny > defer > ask > allow` holds against an allow
+  rule and the command never runs. `preToolHookAction` keeps `deny` ahead of
+  `defer`.
+- Headless: a deferred call ends the turn with the new
+  `TerminalReason.tool_deferred`, which reports `subtype: "success"`,
+  `is_error: false`, exit 0 and `stop_reason: "tool_deferred"` -- the one
+  non-`completed` reason that is not a failure. No further model request is
+  made: the turn fires no Stop hook and takes no background follow-up turn.
+- Headless: the SDK `result` envelope gained `deferred_tool_use`, carrying the
+  pending call's `id`, `name` and `input` beside `stop_reason`, populated by all
+  three result builders (`sdk/headless.runTurn`, the `stream-json` session, and
+  `session_mgmt`'s two headless builders). A deferred call is kept out of
+  `permission_denials` -- it was not refused, and a host that resumed a call
+  from the denial array would resume one its own hook had just been told was
+  refused.
+- Hooks: `defer` is honoured only in the shape the docs scope it to -- a run
+  with no approver to ask, one `tool_use` block in the round (the new
+  `ToolExecContext.round_tool_calls`), and a model-minted `tool_use` id a host
+  can resume. Outside it the decision becomes `ask`, never "nothing": an
+  interactive session asks the human, an unattended run refuses, and a hook
+  that withheld approval can never turn into a silent approval by an allow
+  rule. The id check matters concretely -- zcode's bare-shell direct dispatch
+  sends a prompt beginning with `make` straight to `Bash` before the first
+  model request, and that synthesized call was being deferred in place of the
+  model's real one.
+- Hooks: a `defer` decision's `permissionDecisionReason` is no longer shown to
+  the model or the user -- for `allow` and `defer` it is "written to the debug
+  log only" -- and for `PreSkillShellCommand` a `defer` now blocks the command
+  the same way `deny` does (`core/command_shell_refs.zig`) instead of running
+  it.
+- `src/agent_tools.zig`: added `ToolExecContext.is_root_turn` (defaults
+  false = fail-closed) and made it the fourth condition in
+  `deferDecisionHonoured`, so only the root runtime's turn can honour a
+  `PreToolUse` `defer`; a child runtime's is downgraded to `.ask`.
+  `src/agent_runtime.zig`'s `buildToolExecContext` sets
+  `.is_root_turn = self.depth == 0` (the single production site that builds the
+  gate context; every child spawn uses `child.depth = self.depth + 1`).
+- `src/agent_tools.zig`: the `.deferred` arm is unchanged in behaviour; its
+  comment, `modeVetoesCall`'s exhaustive-list comment and the switch's
+  four-decision summary now record *why* the arm is exempt from the rule engine
+  and the mode veto, with the three reference observations that establish it.
+
+#### `Read` stops at the 2,000-line page it advertises
+
+- Read: a whole-file read now stops at the 2,000-line page its own tool
+  description advertises, instead of numbering the entire file up to the 256 KB
+  byte cap or the 25,000-token budget. The cut is announced in the result: a
+  PARTIAL-view footer names the file's real line count, the lines that were not
+  delivered, the offset to page from, and `allow_large`.
+- Read: `offset`/`limit` windows are unaffected by the new line page,
+  `allow_large: true` lifts it along with the byte and token budgets, and a
+  line-truncated read is no longer credited as a complete delivery -- so the
+  unchanged-file stub cannot stand in for lines the model never saw. The
+  read-before-edit refusal's file snapshot shares the same page.
+- Read: `ZCODE_FILE_READ_MAX_LINES` sets the whole-file line page (default
+  2000); junk and zero fall back to the default rather than disabling it.
+- `src/tools/file.zig` `readRangeInner`: a read that names no `limit` is held to
+  `line_cap` whether or not it names an `offset` -- the windowed branch computes
+  `page_end = start_line +| line_cap -| 1`, slices with
+  `if (limit == 0) line_cap else limit`, and emits a PARTIAL footer naming the
+  file's real line count, the window delivered, the lines *not* delivered, the
+  next page and `allow_large`. A window that names its own `limit` is
+  unchanged.
+- `src/tools/file.zig`: a byte-truncated no-limit window gets its own combined
+  footer naming both the line page and the bytes fetched; the token-budget
+  footer still governs alone when it is the cut that happened
+  (`bounded.token_truncated or !window_truncated` short-circuits), so there is
+  never a second footer naming a different offset.
+- `src/tools/file.zig`: every message that points at a next page names a
+  *bounded* one. Both whole-file PARTIAL footers and the new window footer print
+  `offset=N, limit=M (1-indexed start line, max lines)` instead of a bare
+  `offset=N`, and the over-256-KB whole-file refusal stops hardcoding
+  `limit=2000` and names the page actually in force. New `next_page_limit` at
+  the top of `readRangeInner` -- `line_cap` is `maxInt` for a call that passed
+  `allow_large`, so the advice names the page the *next* ordinary Read gets
+  (`readLineCap()`) rather than `limit=18446744073709551615`. `total_lines` is
+  hoisted out of the two branches that each computed it, so one count serves the
+  page, the offset-past-EOF notice and the footers.
+- `src/tools/tool_descriptions.zig` `FILE_READ`: "By default, reads up to 2000
+  lines from the beginning" (readable as only-from-the-beginning) becomes "Reads
+  up to 2000 lines per call -- from the beginning, or from `offset`", still one
+  line, and it now names `allow_large`, which the description never did.
+  `src/core/env_registry.zig`: `ZCODE_FILE_READ_MAX_LINES`'s description no
+  longer claims a windowed read is not bound by it -- it now names the window
+  that declares its own limit, and `allow_large`, as the exemptions.
+- bench/live: the runner now records zcode's own outbound prompt tokens per
+  request and the size of its own tool results, split by tool name, so a
+  real-model wall-time gap can be split between extra round trips and
+  per-request volume. Counts only, and for the zcode leg alone -- the
+  reference's request bodies are never weighed.
+
+#### The OS shell sandbox is opt-in, as the docs describe
+
+- Fixed: the OS shell sandbox is now opt-in, matching the documented default
+  ("The sandbox is off by default"). `"sandbox": {"enabled": true}` in a
+  settings.json turns it on, and so does naming zcode's own profile yourself
+  (`--sandbox <profile>`, or `sandbox = "..."` in a config file). Inheriting the
+  built-in `workspace-write` default leaves Bash children unwrapped.
+- Fixed: `ps aux` and `ps -ef` run again. `/bin/ps` is set-uid root on macOS and
+  Seatbelt refuses to exec a set-uid binary categorically, so the always-on
+  sandbox made a command the permission docs promise runs without a prompt fail
+  with `Operation not permitted` and exit 126 -- reported to the model as the
+  command's own failure.
+- Fixed: the `[shell_result]` contract reports
+  `"sandbox_status":"not_enabled"` for a command that ran with the sandbox off,
+  instead of claiming `"enforced"`.
+- Sandbox: the credential floor no longer depends on the wrapper. zcode's own
+  provider keys, everything under `ZCODE_`, the dynamic-loader overrides and the
+  named third-party tokens are withheld from every Bash child under a profile
+  that asks for isolation, sandboxed or not. `none` / `danger-full-access` and a
+  named `excludedCommands` entry keep inheriting, unchanged.
+- Sandbox: a host with no `sandbox-exec`/`bwrap` no longer refuses Bash when
+  nothing asked for isolation; the fail-closed refusal still fires for a session
+  that did ask.
+- Sandbox: the `dangerouslyDisableSandbox` notes no longer tell the model a
+  command "ran under the '<profile>' sandbox profile" when the sandbox was off.
+  The refusal itself is unchanged.
+- Security: `src/core/sandbox_settings.zig` routes a repo-supplied
+  `sandbox.enabled: false` through `scopeMayGrant`, so an untrusted
+  `.claude/settings.json` can no longer remove the OS sandbox an operator opted
+  into; `true` stays ungated as the restrictive direction. The parse-site
+  comment, the `Policy.enabled` doc, the `scopeMayGrant` doc and the module
+  header's grant/restrict list are updated to the new direction of the key.
+- Doctor: `/doctor` and `zcode doctor enterprise` report whether this session's
+  OS sandbox is actually running, rather than whether a backend exists for a
+  sandbox nothing is going to start. `/doctor`'s shell-sandbox row is a WARN
+  with an opt-in action when the sandbox is off, instead of a PASS row that
+  counted towards the pass summary.
+- `src/tools/tool_descriptions.zig`: the Bash background bullet no longer claims
+  `ps`/`kill -0` on a background pid are "refused by the shell sandbox"; it
+  gives the wrapper-shell/output-file reason that holds with the sandbox off and
+  names the sandbox as a case. `src/core/prompt_engine.zig`'s always-sent
+  liveness rule gives the same sandbox-independent reason instead of "which the
+  shell sandbox refuses", and `src/tools/tool_dispatch.zig`'s background start
+  envelope says the pid is the wrapper shell kept for stopping the command.
+- Docs: `THREAT_MODEL.md`, `docs/security/SANDBOXING.md`, the
+  permissions-and-sandbox guide (new "Turning the OS sandbox on" section, with
+  `enabled` listed on both the grant and restrict sides and the trust gate
+  spelled out), troubleshooting and the README now state the opt-in default,
+  what still holds either way, and the residual risk.
+
 ### Parity benchmark, round 20 (0.12.99)
 
 Round 20 of the parity loop, six lanes. The scripted suite is 664 ids --

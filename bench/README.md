@@ -115,10 +115,12 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 663 / 664 = 99.8%** (zcode 0.12.99, reference `claude` 2.1.333).
-The one open id is `permissions/ps-with-an-e-option-is-not-a-read-only-command`,
-whose permission half is fixed and which now fails on macOS only, because
-seatbelt refuses to exec the set-uid `/bin/ps`; see the 0.12.99 section of
+**Current score: 691 / 691 = 100%** (zcode 0.12.100, reference `claude` 2.1.333).
+Round 21 closed the last open id,
+`permissions/ps-with-an-e-option-is-not-a-read-only-command`, by taking the OS
+shell sandbox back to the opt-in default the docs describe, so a command the
+permission layer approved is no longer wrapped in a seatbelt profile that
+refuses to exec the set-uid `/bin/ps`; see the 0.12.100 section of
 `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores **61 / 61 = 100%**
 of its scored scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
@@ -707,6 +709,35 @@ instead of appearing once and last, the fixed continuation rules rode the
 per-round delta rather than the cached prefix, and the agent loop inherited
 `ModelRequest`'s 0.2 struct default rather than deciding a temperature, with
 the GLM family carrying no tuning profile at all. See the 0.12.99 section of
+`CHANGELOG.md`.
+
+A twentieth completeness pass then added 24 more scenarios, taking the suite to
+688 and the score to 679/688. Round 21 closed all 9 across six lanes and added
+three scenarios of its own — two negative/positive halves of the built-in
+subagent lockdown switches, and one pinning that a `PreToolUse` `defer`
+outranks a deny rule. The suite is now 691 and the score **691/691 = 100%**;
+the ratchet went from 684 to 691 ids and nothing was removed. The interactive
+tier holds at 66/66 (61/61 scored). Three of the nine findings were
+security-relevant. A file-pattern permission rule anchored nowhere: a single
+leading slash was read as a filesystem-absolute path, so every anchored branch
+missed and the match came instead from an unanchored glob over the serialized
+tool arguments, making a rule's effective anchor "anywhere that substring
+appears" — and a bare `Read` allow rule's outside-the-working-directories grant
+reached `~/.ssh/id_rsa`, because the bypass-immune path-safety floor is
+write-only. `@path` prompt expansion was the one file-reading path in the tree
+with no gate in front of it, so `CLAUDE_CODE_DISABLE_FILE_MENTIONS` had no
+reader at all and a `Read(path)` deny rule enforced in the tool layer never saw
+the one file read that makes no tool call — the denied bytes went out in the
+first request body. And the OS shell sandbox was on in every session while the
+docs say it is off until something asks for it, which is also what made
+`ps aux` fail with exit 126 against the set-uid `/bin/ps`. The other six:
+neither built-in-subagent lockdown variable had a reader, a custom subagent's
+`isolation: worktree` frontmatter was never read and subagent worktree creation
+fired the `WorktreeCreate` hook as an observer rather than as the creator the
+docs describe, a `PreToolUse` hook's `permissionDecision: "defer"` read as "this
+hook decided nothing" and fell through to the permission engine, and a
+whole-file `Read` numbered the entire file instead of stopping at the 2,000-line
+page its own tool description advertises. See the 0.12.100 section of
 `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
