@@ -4,6 +4,255 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 18 (0.12.97)
+
+Round 18 of the parity loop, six lanes. The scripted suite is 615 ids after a
+seventeenth completeness pass (reference 2.1.333 passing every one) and the
+round closes all 11 open failures, taking it to 615/615. The interactive tier
+(`bench/tui/`) goes from 65/66 to 66/66 -- all 61 scored scenarios. Every item
+below is a zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+#### Hook field scopes and hook delivery
+
+- Fixed: a `once: true` hook in a settings file no longer retires itself -- and
+  no longer rewrites your `settings.json` to do it. The field is documented as
+  honoured only in skill frontmatter and ignored in settings files and agent
+  frontmatter; zcode had the scope exactly inverted, so a standing `PreToolUse`
+  guard was deleted from disk after its first call while a skill's `once` did
+  nothing at all.
+- Fixed: a `once: true` hook declared in skill frontmatter now retires after its
+  first successful run, and stays registered when that run fails, blocks with
+  exit code 2 or times out.
+- Fixed: invoking a skill as `/name` (or `/skill name`) now registers its
+  `hooks:` frontmatter, in the interactive REPL and in `--print` runs alike.
+  Only the model-driven `Skill` tool used to register them, so a skill's own
+  hooks were silently absent for the invocation style the docs lead with.
+- Fixed: an `asyncRewake` hook's stderr now reaches the model. Background hook
+  stderr was discarded at spawn, so the canonical `echo reason >&2; exit 2` hook
+  woke Claude with no reason at all; stderr is now captured and preferred,
+  falling back to stdout when it is empty.
+- Fixed: a prompt hook answering `ok: false` with `continueOnBlock: true` on
+  `PreToolUse` now actually denies the tool call and hands Claude the reason as
+  that call's error. The flag was read as "do not block", so the tool ran and
+  the model was told it had succeeded -- a prompt judge configured the
+  documented way could not refuse anything.
+
+#### Settings precedence and per-model settings
+
+- fix(settings): `disableAllHooks` is resolved by settings precedence instead of
+  OR-ed across scopes, so a `"disableAllHooks": false` in a project's
+  `.claude/settings.json` overrides a `true` in user settings. A policy-scope
+  `true` and `--bare`/`--safe-mode` are unchanged and still cannot be overridden
+  from a settings file.
+- feat(settings): read the per-model `modelSettings` map -- the shape the
+  `/effort` and `/model` pickers write. A model's saved `effortLevel` now sets
+  the session's effort level, and its `maxEffortLevel` caps it, including over
+  `--effort`. Per-model caps merge lowest-wins across scopes, so a
+  lower-precedence scope's cap cannot be raised.
+- fix(settings): `/config` now shows the resolved `model_settings` map
+  (per-model level and cap) rather than nothing.
+- `src/core/config.zig`: add `Config.reasoning_effort_native: bool` (initialised
+  false) -- provenance for `reasoning_effort`, not a config key, documented as
+  set only by the zcode-native `applyKeyValue` door and deliberately not by the
+  `settings.json` bridge.
+- `src/core/config_parse.zig`: `applyKeyValue`'s `reasoning_effort` /
+  `effort_level` arm now sets `cfg.reasoning_effort_native = true`, covering
+  every `config.toml` scope, the managed policy file and its drop-ins, and
+  `/config set`.
+- `src/core/config_parse.zig`: `resolveModelSettings` bails on
+  `cfg.reasoning_effort_native` instead of
+  `std.mem.eql(u8, cfg.reasoning_effort, bridge.top_level_value orelse default_reasoning_effort)`;
+  the top-level-vs-per-model scope-rank check is unchanged.
+- `src/core/config_parse.zig`: remove the now-unused
+  `EffortBridge.top_level_value` field and the bridge assignment that fed it.
+- `src/core/config_parse.zig`: rewrite the `resolveModelSettings` precedence
+  docstring to state the rule as provenance and name both silent failures the
+  value comparison had; refresh the existing guard test's comment, which
+  described the old mechanism.
+- `src/core/config_parse.zig`: three new regression tests -- colliding workspace
+  TOML `reasoning_effort`, explicit TOML `reasoning_effort = "auto"`, and a
+  managed `reasoning_effort` agreeing with the top-level `effortLevel` while the
+  per-model entry differs.
+
+#### The assumed context window, and a turn-shaped compaction request
+
+- fix(compaction): `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is read. A session routed
+  through a gateway or a custom deployment whose served context window does not
+  match the window the model id implies now compacts at the window the variable
+  declares, instead of at the one zcode assumed for the name. The variable
+  applies to a model id zcode does not recognise that carries no `[1m]` suffix;
+  an unrecognised `[1m]` id still assumes 1M until
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` is also set, and an id that resolves to a
+  Claude model zcode knows keeps that model's window.
+- fix(compaction): the `/compact` and auto-compaction summarisation request is
+  now shaped like the conversation turn it is -- it carries the session's
+  advertised tool set with `tool_choice: none`, instead of going out with no
+  `tools` array and a line of prose asking the model not to call any. A gateway,
+  proxy or metering layer that classifies requests by shape read the old request
+  as a background side-call.
+- fix(compaction): a compaction no longer re-sends the conversation it replaced.
+  Keyword-extracted verbatim turns (`facts`, `decisions`, `open_tasks`) were
+  kept in the compacted session snapshot and rendered into the session-memory
+  block of every later request, so a prompt the user had explicitly compacted
+  away stayed on the wire for the rest of the session and the compaction freed
+  nothing. The summary is the carrier now; file paths and pinned facts still
+  survive.
+- refactor(agent): the ~90 lines that decide which tools a request advertises
+  live in one place (`collectAdvertisedToolSet`). They were duplicated between
+  the turn loop and `prompt inspect`, and the compaction request had neither
+  copy.
+
+#### A compaction summarises the conversation; it does not reset the session
+
+- `src/core/compaction.zig` -- added `carryStructuredStores(compacted, live)`:
+  returns the compaction result's snapshot with `open_tasks`,
+  `completed_tasks` and `activated_conditional_skills` taken from the live
+  snapshot instead. Documents why those three cannot come from a history-only
+  transform and that the result borrows from `live`, so it must be cloned or
+  serialised before `live` is freed. Amended the round-18 comment block so
+  `open_tasks` is no longer filed beside `facts`/`decisions` as a verbatim-turn
+  extract.
+- `src/agent_history.zig` -- `forceCompaction` now clones
+  `carryStructuredStores(result.snapshot, snapshot)` instead of
+  `result.snapshot`. The clone still happens before the free, which the carry
+  requires since the merged value borrows from the snapshot being replaced.
+  Fixes manual `/compact` and the `.compact` auto control action.
+- `src/core/prompt_engine.zig` -- `build` now clones the carried snapshot into
+  `built.snapshot`, which is what the round loop writes back over
+  `self.snapshot` on `compaction_applied`. Fixes the in-turn auto-compaction
+  path; no change needed in `agent_runtime`.
+- `src/session_cmds.zig` -- `cmdSessionCompact` appends the carried snapshot, so
+  `zcode session compact` no longer writes empty TodoWrite buckets over the
+  stored ones on disk.
+- `src/agent_history.zig` (tests) -- "a compaction summarises the conversation
+  without deleting the todo list": writes a real list through
+  `core/todos.write`, forces a manual compaction, asserts the conversation is
+  gone AND `todos.read` still reports "todos (2 open)" with both items in order,
+  plus the `[done]` archive entry.
+- `src/agent_history.zig` (tests) -- "a compaction keeps sticky
+  conditional-skill activation".
+- `src/core/prompt_engine.zig` (tests) -- "an auto-compacted build carries the
+  todo store rather than emptying it": asserts `built.compaction_applied` and
+  that `built.snapshot` keeps the list, the archive and the activated skill
+  while `facts`/`decisions` stay empty.
+- `src/session_cmds.zig` (tests) -- "session compact summarises the conversation
+  without erasing the stored todo list": stores a list, runs
+  `cmdSessionCompact`, reloads from the store and asserts the summary was
+  written and the list is still on disk item for item.
+- `src/core/compaction.zig` (tests) -- extended the lane's "a compacted snapshot
+  carries the summary, not the conversation" test with the carry, so the reason
+  `open_tasks` reads 0 there (the function cannot speak for it) is asserted
+  beside the buckets that are genuinely emptied.
+
+#### Edit-guard recovery, and which tool a session reaches for
+
+- fix(tools): a rejected `Edit` or `MultiEdit` now comes back with the file's
+  current contents and the file recorded as read, so re-sending the same edit is
+  accepted instead of costing a separate `Read` call first. The precondition is
+  unchanged -- the edit is still applied against the current bytes, and the
+  uniqueness and on-disk-change checks still run. `Write` still asks for a real
+  `Read`, because its payload would replace a whole file nobody had looked at.
+- fix(prompt): the tool-preference bullets now say to pull the same line out of
+  many files with one content-mode `Grep` rather than one `Read` per file,
+  closing an asymmetry where only the no-`Grep` sessions were told to prefer a
+  single search over opening each file in turn.
+- `Edit`, `MultiEdit` and `Read` now refuse a named pipe, socket or any other
+  non-regular file instead of blocking forever in `open(2)`. The
+  kernel-authoritative kind check was only two device kinds wide, so
+  `Edit('build/pipe')` on an unread FIFO hung the agent indefinitely once the
+  read-before-edit refusal started snapshotting the file; `/dev/null` is still
+  the explicit allow and a directory still gets its own Glob-first message.
+- The read-before-edit refusal only snapshots a regular file, and only one whose
+  path-safety verdict is safe or already user-approved. Anything else falls back
+  to the prose-only refusal the guard used to be.
+- `MultiEdit` now carries the same bypass-immune path-validation and path-safety
+  floors as `Edit`, above its read-before-edit refusal, so a direct caller below
+  `pathSafetyGate` can no longer have a sensitive file's contents handed back to
+  it. It splits into `multiEdit`/`multiEditApproved` the way `Edit` does, so a
+  path the user already approved is not refused twice.
+
+#### A trailing dot does not walk past a WebFetch deny rule
+
+- Fixed: a `WebFetch` `deny` rule such as `WebFetch(domain:example.com)` is no
+  longer walked past by writing the hostname fully qualified with a trailing dot
+  (`https://example.com./index.html`). The trailing `.` is now stripped from
+  both the rule and the URL's hostname before matching, as the permissions
+  documentation describes, so `example.com.` and `example.com` are treated as
+  the same name across the exact, sub-domain, `*.` wildcard and glob forms.
+
+#### Tool reachability and the worktree lifecycle
+
+- `--tools` now offers the tools it names. A builtin on the list that Claude
+  Code loads on demand -- `EnterWorktree`, `ExitWorktree`, `Monitor`,
+  `CronCreate` and the rest -- is advertised in the request instead of being
+  left behind `ToolSearch`, so a `-p` run can actually call it on its one turn.
+  The flag keeps removing everything it does not name, a `--disallowedTools`
+  entry still wins, an MCP server's `alwaysLoad` is untouched, and which arm of
+  the task-tracking tools you get is still `CLAUDE_CODE_ENABLE_TASKS`'s
+  decision.
+- `ExitWorktree` accepts the call shape it is documented with:
+  `{action: "keep"|"remove", discard_changes?: true}`, with no path -- it exits
+  the worktree the session is in. Asking for `path` made the tool refuse the
+  only call the model is documented to make. `path` still works for exiting some
+  other worktree.
+- `ExitWorktree` honours `discard_changes`. Removing a worktree that holds
+  uncommitted files or unmerged commits is refused unless you pass it, instead
+  of deleting the work silently.
+- A worktree your `WorktreeCreate` hook made is released through your
+  `WorktreeRemove` hook, with the path the create hook returned. Claude Code no
+  longer shells out to `git worktree remove` for a directory git never
+  registered, which it refused -- so the hook never ran, the branch or container
+  or lease it had taken was never released, and the worktree was still on disk
+  when the run ended.
+- `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` works. It sets how long the first turn of a
+  non-interactive run waits for MCP servers that are still connecting, in place
+  of the `MCP_TIMEOUT` default, and `0` skips the wait: a CI job's one slow
+  server no longer holds every run for half a minute. `MCP_TIMEOUT` still bounds
+  each connect attempt.
+- The first turn no longer waits twice for a slow MCP server. The `system:init`
+  status line and the skill-awareness listing used to connect a pending server
+  themselves, each paying a full handshake after the startup phase had already
+  given up on it. A server that is still connecting now reports `pending`, as
+  documented, and its prompts join the listing on a later turn.
+- `src/mcp/client.zig`: add `Client.firstTurnWaitSpent()` -- true only when the
+  run is non-interactive AND an explicit `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`
+  budget is already spent, the one documented `pending` moment; plus a unit test
+  pinning all four corners.
+- `src/agent_runtime.zig`: split the MCP half of the skills-awareness listing
+  into `AgentRuntime.renderMcpPromptListing(arena, owner, mcp)` and gate its
+  skip-unconnected-servers behaviour on `firstTurnWaitSpent()` instead of
+  skipping unconditionally, so a lazily configured (or prompts-only) server's
+  prompts reach the listing again in every interactive session.
+- `src/agent_runtime.zig`: new regression test spawning a prompts-only stdio MCP
+  server -- asserts its prompts reach the listing in an interactive session and
+  are withheld in a non-interactive run whose explicit first-turn wait is spent.
+- `src/tools/tool_dispatch.zig`: add `canonicalDirPath` (resolve + realpath) and
+  compute `abs_path` before the session-worktree compare; `is_session_worktree`
+  now compares resolved spellings, so `.`, a trailing slash, `../<name>` and a
+  symlinked prefix all identify the session's own worktree -- a hook-created one
+  goes through `WorktreeRemove` rather than git, and the binding is released
+  after removal.
+- `src/tools/tool_dispatch.zig`: replace `worktreeHasWork` with the tri-state
+  `worktreeWork` (`none`/`some`/`unknown`); a non-zero git exit stays the
+  documented "not a git checkout" answer, while a spawn/signal/capture failure
+  (including `error.StreamTooLong`) is `unknown` and the handler refuses removal
+  without `discard_changes`. Status capture raised from 64 KiB to 4 MiB behind a
+  test-only `worktree_status_capture_limit`.
+- `src/tools/tool_dispatch.zig`: the hook-origin/no-hook-configured git fallback
+  passes `discard_changes` as `force` instead of a hardcoded `true`.
+- `src/tools/tool_dispatch.zig`: three new regression tests -- a relative `path`
+  to the session's hook worktree still fires `WorktreeRemove`; four other
+  spellings of the session worktree all resolve to it while a sibling does not;
+  and git failing to answer is not an answer of clean (clean/dirty/refused/
+  capture-overflow, plus the handler's refusal).
+
+#### Benchmark, build and CI
+
+- `build.zig.zon`: version 0.12.96 -> 0.12.97.
+- `bench/baseline.json` ratcheted from 604 to 615 ids and
+  `bench/tui/baseline.json` from 65 to 66; nothing was removed from either.
+
 ### Parity benchmark, round 17 (0.12.96)
 
 Round 17 of the parity loop, seven lanes. The scripted suite is 591 ids after a

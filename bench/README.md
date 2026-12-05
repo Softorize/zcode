@@ -64,7 +64,7 @@ and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
 deterministic against the same scripted mock, with its own
 `reference_status.json` and `baseline.json` ratchet and its own
 **non-blocking** CI job. 66 scenarios; the reference passes all 66 and zcode
-passes 65, which is 60 of the 61 that are scored (five discriminate nothing
+passes all 66, which is all 61 that are scored (five discriminate nothing
 and declare `scored: false`). See `bench/tui/README.md` for the gaps and for
 why a screen model, a behavioural readiness barrier and a process-group kill
 are all load-bearing.
@@ -115,9 +115,9 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 591 / 591 = 100%** (zcode 0.12.96, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **60 / 61 = 98%** of its scored
-scenarios separately (65 of its 66 pass; five are `scored: false`).
+**Current score: 615 / 615 = 100%** (zcode 0.12.97, reference `claude` 2.1.333).
+The interactive tier (`bench/tui/`) scores **61 / 61 = 100%** of its scored
+scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -588,6 +588,41 @@ checkpoint in a repository with no commits yet, and `/compact` sent its summary
 alongside the conversation it summarised. One tier scenario remains open
 (`slash-compact-replaces-the-history-with-a-summary`, which needs zcode's
 summarisation request to be tool-shaped). See the 0.12.96 section of
+`CHANGELOG.md`.
+
+A seventeenth completeness pass then added 24 more scenarios, taking the suite
+to 615 and the score to 604/615. Round 18 closed all 11 across six lanes,
+taking the score to **615/615 = 100%**; the ratchet went from 604 to 615 ids
+and nothing was removed. The interactive tier closed its last open scenario
+and now reports 66/66 (61/61 scored). The 11 findings clustered in six places:
+`once: true` had its declaration scope exactly inverted -- ignored where it is
+documented to be honoured (skill frontmatter) and applied where it is
+documented to be ignored (a settings file), which also meant a standing
+`PreToolUse` guard was deleted from the user's `settings.json` after its first
+call -- while a skill invoked as `/name` never registered its `hooks:`
+frontmatter at all, an `asyncRewake` hook's stderr was discarded at spawn so
+the canonical `echo reason >&2; exit 2` woke the model with no reason, and a
+prompt hook's `continueOnBlock: true` was read as "do not block" so a
+`PreToolUse` judge could not refuse anything; `disableAllHooks` was OR-ed
+across settings scopes rather than resolved by precedence (so a project
+`false` could not override a user `true`) and the per-model `modelSettings`
+map the `/effort` and `/model` pickers write had no reader; the compaction
+lifecycle assumed the window the model id implies with no reader for
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, sent its summarisation request with no
+`tools` array and a line of prose where the API has `tool_choice: none`, and
+kept whole verbatim turns in the compacted snapshot so the conversation the
+user compacted away stayed on the wire -- and the first cut of that fix
+emptied the todo store with it, which a follow-up carry of the structured
+stores restores; a rejected `Edit`/`MultiEdit` came back as prose with the
+file unrecorded, so the retry cost an interposed `Read`, and once the refusal
+started snapshotting the file an unread FIFO hung `open(2)` forever; a
+`WebFetch(domain:...)` deny rule was walked past by a fully qualified hostname
+with a trailing dot; and `--tools` could only subtract, so a deferred builtin
+it named (`ExitWorktree` among them) was never advertised, `ExitWorktree`
+refused the only call shape it is documented with, a hook-created worktree was
+released by shelling out to git rather than through `WorktreeRemove`, and
+`CLAUDE_CODE_MCP_STARTUP_WAIT_MS` had no reader while two other call sites
+paid a full MCP handshake on the first turn anyway. See the 0.12.97 section of
 `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way

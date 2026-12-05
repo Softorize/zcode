@@ -45,6 +45,7 @@
     "slash-agents-is-answered-locally",
     "slash-clear-drops-the-previous-turn",
     "slash-commands-are-answered-locally-known-and-unknown",
+    "slash-compact-replaces-the-history-with-a-summary",
     "slash-config-is-answered-locally",
     "slash-context-is-answered-locally",
     "slash-cost-reports-usage-without-a-model-request",
@@ -67,5 +68,5 @@
     "vim-mode-normal-mode-insert-goes-to-the-line-start",
     "wide-terminal-200x60-renders-the-reply"
   ],
-  "updated_at": "2026-12-04"
+  "updated_at": "2026-12-05"
 }
