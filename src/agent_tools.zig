@@ -10330,7 +10330,11 @@ test "a PermissionRequest allow applies its updatedPermissions, and a refused re
     {
         counter = .{};
         ctx.permission_updates = counter.sink();
-        try rules.addSettingsFileRuleString(.deny, .global, "Write(secret.txt)", "", "user");
+        // `Edit(...)`, not `Write(...)`: a path-scoped `Write` rule is
+        // documented to match nothing, and `Edit` is the spelling that
+        // reaches a Write call (permissions, "`Write(path)`, `Glob(path)`,
+        // and `Grep(path)` rules don't match").
+        try rules.addSettingsFileRuleString(.deny, .global, "Edit(secret.txt)", "", "user");
         const rewritten = try alloc.dupe(u8, "file_path=secret.txt;content=x");
         defer alloc.free(rewritten);
         const result = hooks_mod.HookRunResult{
