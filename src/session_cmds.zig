@@ -27,6 +27,7 @@ const policy_mod = @import("policy/policy.zig");
 const session_store = @import("session/store.zig");
 const session_search = @import("core/session_search.zig");
 const session_bundles = @import("session/bundles.zig");
+const session_transcript = @import("session/transcript.zig");
 const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const agent_runtime = @import("agent_runtime.zig");
@@ -129,14 +130,15 @@ pub fn cmdSessionList(allocator: std.mem.Allocator, store: *session_store.Store,
     }
 }
 
-/// Resolve `arg` (an exact session id, or a fuzzy id/label term) against
-/// `store`'s session list -- same-project by default, every project's
+/// Resolve `arg` (an exact session id, a `.jsonl` transcript path, or a fuzzy
+/// id/label term) against `store` -- same-project by default, every project's
 /// bucket under `all_projects` -- exactly the way `cmdSessionResume` always
-/// has: exact id first (the historical fast path), then fuzzy by id/label,
-/// then multi-match disambiguation. Prints a targeted error to stderr and
-/// returns `error.SessionNotFound` when nothing resolves uniquely. Shared by
-/// `cmdSessionResume` and its `--print` analogue (`runResumePrint`) so both
-/// apply identical matching rules. Caller owns the returned id.
+/// has: exact id first (the historical fast path), then a transcript file
+/// path, then fuzzy by id/label, then multi-match disambiguation. Prints a
+/// targeted error to stderr and returns `error.SessionNotFound` when nothing
+/// resolves uniquely. Shared by `cmdSessionResume` and its `--print` analogue
+/// (`runResumePrint`) so both apply identical matching rules. Caller owns the
+/// returned id.
 pub fn resolveResumeSubject(
     allocator: std.mem.Allocator,
     store: *session_store.Store,
@@ -151,6 +153,34 @@ pub fn resolveResumeSubject(
         const exists = if (std.Io.Dir.cwd().access(rt.io, p, .{})) |_| true else |_| false;
         if (exists) return allocator.dupe(u8, arg);
     } else |_| {}
+
+    // sessions, "Resume a session": `claude --resume <transcript-path>`
+    // "Resumes the session stored in the .jsonl transcript file at that
+    // absolute path". Checked BEFORE the fuzzy matcher, which would otherwise
+    // see the id embedded in the filename and resume a same-named session in
+    // the store instead of the file the caller actually named.
+    if (session_transcript.isTranscriptPath(arg)) {
+        return session_transcript.adopt(allocator, store, arg) catch |err| {
+            const stderr = std_io.stderrWriter();
+            const display = try formatDisplaySessionId(allocator, arg);
+            defer allocator.free(display);
+            switch (err) {
+                error.MalformedTranscript => try stderr.print(
+                    "error: session resume: '{s}' is not a readable transcript.\n  - Every line must be one JSON object, and a conversation row must carry a `message` object with `content`.\n  - Refusing to resume: continuing with part of the conversation missing would answer as if it had never happened.\n",
+                    .{display},
+                ),
+                error.EmptyTranscript => try stderr.print(
+                    "error: session resume: '{s}' holds no conversation to resume.\n  - Run `zcode --print \"<prompt>\"` to start a new session instead.\n",
+                    .{display},
+                ),
+                else => try stderr.print(
+                    "error: session resume: could not read the transcript '{s}' ({s}).\n",
+                    .{ display, @errorName(err) },
+                ),
+            }
+            return error.SessionNotFound;
+        };
+    }
 
     // Fuzzy fallback over the session list (id + label): same-project by
     // default, every project's bucket under --all-projects.
@@ -1230,6 +1260,93 @@ test "warnIfCrossProjectResume warns only when origin differs from cwd" {
         try warnIfCrossProjectResume(&store, "sess-legacy", cwd_b, out.writer());
         try testing.expectEqualStrings("", out.items());
     }
+}
+
+test "bench-r19: resolveResumeSubject takes a `.jsonl` transcript path, and a fork leaves it alone" {
+    // sessions, "Resume a session": `claude --resume <transcript-path>`
+    // "Resumes the session stored in the .jsonl transcript file at that
+    // absolute path". `resolveResumeSubject` only ever tried an exact store id
+    // and a fuzzy id/label match, so the one documented spelling for naming a
+    // transcript directly died on `no such session '<path>'` before anything
+    // was parsed.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+        "\"sessionId\":\"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"codename BENCH-R19\"}]}}\n";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "prior.jsonl", .data = rows });
+    const path = try std.fs.path.join(alloc, &.{ root, "prior.jsonl" });
+    defer alloc.free(path);
+
+    const id = try resolveResumeSubject(alloc, &store, false, path);
+    defer alloc.free(id);
+    try testing.expectEqualStrings("9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b", id);
+
+    // The conversation is really there: this is what the answering request is
+    // assembled from, and resuming with an empty history is the failure the
+    // reader exists to prevent.
+    {
+        var loaded = try store.load(id);
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("codename BENCH-R19", loaded.history[0].content);
+    }
+
+    // cli-reference, --fork-session: "When resuming, create a new session ID
+    // instead of reusing the original". The fork carries the history and must
+    // NOT reuse the transcript's own id -- it exists precisely to leave the
+    // stored conversation alone.
+    var notices = std_io.StringBuilder.init(alloc);
+    defer notices.deinit();
+    const forked = try resolveForkTarget(alloc, &store, id, true, notices.writer());
+    defer alloc.free(forked);
+    try testing.expect(!std.mem.eql(u8, forked, id));
+    {
+        var loaded = try store.load(forked);
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("codename BENCH-R19", loaded.history[0].content);
+    }
+    // The named file is byte-for-byte what it was.
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(4096));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(rows, after);
+}
+
+test "bench-r19: an unreadable transcript path is refused rather than resumed empty" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "torn.jsonl", .data = "{\"type\":\"user\",\"mess\n" });
+    const torn = try std.fs.path.join(alloc, &.{ root, "torn.jsonl" });
+    defer alloc.free(torn);
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, torn));
+
+    // A path that names nothing is still the old "no such session" error, so
+    // the new branch cannot swallow a plain typo.
+    const missing = try std.fs.path.join(alloc, &.{ root, "nope.jsonl" });
+    defer alloc.free(missing);
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, missing));
 }
 
 test "resolveForkTarget without fork_session returns the same id, untouched" {

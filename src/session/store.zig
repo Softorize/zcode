@@ -126,6 +126,19 @@ pub const Store = struct {
     /// sessions in OTHER processes come from the registry instead; see
     /// `liveSessionGuard`.
     retention_protected_ids: []const []const u8 = &.{},
+    /// sessions-storage-resume-path: session ids whose `.jsonl` lives OUTSIDE
+    /// this store's directories, mapped to the absolute path it lives at.
+    ///
+    /// `--resume <transcript-path>` "Resumes the session stored in the .jsonl
+    /// transcript file at that absolute path" (sessions, "Resume a session"),
+    /// so that file IS the session: `sessionPath` hands back the registered
+    /// path verbatim for such an id, which is what makes `load` read it and
+    /// the answering turn append to it rather than to a divergent copy in the
+    /// project bucket. Populated only by `adoptExternalTranscript` (see
+    /// `session/transcript.zig`); empty for every other store, so no
+    /// pre-existing path resolution changes. Keys and values are owned and
+    /// freed in `deinit`.
+    external_paths: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, sessions_dir: []const u8, encryption_enabled: bool) !Store {
         try paths.ensureDir(sessions_dir);
@@ -171,6 +184,32 @@ pub const Store = struct {
         self.allocator.free(self.sessions_dir);
         self.allocator.free(self.zcode_home);
         if (self.pinned_next_session_id) |p| self.allocator.free(p);
+        var it = self.external_paths.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.external_paths.deinit(self.allocator);
+    }
+
+    /// Record that `session_id`'s transcript lives at `abs_path`, outside this
+    /// store's own directories -- `--resume <transcript-path>`. See
+    /// `external_paths`. Re-registering an id replaces the path: a run resumes
+    /// one transcript.
+    pub fn adoptExternalTranscript(self: *Store, session_id: []const u8, abs_path: []const u8) !void {
+        try validateSessionId(session_id);
+        const path_copy = try self.allocator.dupe(u8, abs_path);
+        errdefer self.allocator.free(path_copy);
+        const gop = try self.external_paths.getOrPut(self.allocator, session_id);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = self.allocator.dupe(u8, session_id) catch |err| {
+                _ = self.external_paths.remove(session_id);
+                return err;
+            };
+        }
+        gop.value_ptr.* = path_copy;
     }
 
     /// Mint a session id. sessions-storage-03: Claude Code session ids are
@@ -564,14 +603,20 @@ pub const Store = struct {
                     else => continue,
                 };
                 const role_str = getString(message_obj, "role") orelse kind;
-                const content = getString(message_obj, "content") orelse continue;
+                // `message` is the API message verbatim, so `content` is
+                // either the plain string `appendTurn` writes or the API's
+                // content-BLOCK array -- which is the shape a transcript
+                // written by another CLI, or handed to `--resume` as a file
+                // path, carries. Both flatten to the single string a
+                // `HistoryTurn` holds.
+                const content_value = message_obj.get("content") orelse continue;
+                const owned_content = (try flattenMessageContent(self.allocator, content_value)) orelse continue;
+                errdefer self.allocator.free(owned_content);
                 const ts_iso = getString(obj, "timestamp");
                 const ts = if (ts_iso) |s| (parseIso8601ToEpoch(s) orelse clock.nowSeconds()) else clock.nowSeconds();
                 const turn_uuid = getString(obj, "uuid") orelse "";
 
                 try history.ensureUnusedCapacity(1);
-                const owned_content = try self.allocator.dupe(u8, content);
-                errdefer self.allocator.free(owned_content);
                 const owned_uuid = try self.allocator.dupe(u8, turn_uuid);
                 history.appendAssumeCapacity(.{
                     .role = parseRole(role_str),
@@ -1934,7 +1979,10 @@ pub const Store = struct {
         try file.writeStreamingAll(rt.io, line);
     }
 
-    fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
+    /// Public so `session/transcript.zig` validates an externally-named
+    /// transcript through the same decoder `load` reads one with, rather than
+    /// growing a second idea of what a record line is.
+    pub fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
             // Backward compatibility: keep non-JSON lines as-is.
             return self.allocator.dupe(u8, line);
@@ -2134,6 +2182,12 @@ pub const Store = struct {
     /// keeps writing exactly where it always did.
     pub fn sessionPath(self: *Store, session_id: []const u8) ![]u8 {
         try validateSessionId(session_id);
+
+        // An id adopted from a transcript PATH resolves to that path and
+        // nowhere else -- the file the caller named is the session (see
+        // `external_paths`), so neither the project bucket nor the
+        // cross-project scan below may win over it.
+        if (self.external_paths.get(session_id)) |p| return self.allocator.dupe(u8, p);
 
         const filename = try std.fmt.allocPrint(self.allocator, "{s}.jsonl", .{session_id});
         defer self.allocator.free(filename);
@@ -2508,6 +2562,78 @@ pub fn validateSessionId(session_id: []const u8) !void {
 /// opening/reading them.
 fn fileExists(path: []const u8) bool {
     return if (std.Io.Dir.cwd().access(rt.io, path, .{})) |_| true else |_| false;
+}
+
+/// Flatten a transcript row's `message.content` into the single string a
+/// `types.HistoryTurn` carries. Caller owns a non-null result.
+///
+/// A transcript row holds the API message verbatim, so `content` is either a
+/// plain string -- what `appendTurn` writes -- or the API's content-block
+/// array. The array shape is what a `--resume <transcript-path>` file carries,
+/// and dropping it was what made such a session load with no history at all.
+///
+/// What each block becomes follows what a resumed session is documented to
+/// restore -- "Conversation history: the messages, tool calls, and results":
+///
+///   * `text` -> its text.
+///   * `tool_use` -> `[tool_use: <name>] <input json>`, the call itself.
+///   * `tool_result` -> its own content, flattened the same way (a result's
+///     content is a string or a nested block array).
+///   * `thinking` / `redacted_thinking` -> dropped. Extended-thinking text is
+///     not replayable as conversation (`HistoryTurn.thinking` is explicitly a
+///     render-only artifact that reload reconstructs as null), and a
+///     signature-bearing block cannot be reconstructed from flattened text.
+///   * anything else (an image, a document) -> dropped: there is no faithful
+///     text for it, and inventing one would put words in the model's mouth.
+///
+/// Returns null when `content` is neither a string nor an array, which is the
+/// row shape `load` skips and `transcript.inspect` refuses outright.
+pub fn flattenMessageContent(allocator: std.mem.Allocator, content: std.json.Value) !?[]u8 {
+    switch (content) {
+        .string => |s| return try allocator.dupe(u8, s),
+        .array => |blocks| {
+            var out = std_io.StringBuilder.init(allocator);
+            defer out.deinit();
+            for (blocks.items) |block| {
+                if (block != .object) continue;
+                const obj = block.object;
+                const kind = getString(obj, "type") orelse continue;
+                if (std.mem.eql(u8, kind, "text")) {
+                    const text = getString(obj, "text") orelse continue;
+                    try appendBlockText(&out, text);
+                } else if (std.mem.eql(u8, kind, "tool_use")) {
+                    const name = getString(obj, "name") orelse "";
+                    const input = obj.get("input") orelse std.json.Value{ .null = {} };
+                    var rendered = std_io.StringBuilder.init(allocator);
+                    defer rendered.deinit();
+                    try rendered.writer().print("[tool_use: {s}] {f}", .{ name, std.json.fmt(input, .{}) });
+                    try appendBlockText(&out, rendered.items());
+                } else if (std.mem.eql(u8, kind, "tool_result")) {
+                    const inner = obj.get("content") orelse continue;
+                    const nested = (try flattenMessageContent(allocator, inner)) orelse continue;
+                    defer allocator.free(nested);
+                    try appendBlockText(&out, nested);
+                }
+            }
+            // An array that yields nothing replayable -- all thinking, an
+            // image on its own -- is NOT a turn. Reporting it as an empty one
+            // would put a content-free message in the next request, which a
+            // provider rejects outright; `load` skips it exactly as it skips
+            // any other unusable row.
+            if (out.items().len == 0) return null;
+            return try allocator.dupe(u8, out.items());
+        },
+        else => return null,
+    }
+}
+
+/// Join one flattened block onto the turn's text with a blank line between
+/// blocks, the way the assistant's own streamed output separates them. Empty
+/// blocks add nothing (and so never leave a trailing separator).
+fn appendBlockText(out: *std_io.StringBuilder, text: []const u8) !void {
+    if (text.len == 0) return;
+    if (out.items().len > 0) try out.writer().writeAll("\n\n");
+    try out.writer().writeAll(text);
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {

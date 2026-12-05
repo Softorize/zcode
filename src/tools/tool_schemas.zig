@@ -484,14 +484,21 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "EnterWorktree",
-        .description = "Create a git worktree for isolated work on a branch. `name` (reference-shaped) identifies the worktree; when `path`/`branch` are omitted they default to a sibling `../<name>` directory on a branch named `<name>`.",
+        .description = "Create a git worktree for isolated work on a branch and move this session into it. Every field is optional: `name` identifies the worktree and defaults to a generated one, `path` defaults to `<repo_root>/.zcode-worktrees/<name>`, and `branch` defaults to `<name>`.",
         // tools-missed-71: the reference's deferred one-liner is
-        // "EnterWorktree (name)" -- add `name` as a first-class field that
+        // "EnterWorktree (name)" -- `name` is a first-class field that
         // derives `path`/`branch` when they are not given explicitly, while
-        // keeping the explicit `path`/`branch` fields for callers that want
+        // the explicit `path`/`branch` fields stay for callers that want
         // full control.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worktree identifier. Derives path=../<name> and branch=<name> when those are omitted.\"},\"path\":{\"type\":\"string\",\"description\":\"Directory path for the new worktree. Defaults to ../<name> when omitted.\"},\"branch\":{\"type\":\"string\",\"description\":\"Branch name (created if not exists). Defaults to <name> when omitted.\"}},\"required\":[\"name\"]}",
-        .usage_hint = "Use to create an isolated copy of the repo for parallel work. Pass `name` for the conventional sibling layout, or `path`/`branch` for full control.",
+        //
+        // bench-r19: nothing is required. The documented call is `{}` -- the
+        // worktree name is optional on this route exactly as it is on
+        // `--worktree [name]` -- and marking `name` required advertised a
+        // field the model is documented not to have to send, which the
+        // handler then refused the call for omitting. Same correction, and
+        // same reason, as `ExitWorktree`'s `path` below.
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worktree identifier. Derives path=<repo_root>/.zcode-worktrees/<name> and branch=<name> when those are omitted; generated when omitted itself.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional: directory for the new worktree, instead of the default layout.\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional: branch name (created if not exists). Defaults to <name>.\"}},\"required\":[]}",
+        .usage_hint = "Use to create an isolated copy of the repo for parallel work. Call it with no arguments for a generated name, or pass `name`/`path`/`branch` for control.",
     },
     .{
         .name = "ExitWorktree",
@@ -2682,7 +2689,12 @@ test "tools-24: TeamCreate/TaskCreate/TaskGet/TaskUpdate use reference field nam
 }
 
 test "tools-missed-71: EnterWorktree takes name; ExitWorktree takes action keep|remove" {
-    try testing.expect(std.mem.indexOf(u8, findSchema("EnterWorktree").?.json_schema, "\"name\"") != null);
+    const enter_schema = findSchema("EnterWorktree").?.json_schema;
+    try testing.expect(std.mem.indexOf(u8, enter_schema, "\"name\"") != null);
+    // bench-r19: ...and requires none of it. The documented call is `{}`, so
+    // advertising `name` as required made the handler refuse the shape the
+    // model is documented to send.
+    try testing.expect(std.mem.indexOf(u8, enter_schema, "\"required\":[]") != null);
     const exit_schema = findSchema("ExitWorktree").?.json_schema;
     try testing.expect(std.mem.indexOf(u8, exit_schema, "\"keep\"") != null);
     try testing.expect(std.mem.indexOf(u8, exit_schema, "\"remove\"") != null);

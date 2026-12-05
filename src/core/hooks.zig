@@ -30,6 +30,8 @@ const hook_events = @import("hook_events.zig");
 const plugin_hooks = @import("plugin_hooks.zig");
 const plugins = @import("plugins.zig");
 const repo_root = @import("repo_root.zig");
+const project_dir_mod = @import("project_dir.zig");
+const session_worktree = @import("session_worktree.zig");
 /// cli-flags-14: scoped so `-d, --debug hooks` (or `api,hooks`) can select
 /// hook-execution traces specifically -- see providers/common.zig's `log_api`
 /// for the matching `.api` half of the reference's own example filter.
@@ -474,7 +476,10 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
     // reporting a directory the session has moved into, and that is what the
     // payload's `cwd` says -- the reference's CwdChanged example carries the
     // moved-into directory in both `cwd` and `new_cwd`.
-    const payload_cwd = if (ctx.new_cwd.len > 0) ctx.new_cwd else ctx.cwd;
+    // bench-r19: ...and when the session has MOVED into a worktree, the
+    // directory to report is the worktree root rather than the discovery
+    // root -- "cwd follows Claude". See `sessionCwd`.
+    const payload_cwd = if (ctx.new_cwd.len > 0) ctx.new_cwd else sessionCwd(ctx);
     // hooks-permissions-04: PostToolBatch has neither a single tool_name/
     // tool_input pair (it is NOT `isToolEvent`, matched like Setup/
     // StopFailure on an empty discriminator) nor a lifecycle-style single
@@ -2633,7 +2638,7 @@ fn processDef(
     // async_hook_registry.checkResponses. A spawn failure degrades to
     // "skip this hook" rather than crashing the turn.
     if (def.is_async or def.async_rewake) {
-        spawnAsyncCommand(allocator, def, ctx.cwd, zcode_home, payload, engine_event, plugin_origin) catch {};
+        spawnAsyncCommand(allocator, def, sessionCwd(ctx), ctx.cwd, zcode_home, payload, engine_event, plugin_origin) catch {};
         return null;
     }
 
@@ -2674,7 +2679,7 @@ fn processDef(
         }
         break :blk def.body;
     };
-    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms, plugin_origin) catch
+    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, sessionCwd(ctx), ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms, plugin_origin) catch
         return failureResult(allocator, ctx, def, last_output, failed, "could not start");
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
@@ -3222,7 +3227,12 @@ fn writeInlineScriptTempFile(allocator: std.mem.Allocator, home: []const u8, scr
 /// expiry `std.process.run` reaps the child internally (CLAUDE.md: do NOT
 /// `wait()` after a kill) and returns `error.Timeout`, which we surface as a
 /// `timed_out` result (a non-blocking outcome, not a block).
-fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64, plugin_origin: ?PluginOrigin) !CommandResult {
+/// `cwd` is where the hook COMMAND runs -- the session's current directory,
+/// which follows it into a worktree. `project_cwd` is the directory
+/// `$CLAUDE_PROJECT_DIR` is resolved from, which does not: see `sessionCwd`
+/// and `resolveProjectDir`. The two are the same string for every session that
+/// never entered a worktree.
+fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, project_cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64, plugin_origin: ?PluginOrigin) !CommandResult {
     const nonce = clock.nowNanos();
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.hook-input-{x}.json", .{ home, nonce });
     defer allocator.free(tmp_path);
@@ -3264,7 +3274,9 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     try env_mod.putSubprocessMarker(&env_map);
 
     // CLAUDE_* alias set (PRD #534, hooks-09). Additive alongside ZCODE_*.
-    const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
+    // Resolved from `project_cwd`, NOT from the `cwd` the command runs in:
+    // see this function's doc comment.
+    const project_dir = resolveProjectDir(allocator, project_cwd) catch try allocator.dupe(u8, project_cwd);
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
 
@@ -3350,7 +3362,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
 /// The registry owns the temp file and unlinks it when the entry is drained:
 /// the child may still be reading it long after this function returns, so it
 /// cannot be deleted here.
-fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, plugin_origin: ?PluginOrigin) !void {
+fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd: []const u8, project_cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, plugin_origin: ?PluginOrigin) !void {
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
@@ -3358,7 +3370,9 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     // whether the hook happens to run on the fire-and-forget path.
     try env_mod.putSubprocessMarker(&env_map);
 
-    const project_dir = resolveProjectDir(allocator, cwd) catch try allocator.dupe(u8, cwd);
+    // Same split as the synchronous path: the command runs in `cwd`, the
+    // project directory is resolved from `project_cwd`.
+    const project_dir = resolveProjectDir(allocator, project_cwd) catch try allocator.dupe(u8, project_cwd);
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
 
@@ -3470,9 +3484,44 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
 /// `core/repo_root.zig`, which is both where the measurement lives and the
 /// reason CLAUDE_PROJECT_DIR cannot name a different root than the one
 /// `trust`/`plugins`/`skills` resolved `.claude/` against.
+///
+/// bench-r19: resolved from the directory the session STARTED in whenever one
+/// was pinned (`core/project_dir.zig`), not from the directory it happens to
+/// be working in now. "${CLAUDE_PROJECT_DIR} stays put: it still points at the
+/// project root where the session started, so a hook command such as
+/// ${CLAUDE_PROJECT_DIR}/.claude/hooks/check-style.sh still runs the script in
+/// the main checkout" (worktrees, "Hook paths don't follow the worktree"). A
+/// worktree has its own `git rev-parse --show-toplevel`, so without the pin
+/// this variable followed the session into it and every hook referencing a
+/// script by that path stopped finding one. The fallback is the unchanged
+/// derive-from-`cwd` behaviour, for every caller that pinned nothing.
 fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    if (try repo_root.find(allocator, cwd)) |root| return root;
-    return allocator.dupe(u8, cwd);
+    const base = project_dir_mod.startDir() orelse cwd;
+    if (try repo_root.find(allocator, base)) |root| return root;
+    return allocator.dupe(u8, base);
+}
+
+/// The directory a hook's payload reports as `cwd`, and the directory its
+/// command runs in.
+///
+/// "cwd follows Claude: the cwd field in the hook's input JSON is the worktree
+/// root" (worktrees, "Hook paths don't follow the worktree"). A session that
+/// `EnterWorktree` moved IS working in the worktree, so that is the directory
+/// every hook sees -- the other half of the pair `resolveProjectDir` above
+/// pins. `ctx.cwd` is untouched by this: it stays the hook-settings-DISCOVERY
+/// root (see `HookContext.new_cwd`), so moving the session cannot take the
+/// project's own `.claude/settings.json` off the lookup path and silently
+/// empty the hook set.
+///
+/// The two worktree-lifecycle events are excluded. `WorktreeCreate` runs
+/// before the session has a worktree at all (it is what decides where the
+/// worktree goes), and `WorktreeRemove` must not be made to run inside the
+/// directory it has been asked to delete.
+fn sessionCwd(ctx: HookContext) []const u8 {
+    switch (ctx.event) {
+        .worktree_create, .worktree_remove => return ctx.cwd,
+        else => return session_worktree.path() orelse ctx.cwd,
+    }
 }
 
 fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !HookRunResult {
@@ -3483,14 +3532,19 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     // File hooks (`.claude/hooks/*.sh`) are hook commands as far as the
     // documented table is concerned, so they carry the marker as well.
     try env_mod.putSubprocessMarker(&env_map);
-    try env_map.put("ZCODE_CWD", ctx.cwd);
+    // The session's current directory, which follows it into a worktree --
+    // the same value the payload's `cwd` reports and the child runs in.
+    const run_cwd = sessionCwd(ctx);
+    try env_map.put("ZCODE_CWD", run_cwd);
     try env_map.put("ZCODE_TOOL_NAME", ctx.tool_name);
     try env_map.put("ZCODE_TOOL_ARGS", ctx.tool_args);
     try env_map.put("ZCODE_TOOL_OUTPUT", ctx.tool_output);
     try env_map.put("ZCODE_TOOL_SUCCESS", if (ctx.tool_success) "1" else "0");
 
     // CLAUDE_* alias set (PRD #534, hooks-09). Additive alongside ZCODE_*.
-    // CLAUDE_PROJECT_DIR is the stable repo root; fall back to cwd.
+    // CLAUDE_PROJECT_DIR is the stable repo root; fall back to cwd. Resolved
+    // from `ctx.cwd`, not `run_cwd`: it does not follow the session into a
+    // worktree (see `resolveProjectDir`).
     const project_dir = resolveProjectDir(allocator, ctx.cwd) catch try allocator.dupe(u8, ctx.cwd);
     defer allocator.free(project_dir);
     try env_map.put("CLAUDE_PROJECT_DIR", project_dir);
@@ -3517,7 +3571,7 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
     // nothing" result so a hung `.sh` hook cannot stall the agent.
     const result = std.process.run(allocator, rt.io, .{
         .argv = &argv,
-        .cwd = .{ .path = ctx.cwd },
+        .cwd = .{ .path = run_cwd },
         .environ_map = &env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
@@ -6050,6 +6104,109 @@ test "CwdChanged still finds the project's own hook after the shell moves into a
     var moved = try runEvent(alloc, .{ .event = .cwd_changed, .cwd = sub, .old_cwd = cwd });
     defer moved.deinit(alloc);
     try testing.expect(!moved.ran);
+}
+
+test "bench-r19: a hook's cwd follows the session into a worktree while CLAUDE_PROJECT_DIR stays put" {
+    // worktrees, "Hook paths don't follow the worktree": "cwd follows Claude:
+    // the cwd field in the hook's input JSON is the worktree root", while
+    // "${CLAUDE_PROJECT_DIR} stays put: it still points at the project root
+    // where the session started". Both halves in one dispatch, because the
+    // trap is that the second is DERIVED from the first -- a worktree has its
+    // own `git rev-parse --show-toplevel`, so moving the reported cwd without
+    // pinning the project directory moves both and breaks every hook that
+    // references `${CLAUDE_PROJECT_DIR}/.claude/hooks/<script>`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    // The worktree lands OUTSIDE the project, so the two paths cannot be
+    // confused by a prefix match.
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.createDirPath(rt.io, "elsewhere-wt");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+    const wt = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "elsewhere-wt");
+    defer alloc.free(wt);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "wt_cwd.json" });
+    defer alloc.free(sentinel);
+    const proj_sentinel = try std.fs.path.join(alloc, &.{ root, "wt_projectdir.txt" });
+    defer alloc.free(proj_sentinel);
+    // `cat` comes LAST: `runCommandWithStdin` appends the payload redirect to
+    // the whole command string, so it binds to the final simple command.
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"PreToolUse":[{{"matcher":"*","hooks":[{{"type":"command","command":"printf '%s' \"$CLAUDE_PROJECT_DIR\" > '{s}'; cat > '{s}'"}}]}}]}}}}
+    , .{ proj_sentinel, sentinel });
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    defer session_worktree.reset();
+    defer project_dir_mod.reset();
+    session_worktree.reset();
+    project_dir_mod.reset();
+    // What an unmoved session would report, computed while nothing is pinned
+    // and nothing has moved: the repo root containing `cwd`, or `cwd` itself
+    // outside a repository. Pinning must reproduce exactly this whatever the
+    // session does afterwards.
+    const expected_project = try resolveProjectDir(alloc, cwd);
+    defer alloc.free(expected_project);
+
+    project_dir_mod.pinStartDir(cwd);
+    session_worktree.install(wt, .hook);
+
+    var result = try runEvent(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(wt, parsed.value.object.get("cwd").?.string);
+
+    const project = try std.Io.Dir.cwd().readFileAlloc(rt.io, proj_sentinel, alloc, .limited(8192));
+    defer alloc.free(project);
+    try testing.expectEqualStrings(expected_project, project);
+    // The half the trap is about: a worktree has its own
+    // `git rev-parse --show-toplevel`, so a derived project directory would
+    // have followed the session out there.
+    try testing.expect(std.mem.indexOf(u8, project, "elsewhere-wt") == null);
+
+    // And the pair collapses back together the moment the session leaves the
+    // worktree -- `ExitWorktree` "returns to the original working directory".
+    session_worktree.clear();
+    std.Io.Dir.cwd().deleteFile(rt.io, sentinel) catch {};
+    var back = try runEvent(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Write" });
+    defer back.deinit(alloc);
+    const data2 = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(data2);
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, data2, .{});
+    defer parsed2.deinit();
+    try testing.expectEqualStrings(cwd, parsed2.value.object.get("cwd").?.string);
+}
+
+test "bench-r19: WorktreeCreate and WorktreeRemove do not run inside the session's worktree" {
+    // `WorktreeCreate` decides where the worktree goes, so it cannot already
+    // be standing in one; `WorktreeRemove` is being asked to delete the
+    // directory, so it must not be standing in that either. Every other event
+    // follows the session. See `sessionCwd`.
+    defer session_worktree.reset();
+    session_worktree.reset();
+    session_worktree.install("/tmp/zcode-wt-sessioncwd", .hook);
+
+    try testing.expectEqualStrings("/repo", sessionCwd(.{ .event = .worktree_create, .cwd = "/repo" }));
+    try testing.expectEqualStrings("/repo", sessionCwd(.{ .event = .worktree_remove, .cwd = "/repo" }));
+    try testing.expectEqualStrings(
+        "/tmp/zcode-wt-sessioncwd",
+        sessionCwd(.{ .event = .pre_tool_use, .cwd = "/repo" }),
+    );
+
+    session_worktree.clear();
+    try testing.expectEqualStrings("/repo", sessionCwd(.{ .event = .pre_tool_use, .cwd = "/repo" }));
 }
 
 test "UserPromptExpansion carries expansion_type/command_name/command_args and matches on the command name" {
