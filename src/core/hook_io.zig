@@ -7,7 +7,16 @@ const std = @import("std");
 const sb = @import("std_io.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 
-pub const PermissionDecision = enum { allow, deny, ask, none };
+/// The four documented `hookSpecificOutput.permissionDecision` values, plus
+/// `.none` for a hook that decided nothing.
+///
+/// `.deferred` is the wire value `"defer"` -- spelled out here because `defer`
+/// is a Zig keyword, and spelled as its own value rather than folded onto
+/// `.ask` or `.none` because folding it is a fail-open: an unrecognised
+/// decision reads as "this hook said nothing", and the call then falls through
+/// to the ordinary approval flow where an allow rule can authorise it. See
+/// `hooks.HookPermission`.
+pub const PermissionDecision = enum { allow, deny, ask, deferred, none };
 
 /// Extracted, normalized view of a hook's stdout JSON. String fields borrow from
 /// the owned `Parsed` value (or, for the re-serialized raw fields, from the
@@ -723,6 +732,11 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
             if (std.ascii.eqlIgnoreCase(pd, "allow")) out.permission_decision = .allow;
             if (std.ascii.eqlIgnoreCase(pd, "deny")) out.permission_decision = .deny;
             if (std.ascii.eqlIgnoreCase(pd, "ask")) out.permission_decision = .ask;
+            // The fourth documented value. Read here so an unrecognised
+            // `defer` can no longer arrive as `.none`, which is the one
+            // reading that lets the call reach the permission engine and be
+            // approved by a rule.
+            if (std.ascii.eqlIgnoreCase(pd, "defer")) out.permission_decision = .deferred;
         }
         out.permission_decision_reason = asString(objGet(hso, "permissionDecisionReason"));
         out.retry = asBool(objGet(hso, "retry"));
@@ -1233,6 +1247,32 @@ test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {
     try testing.expectEqual(PermissionDecision.ask, r.output.permission_decision);
     try testing.expectEqualStrings("needs review", r.output.permission_decision_reason.?);
     try testing.expectEqual(@as(?bool, true), r.output.retry);
+}
+
+test "bench-r21: parseOutput reads the fourth permissionDecision, defer" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"defer","permissionDecisionReason":"the host decides this one"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqual(PermissionDecision.deferred, r.output.permission_decision);
+    try testing.expectEqualStrings("the host decides this one", r.output.permission_decision_reason.?);
+
+    // Case-insensitive, like the other three.
+    var upper = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"permissionDecision":"DEFER"}}
+    );
+    defer upper.deinit();
+    try testing.expectEqual(PermissionDecision.deferred, upper.output.permission_decision);
+
+    // And `defer` is the ONLY new spelling read: a genuinely unrecognised
+    // value still means "this hook decided nothing", which is what the
+    // existing allow/deny/ask arms promise.
+    var unknown = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"permissionDecision":"postpone"}}
+    );
+    defer unknown.deinit();
+    try testing.expectEqual(PermissionDecision.none, unknown.output.permission_decision);
 }
 
 test "parseOutput reads an Elicitation hook's action and content" {

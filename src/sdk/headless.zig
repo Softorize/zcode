@@ -241,8 +241,17 @@ const ToolEvent = struct {
     input_json: []u8,
     output_text: []u8,
     /// True when the call was never executed because a permission gate denied
-    /// or blocked it (ApprovalState.denied / .blocked).
+    /// or blocked it (ApprovalState.denied / .blocked) -- and not merely
+    /// because it is DEFERRED, which blocks it without refusing it. See
+    /// `deferred` below.
     denied: bool,
+    /// True when a `PreToolUse` hook deferred this call
+    /// (`ToolTrace.deferred`): it is the one the result envelope reports under
+    /// `deferred_tool_use`, and it is deliberately excluded from `denied`
+    /// above so it does not also appear in `permission_denials`. A host that
+    /// read the pending call out of the denial array would resume a call its
+    /// own hook had just been told was refused.
+    deferred: bool = false,
     /// True when the tool_result should carry `is_error: true`.
     ///
     /// Always `agent_tools.traceIsError(trace)` -- the SAME predicate the
@@ -374,13 +383,16 @@ fn buildToolEventsFrom(
             try messageIdFor(allocator, session_id, t.request_usage.response_index)
         else
             &.{};
-        const denied = t.approval_state == .denied or t.approval_state == .blocked;
+        // A deferred call is blocked without being refused, so it is NOT a
+        // permission denial -- see `ToolEvent.deferred`.
+        const denied = (t.approval_state == .denied or t.approval_state == .blocked) and !t.deferred;
         out[idx] = .{
             .tool_use_id = id,
             .name = name,
             .input_json = input_json,
             .output_text = output_text,
             .denied = denied,
+            .deferred = t.deferred,
             // The one predicate, not a copy of its first three arms: see the
             // field's doc comment on `ToolEvent`.
             .is_error = agent_tools.traceIsError(t),
@@ -535,6 +547,48 @@ fn buildPermissionDenials(
     return out.toOwnedSlice(allocator);
 }
 
+/// The pending call a `stop_reason: "tool_deferred"` result reports, read off
+/// the turn's own tool events so the id, name and input are byte-for-byte the
+/// ones already on this run's `tool_use` event for the same call -- rather than
+/// a second rendering of the trace that could disagree with it.
+///
+/// The returned struct BORROWS from `events`, which in both result builders
+/// outlives the serialized result line (see `TurnOutcome.deinit` and
+/// `StreamSession.last_tool_events`), so nothing here is owned or freed.
+fn deferredToolUseFrom(events: []const ToolEvent) ?output.DeferredToolUse {
+    for (events) |e| {
+        if (!e.deferred) continue;
+        return .{ .id = e.tool_use_id, .name = e.name, .input_json = e.input_json };
+    }
+    return null;
+}
+
+/// `deferredToolUseFrom` for a result builder that maps no `ToolEvent`s of its
+/// own -- `session_mgmt`'s two headless builders, which free the turn result
+/// (and with it the traces) before their caller serializes the result line.
+///
+/// Returns OWNED strings for that reason, freed by
+/// `session_mgmt.freeHeadlessResult` exactly as `result_text`/`session_id` are
+/// in those builders. The id is the trace's own `call_id` with no synthesized
+/// fallback: `agent_tools.deferDecisionHonoured` only ever defers a call that
+/// HAS a model-minted `tool_use` id, because a host cannot resume one that
+/// does not.
+pub fn deferredToolUseFromTraces(
+    allocator: std.mem.Allocator,
+    traces: []const agent_runtime.ToolTrace,
+) !?output.DeferredToolUse {
+    const idx = agent_runtime.firstDeferredTraceIndex(traces) orelse return null;
+    const t = traces[idx];
+    const id = try allocator.dupe(u8, t.call_id);
+    errdefer allocator.free(id);
+    const name = try allocator.dupe(u8, t.name);
+    errdefer allocator.free(name);
+    // `t.args` is zcode's internal `key=value` dialect, never JSON -- the same
+    // conversion `buildToolEventsFrom` applies to publish a call's `input`.
+    const input_json = try args_json.toJsonObject(allocator, t.args);
+    return .{ .id = id, .name = name, .input_json = input_json };
+}
+
 /// headless-sdk-15 (`--prompt-suggestions`): a genuine, deterministic guess at
 /// the user's next prompt, derived from what actually happened in the turn
 /// that just finished -- never a fixed placeholder repeated regardless of
@@ -685,6 +739,13 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
         // worked while the answer slot held "The model returned no output
         // after several attempts...".
         .empty_model_output => .{ .subtype = .error_during_execution, .stop_reason = "error" },
+        // The one non-`.completed` reason that is NOT an error. A `PreToolUse`
+        // hook asked for the turn to end with the call pending, and it did:
+        // "The turn ends with a result carrying `stop_reason:
+        // "tool_deferred"`". Reporting it as a failure would tell every host
+        // that reads `is_error`/the exit code that its own hook broke the run,
+        // and the one thing a deferral needs to be is resumable.
+        .tool_deferred => .{ .subtype = .success, .stop_reason = "tool_deferred" },
     };
 }
 
@@ -700,6 +761,12 @@ pub fn worstTerminalReason(
 ) agent_runtime.TerminalReason {
     if (agent_runtime.terminalReasonIsFailure(later)) return later;
     if (agent_runtime.terminalReasonIsFailure(earlier)) return earlier;
+    // Neither turn failed, but a deferral is still a STOP: a call is waiting
+    // for the host. It outranks `.completed` in either direction, because the
+    // envelope carries the pending call under `deferred_tool_use` and a
+    // `stop_reason: "end_turn"` next to it would tell the host the run was
+    // finished and nothing needed resuming.
+    if (earlier == .tool_deferred or later == .tool_deferred) return .tool_deferred;
     return later;
 }
 
@@ -796,6 +863,10 @@ pub fn terminalReasonErrors(reason: agent_runtime.TerminalReason) []const []cons
         .output_contract_violation => &.{"output_contract_violation: the model ended its turn by writing a tool call as message text, so nothing ran and no answer was produced."},
         .no_progress => &.{"no_progress: the loop abandoned the turn because the model kept repeating the same tool call and getting the same result back."},
         .empty_model_output => &.{"empty_model_output: the model produced no visible answer within the recovery budget."},
+        // Nothing failed, so there is nothing to report here -- the success
+        // arm has no `errors` field at all, and the pending call travels on
+        // `deferred_tool_use` instead.
+        .tool_deferred => &.{},
     };
 }
 
@@ -1842,6 +1913,10 @@ fn runTurn(
             .model_context_window = runtime.cfg.model_context_window,
             .max_output_tokens = runtime.cfg.reserved_output_tokens,
             .stop_reason = stop_reason,
+            // The pending call, when a `PreToolUse` hook deferred one. Read
+            // from the mapped events rather than re-derived, so the host
+            // resumes exactly the call the `tool_use` event named.
+            .deferred_tool_use = deferredToolUseFrom(tool_events),
             .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
             // caller's schema echoed back.
@@ -1856,6 +1931,10 @@ fn runTurn(
 }
 
 /// Free the allocator-owned fields of a result returned by runTurn.
+///
+/// `deferred_tool_use` is deliberately absent: it borrows from the turn's
+/// `tool_events`, which `TurnOutcome.deinit` frees right after this call. See
+/// `deferredToolUseFrom`.
 pub fn freeResult(allocator: std.mem.Allocator, result: *output.Result) void {
     allocator.free(result.session_id);
     allocator.free(result.result_text);
@@ -3418,6 +3497,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
                 .model_context_window = runtime.cfg.model_context_window,
                 .max_output_tokens = runtime.cfg.reserved_output_tokens,
                 .stop_reason = stop_reason,
+                // Borrows from `self.last_tool_events`, which this session
+                // keeps alive until the next turn -- the same lifetime
+                // `result_text` above relies on.
+                .deferred_tool_use = deferredToolUseFrom(self.last_tool_events),
                 .api_error_status = tr.api_error_status,
                 .structured_output_json = "",
                 .uuid = self.last_result_uuid,
@@ -4481,6 +4564,49 @@ test "cli-headless-08: structured_output carries the model's payload, never the 
     try testing.expectEqualStrings("[1,2,3]", arr);
 }
 
+test "bench-r21: a tool_deferred turn reports success, tool_deferred, and the pending call" {
+    // The documented envelope: "The turn ends with a result carrying
+    // `stop_reason: "tool_deferred"`" -- a clean end, not a failure.
+    const mapped = mapTerminalReason(.tool_deferred);
+    try testing.expectEqual(output.ResultSubtype.success, mapped.subtype);
+    try testing.expect(!mapped.subtype.isError());
+    try testing.expectEqualStrings("tool_deferred", mapped.stop_reason);
+    // The success arm has no `errors` field, so nothing is claimed there.
+    try testing.expectEqual(@as(usize, 0), terminalReasonErrors(.tool_deferred).len);
+
+    // A deferral is still a STOP, so it outranks `.completed` in either
+    // direction when a run took two turns -- otherwise the envelope would
+    // carry `deferred_tool_use` next to `stop_reason: "end_turn"`.
+    try testing.expectEqual(
+        agent_runtime.TerminalReason.tool_deferred,
+        worstTerminalReason(.tool_deferred, .completed),
+    );
+    try testing.expectEqual(
+        agent_runtime.TerminalReason.tool_deferred,
+        worstTerminalReason(.completed, .tool_deferred),
+    );
+    // ...but a real failure still outranks it: `deny > defer`.
+    try testing.expectEqual(
+        agent_runtime.TerminalReason.api_error,
+        worstTerminalReason(.tool_deferred, .api_error),
+    );
+
+    // The pending call is read off the turn's own tool events, so the id,
+    // name and input are the ones the `tool_use` event already carried.
+    const alloc = testing.allocator;
+    var plain = try testToolEvent(alloc, "toolu_a", "Read", "{\"path\":\"a\"}", "ok");
+    defer plain.deinit(alloc);
+    var pending = try testToolEvent(alloc, "toolu_defer_1", "Bash", "{\"command\":\"mkdir deferred\"}", "Deferred");
+    defer pending.deinit(alloc);
+    pending.deferred = true;
+
+    try testing.expect(deferredToolUseFrom(&.{plain}) == null);
+    const found = deferredToolUseFrom(&.{ plain, pending }).?;
+    try testing.expectEqualStrings("toolu_defer_1", found.id);
+    try testing.expectEqualStrings("Bash", found.name);
+    try testing.expectEqualStrings("{\"command\":\"mkdir deferred\"}", found.input_json);
+}
+
 test "cli-headless-01: mapTerminalReason gives every non-completed terminal reason an error subtype" {
     try testing.expectEqual(output.ResultSubtype.success, mapTerminalReason(.completed).subtype);
     try testing.expect(!mapTerminalReason(.completed).subtype.isError());
@@ -4937,12 +5063,28 @@ test "bench-r15: a turn the loop gave up on is not reported as a success" {
     try testing.expectEqual(output.ResultSubtype.error_during_execution, mapped.subtype);
     try testing.expect(mapped.subtype.isError());
 
-    // `.completed` is still the ONLY reason that maps to success, so no
-    // future give-up reason can slip through as one.
+    // Exactly TWO reasons map to success, named here by hand so no future
+    // give-up reason can slip through as one: a new enum value that maps to
+    // `.success` fails this assertion until somebody adds it to this list on
+    // purpose.
+    //
+    // `.tool_deferred` is the second, and it is a documented success rather
+    // than a give-up: a `PreToolUse` hook asked for the turn to end with the
+    // call pending, and the envelope it asked for is
+    // `{"subtype":"success","stop_reason":"tool_deferred", ...}`. Nothing was
+    // abandoned -- the host is expected to resume the call -- so reporting
+    // `is_error` over it would tell every SDK host that its own hook broke
+    // the run. The `errors[]` half of the same contract is pinned next door
+    // ("bench-r17"), which requires a success reason to claim no failure.
+    const success_reasons = [_][]const u8{ "completed", "tool_deferred" };
     inline for (@typeInfo(agent_runtime.TerminalReason).@"enum".field_names, 0..) |name, idx| {
         const reason: agent_runtime.TerminalReason = @fromBackingInt(@intCast(idx));
         const is_success = mapTerminalReason(reason).subtype == .success;
-        try testing.expectEqual(std.mem.eql(u8, name, "completed"), is_success);
+        var expected_success = false;
+        for (success_reasons) |allowed| {
+            if (std.mem.eql(u8, name, allowed)) expected_success = true;
+        }
+        try testing.expectEqual(expected_success, is_success);
     }
 }
 

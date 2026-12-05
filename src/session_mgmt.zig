@@ -723,6 +723,11 @@ pub fn runHeadlessResult(
         .model_context_window = cfg.model_context_window,
         .max_output_tokens = cfg.reserved_output_tokens,
         .stop_reason = stop_reason,
+        // The pending call a `PreToolUse` `defer` decision left behind, so a
+        // `stop_reason: "tool_deferred"` on this route names the call it is
+        // talking about rather than only announcing that one exists. Owned --
+        // `result` (and its traces) is freed on the way out of this function.
+        .deferred_tool_use = try sdk_headless.deferredToolUseFromTraces(allocator, result.tool_traces),
         .api_error_status = result.api_error_status,
         // cli-headless-08: the model's own validated structured payload, not
         // the caller's `--json-schema` echoed back under the output key.
@@ -737,6 +742,14 @@ pub fn freeHeadlessResult(allocator: std.mem.Allocator, result: *sdk_output.Resu
     allocator.free(result.result_text);
     allocator.free(result.model);
     if (result.structured_output_json.len > 0) allocator.free(result.structured_output_json);
+    // Owned on these two builders only -- `sdk_headless.runTurn` borrows its
+    // copy from the turn's `tool_events`, which is why `sdk_headless.freeResult`
+    // deliberately does not free this. See `deferredToolUseFromTraces`.
+    if (result.deferred_tool_use) |d| {
+        allocator.free(d.id);
+        allocator.free(d.name);
+        if (d.input_json.len > 0) allocator.free(d.input_json);
+    }
 }
 
 /// Free a `prior_texts_out` slice filled by `runHeadlessResumeResult`, and
@@ -871,6 +884,9 @@ pub fn runHeadlessResumeResult(
         .model_context_window = cfg.model_context_window,
         .max_output_tokens = cfg.reserved_output_tokens,
         .stop_reason = seeded.stop_reason,
+        // See `runHeadlessResult`: the pending call, owned, for the same
+        // reason.
+        .deferred_tool_use = try sdk_headless.deferredToolUseFromTraces(allocator, result.tool_traces),
         .api_error_status = result.api_error_status,
         .structured_output_json = "",
     };

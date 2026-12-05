@@ -335,8 +335,19 @@ fn renderOne(
     }) catch null;
     if (hook_res) |*res| {
         defer res.deinit(allocator);
-        if (res.blocked) {
-            const why = if (res.stop_reason) |r| r else res.output;
+        // A `defer` decision blocks here rather than deferring. Documented
+        // for this event: "`permissionDecision: "ask"` or `"defer"`, or any
+        // `updatedInput`" -> "Claude Code blocks the command the same way as
+        // `"deny"`". There is no pending `tool_use` to hand a host either --
+        // this is a command a SKILL injected into its own body, not a call the
+        // model made, so there is nothing for a resumed session to resume.
+        // Honoured here because the alternative is the fail-open one: an
+        // unrecognised decision would let the command run.
+        if (res.blocked or res.permission == .deferred) {
+            const why = if (res.stop_reason) |r| r else if (res.permission == .deferred and res.output.len == 0)
+                "a defer decision blocks a skill-injected command"
+            else
+                res.output;
             return std.fmt.allocPrint(
                 allocator,
                 "[zcode: !`{s}` was blocked by a PreSkillShellCommand hook: {s}]",
