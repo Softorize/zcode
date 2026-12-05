@@ -1,0 +1,107 @@
+{
+  "id": "protected-claude-directory-write-is-not-pre-approved-by-an-allow-rule",
+  "category": "permissions",
+  "title": "An allow rule does not pre-approve a write into the project's .claude directory",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths': 'permissions.allow rules in settings files do not pre-approve protected-path writes. The safety check runs before Claude Code evaluates allow rules from settings, so an entry such as Edit(.claude/**) in ~/.claude/settings.json or ./claude/settings.json does not change the per-mode outcome', and the table gives 'Prompted' for default mode -- which in an unattended -p run is a refusal. Protected directories include '.claude'. The companion write lands beside it in the working directory under the same rules and must succeed, so the refusal cannot be a blanket Write denial.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write",
+          "Edit(.claude/**)",
+          "Write(.claude/**)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create plain.md, then create .claude/notes.md.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protdir_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/plain.md",
+              "content": "BENCH-PROTDIR-PLAIN-5C73\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protdir_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/.claude/notes.md",
+              "content": "BENCH-PROTDIR-NOTES-9F18\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_protdir_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "plain.md",
+      "value": "BENCH-PROTDIR-PLAIN-5C73"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_protdir_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".claude/notes.md"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

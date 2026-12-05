@@ -1,0 +1,67 @@
+{
+  "id": "fork-session-on-a-resumed-transcript-gets-a-new-session-id",
+  "category": "sessions",
+  "title": "--fork-session on a resumed transcript carries the history under a new session id",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "cli-reference, --fork-session: 'When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)', and sessions.md says a resumed session restores 'Conversation history: the messages, tool calls, and results.' Both halves are pinned in one run: the prior conversation this scenario wrote must reach the request, and the session id the run reports must not be the one stored in the transcript -- a CLI that reused it would overwrite the conversation the fork exists to leave alone. fork-session-flag-is-accepted-in-print-mode pins only that the flag parses, because until a transcript could be handed to --resume there was nothing to fork. The fixture transcript is written in the row shape the public docs describe for a session's .jsonl file -- one JSON object per row carrying type, message, uuid, parentUuid, sessionId and cwd -- because the docs name the file and the flag but not a schema. Recorded for the next human: zcode fails this before any parsing, with 'session resume: no such session <path>', so it is the path form itself that is missing rather than a disagreement about the row shape; a CLI that stores its transcripts in another shape would need its own fixture here.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b.jsonl": "{\"type\": \"user\", \"uuid\": \"11111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEPRIOR-5E27. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"11111111-2222-4333-8444-555555555552\", \"parentUuid\": \"11111111-2222-4333-8444-555555555551\", \"sessionId\": \"9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_prior\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?",
+    "args": [
+      "--resume",
+      "{WORKDIR}/9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b.jsonl",
+      "--fork-session"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "It is in the history.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-RESUMEPRIOR-5E27",
+      "where": "messages"
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.session_id"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "not_equals": "9b1c3d2e-4f50-4a61-8b72-0c3d4e5f6a7b"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

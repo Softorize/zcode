@@ -1,0 +1,110 @@
+{
+  "id": "plugin-hook-receives-the-plugin-data-directory",
+  "category": "hooks",
+  "title": "A plugin hook process receives CLAUDE_PLUGIN_DATA pointing at the plugin's persistent directory",
+  "doc_url": "https://code.claude.com/docs/en/plugins/components#path-variables-and-persistent-data",
+  "notes": "plugins/components.md, hooks: 'every hook process receives CLAUDE_PLUGIN_ROOT and CLAUDE_PLUGIN_DATA in its environment', and '${CLAUDE_PLUGIN_DATA}: a directory that survives updates, for node_modules, virtual environments, and caches. It resolves to ~/.claude/plugins/data/<id>/ and is created when first referenced.' The documented point of the variable is that it outlives the version directory CLAUDE_PLUGIN_ROOT names, so the hook records both and the assertions pin that they are not the same path and that the data path is the documented one. The hook also writes a file there, which is what 'created when first referenced' has to mean for a script that uses it.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchdata",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Write",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/data.sh\""
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/data.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'data=%s\\n' \"$CLAUDE_PLUGIN_DATA\" > \"{WORKDIR}/plugin-data.txt\"\nprintf 'root=%s\\n' \"$CLAUDE_PLUGIN_ROOT\" >> \"{WORKDIR}/plugin-data.txt\"\nmkdir -p \"$CLAUDE_PLUGIN_DATA\" 2>/dev/null\nprintf 'BENCH-PLUGDATA-3C06\\n' > \"$CLAUDE_PLUGIN_DATA/bench-note.txt\" 2>/dev/null\nif [ -f \"$CLAUDE_PLUGIN_DATA/bench-note.txt\" ]; then printf 'wrote=yes\\n' >> \"{WORKDIR}/plugin-data.txt\"; fi\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_plugdata_1",
+            "name": "Write",
+            "input": {
+              "file_path": "notes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "plugin-data.txt",
+      "contains": "plugins/data"
+    },
+    {
+      "type": "file_contains",
+      "path": "plugin-data.txt",
+      "value": "wrote=yes"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

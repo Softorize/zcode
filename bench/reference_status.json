@@ -2,6 +2,10 @@
   "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
   "reference_version": "2.1.333",
   "scenarios": {
+    "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "accept-edits-mode-writes-file": {
       "category": "permissions",
       "status": "pass"
@@ -228,6 +232,10 @@
     },
     "append-system-prompt-flag-and-file-both-apply": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "ask-rule-outranks-a-pretooluse-hook-allow-in-an-unattended-run": {
+      "category": "permissions",
       "status": "pass"
     },
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
@@ -490,6 +498,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claude-md-setting-is-ignored-in-user-settings": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "claudecode-env-marks-a-hook-command": {
       "category": "hooks",
       "status": "pass"
@@ -540,6 +552,14 @@
     },
     "continue-with-no-prior-session-starts-a-fresh-one": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "critical-path-rm-is-not-approved-by-a-bash-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "critical-path-rm-of-the-working-directory-is-denied-in-a-print-run": {
+      "category": "permissions",
       "status": "pass"
     },
     "custom-headers-forwarded": {
@@ -607,6 +627,10 @@
       "status": "pass"
     },
     "deny-rule-on-the-bash-command-parameter-is-ignored": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-outranks-a-pretooluse-hook-allow-decision": {
       "category": "permissions",
       "status": "pass"
     },
@@ -834,6 +858,14 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "enforce-anthropic-sign-in-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "enterworktree-outside-the-worktrees-directory-is-refused-despite-an-allow-rule": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "env-block-adds-custom-request-header": {
       "category": "settings-config",
       "status": "pass"
@@ -879,6 +911,10 @@
       "status": "pass"
     },
     "fork-session-flag-is-accepted-in-print-mode": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "fork-session-on-a-resumed-transcript-gets-a-new-session-id": {
       "category": "sessions",
       "status": "pass"
     },
@@ -994,6 +1030,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "hook-cwd-follows-the-worktree-while-claude-project-dir-stays": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "hook-exec-form-args-passes-each-argument-verbatim": {
       "category": "hooks",
       "status": "pass"
@@ -1028,6 +1068,14 @@
     },
     "http-proxy-env-is-honoured-for-the-api-host": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "if-field-directory-glob-does-not-reach-a-nested-copy-of-the-path": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "if-field-on-an-event-that-does-not-support-it-stops-the-hook": {
+      "category": "hooks",
       "status": "pass"
     },
     "import-missing-file-tolerated": {
@@ -1156,6 +1204,10 @@
     },
     "managed-mcp-servers-is-ignored-in-user-settings": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "matcher-on-an-event-without-matcher-support-is-ignored": {
+      "category": "hooks",
       "status": "pass"
     },
     "max-budget-usd-stops-the-run": {
@@ -1350,6 +1402,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-server-matcher-without-the-tool-glob-matches-no-tool": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "mcp-shorter-server-name-deny-rule-blocks-the-double-underscore-server": {
       "category": "mcp",
       "status": "pass"
@@ -1367,6 +1423,10 @@
       "status": "pass"
     },
     "mcp-tool-hook-calls-the-tool-on-the-configured-server": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "mcp-tool-hook-on-sessionstart-is-skipped-without-calling-the-tool": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1578,6 +1638,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "plan-mode-ignores-a-pretooluse-hook-allow-for-a-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "plugin-dir-agent-runs-as-the-main-session-agent": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -1604,6 +1668,10 @@
     },
     "plugin-errors-entry-names-the-resolved-plugin-dir-path": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-hook-receives-the-plugin-data-directory": {
+      "category": "hooks",
       "status": "pass"
     },
     "plugins-array-in-the-init-event-names-the-loaded-plugin": {
@@ -1770,6 +1838,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "protected-claude-directory-write-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "rate-limit-honours-retry-after": {
       "category": "api-protocol",
       "status": "pass"
@@ -1886,6 +1962,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "resume-a-transcript-path-replays-the-prior-conversation": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "resume-missing-transcript-path-errors-cleanly": {
       "category": "sessions",
       "status": "pass"
@@ -1934,6 +2014,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "sandbox-allow-managed-read-paths-only-is-ignored-in-user-settings": {
+      "category": "sandbox",
+      "status": "pass"
+    },
     "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region": {
       "category": "sandbox",
       "status": "pass"
@@ -1955,6 +2039,10 @@
       "status": "pass"
     },
     "sandbox-credentials-envvars-deny-removes-the-variable": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-envvars-mask-replaces-the-value-for-the-command": {
       "category": "sandbox",
       "status": "pass"
     },
@@ -2406,6 +2494,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "worktree-flag-outside-a-git-repository-is-refused": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "worktree-isolation-refuses-a-command-whose-program-is-computed": {
       "category": "worktrees",
       "status": "pass"
@@ -2458,10 +2550,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "write-to-the-settings-flag-file-is-refused": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "write-unread-file-refused": {
       "category": "file-tools",
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-04"
+  "updated_at": "2026-12-05"
 }

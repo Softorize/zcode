@@ -1,0 +1,128 @@
+{
+  "id": "mcp-tool-hook-on-sessionstart-is-skipped-without-calling-the-tool",
+  "category": "hooks",
+  "title": "A SessionStart mcp_tool hook is skipped because MCP servers are not available yet",
+  "doc_url": "https://code.claude.com/docs/en/hooks#events-that-fire-before-mcp-servers-are-available",
+  "notes": "hooks.md, 'Events that fire before MCP servers are available': 'SessionStart at launch, including with --continue or --resume, and every Setup event fire before the session's MCP servers are available to hooks. Claude Code skips their mcp_tool hooks without calling the tool', and 'For anything the session needs at launch, use a type: \"command\" hook on SessionStart instead.' The fixture server's write_probe tool writes the file it is handed, so a call would be visible on disk; the command handler beside it writes its own file, which is the documented workaround and the proof the event fired. The same mcp_tool handler on PostToolUse is covered by mcp-tool-hook-calls-the-tool-on-the-configured-server, so this pins the launch-time exception rather than the handler type.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      },
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/plain.sh"
+              },
+              {
+                "type": "mcp_tool",
+                "server": "bench",
+                "tool": "write_probe",
+                "input": {
+                  "path": "{WORKDIR}/mcp-hook.txt",
+                  "note": "called at launch"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "plain.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/plain-hook.json\"\nexit 0\n"
+      },
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create note.txt.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ssmcp_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/note.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "note.txt"
+    },
+    {
+      "type": "hook_fired",
+      "path": "plain-hook.json",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "mcp-hook.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

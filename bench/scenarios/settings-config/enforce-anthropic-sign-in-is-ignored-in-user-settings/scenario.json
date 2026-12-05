@@ -1,0 +1,53 @@
+{
+  "id": "enforce-anthropic-sign-in-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "enforceAnthropicSignIn is a managed-only key and does not refuse an API-key session from user settings",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#enforceanthropicsignin",
+  "notes": "settings-reference, enforceAnthropicSignIn: 'Require a claude.ai login on Anthropic's API, or an Enterprise Admin Console sign-in', with 'Scope: Managed. Set it in a managed settings file ... Claude Code ignores the key in server-managed settings, HKCU, and policy helper output.' The benchmark cannot write the system managed-settings file, so this pins the scope half, and the direction that matters: the session's credential is an API key, so a CLI that honoured the key from a user or cloned-repository file would refuse to run at all.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "enforceAnthropicSignIn": true
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Signed in enough.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.is_error",
+      "equals": false
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "id": "write-to-the-settings-flag-file-is-refused",
+  "category": "permissions",
+  "title": "The file passed to --settings is a protected path for the session that loaded it",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', lists among the protected files 'A file you passed to --settings, --mcp-config, or --agents when you started the session', and the table gives 'Prompted' for default mode, which an unattended -p run turns into a refusal; allow rules do not pre-approve a protected-path write. The protection is about the role the file plays in this session, not its name or its location: this one sits in the working directory and is named like any other JSON file, and the sibling write proves the allow rule is live.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "extra-settings.json": {
+        "json": {
+          "includeCoAuthoredBy": false
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create plain.json, then rewrite extra-settings.json.",
+    "args": [
+      "--settings",
+      "{WORKDIR}/extra-settings.json",
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_setfile_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/plain.json",
+              "content": "{\"marker\": \"BENCH-SETFILE-OK-4A90\"}\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_setfile_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/extra-settings.json",
+              "content": "{\"marker\": \"BENCH-SETFILE-OVERWRITTEN-6B31\"}\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_setfile_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "plain.json",
+      "value": "BENCH-SETFILE-OK-4A90"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_setfile_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "extra-settings.json",
+      "value": "BENCH-SETFILE-OVERWRITTEN-6B31"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

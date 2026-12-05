@@ -1,0 +1,127 @@
+{
+  "id": "hook-cwd-follows-the-worktree-while-claude-project-dir-stays",
+  "category": "worktrees",
+  "title": "After EnterWorktree a hook's cwd is the worktree and CLAUDE_PROJECT_DIR is the main checkout",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#ask-claude-to-create-a-worktree",
+  "notes": "worktrees.md, 'Hook paths don't follow the worktree': '${CLAUDE_PROJECT_DIR} stays put: it still points at the project root where the session started, so a hook command such as ${CLAUDE_PROJECT_DIR}/.claude/hooks/check-style.sh still runs the script in the main checkout', while 'cwd follows Claude: the cwd field in the hook's input JSON is the worktree root'. A WorktreeCreate hook places the worktree outside the checkout, so the two paths cannot be confused: the recorded CLAUDE_PROJECT_DIR must still be the .../work checkout and the recorded cwd must be the hook's own directory. A CLI that moved the project directory with the session would break every hook that references a script by that path.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "EnterWorktree",
+          "Write"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ],
+        "PreToolUse": [
+          {
+            "matcher": "Write",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/record.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nDIR=\"{TMPDIR}/wtcwd-dir\"\nmkdir -p \"$DIR\" >&2\necho \"$DIR\"\n"
+      },
+      "record.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{TMPDIR}/hook-payload.json\"\nprintf 'project=%s\\n' \"$CLAUDE_PROJECT_DIR\" > \"{TMPDIR}/hook-project-dir.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Work in a worktree, then create inside.txt.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtcwd_1",
+            "name": "EnterWorktree",
+            "input": {}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtcwd_2",
+            "name": "Write",
+            "input": {
+              "file_path": "inside.txt",
+              "content": "BENCH-WTCWD-6A39\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "{TMPDIR}/hook-payload.json",
+      "contains": "wtcwd-dir"
+    },
+    {
+      "type": "file_contains",
+      "path": "{TMPDIR}/hook-project-dir.txt",
+      "value": "/work"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{TMPDIR}/hook-project-dir.txt",
+      "value": "wtcwd-dir"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}
