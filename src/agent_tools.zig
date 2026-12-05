@@ -2258,6 +2258,43 @@ pub const ToolExecContext = struct {
     /// fallback, a test -- and `executeToolCall` then synthesizes a per-call
     /// correlator as before.
     wire_call_id: []const u8 = "",
+    /// How many `tool_use` blocks the model response that asked for this call
+    /// carried -- 1 for an ordinary single call, N for a parallel batch.
+    ///
+    /// Read by exactly one gate, `deferDecisionHonoured`, because `defer` is
+    /// the one decision whose documented scope is about the SHAPE of the round
+    /// rather than about the call: Claude Code honours it "only when Claude
+    /// makes a single tool call in the turn", and "several tool calls at once:
+    /// `"defer"` is ignored with a warning".
+    ///
+    /// 0 at every call site with no model round behind it (a locally
+    /// synthesized call, the bare-shell direct dispatch, a test), which that
+    /// gate reads as "not the documented shape" rather than guessing 1.
+    round_tool_calls: usize = 0,
+    /// Is this call being made by the ROOT runtime's own turn -- the one whose
+    /// outcome becomes the run's result envelope -- rather than by a child
+    /// runtime (an Agent/Task subagent, a forked skill, a background agent)?
+    ///
+    /// Read by exactly one gate, `deferDecisionHonoured`, and for the same
+    /// reason `round_tool_calls` is: `defer` is the one decision that is a
+    /// WHOLE-TURN outcome. Ending a turn is only an answer to the host when
+    /// the turn being ended is the one the host is waiting on. A child's turn
+    /// ends inside the parent's, and the parent frees the child's traces
+    /// without merging them, so a deferral honoured there is reported to
+    /// nobody: `deferred_tool_use` is absent, `stop_reason` stays `end_turn`,
+    /// and the call is silently skipped -- neither handed back nor refused.
+    ///
+    /// `ctx.interactive`/`ctx.approval_delegate` cannot stand in for this. In
+    /// a `-p` run `AgentRuntime.delegableApprover` returns null (there is no
+    /// human to delegate to), so every child inherits exactly the
+    /// `interactive == false`, `approval_delegate == null` shape the root
+    /// turn has.
+    ///
+    /// false at every call site that does not state otherwise (a test, any
+    /// future dispatcher), which that gate reads as "not the documented
+    /// shape" -- the conservative direction, since an unhonoured `defer`
+    /// becomes `.ask`.
+    is_root_turn: bool = false,
 };
 
 /// Resolve the approval-mode string the gate evaluates under: a live permission
@@ -3840,6 +3877,10 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     //                            more: the rule and mode gates below still
     //                            decide the call (see `hook_authorized`).
     //   ask                   -> force a prompt even if rules/mode would allow.
+    //   defer                 -> hand the pending call back to the host and end
+    //                            the turn; nothing runs, and no permission
+    //                            question is asked at all -- a deny rule and
+    //                            the permission mode included.
     //   updatedInput          -> runApprovedToolTrace rewrites the args.
     //   none                  -> fall through to the normal approval flow.
     var pre_hook = try runHooksWithTrustPrompt(ctx.allocator, ctx.cwd, ctx.ask_user_fn, ctx.ask_user_ctx, .{
@@ -3857,7 +3898,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     });
     defer pre_hook.deinit(ctx.allocator);
 
-    const pre_hook_action = preToolHookAction(pre_hook);
+    const pre_hook_action = resolvePreToolHookAction(ctx, preToolHookAction(pre_hook));
     switch (pre_hook_action) {
         .deny => {
             const output = if (pre_hook.output.len > 0)
@@ -3867,6 +3908,59 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
             else
                 try ctx.allocator.dupe(u8, "blocked by pre-tool-use hook");
             const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .blocked, false, 0, output);
+            logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+            return trace;
+        },
+        .deferred => {
+            // `permissionDecision: "defer"`: "The tool doesn't execute. The
+            // turn ends with a result carrying `stop_reason: "tool_deferred"`,
+            // and the pending tool call stays in the transcript."
+            //
+            // A RETURN, and deliberately the earliest one of the four arms:
+            // every gate that could AUTHORIZE this call is below here -- the
+            // mode veto, the segmented-Bash evaluator, `permissionRuleGate`,
+            // the acceptEdits/session-grant shortcuts -- and the documented
+            // precedence is `deny > defer > ask > allow`, which includes the
+            // allow RULE this arm must outrank. Returning here is what makes
+            // that true: a deferral resolved after the rule engine would let
+            // `Bash(mkdir:*)` run the command and then report it as pending,
+            // which is the fail-open direction.
+            //
+            // A deny RULE does not change that, which is the one place the
+            // published prose and the observed behaviour pull apart. "Claude
+            // Code evaluates deny and ask rules regardless of what a
+            // PreToolUse hook returns" reads like a deferral should become a
+            // denial; black-box, it does not. With
+            // `deny: ["Bash(mkdir:*)"]` AND a `defer` hook the reference ends
+            // the turn after ONE request with `stop_reason: "tool_deferred"`,
+            // `subtype: "success"`, `permission_denials: []` and a
+            // `deferred_tool_use` naming the denied command -- the same
+            // envelope it produces with no rule at all -- while the command
+            // still never runs. (The same rule with no hook denies the call
+            // and takes a second turn, so the rule is live.) Plan mode's
+            // otherwise unliftable edit block behaves the same way. The
+            // sentence is about the decisions that CONTINUE into the
+            // permission flow, and a defer leaves it; the rule keeps the only
+            // guarantee it is making here, which is that nothing executes.
+            // Pinned by
+            // `bench/scenarios/hooks/pretooluse-defer-decision-outranks-a-deny-rule`.
+            //
+            // No `notePermissionDenial`: nothing was refused. The call is
+            // waiting for the host, and `ToolTrace.deferred` is what keeps it
+            // out of the result envelope's `permission_denials` while the
+            // approval state still says, honestly, that it did not run.
+            //
+            // Reached only in the shape the decision is documented for --
+            // `resolvePreToolHookAction` has already downgraded every other
+            // one to `.ask`.
+            //
+            // The hook's `permissionDecisionReason` deliberately does NOT
+            // appear here: "For `"allow"` and `"defer"`, written to the debug
+            // log only". So the notice is this one fixed sentence, and the
+            // hook's own words stay out of the model- and user-facing text.
+            const output = try ctx.allocator.dupe(u8, DEFERRED_TOOL_OUTPUT);
+            var trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .blocked, false, 0, output);
+            trace.deferred = true;
             logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
             return trace;
         },
@@ -3971,7 +4065,10 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     //
     // Keep that list exhaustive. A new authorizing path added ABOVE this
     // point is the mode veto quietly ceasing to exist for whatever it
-    // authorizes, which is not visible at the new path's own call site.
+    // authorizes, which is not visible at the new path's own call site. The
+    // `.deferred` arm above returns higher up and is deliberately exempt: it
+    // authorizes nothing (the call does not run), and the reference honours a
+    // `defer` over the mode just as it does over a deny rule -- see that arm.
     if (modeVetoesCall(ctx, effective_name, risk)) {
         return modeVetoTrace(ctx, effective_name, args, risk, start);
     }
@@ -4546,20 +4643,100 @@ pub fn preDispatchPermissionGate(ctx: ToolExecContext, name: []const u8, args: [
 ///     `permissionDecision:"deny"` -- the tool must not run.
 ///   - `.allow` when `permissionDecision:"allow"` -- skip the permission UI.
 ///   - `.ask`   when `permissionDecision:"ask"` -- force a prompt.
+///   - `.deferred` when `permissionDecision:"defer"` -- hand the pending call
+///     back to the host and end the turn, running nothing.
 ///   - `.none`  otherwise -- the normal approval flow decides.
 /// `.deny` wins over the parsed permission so a blocking hook is never silently
-/// auto-approved by a stray `allow`.
-pub const PreToolHookAction = enum { none, allow, ask, deny };
+/// auto-approved by a stray `allow`, and it also wins over `.deferred`, which
+/// is the `deny > defer` half of the documented precedence
+/// `deny > defer > ask > allow`.
+pub const PreToolHookAction = enum { none, allow, ask, deferred, deny };
 
 pub fn preToolHookAction(result: hooks_mod.HookRunResult) PreToolHookAction {
     if (result.blocked or result.permission == .deny) return .deny;
     return switch (result.permission) {
         .allow => .allow,
         .ask => .ask,
+        .deferred => .deferred,
         .deny => .deny,
         .none => .none,
     };
 }
+
+/// Is a `permissionDecision: "defer"` honoured in THIS session?
+///
+/// Documented scope, verbatim: Claude Code "honors `"defer"` only in
+/// non-interactive mode with the `-p` flag, and only when Claude makes a
+/// single tool call in the turn". So four conditions, each checked here:
+///
+///   - **Nobody to ask.** There is no host to hand a pending call back to in
+///     an interactive terminal session, and none either in a child run whose
+///     `ask` is answered by the human sitting at the parent
+///     (`approval_delegate`).
+///   - **The turn the host is waiting on.** "`"defer"` ends the turn so the
+///     tool can be resumed later" -- which is only an answer when the turn
+///     being ended is the run's own. A child runtime (an Agent/Task subagent,
+///     a forked skill, a background agent) ends only ITS turn, inside the
+///     parent's, and `AgentRuntime.spawnSubagent` frees the child's traces
+///     without merging them, so `firstDeferredTraceIndex` on the parent never
+///     sees the deferral: no `deferred_tool_use` is emitted anywhere,
+///     `stop_reason` stays `end_turn`, the parent carries on, and the call is
+///     silently skipped -- neither handed back to a host nor refused. The two
+///     conditions above cannot catch that: in a `-p` run
+///     `AgentRuntime.delegableApprover` returns null, so every child inherits
+///     the root turn's exact `interactive == false` /
+///     `approval_delegate == null` shape. See `ToolExecContext.is_root_turn`.
+///   - **One call this round.** "Several tool calls at once: `"defer"` is
+///     ignored with a warning and the tool proceeds through the normal
+///     permission flow." A deferral is a whole-turn outcome, and a round that
+///     asked for three calls has no single pending call to name.
+///     `round_tool_calls` is 0 at every call site with no model round behind
+///     it, which this reads as "not the documented shape" -- the conservative
+///     direction.
+///   - **A call the host can NAME.** "The `deferred_tool_use` field carries
+///     the tool's id, name, and input", and that id is the model's own
+///     `tool_use` id. A call zcode synthesized for itself has none: the
+///     bare-shell direct dispatch feeds the user's prompt straight to `Bash`
+///     before the first model request. Deferring that would end the turn
+///     around a pending call no host could resume, and (since it happens
+///     first) would do it in place of the model's real call.
+///
+/// Where it is NOT honoured, `resolvePreToolHookAction` downgrades the
+/// decision to `.ask` rather than to `.none`. See that function for why.
+fn deferDecisionHonoured(ctx: ToolExecContext) bool {
+    return !ctx.interactive and
+        ctx.approval_delegate == null and
+        ctx.is_root_turn and
+        ctx.round_tool_calls == 1 and
+        ctx.wire_call_id.len > 0;
+}
+
+/// The PreToolUse action this session will actually act on: `preToolHookAction`
+/// plus the documented scope of `defer`.
+///
+/// A `defer` this session cannot honour becomes `.ask`, not `.none`. The docs
+/// say the reference "logs a warning and ignores the hook result", which lets
+/// the call through the normal permission flow -- and that flow includes a
+/// matching allow RULE, so an ignored `defer` can become a silent approval.
+/// `.ask` is the strictly tighter reading and is itself a documented
+/// PreToolUse outcome: an interactive session asks the human (who is right
+/// there, which is why the decision is scoped away from them in the first
+/// place), and an unattended run refuses, because an `ask` with nobody to ask
+/// is already a refusal everywhere else in this gate. A hook that deliberately
+/// withheld approval never turns into an approval on the way through.
+fn resolvePreToolHookAction(ctx: ToolExecContext, action: PreToolHookAction) PreToolHookAction {
+    if (action != .deferred) return action;
+    return if (deferDecisionHonoured(ctx)) .deferred else .ask;
+}
+
+/// What a deferred call's trace reports as its output. The turn ends on it, so
+/// this text is never sent back to the model as a `tool_result` the model acts
+/// on -- it is what a human reading the `--print` text output, the transcript
+/// or the audit record sees in place of a tool result.
+///
+/// A fixed sentence, carrying none of the hook's `permissionDecisionReason`:
+/// that field is "written to the debug log only" for a `defer`.
+pub const DEFERRED_TOOL_OUTPUT = "Deferred: a PreToolUse hook handed this tool call back to the host application. It did not run.";
 
 fn runHooksWithTrustPrompt(allocator: std.mem.Allocator, cwd: []const u8, ask_user_fn: ?agent_runtime.AskUserPromptFn, ask_user_ctx: ?*anyopaque, hook_ctx: hooks_mod.HookContext) !hooks_mod.HookRunResult {
     var hook_result = try hooks_mod.run(allocator, hook_ctx);
@@ -4634,7 +4811,12 @@ pub fn permissionRequestHookAction(result: ?hooks_mod.HookRunResult) PermissionR
     return switch (r.permission) {
         .allow => .allow,
         .deny => .deny,
-        .ask, .none => .none,
+        // `defer` is not one of the documented `decision.behavior` values
+        // either, and this hook fires only when a prompt is already pending:
+        // folding it in with `.ask` keeps the prompt, which a non-interactive
+        // run then refuses. The deferral proper is a `PreToolUse` decision and
+        // is answered above the permission engine, never here.
+        .ask, .deferred, .none => .none,
     };
 }
 
@@ -11028,6 +11210,296 @@ test "preToolHookAction maps permissionDecision and blocked to an approval actio
     try testing.expectEqual(PreToolHookAction.deny, preToolHookAction(mk.r(true, .none)));
     // deny wins over a stray allow so a blocking hook is never auto-approved.
     try testing.expectEqual(PreToolHookAction.deny, preToolHookAction(mk.r(true, .allow)));
+
+    // bench-r21: the fourth decision gets its own action, so the switch in
+    // `executeToolCall` can answer it ABOVE the permission engine.
+    try testing.expectEqual(PreToolHookAction.deferred, preToolHookAction(mk.r(false, .deferred)));
+    // `deny > defer`, the first half of the documented precedence: a blocking
+    // hook is not turned into a resumable pending call.
+    try testing.expectEqual(PreToolHookAction.deny, preToolHookAction(mk.r(true, .deferred)));
+}
+
+test "bench-r21: a defer decision is honoured only in the documented shape" {
+    // Claude Code "honors `defer` only in non-interactive mode with the `-p`
+    // flag, and only when Claude makes a single tool call in the turn", and
+    // `deferred_tool_use` has to carry "the tool's id". Outside that shape the
+    // decision becomes `.ask`, never `.none`: `.none` is the one reading that
+    // hands the call to the approval flow, where an allow rule would run it.
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const base = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+    const mk = struct {
+        fn ctx(
+            template: ToolExecContext,
+            interactive: bool,
+            delegate: ?ApprovalHandler,
+            round_tool_calls: usize,
+            wire_call_id: []const u8,
+            is_root_turn: bool,
+        ) ToolExecContext {
+            var c = template;
+            c.interactive = interactive;
+            c.approval_delegate = delegate;
+            c.round_tool_calls = round_tool_calls;
+            c.wire_call_id = wire_call_id;
+            c.is_root_turn = is_root_turn;
+            return c;
+        }
+    };
+    const delegate: ApprovalHandler = .{ .ctx = undefined, .prompt = stdinApprovalPromptWithCtx };
+
+    // A `-p` run answering the model's own single call on the root turn:
+    // honoured.
+    const honoured = mk.ctx(base, false, null, 1, "toolu_1", true);
+    try testing.expect(deferDecisionHonoured(honoured));
+    try testing.expectEqual(PreToolHookAction.deferred, resolvePreToolHookAction(honoured, .deferred));
+
+    // An interactive terminal session: there is no host to hand it back to.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, true, null, 1, "toolu_1", true)));
+    // A child run whose prompts are answered by the human at the parent.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, false, delegate, 1, "toolu_1", true)));
+    // "Several tool calls at once": a deferral is a whole-turn outcome, and a
+    // round that asked for three calls has no single pending call to name.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, false, null, 3, "toolu_1", true)));
+    // No model round behind the call at all -- not the documented shape, and
+    // never guessed to be 1.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, false, null, 0, "toolu_1", true)));
+    // A call zcode synthesized for itself (the bare-shell direct dispatch):
+    // no `tool_use` id exists yet, so nothing could resume it -- and since
+    // that dispatch runs BEFORE the first model request, honouring it would
+    // end the turn in place of the model's real call.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, false, null, 1, "", true)));
+    // A CHILD runtime in an unattended run -- an Agent/Task subagent, a forked
+    // skill, a background agent. It has the root turn's exact shape (in a `-p`
+    // run `delegableApprover` returns null, so `interactive == false` and
+    // `approval_delegate == null` both hold), and honouring the decision there
+    // ends only the child's turn: the parent frees the child's traces without
+    // merging them, so no `deferred_tool_use` is ever emitted and the call is
+    // silently skipped. This is the condition the other three cannot express.
+    try testing.expect(!deferDecisionHonoured(mk.ctx(base, false, null, 1, "toolu_1", false)));
+
+    // Every unhonourable shape resolves to `.ask`, which an unattended run
+    // refuses and an interactive one puts to the human -- never to `.none`,
+    // which would let a matching allow rule authorise the call.
+    try testing.expectEqual(
+        PreToolHookAction.ask,
+        resolvePreToolHookAction(mk.ctx(base, true, null, 1, "toolu_1", true), .deferred),
+    );
+    try testing.expectEqual(
+        PreToolHookAction.ask,
+        resolvePreToolHookAction(mk.ctx(base, false, null, 3, "toolu_1", true), .deferred),
+    );
+    try testing.expectEqual(
+        PreToolHookAction.ask,
+        resolvePreToolHookAction(mk.ctx(base, false, null, 1, "toolu_1", false), .deferred),
+    );
+    // The resolver touches nothing else: the other three actions pass through
+    // whatever the session shape is.
+    for ([_]PreToolHookAction{ .none, .allow, .ask, .deny }) |action| {
+        try testing.expectEqual(action, resolvePreToolHookAction(honoured, action));
+    }
+}
+
+/// The hook body every `defer` gate case installs: the fourth documented
+/// `permissionDecision`, with a reason that must stay out of the notice.
+const DEFER_HOOK_STDOUT =
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"defer\",\"permissionDecisionReason\":\"the host application decides this one\"}}";
+
+/// The `PermissionRequestCase` shape a `defer` is documented for: an
+/// unattended run, on the root turn, answering one model-minted call.
+fn deferCase(tool_args: []const u8) PermissionRequestCase {
+    return .{
+        .hook_stdout = DEFER_HOOK_STDOUT,
+        .hook_event = "PreToolUse",
+        .tool_args = tool_args,
+        .interactive = false,
+        .round_tool_calls = 1,
+        .wire_call_id = "toolu_defer_test",
+        .is_root_turn = true,
+    };
+}
+
+test "bench-r21: a deny rule does not turn an honoured defer into a denial" {
+    // The place the published prose and the observed behaviour pull apart, and
+    // the reason the `.deferred` arm returns ABOVE the rule engine and stays
+    // there. "PreToolUse hook decisions don't bypass permission rules. Claude
+    // Code evaluates deny and ask rules regardless of what a PreToolUse hook
+    // returns: a matching deny rule blocks the call" reads like a deferral
+    // should come back as a denial. Black-box against the reference it does
+    // not: `deny: ["Bash(mkdir:*)"]` plus a `defer` hook ends the turn after
+    // ONE request with `stop_reason: "tool_deferred"`, `subtype: "success"`,
+    // `permission_denials: []` and a `deferred_tool_use` naming the denied
+    // command -- byte-for-byte the envelope it produces with no rule at all --
+    // while the directory is still never created. The same rule with no hook
+    // denies the call and takes a second turn, so the rule is live.
+    //
+    // So the rule keeps the only guarantee it makes here: nothing executes.
+    // What it does not do is re-describe a pending call as a refused one.
+    // Pinned end-to-end by
+    // `bench/scenarios/hooks/pretooluse-defer-decision-outranks-a-deny-rule`;
+    // this is the gate-level half, so a change here fails without a bench run.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addSettingsFileRuleString(.deny, .global, "Bash(mkdir:*)", "/w/.zcode/settings.json", "user settings");
+
+    var case = deferCase("command=mkdir deferred-and-denied");
+    case.rules = &rules;
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, case, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.deferred);
+    // The load-bearing half of the deny rule, which the deferral does not
+    // weaken: the command does not run.
+    try testing.expect(!trace.executed);
+    try expectFileInCwd(alloc, cwd, "deferred-and-denied", false);
+}
+
+test "bench-r21: the permission mode does not turn an honoured defer into a denial" {
+    // The same observation for the mode rather than the rule store, and the
+    // reason `modeVetoesCall`'s "every authorizing path is below me" list
+    // exempts the `.deferred` arm instead of being called from it. Plan mode's
+    // edit block is the strongest form of the question -- it is the one verdict
+    // "an allow rule cannot lift", kept "wherever Claude Code runs without an
+    // interactive terminal, including non-interactive runs with `-p`" -- and a
+    // `defer` on a `Write` under `--permission-mode plan` still comes back from
+    // the reference as `stop_reason: "tool_deferred"` with the file unwritten.
+    // The arm authorizes nothing, so the veto has nothing to veto.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var case = deferCase("path=plan-deferred.txt\ncontent=x");
+    case.tool_name = "Write";
+    case.approval_mode = "plan";
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, case, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.deferred);
+    try testing.expect(!trace.executed);
+    try expectFileInCwd(alloc, cwd, "plan-deferred.txt", false);
+}
+
+test "bench-r21: a defer a child runtime cannot honour is refused, not silently skipped" {
+    // `deferDecisionHonoured` without a root-turn condition honoured a `defer`
+    // in a CHILD runtime -- an Agent/Task subagent, a forked skill, a
+    // background agent -- whose outcome is then thrown away: ending the
+    // child's turn tells no host anything, the parent frees the child's traces
+    // without merging them, `stop_reason` stays `end_turn`, and the call is
+    // silently skipped. Out of the documented scope, so it falls through
+    // `resolvePreToolHookAction` to `.ask`, and an unattended run with nobody
+    // to ask refuses it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var case = deferCase("command=mkdir child-deferred");
+    case.is_root_turn = false; // a child runtime's turn
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, case, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(!trace.deferred);
+    try testing.expect(!trace.executed);
+    try expectFileInCwd(alloc, cwd, "child-deferred", false);
+}
+
+test "bench-r21: the root turn's defer is still honoured, with no rule in the picture" {
+    // The counterweight to the three above: the shape the decision IS
+    // documented for still ends the turn with a resumable pending call, so the
+    // new conditions cannot have been bought by switching `defer` off.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, deferCase("command=mkdir root-deferred"), &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.deferred);
+    try testing.expect(!trace.executed);
+    try testing.expectEqualStrings(DEFERRED_TOOL_OUTPUT, trace.output);
+    // "For `allow` and `defer`, written to the debug log only": the hook's own
+    // words stay out of the model- and user-facing notice.
+    try testing.expect(std.mem.indexOf(u8, trace.output, "the host application decides") == null);
+    try expectFileInCwd(alloc, cwd, "root-deferred", false);
+}
+
+test "bench-r21: an allow rule still loses to a defer the session honours" {
+    // The precedence the early return exists for, kept by the deny-only
+    // re-check: `deny > defer > ask > allow`, so `permissions.allow:
+    // ["Bash(mkdir:*)"]` -- which authorises this exact command on its own --
+    // must not run it and then report it as pending.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(env_root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, env_root);
+    defer env_ov.deinit();
+
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    try rules.addSettingsFileRuleString(.allow, .global, "Bash(mkdir:*)", "/w/.zcode/settings.json", "user settings");
+
+    var case = deferCase("command=mkdir allowed-but-deferred");
+    case.rules = &rules;
+
+    var cwd: []u8 = &.{};
+    var trace = try runPermissionRequestCase(alloc, &tmp, case, &cwd);
+    defer alloc.free(cwd);
+    defer trace.deinit(alloc);
+
+    try testing.expect(trace.deferred);
+    try testing.expect(!trace.executed);
+    try expectFileInCwd(alloc, cwd, "allowed-but-deferred", false);
 }
 
 /// Test helper: write `body` into `dir` at `sub_path` with the executable bit
@@ -11833,6 +12305,14 @@ const PermissionRequestCase = struct {
     /// Lines of an enterprise policy file (`blocked_tool = ...`,
     /// `blocked_shell_pattern = ...`), or null for the default policy.
     policy_lines: ?[]const u8 = null,
+    /// The three `ToolExecContext` fields a `PreToolUse` `defer` case needs to
+    /// describe the shape the decision is documented for: one model-minted
+    /// call in the round, on the turn the host is waiting on. The defaults
+    /// describe a call with no model round behind it, which is what every
+    /// other case here is.
+    round_tool_calls: usize = 0,
+    wire_call_id: []const u8 = "",
+    is_root_turn: bool = false,
 };
 
 /// Stand up a hermetic ToolExecContext with a user-scope `PermissionRequest`
@@ -11926,6 +12406,9 @@ fn runPermissionRequestCase(
         .control_plane_token = "",
         .is_git_repo = false,
         .session_id = "sess-permreq-1",
+        .round_tool_calls = case.round_tool_calls,
+        .wire_call_id = case.wire_call_id,
+        .is_root_turn = case.is_root_turn,
     };
 
     const trace = try executeToolCall(ctx, case.tool_name, case.tool_args);

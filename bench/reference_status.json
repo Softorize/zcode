@@ -1866,6 +1866,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "pretooluse-defer-decision-outranks-a-deny-rule": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "pretooluse-defer-decision-outranks-an-allow-rule": {
       "category": "hooks",
       "status": "pass"

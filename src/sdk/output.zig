@@ -389,6 +389,23 @@ pub const Result = struct {
     duration_api_ms: i64 = 0,
     /// Why the turn stopped (e.g. "end_turn", "max_turns"). Empty -> omitted.
     stop_reason: []const u8 = "",
+    /// The tool call a `PreToolUse` hook deferred, on the one result a
+    /// `stop_reason: "tool_deferred"` turn writes.
+    ///
+    /// Documented: "The tool doesn't execute. The turn ends with a result
+    /// carrying `stop_reason: "tool_deferred"`, and the pending tool call
+    /// stays in the transcript. ... The `deferred_tool_use` field carries the
+    /// tool's id, name, and input."
+    ///
+    /// Its own field beside `stop_reason` rather than a reuse of
+    /// `permission_denials`, because a deferral is not a refusal: the host is
+    /// expected to RESUME this call, which it can only do if it is told which
+    /// call it is. `stop_reason` alone says a call is pending without naming
+    /// it, which is the same amount of information a denial already gave.
+    ///
+    /// Null on every other result, so the key is absent exactly when no call
+    /// is waiting. See `DeferredToolUse` for who owns its strings.
+    deferred_tool_use: ?DeferredToolUse = null,
     /// HTTP status of the API failure that ended the run, when one did.
     /// Null -> the `api_error_status` key is omitted, which is what a run
     /// that never hit an API error should say. A documented
@@ -439,6 +456,27 @@ pub const Result = struct {
     /// default spelled onto a normal failure would send it down the wrong
     /// branch. Only `serializeStartupFailureResult` sets it.
     startup_failure_reason: ?StartupFailureReason = null,
+};
+
+/// `result.deferred_tool_use`: the pending tool call a `PreToolUse` hook's
+/// `permissionDecision: "defer"` handed back to the host -- "the tool's id,
+/// name, and input".
+///
+/// `input_json` is the call's arguments as a raw JSON object, written through
+/// verbatim rather than re-encoded, so the host resumes the call with the
+/// arguments the model actually sent. Empty -> the `input` key is omitted,
+/// which is the honest answer for a call whose arguments could not be
+/// rendered as JSON; an empty object would claim the call took none.
+///
+/// Ownership follows the builder's own free function, exactly as `result_text`
+/// and `session_id` on `Result` do: `sdk/headless.runTurn` borrows from the
+/// turn's `tool_events` (so `freeResult` frees nothing here), while
+/// `session_mgmt`'s two builders own their copy (so `freeHeadlessResult` frees
+/// it). Both free functions say so.
+pub const DeferredToolUse = struct {
+    id: []const u8,
+    name: []const u8,
+    input_json: []const u8 = "",
 };
 
 /// One entry in `result.permission_denials`. Mirrors SDKPermissionDenialSchema.
@@ -518,6 +556,22 @@ pub fn serializeResult(
     if (result.stop_reason.len > 0) {
         try w.writeAll(",\"stop_reason\":");
         try writeJsonString(w, result.stop_reason);
+    }
+
+    // Emitted beside `stop_reason`, and only when a call is actually pending:
+    // the two are read together ("stop_reason: tool_deferred" tells a host to
+    // look here) and a `null` or empty object here would tell it a call is
+    // waiting that it cannot name.
+    if (result.deferred_tool_use) |d| {
+        try w.writeAll(",\"deferred_tool_use\":{\"id\":");
+        try writeJsonString(w, d.id);
+        try w.writeAll(",\"name\":");
+        try writeJsonString(w, d.name);
+        if (d.input_json.len > 0) {
+            try w.writeAll(",\"input\":");
+            try w.writeAll(d.input_json);
+        }
+        try w.writeAll("}");
     }
 
     if (result.structured_output_json.len > 0) {
@@ -1954,6 +2008,60 @@ test "serializeResult: permission_denials array carries entries" {
     try testing.expectEqual(@as(usize, 1), arr.items.len);
     try testing.expectEqualStrings("Bash", arr.items[0].object.get("tool_name").?.string);
     try testing.expectEqualStrings("tu-1", arr.items[0].object.get("tool_use_id").?.string);
+}
+
+test "bench-r21: serializeResult carries deferred_tool_use beside stop_reason" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{
+        .subtype = .success,
+        .stop_reason = "tool_deferred",
+        .deferred_tool_use = .{
+            .id = "toolu_defer_1",
+            .name = "Bash",
+            .input_json = "{\"command\":\"mkdir deferred\"}",
+        },
+    }, &.{});
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    // A clean end, not a failure -- that is what makes the call resumable.
+    try testing.expectEqualStrings("success", obj.get("subtype").?.string);
+    try testing.expectEqual(false, obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("tool_deferred", obj.get("stop_reason").?.string);
+    const d = obj.get("deferred_tool_use").?.object;
+    try testing.expectEqualStrings("toolu_defer_1", d.get("id").?.string);
+    try testing.expectEqualStrings("Bash", d.get("name").?.string);
+    // `input` is the raw JSON object, written through verbatim.
+    try testing.expectEqualStrings("mkdir deferred", d.get("input").?.object.get("command").?.string);
+    // A deferral is not a denial, so nothing lands in the denial array.
+    try testing.expectEqual(@as(usize, 0), obj.get("permission_denials").?.array.items.len);
+}
+
+test "bench-r21: serializeResult omits deferred_tool_use when no call is pending" {
+    const allocator = testing.allocator;
+    const line = try serializeResult(allocator, .{ .subtype = .success, .stop_reason = "end_turn" }, &.{});
+    defer allocator.free(line);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    // Absent, not null: a host that reads the key at all reads it to decide
+    // whether something needs resuming.
+    try testing.expect(parsed.value.object.get("deferred_tool_use") == null);
+
+    // And the `input` key is omitted rather than faked when the call's
+    // arguments could not be rendered as a JSON object.
+    const no_input = try serializeResult(allocator, .{
+        .subtype = .success,
+        .stop_reason = "tool_deferred",
+        .deferred_tool_use = .{ .id = "toolu_x", .name = "Bash" },
+    }, &.{});
+    defer allocator.free(no_input);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, no_input, .{});
+    defer p2.deinit();
+    const d2 = p2.value.object.get("deferred_tool_use").?.object;
+    try testing.expectEqualStrings("toolu_x", d2.get("id").?.string);
+    try testing.expect(d2.get("input") == null);
 }
 
 test "serializeInit: system init carries tools, model, cwd, version" {

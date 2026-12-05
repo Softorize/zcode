@@ -663,7 +663,16 @@ fn capSite(dir: ?[]const u8, event: HookEvent, label: []const u8) hook_output_ca
 /// Permission outcome surfaced from a hook's `hookSpecificOutput.permissionDecision`
 /// (hooks-20). `.deny` is the only one the runtime currently blocks on; `.allow`
 /// and `.ask` are carried here for the Task 9 permission-engine wiring.
-pub const HookPermission = enum { none, allow, deny, ask };
+///
+/// `.deferred` is the wire value `"defer"`: "ends the turn so the tool can be
+/// resumed later, and requires non-interactive mode with the `-p` flag". It is
+/// not a shade of `.ask` and not a shade of `.none` -- it is answered ABOVE the
+/// permission engine (`agent_tools.executeToolCall`'s `pre_hook_action`
+/// switch), which is what makes the documented precedence
+/// `deny > defer > ask > allow` hold against a matching allow RULE. Carried as
+/// its own value for that reason: while `defer` parsed as `.none`, the call
+/// fell through to the ordinary approval flow and an allow rule ran it.
+pub const HookPermission = enum { none, allow, deny, ask, deferred };
 
 pub const HookRunResult = struct {
     ran: bool,
@@ -898,6 +907,7 @@ fn mapPermission(pd: hook_io.PermissionDecision) HookPermission {
         .allow => .allow,
         .deny => .deny,
         .ask => .ask,
+        .deferred => .deferred,
         .none => .none,
     };
 }
@@ -5141,6 +5151,30 @@ test "bench-r17: only SessionStart can carry an initialUserMessage" {
     );
     defer pt.deinit(alloc);
     try testing.expect(pt.initial_user_message == null);
+}
+
+test "bench-r21: a PreToolUse defer reaches the result as HookPermission.deferred" {
+    // The whole gap this closes: `defer` used to parse as `.none`, i.e. "this
+    // hook decided nothing", and the call then fell through to the ordinary
+    // approval flow where an allow rule could run it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    var result = try runContractHook(alloc, &tmp,
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"defer\",\"permissionDecisionReason\":\"the host decides\"}}'"}]}]}}
+    );
+    defer result.deinit(alloc);
+    try testing.expectEqual(HookPermission.deferred, result.permission);
+    try testing.expectEqualStrings("the host decides", result.permission_reason.?);
+    // A deferral is not a block: the hook exited 0 and refused nothing.
+    try testing.expect(!result.blocked);
+    try testing.expectEqual(HookPermission.deferred, mapPermission(.deferred));
 }
 
 test "a PermissionRequest allow carries its updatedPermissions entries" {

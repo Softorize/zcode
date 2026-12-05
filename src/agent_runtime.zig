@@ -240,6 +240,22 @@ pub const ToolTrace = struct {
     /// carry `is_error: true`, which the executed/approved flags alone cannot
     /// express. Defaults false, so every existing producer is unchanged.
     tool_error: bool = false,
+    /// True when a `PreToolUse` hook answered `permissionDecision: "defer"`
+    /// for this call: it did not run, it was not refused, and the host
+    /// application is expected to resume it.
+    ///
+    /// Its own flag rather than a sixth `ApprovalState`, because the two
+    /// answer different questions and both answers are needed. The approval
+    /// state stays `.blocked` -- honestly, nothing authorised this call -- so
+    /// every consumer that asks "did this run?" keeps the same answer it had.
+    /// What this flag changes is the two places where a deferral is NOT a
+    /// refusal: the turn ends with `stop_reason: "tool_deferred"` instead of
+    /// carrying on, and the call is reported under the result envelope's
+    /// `deferred_tool_use` rather than its `permission_denials`.
+    ///
+    /// False everywhere else, so a trace that merely failed to get approval is
+    /// unaffected.
+    deferred: bool = false,
     /// The `tool_use` id the MODEL minted for this call, when the response
     /// carried one (`parse_helpers.ToolCall.id`). Empty for a call that came
     /// from the text-protocol fallback or was synthesized locally.
@@ -383,6 +399,19 @@ pub const TerminalReason = enum {
     /// ship as `subtype:"success"`, `is_error:false`, exit 0, which told every
     /// pipeline that greps for those that the run had worked.
     empty_model_output,
+    /// A `PreToolUse` hook answered `permissionDecision: "defer"`, so the turn
+    /// ended with the pending tool call handed back to the host application:
+    /// "The tool doesn't execute. The turn ends with a result carrying
+    /// `stop_reason: "tool_deferred"`, and the pending tool call stays in the
+    /// transcript."
+    ///
+    /// The ONE non-`.completed` reason that is not a failure. Every other one
+    /// above means the turn produced no answer and something went wrong; this
+    /// one means the turn did exactly what a configured hook asked it to, so
+    /// it reports `subtype: "success"`, `is_error: false` and exit 0 -- see
+    /// `terminalReasonIsFailure` and `sdk/headless.mapTerminalReason`, which
+    /// a test pins to each other.
+    tool_deferred,
 };
 
 /// Did the turn END IN FAILURE -- i.e. is its `final_text` a diagnosis rather
@@ -395,7 +424,23 @@ pub const TerminalReason = enum {
 /// `terminalReasonAgreesWithSdkMapping` test over there keeps the two from
 /// drifting apart.
 pub fn terminalReasonIsFailure(reason: TerminalReason) bool {
-    return reason != .completed;
+    // `.tool_deferred` joins `.completed` on the success side: a hook asked
+    // for the turn to end with the call pending, and it did. Nothing failed,
+    // so a `--print` caller must not be told otherwise.
+    return reason != .completed and reason != .tool_deferred;
+}
+
+/// The index of the first trace in `traces` whose call a `PreToolUse` hook
+/// deferred, or null when none did.
+///
+/// Its own function so the round loop's break and the result builders in
+/// `sdk/headless` ask the same question of the same data, rather than each
+/// re-deriving "which call is pending" from a different field.
+pub fn firstDeferredTraceIndex(traces: []const ToolTrace) ?usize {
+    for (traces, 0..) |t, idx| {
+        if (t.deferred) return idx;
+    }
+    return null;
 }
 
 pub const TurnResult = struct {
@@ -2143,6 +2188,13 @@ pub const AgentRuntime = struct {
     /// model's own id rather than one zcode invented. Borrowed from the
     /// round's parsed response, which outlives the dispatch.
     active_wire_call_id: []const u8 = "",
+    /// How many `tool_use` blocks the response that asked for the call
+    /// currently being dispatched carried, or 0 between calls. Set beside
+    /// `active_wire_call_id` and read by `buildToolExecContext` into
+    /// `ToolExecContext.round_tool_calls`, whose doc comment names its one
+    /// consumer: a `PreToolUse` hook's `defer` decision, which the docs scope
+    /// to a round that made a single call.
+    active_round_tool_calls: usize = 0,
 
     /// bench-r15: which deferred tool schemas `ToolSearch` has handed this
     /// session. Written by the `ToolSearch` handler (through
@@ -3846,6 +3898,14 @@ pub const AgentRuntime = struct {
         // what it does not get is another turn.
         if (terminalReasonIsFailure(first_turn.terminal_reason)) return null;
 
+        // `.tool_deferred` is not a failure, so the check above lets it
+        // through -- and it must not. A deferral's entire contract is "the
+        // turn ends, nothing more is asked of the model, and the host resumes
+        // the pending call". A follow-up turn would make exactly the request
+        // the deferral exists to prevent, and would then report `end_turn`
+        // over the top of a call still waiting for its host.
+        if (first_turn.terminal_reason == .tool_deferred) return null;
+
         if (!agent_tools.shouldTakeBackgroundFollowUpTurn(.{
             .interactive = self.interactive,
             .depth = self.depth,
@@ -4171,6 +4231,13 @@ pub const AgentRuntime = struct {
         // after one tool round did not run out of rounds, and the Stop hook
         // must not force-continue a run a hook just asked to end.
         var hook_stop_requested = false;
+        // A `PreToolUse` hook's `defer` decision ended the round loop with a
+        // tool call still pending. Like `hook_stop_requested` above this is
+        // not a failure, and the downstream stops must not re-label it: a turn
+        // that ended on a deferral did not run out of rounds, and the Stop
+        // hook must not force-continue it -- the next model request is exactly
+        // what the deferral exists to prevent.
+        var deferred_requested = false;
         // Phase 22 (agent-loop-deep-11): machine-readable terminal reason. Set at
         // each terminal break (USD-cap / structured-output-cap / max-rounds);
         // normal completion leaves the default `.completed`. Returned on the
@@ -6512,7 +6579,11 @@ pub const AgentRuntime = struct {
                     // `tool_use_id`. Cleared on the way out so a later call
                     // with no wire id cannot inherit this one's.
                     self.active_wire_call_id = call.id;
-                    defer self.active_wire_call_id = "";
+                    self.active_round_tool_calls = parsed.tool_calls.len;
+                    defer {
+                        self.active_wire_call_id = "";
+                        self.active_round_tool_calls = 0;
+                    }
                     // permissions#agent-subagents: the four handlers below are
                     // dispatched here rather than through
                     // `executeToolCallDispatch`, so they never saw the
@@ -6665,6 +6736,28 @@ pub const AgentRuntime = struct {
                     self.firePostToolBatchHook(traces.items[round_trace_start..]);
                 }
 
+                // A `PreToolUse` hook answered `permissionDecision: "defer"`
+                // for one of this round's calls: "The tool doesn't execute.
+                // The turn ends with a result carrying `stop_reason:
+                // "tool_deferred"`". So the turn ends HERE, with no further
+                // model request -- that "no second request" is the contract a
+                // host depends on, since the pending call is the host's to
+                // resume and re-asking the model would have it work around a
+                // call that is still waiting.
+                //
+                // Deliberately AFTER the `tool_result` emitter above rather
+                // than before it: the wire conversation must stay well-formed
+                // (every `tool_use` answered) or a resumed session's first
+                // request is invalid. The deferred call's answer is the
+                // "did not run" notice from `agent_tools`, which nothing ever
+                // sends -- this break is above every path that would.
+                if (firstDeferredTraceIndex(traces.items[round_trace_start..]) != null) {
+                    deferred_requested = true;
+                    terminal_reason = .tool_deferred;
+                    emitProgress(reporter, "tool call deferred to the host (PreToolUse defer)");
+                    break;
+                }
+
                 if (strict_violation_any) {
                     try self.appendHistoryTurn(.assistant, "Strict mode violation: one or more tool invocations were denied or blocked.");
                     break;
@@ -6799,7 +6892,7 @@ pub const AgentRuntime = struct {
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and !hook_stop_requested and
+                !api_error_break and !hook_stop_requested and !deferred_requested and
                 stop_hook_continuations < max_stop_hook_continuations)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
@@ -6860,7 +6953,7 @@ pub const AgentRuntime = struct {
         // whole reason the cap is not re-derived from the reported round
         // count in the result builders (sdk/headless.mapTerminalReason,
         // `max_turns_is_not_re_derived`).
-        if (!hook_stop_requested and (rounds >= round_budget or
+        if (!hook_stop_requested and !deferred_requested and (rounds >= round_budget or
             (last_response_requested_tools and model_round_trips >= round_budget)))
         {
             // Phase 22 (agent-loop-deep-11): promote the max-rounds stop from an
@@ -6887,6 +6980,20 @@ pub const AgentRuntime = struct {
             const next_final_text = try self.allocator.dupe(u8, max_rounds_msg);
             self.allocator.free(final_text);
             final_text = next_final_text;
+        }
+
+        // A deferred turn has no assistant answer: the model's last response
+        // was the tool call that is now pending with the host. Leaving
+        // `final_text` empty printed nothing at all in `--output-format text`,
+        // so the pending call's own "did not run" notice stands in. The
+        // machine-readable half of the outcome travels separately, on
+        // `stop_reason` and `deferred_tool_use`.
+        if (deferred_requested and std.mem.trim(u8, final_text, " \t\r\n").len == 0) {
+            if (firstDeferredTraceIndex(traces.items)) |idx| {
+                const notice = try self.allocator.dupe(u8, traces.items[idx].output);
+                self.allocator.free(final_text);
+                final_text = notice;
+            }
         }
 
         // ── Output contract: a turn may not end on an unexecuted tool call ──
@@ -10430,6 +10537,13 @@ pub const AgentRuntime = struct {
         return .{
             .allocator = self.allocator,
             .wire_call_id = self.active_wire_call_id,
+            .round_tool_calls = self.active_round_tool_calls,
+            // Is the turn this call belongs to the one the HOST is waiting on?
+            // Only the root runtime's turn ends the run; a child's ends inside
+            // the parent's and its traces are freed without being merged, so a
+            // whole-turn outcome decided there reaches nobody. Read by
+            // `deferDecisionHonoured` -- see `ToolExecContext.is_root_turn`.
+            .is_root_turn = self.depth == 0,
             .cwd = self.shell_cwd,
             .cfg = self.cfg,
             .policy = self.policy,
@@ -16895,6 +17009,73 @@ test "bench-r1 headless-contract: apiErrorDetail surfaces what the API actually 
     // Nothing captured -> nothing claimed. Never a fabricated detail.
     try testing.expect(apiErrorDetail(alloc, "") == null);
     try testing.expect(apiErrorDetail(alloc, "   \n\t") == null);
+}
+
+test "bench-r21: a deferred turn is a success, and the pending call is findable" {
+    // `.tool_deferred` is the one non-`.completed` reason the loop must NOT
+    // report as a failure: a configured hook asked for the turn to end with
+    // the call pending, and it did. The agreement with
+    // `sdk/headless.mapTerminalReason` is pinned by that module's own
+    // `terminalReasonAgreesWithSdkMapping` test.
+    try testing.expect(!terminalReasonIsFailure(.tool_deferred));
+    try testing.expect(!terminalReasonIsFailure(.completed));
+    try testing.expect(terminalReasonIsFailure(.max_turns));
+
+    // The round loop and the result builders ask the same question of the
+    // same data: WHICH call is pending.
+    const traces = [_]ToolTrace{
+        .{
+            .name = @constCast("Read"),
+            .args = @constCast("path=a"),
+            .risk = .LOW,
+            .approval_state = .auto_approved,
+            .executed = true,
+            .duration_ms = 0,
+            .output = @constCast("ok"),
+        },
+        .{
+            .name = @constCast("Bash"),
+            .args = @constCast("command=mkdir deferred"),
+            .risk = .MEDIUM,
+            .approval_state = .blocked,
+            .executed = false,
+            .duration_ms = 0,
+            .output = @constCast("Deferred to the host application"),
+            .deferred = true,
+        },
+    };
+    try testing.expectEqual(@as(?usize, 1), firstDeferredTraceIndex(&traces));
+    // A refused call is not a deferred one: `deferred` defaults false, so a
+    // trace that merely failed to get approval never ends a turn this way.
+    try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(traces[0..1]));
+    try testing.expectEqual(@as(?usize, null), firstDeferredTraceIndex(&.{}));
+}
+
+test "bench-r21: only the root runtime's turn is a root turn to the permission gate" {
+    // The wiring behind `agent_tools.ToolExecContext.is_root_turn`, which
+    // `deferDecisionHonoured` reads. It matters because ending a turn is only
+    // an answer to the host when the turn being ended is the run's own: a
+    // child's `.tool_deferred` ends the child's loop, and `spawnSubagent`
+    // frees the child's traces without merging them, so `firstDeferredTraceIndex`
+    // on the parent never sees it and no `deferred_tool_use` is emitted.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    h.runtime.depth = 0;
+    try testing.expect(h.runtime.buildToolExecContext().is_root_turn);
+    // An Agent/Task subagent, a forked skill, a background agent: every child
+    // runtime is spawned with `child.depth = self.depth + 1`.
+    h.runtime.depth = 1;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
+    h.runtime.depth = 3;
+    try testing.expect(!h.runtime.buildToolExecContext().is_root_turn);
 }
 
 test "bench-r1 headless-contract: findStructuredOutputCall recognizes the tool and its dispatch synonym" {
