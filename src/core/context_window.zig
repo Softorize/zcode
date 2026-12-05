@@ -34,6 +34,123 @@ pub fn discoveryDisabled() bool {
     return env.isTruthy(env.getenv(DISABLE_DISCOVERY_ENV));
 }
 
+/// "Override the context window size Claude Code assumes for the active
+/// model. ... Use this when routing to a model through `ANTHROPIC_BASE_URL`
+/// whose context window does not match the built-in size for its name"
+/// (code.claude.com/docs/en/env-vars).
+///
+/// It is the only answer to the case nothing else can reach: a gateway or a
+/// self-hosted endpoint that serves a SMALLER window than the id suggests and
+/// reports nothing on `/v1/models`. Discovery cannot see such a limit --
+/// "Claude Code can't detect a lower limit that the gateway or the server
+/// behind it enforces" -- so without this reader a fleet behind one either
+/// compacts far too late or sends a request the endpoint refuses.
+pub const MAX_CONTEXT_TOKENS_ENV = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+
+/// The window `CLAUDE_CODE_MAX_CONTEXT_TOKENS` declares, or null when it is
+/// unset, blank, not a number, or zero. A nonsense value is ignored rather
+/// than fatal: it is ambient environment, not a command line, and the
+/// documented fallback for an unusable value is the window the session would
+/// otherwise have had.
+pub fn declaredWindowFromEnv() ?usize {
+    const raw = env.getenv(MAX_CONTEXT_TOKENS_ENV) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const parsed = std.fmt.parseInt(usize, trimmed, 10) catch return null;
+    if (parsed == 0) return null;
+    return parsed;
+}
+
+/// The Claude model-version stems zcode knows, as they appear inside a model
+/// id. Recognition is what decides whether `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+/// applies on its own, and the docs define it by what the id RESOLVES to:
+/// "an ID that contains a Claude model name that Claude Code knows, such as
+/// `anthropic/claude-opus-4-8`, `us.anthropic.claude-...-v1:0`, or the dated
+/// `claude-sonnet-4-5@20250929`, resolves to that model"
+/// (model-config, "Which IDs CLAUDE_CODE_MAX_CONTEXT_TOKENS applies to").
+///
+/// So the test is a substring one, not a prefix one -- a provider prefix, a
+/// date suffix and a `v1:0` tail all leave the model name intact in the
+/// middle. And it is a test against KNOWN names rather than against
+/// `claude-`: the docs' own example of an id the variable applies to on its
+/// own is `claude-sonnet-latest`, which starts with `claude-` and names no
+/// model zcode knows.
+///
+/// Family-version granularity (`claude-opus-4`, not `claude-opus-4-6`)
+/// because a gateway routinely extends the version with a release date, and
+/// because a family version zcode does NOT know -- a model newer than this
+/// build -- must stay unrecognised: that is the case the docs answer with
+/// "run `claude update`", and the one where an operator's declared window is
+/// the only correct number. The spellings are the ones the tree's own
+/// catalogs name: `providers/anthropic.zig`'s advertised list,
+/// `model_alias.zig`'s family defaults and retired-Opus remap, and
+/// `model_fallback_suggestion.zig`'s chain.
+const KNOWN_MODEL_STEMS = [_][]const u8{
+    "claude-opus-4",
+    "claude-opus-5",
+    "claude-sonnet-4",
+    "claude-sonnet-5",
+    "claude-haiku-4",
+    "claude-haiku-5",
+    "claude-fable-5",
+    "claude-3-opus",
+    "claude-3-sonnet",
+    "claude-3-haiku",
+    "claude-3-5-sonnet",
+    "claude-3-5-haiku",
+    "claude-3-7-sonnet",
+};
+
+/// Does `model` resolve to a Claude model zcode knows?
+///
+/// Case-insensitive, because a provider's or gateway's spelling of a model id
+/// is not ours to normalise (see `model_alias.zig`'s case note) and the docs
+/// read `[1m]` "in any casing" for the neighbouring test.
+pub fn recognizesModelId(model: []const u8) bool {
+    const base = std.mem.trim(u8, model_alias.stripOneM(model), " \t\r\n");
+    if (base.len == 0) return false;
+    // A bare family alias names a model by definition: `model_alias.resolve`
+    // turns it into one. Callers normally resolve before reaching here, so
+    // this is the belt for one that did not.
+    for (model_alias.MODEL_FAMILY_ALIASES) |alias| {
+        if (std.ascii.eqlIgnoreCase(base, alias)) return true;
+    }
+    for (KNOWN_MODEL_STEMS) |stem| {
+        if (std.ascii.findIgnoreCase(base, stem) != null) return true;
+    }
+    return false;
+}
+
+/// The declared window, when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to
+/// `model` on its own -- otherwise null.
+///
+/// The docs split the variable three ways ("Which IDs
+/// `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to"):
+///
+///   * an id zcode does not recognise, with no `[1m]`: "the variable applies
+///     on its own and proactive compaction continues at the declared window";
+///   * an id zcode does not recognise WITH `[1m]`, in any casing: a 1M window
+///     is assumed and "a value under 1M in the variable doesn't apply on its
+///     own"; setting `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` then "sizes the ID
+///     like the same ID without `[1m]`, so `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+///     applies". `model_alias.has1mContext` already answers that pair --
+///     `resolveForModel`'s `[1m]` arm returns 1M ahead of this call and goes
+///     silent once the disable switch is set -- so nothing here repeats it.
+///   * an id that resolves to a model zcode knows: the variable "takes effect
+///     only when you also set `DISABLE_COMPACT`, which disables all
+///     compaction". zcode has no `DISABLE_COMPACT` switch (`DISABLE_AUTO_COMPACT`
+///     is a different, separately documented variable covering automatic
+///     compaction only), so that arm cannot be reached here and a recognised
+///     id keeps the window its name implies. Ignoring the variable is also the
+///     conservative direction: it leaves the model's real window in force
+///     rather than letting an environment value shrink or stretch a window
+///     zcode already knows.
+pub fn declaredWindowFor(model: []const u8) ?usize {
+    const declared = declaredWindowFromEnv() orelse return null;
+    if (recognizesModelId(model)) return null;
+    return declared;
+}
+
 /// One model the session could run, and the window it would get.
 pub const CatalogItem = struct {
     id: []u8,
@@ -106,11 +223,22 @@ pub fn appendCatalogModel(
 /// suffix over the catalog (reference getContextWindowForModel,
 /// utils/context.ts:51-98). The `[1m]` suffix wins over the catalog/hardcoded
 /// default and yields 1,000,000 tokens; it honors the
-/// CLAUDE_CODE_DISABLE_1M_CONTEXT switch via model_alias.has1mContext. Otherwise
-/// the catalog entry's context_window is used; if the model is absent from the
-/// catalog (or its entry is 0) the current window is preserved.
+/// CLAUDE_CODE_DISABLE_1M_CONTEXT switch via model_alias.has1mContext.
+///
+/// Then `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, where it applies (see
+/// `declaredWindowFor`). It sits ABOVE the catalog, including the
+/// `discovered_authoritative` tier, because it is the operator stating the
+/// window their endpoint really serves for an id zcode cannot place -- the
+/// case the docs give it ("Claude Code can't detect a lower limit that the
+/// gateway or the server behind it enforces"), which a listing by definition
+/// did not report. An explicit declaration outranks an inferred number.
+///
+/// Otherwise the catalog entry's context_window is used; if the model is
+/// absent from the catalog (or its entry is 0) the current window is
+/// preserved.
 pub fn resolveForModel(model: []const u8, catalog: []const CatalogItem, current_window: usize) usize {
     if (model_alias.has1mContext(model)) return 1_000_000;
+    if (declaredWindowFor(model)) |declared| return declared;
     for (catalog) |entry| {
         if (std.mem.eql(u8, entry.id, model)) {
             if (entry.context_window > 0) return entry.context_window;
@@ -196,7 +324,110 @@ pub const PROBE_TIMEOUT_MS: u32 = 5_000;
 
 const testing = std.testing;
 
+/// Pin every environment input this module's window arithmetic reads to
+/// "unset", so a declared-window assertion does not depend on the environment
+/// the test runner inherited (or on what an earlier test left behind).
+fn pinWindowEnvUnsetForTest() !void {
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "");
+    try env.setOverride("CLAUDE_CODE_DISABLE_1M_CONTEXT", "");
+}
+
+test "context_window: recognition is by known model name, not by a claude- prefix" {
+    // The ids the docs give as resolving to a model Claude Code knows: a
+    // provider prefix, a Bedrock-shaped id, and a dated Agent Platform id.
+    try testing.expect(recognizesModelId("claude-opus-4-6"));
+    try testing.expect(recognizesModelId("anthropic/claude-opus-4-8"));
+    try testing.expect(recognizesModelId("us.anthropic.claude-sonnet-4-5-20250929-v1:0"));
+    try testing.expect(recognizesModelId("claude-sonnet-4-5@20250929"));
+    // Casing is the provider's business, not ours.
+    try testing.expect(recognizesModelId("Claude-Sonnet-4-6"));
+    // The `[1m]` suffix is stripped before the test, so the same id with and
+    // without it is the same model.
+    try testing.expect(recognizesModelId("claude-opus-4-6[1m]"));
+
+    // The docs' own example of an id the variable applies to ON ITS OWN. It
+    // starts with `claude-` and names no model zcode knows, which is why a
+    // prefix test would get this wrong.
+    try testing.expect(!recognizesModelId("claude-sonnet-latest"));
+    // A gateway alias, and a family version newer than this build.
+    try testing.expect(!recognizesModelId("bench-gateway-model-v1"));
+    try testing.expect(!recognizesModelId("my-gateway-opus"));
+    try testing.expect(!recognizesModelId("claude-opus-9"));
+    try testing.expect(!recognizesModelId(""));
+}
+
+test "context_window: CLAUDE_CODE_MAX_CONTEXT_TOKENS corrects the window an unrecognised id assumes" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
+
+    const alloc = testing.allocator;
+    var catalog = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+    // The measured case: a gateway-shaped id behind `ANTHROPIC_BASE_URL`,
+    // seeded into the catalog with the configured 200,000 as every startup
+    // path does, against an endpoint that really serves 100,000.
+    try appendCatalogModel(alloc, &catalog, "bench-gateway-model-v1", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 200_000), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "100000");
+    try testing.expectEqual(@as(usize, 100_000), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+    // With no catalog at all -- the provider whose listing reports no window,
+    // which is the case the variable exists for.
+    try testing.expectEqual(@as(usize, 100_000), resolveForModel("bench-gateway-model-v1", &.{}, 200_000));
+
+    // It outranks a SERVED window too: an operator declaring the window is
+    // more specific evidence than a listing, and the limit the docs describe
+    // ("a lower limit that the gateway or the server behind it enforces") is
+    // exactly the one no listing reported.
+    try appendCatalogModel(alloc, &catalog, "bench-gateway-model-v1", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 100_000), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+
+    // An id that resolves to a model zcode knows keeps that model's window:
+    // the docs gate that arm behind `DISABLE_COMPACT`, which zcode has no
+    // switch for.
+    var known = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (known.items) |item| alloc.free(item.id);
+        known.deinit();
+    }
+    try appendCatalogModel(alloc, &known, "claude-sonnet-4-6", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 200_000), resolveForModel("claude-sonnet-4-6", known.items, 200_000));
+
+    // An unusable value is ignored rather than fatal: the window falls back
+    // to what the session would otherwise have had, which by now is the
+    // served 262,144 appended just above.
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "not-a-number");
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "0");
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "");
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
+}
+
+test "context_window: an unrecognised [1m] id assumes 1M until 1M context is turned off" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
+
+    try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "400000");
+    // "If Claude Code doesn't recognize the ID and the ID contains [1m] ...
+    // Claude Code assumes a 1M window for it. A value under 1M in the
+    // variable doesn't apply on its own."
+    try testing.expectEqual(@as(usize, 1_000_000), resolveForModel("my-gateway-opus[1m]", &.{}, 200_000));
+
+    // "To correct the window while keeping proactive compaction, also set
+    // CLAUDE_CODE_DISABLE_1M_CONTEXT=1. With that variable set, Claude Code
+    // sizes the ID like the same ID without [1m], so
+    // CLAUDE_CODE_MAX_CONTEXT_TOKENS applies."
+    try env.setOverride("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+    try testing.expectEqual(@as(usize, 400_000), resolveForModel("my-gateway-opus[1m]", &.{}, 200_000));
+}
+
 test "context_window: a served window outranks the configured one, an adapter guess does not" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
     const alloc = testing.allocator;
     var catalog = std.array_list.Managed(CatalogItem).init(alloc);
     defer {
@@ -229,6 +460,8 @@ test "context_window: a served window outranks the configured one, an adapter gu
 }
 
 test "context_window: applyToConfig writes the served window and refuses one it cannot hold" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
@@ -291,6 +524,8 @@ test "context_window: only the two adapters that can answer authoritatively are 
 }
 
 test "context_window: the excluded providers are excluded because their listing cannot move the window" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
     // The proof behind the gate above, as arithmetic rather than assertion:
     // a listing whose authority bit is clear arrives as `.discovered`, and
     // `appendCatalogModel` leaves the configured entry standing -- so

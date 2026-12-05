@@ -917,6 +917,12 @@ const SummarizerCtx = struct {
     adapter: *types.ProviderAdapter,
     model: []const u8,
     allocator: std.mem.Allocator,
+    /// bench-r18: the tool set the session advertises, so the summarisation
+    /// request is shaped like the conversation turn it is. Borrowed from the
+    /// caller, which owns it for the whole `forceCompaction` call; empty when
+    /// the set could not be assembled, which keeps a compaction possible
+    /// rather than skipping it.
+    tool_schemas: []const types.ToolSchema = &.{},
     called: bool = false,
     succeeded: bool = false,
 
@@ -928,7 +934,14 @@ const SummarizerCtx = struct {
     ) ?[]u8 {
         const self: *SummarizerCtx = @ptrCast(@alignCast(ctx));
         self.called = true;
-        const summary = compaction_mod.llmCompact(allocator, self.adapter, history, self.model, custom_instructions);
+        const summary = compaction_mod.llmCompact(
+            allocator,
+            self.adapter,
+            history,
+            self.model,
+            custom_instructions,
+            self.tool_schemas,
+        );
         self.succeeded = summary != null;
         return summary;
     }
@@ -2110,12 +2123,32 @@ pub const AgentRuntime = struct {
     /// startup for ten minutes. Every failure is swallowed: an endpoint with
     /// no `/v1/models` route keeps the configured window, which is the
     /// behaviour this had before.
+    /// bench-r18: the NETWORK probe is conditional, but the window DECISION is
+    /// not. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is resolved by the same
+    /// `context_window.resolveForModel` the probe feeds, and it exists for the
+    /// provider the probe skips: a gateway on the Anthropic wire
+    /// (`ANTHROPIC_BASE_URL`) whose listing reports no window. So the probe's
+    /// early returns now skip only the `/v1/models` GET, and
+    /// `applyToConfig` runs on every startup -- with an empty catalog when
+    /// there was nothing to list, which resolves to the `[1m]` arm, the
+    /// declared window, or the configured number, in that order.
     fn probeServedContextWindow(allocator: std.mem.Allocator, cfg: *const config_mod.Config) void {
         if (startup_context_window_probed) return;
         startup_context_window_probed = true;
+        if (cfg.default_model.len == 0) return;
+
+        var catalog = std.array_list.Managed(context_window_mod.CatalogItem).init(allocator);
+        defer {
+            for (catalog.items) |item| allocator.free(item.id);
+            catalog.deinit();
+        }
+        // Applied even when the listing below is skipped or fails, so a
+        // declared window still lands. `applyToConfig` is a no-op when
+        // nothing resolves to a different number.
+        defer context_window_mod.applyToConfig(@constCast(cfg), cfg.default_model, catalog.items);
+
         if (context_window_mod.discoveryDisabled()) return;
         if (!context_window_mod.providerReportsServedWindow(cfg.default_provider)) return;
-        if (cfg.default_model.len == 0) return;
 
         const providers = @import("providers/mod.zig");
         var overrides = agent_history.providerAdapterOverrides(cfg, cfg.default_provider, false);
@@ -2130,11 +2163,6 @@ pub const AgentRuntime = struct {
         const discovered = providers.listModelsCached(allocator, &adapter, cfg.default_provider) catch return;
         defer providers.freeModelInfos(allocator, discovered);
 
-        var catalog = std.array_list.Managed(context_window_mod.CatalogItem).init(allocator);
-        defer {
-            for (catalog.items) |item| allocator.free(item.id);
-            catalog.deinit();
-        }
         // The configured number first, so the authority tier in
         // `appendCatalogModel` is what decides -- exactly as it does on the
         // `/model` path.
@@ -2154,7 +2182,6 @@ pub const AgentRuntime = struct {
                 if (model.window_is_authoritative) .discovered_authoritative else .discovered,
             ) catch continue;
         }
-        context_window_mod.applyToConfig(@constCast(cfg), cfg.default_model, catalog.items);
     }
 
     pub fn init(
@@ -4316,88 +4343,19 @@ pub const AgentRuntime = struct {
                 action_tools_only_next_round = false;
 
                 var tool_schemas: []types.ToolSchema = if (allow_tools and !tools_disabled_this_round) blk: {
-                    const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
-                    // `ENABLE_TOOL_SEARCH=auto` measures the would-be-deferred
-                    // definitions against a percentage of the context window,
-                    // so the window has to come from here -- `collectSchemas`
-                    // has no config.
-                    const visibility = self.toolVisibility(read_only_tools);
-                    const mcp_options = tool_registry.McpAdvertiseOptions{
-                        .context_window_tokens = self.cfg.model_context_window,
-                        .mode = if (visibility.allows("ToolSearch")) null else .upfront,
-                        // bench-r11 (fault B): which of the conditionally
-                        // always-loaded builtins this round can actually
-                        // reach. Recomputed per round because the mode is:
-                        // a session that switches into planning gets
-                        // `ExitPlanMode` back on the next round's request.
-                        .session = .{
-                            .interactive = self.interactive,
-                            .plan_mode = effective_mode == .planning,
-                            .review_mode = effective_mode == .review,
-                            // bench-r14: `Glob`/`Grep` are out of the
-                            // documented default tool set on macOS, Linux
-                            // and WSL. Which arm restores them is a function
-                            // of the flags, the rule store, the active agent,
-                            // the active skill's declared tool surface and
-                            // whether this round has a shell at all, so it is
-                            // resolved per round next to the mode.
-                            .search_tools = self.sessionSearchTools(read_only_tools),
-                            // bench-r15: and what `ToolSearch` has already
-                            // loaded. A disclosed schema belongs in THIS
-                            // request's `tools` array; on an OpenAI-shaped
-                            // provider the server can only emit a call for a
-                            // tool listed there, so a disclosure that never
-                            // reaches it bought the model nothing.
-                            .disclosed = &self.disclosed_tools,
-                            // bench-r17: whether this session has the
-                            // task-tracking tools at all -- a function of the
-                            // ACTIVE model, so it is recomputed per round
-                            // next to the mode for the same reason: a
-                            // session that switches model with `/model` gets
-                            // a different answer on the next round's request.
-                            .task_tools = self.sessionTaskTools(),
-                        },
-                    };
-                    const tool_set = try tool_registry.collectToolSet(
-                        self.allocator,
-                        mcp_for_tools,
-                        self.browser,
-                        mcp_options,
-                    );
+                    // bench-r18: the whole filter chain lives in
+                    // `collectAdvertisedToolSet`, which `/compact`'s
+                    // summarisation request and `prompt inspect` share. Only
+                    // this round's own two passes stay below.
+                    const advertised = try self.collectAdvertisedToolSet(.{
+                        .mode = effective_mode,
+                        .read_only_tools = read_only_tools,
+                        .drop_git_tools_outside_repo = true,
+                    });
                     if (owned_deferred_mcp_names) |names| tool_registry.freeToolNames(self.allocator, names);
-                    owned_deferred_mcp_names = null;
-                    // The deferred half of the set is NAMES, so none of the
-                    // schema filters below can reach it -- and it is the half
-                    // the documented default sends most MCP tools into. Run it
-                    // through the same name-based predicate here, or a tool
-                    // the operator removed is advertised by name anyway and
-                    // `ToolSearch` serves its schema. See
-                    // `agent_tools.ToolVisibility`.
-                    {
-                        errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
-                        defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
-                        owned_deferred_mcp_names = try agent_tools.filterToolNames(
-                            self.allocator,
-                            tool_set.deferred_mcp_names,
-                            visibility,
-                        );
-                    }
-                    const all_schemas = tool_set.advertised;
-                    var base = all_schemas;
-                    if (read_only_tools) {
-                        const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
-                        tool_registry.freeSchemas(self.allocator, all_schemas);
-                        base = filtered;
-                    }
-                    // Drop git tools in a non-git workspace so the model can't loop
-                    // on "git status -> not a git repository" (read-only stall fix).
-                    if (!isGitRepo(self.shell_cwd)) {
-                        const no_git = try agent_tools.filterGitToolSchemas(self.allocator, base);
-                        tool_registry.freeSchemas(self.allocator, base);
-                        base = no_git;
-                    }
-                    owned_tool_schemas = base;
-                    break :blk base;
+                    owned_deferred_mcp_names = advertised.deferred_mcp_names;
+                    owned_tool_schemas = advertised.schemas;
+                    break :blk advertised.schemas;
                 } else &.{};
 
                 if (action_tools_only_this_round) {
@@ -4427,58 +4385,6 @@ pub const AgentRuntime = struct {
                 }
 
                 if (allow_tools) {
-                    if (self.active_agent) |agent| {
-                        if (agents_mod.restrictsTools(&agent)) {
-                            const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
-                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                            owned_tool_schemas = filtered;
-                            tool_schemas = filtered;
-                        }
-                    }
-
-                    // cli-flags-04: --allowedTools/--disallowedTools/--tools
-                    // restrict the primary session's own advertised/dispatchable
-                    // tool set, on top of any agent-scoped restriction above.
-                    if (agent_tools.hasCliToolFilters(self.cfg)) {
-                        const filtered = try agent_tools.filterByCliToolFlags(self.allocator, tool_schemas, self.cfg);
-                        if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                        owned_tool_schemas = filtered;
-                        tool_schemas = filtered;
-                    }
-
-                    // bench-r3: the switches that REMOVE a tool from the
-                    // request -- a bare `permissions.deny` entry (tool
-                    // position may be a glob), `CLAUDE_CODE_DISABLE_WEB_FETCH`
-                    // and `--restricted`. A separate pass from the flag one
-                    // above because it reads the settings rule store and the
-                    // environment, and because it has to run even when no
-                    // tool flag was passed. See `agent_tools.ToolRemoval`.
-                    {
-                        const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
-                        if (removal.any()) {
-                            const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
-                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                            owned_tool_schemas = filtered;
-                            tool_schemas = filtered;
-                        }
-                    }
-
-                    // bench-r9: `includeGitInstructions` / its env override
-                    // also removes the OTHER half of the pair the docs name --
-                    // "its built-in instructions for how to write commits and
-                    // pull requests, in the Bash tool's description". That is
-                    // a rewrite of one description rather than a removal of a
-                    // tool, so it is its own pass; `filterWorkflowInstructions`
-                    // returns null (and allocates nothing) when no advertised
-                    // description carries the section.
-                    if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
-                        if (try git_instructions.filterWorkflowInstructions(self.allocator, tool_schemas)) |filtered| {
-                            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                            owned_tool_schemas = filtered;
-                            tool_schemas = filtered;
-                        }
-                    }
-
                     // A run with an active response schema (`--json-schema`)
                     // REQUIRES one StructuredOutput call, so the tool is
                     // advertised eagerly instead of sitting in the deferred
@@ -8785,6 +8691,155 @@ pub const AgentRuntime = struct {
         );
     }
 
+    /// What a request from this session advertises: the schemas it carries,
+    /// and the MCP tool names it names behind `ToolSearch` instead.
+    const AdvertisedToolSet = struct {
+        schemas: []types.ToolSchema,
+        deferred_mcp_names: [][]const u8,
+    };
+
+    /// The session shape the advertised set is resolved against.
+    const AdvertiseShape = struct {
+        /// The effective mode, which decides the plan/review arms and
+        /// (through `read_only_tools`) the write half of the set.
+        mode: repl.SessionMode,
+        read_only_tools: bool,
+        /// Drop the git tools when the workspace is not a git repository, so
+        /// the model cannot loop on "git status -> not a git repository".
+        /// A round does this; `prompt inspect` historically does not, and
+        /// changing what that oracle reports is not this seam's business.
+        drop_git_tools_outside_repo: bool,
+    };
+
+    /// bench-r18: the ~90 lines that decide which tools a request advertises,
+    /// in ONE place.
+    ///
+    /// There were two copies -- the round loop's and `renderPromptInspection`'s
+    /// -- and `/compact`'s summarisation request had neither, so it went out
+    /// with no `tools` array at all: not a turn, as far as any gateway,
+    /// proxy or metering layer that classifies requests by shape is
+    /// concerned. A third hand-written copy would be the wrong answer to
+    /// that; the filter chain is the thing to share.
+    ///
+    /// The chain is order-sensitive in one respect only -- every pass here is
+    /// a removal or a description rewrite, so they commute -- but the round
+    /// loop's two round-local passes do not belong in it:
+    /// `filterNonInspectionSchemas` (the read-only stall guard) and
+    /// `withEagerStructuredOutput`, which has to stay last so a
+    /// `--disallowedTools` entry cannot leave the run demanding a tool it
+    /// just removed. Both are applied by the caller, on top of this.
+    ///
+    /// Caller owns both halves of the result.
+    fn collectAdvertisedToolSet(self: *AgentRuntime, shape: AdvertiseShape) !AdvertisedToolSet {
+        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
+        // `ENABLE_TOOL_SEARCH=auto` measures the would-be-deferred
+        // definitions against a percentage of the context window, so the
+        // window has to come from here -- `collectSchemas` has no config.
+        const visibility = self.toolVisibility(shape.read_only_tools);
+        const mcp_options = tool_registry.McpAdvertiseOptions{
+            .context_window_tokens = self.cfg.model_context_window,
+            .mode = if (visibility.allows("ToolSearch")) null else .upfront,
+            // bench-r11 (fault B): which of the conditionally always-loaded
+            // builtins this request can actually reach. Resolved per call
+            // because every input is live: a session that switches into
+            // planning gets `ExitPlanMode` back on the next request, a
+            // `ToolSearch` adds to `disclosed_tools`, and `/model` changes
+            // whether the session has the task-tracking tools at all.
+            .session = .{
+                .interactive = self.interactive,
+                .plan_mode = shape.mode == .planning,
+                .review_mode = shape.mode == .review,
+                .search_tools = self.sessionSearchTools(shape.read_only_tools),
+                .disclosed = &self.disclosed_tools,
+                .task_tools = self.sessionTaskTools(),
+            },
+        };
+        const tool_set = try tool_registry.collectToolSet(
+            self.allocator,
+            mcp_for_tools,
+            self.browser,
+            mcp_options,
+        );
+
+        var schemas = tool_set.advertised;
+        errdefer tool_registry.freeSchemas(self.allocator, schemas);
+
+        // The deferred half of the set is NAMES, so none of the schema
+        // filters below can reach it -- and it is the half the documented
+        // default sends most MCP tools into. Run it through the same
+        // name-based predicate, or a tool the operator removed is advertised
+        // by name anyway and `ToolSearch` serves its schema.
+        const deferred_mcp_names = blk: {
+            defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
+            break :blk try agent_tools.filterToolNames(
+                self.allocator,
+                tool_set.deferred_mcp_names,
+                visibility,
+            );
+        };
+        errdefer tool_registry.freeToolNames(self.allocator, deferred_mcp_names);
+
+        if (shape.read_only_tools) {
+            const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, schemas);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = filtered;
+        }
+
+        if (shape.drop_git_tools_outside_repo and !isGitRepo(self.shell_cwd)) {
+            const no_git = try agent_tools.filterGitToolSchemas(self.allocator, schemas);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = no_git;
+        }
+
+        if (self.active_agent) |agent| {
+            if (agents_mod.restrictsTools(&agent)) {
+                const filtered = try agent_tools.filterAgentSchemas(self.allocator, schemas, &agent);
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        // cli-flags-04: --allowedTools/--disallowedTools/--tools restrict the
+        // primary session's own advertised/dispatchable tool set, on top of
+        // any agent-scoped restriction above.
+        if (agent_tools.hasCliToolFilters(self.cfg)) {
+            const filtered = try agent_tools.filterByCliToolFlags(self.allocator, schemas, self.cfg);
+            tool_registry.freeSchemas(self.allocator, schemas);
+            schemas = filtered;
+        }
+
+        // bench-r3: the switches that REMOVE a tool from the request -- a
+        // bare `permissions.deny` entry (tool position may be a glob),
+        // `CLAUDE_CODE_DISABLE_WEB_FETCH` and `--restricted`. A separate pass
+        // from the flag one above because it reads the settings rule store
+        // and the environment, and because it has to run even when no tool
+        // flag was passed. See `agent_tools.ToolRemoval`.
+        {
+            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
+            if (removal.any()) {
+                const filtered = try agent_tools.filterByToolRemoval(self.allocator, schemas, removal);
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        // bench-r9: `includeGitInstructions` / its env override also removes
+        // the OTHER half of the pair the docs name -- "its built-in
+        // instructions for how to write commits and pull requests, in the
+        // Bash tool's description". That is a rewrite of one description
+        // rather than a removal of a tool, so it is its own pass;
+        // `filterWorkflowInstructions` returns null (and allocates nothing)
+        // when no advertised description carries the section.
+        if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
+            if (try git_instructions.filterWorkflowInstructions(self.allocator, schemas)) |filtered| {
+                tool_registry.freeSchemas(self.allocator, schemas);
+                schemas = filtered;
+            }
+        }
+
+        return .{ .schemas = schemas, .deferred_mcp_names = deferred_mcp_names };
+    }
+
     /// The per-server `initialize` instructions this turn should carry, and
     /// which of them are new since the last turn.
     ///
@@ -11356,10 +11411,32 @@ pub const AgentRuntime = struct {
         // reference consecutiveFailures guard (autoCompact.ts:257-265, :334-350).
         var adapter_storage: ?types.ProviderAdapter = null;
         defer if (adapter_storage) |*a| a.deinit(self.allocator);
+
+        // bench-r18: the tool set this session advertises, so the
+        // summarisation request below is shaped like the conversation turn it
+        // is -- `tools` present, `tool_choice: none`. Assembled here, where
+        // the session's mode, agent, flags and rule store are all in hand,
+        // and owned for the whole call because the summarizer runs inside
+        // `agent_history.forceCompaction`.
+        //
+        // A failure to assemble it degrades to no tools rather than aborting:
+        // a compaction that does not happen costs the session its context,
+        // which is strictly worse than one that goes out unshaped.
+        const summarizer_tools: ?AdvertisedToolSet = self.collectAdvertisedToolSet(.{
+            .mode = agent_tools.effectiveMode(self.active_agent, .execution),
+            .read_only_tools = false,
+            .drop_git_tools_outside_repo = true,
+        }) catch null;
+        defer if (summarizer_tools) |set| {
+            tool_registry.freeSchemas(self.allocator, set.schemas);
+            tool_registry.freeToolNames(self.allocator, set.deferred_mcp_names);
+        };
+
         var summarizer_ctx = SummarizerCtx{
             .adapter = undefined,
             .model = "",
             .allocator = self.allocator,
+            .tool_schemas = if (summarizer_tools) |set| set.schemas else &.{},
         };
         var summarizer: ?compaction_mod.Summarizer = null;
 
@@ -12175,7 +12252,6 @@ pub const AgentRuntime = struct {
         var owned_tool_schemas: ?[]types.ToolSchema = null;
         defer if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
 
-        const mcp_for_tools = if (self.cfg.mcp_tool_bridge_enabled) self.mcp else null;
         // `prompt inspect` is the oracle for what a real turn advertises, so
         // it has to show the same deferred MCP set a real turn would.
         var owned_deferred_mcp_names: ?[][]const u8 = null;
@@ -12183,99 +12259,19 @@ pub const AgentRuntime = struct {
 
         const effective_mode = agent_tools.effectiveMode(self.active_agent, .execution);
         const read_only_tools = effective_mode == .planning or effective_mode == .review;
-        const visibility = self.toolVisibility(read_only_tools);
-        const mcp_options = tool_registry.McpAdvertiseOptions{
-            .context_window_tokens = self.cfg.model_context_window,
-            .mode = if (visibility.allows("ToolSearch")) null else .upfront,
-            // `prompt inspect` is the oracle for what a real turn advertises,
-            // so it resolves the same session shape a real turn would.
-            .session = .{
-                .interactive = self.interactive,
-                .plan_mode = effective_mode == .planning,
-                .review_mode = effective_mode == .review,
-                // bench-r14: and the same search-tool arm, so the oracle
-                // reports the `Glob`/`Grep` pair a turn would really carry.
-                .search_tools = self.sessionSearchTools(read_only_tools),
-                // bench-r15: and the same disclosure log, so the oracle
-                // reports the tools a turn would really carry after a
-                // `ToolSearch`.
-                .disclosed = &self.disclosed_tools,
-                // bench-r17: and the same task-tracking arm, resolved from
-                // the active model.
-                .task_tools = self.sessionTaskTools(),
-            },
-        };
-        var tool_schemas: []types.ToolSchema = blk: {
-            const tool_set = try tool_registry.collectToolSet(
-                self.allocator,
-                mcp_for_tools,
-                self.browser,
-                mcp_options,
-            );
-            // Same name-based filter a real turn applies to the deferred half
-            // of its tool set (see `toolVisibility`), so the oracle does not
-            // report a tool the turn would not name.
-            {
-                errdefer tool_registry.freeSchemas(self.allocator, tool_set.advertised);
-                defer tool_registry.freeToolNames(self.allocator, tool_set.deferred_mcp_names);
-                owned_deferred_mcp_names = try agent_tools.filterToolNames(
-                    self.allocator,
-                    tool_set.deferred_mcp_names,
-                    visibility,
-                );
-            }
-            const all_schemas = tool_set.advertised;
-            if (read_only_tools) {
-                const filtered = try agent_tools.filterReadOnlySchemas(self.allocator, all_schemas);
-                tool_registry.freeSchemas(self.allocator, all_schemas);
-                owned_tool_schemas = filtered;
-                break :blk filtered;
-            }
-            owned_tool_schemas = all_schemas;
-            break :blk all_schemas;
-        };
-
-        if (self.active_agent) |agent| {
-            if (agents_mod.restrictsTools(&agent)) {
-                const filtered = try agent_tools.filterAgentSchemas(self.allocator, tool_schemas, &agent);
-                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                owned_tool_schemas = filtered;
-                tool_schemas = filtered;
-            }
-        }
-
-        // cli-flags-04: keep `prompt inspect --json` (the acceptance-test
-        // oracle for this flag family) honest about what a real turn would
-        // actually advertise.
-        if (agent_tools.hasCliToolFilters(self.cfg)) {
-            const filtered = try agent_tools.filterByCliToolFlags(self.allocator, tool_schemas, self.cfg);
-            if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-            owned_tool_schemas = filtered;
-            tool_schemas = filtered;
-        }
-
-        // bench-r3: and the same removal pass a real turn applies, so the
-        // oracle reports the tool set a turn would actually advertise under
-        // a bare deny rule / `CLAUDE_CODE_DISABLE_WEB_FETCH` / `--restricted`.
-        {
-            const removal = agent_tools.ToolRemoval.resolve(self.cfg, &self.permission_rules, self.cwd);
-            if (removal.any()) {
-                const filtered = try agent_tools.filterByToolRemoval(self.allocator, tool_schemas, removal);
-                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                owned_tool_schemas = filtered;
-                tool_schemas = filtered;
-            }
-        }
-
-        // bench-r9: and the description rewrite the same gate applies, so the
-        // oracle reports the Bash description a turn would actually advertise.
-        if (!prompt_engine.gitInstructionGate(self.allocator, self.cwd, self.cfg, !self.interactive).include_workflow_instructions) {
-            if (try git_instructions.filterWorkflowInstructions(self.allocator, tool_schemas)) |filtered| {
-                if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                owned_tool_schemas = filtered;
-                tool_schemas = filtered;
-            }
-        }
+        // bench-r18: the oracle now runs the SAME chain a round runs
+        // (`collectAdvertisedToolSet`) rather than its own transcription of
+        // it. `drop_git_tools_outside_repo` is false because this oracle has
+        // never reported that pass, and what `prompt inspect --json` prints
+        // is another lane's contract.
+        const advertised = try self.collectAdvertisedToolSet(.{
+            .mode = effective_mode,
+            .read_only_tools = read_only_tools,
+            .drop_git_tools_outside_repo = false,
+        });
+        owned_deferred_mcp_names = advertised.deferred_mcp_names;
+        owned_tool_schemas = advertised.schemas;
+        const tool_schemas: []types.ToolSchema = advertised.schemas;
 
         const working_context = try self.buildWorkingContext(user_turn, .{
             .round = 1,
