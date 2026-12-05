@@ -2383,6 +2383,35 @@ pub const Client = struct {
         return self.startup_wait_budget_ms - spent;
     }
 
+    /// bench-r18 fix-up: must a listing that runs on every prompt build leave
+    /// a still-unconnected server out instead of connecting it on demand?
+    ///
+    /// Two conditions, and BOTH are needed, because the thing being protected
+    /// is one specific moment: a `-p`/SDK run whose operator set an explicit
+    /// first-turn wait that is already spent. There, "A server that's still
+    /// connecting when the first turn starts shows a `pending` status in the
+    /// init message" (agent-sdk/mcp, Connection timing) is the documented
+    /// answer, and paying a 12-second handshake inside a listing one line
+    /// after `connectUpfrontServers` was told to skip the wait contradicts
+    /// it.
+    ///
+    ///   * `startupWaitRemainingMs()` is non-null and spent. Null means the
+    ///     operator set no wait at all, which is almost every run, and there
+    ///     is no budget to be outside of.
+    ///   * the run is NON-INTERACTIVE. An interactive REPL is the case this
+    ///     must never fire for: `main` calls `setConnectUpfront(false)` there
+    ///     (the input loop stays off MCP I/O), so `loadsToolsUpfront` answers
+    ///     true only for `alwaysLoad: true`, and a plain `.mcp.json` server
+    ///     never gets a session from `connectUpfrontServers`. Skipping it in
+    ///     a listing would make its prompts invisible for the whole session
+    ///     -- permanently, for a prompts-only server with no tools capability
+    ///     that nothing else ever connects.
+    pub fn firstTurnWaitSpent(self: *Client) bool {
+        if (self.consent.interactive) return false;
+        const remaining = self.startupWaitRemainingMs() orelse return false;
+        return remaining <= 0;
+    }
+
     /// Did this session's startup connect already try `server_name` and fail?
     /// Lets a caller report "failed" rather than "pending" without paying a
     /// second handshake for an answer the startup phase already has.
@@ -6615,6 +6644,49 @@ test "bench-r18: a spent startup budget leaves nothing for a second first-turn b
     client.startup_wait_started_ms = clock.nowMillis();
     client.startup_wait_budget_ms = 30_000;
     try testing.expect(client.startupWaitRemainingMs().? > 20_000);
+}
+
+test "bench-r18-r2: only a non-interactive run with a spent explicit wait skips a pending server" {
+    // `firstTurnWaitSpent` is what keeps the skill-awareness listing from
+    // connecting a server on demand, and bench-r18's first version had no
+    // such predicate at all -- it skipped EVERY unconnected server, which in
+    // the REPL (where `setConnectUpfront(false)` means a `.mcp.json` server
+    // never connects upfront) made that server's prompts permanently
+    // invisible. All four corners are pinned here.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const made = try testClient(testing.allocator, &tmp);
+    defer testing.allocator.free(made.registry_path);
+    var client = made.client;
+    defer client.deinit();
+
+    // Interactive, no wait recorded: connect on demand.
+    client.setRunMode(.interactive);
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Interactive with a spent explicit wait: STILL connect on demand. The
+    // REPL is the session whose prompts would otherwise never be listed.
+    client.startup_wait_explicit = true;
+    client.startup_wait_started_ms = clock.nowMillis() - 5_000;
+    client.startup_wait_budget_ms = 0;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with a spent explicit wait: this one, and only this
+    // one, reports the documented `pending` instead of blocking.
+    client.setRunMode(.non_interactive);
+    try testing.expect(client.firstTurnWaitSpent());
+
+    // Non-interactive with budget left: there is still a wait to spend.
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 30_000;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with no explicit wait at all (every run that does not
+    // set `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`): pre-r18 behaviour.
+    client.startup_wait_explicit = false;
+    client.startup_wait_started_ms = clock.nowMillis() - 60_000;
+    client.startup_wait_budget_ms = 1;
+    try testing.expect(!client.firstTurnWaitSpent());
 }
 
 // -- mcp-13 reconnect / terminal-error tests --
