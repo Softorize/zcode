@@ -3026,9 +3026,15 @@ test "bench-r8: Bash points at the background output FILE, not at a deferred too
     // file and Claude can retrieve it using the Read tool" -- and zcode's own
     // background result already hands the path back as
     // `[background_output=<path>]`, so Bash's own description has to say so.
+    //
+    // bench-r19 narrowed the wording: the instruction used to read "`Read` the
+    // path", and "the path" was the nearest of three bracket keys the same
+    // sentence had just listed. It now names the key, which is the same
+    // invariant said exactly -- so this case checks for the named form, and a
+    // description that goes back to an unqualified "the path" fails it.
     const bash = findSchema("Bash") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, bash.description, "background_output") != null);
-    try testing.expect(std.mem.indexOf(u8, bash.description, "`Read` the path") != null);
+    try testing.expect(std.mem.indexOf(u8, bash.description, "`Read` the `[background_output=<path>]` path") != null);
     // And the start message really does carry that key, so the description is
     // not pointing the model at a field that does not exist.
     try testing.expect(std.mem.indexOf(u8, desc.SHELL_USAGE, "background_output") != null);

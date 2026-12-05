@@ -2122,6 +2122,11 @@ pub const ToolExecContext = struct {
     /// request's tool list asks, so the refusal cannot name a tool the
     /// request did not carry. The default is the documented platform default.
     search_tools: bash_security.SearchToolGate = .{},
+    /// bench-r19 fix-up: true when this run takes one more turn with a
+    /// backgrounded command's outcome, so the start envelope may say so. Set
+    /// from `runCollectsBackgroundOutcome` by the runtime; false everywhere
+    /// the run shape is unknown. See `ToolExecutionRequest`.
+    collects_background_outcome: bool = false,
     /// Phase 9 Task 1: secondary-summarization context for WebFetch's `prompt`
     /// pass. Carries the model-call trampoline + provider/model so the WebFetch
     /// handler can run a small/fast-model summarization. Null at call sites
@@ -5342,6 +5347,9 @@ fn runApprovedToolTrace(
         // search tools a `grep`/`find` refusal may steer at.
         .disclosed_tools = ctx.disclosed_tools,
         .search_tools = ctx.search_tools,
+        // Whether the start envelope for a `run_in_background` command may
+        // promise the model one more turn with the outcome.
+        .collects_background_outcome = ctx.collects_background_outcome,
         // Exported into a Bash command's subprocess as CLAUDE_CODE_SESSION_ID.
         // `ctx.session_id` is the runtime's final id (after a `--session-id`
         // override or a resume), which is the same id the result envelope
@@ -6979,6 +6987,164 @@ pub fn shouldAutoContinueAfterBackgroundTaskRound(
     if (trimmed.len == 0) return true;
     if (looksLikeCompletionBlocker(trimmed)) return false;
     return true;
+}
+
+/// Inputs to `shouldHoldFinalAnswerForBackgroundCommand`.
+pub const BackgroundHoldState = struct {
+    /// An interactive session is told when a background command exits: the
+    /// REPL ingests the task-notification log and prints each event. Holding a
+    /// turn open there would be a hang the user can see no reason for.
+    interactive: bool,
+    /// Nesting depth of the runtime. The documented wait is for "a command
+    /// that the main conversation started"; a background subagent's commands
+    /// are stopped when the run exits instead.
+    depth: u8,
+    /// How many `run_in_background` commands this process has started and not
+    /// yet seen exit (`core/detached_commands.pending().adopted`).
+    adopted_pending: u32,
+    /// How many times this run has already held its answer back for one.
+    attempts: u8,
+    /// False when the round cannot call tools at all, so the extra turn could
+    /// not inspect anything.
+    allow_tools: bool,
+};
+
+/// Will THIS run hold its final answer back for a `run_in_background` command
+/// and take one more turn with the outcome?
+///
+/// The one place the run shape is decided, because two surfaces depend on it
+/// and they drifted: `shouldHoldFinalAnswerForBackgroundCommand` gates the
+/// hold on it, and the start envelope
+/// (`tools/tool_dispatch.renderManagedBackgroundShellStart`) promises the turn
+/// to the model. While the envelope said it unconditionally, an interactive
+/// REPL and every subagent were told a turn was coming that never came.
+///
+///   * Non-interactive only. An interactive session is told as each command
+///     exits -- the REPL ingests the task-notification log and paints the
+///     event -- so holding the turn there would be a hang with no visible
+///     cause.
+///   * Depth 0 only: the documented wait is for "a command that the main
+///     conversation started".
+pub fn runCollectsBackgroundOutcome(interactive: bool, depth: u8) bool {
+    return !interactive and depth == 0;
+}
+
+/// How many times one run may hold its final answer back for a background
+/// command. Two: one for the command the model launched, and one for a command
+/// the follow-up turn itself starts (a watcher, a re-run). A third would be a
+/// loop rather than a safety net.
+pub const max_background_holds: u8 = 2;
+
+/// Should the loop refuse this final answer, wait for the background commands
+/// this run started, and take one more turn with the outcome?
+///
+/// Documented behaviour (headless, "Background tasks at exit"): "for a command
+/// that the main conversation started ... the run waits until the command
+/// exits or reaches its time limit. Claude then takes one more turn with the
+/// outcome."
+///
+/// bench-r19 background-process is why this reads LIVE state instead of "did
+/// the previous round start a background task". The model launched the build
+/// in round 1, ran one unrelated command in round 2, and answered in round 3 --
+/// so the previous-round flag was already false at the only moment it
+/// mattered, the net never fired, and the answer described a build nobody had
+/// watched finish.
+pub fn shouldHoldFinalAnswerForBackgroundCommand(
+    state: BackgroundHoldState,
+    assistant_text: []const u8,
+    control: model_output.ControlActions,
+) bool {
+    if (!runCollectsBackgroundOutcome(state.interactive, state.depth)) return false;
+    if (state.adopted_pending == 0) return false;
+    if (state.attempts >= max_background_holds) return false;
+    if (!state.allow_tools) return false;
+    if (!shouldAutoContinueAfterBackgroundTaskRound(assistant_text, control)) return false;
+    // A command that is MEANT to keep running has no outcome to collect, and
+    // this is the canonical use of `run_in_background`: a dev server, a watch
+    // build, a worker. Holding the answer back for one of those waits for an
+    // exit that would itself be the failure -- which is how
+    // `-p "start the dev server and tell me the port"` turned into minutes of
+    // silence instead of ten seconds.
+    if (looksLikeBackgroundCommandLeftRunningOnPurpose(assistant_text)) return false;
+    return true;
+}
+
+/// Does this final answer report a background command as deliberately LEFT
+/// RUNNING, rather than promise a result the model has not read?
+///
+/// The distinction the hold needs and did not have. Both shapes say "running
+/// in the background", so the phrase itself decides nothing; what decides is
+/// whether the sentence defers to a later reading. A deferral wins outright,
+/// because the round-18 failure -- "The build is running in the background ...
+/// I'll confirm the result once the build finishes" -- carries service wording
+/// and a promise in the same breath, and it is the promise that must be
+/// answered.
+pub fn looksLikeBackgroundCommandLeftRunningOnPurpose(assistant_text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, assistant_text, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (promisesAnUnreadBackgroundResult(trimmed)) return false;
+
+    // Three ways of saying the same thing: the command running IS the answer.
+    const service_markers = [_][]const u8{
+        // Said in so many words.
+        "left it running",
+        "leave it running",
+        "leaving it running",
+        "left running",
+        "keep it running",
+        "keeps running",
+        "keep running",
+        "stays running",
+        "still running as requested",
+        "continues to run",
+        "continues running",
+        // A reachable service is the deliverable.
+        "listening on",
+        "serving on",
+        "is serving",
+        "available at http",
+        "reachable at http",
+        "on http://localhost",
+        "on port",
+        "server is running",
+        "server is up",
+        "dev server is",
+        // A watcher is the deliverable.
+        "watching for changes",
+        "watch mode",
+        "rebuilds on every change",
+        "watcher is running",
+    };
+    for (service_markers) |marker| {
+        if (containsIgnoreCase(trimmed, marker)) return true;
+    }
+    return false;
+}
+
+/// Does this answer defer the command's result to a reading it has not done?
+///
+/// This is the sentence the hold exists for. The model ends its turn on it, so
+/// in a one-shot run nothing ever keeps the promise unless the loop takes the
+/// extra turn itself.
+fn promisesAnUnreadBackgroundResult(text: []const u8) bool {
+    const promises = [_][]const u8{
+        "i'll confirm",      "i will confirm",
+        "i'll report",       "i will report",
+        "i'll let you know", "i will let you know",
+        "i'll update you",   "i will update you",
+        "i'll check back",   "i will check back",
+        "i'll verify",       "i will verify",
+        "report back",       "confirm the result",
+        "once it finishes",  "once it completes",
+        "once the build",    "once the command",
+        "when it finishes",  "when it completes",
+        "after it finishes", "after it completes",
+        "whether the build", "whether the command",
+    };
+    for (promises) |phrase| {
+        if (containsIgnoreCase(text, phrase)) return true;
+    }
+    return false;
 }
 
 pub fn isBackgroundTaskTool(name: []const u8, output: []const u8) bool {
@@ -9103,6 +9269,116 @@ test "reprompt for long instructional setup answer" {
         "To configure a local 32 billion parameter model using Ollama on your Spark server, follow these steps.\n\n```bash\ncurl -fsSL https://ollama.com/install.sh | sh\n```\n\nThen run:\n\n```bash\nsystemctl start ollama\n```",
         .{},
     ));
+}
+
+test "bench-r19: a final answer is held back for a background command that is still running" {
+    // The round-18 failure, as a predicate. The model's own final text was
+    // "The build is running in the background ... I'll confirm the result once
+    // the build finishes" -- a promise it could not keep, produced two rounds
+    // after the launch. The old gate asked "did the PREVIOUS round start a
+    // background task", which was already false, so nothing stopped it.
+    const launched_and_promised =
+        "The build is running in the background and notes.md is written. " ++
+        "A watcher is waiting for build.out to appear; I'll confirm the result once the build finishes.";
+    try testing.expect(shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // Nothing still running: the answer stands, whatever it says.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 0,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // An interactive session is told as each command exits (the REPL ingests
+    // the task-notification log), so holding the turn there would be a hang
+    // with no visible cause.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = true,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // "for a command that the MAIN CONVERSATION started": a subagent's
+    // commands are stopped when the run exits instead of waited for.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 1,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // Bounded, so a command that never exits cannot turn the net into a loop.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = max_background_holds,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // A concrete blocker is an answer, not a stall: the model has said what
+    // is wrong, and another turn would only ask it to repeat itself.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, "I cannot finish: the sandbox blocks writing to that directory, so the build cannot produce build.out.", .{}));
+}
+
+test "bench-r19 fix-up: a command the user asked to be LEFT running is not held for" {
+    // The hold fired on any final answer that was not a blocker sentence, so
+    // the canonical use of `run_in_background` -- a service the user asked to
+    // have left running -- stalled the loop to the bound, twice. There is
+    // nothing to collect from a dev server: the answer the user wants IS "it is
+    // running, here is the port", and the command exiting would be the failure.
+    const left_running = [_][]const u8{
+        "The dev server is running in the background and listening on port 3000. Logs are in .zcode/tasks/runs/t1.log.",
+        "Started the watcher and left it running as you asked; it rebuilds on every change.",
+        "`npm run dev` is up and serving on http://localhost:5173. I have left it running.",
+        "The queue worker keeps running in the background; stop it with TaskStop id=t3 when you are done.",
+    };
+    for (left_running) |text| {
+        try testing.expect(looksLikeBackgroundCommandLeftRunningOnPurpose(text));
+        try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+            .interactive = false,
+            .depth = 0,
+            .adopted_pending = 1,
+            .attempts = 0,
+            .allow_tools = true,
+        }, text, .{}));
+    }
+
+    // And a PROMISE about a result the model has not read is still held for,
+    // even when it is dressed in the same "running in the background" words --
+    // that sentence is the round-18 failure verbatim.
+    const promised = [_][]const u8{
+        "The build is running in the background and notes.md is written. A watcher is waiting for build.out to appear; I'll confirm the result once the build finishes.",
+        "The test suite is running in the background on port 9000's dev server; I'll report the results once it completes.",
+        "Server is running. I will let you know whether the build artifact appears.",
+    };
+    for (promised) |text| {
+        try testing.expect(!looksLikeBackgroundCommandLeftRunningOnPurpose(text));
+        try testing.expect(shouldHoldFinalAnswerForBackgroundCommand(.{
+            .interactive = false,
+            .depth = 0,
+            .adopted_pending = 1,
+            .attempts = 0,
+            .allow_tools = true,
+        }, text, .{}));
+    }
 }
 
 test "auto continue after tool round when assistant asks for confirmation" {

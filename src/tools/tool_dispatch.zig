@@ -168,6 +168,23 @@ pub const ToolExecutionRequest = struct {
     /// caller that does not know the session's arms behaves as the platform
     /// does. See `bash_security.SearchToolGate`.
     search_tools: bash_security.SearchToolGate = .{},
+    /// bench-r19 fix-up: true only when THIS run will hold its final answer
+    /// back for a `run_in_background` command and take one more turn with the
+    /// outcome -- a non-interactive run at depth 0, which is the only shape
+    /// `agent_runtime`'s mid-loop hold covers (see
+    /// `agent_tools.runCollectsBackgroundOutcome`).
+    ///
+    /// The start envelope promised that turn unconditionally while the loop
+    /// delivered it to one run shape, so an interactive REPL -- the default
+    /// for a human -- and every subagent were told "this run stays open for
+    /// it, and you then get one more turn to report the outcome" and no such
+    /// turn ever arrived. That is the same false promise the lane set out to
+    /// remove. The envelope now states it only where it is true.
+    ///
+    /// Defaults FALSE, so every caller that does not know the run shape (the
+    /// API server, the parallel read-only batch, tests) gets the envelope that
+    /// is true in every mode.
+    collects_background_outcome: bool = false,
 };
 
 const HandlerFn = *const fn (std.mem.Allocator, ?*mcp_client.Client, ToolExecutionRequest) anyerror![]u8;
@@ -570,7 +587,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         defer allocator.free(sandboxed_command);
         const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, "background shell command", "shell", "normal", "");
         defer allocator.free(raw);
-        return renderManagedBackgroundShellStart(allocator, cmd, raw);
+        return renderManagedBackgroundShellStart(allocator, cmd, raw, req.collects_background_outcome);
     }
     // settings-02: apply the `[env]` config table to the spawned shell when
     // a runtime config is plumbed through. Empty slice (no config) preserves
@@ -670,7 +687,12 @@ fn creditBashFileView(
 /// it -- no other tool is needed" (the Bash description) turns into a hunt
 /// through ToolSearch and TaskGet. There is output; it is in a file; say that
 /// once.
-fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []const u8, raw: []const u8) ![]u8 {
+fn renderManagedBackgroundShellStart(
+    allocator: std.mem.Allocator,
+    command: []const u8,
+    raw: []const u8,
+    collects_outcome: bool,
+) ![]u8 {
     const task_id = fieldValue(raw, "id") orelse "";
     const output_path = fieldValue(raw, "output") orelse "";
     const pid_text = fieldValue(raw, "pid") orelse "";
@@ -690,12 +712,44 @@ fn renderManagedBackgroundShellStart(allocator: std.mem.Allocator, command: []co
             .{ command, raw },
         );
     }
+    // bench-r19 background-process: the last sentence used to be "nothing has
+    // to be polled, because you are re-invoked when the command exits", which
+    // told the model its work here was done. In a `--print` run it then ended
+    // the turn on a promise ("I'll confirm once the build finishes") that no
+    // later turn existed to keep. The run now really does wait and take one
+    // more turn (`agent_runtime.zig`), so the claim is true -- but it has to
+    // say what that turn is for, or it still reads as "do nothing".
+    //
+    // `[background_task_pid=]` stays, because `TaskStop` and the user's own
+    // `/tasks` view need it, and it is now labelled: every live run that saw
+    // this envelope tried `kill -0`/`ps -p` on that pid and was told the
+    // command had already exited, because the shell sandbox allows signals
+    // only within itself and permits no process-info reads. A pid that cannot
+    // be probed must not be offered as the way to check.
+    // bench-r19 fix-up: the extra turn is promised ONLY to the run that takes
+    // it. The loop's hold is gated on a non-interactive run at depth 0
+    // (`agent_tools.runCollectsBackgroundOutcome`), so in an interactive REPL
+    // and in every subagent the unconditional sentence was false -- and a
+    // false "you will be given a turn for this" is exactly the sentence that
+    // made the model end its turn on a promise in the first place. The other
+    // arm keeps the instruction that is true everywhere: read the file before
+    // reporting a result.
+    const collection_sentence: []const u8 = if (collects_outcome)
+        "It keeps running until it exits, this run stays open for it, and you then get one more turn to report the outcome -- " ++
+            "so carry on with other work now, and when that turn comes `Read` the output file and say what the command actually did rather than what you expected. "
+    else
+        "It keeps running until it exits, so carry on with other work now -- and before you report what it did, `Read` the output file and say what is actually in it: " ++
+            "do not report a result you have not read, and do not end your turn promising one.\n" ++
+            "If you need the outcome in THIS turn, keep working and `Read` the file again later in the turn rather than waiting in the foreground. ";
+
     return std.fmt.allocPrint(
         allocator,
         "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_task_pid={s}]\n[background_output={s}]\n" ++
             "The command is running detached and its output -- stdout and stderr -- is being captured to the path above. " ++
-            "`Read` that path when you want to see it; no other tool is needed, and nothing has to be polled, because you are re-invoked when the command exits.\n",
-        .{ command, task_id, pid_text, output_path },
+            "`Read` that path when you want to see it; no other tool is needed. " ++
+            "{s}" ++
+            "The pid above is for stopping the command (TaskStop id={s}), NOT for checking on it: `ps`/`kill -0` on it are refused by the shell sandbox and look exactly like a command that has already exited.\n",
+        .{ command, task_id, pid_text, output_path, collection_sentence, task_id },
     );
 }
 
@@ -2763,7 +2817,7 @@ fn handleMonitor(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Tool
     defer allocator.free(sandboxed_command);
     const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, description, "monitor", "normal", "");
     defer allocator.free(raw);
-    return renderManagedBackgroundShellStart(allocator, command, raw);
+    return renderManagedBackgroundShellStart(allocator, command, raw, req.collects_background_outcome);
 }
 
 // --- tools-09: ScheduleWakeup ---
@@ -3891,6 +3945,213 @@ test "a backgrounded command's envelope names its log once and does not deny hav
     try testing.expect(std.mem.indexOf(u8, out, "\noutput=") == null);
     // One mention of the log, not two.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "background_output="));
+}
+
+test "bench-r19: the background envelope says the run collects the outcome and warns off the pid" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+        // The shape that actually takes the extra turn: a one-shot run at
+        // depth 0. See `collects_background_outcome`.
+        .collects_background_outcome = true,
+    });
+    defer testing.allocator.free(out);
+
+    // This envelope used to end "nothing has to be polled, because you are
+    // re-invoked when the command exits", which in a `--print` run was simply
+    // untrue: there was no later turn, and the model ended its own turn
+    // promising a confirmation it could never give. The claim is kept only
+    // because the loop now really does hold the answer back and take one more
+    // turn -- and it has to say what that turn is FOR.
+    try testing.expect(std.mem.indexOf(u8, out, "nothing has to be polled") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "one more turn") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "stays open") != null);
+
+    // The pid is reported (TaskStop needs it) and is explicitly NOT the way to
+    // check on the command: in three of three live runs the model tried
+    // `ps -p`/`kill -0` on it and was told the command had already exited,
+    // because the shell sandbox allows no process-info reads and no signals
+    // outside itself.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_pid=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "NOT for checking on it") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "kill -0") != null);
+}
+
+test "bench-r19 fix-up: the envelope only promises the extra turn to the run that takes it" {
+    // The promise was unconditional while the loop that keeps it is gated on
+    // `!interactive and depth == 0` (`agent_tools.runCollectsBackgroundOutcome`).
+    // So in an interactive REPL -- the default for a human -- and inside every
+    // subagent, the model was told "this run stays open for it, and you then
+    // get one more turn to report the outcome" and no such turn ever came.
+    // That is the same false promise this lane set out to delete, reworded.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"echo hi\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+        // The default, which is every caller that does not know the run shape,
+        // plus an interactive session and every subagent.
+        .collects_background_outcome = false,
+    });
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.indexOf(u8, out, "one more turn") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "stays open") == null);
+    // What replaces it is true in every mode, and is the instruction that
+    // actually mattered: read the file before reporting a result.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_output=") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "`Read` that path") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "do not report a result you have not read") != null);
+    // The pid warning is not about the run shape, so it stays in both arms.
+    try testing.expect(std.mem.indexOf(u8, out, "NOT for checking on it") != null);
+}
+
+test "bench-r19: a background command's own files land in the tool's cwd and the poll names its exit code" {
+    // Two requirements in one run, because they are the same question asked
+    // twice: can the model trust what it is told about a command it cannot
+    // see?
+    //
+    //   (1) Nothing zcode wraps around the command -- the task script, the
+    //       output-log redirect, the sandbox, the `cd` the wrapper does -- may
+    //       move where the command's OWN relative paths land. `marker.txt` has
+    //       to appear in the cwd the tool was given and nowhere else.
+    //   (2) A poll has to say whether the command is still running and, once
+    //       it is not, with which exit code. `status=` alone said it by
+    //       convention (`done`/`failed`) and the code appeared nowhere, so
+    //       "did the build succeed?" could not be answered from a poll at all.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const started = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sh -c 'sleep 1; printf BUILT > marker.txt'\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(started);
+    try testing.expect(std.mem.indexOf(u8, started, "[background_task_started=true]") != null);
+
+    const id_key = "[background_task_id=";
+    const id_at = std.mem.indexOf(u8, started, id_key) orelse return error.NoTaskId;
+    const id_from = id_at + id_key.len;
+    const id_len = std.mem.indexOfScalar(u8, started[id_from..], ']') orelse return error.NoTaskId;
+    const task_id = started[id_from .. id_from + id_len];
+
+    const poll_args = try std.fmt.allocPrint(testing.allocator, "\"id\":\"{s}\"", .{task_id});
+    defer testing.allocator.free(poll_args);
+
+    // While it sleeps, the poll must say so in words rather than leave the
+    // reader to decode a status field.
+    const running = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+    defer testing.allocator.free(running);
+    try testing.expect(std.mem.indexOf(u8, running, "run_state=running") != null);
+    try testing.expect(std.mem.indexOf(u8, running, "has NOT finished") != null);
+
+    // Then wait for it the way the agent loop does.
+    var waited_ms: usize = 0;
+    var finished: ?[]u8 = null;
+    defer if (finished) |buf| testing.allocator.free(buf);
+    while (waited_ms < 30_000) : (waited_ms += 100) {
+        const poll = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+        if (std.mem.indexOf(u8, poll, "run_state=exited") != null) {
+            finished = poll;
+            break;
+        }
+        testing.allocator.free(poll);
+        clock.sleepNanos(100 * std.time.ns_per_ms);
+    }
+    const done = finished orelse return error.BackgroundCommandNeverFinished;
+    try testing.expect(std.mem.indexOf(u8, done, "exit_code=0") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "finished successfully") != null);
+
+    // (1): the command's own relative write landed in the tool's cwd.
+    const marker = try std.fs.path.join(testing.allocator, &.{ cwd, "marker.txt" });
+    defer testing.allocator.free(marker);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, marker, testing.allocator, .limited(64));
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("BUILT", body);
+
+    // Leave the registry as we found it: the end-of-run accounting is
+    // process-global, and a pid still listed here would change what the next
+    // test in this process measures.
+    _ = detached_commands.awaitAdopted(30 * std.time.ns_per_s);
+}
+
+test "bench-r19: a background command that fails reports the failing exit code, not just a status" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const started = try dispatch(testing.allocator, null, .{
+        .name = "Bash",
+        .args = "\"command\":\"sh -c 'exit 3'\",\"run_in_background\":true",
+        .cwd = cwd,
+        .sandbox_profile = "danger-full-access",
+    });
+    defer testing.allocator.free(started);
+
+    const id_key = "[background_task_id=";
+    const id_at = std.mem.indexOf(u8, started, id_key) orelse return error.NoTaskId;
+    const id_from = id_at + id_key.len;
+    const id_len = std.mem.indexOfScalar(u8, started[id_from..], ']') orelse return error.NoTaskId;
+    const task_id = started[id_from .. id_from + id_len];
+
+    const poll_args = try std.fmt.allocPrint(testing.allocator, "\"id\":\"{s}\"", .{task_id});
+    defer testing.allocator.free(poll_args);
+
+    var waited_ms: usize = 0;
+    var finished: ?[]u8 = null;
+    defer if (finished) |buf| testing.allocator.free(buf);
+    while (waited_ms < 30_000) : (waited_ms += 100) {
+        const poll = try dispatch(testing.allocator, null, .{ .name = "BashOutput", .args = poll_args, .cwd = cwd });
+        if (std.mem.indexOf(u8, poll, "run_state=exited") != null) {
+            finished = poll;
+            break;
+        }
+        testing.allocator.free(poll);
+        clock.sleepNanos(100 * std.time.ns_per_ms);
+    }
+    const done = finished orelse return error.BackgroundCommandNeverFinished;
+    try testing.expect(std.mem.indexOf(u8, done, "exit_code=3") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "FAILED with exit code 3") != null);
+    _ = detached_commands.awaitAdopted(30 * std.time.ns_per_s);
+}
+
+test "bench-r19: the Bash description does not promise a free wake-up, and warns off the pid" {
+    // The description and the envelope above are read in the same request and
+    // have to say the same thing. This half is the one that reaches a model
+    // BEFORE it has backgrounded anything, so it is where "do not end your
+    // turn on a promise" has to appear.
+    const shell_desc = @import("tool_descriptions.zig").SHELL;
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "do not sit in a poll loop waiting") == null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "do not end your turn promising a result you have not read") != null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "reported pid") != null);
+
+    // bench-r19 fix-up: the description is ONE string, read identically by an
+    // interactive session, a subagent and a `--print` run, and only the last
+    // of those takes the extra turn. A sentence it cannot condition must not
+    // promise one -- the envelope, which does know the run shape, is where
+    // that promise belongs.
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "one more turn with the outcome") == null);
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "stays open for it") == null);
+    // The documented retrieval route is still the only one named: "Output is
+    // written to a file and Claude can retrieve it using the Read tool".
+    try testing.expect(std.mem.indexOf(u8, shell_desc, "`Read` the `[background_output=<path>]` path") != null);
 }
 
 test "bench-r15: a run_in_background command that redirects its own output is refused, not started" {

@@ -58,6 +58,7 @@ const approval_mod = @import("core/approval.zig");
 const denial_tracking_mod = @import("core/denial_tracking.zig");
 const workspace_dirs_mod = @import("core/workspace_dirs.zig");
 const env_mod = @import("core/env.zig");
+const detached_commands = @import("core/detached_commands.zig");
 const coordinator_mode = @import("core/coordinator_mode.zig");
 const rng = @import("core/rng.zig");
 const custom_headers_mod = @import("core/custom_headers.zig");
@@ -4032,6 +4033,14 @@ pub const AgentRuntime = struct {
         var previous_round_had_tools = false;
         var previous_round_had_timed_progress = false;
         var previous_round_started_background_task = false;
+        // bench-r19 background-process: how many times this run has already
+        // held its final answer back for a background command that was still
+        // in flight. Its own counter, not `auto_continuations`, because the
+        // other nets spend that budget on the SAME round this one is about --
+        // a launch round is a tool round, so `shouldAutoContinueAfterToolRound`
+        // can burn all four continuations and leave nothing for the one check
+        // that is about work the model cannot see finishing.
+        var background_wait_continuations: u8 = 0;
         var verification_pending = false;
         var consecutive_mutation_block_rounds: u8 = 0;
         var consecutive_read_only_stall_rounds: u8 = 0;
@@ -5764,6 +5773,73 @@ pub const AgentRuntime = struct {
                         try self.appendRoundDirective(
                             "Your previous tool call timed out while a long-running download, setup, or model startup was still making progress. Do not ask the user whether to continue. Continue autonomously: first inspect current status with read-only tool_calls such as list/show/status/ps, and only retry with a longer timeout if status checks show the work is still in progress or incomplete. Ask the user only if a required fact or choice remains missing after those checks.",
                         );
+                        continue;
+                    }
+
+                    // A background command this run started that is STILL
+                    // RUNNING as the model reaches for a final answer. This is
+                    // a live reading of the registry, not a fact about the
+                    // previous round, and that is the whole fix: bench-r19
+                    // background-process launched the build in round 1, ran one
+                    // unrelated command in round 2, and answered in round 3, so
+                    // `previous_round_started_background_task` was already
+                    // false by the time it mattered and the net below never
+                    // fired. The model then reported a build it had no way to
+                    // have seen finish, and the scored artifact's existence was
+                    // a race with process exit.
+                    //
+                    // Documented behaviour, headless "Background tasks at
+                    // exit": "for a command that the main conversation started
+                    // ... the run waits until the command exits or reaches its
+                    // time limit. Claude then takes one more turn with the
+                    // outcome." That is exactly this: wait, then one more turn.
+                    // Doing it HERE rather than in the exit path is what makes
+                    // the extra turn possible at all -- after the result is
+                    // printed there is no loop left to take it.
+                    //
+                    // Main conversation only (`depth == 0`), because the same
+                    // paragraph gives a subagent's commands the opposite
+                    // treatment, and non-interactive only, because an
+                    // interactive session does get told: the REPL ingests the
+                    // task notification log and shows each exit as it happens.
+                    if (agent_tools.shouldHoldFinalAnswerForBackgroundCommand(.{
+                        .interactive = self.interactive,
+                        .depth = self.depth,
+                        .adopted_pending = detached_commands.pending().adopted,
+                        .attempts = background_wait_continuations,
+                        .allow_tools = allow_tools,
+                    }, parsed.assistant_text, parsed.control)) {
+                        background_wait_continuations += 1;
+                        emitProgressFmt(reporter, "waiting for {d} background command(s) to exit before the final answer ({d}/{d})", .{
+                            detached_commands.pending().adopted,
+                            background_wait_continuations,
+                            agent_tools.max_background_holds,
+                        });
+                        // `holdTimeoutNs`, NOT `waitTimeoutNs`. The second is
+                        // the documented background-command time limit -- how
+                        // long a command may RUN -- and spending it here, with
+                        // nothing printed yet and the conversation stalled,
+                        // turned the canonical use of the flag into a hang:
+                        // `-p "start the dev server and tell me the port"`
+                        // backgrounds a command that is meant never to exit, so
+                        // the hold ran to its bound every time, twice over.
+                        const all_done = detached_commands.awaitAdopted(detached_commands.holdTimeoutNs());
+                        if (all_done) {
+                            try self.appendRoundDirective(
+                                "Every command you started in the background has now EXITED. You have not seen its result yet, so do not describe it from what you expected: read the file the start result reported as `[background_output=<path>]`, and any file the command itself was supposed to write, and report what is actually there. If it failed, say so.",
+                            );
+                        } else {
+                            try self.appendRoundDirective(
+                                // Not "as long as it waits for it": the run
+                                // still stays open for an adopted command after
+                                // the result is printed, up to the documented
+                                // command time limit. What has run out here is
+                                // the hold on this TURN, and saying otherwise
+                                // would invite the model to declare the command
+                                // abandoned.
+                                "A command you started in the background is STILL running, and this turn will not be held open for it any longer. Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, then report the concrete state: what has completed, what is still running, and what the user should do about it.",
+                            );
+                        }
                         continue;
                     }
 
@@ -9952,6 +10028,11 @@ pub const AgentRuntime = struct {
             // asks, so the refusal cannot name a tool the request left out.
             .disclosed_tools = &self.disclosed_tools,
             .search_tools = self.bashSearchToolGate(),
+            // Whether this run's loop really does hold its final answer back
+            // for a backgrounded command and take one more turn with the
+            // outcome. The same predicate the hold itself is gated on, so the
+            // envelope cannot promise a turn this run will not take.
+            .collects_background_outcome = agent_tools.runCollectsBackgroundOutcome(self.interactive, self.depth),
             .web_fetch_ctx = self.buildWebFetchContext(),
             // What the `StructuredOutput` handler validates the model's final
             // payload against. The loop re-validates it too, to decide whether
