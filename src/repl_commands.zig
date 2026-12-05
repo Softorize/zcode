@@ -3243,9 +3243,10 @@ pub const Resolved = struct {
     }
 };
 
-/// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against the
-/// custom-commands registry and then user-invocable skills. Resolution order
-/// mirrors the reference precedence: custom commands first, then skills.
+/// Resolve `command` (a leading-slash token, e.g. `/deploy staging`) against
+/// user-invocable skills and the custom-commands registry. Resolution order
+/// mirrors the documented precedence: an authored skill, then a custom command,
+/// then a bundled skill.
 /// Built-ins are matched by the caller BEFORE this runs, so they always win.
 ///
 /// Returns `.prompt` with an owned rendered prompt on a match, `.message` for a

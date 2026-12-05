@@ -41,7 +41,7 @@ pub const clone = skill_types.clone;
 /// is on this machine", a question a session's touched-file history has no
 /// bearing on, so they get the unconditional answer.
 pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]SkillSpec {
-    return listInner(allocator, cwd, &.{}, true);
+    return listInner(allocator, cwd, &.{}, &.{}, true);
 }
 
 /// The MODEL-FACING listing: like `list`, but a nested `.claude/skills` /
@@ -65,18 +65,28 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]SkillSpec {
 ///
 /// What is NOT gated, because it is not "below where you started": the project
 /// root's own `.claude/skills`, and an `--add-dir` root's.
+///
+/// `activated` is `snapshot.activated_conditional_skills`, which carries the
+/// STICKY half of the rule -- see `nestedRootMarker`. `touched_files` is
+/// `snapshot.file_focus`, and that list keeps only the 20 most recent distinct
+/// paths, so on its own it says "a file there is touched RIGHT NOW", not
+/// "...at some point this session". Gating on it alone made a nested root drop
+/// back out of the listing the moment its triggering file aged out, which is
+/// the opposite of "stay available for the rest of the session".
 pub fn listWithTouched(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     touched_files: []const []const u8,
+    activated: []const []const u8,
 ) ![]SkillSpec {
-    return listInner(allocator, cwd, touched_files, false);
+    return listInner(allocator, cwd, touched_files, activated, false);
 }
 
 fn listInner(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     touched_files: []const []const u8,
+    activated: []const []const u8,
     /// `true` for the user-facing listing, which shows a nested skills
     /// directory whether or not a file near it has been touched.
     include_untouched_nested: bool,
@@ -192,18 +202,22 @@ fn listInner(
     //
     // `null` -- no gate -- for the user-facing listing, so `skills list` /
     // `skills show` / the `/` menu see every nested root at session start.
-    // For the MODEL listing the gate is `touched_files`: "Skills in a
-    // `.claude/skills/` directory below where you started don't load at
-    // startup. They load the first time Claude reads or edits a file in that
-    // subdirectory", so a nested root is namespaced into the listing only once
-    // a touched file sits under the directory that holds it. An empty
-    // `touched_files` then skips the walk outright, which is also why a
-    // monorepo's first request does not pay for it.
+    // For the MODEL listing the gate is the pair `{touched_files, activated}`:
+    // "Skills in a `.claude/skills/` directory below where you started don't
+    // load at startup. They load the first time Claude reads or edits a file in
+    // that subdirectory and stay available for the rest of the session." The
+    // first sentence is `touched_files`, the second is `activated` (see
+    // `NestedRootGate`). A gate with neither half populated skips the walk
+    // outright, which is also why a monorepo's first request does not pay
+    // for it.
     discoverScatteredWorkspaceSkills(
         allocator,
         &out,
         cwd,
-        if (include_untouched_nested) null else touched_files,
+        if (include_untouched_nested) null else NestedRootGate{
+            .touched = touched_files,
+            .activated = activated,
+        },
     ) catch {};
 
     // settings.json `skillOverrides`: resolve each discovered skill's declared
@@ -320,7 +334,7 @@ pub fn renderModelListing(
 ) ![]u8 {
     // skills-04: discover nested .zcode/skills dirs above the touched files so a
     // skill defined deep in the tree surfaces once its directory is in play.
-    const skills = try listWithTouched(allocator, cwd, touched_files);
+    const skills = try listWithTouched(allocator, cwd, touched_files, activated);
     defer freeList(allocator, skills);
 
     var visible = std.array_list.Managed(SkillSpec).init(allocator);
@@ -337,12 +351,22 @@ pub fn renderModelListing(
     });
 }
 
-/// Merge the names of conditional (`paths`-gated) skills whose globs currently
-/// match a touched file into the existing `activated` set, returning a freshly
-/// allocated, owned, deduped `[][]u8` (skills-04 sticky activation). The result
-/// is bounded to skills that actually exist now (so a stale persisted name for a
-/// deleted skill is dropped) plus the still-existing prior activations. The
-/// caller owns the result and every string in it.
+/// Merge this round's newly-activated gated things into the existing
+/// `activated` set, returning a freshly allocated, owned, deduped `[][]u8`
+/// (skills-04 sticky activation). The result is bounded to things that
+/// actually exist now (so a stale persisted entry for a deleted skill or a
+/// removed directory is dropped) plus the still-existing prior activations.
+/// The caller owns the result and every string in it.
+///
+/// Two kinds of entry share the set, because they share one lifetime -- "once
+/// it has activated it stays for the rest of the session":
+///
+///   * the NAME of a conditional (`paths`-gated) skill whose globs match a
+///     touched file, and
+///   * a `nestedRootMarker` for a nested `.claude/skills` root that a touched
+///     file has brought into play -- "They load the first time Claude reads or
+///     edits a file in that subdirectory and stay available for the rest of
+///     the session". The marker's trailing `:` is what keeps the two apart.
 pub fn computeActivatedConditionalSkills(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -369,7 +393,38 @@ pub fn computeActivatedConditionalSkills(
         }
     }.call;
 
+    // A marker is a path, so it is deduped case-SENSITIVELY -- folding two
+    // sibling roots that differ only in case into one entry would leave the
+    // other permanently gated out, since the gate compares exactly.
+    const appendUniqueExact = struct {
+        fn call(o: *std.array_list.Managed([]u8), a: std.mem.Allocator, name: []const u8) !void {
+            for (o.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) return;
+            }
+            const dup = try a.dupe(u8, name);
+            errdefer a.free(dup);
+            try o.append(dup);
+        }
+    }.call;
+
     for (skills) |*s| {
+        // A nested root this session has brought into play, recorded by the
+        // directory that HOLDS it rather than by each skill in it: the gate in
+        // `walkForScatteredSkills` decides per root, and a root whose skills
+        // changed mid-session must stay loaded as a root.
+        if (nestedRootHolderDir(cwd, s)) |holder| {
+            if (path_utils.toRelativePath(allocator, cwd, holder)) |rel| {
+                defer allocator.free(rel);
+                const was_loaded = nestedRootActivated(activated, rel);
+                const touched_now = anyTouchedUnder(allocator, cwd, holder, touched_files);
+                if (was_loaded or touched_now) {
+                    const marker = try nestedRootMarker(allocator, rel);
+                    defer allocator.free(marker);
+                    try appendUniqueExact(&out, allocator, marker);
+                }
+            } else |_| {}
+        }
+
         if (s.paths.len == 0) continue;
         // Carry over a prior activation only if the skill still exists.
         const was_activated = skill_visibility.isActivated(s.name, activated);
@@ -914,6 +969,37 @@ fn isPrunedTreeDir(name: []const u8) bool {
 /// error.
 const max_scattered_walk_dirs: usize = 4000;
 
+/// The lazy-load rule for a nested root, both halves of it.
+///
+/// Docs, "Load skills in monorepos and subdirectories": "Skills in a
+/// `.claude/skills/` directory below where you started don't load at startup.
+/// They load the first time Claude reads or edits a file in that subdirectory
+/// **and stay available for the rest of the session**."
+///
+/// `touched` answers the first sentence and `activated` the second. They have
+/// to be separate fields because `touched` is `snapshot.file_focus`, a
+/// 20-entry most-recent-first window (`AgentRuntime.touchFileFocus`): it goes
+/// FALSE again once the triggering file is evicted, and a gate built on it
+/// alone un-loads a root that the docs say stays loaded.
+const NestedRootGate = struct {
+    /// The session's currently-focused files.
+    touched: []const []const u8,
+    /// `snapshot.activated_conditional_skills` -- the session's sticky
+    /// skill-activation set, which carries a `nestedRootMarker` entry for
+    /// every nested root that has already loaded. Persisted on the snapshot,
+    /// so the stickiness survives compaction and resume too.
+    activated: []const []const u8,
+
+    /// Nothing to go on: no file is in focus and no root has ever loaded.
+    fn isEmpty(self: NestedRootGate) bool {
+        if (self.touched.len > 0) return false;
+        for (self.activated) |entry| {
+            if (isNestedRootMarker(entry)) return false;
+        }
+        return true;
+    }
+};
+
 /// bundled-skills-02: scan for `.claude/skills` / `.zcode/skills` directories
 /// anywhere below `cwd`, not just at the workspace root (handled separately,
 /// unconditionally, by the two `appendFromRoot` calls earlier in
@@ -930,22 +1016,88 @@ const max_scattered_walk_dirs: usize = 4000;
 /// handled by other modules).
 ///
 /// `touched_gate` is `null` for the user-facing listing (load every nested
-/// root) and the session's touched files for the model listing, where "Skills
-/// in a `.claude/skills/` directory below where you started don't load at
-/// startup. They load the first time Claude reads or edits a file in that
-/// subdirectory" -- so a root is loaded only when a touched file lives under
-/// the directory holding it. An empty gate therefore skips the walk entirely.
+/// root) and a `NestedRootGate` for the model listing, where a root is loaded
+/// once a touched file lives under the directory holding it, and stays loaded
+/// afterwards. A gate with neither half populated skips the walk entirely.
 fn discoverScatteredWorkspaceSkills(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(SkillSpec),
     cwd: []const u8,
-    touched_gate: ?[]const []const u8,
+    touched_gate: ?NestedRootGate,
 ) !void {
-    if (touched_gate) |touched| {
-        if (touched.len == 0) return;
+    if (touched_gate) |gate| {
+        if (gate.isEmpty()) return;
     }
     var visited: usize = 0;
     try walkForScatteredSkills(allocator, out, cwd, cwd, 0, &visited, touched_gate);
+}
+
+/// The sticky-activation entry for a nested skills root: its namespace prefix
+/// (the holder directory relative to `cwd`) with the `:` separator that every
+/// skill from that root carries in its name -- `apps/web` -> `"apps/web:"`.
+///
+/// It shares `snapshot.activated_conditional_skills` with `paths`-gated skill
+/// names, which is the point: that field already IS "the gated things this
+/// session has activated, kept for the rest of it", persisted across
+/// compaction and resume, and recomputed each round by
+/// `computeActivatedConditionalSkills`. A second sticky set with the same
+/// lifetime and the same plumbing would be the same mechanism under a
+/// different name.
+///
+/// The trailing `:` keeps the two kinds of entry from ever being confused: a
+/// skill name is a directory name, optionally `:`-joined with its namespace,
+/// so it never ENDS in `:`. `skill_visibility.isActivated` compares whole
+/// names, so a marker can never accidentally un-gate a `paths`-gated skill.
+/// Caller owns the result.
+fn nestedRootMarker(allocator: std.mem.Allocator, rel_dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}:", .{rel_dir});
+}
+
+fn isNestedRootMarker(entry: []const u8) bool {
+    return entry.len > 1 and entry[entry.len - 1] == ':';
+}
+
+/// The directory that HOLDS the nested skills root a skill was discovered in,
+/// or null when the skill did not come from one.
+///
+/// `<cwd>/apps/web/.claude/skills/deploy/SKILL.md` -> `<cwd>/apps/web`, a slice
+/// of `skill.source_path`. Null for everything the lazy-load rule does not
+/// cover: a non-workspace scope (`.user`, `.plugin`, `.builtin`, `.mcp`), a
+/// root outside `cwd` (an `--add-dir` root -- "not below where you started"),
+/// and the project root's own `.claude/skills`, whose holder IS `cwd`.
+///
+/// Derived from the path rather than carried on the spec because the walk that
+/// finds these roots and the walk that `computeActivatedConditionalSkills`
+/// reads are the same walk: one builds `source_path` by joining `cwd` with the
+/// holder chain, so the prefix is exact by construction.
+fn nestedRootHolderDir(cwd: []const u8, skill: *const SkillSpec) ?[]const u8 {
+    if (skill.scope != .workspace) return null;
+    const sep = std.fs.path.sep_str;
+    const claude_marker = sep ++ ".claude" ++ sep ++ "skills" ++ sep;
+    const zcode_marker = sep ++ ".zcode" ++ sep ++ "skills" ++ sep;
+    const idx = std.mem.indexOf(u8, skill.source_path, claude_marker) orelse
+        std.mem.indexOf(u8, skill.source_path, zcode_marker) orelse return null;
+    const holder = skill.source_path[0..idx];
+    // A trailing separator on `cwd` (the filesystem root, or a sloppy caller)
+    // would otherwise make every comparison below off by one.
+    const base = if (cwd.len > 1 and cwd[cwd.len - 1] == std.fs.path.sep)
+        cwd[0 .. cwd.len - 1]
+    else
+        cwd;
+    if (holder.len <= base.len) return null;
+    if (!std.mem.startsWith(u8, holder, base)) return null;
+    if (holder[base.len] != std.fs.path.sep) return null;
+    return holder;
+}
+
+/// Whether `activated` already holds the marker for the nested root whose
+/// holder directory is `rel_dir`.
+fn nestedRootActivated(activated: []const []const u8, rel_dir: []const u8) bool {
+    for (activated) |entry| {
+        if (!isNestedRootMarker(entry)) continue;
+        if (std.mem.eql(u8, entry[0 .. entry.len - 1], rel_dir)) return true;
+    }
+    return false;
 }
 
 /// Whether any path in `touched` lives under `dir_path`.
@@ -982,7 +1134,7 @@ fn walkForScatteredSkills(
     dir_path: []const u8,
     depth: usize,
     visited: *usize,
-    touched_gate: ?[]const []const u8,
+    touched_gate: ?NestedRootGate,
 ) !void {
     if (depth > command_namespace.max_depth) return;
     if (visited.* >= max_scattered_walk_dirs) return;
@@ -1008,21 +1160,24 @@ fn walkForScatteredSkills(
             // scanned unconditionally above this call; only handle a NESTED
             // one here so it is not loaded twice under two different names.
             if (!std.mem.eql(u8, dir_path, cwd)) {
-                // The lazy-load gate: the model sees this nested root only
-                // once a touched file sits under `dir_path`, the directory
-                // that holds the `.claude`/`.zcode` folder.
-                const gated_out = if (touched_gate) |touched|
-                    !anyTouchedUnder(allocator, cwd, dir_path, touched)
-                else
-                    false;
                 const skills_dir = try std.fs.path.join(allocator, &.{ child_path, "skills" });
                 defer allocator.free(skills_dir);
-                if (!gated_out and !gitignore.isPathGitignored(allocator, cwd, skills_dir)) {
-                    if (path_utils.toRelativePath(allocator, cwd, dir_path)) |rel| {
-                        defer allocator.free(rel);
+                if (path_utils.toRelativePath(allocator, cwd, dir_path)) |rel| {
+                    defer allocator.free(rel);
+                    // The lazy-load gate: the model sees this nested root once
+                    // a touched file sits under `dir_path`, the directory that
+                    // holds the `.claude`/`.zcode` folder -- and from then on
+                    // for the rest of the session, which is the `activated`
+                    // half (a touch is momentary, the loading is not).
+                    const gated_out = if (touched_gate) |gate|
+                        !anyTouchedUnder(allocator, cwd, dir_path, gate.touched) and
+                            !nestedRootActivated(gate.activated, rel)
+                    else
+                        false;
+                    if (!gated_out and !gitignore.isPathGitignored(allocator, cwd, skills_dir)) {
                         appendFromRoot(allocator, out, skills_dir, .workspace, rel) catch {};
-                    } else |_| {}
-                }
+                    }
+                } else |_| {}
             }
             // Do not descend further into `.claude`/`.zcode` themselves.
             continue;
@@ -1723,7 +1878,7 @@ test "skills-04 nested discovery surfaces a skill in a subdir .zcode/skills" {
     // Touching sub/dir/file.zig surfaces the ancestor's nested skill.
     {
         const touched = [_][]const u8{"sub/dir/file.zig"};
-        const skills = try listWithTouched(testing.allocator, cwd, &touched);
+        const skills = try listWithTouched(testing.allocator, cwd, &touched, &.{});
         defer freeList(testing.allocator, skills);
         var found = false;
         for (skills) |s| {
@@ -2209,7 +2364,7 @@ test "a nested .claude/skills below cwd reaches the model only once a file there
     // Request 0: nothing touched yet. The project-root skill still loads --
     // it is not "below where you started" -- and the nested one does not.
     {
-        const specs = try listWithTouched(testing.allocator, cwd, &.{});
+        const specs = try listWithTouched(testing.allocator, cwd, &.{}, &.{});
         defer freeList(testing.allocator, specs);
         try testing.expect(hasRoot(specs));
         try testing.expect(!hasNested(specs));
@@ -2218,7 +2373,7 @@ test "a nested .claude/skills below cwd reaches the model only once a file there
     // A touch in a SIBLING subdirectory does not load it either.
     {
         const touched = [_][]const u8{"apps/api/api.ts"};
-        const specs = try listWithTouched(testing.allocator, cwd, &touched);
+        const specs = try listWithTouched(testing.allocator, cwd, &touched, &.{});
         defer freeList(testing.allocator, specs);
         try testing.expect(!hasNested(specs));
     }
@@ -2226,7 +2381,7 @@ test "a nested .claude/skills below cwd reaches the model only once a file there
     // A touch in its own subdirectory does.
     {
         const touched = [_][]const u8{"apps/web/app.ts"};
-        const specs = try listWithTouched(testing.allocator, cwd, &touched);
+        const specs = try listWithTouched(testing.allocator, cwd, &touched, &.{});
         defer freeList(testing.allocator, specs);
         try testing.expect(hasRoot(specs));
         try testing.expect(hasNested(specs));
@@ -2238,6 +2393,53 @@ test "a nested .claude/skills below cwd reaches the model only once a file there
         const specs = try list(testing.allocator, cwd);
         defer freeList(testing.allocator, specs);
         try testing.expect(hasNested(specs));
+    }
+
+    // ... "and stay available for the rest of the session". `file_focus` is a
+    // 20-entry most-recent-first window, so the triggering touch is gone long
+    // before the session is: the loading has to be recorded somewhere that
+    // does not rotate. `computeActivatedConditionalSkills` records it, and the
+    // gate honours it.
+    {
+        const touched = [_][]const u8{"apps/web/app.ts"};
+        const activated = try computeActivatedConditionalSkills(testing.allocator, cwd, &touched, &.{});
+        defer {
+            for (activated) |a| testing.allocator.free(a);
+            testing.allocator.free(activated);
+        }
+        var saw_marker = false;
+        for (activated) |a| {
+            if (std.mem.eql(u8, a, "apps/web:")) saw_marker = true;
+        }
+        try testing.expect(saw_marker);
+
+        // 20 later file touches have evicted `apps/web/app.ts` from
+        // `file_focus`. Without the sticky half the nested root vanishes again
+        // mid-session; with it, it stays.
+        const later = [_][]const u8{"apps/api/api.ts"};
+        const sticky_specs = try listWithTouched(testing.allocator, cwd, &later, activated);
+        defer freeList(testing.allocator, sticky_specs);
+        try testing.expect(hasNested(sticky_specs));
+
+        // ...and the same request WITHOUT the sticky set still gates it out,
+        // so the assertion above is pinning the stickiness and not an
+        // accidentally ungated walk.
+        const evicted_specs = try listWithTouched(testing.allocator, cwd, &later, &.{});
+        defer freeList(testing.allocator, evicted_specs);
+        try testing.expect(!hasNested(evicted_specs));
+
+        // The marker survives a round in which nothing under the root is
+        // touched, so it does not have to be re-earned every turn.
+        const carried = try computeActivatedConditionalSkills(testing.allocator, cwd, &later, activated);
+        defer {
+            for (carried) |a| testing.allocator.free(a);
+            testing.allocator.free(carried);
+        }
+        var still_marked = false;
+        for (carried) |a| {
+            if (std.mem.eql(u8, a, "apps/web:")) still_marked = true;
+        }
+        try testing.expect(still_marked);
     }
 }
 
