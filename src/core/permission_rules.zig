@@ -2717,19 +2717,44 @@ fn hasCommandInjection(command: []const u8) bool {
 /// `<spec>` is a host, `*` for any host, or a `*.example.com` wildcard; a
 /// bare `example.com` covers its sub-domains, on a label boundary, so
 /// `evil-example.com` never slips through.
+///
+/// Both sides are normalised for the root label first (`stripTrailingDot`),
+/// so `example.com.` and `example.com` are the one name no matter which
+/// spelling the rule and the URL each use.
 fn domainContentMatches(action: Action, domain: []const u8, args: []const u8, form: ArgsForm) bool {
-    const spec = std.mem.trim(u8, domain, " \t");
-    if (spec.len == 0) return false;
+    const trimmed_spec = std.mem.trim(u8, domain, " \t");
+    if (trimmed_spec.len == 0) return false;
+    const spec = stripTrailingDot(trimmed_spec);
     // A call we cannot read a host out of cannot be proven allowed; for
     // deny/ask it fails closed instead.
     const url = primaryArg(args, "url", form) orelse
         primaryArg(args, "uri", form) orelse
         return action != .allow;
-    const host = urlHost(url) orelse return action != .allow;
+    const host = stripTrailingDot(urlHost(url) orelse return action != .allow);
     if (std.mem.eql(u8, spec, "*")) return true;
     if (std.mem.startsWith(u8, spec, "*.")) return hostMatchesDomain(host, spec[2..]);
     if (std.mem.indexOfAny(u8, spec, "*?") != null) return globMatchCase(spec, host, true);
     return hostMatchesDomain(host, spec);
+}
+
+/// permissions-r18: `https://example.com./index.html` walked straight past
+/// `deny: ["WebFetch(domain:example.com)"]`. The trailing `.` is the
+/// fully-qualified spelling of the root label, so it names the same host --
+/// but the exact compare saw two different strings and the sub-domain arm's
+/// `host.len > domain.len + 1` guard was false too, so one extra character
+/// defeated an explicit denylist.
+///
+/// Documented behaviour is to strip the dot "from both the rule and the
+/// hostname", which is what every arm of `domainContentMatches` then gets.
+/// Exactly one dot comes off: `example.com..` is not a hostname and must not
+/// be normalised into one. A spec of `*.` keeps its dot, because widening it
+/// into the bare `*` that matches every host is the one normalisation that
+/// could make an ALLOW rule fire where it previously did not.
+fn stripTrailingDot(name: []const u8) []const u8 {
+    if (name.len < 2) return name;
+    if (name[name.len - 1] != '.') return name;
+    if (std.mem.eql(u8, name, "*.")) return name;
+    return name[0 .. name.len - 1];
 }
 
 /// Host of a URL argument. Reuses the egress guard's parser (scheme,
@@ -3756,6 +3781,70 @@ test "permissions-settings-008: a tool-wide domain deny covers every host" {
     try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://anything.example/x").?.action);
     // A call with no readable url fails closed for a deny rule.
     try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "{}").?.action);
+}
+
+test "permissions-r18: a trailing dot on the host does not walk past a domain deny" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // The shape of the bypass: an explicit project deny under a user-scope
+    // `allow WebFetch(domain:*)`, so a host that fails to match the deny is
+    // actively permitted rather than merely unresolved.
+    try store.addRule(.deny, .global, "WebFetch", "domain:example.com", "settings.json", 0, "project");
+    try store.addRule(.allow, .global, "WebFetch", "domain:*", "settings.json", 0, "user");
+
+    // The fully-qualified spelling of the same name.
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://example.com./index.html").?.action);
+    // ...and the plain one still, with and without a sub-domain.
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://example.com/index.html").?.action);
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://api.example.com./x").?.action);
+    // A second dot is not a hostname: only one label separator comes off, so
+    // `example.com..` must not be normalised into a match either way.
+    try testing.expectEqual(Action.allow, store.decide("/repo", "WebFetch", "url=https://example.com../x").?.action);
+    // The look-alike is still not the name.
+    try testing.expectEqual(Action.allow, store.decide("/repo", "WebFetch", "url=https://not-example.com./x").?.action);
+}
+
+test "permissions-r18: a trailing dot is stripped from the rule as well as the host" {
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // Rule fully qualified, host plain -- the equivalence runs both ways.
+    try store.addRule(.deny, .global, "WebFetch", "domain:evil.com.", "settings.json", 0, "project");
+    // The `*.` and glob arms get the same normalisation.
+    try store.addRule(.deny, .global, "WebFetch", "domain:*.wild.test.", "settings.json", 0, "project");
+    try store.addRule(.deny, .global, "WebFetch", "domain:globbed.*", "settings.json", 0, "project");
+
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://evil.com/x").?.action);
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://evil.com./x").?.action);
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://a.wild.test./x").?.action);
+    try testing.expectEqual(Action.deny, store.decide("/repo", "WebFetch", "url=https://globbed.org./x").?.action);
+    try testing.expect(store.decide("/repo", "WebFetch", "url=https://other.test./x") == null);
+}
+
+test "permissions-r18: normalisation never widens a rule into the bare any-host wildcard" {
+    // `*.` is not a hostname with a root label; stripping it to `*` would
+    // turn a rule that matched nothing into one that allows every fetch.
+    try testing.expectEqualStrings("*.", stripTrailingDot("*."));
+    try testing.expectEqualStrings(".", stripTrailingDot("."));
+    try testing.expectEqualStrings("", stripTrailingDot(""));
+    try testing.expectEqualStrings("example.com", stripTrailingDot("example.com."));
+    try testing.expectEqualStrings("example.com", stripTrailingDot("example.com"));
+    try testing.expectEqualStrings("example.com.", stripTrailingDot("example.com.."));
+    try testing.expectEqualStrings("*.example.com", stripTrailingDot("*.example.com."));
+
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.allow, .global, "WebFetch", "domain:*.", "settings.json", 0, "project");
+    try testing.expect(store.decide("/repo", "WebFetch", "url=https://anything.example/x") == null);
+
+    // A URL whose host cannot be read still fails closed for deny/ask and
+    // open for nothing: the normalisation sits after that check.
+    var closed = Store.init(testing.allocator);
+    defer closed.deinit();
+    try closed.addRule(.deny, .global, "WebFetch", "domain:example.com.", "settings.json", 0, "project");
+    try testing.expectEqual(Action.deny, closed.decide("/repo", "WebFetch", "{}").?.action);
+    try testing.expectEqual(Action.deny, closed.decide("/repo", "WebFetch", "url=").?.action);
 }
 
 test "permissions-settings-006: disableBypassPermissionsMode is read from the policy scope" {
