@@ -193,7 +193,11 @@ pub const builtin_schemas = [_]types.ToolSchema{
         .name = "MultiEdit",
         .description = "Apply a list of edits to a single file atomically. Each edit is an object with `old_string` (required) and `new_string` (required, may be empty), plus optional `replace_all` (default false). All edits are applied in sequence; if any edit fails (not found, or not unique without replace_all), the whole operation is rejected and the file is untouched. Use this instead of chaining multiple Edit calls when you have several related changes to one file.",
         .json_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"old_string\",\"new_string\"]}}},\"required\":[\"path\",\"edits\"]}",
-        .usage_hint = "Use to batch several find/replace edits into one atomic operation. Edits are applied in order: later edits see the state after earlier edits completed, so you can delete a duplicate with one edit and then rely on uniqueness for the next. The whole batch rolls back if any edit fails, so the file on disk never ends up half-applied. Always Read the file first before editing. This batches edits to ONE file; for a mechanical change identical across many files, a single scripted rewrite through Bash is acceptable instead -- inspect the diff afterwards.",
+        // The "or script it through Bash for many files" clause bench-r20 added
+        // here is reverted; see the note above `desc.FILE_EDIT_USAGE` for why
+        // (Edit/Write permission rules and PreToolUse hooks are matched per tool
+        // name, so they do not screen a shell rewrite).
+        .usage_hint = "Use to batch several find/replace edits into one atomic operation. Edits are applied in order: later edits see the state after earlier edits completed, so you can delete a duplicate with one edit and then rely on uniqueness for the next. The whole batch rolls back if any edit fails, so the file on disk never ends up half-applied. Always Read the file first before editing. This batches edits to ONE file; for the same change across several files, use one MultiEdit (or one `replace_all` Edit) per file.",
     },
     .{
         .name = "NotebookEdit",
@@ -2147,6 +2151,55 @@ test "bench-r15: the disclosure log is idempotent, bounded and copies its names"
 
 test "builtin schemas include expanded tool set" {
     try testing.expect(builtin_schemas.len >= 40);
+}
+
+test "no file-mutating tool's prose offers Bash as a route around the edit path" {
+    // bench-r20 fix-up. A permission rule and a PreToolUse hook are matched
+    // per TOOL NAME against that tool's serialized args (see
+    // `core/permission_rules.zig`), so a `deny`/`ask` rule written as
+    // `Edit(...)` or `Write(...)` -- and any hook bound to Edit or Write --
+    // does not screen a `sed -i` issued as Bash. The read-before-edit floor
+    // (`tools/file.zig`'s `error.WriteRequiresPriorRead`) is likewise never
+    // reached. So the request must not tell the model that rewriting files
+    // through the shell is the sanctioned shortcut whenever it judges a change
+    // "mechanical": that judgement is the model's, and the gates the user
+    // configured are not.
+    //
+    // This guards the prose, which is the only thing that changed -- no code
+    // check was ever loosened, and Bash may of course still rewrite files.
+    // Naming Bash is therefore fine on its own: Write's description says not to
+    // spend a `mkdir -p` call, which steers work AWAY from the shell. What may
+    // not appear is an offer of a shell rewrite IN PLACE OF the edit path.
+    const sanctions = [_][]const u8{ "scripted rewrite", "rewrite through", "through Bash" };
+    const mutating = [_][]const u8{ "Edit", "MultiEdit", "Write", "NotebookEdit" };
+    for (builtin_schemas) |schema| {
+        var is_mutating = false;
+        for (mutating) |name| {
+            if (std.mem.eql(u8, schema.name, name)) is_mutating = true;
+        }
+        if (!is_mutating) continue;
+        for ([_][]const u8{ schema.description, schema.usage_hint }) |prose| {
+            for (sanctions) |phrase| {
+                if (std.ascii.findIgnoreCase(prose, phrase) == null) continue;
+                std.debug.print(
+                    "{s} prose offers a shell rewrite ({s}): {s}\n",
+                    .{ schema.name, phrase, prose },
+                );
+                return error.EditProseSanctionsBashRewrite;
+            }
+        }
+    }
+    // And the shared registry entries Edit's description and hint are built
+    // from, which ship in every request through `prompt_engine`'s prose
+    // registry rather than the native `tools` array.
+    for ([_][]const u8{ desc.FILE_EDIT, desc.FILE_EDIT_USAGE }) |prose| {
+        for (sanctions) |phrase| {
+            if (std.ascii.findIgnoreCase(prose, phrase) != null) {
+                std.debug.print("FILE_EDIT prose offers a shell rewrite ({s})\n", .{phrase});
+                return error.EditProseSanctionsBashRewrite;
+            }
+        }
+    }
 }
 
 test "Bash schema exposes dangerouslyDisableSandbox and ms-based timeout" {

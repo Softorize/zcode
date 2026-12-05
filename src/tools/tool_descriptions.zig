@@ -186,28 +186,34 @@ pub const FILE_EDIT =
     " - Prefer editing existing files over creating new ones.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
-// bench-r20: Edit requires a prior Read of the file (the tool refuses
-// otherwise, and that gate STAYS -- `tools/file.zig`'s
-// `error.WriteRequiresPriorRead` is a safety property, not a cost), so an
-// identical change across N files is necessarily N Read+Edit pairs. Measured
-// at 16 tool calls on a seven-file mechanical rename where a scripted rewrite
-// is one, and nothing in the tool's own prose said that was allowed.
+// bench-r20 briefly ended this hint by sanctioning a scripted rewrite through
+// Bash for "a MECHANICAL change identical across many files". That is reverted,
+// and the reason is worth keeping written down, because the cost it was aiming
+// at is real: a seven-file mechanical rename is 14+ tool calls, since Edit
+// refuses a file with no prior Read.
 //
-// It goes in the usage hint and NOT in the description, deliberately. Both
-// ship in every request -- the description inside the native `tools` array,
-// the hint in the prose registry `core/prompt_engine.zig` renders -- and the
-// same round is trying to get BYTES out of the per-round packet, so saying it
-// twice would spend back a chunk of what the trim recovered. The hint is where
-// tool-selection steering already lives.
+// The sanction was a request-level instruction to route around three gates at
+// once, on the model's own judgement of what counts as mechanical:
 //
-// Note what it does not say: it does not offer Bash as a way around
-// read-before-edit for a single file, it asks for the result to be inspected
-// (a scripted rewrite is the one edit whose before-and-after the model never
-// sees), and it names no other tool, because a withdrawn session may not
-// advertise a schema this one points at -- `tool_schemas.zig`'s bench-r14
-// invariant enforces that.
+//   * Permission rules match per TOOL NAME against that tool's serialized args
+//     (`core/permission_rules.zig`), so a user's `deny`/`ask` rule written as
+//     `Edit(...)` or `Write(...)` does not screen a `sed -i` issued as Bash.
+//   * Neither does a PreToolUse hook bound to Edit or Write.
+//   * The read-before-edit floor (`tools/file.zig`'s
+//     `error.WriteRequiresPriorRead`) is never reached either.
+//
+// No code check was loosened -- Bash could always write files -- but telling
+// the model that the shell is the sanctioned route for multi-file edits turns a
+// capability into an advertised bypass of whatever the user configured. The
+// byte-saving half of the hint, the `replace_all` steer, is what actually
+// measured, and it stays.
+//
+// If the multi-file call count is the real target, the durable fix is a
+// multi-file edit path in `tools/file.zig` that keeps the gate, not prose that
+// steers around it. `tool_schemas.zig`'s "no file-mutating tool's prose offers
+// Bash as a route around the edit path" test holds the line meanwhile.
 pub const FILE_EDIT_USAGE =
-    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence. For a MECHANICAL change identical across many files, one scripted rewrite through Bash is acceptable in place of a Read+Edit pair per file -- inspect the diff afterwards. Use Edit when the change differs per file or needs judgement.";
+    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence -- and for the same change across several files, one `replace_all` Edit per file.";
 
 pub const GREP =
     "A powerful search tool built on ripgrep.\n" ++

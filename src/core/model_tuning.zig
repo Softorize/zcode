@@ -115,25 +115,49 @@ fn isGlmFamily(model_name: []const u8) bool {
     return std.ascii.findIgnoreCase(model_name, "glm-") != null;
 }
 
-/// The one place a request's sampling temperature is decided, in precedence
+/// The temperature for a caller that has NO opinion of its own, in precedence
 /// order:
 ///
 ///   1. a profile value the upstream API *requires* (`temperature_is_required`),
 ///   2. the operator's `ZCODE_TEMPERATURE`,
 ///   3. the model vendor's recommended value from the profile,
-///   4. what the caller asked for.
+///   4. the fallback the caller passed.
 ///
-/// bench-r20 made this the single resolver. Before it, the agent loop never
-/// set `temperature` at all, so every main model call shipped
+/// bench-r20 made this the single resolver for the agent loop. Before it, the
+/// loop never set `temperature` at all, so every main model call shipped
 /// `types.ModelRequest`'s 0.2 struct default -- a value nobody chose for the
-/// agent loop, with no way to change it short of a rebuild -- and the per-model
+/// loop, with no way to change it short of a rebuild -- and the per-model
 /// registry only reached the one provider that happened to consult it.
+///
+/// Steps 2 and 3 are the reason this is NOT what a provider adapter calls.
+/// They place the operator and the vendor above `requested`, which is only
+/// correct where `requested` is a fallback rather than a decision. The agent
+/// loop is that call site, and the only one: every other `ModelRequest` in the
+/// tree names a temperature on purpose (compaction and the summarizers at 0.0,
+/// a session title at 0.3) and must keep it. An adapter that needs the API's
+/// hard pin applied to an arbitrary caller's request wants
+/// `requiredTemperature`.
 pub fn effectiveTemperature(model_name: []const u8, requested: f32) f32 {
     const profile = lookup(model_name);
     if (profile.temperature_is_required) {
         if (profile.temperature) |pinned| return pinned;
     }
     if (operatorTemperature()) |override| return override;
+    return profile.temperature orelse requested;
+}
+
+/// `requested`, unless the upstream API *requires* some other value for this
+/// model -- in which case the required value, because sending `requested`
+/// would be a 400 rather than a different sample.
+///
+/// This is the only override a provider adapter may apply to a request it did
+/// not build: it is a constraint of the wire, not a preference. An operator's
+/// `ZCODE_TEMPERATURE` and a vendor's recommendation are preferences, and a
+/// caller that passed a deliberate value (every internal single-shot caller in
+/// this tree does) outranks both. See `effectiveTemperature`.
+pub fn requiredTemperature(model_name: []const u8, requested: f32) f32 {
+    const profile = lookup(model_name);
+    if (!profile.temperature_is_required) return requested;
     return profile.temperature orelse requested;
 }
 
@@ -247,6 +271,28 @@ test "bench-r20: an unusable ZCODE_TEMPERATURE is ignored, not clamped" {
     try testing.expectEqual(@as(f32, 0.0), effectiveTemperature("gpt-4o", 0.35));
     try env.setOverride(temperature_env, " 2 ");
     try testing.expectEqual(@as(f32, 2.0), effectiveTemperature("gpt-4o", 0.35));
+}
+
+test "requiredTemperature applies an API pin and nothing else" {
+    // The provider adapters are the transport for callers that chose their own
+    // temperature on purpose -- compaction at 0.0 and the rest -- so the only
+    // thing they may override is a value the API rejects alternatives to.
+    defer env.clearOverrides();
+    try env.setOverride(temperature_env, "2");
+
+    // A caller's deliberate 0.0 survives an operator override...
+    try testing.expectEqual(@as(f32, 0.0), requiredTemperature("gpt-4o", 0.0));
+    // ...and a vendor recommendation.
+    try testing.expectEqual(@as(f32, 0.0), requiredTemperature("glm-4.6", 0.0));
+    try testing.expectEqual(@as(f32, 0.3), requiredTemperature("glm-4.6", 0.3));
+    // An API requirement is not a preference and still applies.
+    try testing.expectEqual(@as(f32, 1.0), requiredTemperature("kimi-k2.6", 0.0));
+    try testing.expectEqual(@as(f32, 0.6), requiredTemperature("kimi-k2.5", 0.0));
+
+    // Same answers with no override set at all.
+    try env.setOverride(temperature_env, "");
+    try testing.expectEqual(@as(f32, 0.0), requiredTemperature("glm-4.6", 0.0));
+    try testing.expectEqual(@as(f32, 1.0), requiredTemperature("kimi-k2.6", 0.0));
 }
 
 test "bench-r20: ZCODE_TEMPERATURE is listed in the env registry" {

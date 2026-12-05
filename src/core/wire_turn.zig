@@ -69,6 +69,9 @@ const Entry = struct {
 const VolatileBlock = struct {
     tag: []const u8,
     text: []const u8,
+    /// Emitted after every non-tail block, whatever order the blocks were
+    /// installed in. See `Conversation.setVolatileTailText`.
+    tail: bool = false,
 };
 
 pub const Conversation = struct {
@@ -182,6 +185,33 @@ pub const Conversation = struct {
     /// hit, and the surviving copy sits at the very end of the array where it
     /// cannot push a breakpoint off a stable prefix.
     pub fn setVolatileText(self: *Conversation, tag: []const u8, text: []const u8) !void {
+        return self.setVolatileBlock(tag, text, false);
+    }
+
+    /// `setVolatileText` for the one block that must be the LAST text of the
+    /// request: a tail block is emitted after every ordinary volatile block
+    /// regardless of when either was installed.
+    ///
+    /// The ordering used to be incidental. Blocks came out in
+    /// first-registration order and the agent loop installed the task
+    /// restatement last, which held only for as long as every earlier slot had
+    /// already registered -- and a slot whose text is empty in the early rounds
+    /// (a per-round directive, a mode instruction) registers when it first
+    /// fires. So a directive that first fired in round 4 landed after the task
+    /// and the task was no longer last, in exactly the correction rounds where
+    /// being last is the point. Registering empty slots (below) pins their
+    /// position, and this declares the tail outright so no install order can
+    /// reach behind it.
+    pub fn setVolatileTailText(self: *Conversation, tag: []const u8, text: []const u8) !void {
+        return self.setVolatileBlock(tag, text, true);
+    }
+
+    fn setVolatileBlock(
+        self: *Conversation,
+        tag: []const u8,
+        text: []const u8,
+        tail: bool,
+    ) !void {
         const a = self.arena.allocator();
         for (self.volatiles.items) |*existing| {
             if (!std.mem.eql(u8, existing.tag, tag)) continue;
@@ -191,12 +221,20 @@ pub const Conversation = struct {
             // append-only version paid exactly the same copy while also
             // shipping it.
             existing.text = if (text.len == 0) "" else try a.dupe(u8, text);
+            existing.tail = tail;
             return;
         }
-        if (text.len == 0) return;
+        // Registered even when the text is empty, and that is deliberate: the
+        // slot's POSITION is decided here, by the order the caller reaches its
+        // slots in, and a caller that installs the same slots in the same order
+        // every round must get the same emitted order every round whether or
+        // not a given slot has anything to say this time. An empty slot still
+        // emits nothing (see `messages`), so the cost is one array entry per
+        // distinct tag -- bounded by the number of tags, not by rounds.
         try self.volatiles.append(a, .{
             .tag = try a.dupe(u8, tag),
-            .text = try a.dupe(u8, text),
+            .text = if (text.len == 0) "" else try a.dupe(u8, text),
+            .tail = tail,
         });
     }
 
@@ -361,9 +399,11 @@ pub const Conversation = struct {
     /// valid until the next mutation or `deinit`.
     ///
     /// Any installed volatile block (see `setVolatileText`) is spliced on at
-    /// the end, as the trailing blocks of the trailing user message. `entries`
-    /// is not touched, so building the array twice yields the same array
-    /// rather than two copies of the volatile tail.
+    /// the end, as the trailing blocks of the trailing user message, in the
+    /// order its tag first registered -- except that a block installed through
+    /// `setVolatileTailText` comes after all of them. `entries` is not touched,
+    /// so building the array twice yields the same array rather than two copies
+    /// of the volatile tail.
     pub fn messages(self: *Conversation) ![]const Message {
         const a = self.arena.allocator();
         self.flat.clearRetainingCapacity();
@@ -400,10 +440,17 @@ pub const Conversation = struct {
         const content = try a.alloc(ContentBlock, head.len + tail_count);
         @memcpy(content[0..head.len], head);
         var at = head.len;
-        for (self.volatiles.items) |v| {
-            if (v.text.len == 0) continue;
-            content[at] = .{ .text = .{ .text = v.text } };
-            at += 1;
+        // Two passes, not one: a tail block goes after every ordinary one no
+        // matter when either was installed. Within each pass the order is the
+        // order the tags first registered in, which `setVolatileBlock` pins
+        // even for a slot that was empty at the time.
+        for ([_]bool{ false, true }) |want_tail| {
+            for (self.volatiles.items) |v| {
+                if (v.tail != want_tail) continue;
+                if (v.text.len == 0) continue;
+                content[at] = .{ .text = .{ .text = v.text } };
+                at += 1;
+            }
         }
         self.flat.appendAssumeCapacity(.{ .role = Role.user.name(), .content = content });
         return self.flat.items;
@@ -756,7 +803,12 @@ test "clearing the volatile block takes it off the wire and off lastRole" {
     try testing.expectEqualStrings("assistant", msgs[1].role);
 }
 
-test "an empty volatile block is never installed in the first place" {
+test "an empty volatile block reserves its slot and puts nothing on the wire" {
+    // The slot is registered -- that is what fixes its POSITION in the tail for
+    // the round it finally carries text in -- but an empty one contributes no
+    // content block, so the conversation is still empty by every observable
+    // measure. Same assertions as when an empty value was not registered at
+    // all; only the reason they hold has changed.
     var conv = Conversation.init(testing.allocator);
     defer conv.deinit();
     try conv.setVolatileText("round-delta", "");
@@ -780,6 +832,70 @@ test "distinct tags coexist; each replaces only its own predecessor" {
     // Installation order is stable, so a replacement keeps its slot.
     try testing.expectEqualStrings("budget-2", msgs[0].content[1].text.text);
     try testing.expectEqualStrings("hints-1", msgs[0].content[2].text.text);
+}
+
+// --- bench-r20 fix-up: the tail order is declared, not incidental -----------
+
+test "a tag first installed empty keeps its place in the volatile tail" {
+    // The agent loop installs its volatile slots in a fixed order every round,
+    // and most of them are empty in most rounds -- a per-round directive, a
+    // mode instruction. If an empty value did not register the tag, a slot that
+    // first carries text in round 4 would be appended AFTER the slots that
+    // happened to be non-empty in round 2, and the emitted order would depend
+    // on which condition fired first rather than on the loop's install order.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+
+    // Round 2: the directive slot is reached first but has nothing to say.
+    try conv.setVolatileText("round-directive", "");
+    try conv.setVolatileText("round-delta", "round=2");
+    // Round 4: the directive fires for the first time.
+    try conv.setVolatileText("round-directive", "stop reading, act");
+    try conv.setVolatileText("round-delta", "round=4");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    try testing.expectEqual(@as(usize, 3), msgs[0].content.len);
+    try testing.expectEqualStrings("packet", msgs[0].content[0].text.text);
+    try testing.expectEqualStrings("stop reading, act", msgs[0].content[1].text.text);
+    try testing.expectEqualStrings("round=4", msgs[0].content[2].text.text);
+}
+
+test "a tail volatile is emitted after every ordinary one, whatever the install order" {
+    // `setVolatileTailText` is what makes "the task goes last" a property of
+    // the conversation rather than of the order the caller happened to install
+    // things in. Installed FIRST here on purpose: install order must not be
+    // able to put an ordinary block behind it.
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+
+    try conv.setVolatileTailText("active-request", "[ACTIVE_REQUEST]\nthe task");
+    try conv.setVolatileText("round-delta", "round=4");
+    try conv.setVolatileText("round-directive", "stop reading, act");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 1), msgs.len);
+    const content = msgs[0].content;
+    try testing.expectEqual(@as(usize, 4), content.len);
+    try testing.expectEqualStrings("packet", content[0].text.text);
+    try testing.expectEqualStrings("round=4", content[1].text.text);
+    try testing.expectEqualStrings("stop reading, act", content[2].text.text);
+    try testing.expectEqualStrings("[ACTIVE_REQUEST]\nthe task", content[3].text.text);
+}
+
+test "a tail volatile still replaces its own predecessor rather than accumulating" {
+    var conv = Conversation.init(testing.allocator);
+    defer conv.deinit();
+    try conv.addText(.user, "packet");
+    try conv.setVolatileTailText("active-request", "task round 2");
+    try conv.setVolatileTailText("active-request", "task round 3");
+
+    const msgs = try conv.messages();
+    try testing.expectEqual(@as(usize, 2), msgs[0].content.len);
+    try testing.expectEqualStrings("task round 3", msgs[0].content[1].text.text);
+    try testing.expect(conv.lastRole().? == .user);
 }
 
 test "building the message array twice does not duplicate the volatile tail" {

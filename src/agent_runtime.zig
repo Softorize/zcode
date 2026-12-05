@@ -899,7 +899,11 @@ const WIRE_MODE_INSTRUCTION_TAG = "mode-instruction";
 /// bench-r20. The opening message ends with `[USER]`, but from round 2 on that
 /// message is buried under the round's assistant/tool_result traffic and the
 /// per-round delta, so the authority for the work was never the last thing the
-/// model read. Installed after every other volatile block for that reason.
+/// model read. Installed through `wire_turn`'s `setVolatileTailText`, which
+/// emits it after every ordinary volatile block whatever order they were
+/// installed in -- installing it last is not sufficient, because a slot that
+/// is empty in the early rounds takes its place in the tail only when it first
+/// carries text.
 ///
 /// Volatile rather than appended, and that is the whole point: the task text
 /// must appear exactly ONCE per request. Appending it would put a copy in
@@ -4806,7 +4810,16 @@ pub const AgentRuntime = struct {
                     // is still exactly one copy per request.
                     const active_request = try prompt_engine.renderActiveRequestBlock(self.allocator, prompt);
                     defer self.allocator.free(active_request);
-                    try wire_conv.setVolatileText(WIRE_ACTIVE_REQUEST_TAG, active_request);
+                    // `setVolatileTailText`, not `setVolatileText`: being last
+                    // is a property of the block, not of the order the lines
+                    // above happen to run in. Installing it last was not
+                    // enough -- a slot that is empty in the early rounds (the
+                    // per-round directive, the mode instruction) took its
+                    // position in the tail when it FIRST carried text, so a
+                    // stall-guard reprompt or a mid-turn mode switch that
+                    // first fired in round 4 landed after the task, in exactly
+                    // the correction rounds where the task must be last.
+                    try wire_conv.setVolatileTailText(WIRE_ACTIVE_REQUEST_TAG, active_request);
                     // With no delta and no newly activated instruction there may
                     // be nothing after the previous round's assistant message,
                     // and `lastRole` already accounts for a volatile block
@@ -17717,14 +17730,21 @@ fn r20Packet(comptime round: []const u8) []const u8 {
         "[USER]\n" ++ R20_TASK ++ "\n</prompt-context>\n";
 }
 
-/// The volatile installs the round body makes, in production order: the
-/// per-round delta first, the task restatement last. Mirrors the `else` branch
-/// of the turn loop, which is the only branch that installs either -- round 1
-/// sends the whole packet, whose `[USER]` block is already its final text.
+/// Every volatile install the round body makes, in production order: the
+/// per-round delta, then the round directive, then the mode instruction, then
+/// the task restatement. Mirrors the `else` branch of the turn loop, which is
+/// the only branch that installs any of them -- round 1 sends the whole packet,
+/// whose `[USER]` block is already its final text.
+///
+/// All four are passed every round, including as `""`, because the loop sets
+/// them unconditionally: setting an empty value is what retires the previous
+/// round's copy.
 fn r20CarryRound(
     allocator: std.mem.Allocator,
     conv: *wire_turn.Conversation,
     rendered_user: []const u8,
+    directive: []const u8,
+    mode_instruction: []const u8,
 ) !void {
     if (conv.isEmpty()) {
         try conv.addText(.user, rendered_user);
@@ -17732,9 +17752,23 @@ fn r20CarryRound(
     }
     const delta = prompt_engine.splitRoundDelta(rendered_user);
     try conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+    try conv.setVolatileText(WIRE_ROUND_DIRECTIVE_TAG, directive);
+    try conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, mode_instruction);
     const active = try prompt_engine.renderActiveRequestBlock(allocator, R20_TASK);
     defer allocator.free(active);
-    try conv.setVolatileText(WIRE_ACTIVE_REQUEST_TAG, active);
+    try conv.setVolatileTailText(WIRE_ACTIVE_REQUEST_TAG, active);
+}
+
+/// `r20CarryRound` for the ordinary round: no directive, no mode instruction.
+/// That is the normal shape of an execution-mode round -- `modeInstruction(.execution)`
+/// is `""` and the directive queue is usually empty -- which is exactly why the
+/// tail order could not be left to depend on it.
+fn r20CarryQuietRound(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    rendered_user: []const u8,
+) !void {
+    return r20CarryRound(allocator, conv, rendered_user, "", "");
 }
 
 test "bench-r20: the task is the last thing a mid-turn request says, exactly once" {
@@ -17743,13 +17777,13 @@ test "bench-r20: the task is the last thing a mid-turn request says, exactly onc
     var conv = wire_turn.Conversation.init(allocator);
     defer conv.deinit();
 
-    try r20CarryRound(allocator, &conv, r20Packet("1"));
+    try r20CarryQuietRound(allocator, &conv, r20Packet("1"));
     try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
     try conv.addToolResult("t2", "read src/a.zig", false);
-    try r20CarryRound(allocator, &conv, r20Packet("2"));
+    try r20CarryQuietRound(allocator, &conv, r20Packet("2"));
     try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/b.zig\"}");
     try conv.addToolResult("t3", "read src/b.zig", false);
-    try r20CarryRound(allocator, &conv, r20Packet("3"));
+    try r20CarryQuietRound(allocator, &conv, r20Packet("3"));
 
     const msgs = try conv.messages();
     const text = try concatWireText(allocator, msgs);
@@ -17773,6 +17807,67 @@ test "bench-r20: the task is the last thing a mid-turn request says, exactly onc
             try testing.expect(std.mem.startsWith(u8, t.text, prompt_engine.active_request_header));
             try testing.expect(std.mem.indexOf(u8, t.text, R20_TASK) != null);
         },
+        else => return error.TestExpectedTextBlock,
+    }
+}
+
+test "bench-r20-r2: a directive that first fires in a late round still leaves the task last" {
+    // The correction rounds are the ones this lane is about, and they are
+    // exactly the rounds the first version of it missed. Rounds 2 and 3 are
+    // quiet -- `modeInstruction(.execution)` is `""` and the directive queue is
+    // empty -- so the directive and mode slots carry nothing. Then round 4
+    // fires a read-only stall guard and switches mode. Before
+    // `setVolatileTailText`, those two slots registered in round 4 and were
+    // therefore emitted AFTER the task restatement, so the final text of the
+    // decisive request was a reprompt and not the task.
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+
+    const stall_guard = "[ROUND_DIRECTIVE]\nYou have read the same file three times. Act.";
+    const mode_block = "[MODE]\nDo NOT use mutation tools.";
+
+    try r20CarryQuietRound(allocator, &conv, r20Packet("1"));
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("2"));
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t3", "read src/a.zig", false);
+    try r20CarryQuietRound(allocator, &conv, r20Packet("3"));
+    try conv.addToolUse("t4", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t4", "read src/a.zig", false);
+    // Round 4: both slots carry text for the FIRST time.
+    try r20CarryRound(allocator, &conv, r20Packet("4"), stall_guard, mode_block);
+
+    const msgs = try conv.messages();
+    const text = try concatWireText(allocator, msgs);
+    defer allocator.free(text);
+
+    // Still one live restatement beside message 0's own `[USER]`.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, R20_TASK));
+    // Both late blocks did reach the wire -- otherwise "the task is last" would
+    // be true for an uninteresting reason.
+    try testing.expect(std.mem.indexOf(u8, text, stall_guard) != null);
+    try testing.expect(std.mem.indexOf(u8, text, mode_block) != null);
+
+    const last = msgs[msgs.len - 1];
+    try testing.expectEqualStrings("user", last.role);
+    switch (last.content[last.content.len - 1]) {
+        .text => |t| {
+            try testing.expect(std.mem.startsWith(u8, t.text, prompt_engine.active_request_header));
+            try testing.expect(std.mem.indexOf(u8, t.text, R20_TASK) != null);
+        },
+        else => return error.TestExpectedTextBlock,
+    }
+    // And the directive is immediately before it, in the loop's install order,
+    // not somewhere decided by which condition happened to fire first.
+    switch (last.content[last.content.len - 2]) {
+        .text => |t| try testing.expectEqualStrings(mode_block, t.text),
+        else => return error.TestExpectedTextBlock,
+    }
+    switch (last.content[last.content.len - 3]) {
+        .text => |t| try testing.expectEqualStrings(stall_guard, t.text),
         else => return error.TestExpectedTextBlock,
     }
 }
