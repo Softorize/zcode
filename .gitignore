@@ -14,6 +14,15 @@ dist/
 .claude/
 __pycache__/
 
+# ...except inside a benchmark fixture, where a `.claude/` directory IS the
+# thing under test: bench/live/tasks/repo-slash-command hands the agent a
+# project-provided slash command in `.claude/commands/`.  Without these two
+# lines the rule above silently drops the fixture's only interesting file and
+# the task becomes unsolvable for anyone who clones the repository, while
+# still passing for whoever wrote it.
+!bench/live/tasks/*/fixture/.claude/
+!bench/live/tasks/*/fixture/.claude/**
+
 # Parity benchmark output. Only bench/reference_status.json and
 # bench/baseline.json are committed; per-run results (which name the local
 # binary paths) are not. Same rule for the interactive tier, whose reports
