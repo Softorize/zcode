@@ -541,10 +541,26 @@ const ArgState = struct {
     /// because that option prints process environment variables. `ps aux` and
     /// `ps -ef` run without a prompt."
     ///
-    /// `e` means "print the environment" only in BSD syntax, which is why
-    /// `ps -ef` -- where `-e` is the UNIX "select every process" option --
-    /// stays read-only while `ps auxe` does not. The two syntaxes are told
-    /// apart the only way the text allows: by the leading dash.
+    /// Lowercase `e` means "print the environment" only in BSD syntax, which
+    /// is why `ps -ef` -- where `-e` is the UNIX "select every process"
+    /// option -- stays read-only while `ps auxe` does not. The two syntaxes
+    /// are told apart the only way the text allows: by the leading dash.
+    ///
+    /// `E` is the SAME option under a different letter, and it is NOT
+    /// syntax-dependent: macOS `ps(1)` documents `-E` as "Display the
+    /// environment as well" and the dashless BSD clusters take `E` too, while
+    /// no `ps` gives `-E` a second, harmless meaning the way it does `-e`. So
+    /// an `E` refuses on sight, in either syntax, with no BSD cluster needed
+    /// next to it. `ps -E`, `ps aux -E` and `ps auxE` all print every
+    /// readable process's environment variables -- API keys and tokens
+    /// included -- which is the exact hazard the carve-out names.
+    ///
+    /// The one knowingly accepted gap: on macOS `ps(1)` also says `-e` is
+    /// "Same as -E", so the `ps -ef` the quoted text calls promptless does
+    /// dump environments there. It stays promptless anyway, because the
+    /// documented contract names that spelling as one that runs; the letter
+    /// the docs reason about is the BSD `e`, and a rule set that is the same
+    /// file in both CLIs may not prompt where the contract says it does not.
     ///
     /// Fails closed on a dashless word that is not an option cluster at all,
     /// such as the value of a preceding `-o` (`ps -o etime`): the text cannot
@@ -553,13 +569,14 @@ const ArgState = struct {
     fn acceptPsArg(self: *ArgState, literal: []const u8) bool {
         if (literal[0] != '-') {
             // A BSD-style cluster: every letter is an option of its own.
-            if (std.mem.indexOfScalar(u8, literal, 'e') != null) return false;
+            if (std.mem.indexOfAny(u8, literal, "eE") != null) return false;
             self.ps_saw_bsd_cluster = true;
             return true;
         }
         // A long option names a whole word, not a letter cluster, and no `ps`
         // long option is the BSD `e`.
         if (std.mem.startsWith(u8, literal, "--")) return true;
+        if (std.mem.indexOfScalar(u8, literal[1..], 'E') != null) return false;
         if (std.mem.indexOfScalar(u8, literal[1..], 'e') != null) self.ps_saw_dashed_e = true;
         return true;
     }
@@ -1009,6 +1026,15 @@ test "bench-r20: ps is read-only until an argument could act as the e option" {
         "ps aux -e",
         "ps -e aux",
         "ps aux -eo pid",
+        // `-E` is the SAME option under a different letter -- macOS `ps(1)`:
+        // "-E  Display the environment as well" -- and unlike `-e` it has no
+        // second "select every process" meaning to be carved out for, so it
+        // refuses on its own, with no BSD cluster needed.
+        "ps -E",
+        "ps aux -E",
+        "ps auxE",
+        "ps -Ee",
+        "ps -E -p 1",
         // Still refused for the reasons the whole module refuses them.
         "ps aux | grep zcode",
         "ps aux > out.txt",

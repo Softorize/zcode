@@ -1102,6 +1102,12 @@ pub const Store = struct {
         };
         errdefer rule.deinit(self.allocator);
         if (rule.negated) self.noteDeadNegation(&rule, source_label);
+        // Here rather than in `noteDeadRule`, because this is THE funnel every
+        // rule enters the store through: a settings.json entry, a CLI flag, a
+        // `rules.tsv` row and `/permissions add` all land on it, and only the
+        // first of those goes through the rule-string path `noteDeadRule`
+        // hangs off.
+        if (pathScopedRuleIsInert(&rule)) warnInertPathRule(&rule);
         try self.rules.append(rule);
     }
 
@@ -1903,7 +1909,7 @@ const INERT_PATH_RULE_TOOLS = [_][]const u8{ "Write", "NotebookEdit", "MultiEdit
 /// Is `rule` one of the path-scoped spellings `INERT_PATH_RULE_TOOLS`
 /// describes, which covers no call at all?
 ///
-/// Three forms are NOT this, and each has its own documented meaning:
+/// Four forms are NOT this, and each has its own documented meaning:
 ///
 ///   * a BARE tool name -- "To match every use of one of these tools
 ///     regardless of path, write only the tool name". `allow: ["Write"]` has
@@ -1914,14 +1920,106 @@ const INERT_PATH_RULE_TOOLS = [_][]const u8{ "Write", "NotebookEdit", "MultiEdit
 ///   * `Tool(param:value)` -- the separate "Match by input parameter" form,
 ///     which is about an input field and not a path, so
 ///     `deny: ["Grep(multiline:true)"]` keeps working. Read by shape only,
-///     through the one `splitParamRuleContent` every other caller uses.
+///     through the one `splitParamRuleContent` every other caller uses;
+///   * content that does not read as a PATH at all -- see `contentIsPath`.
+///
+/// That last one is the whole reason this is a content test and not a
+/// tool-name test. The exemption is written about "a rule with a path other
+/// than `*`"; a separator-free pattern on a file tool is not a path rule,
+/// it is globbed unanchored against the call's OTHER arguments (the
+/// replacement text, the search pattern, the `content` field), which is what
+/// `pathContentMatches`'s `return argsMatch(content, args);` tail and
+/// `filePathIfPatternCovers`'s `null` both already say in this same file.
+/// Voiding `Write(*API_KEY*)`, `MultiEdit(*secret*)`, `Grep(TODO*)` or
+/// `Glob(*.pem)` would drop a guard, and a dropped guard on a deny rule is
+/// fail-OPEN -- the opposite of what the carve-out below is trading for.
 fn pathScopedRuleIsInert(rule: *const Rule) bool {
     if (!inList(&INERT_PATH_RULE_TOOLS, rule.tool)) return false;
     const content = std.mem.trim(u8, rule.args_contains, " \t");
     if (content.len == 0) return false;
     if (std.mem.eql(u8, content, "*")) return false;
     if (splitParamRuleContent(content) != null) return false;
-    return true;
+    return contentIsPath(content);
+}
+
+/// Does this rule content read as a PATH pattern, rather than as free content
+/// globbed at the call's other arguments?
+///
+/// The test is a path separator, which is the same one
+/// `filePathIfPatternCovers` uses to decide its "no" carries an anchoring
+/// claim and the same one `pathPatternMatches` uses to pick its basename
+/// branch -- deliberately, so the three cannot drift apart.
+///
+/// Note what is NOT special-cased: a separator-free `**`. `deny: ["Write(**)"]`
+/// therefore keeps matching, by the unanchored glob, exactly as
+/// `deny: ["Write(*)"]` does. Reading it as a path instead would void a deny
+/// of everything, and between two defensible readings of one odd spelling the
+/// gate takes the closed one.
+fn contentIsPath(content: []const u8) bool {
+    return std.mem.indexOfAny(u8, content, "/\\") != null;
+}
+
+/// The spelling the docs tell an operator to write in place of an inert
+/// path-scoped rule: "**`Write`, `NotebookEdit`, or legacy `MultiEdit`**: use
+/// `Edit(docs/**)` in place of `Write(docs/**)`. **`Glob` or `Grep`**: use
+/// `Read(docs/**)` in place of `Grep(docs/**)`."
+fn inertPathRuleReplacement(tool: []const u8) []const u8 {
+    if (inList(&READ_FAMILY_CALLS, tool)) return "Read";
+    return "Edit";
+}
+
+/// Rules already warned about, so the same entry does not print once per
+/// settings reload (`/permissions add` flushes and reloads the whole store).
+/// Bounded and lossy on purpose: the ring only suppresses repeats, exactly as
+/// `settings_sources.warned_paths` does.
+var warned_inert_rules: [16]u64 = @splat(0);
+var warned_inert_next: usize = 0;
+
+/// Tell the operator, once, that a rule they wrote is in force nowhere.
+///
+/// The carve-out above is the one place this gate deliberately lets a DENY
+/// through, and the trade only pays if the operator hears about it: somebody
+/// whose settings carry `deny: ["Write(secret/**)"]` believes a directory is
+/// closed, and without this line the only evidence is a file that was
+/// written. The rule is still STORED, because `/permissions` has to show the
+/// entry that is really in their settings file -- so the warning is the only
+/// thing standing between a stored rule and a silently dropped guard.
+///
+/// A real stderr line rather than `std.log.debug` (which is what
+/// `noteDeadRule` uses for the two cases the docs call startup warnings),
+/// because this one reaches zcode-NATIVE surfaces with no upstream
+/// counterpart and so no portability argument: a
+/// `{zcode_home}/permissions/rules.tsv` row and `/permissions add deny Write
+/// docs/**` are written against zcode and nothing else.
+fn warnInertPathRule(rule: *const Rule) void {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(rule.action.toString());
+    hasher.update(rule.tool);
+    hasher.update(rule.args_contains);
+    hasher.update(rule.source_label);
+    const key = hasher.final() | 1;
+    for (warned_inert_rules) |seen| if (seen == key) return;
+    warned_inert_rules[warned_inert_next % warned_inert_rules.len] = key;
+    warned_inert_next += 1;
+    writeInertPathRuleWarning(std_io.stderrWriter(), rule) catch {};
+}
+
+/// The warning line itself, split out so a test can read the text a real run
+/// prints instead of asserting on the process's stderr. `out` is generic
+/// because `std_io.stderrWriter()` is a duck-typed facade and not a
+/// `*std.Io.Writer`; both answer `print`.
+fn writeInertPathRuleWarning(out: anytype, rule: *const Rule) !void {
+    try out.print(
+        "zcode: warning: {s} rule '{s}({s})' ({s}) names a path for a tool whose path rules are not matched; write '{s}({s})' instead. This rule matches nothing.\n",
+        .{
+            rule.action.toString(),
+            rule.tool,
+            rule.args_contains,
+            rule.source_label,
+            inertPathRuleReplacement(rule.tool),
+            rule.args_contains,
+        },
+    );
 }
 
 fn inList(list: []const []const u8, tool: []const u8) bool {
@@ -5756,6 +5854,140 @@ test "bench-r20: the inert spelling is only the path-scoped one" {
         try allow.addSettingsFileRuleString(.allow, .global, "Write(./notes/**)", "", "user");
         try testing.expect(allow.decide("/ws", "Write", args) == null);
     }
+}
+
+test "bench-r20-r2: a separator-free file-tool pattern is content, not a path" {
+    // The exemption is about "a rule with a path other than `*`". A
+    // separator-free pattern on a file tool is not a path rule at all: it is
+    // globbed unanchored against the call's OTHER arguments -- the
+    // replacement text, the search pattern, the `content` field -- which is
+    // exactly what `pathContentMatches`'s deny/ask tail and
+    // `filePathIfPatternCovers`'s `null` already say in this file. Voiding
+    // these is fail-OPEN for a deny rule, so they keep matching.
+    const alloc = testing.allocator;
+
+    {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, "Write(*API_KEY*)", "", "project");
+        try testing.expectEqual(
+            Action.deny,
+            store.decide(
+                "/ws",
+                "Write",
+                "{\"file_path\":\"/ws/app.env\",\"content\":\"API_KEY=sk-live-1\"}",
+            ).?.action,
+        );
+    }
+    {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, "MultiEdit(*secret*)", "", "project");
+        try testing.expectEqual(
+            Action.deny,
+            store.decide(
+                "/ws",
+                "MultiEdit",
+                "{\"file_path\":\"/ws/a.txt\",\"new_string\":\"the secret value\"}",
+            ).?.action,
+        );
+    }
+    {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, "Grep(TODO*)", "", "project");
+        try testing.expectEqual(
+            Action.deny,
+            store.decide("/ws", "Grep", "{\"pattern\":\"TODO fix\",\"path\":\"/ws/src\"}").?.action,
+        );
+    }
+    {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, "Glob(*.pem*)", "", "project");
+        try testing.expectEqual(
+            Action.deny,
+            store.decide("/ws", "Glob", "{\"pattern\":\"**/*.pem\"}").?.action,
+        );
+    }
+
+    // The same four shapes at the predicate itself, so the "not inert"
+    // answer is pinned even where the unanchored glob happens not to fire
+    // (`Glob(*.pem)` has to match the WHOLE serialized blob, which ends
+    // `"}`): whether the rule is dropped and whether it then matches are two
+    // separate questions, and only the first one is this lane's change.
+    for ([_][]const u8{
+        "Write(*API_KEY*)",
+        "MultiEdit(*secret*)",
+        "Grep(TODO*)",
+        "Glob(*.pem)",
+        // A deny of everything stays a deny of everything.
+        "Write(**)",
+    }) |spelling| {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, spelling, "", "project");
+        testing.expect(store.rules.items.len == 1 and !pathScopedRuleIsInert(&store.rules.items[0])) catch |err| {
+            std.debug.print("expected NOT inert: {s}\n", .{spelling});
+            return err;
+        };
+    }
+
+    // And the inert check still answers "inert" for every spelling that
+    // really does read as a path.
+    for ([_][]const u8{
+        "Write(docs/**)",
+        "Write(./notes/**)",
+        "Grep(./docs/**)",
+        "Grep(/etc/**)",
+        "Glob(~/secrets/**)",
+        "Grep(**/src/**)",
+        "NotebookEdit(nb/x.ipynb)",
+    }) |spelling| {
+        var store = Store.init(alloc);
+        defer store.deinit();
+        try store.addSettingsFileRuleString(.deny, .global, spelling, "", "project");
+        testing.expect(store.rules.items.len == 1 and pathScopedRuleIsInert(&store.rules.items[0])) catch |err| {
+            std.debug.print("expected inert: {s}\n", .{spelling});
+            return err;
+        };
+    }
+}
+
+test "bench-r20-r2: an inert path rule says so, naming the spelling to use" {
+    // The carve-out is the one place this gate lets a DENY through, and the
+    // rule is still stored so `/permissions` can show it. Without a line at
+    // load time the only evidence an operator gets that `Write(secret/**)`
+    // closed nothing is the file that was written.
+    const alloc = testing.allocator;
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.deny, .global, "Write(secret/**)", "", "project");
+    try store.addSettingsFileRuleString(.deny, .global, "Grep(secrets/**)", "", "project");
+    try testing.expectEqual(@as(usize, 2), store.rules.items.len);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try writeInertPathRuleWarning(out.writer(), &store.rules.items[0]);
+    try testing.expectEqualStrings(
+        "zcode: warning: deny rule 'Write(secret/**)' (project) names a path for a tool " ++
+            "whose path rules are not matched; write 'Edit(secret/**)' instead. " ++
+            "This rule matches nothing.\n",
+        out.items(),
+    );
+
+    // The replacement is per FAMILY, the way the docs give it: `Edit` for the
+    // file-mutation tools, `Read` for the search tools.
+    var search = std_io.StringBuilder.init(alloc);
+    defer search.deinit();
+    try writeInertPathRuleWarning(search.writer(), &store.rules.items[1]);
+    try testing.expect(std.mem.indexOf(u8, search.items(), "write 'Read(secrets/**)' instead") != null);
+
+    try testing.expectEqualStrings("Edit", inertPathRuleReplacement("Write"));
+    try testing.expectEqualStrings("Edit", inertPathRuleReplacement("MultiEdit"));
+    try testing.expectEqualStrings("Edit", inertPathRuleReplacement("NotebookEdit"));
+    try testing.expectEqualStrings("Read", inertPathRuleReplacement("Grep"));
+    try testing.expectEqualStrings("Read", inertPathRuleReplacement("Glob"));
 }
 
 test "bench-r1: readDeniesPath covers the context assembler's auto-injection" {

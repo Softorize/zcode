@@ -285,6 +285,48 @@ set of paths is refused even with the grant (shell startup files, credential
 and persistence directories, zcode's own config) — see "Always-refused paths"
 below.
 
+### A path-scoped `Write`, `Glob` or `Grep` rule matches nothing
+
+File permissions are checked against `Edit(path)` and `Read(path)` rules. A
+rule that names a **path other than `*`** for one of the tools below is
+accepted and listed, but no read, search or edit is matched against it — a
+`deny: ["Grep(docs/**)"]` rule does **not** stop Grep from searching `docs`.
+Write the `Edit` or `Read` rule in its place:
+
+| Written | Use instead |
+| --- | --- |
+| `Write(docs/**)`, `NotebookEdit(docs/**)`, `MultiEdit(docs/**)` | `Edit(docs/**)` |
+| `Glob(docs/**)`, `Grep(docs/**)` | `Read(docs/**)` |
+
+`Edit(docs/**)` reaches the whole file-mutation family, and a `Read` **deny**
+rule also blocks Edit, Write and MultiEdit on the same path. `NotebookEdit` is
+not covered by a `Read` deny, so add an `Edit` deny for paths no tool may
+change.
+
+Loading an inert rule prints one line per rule naming the replacement, because
+a deny rule that stops working is otherwise invisible:
+
+```
+zcode: warning: deny rule 'Grep(docs/**)' (shared project settings) names a path
+for a tool whose path rules are not matched; write 'Read(docs/**)' instead. This
+rule matches nothing.
+```
+
+Three spellings are **not** this, and each keeps its own meaning:
+
+- the **bare tool name** — `allow: ["Write"]` still matches every use of
+  Write, and carries the outside-the-working-directories grant above;
+- `Tool(*)` — the exemption is about a path *other than* `*`;
+- content that is not a path at all. A separator-free pattern on a file tool
+  is globbed against the call's other arguments, not anchored at a directory,
+  so `deny: ["Write(*API_KEY*)"]`, `deny: ["MultiEdit(*secret*)"]` and
+  `deny: ["Grep(TODO*)"]` keep matching. `Tool(param:value)`
+  (`deny: ["Grep(multiline:true)"]`) is a separate form about an input field.
+
+This applies wherever the rule comes from, including zcode's own surfaces: a
+`~/.zcode/permissions/rules.tsv` row and `/permissions add deny Write docs/**`
+are inert in the same way, and warn in the same way.
+
 ### Shell isolation fails closed
 
 `read-only`, `workspace-write` and `no-network` require a real isolation
