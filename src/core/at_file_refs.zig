@@ -1,6 +1,8 @@
 const std = @import("std");
 const std_io = @import("std_io.zig");
 const rt = @import("zcode_runtime");
+const env_mod = @import("env.zig");
+const permission_rules = @import("permission_rules.zig");
 
 /// Maximum bytes read per referenced file. Anything larger is
 /// truncated with a hint so the model can issue a targeted Read
@@ -16,22 +18,94 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// like `@a @b @c ... @z` from silently pulling in 26 files.
 pub const MAX_REFS_PER_MESSAGE: usize = 25;
 
+/// The documented fleet-wide kill switch for this whole feature.
+/// env-vars: "`CLAUDE_CODE_DISABLE_FILE_MENTIONS` | Set to `1` to stop
+/// Claude Code from expanding `@` mentions of files and directories.
+/// Claude instead gets the mentioned paths with a note to read them using
+/// its file tools."
+///
+/// It belongs here rather than at a call site because every surface that
+/// inlines a mentioned file goes through `expand` -- the locally typed
+/// `@path` and the selection a connected IDE pushes
+/// (`core/ide_at_mention.zig`) -- and a switch wired at one of them is a
+/// switch the other ignores.
+///
+/// A project or local settings `env` block cannot set it: the name is in
+/// the `CLAUDE_CODE_*` family `core/config_parse.zig`'s
+/// `isPrivilegedEnvName` holds back from repo-supplied settings, which is
+/// what "Ignored in project and local settings" asks for.
+pub const DISABLE_FILE_MENTIONS_ENV = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
+
+/// True when `CLAUDE_CODE_DISABLE_FILE_MENTIONS` turns `@path` expansion
+/// off for this session. Read on every `expand` rather than cached, so the
+/// SDK's `update_environment_variables` message (`core/env.zig` overrides)
+/// can flip it mid-session like every other env-gated behaviour.
+pub fn mentionsDisabled() bool {
+    return env_mod.isEnvTruthy(DISABLE_FILE_MENTIONS_ENV);
+}
+
 /// Result of preprocessing a user message for `@path` file
 /// references. If any references were found and expanded, `rewritten`
 /// is an allocated copy of the prompt with inlined file blocks
 /// prepended. If no references were found (or all were skipped
 /// because the path didn't resolve), `rewritten` is null and the
 /// caller should use the original prompt unchanged.
+///
+/// `denied_count` and `disabled` report the two gates separately from the
+/// ordinary "path did not resolve" skips, so a caller (and a test) can tell
+/// "nothing matched" from "a rule or the kill switch refused it".
 pub const Expansion = struct {
     rewritten: ?[]u8,
     expanded_count: usize,
     skipped_count: usize,
+    /// Mentions dropped because a `Read` deny rule covers the path, or
+    /// because its deny status could not be settled. Counted in
+    /// `skipped_count` too.
+    denied_count: usize = 0,
+    /// True when `CLAUDE_CODE_DISABLE_FILE_MENTIONS` was in force, so no
+    /// mentioned file was opened at all.
+    disabled: bool = false,
 
     pub fn deinit(self: *Expansion, allocator: std.mem.Allocator) void {
         if (self.rewritten) |r| allocator.free(r);
         self.rewritten = null;
     }
 };
+
+/// True when `read_rules` refuses a read of `abs_path`, so the mention must
+/// not be expanded.
+///
+/// Documented (permissions, "What `Read` and `Edit` rules cover"): "Claude
+/// makes a best-effort attempt to apply `Read(path)` deny rules to all
+/// built-in tools that read files like Grep and Glob. It makes the same
+/// attempt to apply `Read(path)` deny rules to `@file` mentions in your
+/// prompts and to the selection and open-file context that a connected IDE
+/// shares with Claude."
+///
+/// This is the one file-reading surface with no tool call behind it: the
+/// bytes are inlined BEFORE the first model request, so a deny rule
+/// enforced only in the tool layer leaks the file in the very first body
+/// sent, with no refusal the model or the user ever sees.
+///
+/// Fail closed. `abs_path` must be the absolute path `expand` will actually
+/// open -- `Store.readDeniesPath` canonicalizes it through symlinks before
+/// matching, so a planted link cannot walk around a rule. A path that is
+/// not absolute here is a path whose deny status cannot be settled against
+/// a rule like `Read(./notes.txt)`, and it is refused rather than read.
+///
+/// A null store means the caller has no rule store at all (unit tests, the
+/// orphan-discovery path in `main.zig`); there are then no rules in the
+/// process for anything to violate. Every production caller passes the
+/// session's real store.
+fn readMentionDenied(
+    read_rules: ?*const permission_rules.Store,
+    cwd: []const u8,
+    abs_path: []const u8,
+) bool {
+    const rules = read_rules orelse return false;
+    if (!std.fs.path.isAbsolute(abs_path)) return true;
+    return rules.readDeniesPath(cwd, abs_path);
+}
 
 /// Preprocess `prompt` for `@path` file references. Ports the
 /// @-mention feature from claude-code-main/src/utils/mentions/
@@ -58,12 +132,32 @@ pub const Expansion = struct {
 ///     followed by the original prompt verbatim (so `@foo.zig` is
 ///     still visible in the message for the model's benefit).
 ///
+/// Two gates sit in front of all of that, and they live here rather than
+/// at a call site because `core/ide_at_mention.zig` reaches this same
+/// function and the docs cover the IDE-pushed selection in the same
+/// sentence as a typed mention:
+///
+///   - `CLAUDE_CODE_DISABLE_FILE_MENTIONS` (see `mentionsDisabled`): no
+///     mentioned file is opened at all. The model gets the mentioned
+///     paths and a note to read them with its file tools instead, which
+///     is what env-vars documents.
+///   - `read_rules` (see `readMentionDenied`): a `Read` deny rule on a
+///     mentioned path drops that mention before the file is opened.
+///
+/// Either way a dropped mention leaves the literal `@token` standing in
+/// the prompt; neither gate can fail the turn.
+///
+/// `read_rules` is the run's permission-rule store. Null means the caller
+/// has no store (unit tests, orphan discovery); every production caller
+/// passes the session's real one.
+///
 /// Returns the expansion metadata. `expansion.rewritten == null`
 /// means there was nothing to expand -- use the original prompt.
 pub fn expand(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     prompt: []const u8,
+    read_rules: ?*const permission_rules.Store,
 ) !Expansion {
     var expansion = Expansion{
         .rewritten = null,
@@ -76,19 +170,27 @@ pub fn expand(
 
     if (refs.len == 0) return expansion;
 
+    if (mentionsDisabled()) return unexpandedNotice(allocator, cwd, prompt, refs, read_rules);
+
     var blocks = std_io.StringBuilder.init(allocator);
     defer blocks.deinit();
 
-    var seen_count: usize = 0;
     for (refs) |ref| {
         if (expansion.expanded_count + expansion.skipped_count >= MAX_REFS_PER_MESSAGE) break;
-        seen_count += 1;
 
         const resolved = resolveInsideWorkspace(allocator, cwd, ref) catch {
             expansion.skipped_count += 1;
             continue;
         };
         defer allocator.free(resolved);
+
+        // Before the open, not after: the deny arm must never touch the
+        // bytes it is refusing.
+        if (readMentionDenied(read_rules, cwd, resolved)) {
+            expansion.skipped_count += 1;
+            expansion.denied_count += 1;
+            continue;
+        }
 
         const file_contents = readIfExists(allocator, resolved) catch {
             expansion.skipped_count += 1;
@@ -123,6 +225,90 @@ pub fn expand(
     try out.writer().writeAll(prompt);
     expansion.rewritten = try out.toOwnedSlice();
     return expansion;
+}
+
+/// The `CLAUDE_CODE_DISABLE_FILE_MENTIONS` arm: name the mentioned paths
+/// and tell the model to read them with its file tools, without opening any
+/// of them. env-vars: "Claude instead gets the mentioned paths with a note
+/// to read them using its file tools."
+///
+/// A path a `Read` deny rule covers is left out of the note entirely --
+/// pointing the model at a file the Read tool will refuse is a round trip
+/// that can only end in a refusal, and the rule is the stronger statement
+/// of the two. Paths that resolve outside the workspace are left out for
+/// the same reason `expand` drops them.
+///
+/// The notice is PREPENDED and the prompt follows verbatim, exactly as the
+/// `<file>` blocks are, so the literal `@token` the user typed still stands
+/// in the message. `expanded_count` stays 0: nothing was expanded, which is
+/// what a caller testing "did a file get inlined" is asking.
+fn unexpandedNotice(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    prompt: []const u8,
+    refs: []const []const u8,
+    read_rules: ?*const permission_rules.Store,
+) !Expansion {
+    var expansion = Expansion{
+        .rewritten = null,
+        .expanded_count = 0,
+        .skipped_count = 0,
+        .disabled = true,
+    };
+
+    var listed = std_io.StringBuilder.init(allocator);
+    defer listed.deinit();
+    var listed_count: usize = 0;
+
+    for (refs) |ref| {
+        if (listed_count >= MAX_REFS_PER_MESSAGE) break;
+
+        const resolved = resolveInsideWorkspace(allocator, cwd, ref) catch {
+            expansion.skipped_count += 1;
+            continue;
+        };
+        defer allocator.free(resolved);
+
+        if (readMentionDenied(read_rules, cwd, resolved)) {
+            expansion.skipped_count += 1;
+            expansion.denied_count += 1;
+            continue;
+        }
+
+        // De-duplicate: `@a.txt and @a.txt` is one path to read.
+        if (alreadyListed(listed.items(), ref)) continue;
+
+        try listed.writer().print("- {s}\n", .{ref});
+        listed_count += 1;
+    }
+
+    if (listed_count == 0) return expansion;
+
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    try out.writer().writeAll(
+        \\<system-reminder>
+        \\Expansion of `@` file mentions is turned off for this session
+        \\(CLAUDE_CODE_DISABLE_FILE_MENTIONS), so the contents of the paths
+        \\mentioned below are NOT attached. Use your file tools to read any
+        \\of them you need:
+        \\
+    );
+    try out.writer().writeAll(listed.items());
+    try out.writer().writeAll("</system-reminder>\n\n");
+    try out.writer().writeAll(prompt);
+    expansion.rewritten = try out.toOwnedSlice();
+    return expansion;
+}
+
+/// Is `ref` already a line of the `- path\n` list built so far?
+fn alreadyListed(listed: []const u8, ref: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, listed, '\n');
+    while (lines.next()) |line| {
+        if (line.len < 2) continue;
+        if (std.mem.eql(u8, line[2..], ref)) return true;
+    }
+    return false;
 }
 
 const FileContents = struct { bytes: []u8, truncated: bool };
@@ -289,7 +475,7 @@ const testing = std.testing;
 
 test "expand returns null rewritten when prompt has no @refs" {
     const cwd = ".";
-    var exp = try expand(testing.allocator, cwd, "explain the architecture");
+    var exp = try expand(testing.allocator, cwd, "explain the architecture", null);
     defer exp.deinit(testing.allocator);
     try testing.expect(exp.rewritten == null);
     try testing.expectEqual(@as(usize, 0), exp.expanded_count);
@@ -306,7 +492,7 @@ test "expand inlines a real file referenced by @path" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "look at @notes.md please");
+    var exp = try expand(testing.allocator, cwd, "look at @notes.md please", null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), exp.expanded_count);
@@ -327,7 +513,7 @@ test "expand inlines multiple files in one message" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "compare @a.txt and @b.txt");
+    var exp = try expand(testing.allocator, cwd, "compare @a.txt and @b.txt", null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 2), exp.expanded_count);
@@ -345,7 +531,7 @@ test "expand resolves paths with subdirectories" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "review @src/core/util.zig");
+    var exp = try expand(testing.allocator, cwd, "review @src/core/util.zig", null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), exp.expanded_count);
@@ -356,7 +542,7 @@ test "expand resolves paths with subdirectories" {
 
 test "expand skips email-like @user@host tokens" {
     const cwd = ".";
-    var exp = try expand(testing.allocator, cwd, "ping @alice@example.com about the PR");
+    var exp = try expand(testing.allocator, cwd, "ping @alice@example.com about the PR", null);
     defer exp.deinit(testing.allocator);
     // No real file, nothing expanded, nothing skipped-as-file either.
     try testing.expectEqual(@as(usize, 0), exp.expanded_count);
@@ -364,7 +550,7 @@ test "expand skips email-like @user@host tokens" {
 
 test "expand skips @username style mentions without slash or extension" {
     const cwd = ".";
-    var exp = try expand(testing.allocator, cwd, "@bob can you review this?");
+    var exp = try expand(testing.allocator, cwd, "@bob can you review this?", null);
     defer exp.deinit(testing.allocator);
     try testing.expect(exp.rewritten == null);
 }
@@ -381,14 +567,14 @@ test "expand refuses to leave the workspace via .. traversal" {
     defer testing.allocator.free(workspace_cwd);
 
     // @../secret.txt must NOT expand.
-    var exp = try expand(testing.allocator, workspace_cwd, "show @../secret.txt");
+    var exp = try expand(testing.allocator, workspace_cwd, "show @../secret.txt", null);
     defer exp.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), exp.expanded_count);
 }
 
 test "expand refuses absolute paths" {
     const cwd = ".";
-    var exp = try expand(testing.allocator, cwd, "inspect @/etc/passwd");
+    var exp = try expand(testing.allocator, cwd, "inspect @/etc/passwd", null);
     defer exp.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), exp.expanded_count);
 }
@@ -406,7 +592,7 @@ test "expand truncates files larger than MAX_FILE_BYTES" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "read @big.txt");
+    var exp = try expand(testing.allocator, cwd, "read @big.txt", null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), exp.expanded_count);
@@ -425,7 +611,7 @@ test "expand drops refs to binary files" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "check @prog");
+    var exp = try expand(testing.allocator, cwd, "check @prog", null);
     defer exp.deinit(testing.allocator);
     // @prog has no extension so it shouldn't even be matched, but
     // if future matching logic changes this should still refuse.
@@ -452,7 +638,7 @@ test "expand caps at MAX_REFS_PER_MESSAGE" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, prompt_buf.items());
+    var exp = try expand(testing.allocator, cwd, prompt_buf.items(), null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(MAX_REFS_PER_MESSAGE, exp.expanded_count);
@@ -467,7 +653,7 @@ test "expand silently ignores nonexistent files" {
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    var exp = try expand(testing.allocator, cwd, "compare @real.txt and @missing.txt");
+    var exp = try expand(testing.allocator, cwd, "compare @real.txt and @missing.txt", null);
     defer exp.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), exp.expanded_count);
@@ -493,4 +679,230 @@ test "collectRefs respects boundary rules" {
     try testing.expectEqual(@as(usize, 2), refs.len);
     try testing.expectEqualStrings("src/main.zig", refs[0]);
     try testing.expectEqualStrings("other.md", refs[1]);
+}
+
+// --- Gate tests (bench-r21) ------------------------------------------------
+//
+// The two things `expand` had none of: the documented
+// `CLAUDE_CODE_DISABLE_FILE_MENTIONS` kill switch, and a `Read` deny-rule
+// consult before a mentioned file is opened. Both are checked on the bytes
+// `rewritten` carries, because that string IS the request body's user turn
+// -- there is no tool call anywhere on this path to deny later.
+
+test "bench-r21: CLAUDE_CODE_DISABLE_FILE_MENTIONS keeps the file out of the message" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "PAYLOAD-DISABLED\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "1");
+    try testing.expect(mentionsDisabled());
+
+    var exp = try expand(testing.allocator, cwd, "Summarise @notes.txt in one line.", null);
+    defer exp.deinit(testing.allocator);
+
+    try testing.expect(exp.disabled);
+    try testing.expectEqual(@as(usize, 0), exp.expanded_count);
+    const rewritten = exp.rewritten.?;
+    // The contents never reach the message...
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-DISABLED") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "<file path=") == null);
+    // ...but the path and the note telling the model to read it do, and the
+    // user's literal `@token` still stands.
+    try testing.expect(std.mem.indexOf(u8, rewritten, "CLAUDE_CODE_DISABLE_FILE_MENTIONS") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "- notes.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "Summarise @notes.txt in one line.") != null);
+}
+
+test "bench-r21: the kill switch is off by default and truthy-only" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try testing.expect(!mentionsDisabled());
+
+    for ([_][]const u8{ "1", "true", "yes", "on" }) |truthy| {
+        try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, truthy);
+        try testing.expect(mentionsDisabled());
+    }
+    // A defined-falsy or unrecognised value leaves expansion on, so a
+    // `CLAUDE_CODE_DISABLE_FILE_MENTIONS=0` in a shell profile is not a
+    // silent kill switch.
+    for ([_][]const u8{ "0", "false", "no", "off", "", "maybe" }) |not_truthy| {
+        try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, not_truthy);
+        try testing.expect(!mentionsDisabled());
+    }
+}
+
+test "bench-r21: a Read deny rule drops the mention and leaves the @token" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "PAYLOAD-DENIED\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "public.txt", .data = "PAYLOAD-PUBLIC\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./notes.txt", "", 0, "test");
+
+    var exp = try expand(
+        testing.allocator,
+        cwd,
+        "Compare @notes.txt with @public.txt side by side",
+        &store,
+    );
+    defer exp.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), exp.denied_count);
+    // The sibling with no rule against it still expands: the gate is a
+    // per-path consult, not a switch that turns the feature off.
+    try testing.expectEqual(@as(usize, 1), exp.expanded_count);
+    const rewritten = exp.rewritten.?;
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-DENIED") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "<file path=\"notes.txt\">") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-PUBLIC") != null);
+    // A dropped mention never fails the turn -- the literal token stands.
+    try testing.expect(std.mem.indexOf(u8, rewritten, "Compare @notes.txt with @public.txt side by side") != null);
+}
+
+test "bench-r21: a bare Read deny drops every mention without erroring" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "PAYLOAD-A\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "", "", 0, "test");
+
+    var exp = try expand(testing.allocator, cwd, "read @a.txt", &store);
+    defer exp.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 0), exp.expanded_count);
+    try testing.expectEqual(@as(usize, 1), exp.denied_count);
+    // Nothing expanded means the caller uses the prompt unchanged.
+    try testing.expect(exp.rewritten == null);
+}
+
+test "bench-r21: an allow rule is not a reason to drop a mention" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "PAYLOAD-A\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.allow, .global, "Read", "./other.txt", "", 0, "test");
+
+    var exp = try expand(testing.allocator, cwd, "read @a.txt", &store);
+    defer exp.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), exp.expanded_count);
+    try testing.expectEqual(@as(usize, 0), exp.denied_count);
+    try testing.expect(std.mem.indexOf(u8, exp.rewritten.?, "PAYLOAD-A") != null);
+}
+
+test "bench-r21: the kill switch does not advertise a Read-denied path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "PAYLOAD-DENIED\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "public.txt", .data = "PAYLOAD-PUBLIC\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "1");
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./notes.txt", "", 0, "test");
+
+    var exp = try expand(
+        testing.allocator,
+        cwd,
+        "Compare @notes.txt with @public.txt side by side",
+        &store,
+    );
+    defer exp.deinit(testing.allocator);
+
+    const rewritten = exp.rewritten.?;
+    try testing.expectEqual(@as(usize, 1), exp.denied_count);
+    // The note points the model at the readable path only -- naming the
+    // denied one would buy a Read round trip that can only be refused.
+    try testing.expect(std.mem.indexOf(u8, rewritten, "- public.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "- notes.txt\n") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-DENIED") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-PUBLIC") == null);
+}
+
+test "bench-r21: the kill switch lists one path once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "PAYLOAD-A\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "1");
+
+    var exp = try expand(testing.allocator, cwd, "@a.txt and again @a.txt", null);
+    defer exp.deinit(testing.allocator);
+
+    const rewritten = exp.rewritten.?;
+    const first = std.mem.indexOf(u8, rewritten, "- a.txt\n").?;
+    try testing.expect(std.mem.indexOfPos(u8, rewritten, first + 1, "- a.txt\n") == null);
+}
+
+test "bench-r21: readMentionDenied fails closed on a path it cannot settle" {
+    const alloc = testing.allocator;
+    var store = permission_rules.Store.init(alloc);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./notes.txt", "", 0, "test");
+
+    // A rule like `Read(./notes.txt)` is anchored on the workspace root, so a
+    // path that never became absolute cannot be matched against it one way or
+    // the other. Refuse rather than read.
+    try testing.expect(readMentionDenied(&store, "/ws", "notes.txt"));
+    try testing.expect(readMentionDenied(&store, "/ws", "elsewhere/anything.txt"));
+
+    try testing.expect(readMentionDenied(&store, "/ws", "/ws/notes.txt"));
+    try testing.expect(!readMentionDenied(&store, "/ws", "/ws/public.txt"));
+
+    // No store at all means no rules in the process for anything to violate.
+    try testing.expect(!readMentionDenied(null, "/ws", "notes.txt"));
+}
+
+test "bench-r21: a deny rule outside the workspace scope does not apply" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "a.txt", .data = "PAYLOAD-A\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    // A workspace-scoped rule rooted somewhere this session is not.
+    try store.addRule(.deny, .{ .workspace = "/some/other/project" }, "Read", "./a.txt", "", 0, "test");
+
+    var exp = try expand(testing.allocator, cwd, "read @a.txt", &store);
+    defer exp.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), exp.expanded_count);
+    try testing.expectEqual(@as(usize, 0), exp.denied_count);
 }
