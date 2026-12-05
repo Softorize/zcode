@@ -164,6 +164,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", .category = .zcode_config, .description = "How many subagents may run at once in one session before the Agent tool refuses to spawn another (default 32, above the documented floor of at least 20); accepts a positive whole number in plain digits, anything else is ignored so the cap can be adjusted but not removed. A /subtask fork takes a slot but is never refused", .sensitive = false },
     .{ .name = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", .category = .zcode_config, .description = "Set 5m or 1h, the only values accepted, to choose the prompt cache TTL for requests outside the main conversation (subagents and background work); outranks the subagentPromptCacheTtl setting, CLAUDE_CODE_PROMPT_CACHE_TTL and ENABLE_PROMPT_CACHING_1H for those requests, FORCE_PROMPT_CACHING_5M outranks it, and the main conversation keeps its own lifetime", .sensitive = false },
     .{ .name = "CLAUDE_CODE_SUBAGENT_EFFORT", .category = .zcode_config, .description = "Default effort level for subagents and workflow agents (low/medium/high/xhigh/max); an agent definition's own effort field outranks it, a maxEffortLevel cap still binds, and the main conversation keeps the level it was given", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS", .category = .zcode_config, .description = "Truthy: disable the built-in Explore and Plan subagents, in every kind of run. An Agent call for either type is refused before the nested loop starts, so it comes back as a tool error rather than quietly running; a custom subagent of your own named Explore or Plan shadows the built-in one and still runs", .sensitive = false },
+    .{ .name = "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS", .category = .zcode_config, .description = "Truthy: disable ALL built-in subagent types in non-interactive mode -- the wider sibling of CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS, for an SDK host whose only subagents are the ones it shipped. Refused the same way, before the nested loop; your own agent definitions are unaffected and an interactive session is not touched", .sensitive = false },
 
     // ── XDG base dirs ─────────────────────────────────────────────
     .{ .name = "XDG_CONFIG_HOME", .category = .xdg, .description = "Config directory root (default: ~/.config)", .sensitive = false },
@@ -366,6 +368,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "FORCE_PROMPT_CACHING_5M",
         "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
         "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+        "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS",
+        "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS",
         "CLAUDE_CODE_EXTRA_BODY",
         "CLAUDE_CODE_MAX_RETRIES",
         "CLAUDE_CODE_MAX_TURNS",

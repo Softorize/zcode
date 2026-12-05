@@ -1,0 +1,69 @@
+{
+  "id": "sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS refuses an Agent call that omits subagent_type",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "'CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS | Disables all built-in subagent types in non-interactive mode.' The sibling scenario names the Explore type explicitly; this one names no type at all, which per the Agent tool's own documentation -- 'any other type -- or omitting it -- starts a fresh agent (general-purpose by default)' -- still asks for a BUILT-IN type, and the one spelling that needs no argument. A CLI that read the variable only when the call named a type would leave the switch bypassable by omission, which is the whole lockdown in exactly the runs it is scoped to, so the two spellings need separate coverage.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate the investigation.",
+    "env": {
+      "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_default_agent_1",
+            "name": "Agent",
+            "input": {
+              "description": "investigate the repository",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The built-in subagent types are unavailable.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_default_agent_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

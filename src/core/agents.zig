@@ -13,6 +13,14 @@ const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
 const discovery_roots = @import("discovery_roots.zig");
 
+/// The built-in type a spawn with no `subagent_type` resolves to: "any other
+/// type -- or omitting it -- starts a fresh agent (general-purpose by
+/// default)". Named rather than spelled out at each site because callers that
+/// decide anything about the DEFAULT agent -- the `SubagentStart` payload's
+/// `agent_type`, the built-in-lockdown gate -- must agree with the registry
+/// entry below on which built-in that is.
+pub const DEFAULT_TYPE_NAME: []const u8 = "general-purpose";
+
 pub const AgentScope = enum {
     builtin,
     user,
@@ -126,6 +134,21 @@ pub const AgentSpec = struct {
     /// `experimental` map, not at the top level of the frontmatter" -- so a
     /// top-level `cacheTtl:` is deliberately NOT read.
     cache_ttl: []u8 = &.{},
+    /// `isolation`: "Subagents can run in their own worktrees so parallel
+    /// edits don't conflict. Ask Claude to \"use worktrees for your agents\",
+    /// or add `isolation: worktree` to the frontmatter of a custom subagent."
+    ///
+    /// Stored as the raw declared spelling (`""` when absent) and classified
+    /// by `core/agent_isolation.classify` at spawn time, exactly like `effort`
+    /// and `cache_ttl`: this module has no business knowing the isolation
+    /// enum, and the one classifier is also what validates the value the
+    /// Agent tool can pass. The tool's `isolation=` argument outranks this
+    /// field -- the frontmatter is the agent's default, not an override of
+    /// what the caller asked for -- see `resolveChildCwd`.
+    ///
+    /// Defaulted so the builtin templates (which can never declare one) and
+    /// the test fixtures keep constructing without naming it.
+    isolation: []u8 = &.{},
 
     pub fn deinit(self: *AgentSpec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -148,6 +171,7 @@ pub const AgentSpec = struct {
         allocator.free(self.hooks_json);
         allocator.free(self.color);
         allocator.free(self.cache_ttl);
+        allocator.free(self.isolation);
     }
 };
 
@@ -201,6 +225,8 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
     errdefer allocator.free(color);
     const cache_ttl = try allocator.dupe(u8, spec.cache_ttl);
     errdefer allocator.free(cache_ttl);
+    const isolation = try allocator.dupe(u8, spec.isolation);
+    errdefer allocator.free(isolation);
 
     return .{
         .name = name,
@@ -224,6 +250,7 @@ pub fn clone(allocator: std.mem.Allocator, spec: *const AgentSpec) !AgentSpec {
         .color = color,
         .omit_claude_md = spec.omit_claude_md,
         .cache_ttl = cache_ttl,
+        .isolation = isolation,
     };
 }
 
@@ -817,6 +844,7 @@ fn appendCliAgents(allocator: std.mem.Allocator, out: *std.array_list.Managed(Ag
             // frontmatter **or `--agents` JSON**."
             .omit_claude_md = parseJsonBool(def.get("omitClaudeMd")),
             .cache_ttl = parseExperimentalCacheTtlJson(allocator, def.get("experimental")) catch continue,
+            .isolation = allocator.dupe(u8, getString(def, "isolation") orelse "") catch continue,
         };
         upsert(out, allocator, spec) catch continue;
     }
@@ -875,7 +903,7 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // access, matching the omitted-subagent_type default of "no agent
         // restriction applied" already implemented at the AgentRun call
         // site).
-        .name = "general-purpose",
+        .name = DEFAULT_TYPE_NAME,
         .description = "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries, use this agent to perform the search for you.",
         .system_prompt =
         \\You are a general-purpose agent. You have the full tool set available.
@@ -1065,6 +1093,7 @@ fn loadFile(allocator: std.mem.Allocator, path: []const u8, scope: AgentScope) !
         .color = try allocator.dupe(u8, getString(obj, "color") orelse ""),
         .omit_claude_md = parseJsonBool(obj.get("omitClaudeMd")),
         .cache_ttl = try parseExperimentalCacheTtlJson(allocator, obj.get("experimental")),
+        .isolation = try allocator.dupe(u8, getString(obj, "isolation") orelse ""),
     };
 }
 
@@ -1122,6 +1151,11 @@ fn loadMarkdownFile(
         .color = try allocator.dupe(u8, frontmatter.getValue(fm, "color") orelse ""),
         .omit_claude_md = parseFmBool(getEitherFm(fm, "omitClaudeMd", "omit-claude-md")),
         .cache_ttl = try parseExperimentalCacheTtlFrontmatter(allocator, fm),
+        // "add `isolation: worktree` to the frontmatter of a custom subagent".
+        // Stored raw; `core/agent_isolation.classify` is what decides what the
+        // value means, and it is the same classifier the Agent tool's
+        // `isolation=` argument goes through.
+        .isolation = try allocator.dupe(u8, frontmatter.getValue(fm, "isolation") orelse ""),
     };
 }
 
@@ -2934,6 +2968,77 @@ test "bench-r16: a top-level cacheTtl is not read and absent fields default off"
     defer a2.deinit(testing.allocator);
     try testing.expect(a2.omit_claude_md);
     try testing.expectEqualStrings("", a2.cache_ttl);
+}
+
+test "bench-r21: an agent file's isolation frontmatter reaches the spec and survives a clone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Docs, "Isolate subagents with worktrees": "add `isolation: worktree` to
+    // the frontmatter of a custom subagent". The spawn path reads this when
+    // the Agent call named no isolation of its own, so a field nothing parses
+    // means the subagent silently shares the parent's checkout.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wt.md",
+        .data = "---\nname: wt-worker\ndescription: d\nisolation: worktree\n---\nbody\n",
+    });
+    // Absent is the common case and has to read as "nothing declared" rather
+    // than as a mode.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "plain.md",
+        .data = "---\nname: plain\ndescription: d\n---\nbody\n",
+    });
+    // The JSON form of the same definition, including the `--agents` shape.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wt.json",
+        .data =
+        \\{ "name": "wtj", "prompt": "x", "isolation": "worktree" }
+        ,
+    });
+
+    const helpers_mod = @import("test_helpers.zig");
+    const p1 = try helpers_mod.tmpDirPath(testing.allocator, &tmp, "wt.md");
+    defer testing.allocator.free(p1);
+    var a1 = try loadMarkdownFile(testing.allocator, p1, "wt.md", .workspace);
+    defer a1.deinit(testing.allocator);
+    try testing.expectEqualStrings("worktree", a1.isolation);
+
+    // `list`/`findByName` hand every caller a clone, so a field the clone
+    // drops is a field the spawn path never sees.
+    var copy = try clone(testing.allocator, &a1);
+    defer copy.deinit(testing.allocator);
+    try testing.expectEqualStrings("worktree", copy.isolation);
+
+    const p2 = try helpers_mod.tmpDirPath(testing.allocator, &tmp, "plain.md");
+    defer testing.allocator.free(p2);
+    var a2 = try loadMarkdownFile(testing.allocator, p2, "plain.md", .workspace);
+    defer a2.deinit(testing.allocator);
+    try testing.expectEqualStrings("", a2.isolation);
+
+    const p3 = try helpers_mod.tmpDirPath(testing.allocator, &tmp, "wt.json");
+    defer testing.allocator.free(p3);
+    var a3 = try loadFile(testing.allocator, p3, .workspace);
+    defer a3.deinit(testing.allocator);
+    try testing.expectEqualStrings("worktree", a3.isolation);
+}
+
+test "bench-r21: --agents JSON carries isolation" {
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(
+        ENV_CLI_AGENTS_JSON,
+        \\{"inline":{"description":"d","prompt":"p","isolation":"worktree"}}
+        ,
+    );
+
+    var out = std.array_list.Managed(AgentSpec).init(testing.allocator);
+    defer {
+        for (out.items) |*a| a.deinit(testing.allocator);
+        out.deinit();
+    }
+    try appendCliAgents(testing.allocator, &out);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualStrings("worktree", out.items[0].isolation);
 }
 
 test "bench-r16: the JSON loader reads omitClaudeMd and experimental.cacheTtl" {
