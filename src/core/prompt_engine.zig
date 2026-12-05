@@ -587,7 +587,15 @@ pub fn build(
     );
 
     const conversation_summary = try a.dupe(u8, compact_result.conversation_summary);
-    const snapshot_copy = try prompt_helpers.cloneSnapshot(a, &compact_result.snapshot);
+    // `built.snapshot` is what the round loop writes back over the live
+    // session snapshot when `compaction_applied` (agent_runtime.zig), so it
+    // has to carry the buckets a compaction result cannot speak for: the
+    // TodoWrite store and sticky conditional-skill activation. Without the
+    // carry, an auto-compaction mid-turn deleted the session's todo list.
+    // `carryStructuredStores` borrows from `snapshot`; the clone below is what
+    // makes the arena copy own it.
+    const merged_snapshot = compaction.carryStructuredStores(compact_result.snapshot, snapshot);
+    const snapshot_copy = try prompt_helpers.cloneSnapshot(a, &merged_snapshot);
 
     const preprocessor_intent = if (preprocessor_hints) |hints|
         try a.dupe(u8, hints.intent)
@@ -3491,6 +3499,69 @@ test "the history window leaves room for the rest of the prompt on a small windo
     // the window must never be the thing that silently loses conversation.
     try testing.expect(built.compaction_applied);
     try testing.expectEqual(types.HistoryRole.system, built.envelope.envelope.history[0].role);
+}
+
+// Regression (bench-r18 fix-up). `built.snapshot` is what the round loop
+// writes back over the live session snapshot when `compaction_applied`
+// (agent_runtime.zig), and `maybeCompact` returns an empty `open_tasks`
+// because it is handed a history and never the live store. So an
+// auto-compaction mid-turn used to delete the session's TodoWrite list on its
+// way past. The conversation is summarised; the structured stores are carried.
+test "an auto-compacted build carries the todo store rather than emptying it" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{ "- [-] Wiring the parser", "- [ ] Add the regression test" },
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+        .completed_tasks = &.{"[done] Read the docs"},
+        .activated_conditional_skills = &.{"zig-review"},
+    };
+
+    // Same oversized conversation as the window test above, so the build is
+    // guaranteed to compact.
+    const chunk = @import("comptime_str.zig").repeat("x", 4000);
+    var history: [24]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, i| {
+        turn.* = .{
+            .role = if (i % 2 == 0) .user else .assistant,
+            .content = chunk,
+            .timestamp = @intCast(i + 1),
+        };
+    }
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    cfg.model_context_window = 32_768;
+    cfg.reserved_output_tokens = 16_384;
+    cfg.reserved_reasoning_tokens = 2_048;
+    cfg.safe_mode = true;
+
+    var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
+    defer built.envelope.deinit();
+
+    try testing.expect(built.compaction_applied);
+    // The checklist the user is working through is still the checklist.
+    try testing.expectEqual(@as(usize, 2), built.snapshot.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", built.snapshot.open_tasks[0]);
+    try testing.expectEqualStrings("- [ ] Add the regression test", built.snapshot.open_tasks[1]);
+    try testing.expectEqual(@as(usize, 1), built.snapshot.completed_tasks.len);
+    try testing.expectEqual(@as(usize, 1), built.snapshot.activated_conditional_skills.len);
+    // The conversation, by contrast, is NOT carried in the structured half.
+    try testing.expectEqual(@as(usize, 0), built.snapshot.facts.len);
+    try testing.expectEqual(@as(usize, 0), built.snapshot.decisions.len);
 }
 
 test "the auto-compaction trigger tracks the real history window, not a fixed band" {

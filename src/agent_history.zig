@@ -407,7 +407,17 @@ pub fn forceCompaction(
     // already freed `snapshot.*`, we would leave dangling slice
     // headers that the next tool call or deinit dereferences. Same
     // pattern as the /resume fix in repl_commands.zig (pass 4/17).
-    const new_snapshot = try cloneSnapshot(allocator, &result.snapshot);
+    //
+    // `carryStructuredStores` is what keeps this an install of a SUMMARY
+    // rather than a reset of the session: the compaction result cannot speak
+    // for the TodoWrite store or sticky skill activation (it was handed a
+    // history, not the live snapshot), so those buckets come from the
+    // snapshot being replaced. Without it, `/compact` -- and the auto control
+    // action -- silently deleted the session's todo list. The merged value
+    // borrows from `snapshot.*`, so the clone has to happen before the free,
+    // which it already did.
+    const merged = compaction.carryStructuredStores(result.snapshot, snapshot);
+    const new_snapshot = try cloneSnapshot(allocator, &merged);
     freeSnapshot(allocator, snapshot.*);
     snapshot.* = new_snapshot;
 
@@ -5154,6 +5164,109 @@ test "an auto compaction keeps the in-flight turn verbatim" {
     }
     try testing.expect(saw_prompt);
     try testing.expect(saw_tool_result);
+}
+
+// Regression (bench-r18 fix-up). `snapshot.open_tasks` is NOT conversation
+// prose -- it is the only store the TodoWrite tool writes to and the only
+// thing `/todos`, the `open_tasks` CONTEXT block and `/snapshot` read back.
+// `maybeCompact` is handed a history, never the live store, so the snapshot it
+// returns carries an empty todo list; `forceCompaction` installed that
+// snapshot wholesale, so compacting the conversation silently deleted the
+// user's checklist. The conversation is summarised; the todo list is carried.
+test "a compaction summarises the conversation without deleting the todo list" {
+    const alloc = testing.allocator;
+    const todos_mod = @import("core/todos.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-keeps-todos";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    try history.append(session_id, .user, "Keep BENCHTUI-COMPACTED-AWAY-73 in mind.");
+    try history.append(session_id, .assistant, "noted");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    // The TodoWrite tool call: `core/todos.write` IS the only writer, and it
+    // writes straight into the snapshot.
+    const written = try todos_mod.write(
+        alloc,
+        &snapshot,
+        \\[{"content":"Wire the parser","status":"in_progress","activeForm":"Wiring the parser"},
+        \\ {"content":"Add the regression test","status":"pending"},
+        \\ {"content":"Read the docs","status":"completed"}]
+        ,
+    );
+    alloc.free(written);
+    try testing.expectEqual(@as(usize, 2), snapshot.open_tasks.len);
+    try testing.expectEqual(@as(usize, 1), snapshot.completed_tasks.len);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
+
+    // The conversation IS gone -- that is what the user asked for.
+    for (history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") == null);
+    }
+
+    // `/todos` still reports the list, item for item, in order.
+    const listed = try todos_mod.read(alloc, &snapshot);
+    defer alloc.free(listed);
+    try testing.expect(std.mem.indexOf(u8, listed, "todos (2 open)") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "- [-] Wiring the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "- [ ] Add the regression test") != null);
+
+    // And so does the `open_tasks` CONTEXT block the next request renders.
+    try testing.expectEqual(@as(usize, 2), snapshot.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", snapshot.open_tasks[0]);
+    try testing.expectEqualStrings("- [ ] Add the regression test", snapshot.open_tasks[1]);
+    // The done-archive `todos.write` carries forward survives too, or the
+    // next write would silently drop it.
+    try testing.expectEqual(@as(usize, 1), snapshot.completed_tasks.len);
+    try testing.expectEqualStrings("[done] Read the docs", snapshot.completed_tasks[0]);
+}
+
+// Same carry, the other structured store on the snapshot: sticky conditional
+// skill activation, whose own declaration in `core/types.zig` says it is
+// "persisted on the snapshot so activation survives compaction and resume".
+test "a compaction keeps sticky conditional-skill activation" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-keeps-skills";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+    try history.append(session_id, .user, "we must keep going");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const activated = try alloc.alloc([]const u8, 1);
+    activated[0] = try alloc.dupe(u8, "zig-review");
+    freeStringSlice(alloc, snapshot.activated_conditional_skills);
+    snapshot.activated_conditional_skills = activated;
+
+    try testing.expect(try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual));
+
+    try testing.expectEqual(@as(usize, 1), snapshot.activated_conditional_skills.len);
+    try testing.expectEqualStrings("zig-review", snapshot.activated_conditional_skills[0]);
 }
 
 test "History.append mints distinct non-empty uuids and truncateFrom frees them" {
