@@ -191,7 +191,13 @@ pub fn matchesIf(if_cond: []const u8, tool_name: []const u8, tool_input: []const
         if (!(std.mem.eql(u8, tool, "*") or std.mem.eql(u8, tool, tool_name))) return false;
         const p = std.mem.trim(u8, pat, " \t");
         if (p.len == 0) return true;
-        if (pr.filePathIfPatternCovers(p, cwd, tool_name, tool_input, .blob)) |covered| return covered;
+        // `cwd` twice: once as the directory a `path`/`./path` pattern
+        // resolves against, and once as the anchor a single leading slash
+        // resolves against. An `if` condition carries no settings source
+        // this seam can see, and the working directory is the documented
+        // anchor for the project and local settings files hooks live in, and
+        // for "CLI flags or session rules" (`pr.PatternAnchor`).
+        if (pr.filePathIfPatternCovers(p, cwd, cwd, tool_name, tool_input, .blob)) |covered| return covered;
         return pr.globContains(p, tool_input);
     }
     // Bare `Tool` with no content matches the tool name only.

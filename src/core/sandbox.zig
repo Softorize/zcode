@@ -414,6 +414,72 @@ pub fn isolationProtectedTool(tool_name: []const u8) bool {
     });
 }
 
+/// The file tools that READ a path, as the documented
+/// outside-the-working-directories grant counts them.
+///
+/// Docs (permissions, "Allow a file tool outside the working directories"):
+/// "To pre-approve paths outside them too, write the bare name of each tool
+/// you want, such as `Edit` or `Read`" -- so the grant is not write-only, and
+/// `Read` is the name the sentence picks to say so. The read side's take-back
+/// key is `permissions.blockReadsOutsideWorkingDirectories` rather than the
+/// write one, which is why `agent_tools.bareAllowRuleWidensTool` has to tell
+/// the two sets apart instead of asking one question.
+///
+/// "the bare name of each tool you want" is per tool, so `Grep` and `Glob`
+/// are listed in their own right: a bare `Read` allow rule does NOT widen
+/// them (`Store.widensToolOutsideWorkspace` matches the canonical call name
+/// with no family substitution), it widens `Read`.
+pub fn pathReadingFileTool(tool_name: []const u8) bool {
+    return matchesToolName(tool_name, &.{
+        "Read", "read",         "file_read",
+        "Grep", "grep",         "Glob",
+        "glob", "NotebookRead", "notebook_read",
+    });
+}
+
+/// Is `path` a NETWORK path -- one that can reach another computer?
+///
+/// Docs (permissions, "Network paths"): "A network path is one that can reach
+/// another computer: on Windows, a UNC path such as `\\server\share\file`,
+/// and on macOS and Linux, a `/net` automount path such as
+/// `/net/fileserver/notes.txt`. Looking up such a path can contact the host
+/// it names." The consequence this predicate exists for is in the same list:
+/// of allow rules, "a rule doesn't pre-approve the read, including a rule for
+/// the whole tool, such as `Read`" -- which the bare-name
+/// outside-the-working-directories grant would otherwise do, and which the
+/// grant's own section names as an exception ("Some calls still aren't
+/// pre-approved, such as writes to protected paths and reads from network
+/// paths").
+///
+/// Both shapes are recognised on every platform rather than per target. A
+/// double-separator prefix is a UNC path on Windows and an
+/// implementation-defined authority on POSIX, and a `/net` automount is a
+/// convention rather than a kernel feature -- so the host-reaching reading is
+/// the fail-closed one in both directions, and the cost of being wrong is one
+/// permission prompt.
+pub fn isNetworkPath(path: []const u8) bool {
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '/' or c == '\\';
+        }
+    };
+    if (path.len >= 3 and sep.is(path[0]) and sep.is(path[1]) and !sep.is(path[2])) return true;
+    if (std.mem.eql(u8, path, "/net") or std.mem.eql(u8, path, "\\net")) return true;
+    return std.mem.startsWith(u8, path, "/net/") or std.mem.startsWith(u8, path, "\\net\\");
+}
+
+/// Does any path argument of this call name a network path
+/// (`isNetworkPath`)? Read through the one `path_arg_keys`/`extractArg` pair
+/// every other containment question uses, so the gate cannot be handed a
+/// path the dispatcher would open under a spelling it did not look at.
+pub fn callNamesNetworkPath(args: []const u8) bool {
+    for (path_arg_keys) |key| {
+        const value = extractArg(args, key) orelse continue;
+        if (isNetworkPath(std.mem.trim(u8, value, " \t\"'"))) return true;
+    }
+    return false;
+}
+
 /// True when any path argument of the call reaches into one of
 /// `bounds.out_of_bounds_dirs` from OUTSIDE the session's own directories.
 ///
@@ -1510,4 +1576,45 @@ test "the bare-allow widening does not reach past the worktree isolation boundar
     );
     try testing.expect(!decision.allowed);
     try testing.expect(decision.worktree_isolation);
+}
+
+test "bench-r21: isNetworkPath recognises both documented shapes and nothing else" {
+    // "on Windows, a UNC path such as `\\server\share\file`, and on macOS
+    // and Linux, a `/net` automount path such as `/net/fileserver/notes.txt`".
+    // An ordinary local path is not one, and neither is a name that merely
+    // starts with the same letters, nor a root with no host after it.
+    const path_cases = [_]struct { p: []const u8, want: bool }{
+        .{ .p = "/net/fileserver/notes.txt", .want = true },
+        .{ .p = "/net", .want = true },
+        .{ .p = "//fileserver/share/file", .want = true },
+        .{ .p = "\\\\fileserver\\share\\file", .want = true },
+        .{ .p = "\\net\\fileserver\\notes.txt", .want = true },
+        .{ .p = "/network/notes.txt", .want = false },
+        .{ .p = "/nets/notes.txt", .want = false },
+        .{ .p = "/Users/u/notes.txt", .want = false },
+        .{ .p = "notes.txt", .want = false },
+        .{ .p = "///", .want = false },
+        .{ .p = "", .want = false },
+    };
+    for (path_cases) |c| {
+        try testing.expectEqual(c.want, isNetworkPath(c.p));
+    }
+
+    // Read through the one `path_arg_keys`/`extractArg` pair containment
+    // itself reads, so the two see a call's path under exactly the same
+    // spellings -- including the quoted form and the synonyms.
+    const call_cases = [_]struct { args: []const u8, want: bool }{
+        .{ .args = "file_path=/net/fs/notes.txt", .want = true },
+        .{ .args = "path=/net/fs", .want = true },
+        .{ .args = "notebook_path=\"//fs/share/nb.ipynb\"", .want = true },
+        .{ .args = "content=x;file_path=/net/fs/notes.txt", .want = true },
+        .{ .args = "file_path=/repo/notes.txt", .want = false },
+        .{ .args = "file_path=/network/notes.txt", .want = false },
+        // Not a path argument at all: a command that merely mentions one is
+        // the Bash gate's business, not containment's.
+        .{ .args = "command=ls /net/fs", .want = false },
+    };
+    for (call_cases) |c| {
+        try testing.expectEqual(c.want, callNamesNetworkPath(c.args));
+    }
 }
