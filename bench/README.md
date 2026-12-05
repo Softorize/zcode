@@ -115,7 +115,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 615 / 615 = 100%** (zcode 0.12.97, reference `claude` 2.1.333).
+**Current score: 639 / 639 = 100%** (zcode 0.12.98, reference `claude` 2.1.333).
 The interactive tier (`bench/tui/`) scores **61 / 61 = 100%** of its scored
 scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
@@ -624,6 +624,47 @@ released by shelling out to git rather than through `WorktreeRemove`, and
 `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` had no reader while two other call sites
 paid a full MCP handshake on the first turn anyway. See the 0.12.97 section of
 `CHANGELOG.md`.
+
+An eighteenth completeness pass then added 24 more scenarios, taking the suite
+to 639 and the score to 625/639. Round 19 closed all 14 across seven lanes,
+taking the score to **639/639 = 100%**; the ratchet went from 625 to 639 ids
+and nothing was removed. The interactive tier holds at 66/66 (61/61 scored).
+The 14 findings clustered in four places, and two further lanes carried live
+work that the scripted suite does not score. The permission floors were the
+largest: a Bash `rm`/`rmdir` never went through the documented critical-path
+check at all, so `rm -rf <working directory>` was authorised by an allow rule,
+by `bypassPermissions`, by `--permission-prompts none` and by the
+`danger-full-access` profile alike, and twenty-one documented protected files
+(`.npmrc`, `bunfig.toml`, `.bazelrc`, `lefthook.yml`, `.envrc` and the rest)
+were pre-approved by an ordinary `permissions.allow` rule; a
+`sandbox.credentials.envVars` entry with `"mode": "mask"` was folded into
+`deny`, so the variable arrived unset rather than as a sentinel. A PreToolUse
+hook's `permissionDecision: "allow"` short-circuited the whole gate, which made
+it the one path to execution that no `permissions.deny` entry, no `ask` rule
+and no permission mode ever saw -- plan mode included. Hook *selection* had
+three defects of its own: a `matcher` on one of the eleven events with no
+matcher support filtered the hook out instead of being ignored, an `if`
+field's file-tool path pattern was globbed unanchored against the serialized
+arguments (so `Edit(src/**)` matched `vendor/src/app.txt`), a plugin's copy of
+a handler a settings file also declared was de-duplicated away, and
+`CLAUDE_PLUGIN_DATA` pointed inside the version directory that a plugin update
+replaces. Session continuity was the fourth: `--resume <transcript-path>` was
+refused outright because the path matched neither a session id nor the fuzzy
+search, a transcript whose `message.content` is the API's content-block array
+loaded as empty, `EnterWorktree` refused its documented no-argument call shape,
+and a worktree session could not tell its two directories apart -- a hook's
+`cwd` has to follow the worktree while `$CLAUDE_PROJECT_DIR` stays at the
+project root. The two unscored lanes: a `--print` run walked away from a
+command it had backgrounded (the end-of-run wait was bounded at ten seconds
+rather than at the documented background-command limit, and the agent loop's
+safety net looked only at the immediately preceding round), and it sent the
+model after a pid that the shell sandbox refuses to probe, so a live 24-second
+build read as already exited; and model discovery against an
+OpenAI-compatible server filtered the operator's own model ids through a
+heuristic built for api.openai.com's hosted catalog, discovering zero models
+and holding a 262,144-token endpoint to the 200,000-token default. The live
+tier grew from 17 to 32 longer-horizon tasks, with 34 more calibration cases.
+See the 0.12.98 section of `CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
