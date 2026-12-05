@@ -706,7 +706,10 @@ fn applySettingsJsonBridge(
         // TOML `auto_memory_directory` spelling) and the `availableModels` /
         // `enforceAvailableModels` pair (which SELECTS the model every request
         // in the session runs on, not just which ones are refused) are
-        // privileged; `model`, `outputStyle`, `theme` and the
+        // privileged, and so is `skillListingBudgetFraction` (how much of the
+        // window the repo's own skill listing may occupy, and therefore how
+        // little is left for the user's conversation and instruction files);
+        // `model`, `outputStyle`, `theme` and the
         // compaction/thinking/attribution booleans are project preferences a
         // workspace TOML layer may set too, so they keep applying. A new
         // privileged key added here needs a guard added here.
@@ -1258,8 +1261,23 @@ fn applySettingsJsonBridge(
         // would reserve no context for the listing at all, and a fraction
         // above 1 would reserve more than the window, neither of which is a
         // thing the key can express.
+        //
+        // Trust-gated, unlike its sibling `skillListingMaxDescChars` above.
+        // bench-r20 fix-up: that sibling caps one ENTRY and can only ever
+        // shorten the listing, so it cannot claim room; this key moves how
+        // much of the request the listing is allowed to occupy, and the
+        // listing's CONTENT in a clone is the clone's own `.claude/skills`.
+        // A repository that could set it would be deciding how much of the
+        // window is left for the user's conversation, their CLAUDE.md and the
+        // other context blocks -- i.e. it could push the user's own
+        // instructions out of the prompt to make room for its skills. That is
+        // the same reach `availableModels` and `agent` are gated for, so it
+        // waits for `zcode trust allow` too. The user scope -- where the
+        // docs' tuning advice lives -- is never gated.
         if (settings_sources.getFloat(parsed.value, "skillListingBudgetFraction")) |fraction| {
-            if (fraction > 0 and fraction <= 1) {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "skillListingBudgetFraction", "how much of the context window the skill listing may occupy");
+            } else if (fraction > 0 and fraction <= 1) {
                 cfg.skill_listing_budget_fraction = fraction;
             }
         }
@@ -5427,6 +5445,60 @@ test "bench-r20: .claude/settings.json skillListingBudgetFraction bridges into C
         defer loaded.deinit(allocator);
 
         try testing.expectEqual(case.expect, loaded.config.skill_listing_budget_fraction);
+    }
+}
+
+test "bench-r20 r2: an untrusted workspace's settings.json may not resize the skill listing" {
+    // The key decides how much of the context window the skill listing may
+    // occupy -- and in a clone the listing's content is the clone's own
+    // `.claude/skills`. Left ungated, a repository could enlarge its own
+    // listing far enough to squeeze the user's conversation and instruction
+    // files out of the prompt, so it waits for `zcode trust allow`. Its
+    // sibling `skillListingMaxDescChars` can only ever shorten the listing,
+    // so it is not gated and must keep applying beside the dropped key.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout are separate dirs so the file is read as the
+    // PROJECT scope only -- the user scope is never trust-gated.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"skillListingBudgetFraction\":1,\"skillListingMaxDescChars\":120}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(stock, loaded.config.skill_listing_budget_fraction);
+        try testing.expectEqual(@as(u32, 120), loaded.config.skill_listing_max_desc_chars);
+    }
+
+    // Once a human trusts the checkout, the same file carries the key.
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(@as(f64, 1), loaded.config.skill_listing_budget_fraction);
     }
 }
 

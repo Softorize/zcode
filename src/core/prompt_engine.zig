@@ -26,6 +26,8 @@ const tool_search_policy = @import("tool_search_policy.zig");
 /// gets ~1% of the model context window in characters by default; settings.json
 /// `skillListingBudgetFraction` moves that share, and an explicit
 /// SLASH_COMMAND_TOOL_CHAR_BUDGET env value overrides the computed figure.
+/// All of these size the LISTING; what the request is charged for it is the
+/// rendered section's measured length (see `build`).
 const CHARS_PER_TOKEN: usize = 4;
 const SKILL_BUDGET_CONTEXT_PERCENT_NUM: usize = 1; // 0.01 == 1/100
 const SKILL_BUDGET_CONTEXT_PERCENT_DEN: usize = 100;
@@ -157,6 +159,11 @@ pub fn windowShareCompactPercent(
 /// The product is rounded rather than floored: `800_000 * 0.01` is not
 /// exactly 8000 in binary floating point, and flooring a hair under would
 /// shave a char off every budget for no reason.
+///
+/// This is the listing's CEILING, and nothing but the listing is sized by it:
+/// `build` charges the request for the listing's measured length, never for
+/// this figure (see the fix-up note at the render site), and clamps it to the
+/// room the request actually has with `listingCharBudget`.
 pub fn getCharBudget(context_window_tokens: usize, env_override: ?usize, fraction: f64) usize {
     if (env_override) |v| {
         if (v > 0) return v;
@@ -170,6 +177,46 @@ pub fn getCharBudget(context_window_tokens: usize, env_override: ?usize, fractio
     const rounded = @round(chars);
     if (!(rounded > 0)) return 0;
     return @intFromFloat(rounded);
+}
+
+/// Share of the room `BudgetPlan.input_budget` ACTUALLY has left -- after the
+/// request's other fixed sections have been measured -- that the skill
+/// listing's ceiling may claim.
+///
+/// bench-r20 fix-up: `getCharBudget` is a share of the whole context WINDOW,
+/// which is not the same quantity as the room a request has for one more
+/// section: the window also pays for the output reservation, the reasoning
+/// reservation, the system prompt, the tool schemas and the instruction
+/// stack. At `skillListingBudgetFraction: 1` the fraction-of-window figure is
+/// larger than `input_budget` on every model, so without this clamp a listing
+/// allowed to grow that far would be the entire request. Half the measured
+/// remainder keeps the key's documented direction ("Raise this key to keep
+/// more descriptions visible at the cost of more context per turn") while
+/// leaving the conversation and the context blocks the other half.
+///
+/// At the stock 1% this never binds -- 1% of a window is far below half of
+/// what is left of its input budget at every window size -- so the default
+/// listing is byte-identical with and without the clamp.
+const LISTING_SHARE_OF_REMAINDER_PERCENT: usize = 50;
+
+/// `getCharBudget` clamped to what the request can actually spare
+/// (`LISTING_SHARE_OF_REMAINDER_PERCENT` of `remaining_input_tokens`).
+/// PURE: both inputs are measured by the caller.
+///
+/// A clamp of 0 is a real answer, not a bug: `skill_listing.render` treats
+/// the budget as a SOFT cap and still emits every skill's name, because a
+/// name the model cannot see is a skill it cannot invoke. The listing's
+/// charged cost is its measured length, so a floor that overshoots the clamp
+/// is still paid for honestly.
+pub fn listingCharBudget(
+    context_window_tokens: usize,
+    env_override: ?usize,
+    fraction: f64,
+    remaining_input_tokens: usize,
+) usize {
+    const requested = getCharBudget(context_window_tokens, env_override, fraction);
+    const spare_tokens = (remaining_input_tokens * LISTING_SHARE_OF_REMAINDER_PERCENT) / 100;
+    return @min(requested, spare_tokens * CHARS_PER_TOKEN);
 }
 
 /// Read SLASH_COMMAND_TOOL_CHAR_BUDGET from the process environment, parsing
@@ -436,16 +483,6 @@ pub fn build(
     else
         try a.dupe(u8, "");
 
-    // Per-turn skill awareness listing budget (skills-09). Resolved here
-    // rather than at the point of use so the history window below can charge
-    // for a section that is rendered after it. It is a CHARACTER budget, so
-    // the ceiling in tokens is known without rendering anything.
-    const skill_listing_budget = getCharBudget(
-        cfg.model_context_window,
-        readCharBudgetEnvOverride(),
-        cfg.skill_listing_budget_fraction,
-    );
-
     // sessions-memory-01: size the history window against what is actually
     // LEFT of `input_budget`, not against a fixed share of all of it.
     //
@@ -474,7 +511,7 @@ pub fn build(
     // `tokenizer.estimateText`, which prices punctuation and newlines and so
     // runs HIGHER on code and JSON. The two agree closely on prose; where
     // they differ the measurement is the conservative side of the pair.
-    const non_history_tokens = prompt_helpers.estimateFixedPromptTokens(
+    const other_fixed_tokens = prompt_helpers.estimateFixedPromptTokens(
         cfg.default_provider,
         cfg.default_model,
         system_policy,
@@ -489,8 +526,60 @@ pub fn build(
         // so free, when the flag is absent and it rode in `dynamic_policy`).
         tokenizer.estimateText(cfg.default_provider, cfg.default_model, per_user_context) +
         tokenizer.estimateText(cfg.default_provider, cfg.default_model, working_context) +
-        (skill_listing_budget / CHARS_PER_TOKEN) +
         LATE_SECTION_RESERVE_TOKENS;
+
+    // Per-turn skill awareness listing (skills-09), rendered HERE -- before
+    // the history window is sized -- so the request charges what the listing
+    // COSTS instead of what it was allowed to cost.
+    //
+    // bench-r20 fix-up: this used to be the other way round. The budget was
+    // resolved here and `(skill_listing_budget / CHARS_PER_TOKEN)` went into
+    // the non-history total unconditionally, with the listing itself rendered
+    // hundreds of lines below. That was harmless only while the share was
+    // hard-wired at 1%; once `skillListingBudgetFraction` could move it, the
+    // one thing the docs tell users to do with the key ("Raise this key to
+    // keep more descriptions visible") subtracted the raised figure from
+    // `input_budget` whether a listing of that size existed or not, evicting
+    // conversation turns and context blocks to hold room for descriptions
+    // that were never rendered. At the documented maximum of `1` the reserve
+    // was the whole window and `history_token_budget` fell to its floor of 1
+    // token. Measuring the rendered section is both cheaper to reason about
+    // and exact -- `skill_listing` already renders-and-measures internally to
+    // find its own floor.
+    //
+    // Guarded out under test so unit tests don't scan the real
+    // ~/.zcode/skills tree; a discovery error degrades to no listing rather
+    // than failing the whole prompt build.
+    //
+    // cli-flags-12: --safe-mode disables skills (built-in, project, and
+    // plugin-contributed) too -- suppress the listing the same way the test
+    // guard does, so a skill's frontmatter/instructions never reach the
+    // model while troubleshooting under --safe-mode.
+    // cli-flags-15: --disable-slash-commands -- Claude's own help text
+    // describes this flag as "Disable all skills" (despite its
+    // slash-command-shaped name), so it shares the exact same suppression.
+    // `--bare`: the docs list skills among what bare mode does not
+    // auto-discover, and say the model "doesn't get the list of available
+    // skills" in bare mode -- which is this listing.
+    const skills_listing = if (@import("builtin").is_test or cfg.safe_mode or cfg.bare or cfg.disable_slash_commands)
+        try a.dupe(u8, "")
+    else
+        skills_mod.renderModelListing(
+            a,
+            cwd,
+            snapshot.file_focus,
+            snapshot.activated_conditional_skills,
+            listingCharBudget(
+                cfg.model_context_window,
+                readCharBudgetEnvOverride(),
+                cfg.skill_listing_budget_fraction,
+                budget.input_budget -| other_fixed_tokens,
+            ),
+            cfg.skill_listing_max_desc_chars,
+        ) catch try a.dupe(u8, "");
+    const skill_listing_tokens = tokenizer.estimateText(cfg.default_provider, cfg.default_model, skills_listing);
+
+    const non_history_tokens = other_fixed_tokens + skill_listing_tokens;
     // `historyWindowStart` reads a budget of 0 as "unbounded by tokens", so a
     // measurement that leaves no room must clamp to 1 (keep only the newest
     // turn, which that function's always-keep floor guarantees anyway) rather
@@ -612,7 +701,7 @@ pub fn build(
         context_candidates,
         working_context,
         preprocessor_hints,
-        (skill_listing_budget / CHARS_PER_TOKEN) + LATE_SECTION_RESERVE_TOKENS,
+        skill_listing_tokens + LATE_SECTION_RESERVE_TOKENS,
     );
     const cache_hints = try prompt_helpers.buildCacheHints(
         a,
@@ -644,34 +733,6 @@ pub fn build(
         try a.dupe(u8, hints.focus_directive)
     else
         try a.dupe(u8, "");
-
-    // Per-turn skill awareness listing. Guarded out under test so unit tests
-    // don't scan the real ~/.zcode/skills tree; a discovery error degrades to
-    // no listing rather than failing the whole prompt build. Its character
-    // budget (`skill_listing_budget`) is resolved up with the history-window
-    // measurement, which charges for this section before it exists.
-    //
-    // cli-flags-12: --safe-mode disables skills (built-in, project, and
-    // plugin-contributed) too -- suppress the listing the same way the test
-    // guard does, so a skill's frontmatter/instructions never reach the
-    // model while troubleshooting under --safe-mode.
-    // cli-flags-15: --disable-slash-commands -- Claude's own help text
-    // describes this flag as "Disable all skills" (despite its
-    // slash-command-shaped name), so it shares the exact same suppression.
-    // `--bare`: the docs list skills among what bare mode does not
-    // auto-discover, and say the model "doesn't get the list of available
-    // skills" in bare mode -- which is this listing.
-    const skills_listing = if (@import("builtin").is_test or cfg.safe_mode or cfg.bare or cfg.disable_slash_commands)
-        try a.dupe(u8, "")
-    else
-        skills_mod.renderModelListing(
-            a,
-            cwd,
-            snapshot.file_focus,
-            snapshot.activated_conditional_skills,
-            skill_listing_budget,
-            cfg.skill_listing_max_desc_chars,
-        ) catch try a.dupe(u8, "");
 
     // regression fix: build the inner envelope (every field of which may
     // call `a.dupe`, and `a.dupe` may grow the arena to a new backing block)
@@ -2507,7 +2568,11 @@ test "bench-r20: skillListingBudgetFraction scales the whole-listing budget" {
     // And it can be lowered far enough that nothing but the names fits --
     // which is the documented degradation, not a broken budget.
     try testing.expectEqual(@as(usize, 80), getCharBudget(200_000, null, 0.0001));
-    // The documented upper boundary reserves the whole window.
+    // The documented upper boundary asks for the whole window. This is the
+    // listing's CEILING only -- `listingCharBudget` clamps it to the room the
+    // request has left, and `build` charges the listing's measured length --
+    // so it is not a reserve subtracted from the conversation's budget. See
+    // "a raised skillListingBudgetFraction does not evict the conversation".
     try testing.expectEqual(@as(usize, 800_000), getCharBudget(200_000, null, 1.0));
 
     // A fraction outside the documented range is not a budget the key can
@@ -2524,6 +2589,53 @@ test "bench-r20: skillListingBudgetFraction scales the whole-listing budget" {
     // With no context window to take a share of, the fraction has nothing to
     // scale and the flat default stands.
     try testing.expectEqual(@as(usize, 8000), getCharBudget(0, null, 0.5));
+}
+
+test "bench-r20 r2: the listing ceiling is clamped to the room the request has left" {
+    // A 200k window's input budget is 181_568 tokens; say the system prompt,
+    // tool schemas and instruction stack have already spent 81_568 of them,
+    // leaving 100_000. Half of that -- 50_000 tokens, 200_000 chars -- is all
+    // the listing's ceiling may claim.
+    const remaining: usize = 100_000;
+
+    // The stock share is nowhere near the clamp, so it passes through
+    // untouched. This is the case every default session is in.
+    try testing.expectEqual(
+        @as(usize, 8000),
+        listingCharBudget(200_000, null, 0.01, remaining),
+    );
+    // So does a raised-but-sane share.
+    try testing.expectEqual(
+        @as(usize, 16_000),
+        listingCharBudget(200_000, null, 0.02, remaining),
+    );
+    // The documented maximum asks for 800_000 chars -- more than the whole
+    // input budget. It gets half the measured remainder instead, which is
+    // what leaves the conversation a window at all.
+    try testing.expectEqual(
+        @as(usize, 200_000),
+        listingCharBudget(200_000, null, 1.0, remaining),
+    );
+    // The env override is a fixed character count, but it is still a request
+    // for room the window may not have.
+    try testing.expectEqual(
+        @as(usize, 200_000),
+        listingCharBudget(200_000, 500_000, 0.01, remaining),
+    );
+
+    // A request whose fixed half already fills the input budget leaves the
+    // listing nothing to claim. `skill_listing.render` treats the budget as a
+    // soft cap and still emits every skill NAME, so this degrades the listing
+    // rather than disabling the skills.
+    try testing.expectEqual(@as(usize, 0), listingCharBudget(200_000, null, 1.0, 0));
+    // And it never hands out room the remainder does not have, whatever the
+    // fraction.
+    for ([_]f64{ 0.0001, 0.01, 0.5, 1.0 }) |fraction| {
+        for ([_]usize{ 0, 1, 7, 4096, 181_568 }) |left| {
+            const got = listingCharBudget(200_000, null, fraction, left);
+            try testing.expect(got <= left * CHARS_PER_TOKEN);
+        }
+    }
 }
 
 fn expectNeedleAfter(haystack: []const u8, needle: []const u8, anchor: []const u8) !void {
@@ -3582,6 +3694,87 @@ test "the history window leaves room for the rest of the prompt on a small windo
     // the window must never be the thing that silently loses conversation.
     try testing.expect(built.compaction_applied);
     try testing.expectEqual(types.HistoryRole.system, built.envelope.envelope.history[0].role);
+}
+
+// Regression (bench-r20 fix-up). `skillListingBudgetFraction` sizes the skill
+// listing. It used to be charged against the request as an UNCONDITIONAL
+// reserve of its own ceiling -- `(getCharBudget(...) / CHARS_PER_TOKEN)` went
+// into `non_history_tokens` whether or not a listing of that size existed --
+// so raising the key, the one thing the docs tell users to do with it,
+// subtracted the raised figure from `input_budget` and evicted the
+// conversation and the context blocks instead of widening the listing. At the
+// documented upper boundary (`1`) the reserve was the whole window, which left
+// `history_token_budget` clamped to its floor of 1 token: one turn of
+// conversation, no matter how much room the window actually had.
+//
+// The listing is now rendered BEFORE the window is sized and charged at its
+// MEASURED length, so the key moves the listing's size and nothing else.
+test "bench-r20 r2: a raised skillListingBudgetFraction does not evict the conversation" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(cwd);
+
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // A conversation that comfortably fits a 200k window: 6 turns of 2_000
+    // chars is ~3_000 estimated tokens against a 181_568-token input budget.
+    const chunk = @import("comptime_str.zig").repeat("y", 2000);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, i| {
+        turn.* = .{
+            .role = if (i % 2 == 0) .user else .assistant,
+            .content = chunk,
+            .timestamp = @intCast(i + 1),
+        };
+    }
+
+    // Same build twice: once at the stock share, once at the documented
+    // maximum. The listing is the only thing the key is allowed to move, so
+    // the conversation must come out identical both times.
+    for ([_]f64{ config_mod.default_skill_listing_budget_fraction, 1.0 }) |fraction| {
+        var cfg = try config_mod.Config.init(allocator);
+        defer cfg.deinit(allocator);
+        cfg.model_context_window = 200_000;
+        cfg.reserved_output_tokens = 16_384;
+        cfg.reserved_reasoning_tokens = 2_048;
+        cfg.safe_mode = true;
+        cfg.skill_listing_budget_fraction = fraction;
+
+        const budget = types.BudgetPlan.init(
+            cfg.model_context_window,
+            cfg.reserved_output_tokens,
+            cfg.reserved_reasoning_tokens,
+        );
+        try testing.expectEqual(@as(usize, 181_568), budget.input_budget);
+
+        var built = try build(allocator, &cfg, &policy, "go on", history[0..], &.{}, cwd, &snapshot, null, cfg.output_style, "", "", null, 0, null, "", .execution, false, null, &.{}, cfg.default_model, false);
+        defer built.envelope.deinit();
+
+        // Every turn is still there. At `fraction = 1` this used to be 1 turn
+        // plus a compaction summary standing in for the five the reserve had
+        // just evicted.
+        try testing.expectEqual(history.len, built.envelope.envelope.history.len);
+        try testing.expect(!built.compaction_applied);
+        for (built.envelope.envelope.history, 0..) |turn, i| {
+            try testing.expectEqualStrings(history[i].content, turn.content);
+        }
+        // And the request still fits the window it was sized against.
+        try testing.expect(renderedInputTokens(&cfg, &built.envelope.envelope) <= budget.input_budget);
+    }
 }
 
 // Regression (bench-r18 fix-up). `built.snapshot` is what the round loop

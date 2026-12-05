@@ -335,6 +335,19 @@ pub const Config = struct {
     /// the docs offer both and a fixed character count is the more specific
     /// instruction. Orthogonal to `skill_listing_max_desc_chars`, which caps
     /// one ENTRY; this caps the whole listing.
+    ///
+    /// It is a CEILING on the listing, not a reserve taken off the request:
+    /// `prompt_engine.build` renders the listing before it sizes the history
+    /// window and charges the rendered length, and
+    /// `prompt_engine.listingCharBudget` clamps the ceiling to the room the
+    /// request actually has left. Raising the key therefore widens the
+    /// listing without evicting conversation turns or context blocks.
+    ///
+    /// Trust-gated in the settings bridge, unlike
+    /// `skill_listing_max_desc_chars`: it moves how much of the window the
+    /// listing may occupy, and in a clone the listing's content is the
+    /// clone's own `.claude/skills`. See the `repo_restricted` note in
+    /// `config_parse.applySettingsJsonBridge`.
     skill_listing_budget_fraction: f64 = default_skill_listing_budget_fraction,
     /// settings.json `alwaysThinkingEnabled`: "Turn extended thinking off for
     /// every session by setting this to `false`. Thinking is on by default, so
