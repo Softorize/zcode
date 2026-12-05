@@ -64,11 +64,16 @@ or bwrap on Linux). Set ZCODE_ALLOW_UNISOLATED_SHELL=1 only for unsafe
 legacy fallback.
 ```
 
-`read-only`, `workspace-write` and `no-network` fail **closed** when no real
-isolation backend is present. Install bubblewrap on Linux
-(`apt-get install bubblewrap`); `sandbox-exec` ships with macOS. The env-var
-escape hatch is for manual compatibility testing only and `zcode doctor` warns
-while it is set.
+`read-only`, `workspace-write` and `no-network` fail **closed** when the OS
+sandbox is on and no real isolation backend is present. Install bubblewrap on
+Linux (`apt-get install bubblewrap`); `sandbox-exec` ships with macOS. The
+env-var escape hatch is for manual compatibility testing only and `zcode
+doctor` warns while it is set.
+
+The sandbox is off by default, and a session that never turned it on is never
+refused for this reason. You see this message because something asked for it:
+`"sandbox": {"enabled": true}` in a `settings.json`, a `sandbox = "..."` key in
+a `config.toml`, or `--sandbox <profile>` on the command line.
 
 Other sandbox refusals and what they mean are in
 [Permissions and sandboxing](guides/permissions-and-sandbox.md). `no-network`

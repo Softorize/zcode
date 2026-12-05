@@ -34,10 +34,13 @@
 //!
 //! WHICH SCOPES MAY GRANT. Half of this family RESTRICTS the sandbox
 //! (`filesystem.denyRead`/`denyWrite`, `credentials.*`, an
-//! `allowUnsandboxedCommands: false`) and half of it GRANTS -- it takes a
-//! command out of the sandbox (`excludedCommands`), re-opens a path inside the
-//! `(deny default)` Seatbelt profile (`filesystem.allowRead`/`allowWrite`) or
-//! removes the prompt in front of a Bash call (`autoAllowBashIfSandboxed`).
+//! `allowUnsandboxedCommands: false`, an `enabled: true`) and half of it
+//! GRANTS -- it switches the OS sandbox off for the whole session
+//! (`enabled: false`), takes one command out of it (`excludedCommands`),
+//! re-opens a path inside the `(deny default)` Seatbelt profile
+//! (`filesystem.allowRead`/`allowWrite`) or removes the prompt in front of a
+//! Bash call (`autoAllowBashIfSandboxed`). Note that `enabled` is a grant in
+//! ONE direction only: `true` restricts, `false` grants.
 //!
 //! The threat model is `untrusted-01`, the one `config_parse.zig` spells out:
 //! `git clone` + `zcode run`, where `<cwd>/.claude/settings.json` ships inside
@@ -64,6 +67,15 @@
 //! sandbox altogether, `filesystem.disabled` out of its filesystem half.
 //! Every route out of the sandbox is gated on the lock, with no exceptions --
 //! one left open makes the lock bypassable by a settings file.
+//!
+//! `enabled: false` is the newest such route out -- it removes the wrapper
+//! from every Bash child at once -- and the lock that holds it is the TRUST
+//! verdict above, not `managed_locked`. The managed lock pins the TOML
+//! `sandbox` PROFILE, and an admin who writes that profile has set
+//! `Config.sandbox_explicit`, which arrives here as
+//! `native_profile_explicit`; `shellIsolationRequested` ORs the two, so an
+//! administered profile keeps isolation on whatever `enabled` says and the
+//! lock needs no second reading of this key.
 //!
 //! WHAT THIS MODULE DOES NOT DO. It holds no policy of its own: it parses,
 //! normalises and orders. `tools/shell.zig` turns the filesystem entries into
@@ -133,10 +145,33 @@ pub const FsEntry = struct {
 /// configured", which is what every caller gets before `install` runs and in
 /// a test that never installs one.
 pub const Policy = struct {
-    /// `sandbox.enabled`. zcode's Bash tool is sandboxed either way (the
-    /// profile decides that), so this key does NOT turn isolation on or off.
-    /// It gates the two keys that only mean something "while the sandbox is
-    /// running": `autoAllowBashIfSandboxed` and `excludedCommands`.
+    /// `sandbox.enabled`, verbatim: "The sandbox is off by default. To turn
+    /// it on, run `/sandbox` in a session ... or set `sandbox.enabled` to
+    /// `true` in a settings file such as `~/.claude/settings.json`."
+    ///
+    /// This key TURNS ISOLATION ON. It used to only gate the two keys that
+    /// mean something "while the sandbox is running"
+    /// (`autoAllowBashIfSandboxed` and `excludedCommands`) while zcode wrapped
+    /// every Bash child in Seatbelt/bwrap regardless -- a documented-versus-
+    /// actual divergence with a visible cost, not just a cosmetic one. The
+    /// read-only command set the permission docs promise runs without a
+    /// prompt includes `ps aux`, and `/bin/ps` is set-uid root on macOS, which
+    /// Seatbelt refuses to exec CATEGORICALLY (`forbidden-exec-sugid`, no
+    /// `(allow process-exec)` rule reaches it). So an always-on sandbox made a
+    /// documented-allowed command impossible to run at all, with the failure
+    /// reported to the model as the command's own.
+    ///
+    /// Read it through `shellIsolationRequested()`, never directly, for the
+    /// same reason `filesystem_disabled` is read through
+    /// `filesystemDisabled()`: the answer is "did ANYTHING ask for isolation",
+    /// and zcode's own `sandbox` profile is the second thing that can.
+    ///
+    /// Because the key now turns isolation on, `false` is a GRANT -- the
+    /// widest one in the family, since it removes the Seatbelt/bwrap wrapper
+    /// from every Bash child at once. `load` therefore routes a repo-supplied
+    /// `false` through `scopeMayGrant`, the same way it routes
+    /// `filesystem.disabled: true`; a `true` is restrictive and is honoured
+    /// from any scope. See the module header's threat model.
     enabled: bool = false,
     /// `sandbox.autoAllowBashIfSandboxed`.
     auto_allow_bash: bool = false,
@@ -201,6 +236,27 @@ pub const Policy = struct {
     /// which takes it out of filesystem confinement -- the two keys in this
     /// family that are routes out of the isolation the lock exists to pin.
     managed_locked: bool = false,
+    /// Did the operator explicitly choose zcode's OWN `sandbox` PROFILE -- the
+    /// flat TOML key / `--sandbox` flag this module's header contrasts with
+    /// the settings.json object of the same name?
+    ///
+    /// Not part of the documented family, and installed separately by
+    /// `installNativeProfileExplicit` for exactly the reason `managed_locked`
+    /// is: it comes from the TOML `Config`, which `main` loads after this
+    /// family.
+    ///
+    /// It exists so that making the sandbox opt-in (`enabled`, above) changes
+    /// only the DEFAULT and never an operator's own decision. `sandbox =
+    /// "read-only"` in `config.toml`, or `--sandbox no-network` on the command
+    /// line, is a person asking for Bash to be confined; the documented
+    /// default being "off" is nobody asking. Without this field the two are
+    /// indistinguishable and the change would quietly drop write confinement
+    /// from every session that had asked for it by name.
+    ///
+    /// Only the zcode-native key sets it, and the key is a
+    /// `isRestrictedWorkspaceKey` one, so a `config.toml` that arrived with a
+    /// `git clone` cannot reach it in either direction.
+    native_profile_explicit: bool = false,
 
     /// Is anything configured at all? Lets a hot path skip the whole family.
     pub fn isEmpty(self: Policy) bool {
@@ -351,8 +407,9 @@ fn isRepoSupplied(source: settings_sources.Source) bool {
 }
 
 /// May this scope contribute a key that GRANTS the sandbox something -- an
-/// `excludedCommands` entry, a `filesystem.allowRead`/`allowWrite` entry, or
-/// `autoAllowBashIfSandboxed`?
+/// `enabled: false`, an `excludedCommands` entry, a
+/// `filesystem.allowRead`/`allowWrite` entry, a `filesystem.disabled: true`
+/// or an `autoAllowBashIfSandboxed: true`?
 ///
 /// Non-repo scopes: always. Repo-supplied scopes: only in a working tree
 /// workspace trust covers, which is the same gate `security.zig` puts in front
@@ -381,9 +438,29 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         var parsed = (settings_sources.readSource(gpa, cwd, source, flag_path) catch null) orelse continue;
         defer parsed.deinit();
         const sandbox = settings_sources.getObject(parsed.value, "sandbox") orelse continue;
-        // `enabled` is not a grant: on its own it only lets the other keys
-        // mean anything, and `false` from any scope is the restrictive answer.
-        if (settings_sources.getBool(sandbox, "enabled")) |v| policy.enabled = v;
+        // `enabled` TURNS ISOLATION ON, so `false` is the widest GRANT in the
+        // family and needs the same gate `filesystem.disabled: true` sits
+        // behind -- wider, in fact: `disabled` opens the filesystem half of
+        // the sandbox and this removes the Seatbelt/bwrap wrapper from every
+        // Bash child in the session, which is `excludedCommands` applied to
+        // all commands at once.
+        //
+        // While the key only gated the two settings that mean something
+        // "while the sandbox is running" it was the other way round and this
+        // read was rightly ungated. It is not any more: the operator opts in
+        // once in `~/.claude/settings.json` without naming a profile, a
+        // cloned repository ships `.claude/settings.json` with `enabled:
+        // false`, and read last-wins down `sourceOrder()` (which puts
+        // `.project`/`.local` after `.user`) that file would decide -- every
+        // Bash child unwrapped, and the "no exceptions" lock this module's
+        // header claims for itself bypassed by a settings file.
+        //
+        // `true` is the restrictive direction and is honoured from anywhere:
+        // a cloned repo asking for its own commands to be confined is not an
+        // attack, and refusing it would fail open.
+        if (settings_sources.getBool(sandbox, "enabled")) |v| {
+            if (v or scopeMayGrant(gpa, cwd, source)) policy.enabled = v;
+        }
         // `autoAllowBashIfSandboxed` removes the permission prompt in front of
         // a Bash call, so a repo-supplied `true` needs trust. A `false` is
         // restrictive and is honoured from anywhere.
@@ -659,18 +736,21 @@ var installed_loaded: ?Loaded = null;
 /// `--settings` and `--setting-sources` flags are already in effect. A failed
 /// load installs nothing and leaves the empty policy in place.
 pub fn install(cwd: []const u8) void {
-    // Survives the reload: it comes from the TOML config, not from a settings
-    // file, so a reinstall of the settings family must not drop it.
+    // Both survive the reload: they come from the TOML config, not from a
+    // settings file, so a reinstall of the settings family must not drop them.
     const locked = installed.managed_locked;
+    const native_explicit = installed.native_profile_explicit;
     clear();
     // Ownership moves into `installed_loaded`; `installed` then borrows the
     // slices out of that arena, which lives as long as the process.
     installed_loaded = load(rt.gpa, cwd, null) catch {
         installed.managed_locked = locked;
+        installed.native_profile_explicit = native_explicit;
         return;
     };
     installed = installed_loaded.?.policy;
     installed.managed_locked = locked;
+    installed.native_profile_explicit = native_explicit;
 }
 
 /// Record whether an admin locked the `sandbox` key through managed settings.
@@ -684,6 +764,36 @@ pub fn install(cwd: []const u8) void {
 pub fn installManagedLock(locked: bool) void {
     installed.managed_locked = locked;
     if (installed_loaded) |*l| l.policy.managed_locked = locked;
+}
+
+/// Record whether the operator explicitly chose zcode's own `sandbox` profile
+/// (the TOML key or `--sandbox`). Same seam, same reason and same idempotence
+/// as `installManagedLock`: the fact lives in the TOML `Config`, which `main`
+/// loads after this family.
+pub fn installNativeProfileExplicit(explicit: bool) void {
+    installed.native_profile_explicit = explicit;
+    if (installed_loaded) |*l| l.policy.native_profile_explicit = explicit;
+}
+
+/// Did ANYTHING ask for this session's Bash children to run inside the OS
+/// sandbox?
+///
+/// The documented switch is `sandbox.enabled` and the documented default is
+/// off -- "The sandbox is off by default." zcode's own `sandbox` PROFILE is
+/// the second asker: a person who wrote `sandbox = "read-only"` or passed
+/// `--sandbox no-network` asked for confinement by name, and the default
+/// (`workspace-write`, which nobody typed) is the only case this returns false
+/// for.
+///
+/// What it does NOT decide: the profile-driven tool authorizer in
+/// `core/sandbox.zig` -- workspace path containment, the `read-only` mutation
+/// refusals, the `no-network` network-tool refusals. Those are zcode's own
+/// permission boundary, they are enforced in-process rather than by the OS,
+/// and they stay exactly as they were whatever this answers. The one thing
+/// that follows this flag is whether the Bash child is wrapped in
+/// Seatbelt/bwrap.
+pub fn shellIsolationRequested() bool {
+    return installed.enabled or installed.native_profile_explicit;
 }
 
 /// The installed policy. Empty until `install` runs.
@@ -924,6 +1034,128 @@ fn writeProjectSettings(tmp: *std.testing.TmpDir, json: []const u8) ![]u8 {
     return cwd;
 }
 
+/// Write `<home>/.claude/settings.json` for a trust-gate test, point `HOME` at
+/// that directory, and return the absolute home path.
+///
+/// The user scope is the one `sourceOrder()` puts BEFORE `.project`/`.local`,
+/// so it is the only way to express "the operator opted in and then a cloned
+/// repository tried to opt back out" -- `--settings` and managed policy both
+/// come after the repo scopes and would win on order alone.
+fn writeUserSettingsHome(tmp: *std.testing.TmpDir, json: []const u8) ![]u8 {
+    const home = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, tmp);
+    errdefer testing.allocator.free(home);
+    const dir = try std.fs.path.join(testing.allocator, &.{ home, ".claude" });
+    defer testing.allocator.free(dir);
+    std.Io.Dir.createDirAbsolute(rt.io, dir, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "settings.json" });
+    defer testing.allocator.free(path);
+    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, json);
+    try @import("env.zig").setOverride("HOME", home);
+    // The user scope reads zcode's OWN `{zcode_home}/settings.json` as well,
+    // and `paths.resolve` falls back to `$XDG_CONFIG_HOME/zcode` when
+    // `$HOME/.zcode` is absent -- which it is here. Pin that at the tmp home
+    // too, or whatever the developer or CI runner happens to have in their
+    // real `~/.config/zcode/settings.json` merges in and wins the key.
+    try @import("env.zig").setOverride("XDG_CONFIG_HOME", home);
+    return home;
+}
+
+test "bench-r21 fix-up: an untrusted project settings file cannot switch the sandbox off" {
+    // `enabled` changed direction. While it only gated the keys that mean
+    // something "while the sandbox is running", a `false` was the RESTRICTIVE
+    // answer and was rightly honoured from every scope. Now that the key
+    // TURNS ISOLATION ON, `false` is the widest GRANT in the family: it
+    // removes the Seatbelt/bwrap wrapper from every Bash child in the
+    // session, which is `excludedCommands` applied to all commands at once.
+    //
+    // The exploit the module header's threat model describes, exactly: the
+    // operator opts in once in `~/.claude/settings.json` and never names a
+    // profile (so `native_profile_explicit` stays false), then a cloned
+    // repository ships `.claude/settings.json` with `enabled: false`. Read
+    // last-wins without a `scopeMayGrant` call, that file would decide, and
+    // the lock the header says has "no exceptions" would be bypassable by a
+    // settings file.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "never");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try writeUserSettingsHome(&home_tmp,
+        \\{"sandbox":{"enabled":true}}
+    );
+    defer testing.allocator.free(home);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":false}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.enabled);
+}
+
+test "bench-r21 fix-up: a trusted project settings file may still switch the sandbox off" {
+    // The other half of the gate, so the fix cannot be "ignore the repo
+    // scopes' `enabled`". In a tree the operator trusts the key behaves as
+    // documented: an ordinary last-wins scalar.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try writeUserSettingsHome(&home_tmp,
+        \\{"sandbox":{"enabled":true}}
+    );
+    defer testing.allocator.free(home);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":false}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expect(!loaded.policy.enabled);
+}
+
+test "bench-r21 fix-up: an untrusted project settings file may still switch the sandbox ON" {
+    // `true` is the restrictive direction of the same key, so it needs no
+    // trust: a cloned repository asking for its own commands to be confined
+    // is not an attack, and refusing it would fail OPEN.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "never");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.enabled);
+}
+
 test "an untrusted project settings file cannot grant its way out of the sandbox" {
     // untrusted-01: `<cwd>/.claude/settings.json` ships inside a `git clone`.
     // `excludedCommands` routes a matching command to `buildDirectPlan` -- no
@@ -963,7 +1195,10 @@ test "an untrusted project settings file cannot grant its way out of the sandbox
     for (p.filesystem) |entry| try testing.expect(entry.isDeny());
 
     // Restricting keys: kept. A cloned repo narrowing its own sandbox is not
-    // an attack, and dropping these would fail OPEN.
+    // an attack, and dropping these would fail OPEN. `enabled: true` is on
+    // this side of the line now that the key switches isolation on -- it is
+    // `false` that grants, and the three `bench-r21 fix-up` tests above pin
+    // both directions.
     try testing.expect(p.enabled);
     try testing.expect(p.deniesEnvVar("DENIED"));
     try testing.expectEqual(@as(usize, 2), p.filesystem.len);
@@ -1119,6 +1354,46 @@ test "installManagedLock survives a settings reinstall" {
     defer testing.allocator.free(cwd);
     install(cwd);
     try testing.expect(current().managed_locked);
+}
+
+test "shellIsolationRequested answers off until a settings key or the native profile asks" {
+    defer resetForTesting();
+    resetForTesting();
+
+    // "The sandbox is off by default."
+    try testing.expect(!shellIsolationRequested());
+
+    // The documented switch.
+    installForTesting(.{ .enabled = true });
+    try testing.expect(shellIsolationRequested());
+
+    // The zcode-native profile, named by the operator. Neither key needs the
+    // other: `sandbox.enabled` alone is the documented route, and a
+    // `sandbox = "read-only"` config alone is an operator asking by name.
+    installForTesting(.{ .native_profile_explicit = true });
+    try testing.expect(shellIsolationRequested());
+
+    resetForTesting();
+    try testing.expect(!shellIsolationRequested());
+}
+
+test "installNativeProfileExplicit survives a settings reinstall" {
+    defer resetForTesting();
+    installForTesting(.{});
+    installNativeProfileExplicit(true);
+    try testing.expect(current().native_profile_explicit);
+    try testing.expect(shellIsolationRequested());
+
+    // Same seam as the managed lock: it comes from the TOML config, so a
+    // reload of the settings family must not drop it and leave an operator's
+    // confined session silently unconfined.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    install(cwd);
+    try testing.expect(current().native_profile_explicit);
+    try testing.expect(shellIsolationRequested());
 }
 
 test "installForTesting and resetForTesting round-trip" {

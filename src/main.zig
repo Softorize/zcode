@@ -2047,6 +2047,13 @@ pub fn main(init: std.process.Init) !void {
     // rather than inside `sandbox_settings.install` because the lock comes
     // from the TOML config, which is only loaded now.
     @import("core/sandbox_settings.zig").installManagedLock(loaded_cfg.config.isManagedLocked("sandbox"));
+    // The second half of "did anybody ask for the OS shell sandbox". The
+    // documented switch is `sandbox.enabled`, which arrived with
+    // `sandbox_settings.install` above; zcode's own `sandbox` PROFILE is the
+    // other asker, and whether the operator named it lives in the TOML config,
+    // which is only loaded now -- the same seam, and the same reason, as the
+    // managed lock on the line above.
+    @import("core/sandbox_settings.zig").installNativeProfileExplicit(loaded_cfg.config.sandbox_explicit);
     loaded_cfg.config.validate() catch |err| {
         const stderr = std_io.stderrWriter();
         // Surface per-error hints that name the valid set. Before this,

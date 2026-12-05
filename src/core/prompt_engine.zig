@@ -1356,7 +1356,25 @@ const TOOL_PROTOCOL_REMINDER_HEAD =
     // reported a finished build that was still mid-flight. The probes stay for
     // a pid the model got from somewhere else; for one zcode handed it, the
     // route that works is the task's own output log.
-    "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, or `lsof -i :PORT` for port listeners. For a command THIS session backgrounded, verify by `Read`ing the `[background_output=<path>]` file its start result named -- not with `kill -0` or `ps -p` on the pid it reported, which the shell sandbox refuses and which therefore looks exactly like a process that has already exited. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
+    //
+    // bench-r21 fix-up: the reason given was the SANDBOX ("which the shell
+    // sandbox refuses"), and the OS sandbox is now opt-in and off by default,
+    // so in a default session that is simply false -- `ps -p <pid>` is in
+    // zcode's own read-only command set, is auto-allowed and answers
+    // truthfully. The steer is still right and the reason has to be one that
+    // survives the default: the pid zcode reports is the wrapper shell it
+    // started, kept so the command can be stopped, while the task's output
+    // file is what records what the command did. The sandbox is named as the
+    // case it is, not as the rule. This reminder is a comptime constant
+    // assembled before any session state exists, so it cannot be conditioned
+    // on `sandbox.shellSandboxActive`.
+    //
+    // It says "stopping the command" rather than naming `TaskStop`. This
+    // reminder goes out on EVERY turn and `TaskStop` is a deferred tool, so
+    // naming it would tell the model to call a schema the request does not
+    // carry -- the fault `prompt_helpers.zig`'s bench-r8 guard exists for,
+    // and the one that failed when this sentence first named it.
+    "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, or `lsof -i :PORT` for port listeners. For a command THIS session backgrounded, verify by `Read`ing the `[background_output=<path>]` file its start result named -- not with `kill -0` or `ps -p` on the pid it reported, which is the wrapper shell zcode kept for stopping the command and not a liveness handle, and which an OS sandbox profile refuses to probe at all so that a refusal looks exactly like a process that has already exited. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
     "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n";
 
 const TOOL_PROTOCOL_REMINDER_TAIL =
@@ -4123,6 +4141,34 @@ test "bench-r19: the liveness reminder does not send the model at a pid its own 
         // And the route that does work for a command this session backgrounded
         // is named, in the same words the Bash result uses.
         try testing.expect(std.mem.indexOf(u8, reminder, "backgrounded, verify by `Read`ing the `[background_output=<path>]`") != null);
+    }
+}
+
+test "bench-r21 fix-up: the liveness rule does not give a sandbox refusal as the reason" {
+    // The lane made the OS sandbox opt-in and off by default, and this rule
+    // still said the probe it steers away from is one "which the shell
+    // sandbox refuses". In a default session nothing refuses it: `ps -p
+    // <pid>` is in `core/bash_read_only.zig`'s read-only set, so it is
+    // auto-allowed, runs and answers truthfully. The bench-r19 test above
+    // only asserts the OLD offer is gone, so it passes either way -- which is
+    // why this one exists.
+    //
+    // The steer is still correct, so what has to change is the reason: one
+    // that survives the sandbox being off. The pid zcode hands back is the
+    // wrapper shell it started and kept so the command can be stopped; the
+    // task's output file is what records the outcome.
+    for ([_][]const u8{ TOOL_PROTOCOL_REMINDER, TOOL_PROTOCOL_REMINDER_NO_ASK }) |reminder| {
+        try testing.expect(std.mem.indexOf(u8, reminder, "which the shell sandbox refuses") == null);
+        try testing.expect(std.mem.indexOf(u8, reminder, "the wrapper shell zcode kept for stopping the command") != null);
+        try testing.expect(std.mem.indexOf(u8, reminder, "not a liveness handle") != null);
+        // The sandbox is still named, but as the case it is -- a profile that
+        // refuses the probe -- not as a claim about every session.
+        try testing.expect(std.mem.indexOf(u8, reminder, "an OS sandbox profile refuses to probe") != null);
+        // And the new reason does not name `TaskStop`, which is DEFERRED: a
+        // reminder that goes out every turn must not point the model at a
+        // schema the request does not carry. `prompt_helpers.zig`'s bench-r8
+        // guard is what catches that, and it caught this sentence once.
+        try testing.expect(std.mem.indexOf(u8, reminder, "TaskStop") == null);
     }
 }
 

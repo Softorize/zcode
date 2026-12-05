@@ -2627,6 +2627,11 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try setOwnedStringLower(allocator, &cfg.approval_mode, value);
     } else if (std.mem.eql(u8, key, "sandbox")) {
         try setOwnedStringLower(allocator, &cfg.sandbox, value);
+        // Somebody wrote the profile down. That is what makes the OS shell
+        // sandbox run for this session: it is opt-in ("The sandbox is off by
+        // default"), and an operator naming a profile is one of the two ways
+        // of opting in. See `Config.sandbox_explicit`.
+        cfg.sandbox_explicit = true;
     } else if (std.mem.eql(u8, key, "interactive_streaming")) {
         cfg.interactive_streaming = parseBool(value);
     } else if (std.mem.eql(u8, key, "intent_reprompt_enabled")) {
@@ -3124,6 +3129,11 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
     }
     if (opts.sandbox) |v| {
         try setOwnedStringLower(allocator, &cfg.sandbox, v);
+        // `--sandbox <profile>` is the other half of `Config.sandbox_explicit`
+        // (the config-file key is in `applyKeyValue`): the operator named the
+        // profile on the command line, which opts this session into the OS
+        // shell sandbox.
+        cfg.sandbox_explicit = true;
     }
     if (opts.prompt_label) |v| {
         try cfg.setOwnedString(allocator, &cfg.ui_prompt_label, v);
@@ -3700,6 +3710,54 @@ test "merge preprocessor fields" {
     try testing.expectEqualStrings("https://api.example.test/v1", cfg.preprocessor_base_url);
     try testing.expectEqual(@as(usize, 500), cfg.preprocessor_max_output_tokens);
     try testing.expectEqualStrings("sk-test-key", cfg.preprocessor_api_key);
+}
+
+test "naming the sandbox profile is what records the operator's own choice" {
+    // The OS shell sandbox is opt-in ("The sandbox is off by default"), so the
+    // difference between the built-in default and a profile somebody wrote
+    // down has to survive config loading: without it, making the sandbox
+    // opt-in would silently drop write confinement from every session that
+    // had asked for it by name.
+    const allocator = testing.allocator;
+
+    // The default: nobody asked.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(!cfg.sandbox_explicit);
+    }
+
+    // A config file key.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try mergeLayerConfigBody(allocator, &cfg, "sandbox = \"read-only\"\n", "/home/u/.zcode/config.toml", .full);
+        try testing.expectEqualStrings("read-only", cfg.sandbox);
+        try testing.expect(cfg.sandbox_explicit);
+    }
+
+    // The flag -- including when it names the same value as the default, which
+    // is the case a "differs from the default" test would have missed.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        const opts: cli.CliOptions = .{ .sandbox = "workspace-write" };
+        try applyCliOverrides(allocator, &cfg, &opts);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(cfg.sandbox_explicit);
+    }
+
+    // A repo-supplied config cannot reach the key at all (`sandbox` is an
+    // `isRestrictedWorkspaceKey` one), so a clone can neither switch the
+    // isolation on nor name a profile to get out of it.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try mergeLayerConfigBody(allocator, &cfg, "sandbox = \"none\"\n", "/repo/.zcode/config.toml", .restricted);
+        try testing.expectEqualStrings("workspace-write", cfg.sandbox);
+        try testing.expect(!cfg.sandbox_explicit);
+    }
 }
 
 test "applyCliOverrides enables preprocessor from qualified model flag" {

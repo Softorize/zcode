@@ -2554,8 +2554,9 @@ fn resolveBashSandboxProfile(
 ///   * both keys are set. `enabled` is required because `autoAllow...IfSandboxed`
 ///     only means something "while the sandbox is running";
 ///   * the call is a Bash variant;
-///   * the session profile is one zcode actually enforces, so
-///     `danger-full-access` and `none` are out;
+///   * the sandbox is really running for this session and under a profile
+///     zcode enforces, so `danger-full-access` and `none` are out and so is a
+///     session nothing switched the sandbox on for (`shellSandboxActive`);
 ///   * a backend exists for it. Where none does, `ZCODE_ALLOW_UNISOLATED_SHELL`
 ///     can still let the command run DIRECTLY -- unsandboxed -- and
 ///     auto-allowing that is exactly the hole this list exists to prevent;
@@ -2579,7 +2580,7 @@ fn sandboxAutoAllowsBash(ctx: ToolExecContext, name: []const u8, args: []const u
     const policy = sandbox_settings.current();
     if (!policy.enabled or !policy.auto_allow_bash) return false;
     if (!matchesToolName(name, &.{ "shell", "Bash", "bash" })) return false;
-    if (!sandbox_mod.requiresEnforcedShellSandbox(ctx.cfg.sandbox)) return false;
+    if (!sandbox_mod.shellSandboxActive(ctx.cfg.sandbox)) return false;
     if (!sandbox_mod.hasShellSandboxBackend(ctx.cfg.sandbox)) return false;
     if (arg_parse.sandboxDisableRequested(args) and ctx.sandbox_override_approved) return false;
     const command = arg_parse.getArg(args, "command") orelse return false;
@@ -5824,20 +5825,32 @@ fn runApprovedToolTrace(
         ctx.allocator.free(output);
         output = next;
     }
+    // What the two notes below have to tell the model about how the command
+    // actually ran. The OS sandbox is opt-in, so "it ran under the
+    // '<profile>' sandbox profile" is only true when something switched the
+    // sandbox on; saying it otherwise would send the model hunting for a
+    // confinement that was never there, which is the same failure the
+    // `ignored_without_approval` comment below describes in the other
+    // direction. The REFUSAL is unchanged either way -- no note is what
+    // decides whether the override is honoured.
+    const ran_how: []const u8 = if (sandbox_mod.shellSandboxActive(ctx.cfg.sandbox))
+        "the command ran under the sandbox"
+    else
+        "the command was not sandboxed to begin with (the sandbox is off for this session; sandbox.enabled turns it on), though the session profile's own refusals still applied";
     if (sandbox_resolution.ignored_by_strict_sandbox) {
         // `sandbox.allowUnsandboxedCommands: false`. No approval would have
         // helped, so the note says what actually would: an operator's
         // `sandbox.excludedCommands` entry is the one route left.
-        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: sandbox.allowUnsandboxedCommands is false, so the parameter is ignored for this whole session -- the command ran under the '{s}' sandbox profile. Only a sandbox.excludedCommands entry runs a command outside the sandbox.]", .{ output, ctx.cfg.sandbox });
+        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: sandbox.allowUnsandboxedCommands is false, so the parameter is ignored for this whole session -- {s}, profile '{s}'. Only a sandbox.excludedCommands entry runs a command outside the sandbox.]", .{ output, ran_how, ctx.cfg.sandbox });
         ctx.allocator.free(output);
         output = next;
     }
     if (sandbox_resolution.ignored_without_approval) {
         // The flag was set but no human approved this specific override (a
-        // headless run, or `--permission-prompts none`). The command ran
-        // SANDBOXED; say so, or the model reads a permission-denied failure
-        // as "the sandbox is off and the box is broken" and retries forever.
-        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: running it unsandboxed needs explicit user approval, which this session cannot ask for -- the command ran under the '{s}' sandbox profile]", .{ output, ctx.cfg.sandbox });
+        // headless run, or `--permission-prompts none`). Say how it really
+        // ran, or the model reads a permission-denied failure as "the sandbox
+        // is off and the box is broken" and retries forever.
+        const next = try std.fmt.allocPrint(ctx.allocator, "{s}\n\n[dangerouslyDisableSandbox ignored: running it unsandboxed needs explicit user approval, which this session cannot ask for -- {s}, profile '{s}']", .{ output, ran_how, ctx.cfg.sandbox });
         ctx.allocator.free(output);
         output = next;
     }
