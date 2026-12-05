@@ -118,7 +118,7 @@ pub const FILE_READ =
     "\n" ++
     "Usage:\n" ++
     " - `path` must be an absolute path.\n" ++
-    " - By default, reads up to ~2000 lines from the beginning. Use `offset` (1-indexed line number) + `limit` (max lines) to page through large files instead of bumping max_bytes.\n" ++
+    " - Reads up to 2000 lines per call -- from the beginning, or from `offset` (1-indexed line number) -- and says so in the result when a longer file was cut there. Page with `offset` + `limit` (max lines) rather than bumping max_bytes; `allow_large` takes a whole large file in one call.\n" ++
     " - Output uses cat -n format with line numbers starting at 1.\n" ++
     " - Reads PDFs (.pdf) and Jupyter notebooks (.ipynb) when supported; large PDFs require an explicit page range.\n" ++
     " - Use Read for files; use an `ls` Bash command for directories.\n" ++
