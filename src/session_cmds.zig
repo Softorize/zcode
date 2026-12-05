@@ -429,6 +429,11 @@ pub fn runResumePrint(
     yolo_mode: bool,
     fork_session: bool,
     writer: anytype,
+    /// "the run prints each turn's result with the default `text` output":
+    /// receives the result of every turn that ran before the one returned,
+    /// which is non-empty only when finished background work started another
+    /// turn. Freed with `session_mgmt.freeHeadlessPriorTexts`.
+    prior_texts_out: *[][]u8,
 ) !sdk_output.Result {
     store.active_cwd = cwd;
 
@@ -440,7 +445,7 @@ pub fn runResumePrint(
     const effective_session_id = try resolveForkTarget(allocator, store, session_id, fork_session, writer);
     defer allocator.free(effective_session_id);
 
-    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode);
+    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode, prior_texts_out);
 }
 
 pub fn cmdSessionContinue(

@@ -331,6 +331,24 @@ fn buildToolEvents(
     session_id: []const u8,
     traces: []const agent_runtime.ToolTrace,
 ) ![]ToolEvent {
+    return buildToolEventsFrom(allocator, session_id, traces, 0);
+}
+
+/// `buildToolEvents` for a second batch of traces from the SAME run, with
+/// `index_base` the number of traces already mapped.
+///
+/// The synthesized fallback id is `toolu_<session>_<idx>`, used when a trace
+/// carries no provider call id, and `idx` is a position within the slice. Two
+/// turns of one run mapped separately both start at 0, so without the base the
+/// second turn's first call would be handed the first turn's first id -- and a
+/// consumer pairing `tool_use` with `tool_result` by id would pair the wrong
+/// two blocks.
+fn buildToolEventsFrom(
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    traces: []const agent_runtime.ToolTrace,
+    index_base: usize,
+) ![]ToolEvent {
     const out = try allocator.alloc(ToolEvent, traces.len);
     var built: usize = 0;
     errdefer {
@@ -341,7 +359,7 @@ fn buildToolEvents(
         const id = if (t.call_id.len > 0)
             try allocator.dupe(u8, t.call_id)
         else
-            try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, idx });
+            try std.fmt.allocPrint(allocator, "toolu_{s}_{d}", .{ session_id, index_base + idx });
         errdefer allocator.free(id);
         const name = try allocator.dupe(u8, t.name);
         errdefer allocator.free(name);
@@ -1620,7 +1638,7 @@ fn runTurn(
         }
     }
 
-    var result = if (expansion_blocked) |reason| agent_runtime.TurnResult{
+    var first = if (expansion_blocked) |reason| agent_runtime.TurnResult{
         .final_text = try allocator.dupe(u8, reason),
         .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
         .rounds = 0,
@@ -1628,12 +1646,51 @@ fn runTurn(
         .strict_violation = false,
         .preprocessor_summary = try allocator.dupe(u8, ""),
     } else try runtime.handlePromptDetailedWithReporter(prompt_for_turn, reporter);
-    defer result.deinit(allocator);
+    defer first.deinit(allocator);
+
+    // ── The turn finished background work starts ──────────────────────────
+    //
+    // "for a command that the main conversation started ... the run waits
+    // until the command exits or reaches its time limit. Claude then takes
+    // one more turn with the outcome" (headless, "Background tasks at exit").
+    //
+    // It has to happen here rather than in the exit wait, which is declared
+    // as this function's very last act so it runs AFTER the result line (the
+    // "stays open after its result" half of the same paragraph): once that
+    // wait ends there is no loop left to take a turn with what it collected.
+    //
+    // A command's `allowed-tools` grant and a skill's `disallowed-tools`
+    // restriction cover "the turn that invoked the command", and this is not
+    // that turn, so both are handed back first. Both are mark-based and
+    // idempotent, so the `defer`s that armed them stay as the catch-all for
+    // every other way out of this function.
+    runtime.revokeTurnAllowedTools(&tools_grant);
+    runtime.restoreTurnSkillRestriction(&skill_mark);
+    var follow_up = try runtime.maybeRunBackgroundFollowUpTurn(first.final_text, reporter);
+    defer if (follow_up) |*f| f.deinit(allocator);
+    // "the last turn's result with `json` output": whichever turn ran last is
+    // the one this function reports, and it is the ONLY one it reports -- a
+    // second envelope on stdout would break the single-object parse a `json`
+    // caller is promised. `text` never reaches this module (see the switch in
+    // `runOutput`); the legacy text driver prints each turn's result itself.
+    const result: *agent_runtime.TurnResult = if (follow_up) |*f| f else &first;
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE
-    // `result` is freed above, so the ToolEvents own their own copies.
-    const tool_events = try buildToolEvents(allocator, runtime.session_id, result.tool_traces);
+    // `first`/`follow_up` are freed above, so the ToolEvents own their own
+    // copies. Both turns' calls are the one run's calls and go out in the
+    // order they happened.
+    var tool_events = try buildToolEvents(allocator, runtime.session_id, first.tool_traces);
     errdefer freeToolEvents(allocator, tool_events);
+    if (follow_up) |*f| {
+        const more = try buildToolEventsFrom(allocator, runtime.session_id, f.tool_traces, first.tool_traces.len);
+        errdefer freeToolEvents(allocator, more);
+        const joined = try allocator.alloc(ToolEvent, tool_events.len + more.len);
+        @memcpy(joined[0..tool_events.len], tool_events);
+        @memcpy(joined[tool_events.len..], more);
+        allocator.free(tool_events);
+        allocator.free(more);
+        tool_events = joined;
+    }
 
     // cli-headless-01: the subtype comes from the turn's own terminal reason,
     // which already covers the round cap. No `--max-turns` override here --
@@ -1693,7 +1750,11 @@ fn runTurn(
             .errors = errors,
             .session_id = try allocator.dupe(u8, runtime.session_id),
             .result_text = try allocator.dupe(u8, result.final_text),
-            .num_turns = result.rounds,
+            // Every agentic round the RUN made, both turns included when
+            // background work started a second one: `num_turns` is what a
+            // caller budgets against, and reporting only the last turn's
+            // rounds would understate what was actually spent.
+            .num_turns = first.rounds + if (follow_up) |f| f.rounds else 0,
             .total_cost_usd = est_cost,
             .usage = usage,
             .message_usage = usageFromResponse(result.final_usage),

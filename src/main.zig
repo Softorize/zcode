@@ -2919,9 +2919,8 @@ fn dispatch(
                 );
                 std.process.exit(2);
             };
-            const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, run_prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-            defer allocator.free(one_shot.body);
-            defer allocator.free(one_shot.session_id);
+            var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, run_prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+            defer one_shot.deinit(allocator);
             // headless-sdk-02: `--no-session-persistence` used to be a silent
             // no-op here -- this LEGACY plain-text `--print` path (no
             // --output-format json|stream-json) never routed through
@@ -2929,6 +2928,12 @@ fn dispatch(
             // file (and its `.origin` sidecar) was always left behind despite
             // the flag. Clean up the same way the SDK-transport path does.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
+            // "When background work starts another turn, the run prints each
+            // turn's result with the default `text` output" (headless,
+            // "Background tasks at exit"). `prior_bodies` is empty unless that
+            // happened, so an ordinary run renders exactly one answer.
+            for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
+
             // Clean tool-call envelopes out of the one-shot body so
             // `zcode run "..."` matches the REPL's rendering discipline
             // (pass 12). Leaves ordinary prose intact; returns empty
@@ -2962,9 +2967,8 @@ fn dispatch(
                 );
                 std.process.exit(2);
             };
-            const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-            defer allocator.free(one_shot.body);
-            defer allocator.free(one_shot.session_id);
+            var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+            defer one_shot.deinit(allocator);
             // headless-sdk-02: see the identical comment in the .run branch above.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
             try stdout.writeAll(one_shot.body);
@@ -3339,10 +3343,11 @@ fn dispatch(
                     );
                     std.process.exit(2);
                 };
-                const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
-                defer allocator.free(one_shot.body);
-                defer allocator.free(one_shot.session_id);
+                var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
+                defer one_shot.deinit(allocator);
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
+                // See the `.run` branch: each turn's result with text output.
+                for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
                 try renderOneShotText(allocator, stdout, one_shot.body);
                 // cli-headless-01: same terminal-reason exit code as the
                 // plain `.run`/`.exec` legacy paths above.
@@ -3839,11 +3844,16 @@ fn runResumeOrContinuePrint(
         std.process.exit(2);
     };
 
-    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices);
+    var prior_texts: [][]u8 = &.{};
+    defer session_mgmt.freeHeadlessPriorTexts(allocator, &prior_texts);
+    var result = try session_mgmt.session_cmds.runResumePrint(allocator, cwd, cfg, policy, audit, store, mcp, browser, session_id, prompt, auto_approve_high, opts.strict, yolo_mode, opts.fork_session, notices, &prior_texts);
     defer session_mgmt.freeHeadlessResult(allocator, &result);
 
     if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, result.session_id);
 
+    // See the `.run` branch: with text output every turn's result is printed,
+    // and `prior_texts` is empty unless background work started another turn.
+    for (prior_texts) |prior| try renderOneShotText(allocator, stdout, prior);
     try renderOneShotText(allocator, stdout, result.result_text);
     // cli-headless-01: the resumed turn's exit code follows its outcome,
     // exactly as a fresh `--print` run's does.

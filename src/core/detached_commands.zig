@@ -629,6 +629,43 @@ test "every one-shot entry point waits for the commands it backgrounded" {
     }
 }
 
+test "bench-r20: every driver that waits for background work also takes the turn it starts" {
+    // The companion to the case above, and the same kind of guard for the same
+    // kind of defect. `awaitBeforeExit` collects an adopted command and then
+    // lets the process go: it has no callback and no way back into the agent
+    // loop, so on its own it can never satisfy "Claude then takes one more turn
+    // with the outcome" (headless, "Background tasks at exit"). Each driver
+    // that declares that wait therefore also has to ask for the turn BEFORE it
+    // prints -- which is `AgentRuntime.maybeRunBackgroundFollowUpTurn`.
+    //
+    // If a driver moves, point this at the file it moved to -- do not delete
+    // the case. A driver that waits and never takes the turn is the whole bug.
+    const drivers = [_]struct { name: []const u8, source: []const u8 }{
+        // --output-format json / stream-json.
+        .{ .name = "sdk/headless.zig", .source = @embedFile("../sdk/headless.zig") },
+        // --output-format text, `run`/`exec`, and --resume/--continue.
+        .{ .name = "session_mgmt.zig", .source = @embedFile("../session_mgmt.zig") },
+    };
+    for (drivers) |driver| {
+        if (std.mem.indexOf(u8, driver.source, "maybeRunBackgroundFollowUpTurn") == null) {
+            std.debug.print("{s} waits for backgrounded commands but never takes the turn they start\n", .{driver.name});
+            return error.DriverDoesNotTakeFollowUpTurn;
+        }
+    }
+
+    // And the turn is held on the HOLD bound, not the command time limit:
+    // nothing is printed while this waits, so it is paid in silence. Spending
+    // `waitTimeoutNs` here is the bench-r19 fix-up's regression in a new
+    // place -- a `-p` run that backgrounds a dev server would sit mute for
+    // the whole documented command limit before printing anything at all.
+    const runtime_source = @embedFile("../agent_runtime.zig");
+    if (std.mem.indexOf(u8, runtime_source, "awaitAdopted(detached_commands.holdTimeoutNs())") == null) {
+        std.debug.print("the follow-up turn no longer waits on holdTimeoutNs\n", .{});
+        return error.FollowUpTurnUsesWrongBound;
+    }
+    try testing.expect(std.mem.indexOf(u8, runtime_source, "awaitAdopted(detached_commands.waitTimeoutNs())") == null);
+}
+
 test "bench-r19: the end-of-run wait is the documented background time limit, not a few seconds" {
     // The regression this pins is a NUMBER, so the number is the test.
     //

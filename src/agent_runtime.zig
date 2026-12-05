@@ -697,6 +697,26 @@ pub const OneShotOutput = struct {
     /// tells their caller whether `body` is an answer or a failure -- and
     /// the only thing main.zig can derive a non-zero exit code from.
     terminal_reason: TerminalReason = .completed,
+    /// The result of every turn this run took BEFORE the one `body` reports,
+    /// in order, owned.
+    ///
+    /// Empty in the overwhelmingly common case: a run takes one turn and
+    /// `body` is it. It is non-empty only when finished background work
+    /// started another turn, which is the case the documented sentence is
+    /// about -- "When background work starts another turn, the run prints
+    /// each turn's result with the default `text` output and the last turn's
+    /// result with `json` output" (headless, "Background tasks at exit").
+    /// `body` is always the LAST turn's result, so a caller rendering JSON
+    /// ignores this and a caller rendering text prints these first.
+    prior_bodies: [][]u8 = &.{},
+
+    pub fn deinit(self: *OneShotOutput, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+        allocator.free(self.session_id);
+        for (self.prior_bodies) |b| allocator.free(b);
+        allocator.free(self.prior_bodies);
+        self.prior_bodies = &.{};
+    }
 };
 
 pub const TokenStatus = struct {
@@ -1679,6 +1699,12 @@ pub const AgentRuntime = struct {
     block_writes_outside_working_dirs: bool,
     original_auto_approve_high: bool,
     depth: u8 = 0,
+    /// How many turns this run has already added because background work it
+    /// started finished -- see `maybeRunBackgroundFollowUpTurn`. Counted on
+    /// the runtime rather than in a driver local because the drivers that
+    /// take the turn are three different functions and the documented budget
+    /// ("one more turn") is per RUN, not per driver.
+    background_follow_up_turns: u8 = 0,
     /// The session-level system prompt this runtime contributes, when it is
     /// NOT simply the active agent definition's own prompt.
     ///
@@ -3672,6 +3698,86 @@ pub const AgentRuntime = struct {
 
     pub fn handlePromptDetailedWithReporter(self: *AgentRuntime, prompt: []const u8, reporter: ?repl.ProgressReporter) !TurnResult {
         return self.handlePromptDetailedWithModeAndReporter(prompt, reporter, .execution);
+    }
+
+    /// The turn that finished background work starts, or null when this run
+    /// is owed none.
+    ///
+    /// Documented behaviour (headless, "Background tasks at exit"): "for a
+    /// command that the main conversation started, for example a dev server
+    /// or a watch build, the run waits until the command exits or reaches its
+    /// time limit. Claude then takes one more turn with the outcome."
+    ///
+    /// Why it lives here and not in the exit path. `detached_commands`'
+    /// `awaitBeforeExit` is deliberately the LAST thing every headless driver
+    /// does -- after the result line, which is the "stays open after its
+    /// result" half of the same paragraph -- so by the time that wait ends
+    /// there is no loop left to take a turn with what it collected. The wait
+    /// for the turn therefore has to happen before the driver prints, which
+    /// is exactly here: one turn, on the SAME runtime, so the model answers
+    /// with the whole conversation behind it.
+    ///
+    /// Bounds: `holdTimeoutNs` (seconds), the bound that already exists for
+    /// holding a turn back, NOT `waitTimeoutNs` (the documented command time
+    /// limit). Nothing is printed yet while this waits, so this is the bound
+    /// a caller pays in silence -- see the comment on
+    /// `detached_commands.hold_default_ns`. A command that outlives the hold
+    /// still gets the full exit wait afterwards; what ran out here is the
+    /// hold, not the run.
+    ///
+    /// Only the ADOPTED kind (`run_in_background`) counts, via
+    /// `detached_commands.pending().adopted`. A command merely MOVED to the
+    /// background at its foreground timeout is about to be killed at the exit
+    /// wait's much shorter bound, so there is no outcome to take a turn with.
+    ///
+    /// Not a duplicate of the in-loop hold in
+    /// `handlePromptDetailedWithModeAndReporter`, though they share one
+    /// predicate (`agent_tools.shouldTakeBackgroundFollowUpTurn`). That hold
+    /// refuses a would-be final answer and takes another ROUND inside the
+    /// same turn, and it is reachable only on the non-native steering path --
+    /// a native end_turn `break`s out of the loop above it, which is why the
+    /// documented extra turn had no implementation at all on the path every
+    /// Anthropic-shaped run takes. This one adds a whole TURN, whose result
+    /// the text driver prints in its own right. Where both apply the hold
+    /// goes first and usually drains the registry, so this returns null.
+    ///
+    /// The caller owns the returned `TurnResult` and frees it with `deinit`.
+    pub fn maybeRunBackgroundFollowUpTurn(
+        self: *AgentRuntime,
+        /// The final text of the turn this one would follow. A command the
+        /// model reported as deliberately left running buys no turn.
+        first_turn_text: []const u8,
+        reporter: ?repl.ProgressReporter,
+    ) !?TurnResult {
+        if (!agent_tools.shouldTakeBackgroundFollowUpTurn(.{
+            .interactive = self.interactive,
+            .depth = self.depth,
+            .adopted_pending = detached_commands.pending().adopted,
+            .attempts = self.background_follow_up_turns,
+            // Every session mode a driver turn can run under -- `.execution`,
+            // and whatever an active agent narrows it to -- still offers
+            // tools, so the extra turn can always `Read` the command's output
+            // file. (The in-loop hold passes its own round's `allow_tools`
+            // because a round CAN have the tool surface withdrawn.)
+            .allow_tools = true,
+        }, first_turn_text)) return null;
+
+        self.background_follow_up_turns += 1;
+        emitProgressFmt(reporter, "waiting for {d} background command(s) to exit, then taking one more turn", .{
+            detached_commands.pending().adopted,
+        });
+        const all_exited = detached_commands.awaitAdopted(detached_commands.holdTimeoutNs());
+        return try self.handlePromptDetailedWithReporter(
+            if (all_exited)
+                "Every command you started in the background has now EXITED. This is the one extra turn you were promised for it. " ++
+                    "You have not seen its result yet, so do not describe it from what you expected: read the file the start result reported as " ++
+                    "`[background_output=<path>]`, and any file the command itself was supposed to write, and report what is actually there. If it failed, say so."
+            else
+                "A command you started in the background is STILL running, and this turn is the last one this run will take for it. " ++
+                    "Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, " ++
+                    "then report the concrete state: what has completed, what is still running, and what the user should do about it.",
+            reporter,
+        );
     }
 
     pub fn handlePromptDetailedWithModeAndReporter(

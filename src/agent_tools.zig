@@ -7069,6 +7069,47 @@ pub fn shouldHoldFinalAnswerForBackgroundCommand(
     return true;
 }
 
+/// How many turns a HEADLESS DRIVER may add to a run because the background
+/// work it started finished. One, straight off the sentence: "the run waits
+/// until the command exits or reaches its time limit. Claude then takes one
+/// more turn with the outcome."
+///
+/// Deliberately not `max_background_holds`. That cap belongs to the in-loop
+/// hold, which refuses a final answer and re-rounds inside the SAME turn, and
+/// gets two tries because the second round may itself start a command. This
+/// one counts whole extra TURNS, each of which prints its own result line with
+/// `text` output, so a chain of them would turn one documented follow-up into
+/// an unbounded conversation nobody asked for.
+pub const max_background_follow_up_turns: u8 = 1;
+
+/// Will the run take one more turn now that the turn the caller asked for is
+/// over and a `run_in_background` command it started is still pending?
+///
+/// Documented behaviour (headless, "Background tasks at exit"): "for a command
+/// that the main conversation started, for example a dev server or a watch
+/// build, the run waits until the command exits or reaches its time limit.
+/// Claude then takes one more turn with the outcome", and -- for what that
+/// turn is then worth to a caller -- "When background work starts another
+/// turn, the run prints each turn's result with the default `text` output and
+/// the last turn's result with `json` output."
+///
+/// The same predicate as the in-loop hold, on purpose: the two surfaces decide
+/// the identical question ("is there an outcome here worth another turn?") and
+/// the only honest difference is the cap. In particular a command the model
+/// reported as deliberately LEFT RUNNING -- a dev server, a watcher -- still
+/// buys no turn, because waiting for its exit waits for the failure case.
+///
+/// `control` is `.{}` rather than a parameter because a driver has no parsed
+/// round to read a `continue` request off: the turn it is following up on has
+/// already ended.
+pub fn shouldTakeBackgroundFollowUpTurn(
+    state: BackgroundHoldState,
+    assistant_text: []const u8,
+) bool {
+    if (state.attempts >= max_background_follow_up_turns) return false;
+    return shouldHoldFinalAnswerForBackgroundCommand(state, assistant_text, .{});
+}
+
 /// Does this final answer report a background command as deliberately LEFT
 /// RUNNING, rather than promise a result the model has not read?
 ///
@@ -9379,6 +9420,79 @@ test "bench-r19 fix-up: a command the user asked to be LEFT running is not held 
             .allow_tools = true,
         }, text, .{}));
     }
+}
+
+test "bench-r20: finished background work starts another turn, exactly one" {
+    // The defect: nothing started a turn at all. Both headless halves waited
+    // for the adopted command in a `defer` declared so it runs AFTER the
+    // result line, so the wait collected the command and then the process
+    // exited -- "Claude then takes one more turn with the outcome" (headless,
+    // "Background tasks at exit") had no implementation on the native path,
+    // where the loop `break`s on an end_turn before the in-loop hold is ever
+    // consulted.
+    const ordinary_answer = "Kicked off the build in the background; notes.md is written.";
+    try testing.expect(shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, ordinary_answer));
+
+    // ONE extra turn, not a chain: each one prints its own result line with
+    // `text` output, so an unbounded sequence would turn one documented
+    // follow-up into a conversation nobody asked for. The in-loop hold's
+    // budget of two is a different budget -- it re-rounds inside one turn.
+    try testing.expect(max_background_follow_up_turns == 1);
+    try testing.expect(max_background_follow_up_turns < max_background_holds);
+    try testing.expect(!shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = max_background_follow_up_turns,
+        .allow_tools = true,
+    }, ordinary_answer));
+
+    // A MOVED command -- a foreground command carried past its timeout -- is
+    // KILLED at the exit wait's much shorter bound, so there is no outcome to
+    // take a turn with. Only the adopted count is read, which is why there is
+    // no `moved_pending` field to get this wrong with.
+    try testing.expect(!shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 0,
+        .attempts = 0,
+        .allow_tools = true,
+    }, ordinary_answer));
+
+    // Same two run-shape gates as the in-loop hold, for the same documented
+    // reasons: an interactive session is told as each command exits, and the
+    // sentence is about "a command that the main conversation started".
+    try testing.expect(!shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = true,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, ordinary_answer));
+    try testing.expect(!shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = false,
+        .depth = 1,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, ordinary_answer));
+
+    // And a command the model reported as deliberately left running still
+    // buys no turn: waiting for a dev server's exit waits for the failure
+    // case, which is the bench-r19 fix-up this must not undo.
+    try testing.expect(!shouldTakeBackgroundFollowUpTurn(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, "The dev server is up and listening on port 3000; I have left it running."));
 }
 
 test "auto continue after tool round when assistant asks for confirmation" {
