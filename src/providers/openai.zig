@@ -815,10 +815,33 @@ fn modelTuning(model: []const u8, requested: f32) ModelTuning {
     // Per-model overrides live in src/core/model_tuning.zig so every
     // provider (anthropic, gemini, deepseek, groq, ...) can adopt the
     // same registry instead of scattering "if model == X" branches.
-    const profile = @import("../core/model_tuning.zig").lookup(model);
+    const tuning = @import("../core/model_tuning.zig");
     return .{
-        .temperature = profile.temperature orelse requested,
-        .disable_thinking = profile.disable_thinking,
+        // `requiredTemperature`, NOT `effectiveTemperature`.
+        //
+        // bench-r20 briefly routed this through the full resolver, and that was
+        // wrong, because this adapter is the transport for every
+        // OpenAI-compatible provider and most of its traffic is not an
+        // agent-loop round. Compaction, the intent preprocessor, the tool-use
+        // summarizer, the hook-exec prompt and the web summarizer each set
+        // `.temperature = 0.0` deliberately -- a garbled compaction summary
+        // REPLACES real history -- and session titles and side questions pick
+        // their own low values. The full resolver places `ZCODE_TEMPERATURE`
+        // and the vendor recommendation above the caller's value, so going
+        // through it here made `ZCODE_TEMPERATURE=2` resample compaction at
+        // 2.0, and made a GLM endpoint summarize at 0.6 with no env var set
+        // at all.
+        //
+        // What this adapter may legitimately decide for an arbitrary caller is
+        // the one thing that is not a preference: a value the upstream API
+        // REQUIRES, where honouring the caller would be a 400 rather than a
+        // different sample. The operator override and the vendor
+        // recommendation are resolved by the single call site that genuinely
+        // has no temperature of its own -- the agent loop in
+        // `agent_runtime.zig`, which calls `effectiveTemperature` and ships
+        // the decided value to every adapter.
+        .temperature = tuning.requiredTemperature(model, requested),
+        .disable_thinking = tuning.lookup(model).disable_thinking,
     };
 }
 
@@ -1542,6 +1565,39 @@ test "modelTuning kimi disables thinking" {
 test "modelTuning passthrough" {
     const t = modelTuning("gpt-4.1", 0.7);
     try testing.expectEqual(@as(f32, 0.7), t.temperature);
+}
+test "modelTuning keeps a caller's explicit temperature; only an API pin overrides it" {
+    // This adapter is the transport for EVERY OpenAI-compatible provider, and
+    // most of its traffic is not an agent-loop round: compaction, the intent
+    // preprocessor, the tool-use summarizer, the hook-exec prompt and the web
+    // summarizer all build a `ModelRequest` with `.temperature = 0.0` on
+    // purpose, because a garbled summary replaces real history. So the only
+    // thing this function may override is a value the upstream API *requires*
+    // -- a vendor recommendation and the operator's `ZCODE_TEMPERATURE` are
+    // resolved by the one caller that has no temperature of its own, the
+    // agent loop (`agent_runtime.zig`), and must not reach back in here.
+    const env_mod = @import("../core/env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_TEMPERATURE", "2");
+
+    // A deliberately deterministic internal call stays deterministic.
+    try testing.expectEqual(@as(f32, 0.0), modelTuning("gpt-4o", 0.0).temperature);
+    // Including against an endpoint whose model carries a vendor recommendation.
+    try testing.expectEqual(@as(f32, 0.0), modelTuning("glm-4.6", 0.0).temperature);
+    try testing.expectEqual(@as(f32, 0.3), modelTuning("glm-4.6", 0.3).temperature);
+    // An API requirement still wins: overriding Moonshot's pin is a 400.
+    try testing.expectEqual(@as(f32, 1.0), modelTuning("kimi-k2.6", 0.0).temperature);
+    try testing.expectEqual(@as(f32, 0.6), modelTuning("kimi-k2.5", 0.0).temperature);
+}
+test "modelTuning without an operator override leaves a recommendation to the loop" {
+    const env_mod = @import("../core/env.zig");
+    defer env_mod.clearOverrides();
+    // An empty value is "unset" as far as the resolver is concerned, and it is
+    // deterministic in a way that reading the ambient environment is not.
+    try env_mod.setOverride("ZCODE_TEMPERATURE", "");
+    // GLM recommends 0.6, but compaction asked for 0.0 and means it.
+    try testing.expectEqual(@as(f32, 0.0), modelTuning("glm-4.6", 0.0).temperature);
+    try testing.expectEqual(@as(f32, 1.0), modelTuning("kimi-k2.6", 0.0).temperature);
 }
 test "openaiModelAcceptsReasoningEffort accepts o-series and gpt-5" {
     try testing.expect(openaiModelAcceptsReasoningEffort("o1-preview"));

@@ -553,12 +553,33 @@ pub const ReasoningEffort = enum {
     }
 };
 
+/// Fallback sampling temperature for a `ModelRequest` that names none.
+///
+/// Kept at the historical value so the internal single-shot callers that rely
+/// on the struct default are unchanged. It is deliberately NOT raised on
+/// evidence this thin: the live replay that prompted bench-r20 measured 3/5
+/// correct at 0.2 against 2/3 at 0.6 on the same body, which separates
+/// nothing. What changed is that the agent loop no longer reaches this value
+/// by omission -- see `ModelRequest.temperature`.
+pub const default_temperature: f32 = 0.2;
+
 pub const ModelRequest = struct {
     model: []const u8,
     system_prompt: []const u8 = "",
     prompt: []const u8,
     max_output_tokens: usize,
-    temperature: f32 = 0.2,
+    /// Sampling temperature. The default suits the deterministic internal
+    /// callers that leave it alone -- compaction, the preprocessor, the
+    /// tool-use summarizer, session titles -- and NOT the agent loop.
+    ///
+    /// bench-r20: the agent loop used to leave it alone too, so every main
+    /// model call went out at 0.2 by accident rather than by decision, and no
+    /// setting could change it. The loop now resolves it explicitly through
+    /// `core/model_tuning.effectiveTemperature`, which is also where a
+    /// per-model pin and the operator's `ZCODE_TEMPERATURE` are applied. A
+    /// caller that wants the agent loop's temperature must go through that
+    /// resolver; this field default is only the floor it falls back to.
+    temperature: f32 = default_temperature,
     /// Optional context-window size to pass to the provider. Currently
     /// only the local (Ollama) adapter emits this as `num_ctx`; other
     /// providers fall back to their own defaults. 0 = omit (use the

@@ -186,8 +186,34 @@ pub const FILE_EDIT =
     " - Prefer editing existing files over creating new ones.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
+// bench-r20 briefly ended this hint by sanctioning a scripted rewrite through
+// Bash for "a MECHANICAL change identical across many files". That is reverted,
+// and the reason is worth keeping written down, because the cost it was aiming
+// at is real: a seven-file mechanical rename is 14+ tool calls, since Edit
+// refuses a file with no prior Read.
+//
+// The sanction was a request-level instruction to route around three gates at
+// once, on the model's own judgement of what counts as mechanical:
+//
+//   * Permission rules match per TOOL NAME against that tool's serialized args
+//     (`core/permission_rules.zig`), so a user's `deny`/`ask` rule written as
+//     `Edit(...)` or `Write(...)` does not screen a `sed -i` issued as Bash.
+//   * Neither does a PreToolUse hook bound to Edit or Write.
+//   * The read-before-edit floor (`tools/file.zig`'s
+//     `error.WriteRequiresPriorRead`) is never reached either.
+//
+// No code check was loosened -- Bash could always write files -- but telling
+// the model that the shell is the sanctioned route for multi-file edits turns a
+// capability into an advertised bypass of whatever the user configured. The
+// byte-saving half of the hint, the `replace_all` steer, is what actually
+// measured, and it stays.
+//
+// If the multi-file call count is the real target, the durable fix is a
+// multi-file edit path in `tools/file.zig` that keeps the gate, not prose that
+// steers around it. `tool_schemas.zig`'s "no file-mutating tool's prose offers
+// Bash as a route around the edit path" test holds the line meanwhile.
 pub const FILE_EDIT_USAGE =
-    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence.";
+    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence -- and for the same change across several files, one `replace_all` Edit per file.";
 
 pub const GREP =
     "A powerful search tool built on ripgrep.\n" ++
