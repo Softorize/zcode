@@ -675,14 +675,40 @@ fn deviceBlockedWriteError(allocator: std.mem.Allocator, requested: []const u8) 
     );
 }
 
-/// Kernel-authoritative device guard: returns true when `abs` is a
-/// character or block device that should be refused for read/write.
-/// `/dev/null` is the explicit allow (canonical empty source/sink).
-/// Caller owns the stat decision; returning false means "not a
-/// device, proceed".
-fn isStatBlockedDevice(abs: []const u8) bool {
+/// File kinds the file tools refuse outright, decided from the kernel's own
+/// answer rather than from the shape of the path.
+///
+/// The list used to be exactly `.character_device` and `.block_device`, which
+/// left a hole the size of every other special file on the host. The one that
+/// matters is `.named_pipe`: `open(2)` on a FIFO with no writer BLOCKS, with
+/// no timeout and no error, so `Read('build/pipe')` or an `Edit` that has to
+/// snapshot the file first hangs the agent indefinitely -- the exact failure
+/// this file already guards `/dev/stdin` against. `.unix_domain_socket` opens
+/// with ENXIO rather than blocking, but it is no more editable, and `.door` /
+/// `.event_port` / `.whiteout` / `.unknown` are all "the kernel says this is
+/// not a file" -- refusing them is failing closed on kinds nobody can name a
+/// legitimate Read or Edit for.
+///
+/// `.directory` is deliberately NOT here: every caller already refuses
+/// directories with its own Glob-first message, which is far more useful than
+/// "this would block".
+fn kindIsBlockedSpecialFile(kind: std.Io.File.Kind) bool {
+    return switch (kind) {
+        // `stat` follows symlinks, so `.sym_link` only shows up from an
+        // lstat-flavoured caller; a link to a regular file is fine.
+        .file, .directory, .sym_link => false,
+        else => true,
+    };
+}
+
+/// Kernel-authoritative special-file guard: returns true when `abs` is a
+/// device, FIFO, socket or other non-file that should be refused for
+/// read/write. `/dev/null` is the explicit allow (canonical empty
+/// source/sink). Caller owns the stat decision; returning false means
+/// "an ordinary file or a directory, proceed".
+fn isStatBlockedSpecialFile(abs: []const u8) bool {
     const st = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch return false;
-    if (st.kind != .character_device and st.kind != .block_device) return false;
+    if (!kindIsBlockedSpecialFile(st.kind)) return false;
     if (std.mem.eql(u8, abs, "/dev/null")) return false;
     return true;
 }
@@ -1165,7 +1191,13 @@ fn readRangeInner(
         // legitimate "I want to read nothing" request -- it's the
         // canonical empty source on POSIX, used in test harnesses
         // and tool plumbing. Every other device is refused.
-        if (st.kind == .character_device or st.kind == .block_device) {
+        //
+        // The kind set is `kindIsBlockedSpecialFile`'s, not just char/block:
+        // a named pipe blocks in `open(2)` until somebody writes to it, and
+        // `st.size` is 0 for a FIFO so the over-cap early return below never
+        // fires either. Nothing downstream can recover from that -- the
+        // `readFileAlloc` at the bottom of this function never returns.
+        if (kindIsBlockedSpecialFile(st.kind)) {
             if (!std.mem.eql(u8, abs, "/dev/null")) {
                 return deviceBlockedError(allocator, path);
             }
@@ -1493,6 +1525,38 @@ fn readTokenCap() usize {
         return parsed;
     }
     return FILE_READ_MAX_TOKENS_DEFAULT;
+}
+
+/// Bytes a whole-file Read delivers before it asks the model to page.
+///
+/// This used to live only in `tool_dispatch.resolveReadMaxBytes`, which was
+/// fine while the Read tool handler was the only caller. The
+/// read-before-edit refusal now hands the file's contents back too (see
+/// `readBeforeEditRefusal`), and it has to be sized by the SAME cap the Read
+/// tool would have applied -- otherwise the refusal and the Read the model
+/// would have issued disagree about what "the whole file" is. So the cap
+/// lives with the Read implementation and the dispatcher reads it from here.
+pub const FILE_READ_MAX_BYTES_DEFAULT: usize = 256 * 1024;
+
+/// The env names that set the Read byte cap, in precedence order: the zcode
+/// spelling first, then the reference-compat alias.
+pub const FILE_READ_MAX_BYTES_ENV_NAMES = [_][]const u8{
+    "ZCODE_FILE_READ_MAX_BYTES",
+    "CLAUDE_CODE_FILE_READ_MAX_BYTES",
+};
+
+/// `FILE_READ_MAX_BYTES_DEFAULT` with the operator overrides applied. Parsed
+/// at call time so an env change takes effect without a restart.
+pub fn readMaxBytes() usize {
+    for (FILE_READ_MAX_BYTES_ENV_NAMES) |name| {
+        const raw = @import("../core/env.zig").getenv(name) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch continue;
+        if (parsed == 0) continue;
+        return parsed;
+    }
+    return FILE_READ_MAX_BYTES_DEFAULT;
 }
 
 /// Line-number a slab of file bytes, then hand it to `sanitizedFileText`.
@@ -1964,7 +2028,7 @@ pub fn writeApproved(
     // misconfigured hosts) would replace the device entry with a
     // regular file containing the edit's content. /dev/null stays
     // legal -- it's the canonical bit-bucket.
-    if (isStatBlockedDevice(abs)) {
+    if (isStatBlockedSpecialFile(abs)) {
         return deviceBlockedWriteError(allocator, path);
     }
 
@@ -2231,6 +2295,117 @@ fn contentHasShebang(content: []const u8) bool {
     return content.len >= 2 and content[0] == '#' and content[1] == '!';
 }
 
+/// The read-before-edit refusal -- with the file's current contents attached
+/// and the file recorded as read, so re-sending the SAME edit succeeds.
+///
+/// The precondition itself is documented behaviour and does not move: "You
+/// MUST have Read the file at least once in this conversation before
+/// editing; the edit is rejected otherwise" (FILE_EDIT's first bullet in
+/// `tool_descriptions.zig`). What was wrong was the RECOVERY.
+///
+/// The refusal used to be prose only -- "call Read(X) first" -- and left the
+/// tracker untouched, so the guard was still unsatisfied afterwards and the
+/// message carried no content to edit against. A model therefore paid a Read
+/// tool call AND a whole extra round trip before re-sending an edit that was
+/// already correct. Measured on the local GLM model: on the
+/// `add-cli-flag-and-test` task, calls 1 and 2 were Edits rejected this way
+/// and calls 5 and 6 re-sent the IDENTICAL old_string/new_string, both
+/// reporting "1 replacement(s)". The rejected edits were right; the entire
+/// cost was bookkeeping, and it ran ~1.4-2x on call count and wall time
+/// across every edit task.
+///
+/// So the refusal now delivers what the Read would have delivered, through
+/// `readRange` itself rather than a parallel reader -- same gutter, same
+/// truncation, same encoding and binary handling -- and that delivery
+/// records the read exactly as a Read call does. Three calls over two round
+/// trips become two over one.
+///
+/// This narrows the PAYLOAD, not the precondition. The bytes handed back are
+/// the file as it is on disk right now, the find/replace still runs against
+/// those same bytes, and the uniqueness and on-disk-change checks downstream
+/// are untouched -- so the guard's actual purpose, never applying an edit
+/// against a stale snapshot, still holds. `ZCODE_SKIP_READ_BEFORE_EDIT`
+/// still bypasses the check outright.
+///
+/// Write deliberately does NOT get this treatment. Its payload was composed
+/// without seeing the file and replaces the whole of it, so recording the
+/// read would let an immediate re-send clobber content the model never
+/// looked at. That is the same asymmetry the `error.WriteStaleMtime` note in
+/// `editApproved` describes, and `tool_dispatch`'s Write refusal keeps
+/// asking for a real Read.
+///
+/// A read that cannot hand the contents over -- file gone, binary content, a
+/// whole file over the byte cap -- falls back to the prose-only refusal and
+/// records nothing, so the model is never told to retry against content it
+/// did not receive. `trackerWasRead` is the test for that, because
+/// `readRange` records the read on exactly the paths that delivered bytes.
+///
+/// The snapshot itself carries two floors, because turning a zero-I/O prose
+/// answer into a file read is exactly the kind of change that outgrows the
+/// guards its callers happened to have:
+///
+///   - Only a REGULAR file is snapshotted. A named pipe blocks forever in
+///     `open(2)`, so the read that was meant to save the model a round trip
+///     would instead hang the agent with no way out.
+///   - Only a path whose `checkPathSafetyResolved` verdict is `.safe`, or one
+///     a human has already approved for this call, is snapshotted. Otherwise
+///     a refusal would hand back the contents of `~/.ssh/config` to any
+///     caller that reached the tool below its path-safety floor.
+///
+/// Both fall back to the prose-only refusal, which is what the whole guard
+/// used to be, so the worst case is the behaviour that shipped before.
+fn readBeforeEditRefusal(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    abs: []const u8,
+    /// The failure marker this tool's outputs open with
+    /// (`agent_tools.outputStartsWithFailureMarker` keys off it).
+    failure_prefix: []const u8,
+    /// The tool name to tell the model to re-send, e.g. "Edit".
+    tool_name: []const u8,
+    /// The path-safety verdict a human already gave for this exact call, as
+    /// `editApproved`/`multiEditApproved` received it.
+    path_safety_approved: bool,
+) ![]u8 {
+    const snapshot: ?[]u8 = blk: {
+        // Floor 1: anything but a regular file. `statFile` does not open the
+        // path, so asking is free and safe even for a FIFO.
+        const st = std.Io.Dir.cwd().statFile(rt.io, abs, .{}) catch break :blk null;
+        if (st.kind != .file) break :blk null;
+
+        // Floor 2: a sensitive path's bytes are not a recovery affordance.
+        if (!path_safety_approved and !checkPathSafetyResolved(path, abs).isSafe()) break :blk null;
+
+        const text = readRange(allocator, cwd, path, readMaxBytes(), 0, 0) catch break :blk null;
+        if (!trackerWasRead(abs)) {
+            allocator.free(text);
+            break :blk null;
+        }
+        break :blk text;
+    };
+
+    if (snapshot) |text| {
+        defer allocator.free(text);
+        return std.fmt.allocPrint(
+            allocator,
+            "{s}: file '{s}' has not been read yet in this session, so nothing was written. " ++
+                "Its current contents follow and '{s}' is now recorded as read, so you do NOT need a separate Read call: " ++
+                "check your find string against these bytes and re-send the same {s} -- it will be accepted. " ++
+                "Set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check entirely.\n\n{s}",
+            .{ failure_prefix, path, path, tool_name, text },
+        );
+    }
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}: file '{s}' has not been read yet in this session, and its contents could not be delivered with this refusal. " ++
+            "Call Read('{s}') first so the tool can verify your find string matches the current file contents. " ++
+            "If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
+        .{ failure_prefix, path, path },
+    );
+}
+
 pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, find_text: []const u8, replace_text: []const u8, replace_all: bool) ![]u8 {
     return editApproved(allocator, cwd, path, find_text, replace_text, replace_all, false);
 }
@@ -2274,7 +2449,7 @@ pub fn editApproved(
     const abs = try normalizePath(allocator, cwd, path);
     defer allocator.free(abs);
 
-    if (isBlockedDevicePath(abs) or isStatBlockedDevice(abs)) {
+    if (isBlockedDevicePath(abs) or isStatBlockedSpecialFile(abs)) {
         return deviceBlockedWriteError(allocator, path);
     }
 
@@ -2313,12 +2488,12 @@ pub fn editApproved(
     // Escape hatch for read-free call sites: `ZCODE_SKIP_READ_BEFORE_EDIT=1`
     // bypasses the check. Useful for non-interactive scripts that
     // drive the tool directly rather than through a conversation.
+    //
+    // The refusal carries the file's current contents and records the read,
+    // so the model can re-send this same Edit instead of paying a Read call
+    // and a round trip first. See `readBeforeEditRefusal`.
     if (!trackerWasRead(abs) and !readBeforeEditSkipEnvSet()) {
-        return std.fmt.allocPrint(
-            allocator,
-            "edit failed: file '{s}' has not been read yet in this session. Call Read('{s}') first so the tool can verify your find string matches the current file contents. If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
-            .{ path, path },
-        );
+        return readBeforeEditRefusal(allocator, cwd, path, abs, "edit failed", "Edit", path_safety_approved);
     }
 
     // Did the file change on disk since the Read?
@@ -2521,6 +2696,10 @@ pub fn editApproved(
 ///     been Read in this session (or ZCODE_SKIP_READ_BEFORE_EDIT set)
 ///     or the multi-edit is rejected up front.
 ///
+///   - The same bypass-immune path-validation and path-safety floors
+///     apply, above that gate, so they hold for a direct caller that
+///     never went through `agent_tools.pathSafetyGate`.
+///
 /// `edits_json` is the raw JSON array from the tool arguments, e.g.
 /// `[{"old_string":"foo","new_string":"bar"},{"old_string":"x","new_string":"y","replace_all":true}]`.
 pub fn multiEdit(
@@ -2528,6 +2707,18 @@ pub fn multiEdit(
     cwd: []const u8,
     path: []const u8,
     edits_json: []const u8,
+) ![]u8 {
+    return multiEditApproved(allocator, cwd, path, edits_json, false);
+}
+
+/// `multiEdit` plus the path-safety verdict a human already gave for this
+/// exact call. Same split, and for the same reason, as `editApproved`.
+pub fn multiEditApproved(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    edits_json: []const u8,
+    path_safety_approved: bool,
 ) ![]u8 {
     if (hasBinaryExtension(path)) {
         return std.fmt.allocPrint(
@@ -2544,11 +2735,35 @@ pub fn multiEdit(
         return deviceBlockedWriteError(allocator, path);
     }
 
+    // TOCTOU path-validation guard, matching `editApproved`'s. MultiEdit is
+    // a write-class operation on a literal path, so globs are rejected
+    // alongside UNC / tilde-variant / shell-expansion paths, and the check
+    // runs before normalizePath for the same reason it does in `write`.
+    //
+    // This and the path-safety floor below were simply MISSING here, which
+    // was invisible while every refusal in this function was one line of
+    // prose: the agent-layer `pathSafetyGate` covers MultiEdit, so the only
+    // exposure was a direct caller. Once the read-before-edit refusal
+    // started carrying the file's bytes, that gap became a
+    // content-disclosure path, so the floor belongs where `editApproved`
+    // keeps it -- above the refusal, bypass-immune.
+    if (try pathValidationRefusal(allocator, path, .write)) |msg| {
+        return msg;
+    }
+
     const abs = try normalizePath(allocator, cwd, path);
     defer allocator.free(abs);
 
-    if (isBlockedDevicePath(abs) or isStatBlockedDevice(abs)) {
+    if (isBlockedDevicePath(abs) or isStatBlockedSpecialFile(abs)) {
         return deviceBlockedWriteError(allocator, path);
+    }
+
+    // Bypass-immune path-safety floor -- see `editApproved`. Skipped only
+    // when the gate already asked the user about this exact path.
+    if (!path_safety_approved) {
+        if (try pathSafetyRefusal(allocator, path, checkPathSafetyResolved(path, abs))) |msg| {
+            return msg;
+        }
     }
 
     // Reject directory targets up-front.
@@ -2564,12 +2779,11 @@ pub fn multiEdit(
     if (try perforceReadOnlyRefusal(allocator, path, abs)) |msg| return msg;
     if (try encodingRefusal(allocator, path, abs)) |msg| return msg;
 
+    // Same recovery as single Edit: the refusal hands back the current
+    // contents and records the read, so the identical MultiEdit can be
+    // re-sent without a Read call in between. See `readBeforeEditRefusal`.
     if (!trackerWasRead(abs) and !readBeforeEditSkipEnvSet()) {
-        return std.fmt.allocPrint(
-            allocator,
-            "multi_edit failed: file '{s}' has not been read yet in this session. Call Read('{s}') first so the tool can verify your edits match the current file contents. If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
-            .{ path, path },
-        );
+        return readBeforeEditRefusal(allocator, cwd, path, abs, "multi_edit failed", "MultiEdit", path_safety_approved);
     }
 
     // Same documented rule as single Edit: a file that changed on disk can
@@ -4142,6 +4356,322 @@ test "edit rejects a file that has not been read yet in this session" {
     try testing.expectEqualStrings("hello\nworld\n", after);
 }
 
+test "bench-r18: the read-before-edit refusal carries the file and the same Edit then succeeds" {
+    // The expensive part of the guard was never the guard, it was the
+    // recovery. The refusal was prose only and left the tracker unsatisfied,
+    // so a model paid a Read tool call AND a whole extra round trip before
+    // re-sending an edit that was already byte-identical to the one that
+    // then succeeded (measured on the local GLM model: `add-cli-flag-and-test`
+    // spent calls 1-2 on rejected Edits and calls 5-6 on the identical
+    // old_string/new_string, both reporting "1 replacement(s)").
+    //
+    // So the refusal has to do two things: hand back the current contents,
+    // and record the read -- which is what makes the retry below legal
+    // without a Read in between.
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "unread.txt", .data = "hello\nworld\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const refused = try edit(testing.allocator, cwd, "unread.txt", "hello", "howdy", false);
+    defer testing.allocator.free(refused);
+
+    // Still a refusal, still opening with the failure marker the dispatcher
+    // keys off, still naming the precondition.
+    try testing.expect(std.mem.startsWith(u8, refused, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+
+    // ...and now carrying the file, rendered the way Read renders it.
+    try testing.expect(std.mem.indexOf(u8, refused, "hello") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "world") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "recorded as read") != null);
+
+    // Nothing was written by the refusal itself.
+    const mid = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(mid);
+    try testing.expectEqualStrings("hello\nworld\n", mid);
+
+    // The identical Edit, re-sent with no Read call in between, goes through.
+    const retried = try edit(testing.allocator, cwd, "unread.txt", "hello", "howdy", false);
+    defer testing.allocator.free(retried);
+    testing.expect(std.mem.indexOf(u8, retried, "edit ok") != null) catch |err| {
+        std.debug.print("retry after refusal said: {s}\n", .{retried});
+        return err;
+    };
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("howdy\nworld\n", after);
+}
+
+test "bench-r18: the MultiEdit refusal carries the file and the same MultiEdit then succeeds" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "unread.txt", .data = "alpha\nbeta\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const edits =
+        "[{\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"}," ++
+        "{\"old_string\":\"beta\",\"new_string\":\"BETA\"}]";
+
+    const refused = try multiEdit(testing.allocator, cwd, "unread.txt", edits);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "multi_edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "alpha") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "beta") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "MultiEdit") != null);
+
+    const retried = try multiEdit(testing.allocator, cwd, "unread.txt", edits);
+    defer testing.allocator.free(retried);
+    testing.expect(std.mem.indexOf(u8, retried, "multi_edit ok") != null) catch |err| {
+        std.debug.print("MultiEdit retry after refusal said: {s}\n", .{retried});
+        return err;
+    };
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("ALPHA\nBETA\n", after);
+}
+
+test "bench-r18: a refusal that could not deliver the file records no read" {
+    // The retry affordance is only honest when the content actually arrived.
+    // A whole file over the Read byte cap is refused by Read itself, so there
+    // is nothing to hand back -- and recording the read anyway would let the
+    // next Edit run against a file the model has never seen a byte of. The
+    // fallback is the old prose-only refusal, and the guard stays shut.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const big = try testing.allocator.alloc(u8, 4096);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = big });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    _ = setenv("ZCODE_FILE_READ_MAX_BYTES", "64", 1);
+    defer _ = unsetenv("ZCODE_FILE_READ_MAX_BYTES");
+
+    const refused = try edit(testing.allocator, cwd, "big.txt", "xxxx", "yyyy", false);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "could not be delivered") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "recorded as read") == null);
+
+    // Re-sending is still refused -- the guard was not satisfied by a
+    // delivery that never happened.
+    const again = try edit(testing.allocator, cwd, "big.txt", "xxxx", "yyyy", false);
+    defer testing.allocator.free(again);
+    try testing.expect(std.mem.indexOf(u8, again, "has not been read yet") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "big.txt", testing.allocator, .limited(8192));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(big, after);
+}
+
+/// Create a named pipe at `sub_path` inside `dir_abs`. Returns the absolute
+/// path (caller owns) or null when the host refused to make one.
+fn makeFifoForTesting(allocator: std.mem.Allocator, dir_abs: []const u8, sub_path: []const u8) !?[]u8 {
+    const abs = try std.fs.path.join(allocator, &.{ dir_abs, sub_path });
+    errdefer allocator.free(abs);
+    const abs_z = try allocator.dupeSentinel(u8, abs, 0);
+    defer allocator.free(abs_z);
+    if (mkfifo(abs_z.ptr, 0o600) != 0) {
+        allocator.free(abs);
+        return null;
+    }
+    return abs;
+}
+
+test "bench-r18 fixup: Edit on an unread FIFO refuses instead of blocking on open" {
+    // The read-before-edit refusal now takes a SNAPSHOT of the file, so the
+    // guard went from a zero-I/O prose answer to a blocking read -- and a
+    // named pipe with no writer blocks forever in `open(2)`. The device
+    // guards on both sides only knew about character and block devices, and
+    // a FIFO stats as `.named_pipe` with `st.size == 0`, so it fell through
+    // the kind check AND the over-cap early return. One typo
+    // (`Edit('build/pipe')`) hung the agent with no way back.
+    //
+    // This test would not fail before the fix -- it would never return.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const fifo = (try makeFifoForTesting(testing.allocator, cwd, "pipe")) orelse return;
+    defer testing.allocator.free(fifo);
+    defer std.Io.Dir.cwd().deleteFile(rt.io, fifo) catch {};
+
+    const out = try edit(testing.allocator, cwd, "pipe", "a", "b", false);
+    defer testing.allocator.free(out);
+
+    // A refusal, not a hang, and not a snapshot either.
+    try testing.expect(std.mem.startsWith(u8, out, "error:"));
+    try testing.expect(std.mem.indexOf(u8, out, "recorded as read") == null);
+    try testing.expect(!trackerWasRead(fifo));
+}
+
+test "bench-r18 fixup: MultiEdit on an unread FIFO refuses instead of blocking on open" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const fifo = (try makeFifoForTesting(testing.allocator, cwd, "pipe")) orelse return;
+    defer testing.allocator.free(fifo);
+    defer std.Io.Dir.cwd().deleteFile(rt.io, fifo) catch {};
+
+    const out = try multiEdit(
+        testing.allocator,
+        cwd,
+        "pipe",
+        "[{\"old_string\":\"a\",\"new_string\":\"b\"}]",
+    );
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.startsWith(u8, out, "error:"));
+    try testing.expect(std.mem.indexOf(u8, out, "recorded as read") == null);
+    try testing.expect(!trackerWasRead(fifo));
+}
+
+test "bench-r18 fixup: Read of a FIFO refuses instead of blocking on open" {
+    // Same hole on the read side: `readRangeInner`'s kind check is the only
+    // kernel-authoritative guard Read has, and it listed exactly two kinds.
+    // Read('some/fifo') hung the agent just as hard.
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const fifo = (try makeFifoForTesting(testing.allocator, cwd, "pipe")) orelse return;
+    defer testing.allocator.free(fifo);
+    defer std.Io.Dir.cwd().deleteFile(rt.io, fifo) catch {};
+
+    const out = try readRange(testing.allocator, cwd, "pipe", 4096, 0, 0);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "error:"));
+    try testing.expect(std.mem.indexOf(u8, out, "would block") != null);
+}
+
+test "bench-r18 fixup: the MultiEdit floor refuses a sensitive path without handing back its bytes" {
+    // `editApproved` keeps a bypass-immune path-safety floor ABOVE its
+    // read-before-edit refusal, precisely so a direct caller cannot reach the
+    // file. `multiEdit` had no such floor at all -- harmless while the
+    // refusal was one line of prose, a content-disclosure path the moment the
+    // refusal started carrying the file's bytes.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".ssh");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".ssh/config",
+        .data = "Host secret\n  IdentityFile ~/.ssh/id_ed25519\n",
+    });
+
+    const out = try multiEdit(
+        testing.allocator,
+        cwd,
+        ".ssh/config",
+        "[{\"old_string\":\"secret\",\"new_string\":\"public\"}]",
+    );
+    defer testing.allocator.free(out);
+
+    try testing.expect(std.mem.startsWith(u8, out, "error:"));
+    try testing.expect(std.mem.indexOf(u8, out, "blocked") != null);
+    // The file's bytes must not ride along, and the read must not be recorded.
+    try testing.expect(std.mem.indexOf(u8, out, "IdentityFile") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "recorded as read") == null);
+
+    const abs = try std.fs.path.join(testing.allocator, &.{ cwd, ".ssh/config" });
+    defer testing.allocator.free(abs);
+    try testing.expect(!trackerWasRead(abs));
+}
+
+test "bench-r18 fixup: an approved sensitive path still gets the refusal's snapshot" {
+    // The snapshot's path-safety floor must not second-guess a human who
+    // already said yes to this exact path: `path_safety_approved` is what the
+    // gate records when it prompted, and the recovery affordance is still
+    // worth having once it has.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, ".ssh");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".ssh/config", .data = "Host old\n" });
+
+    const out = try editApproved(testing.allocator, cwd, ".ssh/config", "old", "new", false, true);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, out, "recorded as read") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Host old") != null);
+}
+
+test "bench-r18 fixup: MultiEdit rejects a glob in its path like Edit does" {
+    // The same missing floor took `pathValidationRefusal` with it: MultiEdit
+    // accepted UNC paths, tilde variants and shell-expansion metacharacters
+    // that Edit refuses.
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const out = try multiEdit(
+        testing.allocator,
+        cwd,
+        "src/*.zig",
+        "[{\"old_string\":\"a\",\"new_string\":\"b\"}]",
+    );
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "error:"));
+}
+
 test "edit accepts a file that was read earlier in the session" {
     resetReadTrackerForTesting();
     defer resetReadTrackerForTesting();
@@ -4195,6 +4725,9 @@ test "edit chain works without re-reading after the first edit" {
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+/// Not in `std.posix` or `std.c` in 0.17; the FIFO regression tests below
+/// need a real named pipe on disk and nothing else creates one.
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "readTrackerSnapshot is empty before any reads" {
     resetReadTrackerForTesting();

@@ -246,6 +246,41 @@ const reserve_bash_bullet: []const u8 =
 const search_route_note: []const u8 =
     "  - Searching is the exception to the bullet above: with no dedicated search tool loaded, a `find` or `grep` run through the Bash tool IS the dedicated route, not a fallback.\n";
 
+/// bench-r18: tool SELECTION, not tool substitution.
+///
+/// Every bullet above answers "which dedicated tool replaces which shell
+/// command". None of them answers the other question -- which dedicated tool,
+/// when two of them would both get the job done. Measured on
+/// `many-tool-calls-no-bash`: the model Globbed twelve files and then opened
+/// all twelve with Read to collect one `EXPECT: <n>` line out of each, 25 tool
+/// calls where one content-mode search plus the twelve Writes is 14.
+///
+/// The per-tool description already says Grep's content mode extracts values
+/// rather than locating files (`tools/tool_descriptions.zig`'s GREP), so the
+/// gap was not the affordance but the choice between two tools the model can
+/// already see. That belongs in the prompt, where the comparison is.
+///
+/// Only emitted for the arms that HAVE Grep, for the reason the comment above
+/// `glob_bullet_present` gives: naming a tool whose schema is not in the same
+/// request buys a refusal or a wasted round. The no-Grep arms carry the same
+/// steer in shell terms inside `grep_bullet_absent` ("one `grep` that returns
+/// every match beats opening each file in turn") -- which is what made the
+/// omission here a plain asymmetry: the shell arm was told to prefer one
+/// search over N file opens and the Grep arm was not.
+///
+/// MEASURED, and it did NOT move this model: four live runs of
+/// `many-tool-calls-no-bash` on the local GLM, two with this bullet beside
+/// the other tool-choice bullets and two with it as a separate paragraph
+/// after them, all produced the same Glob + twelve Reads + twelve Writes,
+/// 25 calls. The reference also spent twelve Reads on that task in the
+/// round-16 run, so the 25-vs-14 gap is one round of evidence on its side
+/// and is not closed by prompt wording here. The bullet stays because the
+/// guidance is correct and the asymmetry above was real; closing that gap
+/// needs something other than a sentence, and wants re-measuring on a
+/// stronger model before more is spent on it.
+const grep_content_selection_note: []const u8 =
+    "  - To pull the same line or value out of many files use ONE Grep with `output_mode: \"content\"`, not one Read per file: a single call returns every matching line from every file that matched.\n";
+
 /// The task-checklist bullet, for a session that HAS the task-tracking tools.
 ///
 /// bench-r17: it names `TaskCreate`, so it may only go out in a request that
@@ -276,8 +311,10 @@ const SearchArm = enum { both, no_glob, no_grep, neither };
 
 fn searchBullets(comptime arm: SearchArm) []const u8 {
     return switch (arm) {
-        .both => glob_bullet_present ++ grep_bullet_present ++ reserve_bash_bullet,
-        .no_glob => glob_bullet_absent ++ grep_bullet_present ++ reserve_bash_bullet ++ search_route_note,
+        .both => glob_bullet_present ++ grep_bullet_present ++ grep_content_selection_note ++
+            reserve_bash_bullet,
+        .no_glob => glob_bullet_absent ++ grep_bullet_present ++ grep_content_selection_note ++
+            reserve_bash_bullet ++ search_route_note,
         .no_grep => glob_bullet_present ++ grep_bullet_absent ++ reserve_bash_bullet ++ search_route_note,
         .neither => glob_bullet_absent ++ grep_bullet_absent ++ reserve_bash_bullet ++ search_route_note,
     };
@@ -518,6 +555,40 @@ test "bench-r14: the search bullets follow the search tools the session has" {
     try testing.expect(std.mem.indexOf(u8, glob_only, "use Glob instead of find or ls") != null);
     try testing.expect(std.mem.indexOf(u8, glob_only, "no dedicated content-search tool") != null);
     try testing.expect(std.mem.indexOf(u8, glob_only, "no dedicated file-search tool") == null);
+}
+
+test "bench-r18: the Grep-over-N-Reads steer rides with the Grep arms" {
+    // Measured on `many-tool-calls-no-bash`: twelve Reads to collect one
+    // `EXPECT: <n>` line out of twelve files, 25 tool calls where one
+    // content-mode Grep plus the twelve Writes is 14. The dedicated-tool
+    // bullets only ever said which tool replaces which SHELL command, never
+    // which of two loaded tools to pick, so the steer had nowhere to come
+    // from.
+    //
+    // It is conditional for the same reason the search bullets are: it names
+    // Grep, so only a session that has Grep may read it. The matrix test
+    // above enforces that half; this one checks the steer is actually there
+    // when it can be, and that the no-Grep arms still carry the shell-side
+    // equivalent rather than nothing.
+    const needle = "not one Read per file";
+
+    for ([_]tool_schemas.SearchToolSet{ .both, .{ .glob = false, .grep = true } }) |search| {
+        const section = usingYourToolsSection(search, true);
+        try testing.expect(std.mem.indexOf(u8, section, needle) != null);
+    }
+
+    for ([_]tool_schemas.SearchToolSet{
+        .{ .glob = true, .grep = false },
+        .{ .glob = false, .grep = false },
+    }) |search| {
+        const section = usingYourToolsSection(search, false);
+        try testing.expect(std.mem.indexOf(u8, section, needle) == null);
+        try testing.expect(std.mem.indexOf(
+            u8,
+            section,
+            "beats opening each file in turn",
+        ) != null);
+    }
 }
 
 test "bench-r14: no prompt variant names a search tool the session lacks" {

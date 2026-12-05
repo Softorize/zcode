@@ -62,22 +62,15 @@ const parseBool = args.parseBool;
 /// without restart. For files larger than the effective cap, the
 /// tool schema encourages pagination via offset/limit -- the same
 /// escape hatch the reference recommends.
-const READ_TOOL_MAX_BYTES_DEFAULT: usize = 256 * 1024;
+///
+/// The value and its env resolution now live in `file.zig`, beside the Read
+/// implementation, because the read-before-edit refusal has to size the file
+/// snapshot it hands back by the same cap the Read tool would have applied.
+/// These two names stay as the dispatcher's spelling of it.
+const READ_TOOL_MAX_BYTES_DEFAULT: usize = file_tool.FILE_READ_MAX_BYTES_DEFAULT;
 
 fn resolveReadMaxBytes() usize {
-    const env_names = [_][]const u8{
-        "ZCODE_FILE_READ_MAX_BYTES",
-        "CLAUDE_CODE_FILE_READ_MAX_BYTES",
-    };
-    for (env_names) |name| {
-        const raw = @import("../core/env.zig").getenv(name) orelse continue;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0) continue;
-        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch continue;
-        if (parsed == 0) continue;
-        return parsed;
-    }
-    return READ_TOOL_MAX_BYTES_DEFAULT;
+    return file_tool.readMaxBytes();
 }
 
 /// Return an error-as-output blob that the model can read. Tool
@@ -842,7 +835,7 @@ fn handleFileMultiEdit(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
         return missingArg(allocator, "path");
     const edits_json = getArg(req.args, "edits") orelse
         return missingArg(allocator, "edits");
-    return file_tool.multiEdit(allocator, req.cwd, path, edits_json);
+    return file_tool.multiEditApproved(allocator, req.cwd, path, edits_json, req.path_safety_approved);
 }
 
 fn handleGitStatus(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolExecutionRequest) ![]u8 {
@@ -4414,4 +4407,53 @@ test "a Bash command that printed none of the file's text credits no read" {
     const on_disk = try tmp.dir.readFileAlloc(rt.io, "plain.txt", allocator, .limited(4096));
     defer allocator.free(on_disk);
     try testing.expectEqualStrings("plain ascii\n", on_disk);
+}
+
+test "bench-r18: a repeated Write to an unread file stays refused" {
+    // The asymmetry with Edit, pinned so it cannot be "fixed" by symmetry.
+    //
+    // Edit's read-before-edit refusal now hands the file's contents back and
+    // records the read, so the identical Edit can be re-sent without a Read
+    // call (see `file.zig`'s `readBeforeEditRefusal`). That is safe only
+    // because an Edit's anchor is matched against the bytes on disk right
+    // now. A Write's payload was composed WITHOUT seeing the file and
+    // replaces the whole of it, so letting a re-send through would clobber
+    // content nobody looked at -- the same reason Write refuses a stale mtime
+    // outright where Edit only annotates it.
+    //
+    // So Write's refusal stays prose, and a second identical Write with no
+    // read in between is refused again, with the file untouched.
+    if (@import("builtin").os.tag == .windows) return;
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "precious.txt", .data = "do not lose me\n" });
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    file_tool.resetReadTrackerForTesting();
+    defer file_tool.resetReadTrackerForTesting();
+
+    const req = ToolExecutionRequest{
+        .name = "Write",
+        .args = "\"file_path\":\"precious.txt\",\"content\":\"CLOBBERED\"",
+        .cwd = root,
+    };
+
+    const first = try dispatch(allocator, null, req);
+    defer allocator.free(first);
+    try testing.expect(std.mem.indexOf(u8, first, "has not been read yet") != null);
+
+    const second = try dispatch(allocator, null, req);
+    defer allocator.free(second);
+    testing.expect(std.mem.indexOf(u8, second, "has not been read yet") != null) catch |err| {
+        std.debug.print("second Write said: {s}\n", .{second});
+        return err;
+    };
+
+    const on_disk = try tmp.dir.readFileAlloc(rt.io, "precious.txt", allocator, .limited(4096));
+    defer allocator.free(on_disk);
+    try testing.expectEqualStrings("do not lose me\n", on_disk);
 }
