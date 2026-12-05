@@ -2684,22 +2684,48 @@ fn toolBounds(
 /// containment boundary only lets a call be judged by the permission rules,
 /// which still refuse it if one says so (`decide` ranks deny above allow).
 ///
-/// One class of path is excluded outright, and the grant's own section says
-/// so: "Some calls still aren't pre-approved, such as writes to protected
-/// paths and reads from network paths." The "Network paths" section is
-/// explicit about which rule it is taking back -- "a rule doesn't pre-approve
-/// the read, including a rule for the whole tool, such as `Read`" -- because
-/// "looking up such a path can contact the host it names", which is the one
-/// thing a pre-approval must not do silently. Protected paths are already
-/// refused above this point by `pathSafetyGate` and the critical-path floor.
+/// Two classes of path are excluded outright, and the grant's own section
+/// names both: "Some calls still aren't pre-approved, such as writes to
+/// protected paths and reads from network paths."
+///
+/// NETWORK paths, because the "Network paths" section is explicit about which
+/// rule it is taking back -- "a rule doesn't pre-approve the read, including a
+/// rule for the whole tool, such as `Read`" -- and because "looking up such a
+/// path can contact the host it names", which is the one thing a pre-approval
+/// must not do silently.
+///
+/// PROTECTED paths, because on the read side nothing else stops them. The
+/// write side can lean on `pathSafetyGate` and the tool-layer
+/// `pathSafetyRefusal` floor, which both sit above this boundary and cover
+/// every tool `sandbox.isolationProtectedTool` names -- so a widened write
+/// has already been asked about by the time containment is consulted. The
+/// read side has no such floor anywhere: `approval.isPathSafetyTool` is the
+/// edit tools plus Delete/Move/Copy, and `tools/file.zig` calls
+/// `pathSafetyRefusal` only from `write`/`edit`/`multiEdit`. Workspace
+/// containment was therefore the ONLY gate standing between an
+/// auto-approved read and `~/.ssh/id_rsa`, `~/.aws/credentials` or
+/// `~/.config/zcode/settings.json`, and handing the grant to the read tools
+/// without replacing it would have turned `allow: ["Read"]` into unprompted
+/// read access to credential material anywhere on the filesystem, in every
+/// permission mode, with one default-off settings key as the sole
+/// off-switch. So the grant stops at a protected path and containment
+/// refuses the call, exactly as it did before the read side was widened:
+/// ordinary files outside the workspace are pre-approved, credential
+/// material is not. `approval.callNamesProtectedPath` is the same
+/// `path_safety` verdict the write-side floor reads, over the same argument
+/// keys.
 fn bareAllowRuleWidensTool(ctx: ToolExecContext, tool_name: []const u8, args: []const u8) bool {
+    const edit_side = sandbox_mod.isolationProtectedTool(tool_name);
+    if (!edit_side and !sandbox_mod.pathReadingFileTool(tool_name)) return false;
     if (sandbox_mod.callNamesNetworkPath(args)) return false;
-    const blocked_by_key = if (sandbox_mod.isolationProtectedTool(tool_name))
+    // Read side only: see the protected-path paragraph above. A widened EDIT
+    // of the same path was already prompted for by `pathSafetyGate`, so
+    // re-deciding it here would turn an answered prompt into a refusal.
+    if (!edit_side and approval_mod.callNamesProtectedPath(args)) return false;
+    const blocked_by_key = if (edit_side)
         ctx.block_writes_outside_working_dirs
-    else if (sandbox_mod.pathReadingFileTool(tool_name))
-        ctx.block_reads_outside_working_dirs
     else
-        return false;
+        ctx.block_reads_outside_working_dirs;
     if (blocked_by_key) return false;
     const rules = ctx.permission_rules orelse return false;
     return rules.widensToolOutsideWorkspace(ctx.cwd, tool_name);
@@ -16128,4 +16154,87 @@ test "bench-r21: a bare Read allow rule widens the containment boundary, and blo
     try testing.expect(bareAllowRuleWidensTool(ctx, "Write", outside));
     ctx.block_writes_outside_working_dirs = true;
     try testing.expect(!bareAllowRuleWidensTool(ctx, "Write", outside));
+}
+
+test "bench-r21 fixup: the bare read grant stops at a protected path" {
+    // Workspace containment was the ONLY gate between an auto-approved read
+    // and credential material: the bypass-immune path-safety floor is
+    // write-only, both at the agent gate (`approval.isPathSafetyTool` is the
+    // edit tools plus Delete/Move/Copy) and in the tool layer
+    // (`tools/file.zig` runs `pathSafetyRefusal` from `write`/`edit`/
+    // `multiEdit` only). Handing the outside-the-working-directories grant to
+    // the read tools without replacing that gate turned `allow: ["Read"]`
+    // into unprompted read access to `~/.ssh/id_rsa` anywhere on the
+    // filesystem, in every permission mode. So the grant stops at a protected
+    // path, and containment refuses the call exactly as it did before.
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+
+    const ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+
+    try rules.addSettingsFileRuleString(.allow, .global, "Read", "settings.json", "user settings");
+    try rules.addSettingsFileRuleString(.allow, .global, "Grep", "settings.json", "user settings");
+    try rules.addSettingsFileRuleString(.allow, .global, "Glob", "settings.json", "user settings");
+
+    // An ordinary file outside the working directories IS pre-approved --
+    // that is the documented grant, and it stays.
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Read", "file_path=/elsewhere/notes.txt"));
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Grep", "path=/elsewhere/docs"));
+
+    // Credential material is not, on any read-side tool: the credential
+    // directories, a key or `.netrc` by name wherever it sits, a shell
+    // startup file, and zcode's own config (which is the policy that is
+    // supposed to be constraining the session).
+    for ([_][]const u8{
+        "file_path=/home/u/.ssh/id_rsa",
+        "file_path=~/.aws/credentials",
+        "file_path=/home/u/.gnupg/secring.gpg",
+        "file_path=/home/u/.kube/config",
+        "file_path=/elsewhere/copied/id_ed25519",
+        "file_path=/home/u/.netrc",
+        "file_path=/home/u/.bashrc",
+        "path=/home/u/.ssh",
+        "path=/home/u/.config/zcode",
+    }) |protected| {
+        try testing.expect(!bareAllowRuleWidensTool(ctx, "Read", protected));
+        try testing.expect(!bareAllowRuleWidensTool(ctx, "Grep", protected));
+        try testing.expect(!bareAllowRuleWidensTool(ctx, "Glob", protected));
+    }
+
+    // The hidden end of a two-ended call counts too: the floor reads every
+    // `sandbox.path_arg_keys` spelling, not just the first one.
+    try testing.expect(!bareAllowRuleWidensTool(
+        ctx,
+        "Read",
+        "path=/elsewhere/notes.txt;exit_path=/home/u/.ssh/id_rsa",
+    ));
+
+    // The EDIT side is deliberately unchanged. `pathSafetyGate` prompts for
+    // the same path ABOVE this boundary, so re-deciding it here would turn an
+    // answered prompt into a refusal.
+    try rules.addSettingsFileRuleString(.allow, .global, "Write", "settings.json", "user settings");
+    const authorized_keys = "file_path=/home/u/.ssh/authorized_keys";
+    try testing.expect(approval_mod.pathSafetyVerdict("Write", authorized_keys) != null);
+    try testing.expect(bareAllowRuleWidensTool(ctx, "Write", authorized_keys));
+    // And the read side has no such prompt to lean on -- which is the whole
+    // reason the exclusion above has to exist.
+    try testing.expect(approval_mod.pathSafetyVerdict("Read", "file_path=/home/u/.ssh/id_rsa") == null);
 }

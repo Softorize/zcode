@@ -288,6 +288,14 @@ UNC path such as `\\server\share\file`, or a `/net` automount path such as
 including a bare `Read`, because looking one up can contact the host it
 names.
 
+Neither is a path on the always-refused list below. The grant widens the
+working-directory boundary for ordinary files, so a bare `Read` pre-approves
+`/elsewhere/notes.txt` but not `~/.ssh/id_rsa`, `~/.aws/credentials` or
+`~/.config/zcode/settings.json`: those stay outside the boundary and the read
+is refused. The list is the same one the write side uses, and it is only the
+*grant* it limits — a read inside the working directories is unaffected, so a
+project's own `.git/config` reads as it always did.
+
 `permissions.blockWritesOutsideWorkingDirectories: true` takes the write-side
 grant back in every permission mode, and
 `permissions.blockReadsOutsideWorkingDirectories: true` the read-side one.
@@ -488,6 +496,12 @@ already cover the home-directory copies. This list is a floor, not a
 substitute for workspace containment: it names the paths that are dangerous
 *everywhere*, while containment is what keeps a tool call inside the working
 directories in the first place.
+
+The floor refuses an auto-**edit**. On the read side it does one narrower job:
+it marks the paths a bare `Read`/`Grep`/`Glob`/`NotebookRead` allow rule does
+not carry outside the working directories (above), so that grant cannot
+pre-approve credential material. A read of such a path *inside* the working
+directories is an ordinary read and goes through the usual rules and mode.
 
 ## Policy file
 

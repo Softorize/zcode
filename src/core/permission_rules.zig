@@ -949,6 +949,7 @@ pub const Store = struct {
         };
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var anchor_buf: [std.fs.max_path_bytes]u8 = undefined;
         const abs = resolveLexical(&abs_buf, cwd, path);
         const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
         const effective = canonical orelse abs;
@@ -964,7 +965,7 @@ pub const Store = struct {
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
                     !std.mem.eql(u8, rule.args_contains, "*") and
-                    !rulePatternCoversPath(rule.args_contains, want, cwd, ruleAnchorDir(rule, cwd), effective, abs, path)) continue;
+                    !rulePatternCoversPath(rule.args_contains, want, cwd, ruleAnchorDir(rule, cwd, &anchor_buf), effective, abs, path)) continue;
                 if (rule.args_contains.len > 0) {
                     if (effective orelse abs) |resolved| {
                         if (self.negationCarvesOut(cwd, tool, index, resolved)) continue;
@@ -1091,6 +1092,7 @@ pub const Store = struct {
         matched: *const Rule,
         path: []const u8,
     ) bool {
+        var anchor_buf: [std.fs.max_path_bytes]u8 = undefined;
         var dir = std.fs.path.dirname(path);
         while (dir) |ancestor| : (dir = std.fs.path.dirname(ancestor)) {
             if (ancestor.len == 0) break;
@@ -1102,7 +1104,7 @@ pub const Store = struct {
                 if (!std.mem.eql(u8, rule.source_label, matched.source_label)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
                 if (!ruleToolCovers(rule, tool, .{})) continue;
-                if (pathPatternMatches(rule.args_contains, cwd, ruleAnchorDir(rule, cwd), ancestor)) return true;
+                if (pathPatternMatches(rule.args_contains, cwd, ruleAnchorDir(rule, cwd, &anchor_buf), ancestor)) return true;
             }
             if (ancestor.len == 1 and isPathSep(ancestor[0])) break;
         }
@@ -2009,8 +2011,9 @@ fn ruleMatches(
     if (rule.negated) return false;
     if (!scopeMatches(rule.scope, cwd)) return false;
     if (!ruleToolCovers(rule, tool, call)) return false;
+    var anchor_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (rule.args_contains.len > 0 and
-        !contentMatches(rule.action, tool, rule.args_contains, cwd, ruleAnchorDir(rule, cwd), args, form)) return false;
+        !contentMatches(rule.action, tool, rule.args_contains, cwd, ruleAnchorDir(rule, cwd, &anchor_buf), args, form)) return false;
     return true;
 }
 
@@ -2025,11 +2028,27 @@ fn ruleMatches(
 /// directory to name, and falls back to the working directory: the
 /// documented default for every source that is not a settings FILE, and the
 /// one anchor that cannot reach outside the session's own tree.
-fn ruleAnchorDir(rule: *const Rule, cwd: []const u8) []const u8 {
+///
+/// That directory must come back ABSOLUTE, which is why this takes a buffer.
+/// `sourcePath(.flag)` hands back the operator's `--settings` value verbatim
+/// (`settings_sources.sourcePath`), so `--settings cfg/policy.json` gives a
+/// relative `cfg`, and `--settings policy.json` no directory at all. A
+/// relative anchor names no directory for `pathPatternMatches` to resolve
+/// against, and its documented fallback there is to read the pattern as the
+/// filesystem path it looks like -- so the `<directory of file>/path` row was
+/// not applied at all: `deny: ["Read(/vault/**)"]` in that file left
+/// `<cwd>/cfg/vault/` open and "protected" an unrelated `/vault/` instead.
+/// A relative source path resolves against `cwd`, the directory the operator
+/// typed the flag in, which is the only directory it could have meant.
+fn ruleAnchorDir(rule: *const Rule, cwd: []const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
     return switch (rule.pattern_anchor) {
         .working_directory => cwd,
         .filesystem_root => "/",
-        .settings_directory => std.fs.path.dirname(rule.source_path) orelse cwd,
+        .settings_directory => blk: {
+            const dir = std.fs.path.dirname(rule.source_path) orelse break :blk cwd;
+            if (isPathAbsolute(dir)) break :blk dir;
+            break :blk resolveLexical(buf, cwd, dir) orelse cwd;
+        },
     };
 }
 
@@ -7487,6 +7506,61 @@ test "bench-r21: a ~/ rule keeps the filesystem anchor its expansion gave it" {
     defer alloc.free(key);
     try testing.expect(store.readDeniesPath("/ws", key));
     try testing.expect(!store.readDeniesPath("/ws", "/ws/.ssh/id_rsa"));
+}
+
+test "bench-r21 fixup: a RELATIVE --settings path still anchors at that file's directory" {
+    // `sourcePath(.flag)` hands back the operator's `--settings` value
+    // verbatim, so `--settings cfg/policy.json` gave `ruleAnchorDir` a
+    // relative `cfg`. `pathPatternMatches` falls back to reading the pattern
+    // as a filesystem path when its anchor is not absolute, so the documented
+    // "`<directory of file>/path`" row was not applied at all: the deny rule
+    // failed open over the very directory the policy file sits in, and
+    // "protected" an unrelated filesystem-root path instead.
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var store = Store.init(alloc);
+    defer store.deinit();
+    try store.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(/vault/**)",
+        "cfg/policy.json",
+        "--settings file",
+        .settings_directory,
+    );
+
+    const anchored = try std.fs.path.join(alloc, &.{ cwd, "cfg", "vault", "key.txt" });
+    defer alloc.free(anchored);
+    try testing.expect(store.readDeniesPath(cwd, anchored));
+
+    // Not the filesystem root the relative anchor used to fall back to, and
+    // not the working directory's own `vault` either -- an anchored
+    // `/dir/**` "matches only at [its] anchored location".
+    try testing.expect(!store.readDeniesPath(cwd, "/vault/key.txt"));
+    const wd_vault = try std.fs.path.join(alloc, &.{ cwd, "vault", "key.txt" });
+    defer alloc.free(wd_vault);
+    try testing.expect(!store.readDeniesPath(cwd, wd_vault));
+
+    // `--settings policy.json` names no directory at all: `<directory of
+    // file>` is then the directory the operator typed the flag in.
+    var bare = Store.init(alloc);
+    defer bare.deinit();
+    try bare.addSettingsFileRuleStringAnchored(
+        .deny,
+        .global,
+        "Read(/vault/**)",
+        "policy.json",
+        "--settings file",
+        .settings_directory,
+    );
+    try testing.expect(bare.readDeniesPath(cwd, wd_vault));
+    try testing.expect(!bare.readDeniesPath(cwd, "/vault/key.txt"));
+    try testing.expect(!bare.readDeniesPath(cwd, anchored));
 }
 
 test "bench-r21: loadFromSettingsJson gives each source the anchor the docs give it" {
