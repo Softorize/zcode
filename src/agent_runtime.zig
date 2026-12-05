@@ -20,6 +20,7 @@ const wire_turn = @import("core/wire_turn.zig");
 const args_json_mod = @import("core/args_json.zig");
 const types = @import("core/types.zig");
 const skills_types = @import("core/skill_types.zig");
+const skill_hooks_mod = @import("core/skill_hooks.zig");
 const shell_refs_mod = @import("core/command_shell_refs.zig");
 const provider_caps = @import("core/provider_caps.zig");
 const turn_control = @import("core/turn_control.zig");
@@ -7697,45 +7698,19 @@ pub const AgentRuntime = struct {
     /// untouched rather than failing the skill run. Mirrors the reference's
     /// `registerSkillHooks` (loadSkillsDir.ts:343) wiring the parsed
     /// frontmatter hooks through the session-hook registry.
+    ///
+    /// The implementation now lives in `core/skill_hooks.zig`, so the
+    /// user-typed `/name` path (`core/slash_expansion.zig`, which the REPL and
+    /// headless `-p` share) registers the same hooks this tool path does. As a
+    /// private method here it could not: only the half of "when you or Claude
+    /// invoke the skill" that CLAUDE drives registered anything at all.
     fn registerSkillHooks(self: *AgentRuntime, spec: *const skills_types.SkillSpec) usize {
-        const session_hooks = @import("core/session_hooks.zig");
-        const hook_config = @import("core/hook_config.zig");
-
-        const mark = session_hooks.instance.markCount();
-        const settings = (skills_types.hooksSettingsJson(self.allocator, spec) catch return mark) orelse return mark;
-        defer self.allocator.free(settings);
-
-        var parsed = hook_config.parse(self.allocator, settings) catch return mark;
-        defer parsed.deinit();
-        if (parsed.defs.len == 0) return mark;
-
-        // Skills register their frontmatter hooks verbatim (only agents remap
-        // Stop -> SubagentStop). The registry deep-copies each def's strings, so
-        // `parsed` can be freed immediately after.
-        const defs = self.trustedFrontmatterDefs(parsed.defs, spec.scope == .workspace, spec.source_path, "skill", spec.name) orelse return mark;
-        defer if (defs.ptr != parsed.defs.ptr) self.allocator.free(defs);
-        if (defs.len == 0) return mark;
-        session_hooks.registerFrontmatter(self.allocator, .skill, defs) catch return mark;
-        return mark;
+        return skill_hooks_mod.registerSkillHooks(self.allocator, self.cwd, spec);
     }
 
-    /// Drop the EXECUTING frontmatter hooks (`command` / `script`) of a
-    /// workspace-scope definition that has not passed the content-fingerprint
-    /// trust gate, and return the rest.
-    ///
-    /// A project `settings.json` hook must pass `security.isHookTrusted`
-    /// (hooks.zig), and so must a legacy workspace `.sh` hook -- but a
-    /// workspace `SKILL.md` or agent definition reached the same executor with
-    /// no check at all, so a vendored skill file was a shell command that ran
-    /// the first time the skill was invoked. Fingerprint trust is keyed on file
-    /// content, so editing the file revokes it until `zcode trust hook-allow`.
-    ///
-    /// Non-executing types (`prompt`, `agent`, `http`, `mcp_tool`) keep
-    /// registering: they have their own gates (model call, egress allowlist,
-    /// configured MCP server) and blocking them would break skills that only
-    /// ever ask a question. Returns the input slice unchanged in the common
-    /// (trusted, or non-workspace) case; otherwise an owned filtered slice the
-    /// caller frees; null on allocation failure.
+    /// Delegates to `core/skill_hooks.trustedFrontmatterDefs`, which is shared
+    /// with the user-typed `/name` registration path. See that function for the
+    /// workspace fingerprint-trust rule it enforces.
     fn trustedFrontmatterDefs(
         self: *AgentRuntime,
         defs: []const hook_config_mod.HookDef,
@@ -7744,26 +7719,7 @@ pub const AgentRuntime = struct {
         kind: []const u8,
         name: []const u8,
     ) ?[]const hook_config_mod.HookDef {
-        if (!workspace_scope) return defs;
-        const security_mod = @import("core/security.zig");
-        if (security_mod.isHookTrusted(self.allocator, self.cwd, source_path, "workspace") catch false) return defs;
-
-        var kept = std.array_list.Managed(hook_config_mod.HookDef).init(self.allocator);
-        errdefer kept.deinit();
-        var dropped: usize = 0;
-        for (defs) |def| {
-            switch (def.hook_type) {
-                .command, .script => dropped += 1,
-                else => kept.append(def) catch return null,
-            }
-        }
-        if (dropped > 0) {
-            std_io.stderrWriter().print(
-                "zcode: security: ignoring {d} command hook(s) from the untrusted workspace {s} '{s}' ({s}); run `zcode trust hook-allow {s}` to trust this version.\n",
-                .{ dropped, kind, name, source_path, source_path },
-            ) catch {};
-        }
-        return kept.toOwnedSlice() catch null;
+        return skill_hooks_mod.trustedFrontmatterDefs(self.allocator, self.cwd, defs, workspace_scope, source_path, kind, name);
     }
 
     /// skills-10: apply an inline skill's model:/effort: frontmatter to the

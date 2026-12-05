@@ -1969,9 +1969,7 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
             }
 
             for (cfg.defs) |def| {
-                // `path` lets a disk-source `once:true` hook self-remove from its
-                // settings.json after running. Session hooks (below) pass null.
-                if (try processDef(allocator, ctx, def, path, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
+                if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
                     return withElicitation(early, &elicit);
                 }
             }
@@ -2022,8 +2020,16 @@ fn runConfiguredFromSources(allocator: std.mem.Allocator, ctx: HookContext, gate
     // registration path ever appear, it needs an origin tag here rather than a
     // blanket exemption.
     if (!policy_scope_only) {
-        for (session_hooks.instance.all()) |def| {
-            if (try processDef(allocator, ctx, def, null, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
+        // Iterated over a SNAPSHOT of the matching defs, not over the
+        // registry's live slice: a `once: true` skill-frontmatter hook retires
+        // itself from this very registry as it runs (see `retireOnceHook`),
+        // which compacts the list under any iteration still reading it. The
+        // snapshot's `HookDef` strings keep borrowing the registry arena, which
+        // `retire` deliberately does not free.
+        const session_defs: []hook_config.HookDef = session_hooks.instance.list(allocator, ctx.event) catch &.{};
+        defer allocator.free(session_defs);
+        for (session_defs) |def| {
+            if (try processDef(allocator, ctx, def, resolved.zcode_home, &dedup, &ran, &last_output, &failed, &elicit, null)) |early| {
                 return withElicitation(early, &elicit);
             }
         }
@@ -2222,7 +2228,7 @@ fn runPluginFileHooks(
         for (cfg.defs) |def| {
             var expanded = expandPluginVars(allocator, def, origin) catch continue;
             defer expanded.deinit(allocator);
-            if (try processDef(allocator, ctx, expanded.def, null, zcode_home, dedup, ran, last_output, failed, elicit, origin)) |early| {
+            if (try processDef(allocator, ctx, expanded.def, zcode_home, dedup, ran, last_output, failed, elicit, origin)) |early| {
                 return early;
             }
         }
@@ -2262,6 +2268,77 @@ fn mcpToolInvoker(
     return .{ .output = output, .is_error = false };
 }
 
+/// What a prompt verifier's `ok: false` COSTS -- the three shapes the hooks
+/// reference's per-event table resolves to.
+pub const PromptBlockDelivery = enum {
+    /// The turn ends and the reason appears to the user as a warning line.
+    /// `continueOnBlock`'s default, on every event.
+    end_turn,
+    /// THIS TOOL CALL is denied and the reason comes back as its tool error, so
+    /// the model can adjust and keep working. PreToolUse with
+    /// `continueOnBlock: true`: "equivalent to a command hook's
+    /// `permissionDecision: \"deny\"`".
+    deny_tool_call,
+    /// The reason is fed back to Claude as context and the turn continues.
+    /// `continueOnBlock: true` on the events with no pending call to deny.
+    feed_back_and_continue,
+};
+
+/// Resolve the documented per-event meaning of `ok: false`. Pure, so the table
+/// is testable without a model call.
+///
+/// The distinction this exists to keep straight: `continueOnBlock` is about
+/// whether the TURN survives, never about whether the ACTION happens. On
+/// PreToolUse those two used to be conflated -- "continue" was implemented as
+/// "do not block", so the denied tool ran and the model was told it had
+/// succeeded. A prompt judge configured exactly as documented could not refuse
+/// a single call.
+///
+/// Encoded here: the default (`end_turn`), and PreToolUse's deny. The rest of
+/// the table is still handled by its own consumers and is NOT folded in --
+/// `PostToolUseFailure` / `TaskCreated` / `TaskCompleted` return the reason as a
+/// tool result "regardless of `continueOnBlock`" (see `tools/task.zig`), and
+/// `PostToolBatch` / `UserPromptSubmit` / `UserPromptExpansion` are documented
+/// to end the turn regardless. Folding those in means changing what those
+/// events do today, which is a separate change from this one.
+pub fn promptBlockDelivery(event: HookEvent, continue_on_block: bool) PromptBlockDelivery {
+    if (!continue_on_block) return .end_turn;
+    if (event == .pre_tool_use) return .deny_tool_call;
+    return .feed_back_and_continue;
+}
+
+/// Apply `once` after a hook has run SUCCESSFULLY: "If true, Claude Code
+/// removes the hook after its first successful run. A run that fails, blocks
+/// with exit code 2, or times out leaves the hook in place ... Only honored for
+/// hooks declared in skill frontmatter; ignored in settings files and agent
+/// frontmatter."
+///
+/// Both halves of that sentence live here, which is the point of the function:
+///
+///   * The SCOPE is `def.source` (`hook_config.SourceKind`), not a proxy. The
+///     proxy this replaces -- "the def came with a settings.json path" -- was
+///     the rule's exact inverse, so `once` fired in the one place the docs
+///     exempt and was inert in the one place they honour it. Worse than inert:
+///     it REWROTE the operator's settings.json, deleting a standing
+///     `PreToolUse` guard from disk after its first call. A settings-file or
+///     agent-frontmatter `once` is now a no-op, and nothing in the tree rewrites
+///     a settings file to apply it.
+///
+///   * The TRIGGER is a successful run. Every call site passes a def that has
+///     just run without blocking, timing out or failing, so a guard whose
+///     script is broken keeps guarding.
+///
+/// Retirement is from the SESSION registry, which is where skill frontmatter
+/// hooks live for the rest of the session -- so the skill's own hook stops
+/// firing without touching any file on disk.
+fn retireOnceHook(def: hook_config.HookDef) void {
+    if (!def.once) return;
+    if (def.source != .skill_frontmatter) return;
+    if (session_hooks.instance.retire(def)) {
+        log_hooks.debug("retired once:true skill hook (matcher={s})", .{def.matcher});
+    }
+}
+
 /// Process a single hook def for the current event. Returns a non-null
 /// `HookRunResult` when this def produced a short-circuiting outcome the caller
 /// must return immediately (a block, a contract signal, or a prompt/http
@@ -2270,17 +2347,19 @@ fn mcpToolInvoker(
 /// `last_output` are threaded by pointer so the running aggregate state matches
 /// the original inline loop exactly.
 ///
-/// `path` is the source settings.json path for disk-source hooks (used by
-/// `once`-removal) or null for session-registered hooks (no file to rewrite).
-///
 /// `plugin_origin` is non-null only for a def that came from a plugin's
 /// `hooks/hooks.json`; it carries the two plugin path variables down to the
 /// subprocess env. Null for every settings/session def.
+///
+/// There is deliberately no settings-file path parameter. One used to be
+/// threaded here for `once`-removal, and "the def has a path" was read as "this
+/// def's `once` is live" -- the exact inverse of the documented scope, which
+/// bites only in a settings file. `once` now reads `def.source`; see
+/// `retireOnceHook`.
 fn processDef(
     allocator: std.mem.Allocator,
     ctx: HookContext,
     def: hook_config.HookDef,
-    path: ?[]const u8,
     zcode_home: []const u8,
     dedup: *std.StringHashMap(void),
     ran: *bool,
@@ -2339,19 +2418,11 @@ fn processDef(
     const payload = buildEventPayload(allocator, ctx) catch return null;
     defer allocator.free(payload);
 
-    // Task 13 (hooks-07): a `once:true` hook is removed from its source
-    // settings.json after it runs. We are committed to running it now
-    // (matcher + `if` + dedup all passed and a payload was built), so
-    // self-remove the entry before dispatch. Removing at this point
-    // (rather than threading it through every early return below) is
-    // equivalent: each `run()` re-reads the file fresh, so the next
-    // event will not see the removed entry. The rewrite is conservative
-    // (exact-match only) and atomic (temp + rename); a parse/write
-    // failure leaves the file untouched and is otherwise a no-op.
-    // Session hooks have no backing file (path == null), so `once` is a no-op.
-    if (def.once) {
-        if (path) |p| removeOnceHook(allocator, p, engine_event, def) catch {};
-    }
+    // hooks-07 / bench-r18: `once` is NOT applied here, and in particular it is
+    // never applied to a settings file. See `retireOnceHook`, which is called
+    // on the success paths below, and `hook_config.SourceKind` for the
+    // documented scope. `path` is still threaded down for the trust/diagnostic
+    // callers; it is no longer a stand-in for "this def may be rewritten".
 
     // Task 6 (hooks-02): dispatch by hook type. command/script run locally;
     // prompt/agent query an LLM with the payload as `$ARGUMENTS`; http POSTs
@@ -2369,7 +2440,9 @@ fn processDef(
 
             // A model/parse failure is a FAILURE, not a verdict: `onFailure`
             // decides whether it proceeds or becomes the exit-2 outcome.
+            var run_failed = false;
             if (outcome.error_message) |msg| {
+                run_failed = true;
                 if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
@@ -2384,19 +2457,49 @@ fn processDef(
                 allocator.free(last_output.*);
                 last_output.* = try allocator.dupe(u8, reason);
                 // hooks-permissions-08: `continueOnBlock` (prompt hooks only)
-                // downgrades a block into a continuable signal -- the turn
-                // proceeds with the reason surfaced as additional context
-                // instead of stopping.
+                // says what an `ok: false` COSTS. See `promptBlockDelivery` for
+                // the documented table and for why "continue" is not the same
+                // answer as "allow".
                 const continue_on_block = def.hook_type == .prompt and def.continue_on_block;
-                return .{
-                    .ran = true,
-                    .blocked = !continue_on_block,
-                    .output = last_output.*,
-                    .continue_run = if (continue_on_block) true else null,
-                    .stop_reason = try dupeOpt(allocator, reason),
-                    .additional_context = if (continue_on_block) try dupeOpt(allocator, reason) else null,
-                };
+                switch (promptBlockDelivery(engine_event, continue_on_block)) {
+                    // "the tool call is denied ... Set `continueOnBlock: true`
+                    // to instead return the reason to Claude as the tool error
+                    // so it can adjust and continue, equivalent to a command
+                    // hook's `permissionDecision: \"deny\"`." So the shape
+                    // returned is that deny: `agent_tools.preToolHookAction`
+                    // already turns `permission == .deny` into a blocked trace
+                    // whose text reaches the model as this call's tool error.
+                    // `blocked` stays false because that flag is the
+                    // end-the-turn signal, which is what this field opts out of.
+                    .deny_tool_call => return .{
+                        .ran = true,
+                        .blocked = false,
+                        .output = last_output.*,
+                        .continue_run = true,
+                        .permission = .deny,
+                        .permission_reason = try dupeOpt(allocator, reason),
+                    },
+                    // No pending call to deny: the reason itself is the
+                    // delivery, as context on the continuing turn.
+                    .feed_back_and_continue => return .{
+                        .ran = true,
+                        .blocked = false,
+                        .output = last_output.*,
+                        .continue_run = true,
+                        .stop_reason = try dupeOpt(allocator, reason),
+                        .additional_context = try dupeOpt(allocator, reason),
+                    },
+                    // The default: the turn ends and the reason is shown to the
+                    // user as a warning line.
+                    .end_turn => return .{
+                        .ran = true,
+                        .blocked = true,
+                        .output = last_output.*,
+                        .stop_reason = try dupeOpt(allocator, reason),
+                    },
+                }
             }
+            if (!run_failed) retireOnceHook(def);
             return null;
         },
         .mcp_tool => {
@@ -2422,7 +2525,9 @@ fn processDef(
             var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
+            var run_failed = false;
             if (outcome.error_message) |msg| {
+                run_failed = true;
                 if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
@@ -2438,6 +2543,7 @@ fn processDef(
                     .stop_reason = try dupeOpt(allocator, reason),
                 };
             }
+            if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
                 allocator.free(last_output.*);
                 last_output.* = try allocator.dupe(u8, "");
@@ -2470,7 +2576,9 @@ fn processDef(
 
             // A transport error, an SSRF/allowlist refusal or a non-2xx status
             // is a failure; `onFailure` decides what it costs.
+            var run_failed = false;
             if (outcome.error_message) |msg| {
+                run_failed = true;
                 if (try failureResult(allocator, ctx, def, last_output, failed, msg)) |blocked_result| {
                     return blocked_result;
                 }
@@ -2490,6 +2598,7 @@ fn processDef(
                     .stop_reason = try dupeOpt(allocator, reason),
                 };
             }
+            if (!run_failed) retireOnceHook(def);
             if (outcome.additional_context) |ac| {
                 allocator.free(last_output.*);
                 last_output.* = try allocator.dupe(u8, "");
@@ -2815,6 +2924,17 @@ fn processDef(
         }
     }
 
+    // `once`, applied now that the outcome is known: the hook started, exited
+    // 0, did not time out and did not block, which is the "first successful
+    // run" the field is defined on. A def whose exit code is neither 0 nor the
+    // event's blocking 2 took the `user_error` branch above and reached here
+    // only because `onFailure: "proceed"` let the event carry on -- it still
+    // FAILED, so `disp == .ok` is the test and not merely "we got this far".
+    //
+    // A `once:true` async / `asyncRewake` hook is never retired: this function
+    // returns at the spawn, with the run's outcome still in the future.
+    if (disp == .ok and !blocked) retireOnceHook(def);
+
     // The flattened replacement tool result(s), if the hook asked for one.
     // Flattened HERE rather than at the apply site so an unreadable
     // replacement is already null by the time anything can act on it: "If
@@ -3054,120 +3174,6 @@ fn dedupSeen(allocator: std.mem.Allocator, seen: *std.StringHashMap(void), def: 
     return false;
 }
 
-/// Task 13 (hooks-07): remove a `once:true` hook entry from its source
-/// settings.json after it runs. Conservative by design: it only removes an inner
-/// hook entry that exactly matches `def` (same type + body + matcher + `if`)
-/// within the def's own event array, and never rewrites on a parse failure. The
-/// rewrite is atomic (temp file + rename) so a crash mid-write cannot truncate
-/// the user's settings. A removal that empties a group's `hooks` array leaves the
-/// now-empty group in place (harmless: it matches nothing); a removal failure is
-/// swallowed by the caller so a read-only settings file degrades to "the hook
-/// just runs again next time" rather than crashing the turn.
-fn removeOnceHook(allocator: std.mem.Allocator, path: []const u8, event: HookEvent, def: hook_config.HookDef) !void {
-    const data = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(256 * 1024)) catch return;
-    defer allocator.free(data);
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-
-    // Mutate through a pointer to the parsed object (CLAUDE.md: take the object
-    // by pointer so a realloc inside the map does not desync our view).
-    const root_obj = &parsed.value.object;
-    const hooks_val = root_obj.getPtr("hooks") orelse return;
-    if (hooks_val.* != .object) return;
-    const event_arr = hooks_val.object.getPtr(hook_event.canonicalName(event)) orelse return;
-    if (event_arr.* != .array) return;
-
-    var removed = false;
-    for (event_arr.array.items) |*group| {
-        if (group.* != .object) continue;
-        const group_matcher = jsonStr(group.object.get("matcher"), "*");
-        const inner = group.object.getPtr("hooks") orelse continue;
-        if (inner.* != .array) continue;
-        var i: usize = 0;
-        while (i < inner.array.items.len) {
-            if (onceEntryMatches(inner.array.items[i], def, group_matcher)) {
-                _ = inner.array.orderedRemove(i);
-                removed = true;
-                // Only drop the first exact match per `run()` (each event fires
-                // the def once); keep scanning other groups is unnecessary.
-                break;
-            }
-            i += 1;
-        }
-        if (removed) break;
-    }
-    if (!removed) return;
-
-    const out = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(parsed.value, .{ .whitespace = .indent_2 })});
-    defer allocator.free(out);
-    try writeSettingsAtomic(allocator, path, out);
-}
-
-/// True when a raw settings inner-hook entry corresponds to `def`: same type,
-/// same body (command/url/prompt), same `if`, and the same group matcher. This
-/// is intentionally strict so `once` removal never deletes a sibling hook.
-fn onceEntryMatches(entry: std.json.Value, def: hook_config.HookDef, group_matcher: []const u8) bool {
-    if (entry != .object) return false;
-    const type_str = jsonStr(entry.object.get("type"), "command");
-    const want_type = switch (def.hook_type) {
-        .command => "command",
-        .prompt => "prompt",
-        .http => "http",
-        .agent => "agent",
-        .mcp_tool => "mcp_tool",
-        .script => "script",
-    };
-    if (!std.mem.eql(u8, type_str, want_type)) return false;
-    if (def.hook_type == .mcp_tool) {
-        // mcp_tool has no single "body" string; match on server+tool identity.
-        if (!std.mem.eql(u8, jsonStr(entry.object.get("server"), ""), def.mcp_server)) return false;
-        if (!std.mem.eql(u8, jsonStr(entry.object.get("tool"), ""), def.mcp_tool)) return false;
-    } else {
-        const body_key = switch (def.hook_type) {
-            .command => "command",
-            .http => "url",
-            .prompt, .agent => "prompt",
-            .script => if (entry.object.get("file") != null) "file" else "script",
-            .mcp_tool => unreachable,
-        };
-        const body_str = jsonStr(entry.object.get(body_key), "");
-        if (!std.mem.eql(u8, body_str, def.body)) return false;
-    }
-    if (!std.mem.eql(u8, jsonStr(entry.object.get("if"), ""), def.if_cond)) return false;
-    if (!std.mem.eql(u8, group_matcher, def.matcher)) return false;
-    return true;
-}
-
-/// Read a string-valued JSON key with a default. Local mirror of
-/// hook_config's `str` (which is private to that module).
-fn jsonStr(v: ?std.json.Value, default: []const u8) []const u8 {
-    const val = v orelse return default;
-    return switch (val) {
-        .string => |s| s,
-        else => default,
-    };
-}
-
-/// Atomic settings rewrite: write `bytes` to a sibling temp file (0600) and
-/// rename it over `path`. A rename is atomic on the same filesystem, so a
-/// concurrent reader sees either the old or the new file, never a partial one
-/// (Task 13 risk: never overwrite settings.json in place).
-fn writeSettingsAtomic(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
-    const nonce = clock.nowNanos();
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{x}", .{ path, nonce });
-    defer allocator.free(tmp_path);
-    errdefer std.Io.Dir.cwd().deleteFile(rt.io, tmp_path) catch {};
-    {
-        const file = try std.Io.Dir.cwd().createFile(rt.io, tmp_path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
-        defer file.close(rt.io);
-        try file.writeStreamingAll(rt.io, bytes);
-        file.sync(rt.io) catch {};
-    }
-    try std.Io.Dir.renameAbsolute(tmp_path, path, rt.io);
-}
-
 /// What a synchronous command hook produced. `stderr` is captured, not
 /// discarded, because the docs make it load-bearing: at exit 2 "the action
 /// stops. Stderr is the reason", and the per-event table spells out that
@@ -3381,12 +3387,37 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         try file.writeStreamingAll(rt.io, payload);
     }
 
-    // Single-quote the redirect path: the hex basename needs no quoting, but
+    // STDERR goes to a file, not to /dev/null and not to a second pipe.
+    //
+    // It has to be captured at all because it is the DOCUMENTED delivery for a
+    // backgrounded failure: "`asyncRewake` ... wakes Claude on exit code 2. The
+    // hook's stderr, or stdout if stderr is empty, is shown to Claude as a
+    // system reminder so it can react to a long-running background failure."
+    // Discarded here, that sentence could not hold: the registry only ever saw
+    // stdout, so the canonical `echo reason >&2; exit 2` hook woke the model
+    // with an empty reason and the model was told only that *something*
+    // background had asked it to continue.
+    //
+    // A file rather than `.stderr = .pipe` because two pipes need two readers.
+    // The drain in `async_hook_registry` reads stdout to EOF; a child writing
+    // more than one pipe buffer to the OTHER pipe would block in `write` while
+    // nobody reads it, and the drain would wait for a stdout EOF that cannot
+    // arrive -- a deadlock arriving only for chatty hooks. A file never blocks
+    // the writer, keeps the single-reader drain exactly as it is, and the
+    // registry reads it once the child has exited.
+    const err_path = try std.fmt.allocPrint(allocator, "{s}/.hook-stderr-{x}", .{ home, nonce });
+    var stderr_path: ?[]u8 = err_path;
+    errdefer if (stderr_path) |p| {
+        std.Io.Dir.cwd().deleteFile(rt.io, p) catch {};
+        allocator.free(p);
+    };
+
+    // Single-quote the redirect paths: the hex basenames need no quoting, but
     // the interpolated home prefix can contain spaces (e.g. /Users/First
     // Last), which would otherwise split the redirect target. Same caveat as
     // the sync path: a single quote in the home path would fail the hook
     // rather than misbehave.
-    const full = try std.fmt.allocPrint(allocator, "{s} < '{s}'", .{ def.body, stdin_path.? });
+    const full = try std.fmt.allocPrint(allocator, "{s} < '{s}' 2> '{s}'", .{ def.body, stdin_path.?, err_path });
     defer allocator.free(full);
 
     var child = try std.process.spawn(rt.io, .{
@@ -3397,6 +3428,8 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         // deadlock against.
         .stdin = .ignore,
         .stdout = .pipe,
+        // The shell's own `2>` above redirects the hook; this covers `sh`
+        // itself (e.g. a syntax error in the command string).
         .stderr = .ignore,
     });
 
@@ -3406,6 +3439,8 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     // owns `stdin_path` from here on, including on its own error paths.
     const owned_path = stdin_path.?;
     stdin_path = null;
+    const owned_err_path = stderr_path.?;
+    stderr_path = null;
     _ = async_hook_registry.instance.register(
         allocator,
         child,
@@ -3414,6 +3449,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         def.body,
         timeout_ms * std.time.ns_per_ms,
         owned_path,
+        owned_err_path,
     ) catch |err| {
         if (child.stdout) |f| {
             f.close(rt.io);
@@ -5319,7 +5355,41 @@ test "hooks-19: two identical command hooks run only once" {
     try testing.expectEqual(@as(usize, 1), lines);
 }
 
-test "hooks-07: a once:true hook is removed from settings.json after it runs" {
+// ── hooks-permissions-08: what a prompt verifier's `ok: false` costs ──────
+
+test "promptBlockDelivery: continueOnBlock on PreToolUse denies the call, it does not allow it" {
+    // The regression this pins: `continueOnBlock: true` used to mean "do not
+    // block", so the denied tool RAN and the model saw `is_error: false`. The
+    // documented meaning is that the call is still denied and only the delivery
+    // changes -- "equivalent to a command hook's permissionDecision: deny".
+    try testing.expectEqual(
+        PromptBlockDelivery.deny_tool_call,
+        promptBlockDelivery(.pre_tool_use, true),
+    );
+    // Without the flag, PreToolUse ends the turn with a warning line instead.
+    try testing.expectEqual(
+        PromptBlockDelivery.end_turn,
+        promptBlockDelivery(.pre_tool_use, false),
+    );
+}
+
+test "promptBlockDelivery: continueOnBlock elsewhere feeds the reason back and continues" {
+    try testing.expectEqual(
+        PromptBlockDelivery.feed_back_and_continue,
+        promptBlockDelivery(.post_tool_use, true),
+    );
+    try testing.expectEqual(
+        PromptBlockDelivery.end_turn,
+        promptBlockDelivery(.post_tool_use, false),
+    );
+    // And the default ends the turn on every event, which is what makes the
+    // flag opt-IN rather than something a config can fall into.
+    for ([_]HookEvent{ .stop, .user_prompt_submit, .session_start }) |ev| {
+        try testing.expectEqual(PromptBlockDelivery.end_turn, promptBlockDelivery(ev, false));
+    }
+}
+
+test "hooks-07: a once:true SETTINGS hook keeps running and its file is never rewritten" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5331,31 +5401,163 @@ test "hooks-07: a once:true hook is removed from settings.json after it runs" {
     const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
     defer alloc.free(cwd);
 
-    // A user-scope settings.json with two command hooks: one `once:true` (which
-    // must self-remove after running) and one normal hook (which must survive).
-    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+    // `once` is "Only honored for hooks declared in skill frontmatter; ignored
+    // in settings files and agent frontmatter". This file is a settings file,
+    // so the flag must change NOTHING: the hook fires on every matching event
+    // and the file on disk is untouched.
+    //
+    // It used to be honoured here and only here, which meant zcode DELETED the
+    // operator's standing `PreToolUse` guard from their settings.json after its
+    // first call -- a policy silently downgraded to a one-shot, and a
+    // destructive edit to a file the user wrote.
+    const original =
         \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo ONCE_HOOK","once":true},{"type":"command","command":"echo KEEP_HOOK"}]}]}}
-    );
+    ;
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", original);
+
+    const ctx: HookContext = .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" };
+    var first = try runEvent(alloc, ctx);
+    defer first.deinit(alloc);
+    try testing.expect(first.ran);
+
+    // The settings file is byte-for-byte what the operator wrote.
+    const settings_path = try std.fs.path.join(alloc, &.{ root, ".zcode", "settings.json" });
+    defer alloc.free(settings_path);
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(16 * 1024));
+    defer alloc.free(after);
+    try testing.expectEqualStrings(original, after);
+
+    // And a SECOND event still runs the `once:true` hook: it was never retired.
+    var second = try runEvent(alloc, ctx);
+    defer second.deinit(alloc);
+    try testing.expect(second.ran);
+    try testing.expect(std.mem.indexOf(u8, second.output, "ONCE_HOOK") != null or
+        std.mem.indexOf(u8, second.output, "KEEP_HOOK") != null);
+}
+
+test "hooks-07: a once:true SKILL-frontmatter hook retires after one successful run" {
+    const alloc = testing.allocator;
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Skill frontmatter is the ONE declaration site where `once` does anything.
+    // `registerFrontmatter(.skill, ...)` is what tags it, so this goes through
+    // that door rather than poking `source` by hand.
+    try session_hooks.registerFrontmatter(alloc, .skill, &[_]hook_config.HookDef{
+        .{ .event = .pre_tool_use, .matcher = "*", .hook_type = .command, .body = "echo SKILL_ONCE", .once = true },
+        .{ .event = .pre_tool_use, .matcher = "*", .hook_type = .command, .body = "echo SKILL_KEEP" },
+    });
+    try testing.expectEqual(@as(usize, 2), session_hooks.instance.all().len);
+
+    const ctx: HookContext = .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" };
+    var first = try runEvent(alloc, ctx);
+    defer first.deinit(alloc);
+    try testing.expect(first.ran);
+
+    // The `once` def is gone; the sibling that did not ask to be retired stays,
+    // and stays in its declared position.
+    const remaining = session_hooks.instance.all();
+    try testing.expectEqual(@as(usize, 1), remaining.len);
+    try testing.expectEqualStrings("echo SKILL_KEEP", remaining[0].body);
+
+    // A second event retires nothing further (idempotent, and the survivor is
+    // not collateral).
+    var second = try runEvent(alloc, ctx);
+    defer second.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), session_hooks.instance.all().len);
+}
+
+test "hooks-07: a once:true AGENT-frontmatter hook is not retired" {
+    const alloc = testing.allocator;
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Agent frontmatter is named alongside settings files as a place `once` is
+    // IGNORED, even though it registers into the same session registry a skill
+    // does -- which is exactly why the registry stores a declaration site
+    // rather than letting the dispatcher guess from where the def came from.
+    try session_hooks.registerFrontmatter(alloc, .agent, &[_]hook_config.HookDef{
+        .{ .event = .pre_tool_use, .matcher = "*", .hook_type = .command, .body = "echo AGENT_ONCE", .once = true },
+    });
+
+    const ctx: HookContext = .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" };
+    var first = try runEvent(alloc, ctx);
+    defer first.deinit(alloc);
+    try testing.expect(first.ran);
+    try testing.expectEqual(@as(usize, 1), session_hooks.instance.all().len);
+}
+
+test "hooks-07: a once:true skill hook whose run FAILS stays registered" {
+    const alloc = testing.allocator;
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // "A run that fails, blocks with exit code 2, or times out leaves the hook
+    // in place, so it runs again on the next matching event." Exit 7 is a
+    // failure (neither 0 nor the event's blocking 2), and the default
+    // `onFailure: "continue"` lets the event proceed -- which must not be
+    // mistaken for the hook having succeeded.
+    try session_hooks.registerFrontmatter(alloc, .skill, &[_]hook_config.HookDef{
+        .{ .event = .pre_tool_use, .matcher = "*", .hook_type = .command, .body = "exit 7", .once = true },
+    });
 
     var result = try runEvent(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
     defer result.deinit(alloc);
-    try testing.expect(result.ran);
+    try testing.expect(result.failed);
+    try testing.expectEqual(@as(usize, 1), session_hooks.instance.all().len);
+}
 
-    // Re-read the rewritten settings.json: the once entry is gone, the other
-    // remains, and the file is still valid JSON.
-    const settings_path = try std.fs.path.join(alloc, &.{ root, ".zcode", "settings.json" });
-    defer alloc.free(settings_path);
-    const rewritten = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(16 * 1024));
-    defer alloc.free(rewritten);
+test "hooks-07: a once:true skill hook that BLOCKS with exit 2 stays registered" {
+    const alloc = testing.allocator;
+    session_hooks.instance.clearSession();
+    defer session_hooks.instance.clearSession();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
 
-    try testing.expect(std.mem.indexOf(u8, rewritten, "echo ONCE_HOOK") == null);
-    try testing.expect(std.mem.indexOf(u8, rewritten, "echo KEEP_HOOK") != null);
+    try session_hooks.registerFrontmatter(alloc, .skill, &[_]hook_config.HookDef{
+        .{ .event = .pre_tool_use, .matcher = "*", .hook_type = .command, .body = "echo nope >&2; exit 2", .once = true },
+    });
 
-    // The surviving file still parses into exactly one PreToolUse command def.
-    var p = try hook_config.parse(alloc, rewritten);
-    defer p.deinit();
-    try testing.expectEqual(@as(usize, 1), p.defs.len);
-    try testing.expectEqualStrings("echo KEEP_HOOK", p.defs[0].body);
+    var result = try runEvent(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.blocked);
+    // A guard that refused the call is still a guard; retiring it here would
+    // let the very next call through.
+    try testing.expectEqual(@as(usize, 1), session_hooks.instance.all().len);
 }
 
 // ── Task 15 (hooks-13): session-scoped hooks dispatch alongside settings ──
