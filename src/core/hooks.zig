@@ -8480,6 +8480,97 @@ test "bench-r19: an if field of Bash(git *) still matches the command text" {
     }
 }
 
+test "bench-r19-r2: a content-shaped if on a file tool still fires when the call names a path" {
+    // The other companion guard, and the one the first version got wrong: a
+    // FILE tool's `if` content is a path pattern only when it NAMES A
+    // DIRECTORY. `"Edit(*API_KEY*)"` is written against the replacement
+    // text, not against the path, and it happens to sit on a tool whose call
+    // always carries `file_path`.
+    //
+    // Reading the content as a path pattern purely because the call named a
+    // path judged `*API_KEY*` against the basename `app.ts` alone and
+    // returned a definitive `false`, with no fallback to the args blob -- so
+    // this blocking `PreToolUse` guard silently stopped firing, which for a
+    // guard is fail-OPEN. The deny-rule path this mirrors keeps that
+    // fallback (`pathContentMatches` ends in `return argsMatch(...)`).
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj/src");
+    try writeFileMakingDirs(tmp.dir, "proj/src/app.ts", "x\n");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"Edit|Grep","hooks":[
+        \\  {"type":"command","command":"echo SECRET_GUARD_RAN","if":"Edit(*API_KEY*)"},
+        \\  {"type":"command","command":"echo TODO_GUARD_RAN","if":"Grep(TODO*)"}
+        \\]}]}}
+    );
+
+    // The secret is in `new_string`, and `file_path` is a real path under the
+    // working directory -- exactly the shape that stopped matching.
+    const secret_edit = try std.fmt.allocPrint(
+        alloc,
+        "{{\"file_path\":\"{s}/src/app.ts\",\"new_string\":\"const API_KEY = 'sk-1';\"}}",
+        .{cwd},
+    );
+    defer alloc.free(secret_edit);
+    {
+        var hit = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = secret_edit });
+        defer hit.deinit(alloc);
+        try testing.expect(hit.ran);
+        try testing.expect(std.mem.indexOf(u8, hit.output, "SECRET_GUARD_RAN") != null);
+    }
+
+    // A clean edit of the same file does not match, so the guard is still a
+    // filter and not a match-all.
+    const clean_edit = try std.fmt.allocPrint(
+        alloc,
+        "{{\"file_path\":\"{s}/src/app.ts\",\"new_string\":\"const x = 1;\"}}",
+        .{cwd},
+    );
+    defer alloc.free(clean_edit);
+    {
+        var miss = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = clean_edit });
+        defer miss.deinit(alloc);
+        try testing.expect(!miss.ran);
+    }
+
+    // Same shape on `Grep`, whose `path` is a search ROOT rather than the
+    // thing the content describes.
+    {
+        var hit = try run(alloc, .{
+            .event = .pre_tool_use,
+            .cwd = cwd,
+            .tool_name = "Grep",
+            .tool_args = "{\"pattern\":\"TODO\",\"path\":\"src\"}",
+        });
+        defer hit.deinit(alloc);
+        try testing.expect(hit.ran);
+        try testing.expect(std.mem.indexOf(u8, hit.output, "TODO_GUARD_RAN") != null);
+    }
+    {
+        var miss = try run(alloc, .{
+            .event = .pre_tool_use,
+            .cwd = cwd,
+            .tool_name = "Grep",
+            .tool_args = "{\"pattern\":\"FIXME\",\"path\":\"src\"}",
+        });
+        defer miss.deinit(alloc);
+        try testing.expect(!miss.ran);
+    }
+}
+
 test "bench-r19: a plugin's copy of a settings-file handler runs separately" {
     // Documented (hooks, "Hook handler fields"): "If you define the same
     // handler in more than one settings file, it runs once. A plugin's or

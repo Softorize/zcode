@@ -155,22 +155,32 @@ fn matchesFieldSegment(seg: []const u8, value: []const u8) bool {
 /// the `if` cannot be evaluated, so callers should skip a hook with a
 /// non-empty `if` rather than call this.
 ///
-/// How the content is matched depends on the TOOL, exactly as it does in the
-/// permission engine, because the `if` field's documented grammar IS
-/// permission-rule syntax:
+/// How the content is matched depends on the CONTENT, not only on the tool,
+/// exactly as it does in the permission engine, because the `if` field's
+/// documented grammar IS permission-rule syntax:
 ///
-///   * A file tool's content is a PATH PATTERN, anchored against `cwd`
-///     through `pr.filePathIfPatternCovers`: "a `dir/**` pattern such as
-///     `"Edit(src/**)"` matches only the `src` directory in the working
-///     directory and the files under it. To match a directory named `src` at
-///     any depth, write `"Edit(**/src/**)"`."
+///   * A file tool's content that names a DIRECTORY is a path pattern,
+///     anchored against `cwd` through `pr.filePathIfPatternCovers`: "a
+///     `dir/**` pattern such as `"Edit(src/**)"` matches only the `src`
+///     directory in the working directory and the files under it. To match a
+///     directory named `src` at any depth, write `"Edit(**/src/**)"`." That
+///     answer is authoritative in both directions, so `Edit(src/**)` does
+///     NOT fall through to the blob and find `src/**` inside
+///     `"file_path":"<cwd>/vendor/src/app.txt"` as a substring.
 ///   * Anything else -- `Bash(git *)`, a `WebFetch` domain, an MCP tool's
-///     arguments -- is globbed UNANCHORED against the serialized args blob,
-///     which is the only reading that can find `git *` inside
-///     `{"command":"git status"}`.
+///     arguments, and a separator-free content on a file tool such as
+///     `Edit(*API_KEY*)` or `Grep(TODO*)` -- is globbed UNANCHORED against
+///     the serialized args blob, which is the only reading that can find
+///     `git *` inside `{"command":"git status"}` or an API key inside a
+///     replacement string. `pr.filePathIfPatternCovers` returns `null` for
+///     those rather than a definitive `false` (a definitive `false` would
+///     silently stop a blocking `PreToolUse` guard from firing), so the
+///     fallback below is reached whether or not the call carries a path
+///     argument.
 ///
-/// `cwd` is the working directory the call is resolved against; an empty one
-/// leaves a relative pattern unanchored, same as elsewhere in the engine.
+/// `cwd` is the working directory a relative pattern is anchored at. An empty
+/// one cannot anchor one, so a relative pattern is then only compared against
+/// the path as the call wrote it -- same as elsewhere in the engine.
 pub fn matchesIf(if_cond: []const u8, tool_name: []const u8, tool_input: []const u8, cwd: []const u8) bool {
     const c = std.mem.trim(u8, if_cond, " \t");
     if (c.len == 0) return true;
@@ -355,4 +365,33 @@ test "matchesIf: a non-path content on a file tool still falls back to the args 
     // Two different path arguments: no single path, so no anchoring claim.
     const ambiguous = "{\"path\":\"/etc/hosts\",\"file_path\":\"/repo/src/app.txt\"}";
     try testing.expect(matchesIf("Read(src/**)", "Read", ambiguous, "/repo"));
+}
+
+test "matchesIf: a separator-free content on a file tool keeps the args blob even with a path argument" {
+    // The presence of a path argument is NOT what makes a content a path
+    // pattern. A content with no path separator in it cannot be anchored at
+    // the working directory -- `*API_KEY*` and `TODO*` name no directory --
+    // so it keeps the unanchored blob glob, exactly as a permission rule's
+    // non-path content does (`pathContentMatches` ends in `argsMatch`).
+    //
+    // Reading it as a path pattern instead judged it against the basename
+    // alone and returned a definitive `false`, which for a blocking
+    // `PreToolUse` guard is fail-OPEN: the hook silently stopped firing.
+
+    // A content-shaped guard on an `Edit` that carries `file_path`.
+    const edit_args = "{\"file_path\":\"/repo/src/app.ts\",\"new_string\":\"API_KEY=sk-1\"}";
+    try testing.expect(matchesIf("Edit(*API_KEY*)", "Edit", edit_args, "/repo"));
+
+    // A `Grep` whose call names a search root as well as a pattern.
+    const grep_args = "{\"pattern\":\"TODO\",\"path\":\"src\"}";
+    try testing.expect(matchesIf("Grep(TODO*)", "Grep", grep_args, "/repo"));
+
+    // The basename reading still gets its hit, through the same fallback.
+    try testing.expect(matchesIf("Edit(*.ts)", "Edit", edit_args, "/repo"));
+    try testing.expect(!matchesIf("Edit(*.rs)", "Edit", "{\"file_path\":\"/repo/src/app.ts\"}", "/repo"));
+
+    // And a content with a separator in it is still anchored: the fallback is
+    // for non-path contents only, so `src/**` must not reach a nested `src`.
+    const nested = "{\"file_path\":\"/repo/vendor/src/app.txt\"}";
+    try testing.expect(!matchesIf("Edit(src/**)", "Edit", nested, "/repo"));
 }
