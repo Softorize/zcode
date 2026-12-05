@@ -372,6 +372,27 @@ fn appendRunStateVerdict(
 
     const w = out.writer();
     if (std.mem.eql(u8, rec.status, "running")) {
+        // bench-r19 fix-up: `rec.status` alone is not evidence that a command
+        // is running, and "The command has NOT finished ... do not report its
+        // result yet" is the strongest sentence this file says. The wrapper
+        // records the exit code on its normal path only, so any death that
+        // skips it -- a SIGKILL of the wrapper, an `exec`ed command, a command
+        // that kills its own shell -- leaves `running` on the record with no
+        // exit file to correct it. `refreshTaskRuntimeState` now resolves that
+        // case before we get here; this is the floor under it, for a caller
+        // that renders a record it did not refresh, and it asks the same
+        // question the agent loop asks (`detached_commands.pidAlive`) so the
+        // two cannot contradict each other about one command.
+        if (rec.run_pid > 0 and !taskPidAlive(rec.run_pid)) {
+            try w.print(
+                "\n\nrun_state=exited\nexit_code=unknown\n" ++
+                    "The command's process (pid {d}) is GONE and no exit code was recorded for it, " ++
+                    "so it died without reaching the end of its script rather than finishing. " ++
+                    "Nothing more will be written: judge the outcome from the output above and say that it did not complete.",
+                .{rec.run_pid},
+            );
+            return;
+        }
         try w.writeAll(
             "\n\nrun_state=running\n" ++
                 "The command has NOT finished. Everything above is what it has written so far and more may follow, " ++
@@ -396,10 +417,14 @@ fn appendRunStateVerdict(
         return;
     }
 
+    // `run_state` is one of `running|exited|stopped`, so it must not fall back
+    // to printing the record's own status word -- "run_state=failed" is a
+    // fourth value the model was never told about, and it also loses the
+    // distinction the field exists to carry.
     try w.print(
         "\n\nrun_state={s}\nexit_code=unknown\n" ++
             "The command is no longer running, but no exit code was recorded for it, so judge the outcome from the output above.",
-        .{rec.status},
+        .{if (stopped) "stopped" else "exited"},
     );
 }
 
@@ -410,11 +435,7 @@ fn readRecordedExitCode(allocator: std.mem.Allocator, cwd: []const u8, rec: *con
     if (rec.exit_path.len == 0) return null;
     const abs = helpers.resolvePathAlloc(allocator, cwd, rec.exit_path) catch return null;
     defer allocator.free(abs);
-    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, abs, allocator, .limited(256)) catch return null;
-    defer allocator.free(raw);
-    const text = std.mem.trim(u8, raw, " \t\r\n");
-    if (text.len == 0) return null;
-    return std.fmt.parseInt(i32, text, 10) catch null;
+    return readExitCodeAt(allocator, abs);
 }
 
 pub fn taskList(allocator: std.mem.Allocator, cwd: []const u8, status_filter: ?[]const u8) ![]u8 {
@@ -1766,28 +1787,38 @@ fn isSuppressedShellExit(exit_code: i32) bool {
 
 fn refreshTaskRuntimeState(allocator: std.mem.Allocator, cwd: []const u8, task_path: []const u8, rec: *TaskRecord) !bool {
     if (!std.mem.eql(u8, rec.status, "running")) return false;
-    if (rec.exit_path.len == 0) {
-        if (rec.run_pid > 0 and !isProcessRunning(allocator, cwd, rec.run_pid)) {
-            rec.finished_ts = clock.nowSeconds();
-            rec.updated_ts = rec.finished_ts;
-            rec.run_pid = 0;
-            rec.progress = 100;
-            try helpers.replaceOwned(allocator, &rec.status, "failed");
-            try appendTaskNotification(allocator, cwd, rec.id, "failed", rec.status, "task process exited without exit file");
-            try writeTaskRecord(allocator, task_path, rec);
-            return true;
+
+    const exit_abs: ?[]u8 = if (rec.exit_path.len == 0)
+        null
+    else
+        try helpers.resolvePathAlloc(allocator, cwd, rec.exit_path);
+    defer if (exit_abs) |p| allocator.free(p);
+
+    const exit_code: i32 = blk: {
+        if (exit_abs) |p| {
+            if (readExitCodeAt(allocator, p)) |code| break :blk code;
         }
-        return false;
-    }
-
-    const exit_abs = try helpers.resolvePathAlloc(allocator, cwd, rec.exit_path);
-    defer allocator.free(exit_abs);
-    const exit_raw = std.Io.Dir.cwd().readFileAlloc(rt.io, exit_abs, allocator, .limited(256)) catch return false;
-    defer allocator.free(exit_raw);
-
-    const code_text = std.mem.trim(u8, exit_raw, " \t\r\n");
-    if (code_text.len == 0) return false;
-    const exit_code = std.fmt.parseInt(i32, code_text, 10) catch return false;
+        // bench-r19 fix-up: no exit code on disk is NOT evidence that the
+        // command is still running, and this rescue used to be reachable only
+        // when `exit_path` was EMPTY -- which it never is for a shell-backed
+        // task, because `taskRun` always sets it. The wrapper writes the code
+        // on its normal path only, with no trap
+        // (`<command>; code=$?; printf ... > exit_file`), so any death that
+        // skips that line -- a SIGKILL of the wrapper, an `exec`ed command, a
+        // command that kills its own shell -- left the record pinned at
+        // `running` for the rest of the session, while the agent loop asked
+        // `pidAlive` about the same command and told the model it had exited.
+        if (rec.run_pid <= 0) return false;
+        if (taskPidAlive(rec.run_pid)) return false;
+        // The process is gone. Read the file once more before settling for
+        // "no exit code": the wrapper may have written it in the window
+        // between the read above and the liveness check.
+        if (exit_abs) |p| {
+            if (readExitCodeAt(allocator, p)) |code| break :blk code;
+        }
+        try markTaskVanished(allocator, cwd, task_path, rec);
+        return true;
+    };
 
     rec.finished_ts = clock.nowSeconds();
     rec.updated_ts = rec.finished_ts;
@@ -1819,6 +1850,47 @@ fn refreshTaskRuntimeState(allocator: std.mem.Allocator, cwd: []const u8, task_p
     }
     try writeTaskRecord(allocator, task_path, rec);
     return true;
+}
+
+/// The exit code the wrapper recorded at `exit_abs`, or null when the file is
+/// missing, still empty, or does not hold a number.
+fn readExitCodeAt(allocator: std.mem.Allocator, exit_abs: []const u8) ?i32 {
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, exit_abs, allocator, .limited(256)) catch return null;
+    defer allocator.free(raw);
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return null;
+    return std.fmt.parseInt(i32, text, 10) catch null;
+}
+
+/// Is the task's own process still there?
+///
+/// `detached_commands.pidAlive` and not `isProcessRunning`, for two reasons.
+/// It is the function the AGENT LOOP asks about the very same command, so a
+/// poll and the loop can no longer give the model opposite answers about one
+/// pid -- which is exactly what the `run_state=running` defect did. And it is
+/// a bare `kill(pid, 0)` rather than a `/bin/sh -lc "kill -0 N"` subprocess,
+/// so asking on every poll of every running task costs nothing; it also reads
+/// EPERM as alive, which a shelled-out `kill -0` reports as dead.
+fn taskPidAlive(pid: i64) bool {
+    if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
+    return @import("../core/detached_commands.zig").pidAlive(@intCast(pid));
+}
+
+/// Resolve a `running` record whose process is gone and that recorded no exit
+/// code. The caller has already established both facts.
+fn markTaskVanished(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    task_path: []const u8,
+    rec: *TaskRecord,
+) !void {
+    rec.finished_ts = clock.nowSeconds();
+    rec.updated_ts = rec.finished_ts;
+    rec.run_pid = 0;
+    rec.progress = 100;
+    try helpers.replaceOwned(allocator, &rec.status, "failed");
+    try appendTaskNotification(allocator, cwd, rec.id, "failed", rec.status, "task process exited without exit file");
+    try writeTaskRecord(allocator, task_path, rec);
 }
 
 fn extractFieldValue(text: []const u8, field: []const u8) ?[]const u8 {
@@ -3070,6 +3142,133 @@ test "Task 14: a 137 (SIGKILL) shell exit is marked stopped with no failure noti
     const log = std.Io.Dir.cwd().readFileAlloc(rt.io, note_abs, allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
     defer allocator.free(log);
     try testing.expect(std.mem.indexOf(u8, log, "event=failed") == null);
+}
+
+test "bench-r19 fix-up: a command that died without writing its exit code is not reported as still running" {
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The wrapper records the command's exit code on its NORMAL path only --
+    // `<command>` then `code=$?` then `printf ... > exit_file`, with no trap.
+    // A SIGKILL of the wrapper, an `exec`ed command, or a command that kills
+    // its own shell therefore leaves the exit file absent (or created and
+    // empty) while the record still says `running`.
+    //
+    // `appendRunStateVerdict` read nothing but `rec.status`, and
+    // `refreshTaskRuntimeState`'s dead-process rescue was gated on
+    // `exit_path.len == 0`, which is never true for a shell-backed task. So
+    // every poll of such a task answered "run_state=running / The command has
+    // NOT finished ... do not report its result yet" -- forever, and in direct
+    // contradiction of the agent loop, which asks `pidAlive` about the same
+    // command and tells the model it has exited.
+    const id = try createTaskForTest(allocator, cwd, "Vanished task");
+    defer allocator.free(id);
+
+    const run_dir = try helpers.ensureWorkspaceDirPath(allocator, cwd, TASK_RUNS_SUBPATH);
+    defer allocator.free(run_dir);
+    const exit_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id });
+    defer allocator.free(exit_abs);
+    const log_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.log", .{ run_dir, id });
+    defer allocator.free(log_abs);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = log_abs, .data = "starting the build\n" });
+
+    const path = try taskPathAlloc(allocator, cwd, id);
+    defer allocator.free(path);
+    {
+        var rec = try readTaskRecord(allocator, path);
+        defer rec.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec.status, "running");
+        try helpers.replaceOwned(allocator, &rec.exit_path, exit_abs);
+        try helpers.replaceOwned(allocator, &rec.output_path, log_abs);
+        rec.started_ts = clock.nowSeconds();
+        // A pid that cannot be a live process: pid_max is 4194304 at the very
+        // most on Linux and far lower on macOS.
+        rec.run_pid = 0x7fff_fff0;
+        try writeTaskRecord(allocator, path, &rec);
+    }
+
+    const polled = try taskGet(allocator, cwd, id);
+    defer allocator.free(polled);
+
+    // The claim that was false: the command HAS finished, badly.
+    try testing.expect(std.mem.indexOf(u8, polled, "run_state=running") == null);
+    try testing.expect(std.mem.indexOf(u8, polled, "The command has NOT finished") == null);
+    // And what the poll says instead is the truth, in the words the suggested
+    // fix asked for: the process is gone and no exit code was recorded.
+    try testing.expect(std.mem.indexOf(u8, polled, "no exit code was recorded") != null);
+    // The record itself is resolved, so the task does not sit `running` for
+    // the rest of the session.
+    var rec = try readTaskRecord(allocator, path);
+    defer rec.deinit(allocator);
+    try testing.expect(!std.mem.eql(u8, rec.status, "running"));
+
+    // Same shape, but with the exit file CREATED and still empty -- the
+    // early-return that `readRecordedExitCode` and the refresh both take.
+    const id2 = try createTaskForTest(allocator, cwd, "Vanished task 2");
+    defer allocator.free(id2);
+    const exit2 = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id2 });
+    defer allocator.free(exit2);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = exit2, .data = "" });
+    const path2 = try taskPathAlloc(allocator, cwd, id2);
+    defer allocator.free(path2);
+    {
+        var rec2 = try readTaskRecord(allocator, path2);
+        defer rec2.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec2.status, "running");
+        try helpers.replaceOwned(allocator, &rec2.exit_path, exit2);
+        rec2.started_ts = clock.nowSeconds();
+        rec2.run_pid = 0x7fff_fff0;
+        try writeTaskRecord(allocator, path2, &rec2);
+    }
+    const polled2 = try taskGet(allocator, cwd, id2);
+    defer allocator.free(polled2);
+    try testing.expect(std.mem.indexOf(u8, polled2, "The command has NOT finished") == null);
+}
+
+test "bench-r19 fix-up: a command whose pid is still alive is still reported as running" {
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // The other side of the same guard: the pid cross-check must not turn a
+    // genuinely running command into "finished". This process is alive by
+    // definition, so it stands in for the wrapper.
+    const id = try createTaskForTest(allocator, cwd, "Live task");
+    defer allocator.free(id);
+
+    const run_dir = try helpers.ensureWorkspaceDirPath(allocator, cwd, TASK_RUNS_SUBPATH);
+    defer allocator.free(run_dir);
+    const exit_abs = try std.fmt.allocPrint(allocator, "{s}/{s}.exit", .{ run_dir, id });
+    defer allocator.free(exit_abs);
+
+    const path = try taskPathAlloc(allocator, cwd, id);
+    defer allocator.free(path);
+    {
+        var rec = try readTaskRecord(allocator, path);
+        defer rec.deinit(allocator);
+        try helpers.replaceOwned(allocator, &rec.status, "running");
+        try helpers.replaceOwned(allocator, &rec.exit_path, exit_abs);
+        rec.started_ts = clock.nowSeconds();
+        rec.run_pid = switch (@import("builtin").target.os.tag) {
+            .linux => std.os.linux.getpid(),
+            else => std.c.getpid(),
+        };
+        try writeTaskRecord(allocator, path, &rec);
+    }
+
+    const polled = try taskGet(allocator, cwd, id);
+    defer allocator.free(polled);
+    try testing.expect(std.mem.indexOf(u8, polled, "run_state=running") != null);
+    try testing.expect(std.mem.indexOf(u8, polled, "The command has NOT finished") != null);
 }
 
 test "taskStop kills the whole process tree, not just the wrapper shell" {

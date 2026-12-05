@@ -64,8 +64,19 @@ pub const SHELL =
     // promise nothing in the run could keep. The fix was on both sides: the
     // loop now really does hold the final answer back until the command exits
     // and takes one more turn with the outcome (`agent_runtime.zig`), and this
-    // bullet now says what that turn is FOR, because "you will be re-invoked"
-    // on its own reads as "so you need do nothing".
+    // bullet says what to do before reporting a result, because "you will be
+    // re-invoked" on its own reads as "so you need do nothing".
+    //
+    // bench-r19 fix-up: the extra turn is NOT promised here. This string is
+    // one string, read identically by an interactive session, by a subagent
+    // and by a `--print` run, and only the last of those takes that turn
+    // (`agent_tools.runCollectsBackgroundOutcome`). The replacement bullet
+    // said "a `--print` run stays open for it and then gives you one more turn
+    // with the outcome", which is a promise this surface cannot condition and
+    // which was therefore false in the default interactive mode -- the same
+    // false promise it was written to delete. The promise lives in the start
+    // envelope, which knows the run shape; what stays here is the instruction
+    // that holds in every mode: read the file before you report a result.
     //
     // The pid warning is here for the same reason. The start result reports
     // the command's pid, and in three of three live runs the model used it the
@@ -75,7 +86,7 @@ pub const SHELL =
     // itself and no process-info reads at all, so both probes fail on a pid
     // outside it and a failed probe is indistinguishable from a dead process.
     // The pid is for the user and for `TaskStop`, not for liveness.
-    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits; a `--print` run stays open for it and then gives you one more turn with the outcome, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read. When that turn comes, `Read` the output file and report what the command actually did. Do NOT test whether it is still running with the reported pid: `ps`/`kill -0` on it are refused by the shell sandbox and read as \"already exited\" even while the command runs. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read: `Read` the output file and report what the command actually did, or say plainly that it is still running and what is in the log so far. The start result for each command tells you whether this run will give you a further turn with its outcome. Do NOT test whether it is still running with the reported pid: `ps`/`kill -0` on it are refused by the shell sandbox and read as \"already exited\" even while the command runs. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++

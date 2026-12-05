@@ -5809,20 +5809,34 @@ pub const AgentRuntime = struct {
                         .allow_tools = allow_tools,
                     }, parsed.assistant_text, parsed.control)) {
                         background_wait_continuations += 1;
-                        const bound_ns = detached_commands.waitTimeoutNs();
                         emitProgressFmt(reporter, "waiting for {d} background command(s) to exit before the final answer ({d}/{d})", .{
                             detached_commands.pending().adopted,
                             background_wait_continuations,
                             agent_tools.max_background_holds,
                         });
-                        const all_done = detached_commands.awaitAdopted(bound_ns);
+                        // `holdTimeoutNs`, NOT `waitTimeoutNs`. The second is
+                        // the documented background-command time limit -- how
+                        // long a command may RUN -- and spending it here, with
+                        // nothing printed yet and the conversation stalled,
+                        // turned the canonical use of the flag into a hang:
+                        // `-p "start the dev server and tell me the port"`
+                        // backgrounds a command that is meant never to exit, so
+                        // the hold ran to its bound every time, twice over.
+                        const all_done = detached_commands.awaitAdopted(detached_commands.holdTimeoutNs());
                         if (all_done) {
                             try self.appendRoundDirective(
                                 "Every command you started in the background has now EXITED. You have not seen its result yet, so do not describe it from what you expected: read the file the start result reported as `[background_output=<path>]`, and any file the command itself was supposed to write, and report what is actually there. If it failed, say so.",
                             );
                         } else {
                             try self.appendRoundDirective(
-                                "A command you started in the background is STILL running, and this run has waited as long as it waits for it. Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, then report the concrete state: what has completed, what is still running, and what the user should do about it.",
+                                // Not "as long as it waits for it": the run
+                                // still stays open for an adopted command after
+                                // the result is printed, up to the documented
+                                // command time limit. What has run out here is
+                                // the hold on this TURN, and saying otherwise
+                                // would invite the model to declare the command
+                                // abandoned.
+                                "A command you started in the background is STILL running, and this turn will not be held open for it any longer. Do not claim work it has not finished. Read the file the start result reported as `[background_output=<path>]` to see how far it got, then report the concrete state: what has completed, what is still running, and what the user should do about it.",
                             );
                         }
                         continue;
@@ -9942,6 +9956,11 @@ pub const AgentRuntime = struct {
             // asks, so the refusal cannot name a tool the request left out.
             .disclosed_tools = &self.disclosed_tools,
             .search_tools = self.bashSearchToolGate(),
+            // Whether this run's loop really does hold its final answer back
+            // for a backgrounded command and take one more turn with the
+            // outcome. The same predicate the hold itself is gated on, so the
+            // envelope cannot promise a turn this run will not take.
+            .collects_background_outcome = agent_tools.runCollectsBackgroundOutcome(self.interactive, self.depth),
             .web_fetch_ctx = self.buildWebFetchContext(),
             // What the `StructuredOutput` handler validates the model's final
             // payload against. The loop re-validates it too, to decide whether
