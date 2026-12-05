@@ -56,7 +56,26 @@ pub const SHELL =
     // on `ToolSearch select:Monitor` and then never called Monitor, because
     // backgrounding the wait is all it needed and this tool already does it.
     // The complete route belongs here, where it costs no round-trip.
-    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the path if you need to see it -- no other tool is needed. You are re-invoked when the command exits, so do not sit in a poll loop waiting. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
+    // bench-r19 background-process: this bullet used to end "You are
+    // re-invoked when the command exits, so do not sit in a poll loop
+    // waiting", and the model believed it -- correctly, since it is what the
+    // tool said. It launched a 24s build, wrote its other file, and finished
+    // its turn with "I'll confirm the result once the build finishes", a
+    // promise nothing in the run could keep. The fix was on both sides: the
+    // loop now really does hold the final answer back until the command exits
+    // and takes one more turn with the outcome (`agent_runtime.zig`), and this
+    // bullet now says what that turn is FOR, because "you will be re-invoked"
+    // on its own reads as "so you need do nothing".
+    //
+    // The pid warning is here for the same reason. The start result reports
+    // the command's pid, and in three of three live runs the model used it the
+    // only way a pid can be used -- `kill -0 $pid` / `ps -p $pid` -- and was
+    // told the command had already exited, seconds after starting it. Shell
+    // commands run under a sandbox profile that allows signals only within
+    // itself and no process-info reads at all, so both probes fail on a pid
+    // outside it and a failed probe is indistinguishable from a dead process.
+    // The pid is for the user and for `TaskStop`, not for liveness.
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits; a `--print` run stays open for it and then gives you one more turn with the outcome, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read. When that turn comes, `Read` the output file and report what the command actually did. Do NOT test whether it is still running with the reported pid: `ps`/`kill -0` on it are refused by the shell sandbox and read as \"already exited\" even while the command runs. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++

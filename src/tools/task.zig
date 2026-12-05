@@ -337,7 +337,84 @@ pub fn taskGet(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) ![
     var rec = readTaskRecord(allocator, task_path) catch return allocator.dupe(u8, "task not found");
     defer rec.deinit(allocator);
     _ = try refreshTaskRuntimeState(allocator, cwd, task_path, &rec);
-    return formatTaskRecord(allocator, &rec);
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const formatted = try formatTaskRecord(allocator, &rec);
+    defer allocator.free(formatted);
+    try out.appendSlice(formatted);
+    try appendRunStateVerdict(allocator, cwd, &rec, &out);
+    return out.toOwnedSlice();
+}
+
+/// The one thing a caller checking on a background command has to know, and
+/// the task record did not say: is the command still running, and if it has
+/// ended, with WHICH exit code.
+///
+/// The record carried the answer only by convention -- `running`, then `done`
+/// for exit 0, `failed` for anything else, `stopped` for a deliberate kill --
+/// buried in a twenty-field dump, and the exit code itself appeared nowhere in
+/// the rendered output at all. bench-r19 background-process is what that cost:
+/// asked to confirm a backgrounded build had succeeded, the model never used
+/// the poll tools, went to the shell instead, and read liveness off a pid the
+/// sandbox will not let it probe. The exit file is the authority --
+/// `writeTaskScript` writes the command's own `$?` into it -- so read it and
+/// answer the question in words as well as in a field.
+fn appendRunStateVerdict(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    rec: *const TaskRecord,
+    out: *std_io.StringBuilder,
+) !void {
+    // A task that was never a command (plain TaskCreate tracking) has no run
+    // state to report, and inventing one would be noise on every poll.
+    if (rec.exit_path.len == 0 and rec.run_pid == 0 and rec.started_ts == 0) return;
+
+    const w = out.writer();
+    if (std.mem.eql(u8, rec.status, "running")) {
+        try w.writeAll(
+            "\n\nrun_state=running\n" ++
+                "The command has NOT finished. Everything above is what it has written so far and more may follow, " ++
+                "so do not report its result yet.",
+        );
+        return;
+    }
+
+    const stopped = std.mem.eql(u8, rec.status, "stopped");
+    if (readRecordedExitCode(allocator, cwd, rec)) |code| {
+        try w.print("\n\nrun_state={s}\nexit_code={d}\n", .{
+            if (stopped) "stopped" else "exited",
+            code,
+        });
+        if (stopped) {
+            try w.writeAll("The command was stopped deliberately rather than finishing on its own. Nothing more will be written.");
+        } else if (code == 0) {
+            try w.writeAll("The command has finished successfully (exit code 0). This output is complete and nothing more will be written.");
+        } else {
+            try w.print("The command has finished and FAILED with exit code {d}. This output is complete and nothing more will be written.", .{code});
+        }
+        return;
+    }
+
+    try w.print(
+        "\n\nrun_state={s}\nexit_code=unknown\n" ++
+            "The command is no longer running, but no exit code was recorded for it, so judge the outcome from the output above.",
+        .{rec.status},
+    );
+}
+
+/// The exit code the task's wrapper script recorded, or null when there is no
+/// exit file, it is still empty (the command has not reached the end of the
+/// script) or it does not hold a number.
+fn readRecordedExitCode(allocator: std.mem.Allocator, cwd: []const u8, rec: *const TaskRecord) ?i32 {
+    if (rec.exit_path.len == 0) return null;
+    const abs = helpers.resolvePathAlloc(allocator, cwd, rec.exit_path) catch return null;
+    defer allocator.free(abs);
+    const raw = std.Io.Dir.cwd().readFileAlloc(rt.io, abs, allocator, .limited(256)) catch return null;
+    defer allocator.free(raw);
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return null;
+    return std.fmt.parseInt(i32, text, 10) catch null;
 }
 
 pub fn taskList(allocator: std.mem.Allocator, cwd: []const u8, status_filter: ?[]const u8) ![]u8 {
@@ -774,6 +851,10 @@ pub fn taskOutput(
     const formatted = try formatTaskRecord(allocator, &rec);
     defer allocator.free(formatted);
     try out.appendSlice(formatted);
+    // Before the output, not after: a chatty log pushes anything that follows
+    // it a long way from the top of the result, and "is it still running"
+    // decides whether the bytes below are the whole story.
+    try appendRunStateVerdict(allocator, cwd, &rec, &out);
 
     if (rec.output_path.len > 0) {
         const chunk = readOutputChunk(allocator, cwd, rec.output_path, rec.output_cursor, full) catch null;

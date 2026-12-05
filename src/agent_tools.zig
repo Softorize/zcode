@@ -6620,6 +6620,59 @@ pub fn shouldAutoContinueAfterBackgroundTaskRound(
     return true;
 }
 
+/// Inputs to `shouldHoldFinalAnswerForBackgroundCommand`.
+pub const BackgroundHoldState = struct {
+    /// An interactive session is told when a background command exits: the
+    /// REPL ingests the task-notification log and prints each event. Holding a
+    /// turn open there would be a hang the user can see no reason for.
+    interactive: bool,
+    /// Nesting depth of the runtime. The documented wait is for "a command
+    /// that the main conversation started"; a background subagent's commands
+    /// are stopped when the run exits instead.
+    depth: u8,
+    /// How many `run_in_background` commands this process has started and not
+    /// yet seen exit (`core/detached_commands.pending().adopted`).
+    adopted_pending: u32,
+    /// How many times this run has already held its answer back for one.
+    attempts: u8,
+    /// False when the round cannot call tools at all, so the extra turn could
+    /// not inspect anything.
+    allow_tools: bool,
+};
+
+/// How many times one run may hold its final answer back for a background
+/// command. Two: one for the command the model launched, and one for a command
+/// the follow-up turn itself starts (a watcher, a re-run). A third would be a
+/// loop rather than a safety net.
+pub const max_background_holds: u8 = 2;
+
+/// Should the loop refuse this final answer, wait for the background commands
+/// this run started, and take one more turn with the outcome?
+///
+/// Documented behaviour (headless, "Background tasks at exit"): "for a command
+/// that the main conversation started ... the run waits until the command
+/// exits or reaches its time limit. Claude then takes one more turn with the
+/// outcome."
+///
+/// bench-r19 background-process is why this reads LIVE state instead of "did
+/// the previous round start a background task". The model launched the build
+/// in round 1, ran one unrelated command in round 2, and answered in round 3 --
+/// so the previous-round flag was already false at the only moment it
+/// mattered, the net never fired, and the answer described a build nobody had
+/// watched finish.
+pub fn shouldHoldFinalAnswerForBackgroundCommand(
+    state: BackgroundHoldState,
+    assistant_text: []const u8,
+    control: model_output.ControlActions,
+) bool {
+    if (state.interactive) return false;
+    if (state.depth != 0) return false;
+    if (state.adopted_pending == 0) return false;
+    if (state.attempts >= max_background_holds) return false;
+    if (!state.allow_tools) return false;
+    return shouldAutoContinueAfterBackgroundTaskRound(assistant_text, control);
+}
+
 pub fn isBackgroundTaskTool(name: []const u8, output: []const u8) bool {
     return matchesToolName(name, &.{ "TaskRun", "task_run" }) or
         (matchesToolName(name, &.{ "shell", "Bash", "bash" }) and containsIgnoreCase(output, "[background_task_started=true]"));
@@ -8742,6 +8795,73 @@ test "reprompt for long instructional setup answer" {
         "To configure a local 32 billion parameter model using Ollama on your Spark server, follow these steps.\n\n```bash\ncurl -fsSL https://ollama.com/install.sh | sh\n```\n\nThen run:\n\n```bash\nsystemctl start ollama\n```",
         .{},
     ));
+}
+
+test "bench-r19: a final answer is held back for a background command that is still running" {
+    // The round-18 failure, as a predicate. The model's own final text was
+    // "The build is running in the background ... I'll confirm the result once
+    // the build finishes" -- a promise it could not keep, produced two rounds
+    // after the launch. The old gate asked "did the PREVIOUS round start a
+    // background task", which was already false, so nothing stopped it.
+    const launched_and_promised =
+        "The build is running in the background and notes.md is written. " ++
+        "A watcher is waiting for build.out to appear; I'll confirm the result once the build finishes.";
+    try testing.expect(shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // Nothing still running: the answer stands, whatever it says.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 0,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // An interactive session is told as each command exits (the REPL ingests
+    // the task-notification log), so holding the turn there would be a hang
+    // with no visible cause.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = true,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // "for a command that the MAIN CONVERSATION started": a subagent's
+    // commands are stopped when the run exits instead of waited for.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 1,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // Bounded, so a command that never exits cannot turn the net into a loop.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = max_background_holds,
+        .allow_tools = true,
+    }, launched_and_promised, .{}));
+
+    // A concrete blocker is an answer, not a stall: the model has said what
+    // is wrong, and another turn would only ask it to repeat itself.
+    try testing.expect(!shouldHoldFinalAnswerForBackgroundCommand(.{
+        .interactive = false,
+        .depth = 0,
+        .adopted_pending = 1,
+        .attempts = 0,
+        .allow_tools = true,
+    }, "I cannot finish: the sandbox blocks writing to that directory, so the build cannot produce build.out.", .{}));
 }
 
 test "auto continue after tool round when assistant asks for confirmation" {

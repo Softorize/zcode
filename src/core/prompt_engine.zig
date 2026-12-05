@@ -1244,7 +1244,19 @@ const TOOL_PROTOCOL_REMINDER_HEAD =
     // explicitly that the redirect is already done.
     "To launch background work, call Bash with `run_in_background: true`; pass the command unchanged (no `&`, no `>`/`2>&1` of your own) because the result's `[background_output=<path>]` already captures its output, and `Read` that path before claiming completion.\n" ++
     "Use Bash only for non-interactive commands. Interactive terminal commands such as vim, less, top, ssh, or REPLs require the local `/!` interactive-shell workflow instead of Bash.\n" ++
-    "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, `kill -0 PID` for tracked PIDs, `lsof -i :PORT` for port listeners, or `ps -p PID` for process checks. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
+    // bench-r19 background-process: this line used to offer `kill -0 PID` and
+    // `ps -p PID` as general-purpose liveness checks, and for anything this
+    // session backgrounded that advice is actively wrong. A `run_in_background`
+    // command is spawned outside the shell sandbox the model's own commands run
+    // under, and that profile allows signals only within itself and no
+    // process-info reads at all -- so both probes FAIL on such a pid, and a
+    // failed probe is indistinguishable from a dead process. In three of three
+    // live runs the model followed this line to the letter, was told a build it
+    // had started seconds earlier was "NOT RUNNING", and in two of them
+    // reported a finished build that was still mid-flight. The probes stay for
+    // a pid the model got from somewhere else; for one zcode handed it, the
+    // route that works is the task's own output log.
+    "CRITICAL: Never claim a background service (dev server, daemon, API, database) is 'still running' based on memory of launching it earlier. Processes die -- they crash, get killed by OOM, get reaped by signals, or never started at all. Before telling the user a service is up, you MUST verify with a FRESH tool call in the current round: `curl -s -o /dev/null -w '%{http_code}' http://localhost:PORT` for HTTP servers, or `lsof -i :PORT` for port listeners. For a command THIS session backgrounded, verify by `Read`ing the `[background_output=<path>]` file its start result named -- not with `kill -0` or `ps -p` on the pid it reported, which the shell sandbox refuses and which therefore looks exactly like a process that has already exited. If the check shows the service is dead, say so plainly and offer to restart it. Do NOT say 'the server is already running' without a verification call in the same turn.\n" ++
     "For long or piped Bash commands, prefix the command with a single `# label` first line describing what the command does (e.g. `# regenerate generated parser`). zcode renders that label as the bash card title so the user can skim activity without parsing the raw command.\n";
 
 const TOOL_PROTOCOL_REMINDER_TAIL =
@@ -3752,6 +3764,27 @@ test "prompt fixture preserves instruction precedence" {
     const lower_idx = std.mem.indexOf(u8, rendered, "LOWER-PRECEDENCE-MARKER-4E71") orelse
         return error.MissingClaudeInstruction;
     try testing.expect(higher_idx < lower_idx);
+}
+
+test "bench-r19: the liveness reminder does not send the model at a pid its own sandbox refuses" {
+    // The reminder goes out on every turn, so a wrong route in it is a wrong
+    // route the model takes every time. It used to offer `kill -0 PID` and
+    // `ps -p PID` flatly, and a `run_in_background` command's pid lives
+    // outside the shell sandbox the model's commands run under -- a profile
+    // with `(allow signal (target self))` and no process-info reads, so both
+    // probes fail and a failed probe looks exactly like a dead process. Three
+    // of three live runs took that route and were told a build they had just
+    // started was not running.
+    for ([_][]const u8{ TOOL_PROTOCOL_REMINDER, TOOL_PROTOCOL_REMINDER_NO_ASK }) |reminder| {
+        // The rule itself stays: never claim a service is up from memory.
+        try testing.expect(std.mem.indexOf(u8, reminder, "Never claim a background service") != null);
+        // But not via a pid probe offered as a general check.
+        try testing.expect(std.mem.indexOf(u8, reminder, "`kill -0 PID` for tracked PIDs") == null);
+        try testing.expect(std.mem.indexOf(u8, reminder, "`ps -p PID` for process checks") == null);
+        // And the route that does work for a command this session backgrounded
+        // is named, in the same words the Bash result uses.
+        try testing.expect(std.mem.indexOf(u8, reminder, "backgrounded, verify by `Read`ing the `[background_output=<path>]`") != null);
+    }
 }
 
 test "cli-flags-12: --safe-mode drops CLAUDE.md/instruction-file content from the rendered prompt" {
