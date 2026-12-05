@@ -72,10 +72,23 @@
 //! `credentials.files` denies -- and the env-var denies into a child
 //! environment, while `agent_tools.zig` reads `auto_allow_bash` and
 //! `allow_unsandboxed_commands` when it decides a Bash call.
-//! `sandbox.network` and the `mask` credential
-//! mode are deliberately absent -- both describe a TLS-terminating proxy zcode
-//! does not have, and a `mask` entry is treated as a `deny` so a credential
-//! the operator named never silently passes through unchanged.
+//! `sandbox.network` is deliberately absent -- it describes a TLS-terminating
+//! proxy zcode does not have.
+//!
+//! The `mask` credential MODE is not absent, and no longer collapses into
+//! `deny`. The two halves of masking are separable: withholding the real
+//! value from the command is this family's job and zcode does it, while
+//! putting the value back on an outbound request is the proxy's, and the docs
+//! say what happens when there is no TLS termination to do that with -- "the
+//! command still sees only the sentinel, but the sentinel reaches the server
+//! unchanged and authentication fails". A masked variable therefore arrives
+//! SET to `core/credential_sentinel.zig`'s per-session placeholder, where a
+//! denied one arrives unset; `tools/shell.zig` is where that distinction is
+//! spent on a child environment. `credentials.files` keeps the old
+//! treatment, which is also the documented one: "For files on macOS, Claude
+//! Code blocks the file instead of masking it", and zcode builds no sentinel
+//! file copy on any platform, so a `mask` on a FILE still falls back to
+//! `deny` the way the docs say an unmaskable entry does.
 
 const std = @import("std");
 const rt = @import("zcode_runtime");
@@ -166,10 +179,20 @@ pub const Policy = struct {
     /// lock has to be applied on top, and it is not known while `load` runs.
     /// This field is only what the settings files asked for.
     filesystem_disabled: bool = false,
-    /// The names `sandbox.credentials.envVars` withholds from a sandboxed
-    /// command: "Claude Code removes the variable from the environment of
-    /// sandboxed commands".
+    /// The names a `sandbox.credentials.envVars` DENY entry withholds from a
+    /// sandboxed command: "environment variables are unset before each
+    /// sandboxed command runs".
     denied_env_vars: []const []const u8 = &.{},
+    /// The names a `sandbox.credentials.envVars` MASK entry replaces: "To
+    /// mask an environment variable, set `"mode": "mask"` on its
+    /// `credentials.envVars` entry. The command and anything it logs never
+    /// hold the real credential."
+    ///
+    /// Disjoint from `denied_env_vars` by construction, because "When the
+    /// same variable is listed with `deny` in any scope, `deny` takes
+    /// precedence" -- `load` filters this list against that one once both are
+    /// complete, so no consumer has to remember the rule.
+    masked_env_vars: []const []const u8 = &.{},
     /// Did an admin lock the `sandbox` key through managed settings? Not part
     /// of the settings family -- installed separately by
     /// `installManagedLock`, because it comes from the TOML `Config`, which is
@@ -186,7 +209,8 @@ pub const Policy = struct {
             self.excluded_commands.len == 0 and
             self.filesystem.len == 0 and
             !self.filesystem_disabled and
-            self.denied_env_vars.len == 0;
+            self.denied_env_vars.len == 0 and
+            self.masked_env_vars.len == 0;
     }
 
     /// Does `sandbox.filesystem.disabled` really switch filesystem
@@ -212,12 +236,29 @@ pub const Policy = struct {
         return self.filesystem_disabled and !self.managed_locked;
     }
 
-    /// Does `sandbox.credentials.envVars` withhold `name`?
+    /// Does a `sandbox.credentials.envVars` DENY entry unset `name`?
     pub fn deniesEnvVar(self: Policy, name: []const u8) bool {
         for (self.denied_env_vars) |denied| {
             if (std.mem.eql(u8, denied, name)) return true;
         }
         return false;
+    }
+
+    /// Does a `sandbox.credentials.envVars` MASK entry replace `name`'s value
+    /// with the session sentinel?
+    pub fn masksEnvVar(self: Policy, name: []const u8) bool {
+        for (self.masked_env_vars) |masked| {
+            if (std.mem.eql(u8, masked, name)) return true;
+        }
+        return false;
+    }
+
+    /// Does `sandbox.credentials.envVars` keep the real value of `name` away
+    /// from a sandboxed command, by either route? The question every consumer
+    /// that only cares about the SECRET -- rather than about what the child
+    /// sees in its place -- should ask.
+    pub fn withholdsEnvVar(self: Policy, name: []const u8) bool {
+        return self.deniesEnvVar(name) or self.masksEnvVar(name);
     }
 
     /// Does an `excludedCommands` entry take `command` out of the sandbox?
@@ -376,6 +417,7 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
     var excluded: std.ArrayList([]const u8) = .empty;
     var entries: std.ArrayList(FsEntry) = .empty;
     var denied_env: std.ArrayList([]const u8) = .empty;
+    var masked_env: std.ArrayList([]const u8) = .empty;
 
     const home = env_mod.getenv("HOME");
 
@@ -434,8 +476,11 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                         else => continue,
                     };
                     const name = trimmedString(obj.object.get("name") orelse continue) orelse continue;
-                    if (!modeWithholds(settings_sources.getString(obj, "mode"))) continue;
-                    try denied_env.append(arena, try arena.dupe(u8, name));
+                    switch (envVarMode(settings_sources.getString(obj, "mode"))) {
+                        .allow => continue,
+                        .mask => try masked_env.append(arena, try arena.dupe(u8, name)),
+                        .deny => try denied_env.append(arena, try arena.dupe(u8, name)),
+                    }
                 }
             }
             // `credentials.files` with `"mode": "deny"`: "file paths are
@@ -471,23 +516,54 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
     policy.filesystem = try entries.toOwnedSlice(arena);
     policy.denied_env_vars = try denied_env.toOwnedSlice(arena);
 
+    // "When the same variable is listed with `deny` in any scope, `deny`
+    // takes precedence." Applied once, here, rather than left to each
+    // consumer: a name on both lists must arrive UNSET, and a consumer that
+    // checked the mask list first would set the sentinel instead and hand the
+    // child a variable the operator denied outright.
+    {
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (masked_env.items) |name| {
+            if (policy.deniesEnvVar(name)) continue;
+            try kept.append(arena, name);
+        }
+        policy.masked_env_vars = try kept.toOwnedSlice(arena);
+    }
+
     return .{ .arena = arena_state, .policy = policy };
 }
 
-/// Does a `credentials` entry's `mode` withhold the credential from a
+/// Does a `credentials.files` entry's `mode` withhold the file from a
 /// sandboxed command?
 ///
-/// `deny` does, by definition. `mask` is treated as a deny on purpose: it
-/// describes substituting a placeholder at a TLS-terminating proxy, which zcode
-/// has no equivalent of, and the only two ways to read an unimplementable
-/// `mask` are "pass the real credential through" and "withhold it". An entry
-/// the operator wrote at all is a credential they named as needing protection,
-/// so a missing or unrecognised mode withholds it too.
+/// `deny` does, by definition. A `mask` on a FILE also does, and that is the
+/// documented answer rather than a shortcut: "For files on macOS, Claude Code
+/// blocks the file instead of masking it", and "Claude Code falls back to
+/// `deny` for a `mask` entry it can't mask safely". zcode writes no sentinel
+/// file copy on any platform, so every file `mask` is an entry it cannot mask
+/// safely. An entry the operator wrote at all is a credential they named as
+/// needing protection, so a missing or unrecognised mode withholds it too.
 fn modeWithholds(mode: ?[]const u8) bool {
     const text = mode orelse return true;
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (std.ascii.eqlIgnoreCase(trimmed, "allow")) return false;
     return true;
+}
+
+/// What a `credentials.envVars` entry's `mode` does to the variable.
+///
+/// Unlike a file entry, an environment variable CAN be masked without a
+/// proxy: the command sees the session sentinel instead of the credential,
+/// which is the documented no-TLS-termination outcome rather than a
+/// substitute for one. An unrecognised or missing mode still denies -- the
+/// operator named the variable as needing protection, and `deny` is the
+/// stricter of the two readings.
+fn envVarMode(mode: ?[]const u8) enum { allow, mask, deny } {
+    const text = mode orelse return .deny;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "allow")) return .allow;
+    if (std.ascii.eqlIgnoreCase(trimmed, "mask")) return .mask;
+    return .deny;
 }
 
 fn trimmedString(value: std.json.Value) ?[]const u8 {
@@ -633,6 +709,25 @@ pub fn resetForTesting() void {
     clear();
 }
 
+/// Release the installed policy's arena at process exit.
+///
+/// `install` says the arena "lives as long as the process", which is true and
+/// deliberate -- `installed` borrows every slice out of it, so nothing may
+/// free it while a tool call can still read the policy. Juicy Main's leak
+/// check at the end of `main` nevertheless reports those still-live chunks as
+/// leaks, which is how this surfaced: the ONE run in the parity benchmark
+/// whose stderr carried `error SafeAllocator: leaked` was a
+/// `sandbox.credentials` scenario, because the arena only allocates when the
+/// family has entries to normalise.
+///
+/// Same class of fix, and the same placement, as `env.clearOverrides` and
+/// `credential_helper.deinitGlobals`: a `defer` at the very top of `main`, so
+/// it runs after every consumer is done. Calling it earlier would leave
+/// `installed` pointing into freed memory.
+pub fn deinitGlobals() void {
+    clear();
+}
+
 // ------------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -706,19 +801,70 @@ test "a relative filesystem entry resolves against the workspace" {
     try testing.expectEqualStrings("/project/guarded", p.filesystem[1].path);
 }
 
-test "a mask credential entry withholds the variable like a deny" {
-    // zcode has no TLS-terminating proxy to mask at, and passing the real
-    // credential through would be the one reading of `mask` that leaks it.
+test "a mask envVar entry is its own class, not a deny" {
+    // sandboxing, "Mask environment variables": the command sees "a
+    // per-session placeholder called the sentinel", where a `deny` unsets the
+    // variable. A bare entry with no mode still denies -- the operator named
+    // the variable as needing protection and `deny` is the stricter reading.
     settings_sources.installFlagSource(
         \\{"sandbox":{"credentials":{"envVars":[{"name":"MASKED","mode":"mask"},
+        \\                                      {"name":"DENIED","mode":"deny"},
+        \\                                      {"name":"ALLOWED","mode":"allow"},
+        \\                                      {"name":"ODD","mode":"sideways"},
         \\                                      {"name":"BARE"}]}}}
     );
     defer settings_sources.installFlagSource(null);
 
     var loaded = try load(testing.allocator, "/w", null);
     defer loaded.deinit();
-    try testing.expect(loaded.policy.deniesEnvVar("MASKED"));
-    try testing.expect(loaded.policy.deniesEnvVar("BARE"));
+    const p = loaded.policy;
+
+    try testing.expect(p.masksEnvVar("MASKED"));
+    try testing.expect(!p.deniesEnvVar("MASKED"));
+    try testing.expect(p.withholdsEnvVar("MASKED"));
+
+    try testing.expect(p.deniesEnvVar("DENIED"));
+    try testing.expect(!p.masksEnvVar("DENIED"));
+    try testing.expect(p.deniesEnvVar("BARE"));
+    try testing.expect(p.deniesEnvVar("ODD"));
+
+    try testing.expect(!p.deniesEnvVar("ALLOWED"));
+    try testing.expect(!p.masksEnvVar("ALLOWED"));
+    try testing.expect(!p.withholdsEnvVar("ALLOWED"));
+}
+
+test "a deny takes precedence over a mask for the same variable" {
+    // "When the same variable is listed with `deny` in any scope, `deny`
+    // takes precedence." Enforced once, in `load`, so no consumer has to
+    // remember the rule -- a consumer that checked the mask list first would
+    // hand the child a sentinel for a variable the operator denied outright.
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"credentials":{"envVars":[{"name":"BOTH","mode":"mask"},
+        \\                                      {"name":"BOTH","mode":"deny"}]}}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.deniesEnvVar("BOTH"));
+    try testing.expect(!loaded.policy.masksEnvVar("BOTH"));
+}
+
+test "a mask on a credential FILE still falls back to a read deny" {
+    // "For files on macOS, Claude Code blocks the file instead of masking
+    // it", and "Claude Code falls back to `deny` for a `mask` entry it can't
+    // mask safely". zcode builds no sentinel file copy on any platform.
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"credentials":{"files":[{"path":"/secrets/token","mode":"mask"}]}}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+    try testing.expectEqual(@as(usize, 1), p.filesystem.len);
+    try testing.expectEqual(FsEntry.Kind.deny_read, p.filesystem[0].kind);
+    try testing.expect(p.filesystem[0].is_credential);
 }
 
 test "allowUnsandboxedCommands is restrictive-wins across scopes" {
