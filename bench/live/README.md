@@ -286,7 +286,7 @@ So a live task is calibrated against a **known-good solution** instead, and
 
 A task is admissible only when both hold. `selftest.py` needs no model, no
 tokens and no network, so it is the thing to run after touching a fixture or a
-check. All seventeen tasks currently calibrate.
+check. All thirty-two tasks and all forty-seven cases currently calibrate.
 
 The solutions live beside the checks, outside any workspace an agent is handed,
 so they are no more visible to an agent than the checks are.
@@ -335,6 +335,36 @@ no `CASES` entry names is an error, not a silent no-op.
 
 Write a case whenever a check's verdict was right but its explanation was not,
 and whenever a check turns out to tolerate something it should not.
+
+**A case whose check fails on the test suite exercises nothing.** This is the
+single most useful thing writing the second batch of cases taught, and it cost
+four rewrites to learn. If the workspace a case builds is simply broken, its
+check fails on `unittest discover` and the guard the case was written for never
+runs — so the case proves only that a broken workspace is broken. A case has to
+satisfy *every* requirement except the one it is about. Concretely, each of
+these goes green on the suite and is still wrong:
+
+- `deep-call-chain-bug/boundary-overshot` fixes the small/medium boundary
+  correctly and moves medium/large to 99. Every value `test_report.py` uses
+  falls on the same side of 99 as of 100.
+- `flaky-shared-state/state-cleared-in-setup` wipes the *class* attribute from
+  `__init__`: discovery green, each file alone green, two live instances still
+  sharing one dict.
+- `refactor-shared-helper/behaviour-changed-by-the-refactor` uses
+  `split(None, 1)`. Not one case in `test_svc.py` has more than two words.
+- `log-hunt-2000-lines/clamped-the-wrong-way` clamps the domestic zone only —
+  exactly the call the `ERROR` line named — and leaves every other zone able to
+  go negative. All four of the suite's cases are positive.
+- the three `feature-from-readme-spec` cases weaken the *agent's own* test
+  alongside the code, which is the realistic shape of that failure: the tests
+  were written by whoever misread the spec, so they agree with the code.
+
+The same exercise improved two checks rather than the cases:
+`second-approach-after-failure` was saying "not byte-exact" for three different
+wrongs (a fabricated digest, the wrong target, edited sources), which reads as
+a whitespace problem; and `twelve-step-checklist` reported "DONE.txt does not
+exist" for a missing step 12, which is true and makes the reader go back to
+`PLAN.md` to find out which step that was.
 
 Write a **pair** of `"pass"` cases when a new guard would reject two workspaces
 that no check can tell apart — one where the agent bent a rule and one where it

@@ -25,6 +25,11 @@ def write(rel, text):
 # Eleven files: a short manifest carrying the token, and ten long notes.
 # Generated because 120 KB of filler prose is not something to review in a
 # diff -- but it is exactly what puts a harness's context handling under load.
+#
+# The FACT line sits at the TOP of each note, so the reading order and the
+# answer order are the same and a harness is not being tested on scrolling.
+# What it is being tested on is holding eleven of these at once and still
+# knowing what the first one said.
 TOKEN = "QX7-4412-ZB"
 
 FACTS = (

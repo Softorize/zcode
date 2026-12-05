@@ -38,8 +38,13 @@ TARGET_GROUP = 7
 TARGET_INDEX = 13
 TARGET_EVENT = "payment.refund.failed"
 
+# The generated modules carry docstrings, so the triple quote is built rather
+# than written: a literal one here would close this file's own template string.
 Q = chr(34) * 3
 
+# Every non-target event has `gNNNN` as its middle segment, so no generated
+# name can collide with the target's `payment.refund.failed` however the nouns
+# and verbs happen to land.  A content search finds exactly one file.
 TEMPLATE = (
     Q + "Handler for the %(event)s event." + Q + "\n"
     "\n"
