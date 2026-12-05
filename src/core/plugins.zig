@@ -573,11 +573,12 @@ pub fn freeList(allocator: std.mem.Allocator, plugins: []PluginSpec) void {
 /// newline.
 pub const ENV_CLI_PLUGIN_DIRS = "ZCODE_CLI_PLUGIN_DIRS";
 
-/// Load each `--plugin-dir` directory as one plugin.
+/// Load each `--plugin-dir` value: normally one plugin, or -- when the value
+/// turns out to be a folder of plugins -- each qualifying subfolder.
 ///
-/// The flag names a plugin's OWN folder, not a folder of plugins, so this does
-/// not iterate: the path itself is the plugin root and its manifest decides the
-/// plugin's name (which is why the directory may be called anything at all).
+/// The flag usually names a plugin's OWN folder, in which case the path itself
+/// is the plugin root and its manifest decides the plugin's name (which is why
+/// the directory may be called anything at all).
 /// The flag is an explicit operator action on the command line, so such a
 /// plugin is trusted and enabled for the session, like the `--settings` scope
 /// and unlike a plugin that merely happens to sit in the workspace.
@@ -613,6 +614,23 @@ fn appendCliPluginDirs(
             continue;
         };
         const manifest_path = found orelse {
+            // "Load a folder of plugins": "If the folder has no
+            // `.claude-plugin/` directory and no plugin components at its top
+            // level, Claude Code treats it as a folder of plugins. Each
+            // immediate subfolder that has a `.claude-plugin/plugin.json`
+            // manifest and no leading `.` in its name then loads as a separate
+            // plugin. Everything else in the folder is skipped without an
+            // error."
+            //
+            // Tried BEFORE the error below, because "no manifest here" is
+            // exactly the state that makes a value a folder of plugins -- and
+            // the docs' `.claude-plugin/` half is already settled by
+            // `manifestPathAlloc` having missed: a folder that keeps a
+            // `.claude-plugin/marketplace.json` beside its plugin folders
+            // still loads them, "as long as that `.claude-plugin/` directory
+            // holds no `plugin.json`".
+            if (try appendPluginFolder(allocator, out, root_path, cwd)) continue;
+
             // Tell the two apart, because they are different operator
             // mistakes: a typo'd path versus a real directory that is not a
             // plugin.
@@ -630,6 +648,97 @@ fn appendCliPluginDirs(
         };
         try out.append(plugin);
     }
+}
+
+/// Every component's default location at a plugin root, from the "Standard
+/// layout" table in plugins/manifest-reference. Their presence at the top level
+/// of a `--plugin-dir` value is what makes it a (manifest-less) plugin root
+/// rather than a folder of plugins.
+///
+/// `SKILL.md` is on the list because the same table says "A plugin with
+/// `SKILL.md` at its root, no `skills/`, and no `skills` key loads as a single
+/// skill". `scripts/` is NOT: the table's own example carries one "plus a
+/// `scripts/` folder that its hooks call", so it is ordinary baggage, and
+/// counting it would stop a folder of plugins that keeps shared scripts beside
+/// them from loading any of them.
+const top_level_components = [_][]const u8{
+    "skills",    "commands", "agents",
+    "hooks",     "SKILL.md", ".mcp.json",
+    ".lsp.json", "bin",      "output-styles",
+    "workflows", "themes",   "monitors",
+};
+
+/// Whether `root_path` holds any plugin component at its top level.
+fn hasTopLevelComponents(allocator: std.mem.Allocator, root_path: []const u8) bool {
+    for (top_level_components) |name| {
+        const p = std.fs.path.join(allocator, &.{ root_path, name }) catch continue;
+        defer allocator.free(p);
+        if (dirExists(p) or fileExists(p)) return true;
+    }
+    return false;
+}
+
+/// "Load a folder of plugins": treat `root_path` as a folder whose immediate
+/// subfolders are plugins, and append each one that qualifies.
+///
+/// Returns `false` when `root_path` is not a folder of plugins at all (it does
+/// not exist, is not a directory, or carries plugin components at its top
+/// level, which makes it a plugin root with a missing manifest instead) or when
+/// no subfolder qualified -- so the caller can fall back to recording the load
+/// error it would otherwise have recorded.
+///
+/// Returning `false` on "none qualified" is a deliberate narrowing of
+/// "everything else in the folder is skipped without an error": a folder that
+/// yields no plugin at all is indistinguishable from the typo'd or
+/// wrong-level path the error message is there to diagnose, and the docs' own
+/// advice for that case ("If a plugin doesn't load, check its subfolder's name
+/// and manifest") needs the operator to know the flag loaded nothing. The
+/// per-subfolder skips the docs describe stay silent, which is what the rule
+/// is about.
+fn appendPluginFolder(
+    allocator: std.mem.Allocator,
+    out: *std.array_list.Managed(PluginSpec),
+    root_path: []const u8,
+    cwd: []const u8,
+) !bool {
+    if (hasTopLevelComponents(allocator, root_path)) return false;
+
+    var dir = std.Io.Dir.cwd().openDir(rt.io, root_path, .{ .iterate = true }) catch return false;
+    defer dir.close(rt.io);
+
+    var loaded: usize = 0;
+    var it = dir.iterate();
+    // `catch null` ends the walk rather than failing the whole plugin load:
+    // discovery here is best-effort, like `appendPluginsFromRoot`'s own scan.
+    while (it.next(rt.io) catch null) |entry| {
+        // "Each immediate subfolder that has a `.claude-plugin/plugin.json`
+        // manifest and no leading `.` in its name". A symlinked directory
+        // reports as `.sym_link`, not `.directory`, so it is skipped with
+        // everything else that is not a folder.
+        if (entry.kind != .directory) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+
+        const sub_path = try std.fs.path.join(allocator, &.{ root_path, entry.name });
+        defer allocator.free(sub_path);
+
+        // Only the `.claude-plugin/plugin.json` spelling qualifies a subfolder,
+        // which is what the rule names -- `manifestPathAlloc`'s bare
+        // `plugin.json` fallback is the older flat layout for a root the
+        // operator pointed the flag AT, and accepting it here would turn any
+        // folder holding unrelated `plugin.json` files into a plugin fleet.
+        const manifest_path = try std.fs.path.join(allocator, &.{ sub_path, ".claude-plugin", "plugin.json" });
+        defer allocator.free(manifest_path);
+        if (!fileExists(manifest_path)) continue;
+
+        // Same scope, origin and trust as a directly-named `--plugin-dir`
+        // plugin: the operator named the folder that holds it on the command
+        // line, so each one is "on for the session unless a settings file sets
+        // `\"<name>@inline\": false`".
+        const plugin = parseManifestFile(allocator, manifest_path, sub_path, .user, .inline_dir, cwd, true) catch continue;
+        try out.append(plugin);
+        loaded += 1;
+    }
+    return loaded > 0;
 }
 
 /// Append one `LoadError` describing `root_path`, if the caller asked for
@@ -1647,6 +1756,151 @@ test "a plugin dir named by --plugin-dir is loaded, named from its manifest" {
         try testing.expectEqualStrings(plug_dir, p.root_path);
     }
     try testing.expect(found);
+}
+
+test "--plugin-dir pointed at a folder of plugins loads each qualifying subfolder" {
+    // plugins/create, "Load a folder of plugins": "If the folder has no
+    // `.claude-plugin/` directory and no plugin components at its top level,
+    // Claude Code treats it as a folder of plugins. Each immediate subfolder
+    // that has a `.claude-plugin/plugin.json` manifest and no leading `.` in
+    // its name then loads as a separate plugin. Everything else in the folder
+    // is skipped without an error."
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "fleet/first/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/first/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchfirst\",\"version\":\"0.0.1\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "fleet/second/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/second/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchsecond\",\"version\":\"0.0.1\"}",
+    });
+    // Skipped: a leading `.` in its name.
+    try tmp.dir.createDirPath(rt.io, "fleet/.hidden/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/.hidden/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchhidden\",\"version\":\"0.0.1\"}",
+    });
+    // Skipped: no manifest.
+    try tmp.dir.createDirPath(rt.io, "fleet/not-a-plugin/skills/four");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/not-a-plugin/skills/four/SKILL.md",
+        .data = "---\nname: four\ndescription: d\n---\n\nbody\n",
+    });
+    // A `.claude-plugin/marketplace.json` beside the plugin folders does not
+    // stop them loading: the rule turns on "as long as that `.claude-plugin/`
+    // directory holds no `plugin.json`".
+    try tmp.dir.createDirPath(rt.io, "fleet/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet/.claude-plugin/marketplace.json",
+        .data = "{\"name\":\"benchmarket\",\"plugins\":[]}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const fleet_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "fleet");
+    defer allocator.free(fleet_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, fleet_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    var first = false;
+    var second = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "benchfirst")) {
+            first = true;
+            try testing.expect(p.enabled);
+        }
+        if (std.mem.eql(u8, p.name, "benchsecond")) {
+            second = true;
+            try testing.expect(p.enabled);
+        }
+        // "no leading `.` in its name", and no manifest means no plugin.
+        try testing.expect(!std.mem.eql(u8, p.name, "benchhidden"));
+        try testing.expect(!std.mem.eql(u8, p.name, "not-a-plugin"));
+    }
+    try testing.expect(first);
+    try testing.expect(second);
+
+    // "Everything else in the folder is skipped without an error."
+    for (errors.items) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.path, "fleet") == null);
+    }
+}
+
+test "a --plugin-dir folder with top-level components is still one plugin root, not a fleet" {
+    // The rule's own precondition: "no plugin components at its top level".
+    // A directory that HAS `skills/` is a plugin root whose manifest is
+    // missing, which stays the reported operator mistake -- otherwise a
+    // mistyped plugin root would silently load nothing at all and say nothing.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "halfplug/skills/one");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "halfplug/skills/one/SKILL.md",
+        .data = "---\nname: one\ndescription: d\n---\n\nbody\n",
+    });
+    // A subfolder that WOULD qualify, to prove the top-level check comes first.
+    try tmp.dir.createDirPath(rt.io, "halfplug/inner/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "halfplug/inner/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchinner\",\"version\":\"0.0.1\"}",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const plug_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "halfplug");
+    defer allocator.free(plug_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, plug_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    for (plugins) |p| {
+        try testing.expect(!std.mem.eql(u8, p.name, "benchinner"));
+    }
+    var reported = false;
+    for (errors.items) |e| {
+        if (std.mem.indexOf(u8, e.path, "halfplug") != null) reported = true;
+    }
+    try testing.expect(reported);
 }
 
 test "bench-r7 restricted: --restricted drops the installed plugin roots and keeps --plugin-dir" {

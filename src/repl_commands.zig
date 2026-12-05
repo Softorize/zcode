@@ -6829,6 +6829,18 @@ fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []
     const override = effort_level_mod.envOverride();
     _ = runtime.setReasoningEffort(effort_level_mod.resolveApplied(override, applied));
 
+    // `${CLAUDE_EFFORT}` in a skill body or an `allowed-tools` rule is "the
+    // active effort setting", and this is where the user changes it, so the
+    // process-wide holder `main.zig` filled at startup is refreshed here. Not
+    // in `setReasoningEffort`: that funnel also carries a skill's or
+    // subagent's `effort:` frontmatter and a forked child's level, which are
+    // scoped to one invocation rather than being the session's setting -- and a
+    // child runtime writing a process-wide holder would redefine the main
+    // session's answer.
+    effort_level_mod.installSessionVarLevel(
+        effort_level_mod.resolveVarLevel(runtime.reasoning_effort, runtime.active_model),
+    );
+
     const env_raw = @import("core/env.zig").getenv(effort_level_mod.ENV_VAR);
     const msg = try effort_level_mod.buildSetMessage(allocator, applied, override, env_raw);
     if (!capped) return msg;

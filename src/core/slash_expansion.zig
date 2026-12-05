@@ -93,9 +93,10 @@ pub fn parse(command: []const u8) ?Invocation {
     return .{ .name = name, .args = args };
 }
 
-/// Resolve `command` (a leading-slash token) against the custom-command
-/// registry and then user-invocable skills. Built-ins are matched by the caller
-/// BEFORE this runs, so they always win.
+/// Resolve `command` (a leading-slash token) against user-invocable skills and
+/// then the custom-command registry, in that order -- "A skill and a file in
+/// `.claude/commands/` | The skill". Built-ins are matched by the caller BEFORE
+/// this runs, so they always win.
 pub fn resolve(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -104,7 +105,27 @@ pub fn resolve(
 ) !Outcome {
     const inv = parse(command) orelse return .none;
 
-    // 1. Custom commands. `findSpecByName` errors with CommandNotFound when
+    // 1. Skills, which OUTRANK a `.claude/commands/` file of the same name:
+    //    public docs, skills.md "Resolve skills that share a name" -- "A skill
+    //    and a file in `.claude/commands/` | The skill". Commands are "the
+    //    older form of skills" (plugins/create, "Plugin layout"), and both
+    //    surfaces are expanded by this one dispatcher, so the order of these
+    //    two steps IS the rule.
+    //
+    //    Only a genuine miss (`.none`) falls through to the command. A skill
+    //    that exists but may not be invoked -- not user-invocable, or hidden
+    //    by `skillOverrides` -- has already won the name, and its `.message`
+    //    is the answer: falling through would let a same-named command file
+    //    run in place of a skill the settings deliberately turned off.
+    //    `.aborted` likewise stands, because a failed `` !`cmd` `` means "this
+    //    invocation ran nothing", not "try something else".
+    const skill_outcome = try resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+    switch (skill_outcome) {
+        .none => {},
+        else => return skill_outcome,
+    }
+
+    // 2. Custom commands. `findSpecByName` errors with CommandNotFound when
     //    absent; treat that (and only that) as a miss so genuine errors still
     //    surface.
     if (commands_mod.findSpecByName(allocator, cwd, inv.name)) |found| {
@@ -131,8 +152,7 @@ pub fn resolve(
         else => return err,
     }
 
-    // 2. Skills.
-    return resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+    return .none;
 }
 
 /// Resolve a SKILL invocation by name, with no custom-command step.
@@ -296,6 +316,50 @@ test "resolve expands a project command's body, its $ARGUMENTS and its allowed-t
             try testing.expectEqual(@as(usize, 1), e.allowed_tools.len);
             try testing.expectEqualStrings("Bash(touch:*)", e.allowed_tools[0]);
             try testing.expectEqualStrings("brief", e.name);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve runs the skill when a .claude/commands file shares its name" {
+    // skills.md, "Resolve skills that share a name": "A skill and a file in
+    // `.claude/commands/` | The skill". Both surfaces are expanded by this one
+    // dispatcher, so the order of its two steps IS the rule.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/benchrelease");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/benchrelease/SKILL.md",
+        .data =
+        \\---
+        \\name: benchrelease
+        \\description: Release from the skill.
+        \\---
+        \\SKILL-BODY-MARKER is the skill release brief.
+        ,
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/benchrelease.md",
+        .data = "COMMAND-BODY-MARKER is the command release brief.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/benchrelease", "");
+    defer switch (outcome) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "SKILL-BODY-MARKER") != null);
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "COMMAND-BODY-MARKER") == null);
         },
         else => return error.TestUnexpectedResult,
     }

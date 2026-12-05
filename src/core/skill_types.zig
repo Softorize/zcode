@@ -7,6 +7,7 @@
 const std = @import("std");
 const frontmatter = @import("frontmatter.zig");
 const frontmatter_nested = @import("frontmatter_nested.zig");
+const refused_names = @import("refused_names.zig");
 
 pub const SkillScope = enum { builtin, user, workspace, plugin, mcp };
 
@@ -424,13 +425,33 @@ fn getEither(fm: []const u8, key_a: []const u8, key_b: []const u8) ?[]const u8 {
 /// `dirname` with no prefix (the common flat case), behaves exactly as before.
 /// A frontmatter name the author already wrote WITH its own `:` is trusted
 /// verbatim as an explicit full override. Caller owns the returned slice.
+///
+/// A frontmatter name holding a character Claude Code refuses is IGNORED and
+/// the directory name stands: skills.md, "Characters a skill name can't hold"
+/// -- "A skill still loads when these characters are only in [...] its
+/// frontmatter `name`[: the] `/` menu doesn't show the `name` value and typing
+/// it doesn't invoke the skill." Not loading the skill is the answer for a
+/// refused DIRECTORY name, which `skills.appendFromDir` handles; here the
+/// override is simply not honoured. Each `:`-separated segment is checked on
+/// its own, because `:` is the namespace separator the names are built from
+/// and is not itself refused.
 fn effectiveSkillName(allocator: std.mem.Allocator, dirname: []const u8, fm_name: ?[]const u8) ![]u8 {
     const n = fm_name orelse return allocator.dupe(u8, dirname);
     if (n.len == 0) return allocator.dupe(u8, dirname);
+    if (anySegmentRefused(n)) return allocator.dupe(u8, dirname);
     if (std.mem.indexOfScalar(u8, n, ':') != null) return allocator.dupe(u8, n);
     const prefix = if (std.mem.lastIndexOfScalar(u8, dirname, ':')) |idx| dirname[0..idx] else "";
     if (prefix.len == 0) return allocator.dupe(u8, n);
     return std.fmt.allocPrint(allocator, "{s}:{s}", .{ prefix, n });
+}
+
+/// Whether any `:`-separated segment of `name` holds a refused character.
+fn anySegmentRefused(name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, name, ':');
+    while (it.next()) |segment| {
+        if (refused_names.isRefused(segment)) return true;
+    }
+    return false;
 }
 
 /// Description from frontmatter, handling inline and `description: |` block

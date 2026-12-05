@@ -2374,6 +2374,29 @@ pub fn main(init: std.process.Init) !void {
         loaded_cfg.config.model_overrides.items,
     );
 
+    // `${CLAUDE_EFFORT}` in a skill body or an `allowed-tools` rule -- "The
+    // current effort level: `low`, `medium`, `high`, `xhigh`, or `max`. Use
+    // this to adapt skill instructions to the active effort setting."
+    //
+    // Installed here for the same reason the two blocks above are: skill
+    // rendering is reached from the `/name` expander, the `/skill` built-in and
+    // the `Skill` tool, and none of those has a `Config` in scope. The level
+    // comes out of the SAME functions the session runtime resolves its own
+    // level with -- `resolveStartupCapped`, so the `maxEffortLevel` cap binds
+    // it, then `resolveVarLevel` for the `auto` case -- rather than a second
+    // reading of the same settings. `/effort <level>` refreshes it mid-session
+    // (`repl_commands.handleEffortSet`).
+    {
+        const effort_level_mod = @import("core/effort_level.zig");
+        effort_level_mod.installSessionVarLevel(effort_level_mod.resolveVarLevel(
+            effort_level_mod.resolveStartupCapped(
+                loaded_cfg.config.reasoning_effort,
+                loaded_cfg.config.max_effort_level,
+            ),
+            loaded_cfg.config.default_model,
+        ));
+    }
+
     if (loaded_cfg.config.control_plane_policy_sync) {
         _ = try control_plane.syncPolicyBundle(
             allocator,
