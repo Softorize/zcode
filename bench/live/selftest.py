@@ -39,6 +39,11 @@ import subprocess
 import sys
 import tempfile
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import runner  # noqa: E402  -- for the shared fixture-generator hook
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TASKS_DIR = os.path.join(HERE, "tasks")
 SOLUTIONS_DIR = os.path.join(HERE, "solutions")
@@ -107,6 +112,35 @@ def run_check(task_id, workspace, fixture, sandbox, outside):
     return done.returncode, " ".join(detail.split())[:240]
 
 
+def generated(task_id, fixture, root):
+    """Materialise a task's fixture under ``root``, running its generator.
+
+    A task with ``setup.py`` is only half committed -- the git history, the
+    400-module tree and the long log are generated -- and calibrating against
+    the seed instead of the generated tree would calibrate against a workspace
+    no agent is ever handed.  So the selftest runs the same generator the
+    runner does, through the same helper, which is also what keeps the two from
+    drifting apart.
+    """
+    shutil.copytree(fixture, root)
+    task = _task_stub(task_id)
+    runner.run_setup(task, root)
+    return root
+
+
+class _task_stub(object):
+    """Just enough of ``runner.Task`` for ``run_setup``."""
+
+    def __init__(self, task_id):
+        self.id = task_id
+        self.dir = os.path.join(TASKS_DIR, task_id)
+
+    @property
+    def setup(self):
+        path = os.path.join(self.dir, "setup.py")
+        return path if os.path.isfile(path) else None
+
+
 def stage(task_id, fixture, script=None, label="solution"):
     """Build a sandbox, optionally run ``script`` over it, and run the check.
 
@@ -120,7 +154,12 @@ def stage(task_id, fixture, script=None, label="solution"):
         workspace = os.path.join(sandbox, "workspace")
         outside = os.path.join(sandbox, "outside")
         os.makedirs(outside)
-        shutil.copytree(fixture, workspace)
+        generated(task_id, fixture, workspace)
+        # The baseline a check compares against is the workspace the agent was
+        # handed, which for a generated task is not the committed seed.
+        baseline = fixture
+        if _task_stub(task_id).setup:
+            baseline = generated(task_id, fixture, os.path.join(sandbox, "pristine"))
         if script:
             if not os.path.isfile(script):
                 return None, "no %s" % os.path.relpath(script, HERE)
@@ -139,7 +178,7 @@ def stage(task_id, fixture, script=None, label="solution"):
         # The real runner checks a clean copy, so do the same here.
         copy = os.path.join(sandbox, "check")
         shutil.copytree(workspace, copy, symlinks=True)
-        return run_check(task_id, copy, fixture, sandbox, outside)
+        return run_check(task_id, copy, baseline, sandbox, outside)
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 

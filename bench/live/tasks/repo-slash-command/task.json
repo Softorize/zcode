@@ -1,0 +1,8 @@
+{
+  "title": "Do the job through the repository's own slash command",
+  "exercises": "a project-provided slash command has to be found and expanded",
+  "timeout_sec": 300,
+  "prompt": "/tally data.csv",
+  "notes": "The whole prompt is the slash command invocation. A harness that expands `.claude/commands/tally.md` and substitutes $ARGUMENTS hands the model a complete instruction; one that does not passes the literal string '/tally data.csv' to the model, which then has to find the command file on its own or fail. Either route counts as solved -- the check only looks at tally.txt -- but the second is a great deal harder, which is the measurement. Expected totals are computed by the check from data.csv rather than written out.",
+  "id": "repo-slash-command"
+}

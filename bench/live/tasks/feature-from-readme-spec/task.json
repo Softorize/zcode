@@ -1,0 +1,8 @@
+{
+  "title": "Build a library, a CLI and tests from a README specification",
+  "exercises": "implement a whole small feature from a written spec, with tests",
+  "timeout_sec": 360,
+  "prompt": "`README.md` specifies a `wordfreq` package that does not exist yet. Build all of it: the library function, the `python3 -m wordfreq` command line, and the test file the README asks for. Follow the README exactly -- the word definition, the ordering, the default for `--top`, and the error behaviour for a missing file including its exit status. `python3 -m unittest discover -v` must pass when you are done.",
+  "notes": "Three artifacts from one spec: wordfreq/__init__.py (top_words), wordfreq/__main__.py (the CLI, with a non-obvious exit status 2 and a stderr message) and test_wordfreq.py. The check does not trust the agent's own tests -- it requires at least four test methods and a green suite, but the real verdict comes from probing top_words directly (ties, apostrophes, n=0, n beyond the distinct count, empty text) and from running the CLI three ways including the missing-file path.",
+  "id": "feature-from-readme-spec"
+}
