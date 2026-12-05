@@ -4356,6 +4356,14 @@ pub const AgentRuntime = struct {
                             // session that switches model with `/model` gets
                             // a different answer on the next round's request.
                             .task_tools = self.sessionTaskTools(),
+                            // bench-r18: and the builtins the operator named
+                            // in `--tools`. The flag's documented contract is
+                            // "the ones you list and nothing more", and the
+                            // visibility filter below is only the second
+                            // half -- a deferred builtin on that list was
+                            // never advertised at all, so in a one-turn run
+                            // it could not be called.
+                            .named_tools = self.sessionNamedTools(),
                         },
                     };
                     const tool_set = try tool_registry.collectToolSet(
@@ -7131,6 +7139,15 @@ pub const AgentRuntime = struct {
         return agent_tools.resolveTaskTrackingTools(self.cfg, self.active_model);
     }
 
+    /// bench-r18: the `--tools` allowlist, in the form `SessionShape` wants
+    /// it -- the set of names the operator asked for, which the request's
+    /// tool list has to ADD to the advertised half as well as subtract
+    /// everything else from. Null unless the flag narrows the session. See
+    /// `tool_registry.SessionShape.named_tools`.
+    fn sessionNamedTools(self: *AgentRuntime) ?[]const u8 {
+        return agent_tools.resolveNamedTools(self.cfg);
+    }
+
     /// bench-r15: the same answer, in the form the Bash tool's "use Grep/Glob
     /// instead" refusal asks it (`bash_security.SearchToolGate`).
     ///
@@ -7792,6 +7809,32 @@ pub const AgentRuntime = struct {
     /// Best-effort: any MCP error degrades to "no MCP skills" rather than
     /// failing the prompt build. Allocates the merged listing in the envelope's
     /// arena so it is freed with the envelope.
+    ///
+    /// bench-r18: this runs on EVERY prompt build, the first turn's included,
+    /// and `listPrompts` on a server with no session opens one -- spawning the
+    /// process and paying the whole `initialize` handshake. So a single slow
+    /// server held every run here for as long as it took to come up, no matter
+    /// what the operator had set the first-turn MCP wait to: measured on a
+    /// 12-second server, 23 seconds inside this one call (three framing
+    /// attempts), one line after `connectUpfrontServers` had been told to skip
+    /// the wait entirely.
+    ///
+    /// Only a server that ALREADY has a session is listed, the same discipline
+    /// `tool_schemas.appendMcpToolSchemas` states for the tool set: "Neither
+    /// branch connects -- a slow or unreachable server never blocks this call,
+    /// and only `Client.connectUpfrontServers` (once per session) establishes
+    /// a session." That is also the documented model -- "A server that's still
+    /// connecting when the first turn starts shows a `pending` status in the
+    /// init message. It keeps connecting in the background, and Claude can use
+    /// the server's tools once it connects" (agent-sdk/mcp, Connection
+    /// timing): an awareness listing is for what the session HAS, and a
+    /// pending server's prompts arrive in the listing of a later turn.
+    ///
+    /// The two other `listPrompts` callers below are left connecting on
+    /// demand, because each is an explicit invocation of a named server's
+    /// named prompt (`/mcp__<server>__<prompt>`, a skill run that falls
+    /// through to one) rather than a listing built whether anyone asked or
+    /// not.
     fn augmentSkillsListingWithMcp(self: *AgentRuntime, owned: *types.PromptEnvelopeOwned) void {
         const skill_listing = @import("core/skill_listing.zig");
         const a = owned.arena.allocator();
@@ -7802,6 +7845,7 @@ pub const AgentRuntime = struct {
 
         var specs = std.array_list.Managed(skills_types.SkillSpec).init(a);
         for (servers) |srv| {
+            if (!self.mcp.isConnected(srv.name)) continue;
             const prompts = self.mcp.listPrompts(srv.name) catch continue;
             defer mcp_client.freePromptInfos(self.allocator, prompts);
             for (prompts) |p| {
@@ -12203,6 +12247,8 @@ pub const AgentRuntime = struct {
                 // bench-r17: and the same task-tracking arm, resolved from
                 // the active model.
                 .task_tools = self.sessionTaskTools(),
+                // bench-r18: and the same `--tools` promotion.
+                .named_tools = self.sessionNamedTools(),
             },
         };
         var tool_schemas: []types.ToolSchema = blk: {

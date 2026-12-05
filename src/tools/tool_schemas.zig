@@ -495,11 +495,20 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "ExitWorktree",
-        .description = "Remove or keep a git worktree. `action=remove` (default) deletes the linked worktree; `action=keep` leaves it and its branch untouched (just stops tracking it as active).",
+        .description = "Exit the current git worktree and return to the original working directory. `action=remove` deletes the worktree and its branch; `action=keep` leaves both on disk. Set `discard_changes` to true to remove a worktree that has uncommitted files or unmerged commits.",
         // tools-missed-71: the reference's deferred one-liner is
         // "ExitWorktree (action keep|remove)".
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path of the worktree to exit\"},\"action\":{\"type\":\"string\",\"enum\":[\"remove\",\"keep\"],\"description\":\"remove (default) deletes the worktree; keep leaves the directory and branch as-is.\"}},\"required\":[\"path\"]}",
-        .usage_hint = "Use action=remove (default) to clean up a worktree when done, or action=keep to stop actively using it while preserving its files and branch for later.",
+        //
+        // bench-r18: the documented input type is `{action: "keep" |
+        // "remove", discard_changes?: boolean}` (agent-sdk/typescript,
+        // ExitWorktree) -- `action` is the required field and there is no
+        // `path` in it at all, because the tool exits the CURRENT worktree.
+        // Marking `path` required advertised a field the model is documented
+        // never to send and the handler then refused the call for omitting;
+        // it stays as an optional zcode extension for exiting a worktree
+        // other than the session's own.
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"remove\",\"keep\"],\"description\":\"remove deletes the worktree and its branch; keep leaves the directory and branch as-is.\"},\"discard_changes\":{\"type\":\"boolean\",\"description\":\"Must be true to remove a worktree that has uncommitted files or unmerged commits; that work is deleted with it.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional: exit this worktree instead of the session's current one.\"}},\"required\":[\"action\"]}",
+        .usage_hint = "Use action=remove to clean up a worktree when done, or action=keep to stop actively using it while preserving its files and branch for later. No path is needed -- it exits the worktree the session is in. Removing a worktree with uncommitted work needs discard_changes=true.",
     },
     .{
         .name = "LSP",
@@ -1026,7 +1035,61 @@ pub const SessionShape = struct {
     /// the set this file advertised before the model dimension existed -- so a
     /// caller with no model in reach (tests, the API server) is unaffected.
     task_tools: bool = true,
+    /// bench-r18: the `--tools` allowlist, when the flag NARROWS the session
+    /// (passed, non-empty, not the literal `default`). Null whenever the
+    /// flag leaves the base set alone, which is every run that does not pass
+    /// it.
+    ///
+    /// `--tools` is documented as "you get the ones you list and nothing
+    /// more", and `agent_tools.isToolBlockedByCliFlags` honoured only the
+    /// "nothing more" half: it SUBTRACTS from the advertised set and has no
+    /// way to add to it. So a run launched with
+    /// `--tools Bash,Read,Write,EnterWorktree,ExitWorktree` advertised
+    /// `Bash,Read,Write` and nothing else -- the two worktree tools are
+    /// deferred builtins, the subtractive filter never put them back, and
+    /// the model was handed a tool set that silently omitted two of the five
+    /// names the operator asked for. A non-interactive run has exactly one
+    /// turn to work with, so a tool parked behind a `ToolSearch` hop it was
+    /// never steered at is a tool that cannot be called at all.
+    ///
+    /// Naming a tool here therefore PROMOTES it into the advertised set, the
+    /// same move a `ToolSearch` disclosure makes (see `DisclosedToolSet`).
+    /// It is additive only: every other flag keeps subtracting afterwards
+    /// (`ToolVisibility`), so `--tools X --disallowedTools X` still ends up
+    /// with no `X`, and a dynamic MCP/chrome schema that set `should_defer`
+    /// keeps its `alwaysLoad` behaviour.
+    ///
+    /// Borrowed from `Config.tools_allowlist`; the config outlives the shape.
+    named_tools: ?[]const u8 = null,
+
+    /// Does this session's `--tools` allowlist name `tool_name`?
+    pub fn namesTool(self: SessionShape, tool_name: []const u8) bool {
+        const csv = self.named_tools orelse return false;
+        return toolNameListNamesTool(csv, tool_name);
+    }
 };
+
+/// Does `csv` -- a comma/space-separated tool-name list as carried by
+/// `--tools`/`--allowedTools`/`--disallowedTools` -- name `tool_name`?
+///
+/// Case-insensitive on the bare name. An entry written in the `Bash(git *)`
+/// pattern form is accepted but only the part before the first `(` is
+/// compared: argument-scoped matching is a permission-engine concern, not a
+/// schema-visibility one. Lives here because both the schema layer (the
+/// `--tools` promotion above) and `agent_tools` (the subtractive filter) have
+/// to answer it the same way, and two copies of the parse is how one of them
+/// drifts.
+pub fn toolNameListNamesTool(csv: []const u8, tool_name: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, csv, ", \t\r\n");
+    while (it.next()) |raw| {
+        var entry = raw;
+        if (std.mem.indexOfScalar(u8, entry, '(')) |paren_idx| entry = entry[0..paren_idx];
+        entry = std.mem.trim(u8, entry, " \t");
+        if (entry.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(entry, tool_name)) return true;
+    }
+    return false;
+}
 
 pub fn isAlwaysLoadedToolName(name: []const u8) bool {
     return isAlwaysLoadedToolNameFor(name, .{});
@@ -1109,6 +1172,34 @@ pub fn isDeferredToolFor(schema: types.ToolSchema, shape: SessionShape) bool {
         if (set.has(schema.name)) return false;
     }
     if (schema.should_defer) return true;
+    // bench-r18: a BUILTIN the operator named in `--tools` is promoted too.
+    // The flag's own contract is "you get the ones you list and nothing
+    // more"; the subtractive filter downstream enforces the second half, and
+    // this is the first. Asked after `should_defer` so a dynamic MCP schema
+    // keeps its `alwaysLoad` deferral -- the flag narrows the tool set, it is
+    // not an MCP upfront-load switch. See `SessionShape.named_tools`.
+    //
+    // Two families are DELIBERATELY left out of the promotion, because
+    // `--tools` already has a documented arm in each of their own resolvers
+    // and a second, blunter one here would contradict it:
+    //
+    //   * the five task-tracking names, whose two arms are MUTUALLY
+    //     EXCLUSIVE. Which arm a session gets is `CLAUDE_CODE_ENABLE_TASKS`'s
+    //     decision; `--tools` only decides whether the family is available at
+    //     all (`agent_tools.resolveTaskTrackingTools`, which reads the same
+    //     list and moves `shape.task_tools`). Promoting every named one would
+    //     advertise `TodoWrite` beside the four tools it is documented as
+    //     provided INSTEAD of -- the exact contradiction
+    //     `isAlwaysLoadedToolNameFor` exists to prevent.
+    //   * `Glob`/`Grep`, whose `--tools` arm is arm (1) of
+    //     `agent_tools.resolveSearchTools` and arrives here as
+    //     `shape.search_tools`. That resolver also unions in the arms a bare
+    //     name cannot express (an `--allowedTools` entry restores BOTH, a
+    //     session with no `Bash` gets both back), so it has to stay the one
+    //     answer.
+    if (!isAnyTaskTrackingToolName(schema.name) and
+        !isSearchToolName(schema.name) and
+        shape.namesTool(schema.name)) return false;
     return !isAlwaysLoadedToolNameFor(schema.name, shape);
 }
 
@@ -1895,6 +1986,126 @@ test "bench-r15: a disclosed search tool joins the advertised set and leaves the
         if (std.mem.eql(u8, n, "Grep")) found = true;
     }
     try testing.expect(found);
+}
+
+test "bench-r18: --tools promotes a deferred builtin into the advertised set" {
+    // The failure this pins: a run launched with
+    // `--tools Bash,Read,Write,EnterWorktree,ExitWorktree` advertised exactly
+    // `Bash,Read,Write`. Both worktree tools have full schemas and neither is
+    // in `ALWAYS_LOADED_TOOL_NAMES`, so `isDeferredToolFor` answered true and
+    // the advertised-set builder skipped them -- while the only thing
+    // `--tools` could do downstream was SUBTRACT. The model was handed a tool
+    // set missing two of the five names the operator asked for, and a
+    // non-interactive run has one turn in which to notice.
+    const exit_wt = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "ExitWorktree")) break s;
+    } else return error.SkipZigTest;
+    const bare = SessionShape{ .interactive = false };
+    try testing.expect(isDeferredToolFor(exit_wt, bare));
+
+    const named = SessionShape{
+        .interactive = false,
+        .named_tools = "Bash,Read,Write,EnterWorktree,ExitWorktree",
+    };
+    try testing.expect(!isDeferredToolFor(exit_wt, named));
+
+    // Case-insensitive, and a `Bash(git *)`-shaped entry names the bare tool.
+    try testing.expect((SessionShape{ .named_tools = "exitworktree" }).namesTool("ExitWorktree"));
+    try testing.expect((SessionShape{ .named_tools = "Bash(git *), ExitWorktree" }).namesTool("Bash"));
+
+    // A tool the operator did NOT list stays deferred: the promotion is
+    // exactly the named set, never "everything once the flag is used".
+    const cron = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "CronCreate")) break s;
+    } else return error.SkipZigTest;
+    try testing.expect(isDeferredToolFor(cron, named));
+
+    // The advertised builtin names carry the promoted tool, and the advisory
+    // -- which would otherwise tell the model to ToolSearch a schema the same
+    // request already holds -- does not.
+    const names = try advertisedBuiltinToolNamesFor(testing.allocator, null, named);
+    defer testing.allocator.free(names);
+    var found_exit = false;
+    for (names) |n| {
+        if (std.mem.eql(u8, n, "ExitWorktree")) found_exit = true;
+    }
+    try testing.expect(found_exit);
+
+    const advisory = try renderDeferredToolNamesListForShape(testing.allocator, true, false, &.{}, named);
+    defer testing.allocator.free(advisory);
+    try testing.expect(std.mem.indexOf(u8, advisory, "ExitWorktree") == null);
+    // ... and still names one the operator left out.
+    try testing.expect(std.mem.indexOf(u8, advisory, "CronCreate") != null);
+}
+
+test "bench-r18: the --tools promotion leaves the task and search families to their resolvers" {
+    // Both families already have a documented `--tools` arm somewhere else,
+    // and the promotion must not open a second one. The task arms are
+    // MUTUALLY EXCLUSIVE: a run that names all five (which is what a
+    // `--tools` list has to do to opt a session in at all) must still get one
+    // arm, never `TodoWrite` beside the four tools it replaces.
+    const all_five = SessionShape{
+        .interactive = false,
+        .named_tools = "Bash,Read,Write,TaskCreate,TaskUpdate,TaskGet,TaskList,TodoWrite",
+    };
+    const todo = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, LEGACY_TASK_TRACKING_TOOL_NAME)) break s;
+    } else return error.SkipZigTest;
+    const task_create = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "TaskCreate")) break s;
+    } else return error.SkipZigTest;
+    // Exactly one arm, whichever `CLAUDE_CODE_ENABLE_TASKS` selects.
+    try testing.expect(isDeferredToolFor(todo, all_five) != isDeferredToolFor(task_create, all_five));
+
+    // And a withdrawn family stays withdrawn: naming the tools is how
+    // `resolveTaskTrackingTools` opts the session in, which moves
+    // `task_tools` -- it is not a second route around the gate.
+    const withdrawn = SessionShape{
+        .interactive = false,
+        .task_tools = false,
+        .named_tools = "Bash,TaskCreate,TodoWrite",
+    };
+    try testing.expect(isDeferredToolFor(todo, withdrawn));
+    try testing.expect(isDeferredToolFor(task_create, withdrawn));
+
+    // `Glob`/`Grep` answer from `search_tools`, the resolver that also knows
+    // the arms a bare name cannot express.
+    if (!search_tools_out_of_default_set) return;
+    const grep = for (builtin_schemas) |s| {
+        if (std.mem.eql(u8, s.name, "Grep")) break s;
+    } else return error.SkipZigTest;
+    try testing.expect(isDeferredToolFor(grep, .{ .interactive = false, .named_tools = "Bash,Grep" }));
+    try testing.expect(!isDeferredToolFor(grep, .{
+        .interactive = false,
+        .named_tools = "Bash,Grep",
+        .search_tools = .{ .glob = false, .grep = true },
+    }));
+}
+
+test "bench-r18: --tools does not override a dynamic schema's own deferral" {
+    // `should_defer` is how an MCP/chrome schema carries its `alwaysLoad`
+    // decision. `--tools` narrows the tool SET; it is not an MCP
+    // upfront-load switch, so a named dynamic tool keeps its deferral and the
+    // promotion stays a builtin-only move.
+    const dynamic = types.ToolSchema{
+        .name = "mcp__bench__slow",
+        .description = "d",
+        .json_schema = "{}",
+        .should_defer = true,
+    };
+    const named = SessionShape{ .interactive = false, .named_tools = "mcp__bench__slow" };
+    try testing.expect(isDeferredToolFor(dynamic, named));
+}
+
+test "bench-r18: the --tools name list parser is shared and boundary-correct" {
+    try testing.expect(toolNameListNamesTool("Bash, Read , Write", "Read"));
+    try testing.expect(toolNameListNamesTool("Bash\tRead\nWrite", "Write"));
+    try testing.expect(!toolNameListNamesTool("Bash,Read", "ReadMcpResourceTool"));
+    try testing.expect(!toolNameListNamesTool("", "Read"));
+    try testing.expect(!toolNameListNamesTool(",,, ,", "Read"));
+    // A scoped entry still names its bare tool: argument matching belongs to
+    // the permission engine, not to schema visibility.
+    try testing.expect(toolNameListNamesTool("Bash(git commit:*)", "bash"));
 }
 
 test "bench-r15: the disclosure log is idempotent, bounded and copies its names" {

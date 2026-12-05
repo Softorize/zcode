@@ -1919,8 +1919,30 @@ const InitBuf = struct {
 /// status field. Bounded by the client's own connection timeout
 /// (`MCP_TIMEOUT`, default 30s) per unconnected server, same cost the
 /// reference itself pays to know a server's real status before reporting it.
+///
+/// bench-r18: that probe spends the session's FIRST-TURN MCP WAIT, so it is
+/// bounded by the same budget `Client.connectUpfrontServers` spends and not by
+/// one of its own. `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` is documented as "how
+/// long the first turn of a non-interactive session waits for MCP servers that
+/// are still connecting ... Set to `0` to skip the wait for every other
+/// server", and a probe that opens its own `MCP_TIMEOUT` window one line after
+/// the phase that was told to skip the wait makes the variable do nothing: a
+/// 12-second server still held the run for 12 seconds and then reported
+/// "connected". With the budget spent, the answer is the documented one --
+/// "A server that's still connecting when the first turn starts shows a
+/// `pending` status in the init message" -- or "failed" when the startup
+/// phase already tried and failed, which needs no second handshake.
+///
+/// A run that set NO first-turn wait has no budget to be inside
+/// (`startupWaitRemainingMs` answers null) and keeps the probe exactly as it
+/// was, because the probe is the only thing that can tell a healthy
+/// lazily-configured server from an unreachable one.
 fn mcpServerStatus(mcp: *mcp_client.Client, allocator: std.mem.Allocator, name: []const u8) []const u8 {
     if (mcp.isConnected(name)) return "connected";
+    if (mcp.upfrontConnectFailed(name)) return "failed";
+    if (mcp.startupWaitRemainingMs()) |left| {
+        if (left <= 0) return "pending";
+    }
     if (mcp.listTools(name)) |tools| {
         mcp_client.freeToolInfos(allocator, tools);
         return "connected";
@@ -1983,6 +2005,11 @@ fn initSessionShape(
 ) tool_schemas.SessionShape {
     var shape = tool_schemas.SessionShape{ .interactive = false };
     shape.task_tools = agent_tools.resolveTaskTrackingTools(rc.cfg, model);
+    // bench-r18: a builtin the operator named in `--tools` is advertised, so
+    // the init line has to name it too -- the flag's contract is "the ones
+    // you list and nothing more", and the visibility pass below is only the
+    // "nothing more" half.
+    shape.named_tools = agent_tools.resolveNamedTools(rc.cfg);
     if (std.mem.eql(u8, permission_mode, "plan")) shape.plan_mode = true;
     var agent_spec: ?agents_mod.AgentSpec = null;
     defer if (agent_spec) |*spec| spec.deinit(rc.allocator);
