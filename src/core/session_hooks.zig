@@ -259,6 +259,13 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         .timeout_s = def.timeout_s,
         .once = def.once,
         .source = def.source,
+        // Part of the def's dedup identity alongside `source`, so it is copied
+        // here for the same reason every other field is: this list has already
+        // silently downgraded a hook once by forgetting one. Empty for every
+        // registration path that exists today -- a frontmatter hook is not a
+        // plugin's -- but a copy that drops it would reintroduce the collision
+        // `hooks.dedupSeen` uses it to avoid.
+        .plugin_id = try a.dupe(u8, def.plugin_id),
         .is_async = def.is_async,
         .if_cond = try a.dupe(u8, def.if_cond),
         .shell = try a.dupe(u8, def.shell),

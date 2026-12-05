@@ -2859,6 +2859,76 @@ fn pathContentMatches(
     return argsMatch(content, args);
 }
 
+/// Does a FILE tool's rule-content path pattern cover the path this call
+/// names, with the pattern anchored the way a permission rule anchors one?
+///
+/// `null` means "not a question this function can answer AUTHORITATIVELY",
+/// and the caller then keeps whatever fallback it has. Four ways to get it:
+/// the tool is not a file tool (so its content is not a path pattern at all),
+/// the call names no path argument, the call names two different ones, or --
+/// the case below -- the pattern names no directory, so the "not covered"
+/// answer carries no anchoring claim worth acting on.
+///
+/// That last one is what keeps a non-path content working. `isFilePatternTool`
+/// says what kind of pattern a file tool's content USUALLY is, not what this
+/// particular content IS: `"Edit(*API_KEY*)"` and `"Grep(TODO*)"` are written
+/// against the call's OTHER arguments -- the replacement text, the search
+/// pattern -- and happen to sit on a tool that also takes a path. A pattern
+/// with no path separator in it has nothing to anchor at `cwd`, so there is no
+/// `dir/**` distinction to enforce and no reason to overrule the caller: it
+/// gets the basename reading `pathPatternMatches` gives it (`Read(.env)`
+/// covers any `.env`, through a symlink included) and, failing that, a `null`
+/// that hands the content back as content. Answering a definitive `false`
+/// there is what dropped those guards, and for a blocking `PreToolUse` hook a
+/// dropped guard is fail-OPEN. `pathContentMatches` has the same tail for the
+/// same reason (`return argsMatch(content, args);`).
+///
+/// This exists because permission-rule syntax is used in a second place --
+/// a hook's `if` field, which "filter[s] when this hook runs, such as
+/// `"Bash(git *)"` or `"Edit(*.ts)"`" -- and the anchoring is part of the
+/// grammar, not of the gate. Documented for both: "In an `if` condition for a
+/// file tool, a `dir/**` pattern such as `"Edit(src/**)"` matches only the
+/// `src` directory in the working directory and the files under it. To match a
+/// directory named `src` at any depth, write `"Edit(**/src/**)"`." Globbing the
+/// pattern unanchored against the serialized args blob instead -- which is
+/// what a non-path rule content has to do -- finds `src/**` inside
+/// `"file_path":"<cwd>/vendor/src/app.txt"` as a substring, so every nested
+/// copy of the directory matched too and the distinction the second sentence
+/// draws had no effect.
+///
+/// `.deny` is passed to `patternCoversPath` deliberately: an `if` is a
+/// SELECTION filter, not a grant, so it reads every form of the path (as
+/// written, resolved, canonicalized) rather than only the fully resolved one.
+/// A hook that guards `src/**` should still fire for a symlink into `src`;
+/// fail-closed for an `if` means "run the guard", not "skip it".
+pub fn filePathIfPatternCovers(
+    pattern: []const u8,
+    cwd: []const u8,
+    tool: []const u8,
+    args: []const u8,
+    form: ArgsForm,
+) ?bool {
+    if (!isFilePatternTool(tool)) return null;
+    const path_arg = pathArg(args, form) orelse return null;
+    const raw = switch (path_arg) {
+        .resolved => |p| p,
+        // Two different path arguments: there is no one path to anchor to.
+        .ambiguous => return null,
+    };
+
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = resolveLexical(&abs_buf, cwd, raw);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
+    if (patternCoversPath(pattern, .deny, cwd, canonical, abs, raw)) return true;
+    // A separator-free pattern made no anchoring claim, so its "no" is not
+    // one either -- see the `"Edit(*API_KEY*)"` paragraph above. The test is
+    // the same one `pathPatternMatches` uses to pick its basename branch, so
+    // the two cannot drift apart.
+    if (std.mem.indexOfAny(u8, pattern, "/\\") == null) return null;
+    return false;
+}
+
 /// Does `pattern` cover a path, given the three forms it can be read as?
 ///
 /// The same asymmetry `pathContentMatches` applies to a tool call's path
@@ -6351,4 +6421,33 @@ test "bench-r13: --disallowedTools is the one route for an MCP parameter rule" {
         try testing.expectEqualStrings(rule_str, other.rules.items[0].tool);
         try testing.expectEqual(@as(usize, 0), other.rules.items[0].args_contains.len);
     }
+}
+
+test "bench-r19-r2: filePathIfPatternCovers is tri-state, and a separator-free pattern is never a definitive no" {
+    // A directory pattern answers authoritatively in BOTH directions: that is
+    // what makes `"Edit(src/**)"` mean the `src` in the working directory and
+    // nothing deeper.
+    const root = "{\"file_path\":\"/repo/src/app.txt\"}";
+    const nested = "{\"file_path\":\"/repo/vendor/src/app.txt\"}";
+    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("src/**", "/repo", "Edit", root, .blob));
+    try testing.expectEqual(@as(?bool, false), filePathIfPatternCovers("src/**", "/repo", "Edit", nested, .blob));
+
+    // A pattern with no path separator anchors nothing, so a miss is `null`
+    // ("ask your fallback"), never `false`. `*API_KEY*` is written against the
+    // replacement text and `TODO*` against the search pattern; both sit on a
+    // file tool whose call also carries a path.
+    const edit = "{\"file_path\":\"/repo/src/app.ts\",\"new_string\":\"API_KEY=sk-1\"}";
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("*API_KEY*", "/repo", "Edit", edit, .blob));
+    const grep = "{\"pattern\":\"TODO\",\"path\":\"src\"}";
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("TODO*", "/repo", "Grep", grep, .blob));
+
+    // The basename reading still answers `true` on its own where it fits, so
+    // the fallback is only reached once the path reading has found nothing.
+    try testing.expectEqual(@as(?bool, true), filePathIfPatternCovers("*.ts", "/repo", "Edit", edit, .blob));
+
+    // The three pre-existing `null` cases are unchanged.
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Bash", root, .blob));
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Edit", "{\"command\":\"ls\"}", .blob));
+    const ambiguous = "{\"path\":\"/etc/hosts\",\"file_path\":\"/repo/src/app.txt\"}";
+    try testing.expectEqual(@as(?bool, null), filePathIfPatternCovers("src/**", "/repo", "Read", ambiguous, .blob));
 }

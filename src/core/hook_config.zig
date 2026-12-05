@@ -49,8 +49,21 @@ pub const OnFailure = enum { proceed, block };
 /// the synthetic settings JSON a frontmatter `hooks:` block is rendered into).
 /// `session_hooks.registerFrontmatterOwned` re-tags its defs on the way into
 /// the registry, which is the one place that knows whether an agent or a skill
-/// declared them.
-pub const SourceKind = enum { settings, agent_frontmatter, skill_frontmatter };
+/// declared them, and `hooks.runPluginFileHooks` re-tags a plugin's as
+/// `.plugin` for the same reason.
+///
+/// It has a second job, which is why `.plugin` is a value here rather than a
+/// detail of the one caller: the DE-DUPLICATION SCOPE. "If you define the same
+/// handler in more than one settings file, it runs once. A plugin's or skill's
+/// copy of the same handler stays separate." So the dedup key is blind to
+/// WHICH settings file a def came from and aware of which KIND of source it
+/// came from -- see `hooks.dedupSeen`. A plugin tagged `.settings` because its
+/// `hooks/hooks.json` is settings-shaped collided with the user's own copy of
+/// a byte-identical command and was skipped before it ever ran.
+///
+/// `once` is unaffected: it is honoured only for `.skill_frontmatter`, so a
+/// plugin def does not self-retire either before or after this.
+pub const SourceKind = enum { settings, agent_frontmatter, skill_frontmatter, plugin };
 
 pub const HookDef = struct {
     event: hook_event.Event,
@@ -67,8 +80,17 @@ pub const HookDef = struct {
     /// `.skill_frontmatter` -- see `SourceKind`.
     once: bool = false,
     /// See `SourceKind`. Parsed defs are always `.settings`; the session
-    /// registry re-tags frontmatter defs as it stores them.
+    /// registry re-tags frontmatter defs as it stores them, and
+    /// `hooks.runPluginFileHooks` re-tags a plugin's.
     source: SourceKind = .settings,
+    /// Which PLUGIN declared this def, as its documented `<name>@<origin>`
+    /// id. Set only when `source` is `.plugin`, and only so two plugins that
+    /// ship the same handler command keep separate dedup identities -- "a
+    /// plugin's [...] copy of the same handler stays separate" is about the
+    /// handler's origin, and two different plugins are two different origins.
+    /// Borrowed from the caller's plugin list for the duration of the
+    /// dispatch.
+    plugin_id: []const u8 = "",
     is_async: bool = false,
     /// Permission-rule pre-filter (`if`), e.g. "Bash(git *)". Borrows from Parsed.
     if_cond: []const u8 = "",
