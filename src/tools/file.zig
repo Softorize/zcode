@@ -1495,6 +1495,38 @@ fn readTokenCap() usize {
     return FILE_READ_MAX_TOKENS_DEFAULT;
 }
 
+/// Bytes a whole-file Read delivers before it asks the model to page.
+///
+/// This used to live only in `tool_dispatch.resolveReadMaxBytes`, which was
+/// fine while the Read tool handler was the only caller. The
+/// read-before-edit refusal now hands the file's contents back too (see
+/// `readBeforeEditRefusal`), and it has to be sized by the SAME cap the Read
+/// tool would have applied -- otherwise the refusal and the Read the model
+/// would have issued disagree about what "the whole file" is. So the cap
+/// lives with the Read implementation and the dispatcher reads it from here.
+pub const FILE_READ_MAX_BYTES_DEFAULT: usize = 256 * 1024;
+
+/// The env names that set the Read byte cap, in precedence order: the zcode
+/// spelling first, then the reference-compat alias.
+pub const FILE_READ_MAX_BYTES_ENV_NAMES = [_][]const u8{
+    "ZCODE_FILE_READ_MAX_BYTES",
+    "CLAUDE_CODE_FILE_READ_MAX_BYTES",
+};
+
+/// `FILE_READ_MAX_BYTES_DEFAULT` with the operator overrides applied. Parsed
+/// at call time so an env change takes effect without a restart.
+pub fn readMaxBytes() usize {
+    for (FILE_READ_MAX_BYTES_ENV_NAMES) |name| {
+        const raw = @import("../core/env.zig").getenv(name) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch continue;
+        if (parsed == 0) continue;
+        return parsed;
+    }
+    return FILE_READ_MAX_BYTES_DEFAULT;
+}
+
 /// Line-number a slab of file bytes, then hand it to `sanitizedFileText`.
 ///
 /// This is where Read's TEXT branch renders content. It is not the only
@@ -2231,6 +2263,91 @@ fn contentHasShebang(content: []const u8) bool {
     return content.len >= 2 and content[0] == '#' and content[1] == '!';
 }
 
+/// The read-before-edit refusal -- with the file's current contents attached
+/// and the file recorded as read, so re-sending the SAME edit succeeds.
+///
+/// The precondition itself is documented behaviour and does not move: "You
+/// MUST have Read the file at least once in this conversation before
+/// editing; the edit is rejected otherwise" (FILE_EDIT's first bullet in
+/// `tool_descriptions.zig`). What was wrong was the RECOVERY.
+///
+/// The refusal used to be prose only -- "call Read(X) first" -- and left the
+/// tracker untouched, so the guard was still unsatisfied afterwards and the
+/// message carried no content to edit against. A model therefore paid a Read
+/// tool call AND a whole extra round trip before re-sending an edit that was
+/// already correct. Measured on the local GLM model: on the
+/// `add-cli-flag-and-test` task, calls 1 and 2 were Edits rejected this way
+/// and calls 5 and 6 re-sent the IDENTICAL old_string/new_string, both
+/// reporting "1 replacement(s)". The rejected edits were right; the entire
+/// cost was bookkeeping, and it ran ~1.4-2x on call count and wall time
+/// across every edit task.
+///
+/// So the refusal now delivers what the Read would have delivered, through
+/// `readRange` itself rather than a parallel reader -- same gutter, same
+/// truncation, same encoding and binary handling -- and that delivery
+/// records the read exactly as a Read call does. Three calls over two round
+/// trips become two over one.
+///
+/// This narrows the PAYLOAD, not the precondition. The bytes handed back are
+/// the file as it is on disk right now, the find/replace still runs against
+/// those same bytes, and the uniqueness and on-disk-change checks downstream
+/// are untouched -- so the guard's actual purpose, never applying an edit
+/// against a stale snapshot, still holds. `ZCODE_SKIP_READ_BEFORE_EDIT`
+/// still bypasses the check outright.
+///
+/// Write deliberately does NOT get this treatment. Its payload was composed
+/// without seeing the file and replaces the whole of it, so recording the
+/// read would let an immediate re-send clobber content the model never
+/// looked at. That is the same asymmetry the `error.WriteStaleMtime` note in
+/// `editApproved` describes, and `tool_dispatch`'s Write refusal keeps
+/// asking for a real Read.
+///
+/// A read that cannot hand the contents over -- file gone, binary content, a
+/// whole file over the byte cap -- falls back to the prose-only refusal and
+/// records nothing, so the model is never told to retry against content it
+/// did not receive. `trackerWasRead` is the test for that, because
+/// `readRange` records the read on exactly the paths that delivered bytes.
+fn readBeforeEditRefusal(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    path: []const u8,
+    abs: []const u8,
+    /// The failure marker this tool's outputs open with
+    /// (`agent_tools.outputStartsWithFailureMarker` keys off it).
+    failure_prefix: []const u8,
+    /// The tool name to tell the model to re-send, e.g. "Edit".
+    tool_name: []const u8,
+) ![]u8 {
+    const snapshot: ?[]u8 = blk: {
+        const text = readRange(allocator, cwd, path, readMaxBytes(), 0, 0) catch break :blk null;
+        if (!trackerWasRead(abs)) {
+            allocator.free(text);
+            break :blk null;
+        }
+        break :blk text;
+    };
+
+    if (snapshot) |text| {
+        defer allocator.free(text);
+        return std.fmt.allocPrint(
+            allocator,
+            "{s}: file '{s}' has not been read yet in this session, so nothing was written. " ++
+                "Its current contents follow and '{s}' is now recorded as read, so you do NOT need a separate Read call: " ++
+                "check your find string against these bytes and re-send the same {s} -- it will be accepted. " ++
+                "Set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check entirely.\n\n{s}",
+            .{ failure_prefix, path, path, tool_name, text },
+        );
+    }
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}: file '{s}' has not been read yet in this session, and its contents could not be delivered with this refusal. " ++
+            "Call Read('{s}') first so the tool can verify your find string matches the current file contents. " ++
+            "If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
+        .{ failure_prefix, path, path },
+    );
+}
+
 pub fn edit(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, find_text: []const u8, replace_text: []const u8, replace_all: bool) ![]u8 {
     return editApproved(allocator, cwd, path, find_text, replace_text, replace_all, false);
 }
@@ -2313,12 +2430,12 @@ pub fn editApproved(
     // Escape hatch for read-free call sites: `ZCODE_SKIP_READ_BEFORE_EDIT=1`
     // bypasses the check. Useful for non-interactive scripts that
     // drive the tool directly rather than through a conversation.
+    //
+    // The refusal carries the file's current contents and records the read,
+    // so the model can re-send this same Edit instead of paying a Read call
+    // and a round trip first. See `readBeforeEditRefusal`.
     if (!trackerWasRead(abs) and !readBeforeEditSkipEnvSet()) {
-        return std.fmt.allocPrint(
-            allocator,
-            "edit failed: file '{s}' has not been read yet in this session. Call Read('{s}') first so the tool can verify your find string matches the current file contents. If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
-            .{ path, path },
-        );
+        return readBeforeEditRefusal(allocator, cwd, path, abs, "edit failed", "Edit");
     }
 
     // Did the file change on disk since the Read?
@@ -2564,12 +2681,11 @@ pub fn multiEdit(
     if (try perforceReadOnlyRefusal(allocator, path, abs)) |msg| return msg;
     if (try encodingRefusal(allocator, path, abs)) |msg| return msg;
 
+    // Same recovery as single Edit: the refusal hands back the current
+    // contents and records the read, so the identical MultiEdit can be
+    // re-sent without a Read call in between. See `readBeforeEditRefusal`.
     if (!trackerWasRead(abs) and !readBeforeEditSkipEnvSet()) {
-        return std.fmt.allocPrint(
-            allocator,
-            "multi_edit failed: file '{s}' has not been read yet in this session. Call Read('{s}') first so the tool can verify your edits match the current file contents. If you're certain the content, set ZCODE_SKIP_READ_BEFORE_EDIT=1 to bypass this check.",
-            .{ path, path },
-        );
+        return readBeforeEditRefusal(allocator, cwd, path, abs, "multi_edit failed", "MultiEdit");
     }
 
     // Same documented rule as single Edit: a file that changed on disk can
@@ -4140,6 +4256,138 @@ test "edit rejects a file that has not been read yet in this session" {
     const after = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
     defer testing.allocator.free(after);
     try testing.expectEqualStrings("hello\nworld\n", after);
+}
+
+test "bench-r18: the read-before-edit refusal carries the file and the same Edit then succeeds" {
+    // The expensive part of the guard was never the guard, it was the
+    // recovery. The refusal was prose only and left the tracker unsatisfied,
+    // so a model paid a Read tool call AND a whole extra round trip before
+    // re-sending an edit that was already byte-identical to the one that
+    // then succeeded (measured on the local GLM model: `add-cli-flag-and-test`
+    // spent calls 1-2 on rejected Edits and calls 5-6 on the identical
+    // old_string/new_string, both reporting "1 replacement(s)").
+    //
+    // So the refusal has to do two things: hand back the current contents,
+    // and record the read -- which is what makes the retry below legal
+    // without a Read in between.
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "unread.txt", .data = "hello\nworld\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const refused = try edit(testing.allocator, cwd, "unread.txt", "hello", "howdy", false);
+    defer testing.allocator.free(refused);
+
+    // Still a refusal, still opening with the failure marker the dispatcher
+    // keys off, still naming the precondition.
+    try testing.expect(std.mem.startsWith(u8, refused, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+
+    // ...and now carrying the file, rendered the way Read renders it.
+    try testing.expect(std.mem.indexOf(u8, refused, "hello") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "world") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "recorded as read") != null);
+
+    // Nothing was written by the refusal itself.
+    const mid = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(mid);
+    try testing.expectEqualStrings("hello\nworld\n", mid);
+
+    // The identical Edit, re-sent with no Read call in between, goes through.
+    const retried = try edit(testing.allocator, cwd, "unread.txt", "hello", "howdy", false);
+    defer testing.allocator.free(retried);
+    testing.expect(std.mem.indexOf(u8, retried, "edit ok") != null) catch |err| {
+        std.debug.print("retry after refusal said: {s}\n", .{retried});
+        return err;
+    };
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("howdy\nworld\n", after);
+}
+
+test "bench-r18: the MultiEdit refusal carries the file and the same MultiEdit then succeeds" {
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "unread.txt", .data = "alpha\nbeta\n" });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const edits =
+        "[{\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"}," ++
+        "{\"old_string\":\"beta\",\"new_string\":\"BETA\"}]";
+
+    const refused = try multiEdit(testing.allocator, cwd, "unread.txt", edits);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "multi_edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "alpha") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "beta") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "MultiEdit") != null);
+
+    const retried = try multiEdit(testing.allocator, cwd, "unread.txt", edits);
+    defer testing.allocator.free(retried);
+    testing.expect(std.mem.indexOf(u8, retried, "multi_edit ok") != null) catch |err| {
+        std.debug.print("MultiEdit retry after refusal said: {s}\n", .{retried});
+        return err;
+    };
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "unread.txt", testing.allocator, .limited(1024));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings("ALPHA\nBETA\n", after);
+}
+
+test "bench-r18: a refusal that could not deliver the file records no read" {
+    // The retry affordance is only honest when the content actually arrived.
+    // A whole file over the Read byte cap is refused by Read itself, so there
+    // is nothing to hand back -- and recording the read anyway would let the
+    // next Edit run against a file the model has never seen a byte of. The
+    // fallback is the old prose-only refusal, and the guard stays shut.
+    if (builtin.os.tag == .windows) return;
+
+    resetReadTrackerForTesting();
+    defer resetReadTrackerForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const big = try testing.allocator.alloc(u8, 4096);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "big.txt", .data = big });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    _ = setenv("ZCODE_FILE_READ_MAX_BYTES", "64", 1);
+    defer _ = unsetenv("ZCODE_FILE_READ_MAX_BYTES");
+
+    const refused = try edit(testing.allocator, cwd, "big.txt", "xxxx", "yyyy", false);
+    defer testing.allocator.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "edit failed:"));
+    try testing.expect(std.mem.indexOf(u8, refused, "has not been read yet") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "could not be delivered") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "recorded as read") == null);
+
+    // Re-sending is still refused -- the guard was not satisfied by a
+    // delivery that never happened.
+    const again = try edit(testing.allocator, cwd, "big.txt", "xxxx", "yyyy", false);
+    defer testing.allocator.free(again);
+    try testing.expect(std.mem.indexOf(u8, again, "has not been read yet") != null);
+
+    const after = try tmp.dir.readFileAlloc(rt.io, "big.txt", testing.allocator, .limited(8192));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(big, after);
 }
 
 test "edit accepts a file that was read earlier in the session" {
