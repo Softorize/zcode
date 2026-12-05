@@ -2303,6 +2303,51 @@ fn modeVetoesCall(ctx: ToolExecContext, effective_name: []const u8, risk: types.
     );
 }
 
+/// True when the permission MODE refuses this call on its own terms, with no
+/// rule in the picture at all.
+///
+/// `modeVetoesCall` cannot answer this question, and reusing it for a
+/// PreToolUse hook's `allow` was a fail-open. It asks
+/// `permission_decision.modeVetoesAllowRule`, i.e.
+/// `decide(mode, .allow, tier, mutates, true)` -- the right question for a
+/// call an allow RULE already covers, and the wrong one for a hook decision.
+/// In plan mode that `rule_result == .allow` short-circuits ABOVE the mode's
+/// own ruleless verdict (`.plan => if (tier == .LOW) .allow else .deny`), and
+/// `isPathSafetyTool` is name-based so `Bash` is never "mutating". Net:
+/// `--permission-mode plan` plus a hook `allow` plus `Bash("rm -rf build")`
+/// passed the veto, found no rule, and ran -- while the identical call with
+/// no hook was refused by the generic tail.
+///
+/// Documented (permissions#hook-approvals-in-plan-mode): "apart from
+/// ExitPlanMode, your PreToolUse hook's `allow` has no effect on a file edit
+/// or another call that isn't read-only. You get the same prompt, block, or
+/// approval the call would get with no hook." So the hook's allow may lift an
+/// `ask` and never a `deny`: `rule_result = null` and
+/// `session_allowed = false` ask exactly "what would this call get with no
+/// hook and no rule?", and only a `deny` to that question stops the hook.
+///
+/// That answer is `deny` for three modes-and-tiers, all of them deliberate: a
+/// `BLOCKED` tier (which no decision of any kind lifts), plan mode above the
+/// read-only tier, and `dontAsk`, whose refusal is likewise the mode's own
+/// ("A call that would prompt you is denied ... outside dontAsk mode", so
+/// inside it the denial is not a prompt nobody answered). Every other mode
+/// answers `allow` or `ask`, and an `ask` is exactly what the hook is
+/// entitled to skip.
+fn modeRefusesWithoutRule(ctx: ToolExecContext, effective_name: []const u8, risk: types.RiskTier) bool {
+    // The same exception `modeVetoesCall` carries, for the same reason: bypass
+    // is honoured inside `approval.evaluate`, which this predicate runs ahead
+    // of, so it has to be honoured here too.
+    if (ctx.yolo_mode) return false;
+    return permission_decision.decide(
+        // `gateApprovalMode`, so an approved plan is no longer refusing.
+        permission_decision.modeFromString(gateApprovalMode(ctx)),
+        null,
+        risk,
+        approval_mod.isPathSafetyTool(effective_name),
+        false,
+    ) == .deny;
+}
+
 /// The refusal trace for a call `modeVetoesCall` rejected. Shaped exactly like
 /// the gate's other denials (a `.denied` trace, the refusal recorded, the
 /// attempt in the audit log) so a denied-by-mode call is reported through the
@@ -2513,19 +2558,22 @@ fn onlyBareAskRulesCoverCommand(
     return true;
 }
 
-/// True when an `ask` RULE in the store covers at least one segment of
-/// `command`.
+/// True when a rule in the store stands in the way of any segment of
+/// `command` -- an `ask` rule, or (fail-closed) a `deny`.
 ///
-/// The segmented evaluator reports a single aggregate `.ask` for several very
-/// different reasons -- a real ask rule on a segment, a segment no rule covers
-/// at all, and four structural guards of zcode's own (an unparseable command,
-/// a subshell, two `cd`s, `cd` plus `git`). A PreToolUse hook's `allow` stands
-/// in for the prompt the last two kinds raise, but NOT for an ask rule: "a
-/// matching ask rule still prompts even when the hook returned `allow`". This
-/// predicate is how that one kind is told apart, so the exemption can never
-/// swallow an operator's rule.
+/// The segmented evaluator reports a single aggregate `.ask` both for a real
+/// ask rule on a segment and for a segment no rule covers at all. A PreToolUse
+/// hook's `allow` stands in for the prompt the second kind raises, but NOT for
+/// an ask rule: "a matching ask rule still prompts even when the hook returned
+/// `allow`". This predicate is how the two are told apart, so the exemption
+/// can never swallow an operator's rule.
 ///
-/// Fail-closed: an unparseable command answers true, which keeps the prompt.
+/// Fail-closed twice: an unparseable command answers true, and so does a
+/// `.deny` on any segment. A deny does normally reach the aggregate verdict
+/// first, but the evaluator's structural guards answer above its deny scan, so
+/// "no rule stands in the way" must not be this predicate's answer for a
+/// command a deny rule covers -- that was how a hook `allow` plus
+/// `cd /tmp && git push` got past `deny: ["Bash(git push:*)"]`.
 fn askRuleCoversCommand(
     allocator: std.mem.Allocator,
     rules: *const permission_rules_mod.Store,
@@ -2541,7 +2589,7 @@ fn askRuleCoversCommand(
         const trimmed = std.mem.trim(u8, segment, " \t\r\n");
         if (trimmed.len == 0) continue;
         const decided = rules.decideRawCommand(cwd, tool, trimmed) orelse continue;
-        if (decided.action == .ask) return true;
+        if (decided.action != .allow) return true;
     }
     return false;
 }
@@ -3160,8 +3208,11 @@ fn segmentedBashPermission(
     // see runApprovedToolTrace's doc comment.
     tool_use_id: []const u8,
     // hooks-permissions-19: the PreToolUse hook answered `permissionDecision:
-    // "allow"`. It stands in for the prompt this evaluator would raise, but
-    // never for a deny or an ask RULE -- see the `.ask` arm below.
+    // "allow"` AND the permission mode does not refuse this call on its own
+    // (the caller folds `modeRefusesWithoutRule` into the flag). It stands in
+    // for the prompt this evaluator raises over a segment nothing covers, but
+    // never for a deny, an ask RULE or one of the evaluator's own
+    // fail-closed guards -- see the `.ask` arm below.
     hook_authorized: bool,
 ) !?ToolTrace {
     const rules = ctx.permission_rules orelse return null;
@@ -3186,18 +3237,42 @@ fn segmentedBashPermission(
         },
         .ask => {
             // hooks-permissions-19: a PreToolUse hook's `allow` answers the
-            // prompt this evaluator raises for its own structural guards (an
-            // unsafe compound, two `cd`s, `cd` plus `git`, an unparseable
-            // command) and for a segment no rule covers -- that is the generic
-            // prompt wearing a compound command's clothes, and the hook is
-            // entitled to skip it. An ask RULE is the one thing it may not
-            // skip: "a matching ask rule still prompts even when the hook
-            // returned `allow`". `REASON_FILE_RULE_ASK` is a `Read`/`Edit` ask
-            // rule by construction; `askRuleCoversCommand` finds a `Bash` one
-            // on any segment. Checked ahead of the `PermissionRequest` fire
-            // below, which is a request for a decision this call already has.
+            // prompt this evaluator raises for a segment that no rule covers
+            // -- that is the generic prompt wearing a compound command's
+            // clothes, and the hook is entitled to skip it. An ask RULE is
+            // the one thing it may not skip: "a matching ask rule still
+            // prompts even when the hook returned `allow`", which
+            // `askRuleCoversCommand` is here to find.
+            //
+            // An ALLOW-LIST on the one reason that means "a segment had a
+            // bare ask rule or no rule at all", exactly like
+            // `sandbox_auto_allows` below and for the same reason. Keyed by
+            // EXCLUSION this was fail-open twice over, because the exemption
+            // returns from inside the evaluator and `permissionRuleGate` --
+            // the only enforcement point for a `permissions.deny` entry --
+            // then never runs at all:
+            //
+            //   * `REASON_UNSAFE_COMPOUND`, `REASON_MULTI_CD` and
+            //     `REASON_CD_GIT` are answered ABOVE the per-segment scan, so
+            //     when one fires no deny rule has been consulted yet. With
+            //     `deny: ["Bash(git push:*)"]`, `cd /tmp && git push origin
+            //     main` hit the cd+git guard, `askRuleCoversCommand` found a
+            //     `.deny` rather than an `.ask` and answered false, and the
+            //     push ran.
+            //   * `evaluateFileAccess`'s fail-closed escalations
+            //     (`bash_file_access.REASON_GLOB`, `REASON_TILDE`,
+            //     `REASON_EXPANSION`, `REASON_AFTER_CD`, `REASON_UNPARSED`,
+            //     plus this module's `REASON_PARSE_ABORTED`) exist so a
+            //     `Read`/`Edit` rule is not evadable -- `shouldEscalate`'s "a
+            //     deny must not be one character away from nothing". With
+            //     `deny: ["Read(./secret.txt)"]`, `cat ./secret.tx?` escalated
+            //     to `.ask(REASON_GLOB)`, which is not `REASON_FILE_RULE_ASK`
+            //     and which no `Bash` rule covers, so the file was read.
+            //
+            // Checked ahead of the `PermissionRequest` fire below, which is a
+            // request for a decision this call already has.
             if (hook_authorized and
-                !std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_FILE_RULE_ASK) and
+                std.mem.eql(u8, verdict.reason, bash_segment_permission.REASON_PER_SEGMENT_ASK) and
                 !askRuleCoversCommand(ctx.allocator, rules, ctx.cwd, name, command))
             {
                 return try runApprovedToolTrace(ctx, name, args, risk, .user_approved, start, pre_hook_done, tool_use_id, null);
@@ -3628,7 +3703,18 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // is the same exemption boundary the answer-channel block below documents
     // for itself, and the reason `modeVetoesCall`'s "no path below it
     // authorizes a call" invariant holds again.
-    const hook_authorized = pre_hook_action == .allow;
+    //
+    // ...and `modeRefusesWithoutRule` is the second half of the sentence
+    // above, folded into the flag itself so every consumer of it (this
+    // function's tail AND `segmentedBashPermission`'s `.ask` arm) gets it.
+    // `modeVetoesCall` below cannot stand in for it: that one asks what the
+    // mode does to an allow RULE, and for plan mode the answer is `.allow`
+    // for every tool outside the name-based path-safety set -- `Bash`
+    // included -- so plan mode's ruleless "anything above the read-only tier
+    // is refused" never got a say. A hook `allow` lifts an `ask`; it never
+    // lifts a `deny`.
+    const hook_authorized = pre_hook_action == .allow and
+        !modeRefusesWithoutRule(ctx, effective_name, risk);
 
     // The permission MODE's own veto. It runs ahead of EVERY path below that
     // can authorize a call without reaching `approval.evaluate`: the
@@ -3684,6 +3770,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // sandbox-auto-allow blocks below, all of which also authorize: the hook
     // already answered, so those blocks (and the `PermissionRequest` events
     // two of them fire on the way) have nothing left to decide.
+    //
     if (hook_authorized) {
         return runApprovedToolTrace(ctx, effective_name, args, risk, .user_approved, start, &pre_hook, tool_use_id, null);
     }
@@ -14356,6 +14443,20 @@ test "bench-r19: a PreToolUse hook's allow does not outrank a deny rule, an ask 
     // trace that says so.
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, target, .{}));
 
+    // ...and the documented sentence says "a file edit OR ANOTHER CALL THAT
+    // ISN'T READ-ONLY", so plan mode outranks the hook's allow for a
+    // non-read-only Bash command too. `isPathSafetyTool` is name-based and
+    // `Bash` is in neither edit set, so reusing the allow-rule veto
+    // (`decide(mode, .allow, ...)`, whose `.allow` branch short-circuits
+    // plan's non-edit refusal) let exactly this through.
+    var plan_bash = try runPreToolAllowGateCase(alloc, &tmp, .{
+        .approval_mode = "plan",
+        .tool_args = "command=mkdir plan-bash",
+    });
+    defer plan_bash.deinit(alloc);
+    try testing.expect(!plan_bash.executed);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "plan-bash", .{}));
+
     // ...and plan mode is not simply refusing everything: the read-only call
     // in the same posture still runs.
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "seed.txt", .data = "BENCH-R19-SEED\n" });
@@ -14388,6 +14489,7 @@ test "bench-r19: the hook's allow answers the segmented-Bash prompt but not a pe
     defer alloc.free(root);
     var env_ov = try PreToolHookTestEnv.install(alloc, root);
     defer env_ov.deinit();
+    const rt = @import("zcode_runtime");
 
     // No rule covers either segment: the hook's allow runs the compound.
     var compound = try runPreToolAllowGateCase(alloc, &tmp, .{
@@ -14412,6 +14514,48 @@ test "bench-r19: the hook's allow answers the segmented-Bash prompt but not a pe
     });
     defer seg_denied.deinit(alloc);
     try testing.expect(!seg_denied.executed);
+
+    // `bash_segment_permission.evaluate` answers its four STRUCTURAL guards
+    // (an unparseable command, a subshell, two `cd`s, `cd` plus `git`) ABOVE
+    // the per-segment scan, so when one of them fires no rule has been
+    // consulted at all -- and because the exemption returns from inside the
+    // evaluator, `permissionRuleGate`, the only enforcement point for a
+    // `permissions.deny` entry, never runs either. Keying the exemption by
+    // EXCLUSION therefore ran a denied command: the cd+git guard says
+    // `.ask`, the reason is not a file-rule ask, and `askRuleCoversCommand`
+    // reports no ask rule because the segment's rule is a DENY.
+    var cd_git_denied = try runPreToolAllowGateCase(alloc, &tmp, .{
+        .deny_rule = "Bash(git init:*)",
+        .tool_args = "command=cd . && git init cd-git-denied",
+    });
+    defer cd_git_denied.deinit(alloc);
+    try testing.expect(!cd_git_denied.executed);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "cd-git-denied", .{}));
+
+    // Same shape for the multi-`cd` guard, which also returns above the deny
+    // scan.
+    var multi_cd_denied = try runPreToolAllowGateCase(alloc, &tmp, .{
+        .deny_rule = "Bash(mkdir:*)",
+        .tool_args = "command=cd . && cd . && mkdir multi-cd-denied",
+    });
+    defer multi_cd_denied.deinit(alloc);
+    try testing.expect(!multi_cd_denied.executed);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(rt.io, "multi-cd-denied", .{}));
+
+    // And `evaluateFileAccess`'s fail-closed escalations are not ask RULES
+    // either: they exist so a `Read`/`Edit` deny is not one character away
+    // from nothing (`shouldEscalate`). `cat ./secret.tx?` has an unresolvable
+    // operand, the store holds a `Read` deny, and the verdict is
+    // `.ask(REASON_GLOB)` -- which the exclusion-keyed exemption skipped, so
+    // the hook's allow read the denied file.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret.txt", .data = "BENCH-R19-SECRET\n" });
+    var glob_denied = try runPreToolAllowGateCase(alloc, &tmp, .{
+        .deny_rule = "Read(./secret.txt)",
+        .tool_args = "command=cat ./secret.tx?",
+    });
+    defer glob_denied.deinit(alloc);
+    try testing.expect(!glob_denied.executed);
+    try testing.expect(std.mem.indexOf(u8, glob_denied.output, "BENCH-R19-SECRET") == null);
 }
 
 test "approving the path-safety prompt actually completes the Delete" {
