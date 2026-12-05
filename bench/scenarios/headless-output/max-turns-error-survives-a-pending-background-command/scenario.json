@@ -1,0 +1,73 @@
+{
+  "id": "max-turns-error-survives-a-pending-background-command",
+  "category": "headless-output",
+  "title": "A run that exhausts --max-turns still reports error_max_turns when a background command it started is pending",
+  "doc_url": "https://code.claude.com/docs/en/headless#background-tasks-at-exit",
+  "notes": "Two documented behaviours meet here and the run has to honour both. 'Background tasks at exit': for a command the main conversation started 'the run waits until the command exits or reaches its time limit. Claude then takes one more turn with the outcome.' And --max-turns: exhausting it ends the run with the error_max_turns result (max-turns-error-result pins that on its own). The question this scenario answers is which one wins when the run runs out of agentic turns while a run_in_background command is still pending: the extra turn must not become a second chance that reports success over a run that never answered. The mock asks for a tool on every turn so the limit is certain to bite, and its fallback plants a clean end_turn answer -- the only way that answer can be reported as a success is if the extra turn overwrote the run's outcome. Calibrated against the reference, not assumed.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the background job, then keep working until I say stop.",
+    "max_turns": 1
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgmaxturns_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'sleep 3; echo BENCH-BGMAXTURNS-DONE > {WORKDIR}/bg-done.txt'",
+              "description": "Start the background job",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgmaxturns_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo bgmaxturns-loop",
+              "description": "Keep working"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "repeat": 4
+      }
+    ],
+    "fallback": {
+      "text": "BENCH-BGMAXTURNS-LAUNDERED-5D21",
+      "stop_reason": "end_turn"
+    }
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.subtype", "equals": "error_max_turns"},
+    {"type": "json_path", "path": "$.is_error", "equals": true},
+    {"type": "wall_time", "max_sec": 80}
+  ]
+}

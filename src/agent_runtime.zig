@@ -379,6 +379,19 @@ pub const TerminalReason = enum {
     empty_model_output,
 };
 
+/// Did the turn END IN FAILURE -- i.e. is its `final_text` a diagnosis rather
+/// than an answer a caller may trust?
+///
+/// `sdk/headless.mapTerminalReason` maps exactly these onto an error subtype
+/// and a non-zero exit code, and its own test pins that every non-`.completed`
+/// reason is one. This asks the same question from the modules `sdk/headless`
+/// cannot be imported into (the agent loop itself); the
+/// `terminalReasonAgreesWithSdkMapping` test over there keeps the two from
+/// drifting apart.
+pub fn terminalReasonIsFailure(reason: TerminalReason) bool {
+    return reason != .completed;
+}
+
 pub const TurnResult = struct {
     final_text: []u8,
     tool_traces: []ToolTrace,
@@ -706,8 +719,12 @@ pub const OneShotOutput = struct {
     /// about -- "When background work starts another turn, the run prints
     /// each turn's result with the default `text` output and the last turn's
     /// result with `json` output" (headless, "Background tasks at exit").
-    /// `body` is always the LAST turn's result, so a caller rendering JSON
-    /// ignores this and a caller rendering text prints these first.
+    ///
+    /// A caller rendering JSON ignores this; a caller rendering text prints
+    /// these first and then `body`, which is the whole run's set of results
+    /// in order, each exactly once. In particular this stays EMPTY when the
+    /// follow-up turn produced no usable answer and `body` is therefore the
+    /// earlier turn's result after all -- see `sdk_headless.combineTurns`.
     prior_bodies: [][]u8 = &.{},
 
     pub fn deinit(self: *OneShotOutput, allocator: std.mem.Allocator) void {
@@ -3744,11 +3761,41 @@ pub const AgentRuntime = struct {
     /// The caller owns the returned `TurnResult` and frees it with `deinit`.
     pub fn maybeRunBackgroundFollowUpTurn(
         self: *AgentRuntime,
-        /// The final text of the turn this one would follow. A command the
-        /// model reported as deliberately left running buys no turn.
-        first_turn_text: []const u8,
+        /// The turn this one would follow. Its `final_text` decides whether a
+        /// command was reported as deliberately left running (which buys no
+        /// turn), and its `terminal_reason` whether the run has any standing
+        /// left to spend a turn at all.
+        first_turn: *const TurnResult,
         reporter: ?repl.ProgressReporter,
     ) !?TurnResult {
+        // ── A failed turn buys no follow-up ───────────────────────────────
+        //
+        // Fail closed on the pair. A turn that ended for any reason other
+        // than `.completed` produced no answer, and every one of those
+        // reasons is also a reason not to start another turn:
+        //
+        //   * `.max_turns` -- the ROUND BUDGET is spent. The budget is
+        //     per-turn (`max_tool_rounds_override`), so a second turn would
+        //     hand the run a whole fresh budget and `-p --max-turns N` would
+        //     quietly spend 2N rounds.
+        //   * `.max_budget_usd` -- the COST ceiling is spent. Another turn
+        //     spends money past the ceiling the caller set.
+        //   * `.aborted` -- the host interrupted the run. Starting a turn
+        //     after an interrupt is the opposite of what was asked.
+        //   * `.api_error` -- the provider call failed hard; the next one has
+        //     no more reason to succeed.
+        //   * `.no_progress` / `.empty_model_output` /
+        //     `.output_contract_violation` -- the loop stopped itself because
+        //     the model was going nowhere.
+        //
+        // It is also the only thing standing between the documented turn and
+        // LAUNDERING: the run reports the last turn's reason, so a clean
+        // follow-up turn on top of a `.max_turns` first turn turned exit 1 /
+        // `error_max_turns` into exit 0 / `success`. The command is still
+        // waited for on the way out (`detached_commands.awaitBeforeExit`) --
+        // what it does not get is another turn.
+        if (terminalReasonIsFailure(first_turn.terminal_reason)) return null;
+
         if (!agent_tools.shouldTakeBackgroundFollowUpTurn(.{
             .interactive = self.interactive,
             .depth = self.depth,
@@ -3760,7 +3807,7 @@ pub const AgentRuntime = struct {
             // file. (The in-loop hold passes its own round's `allow_tools`
             // because a round CAN have the tool surface withdrawn.)
             .allow_tools = true,
-        }, first_turn_text)) return null;
+        }, first_turn.final_text)) return null;
 
         self.background_follow_up_turns += 1;
         emitProgressFmt(reporter, "waiting for {d} background command(s) to exit, then taking one more turn", .{

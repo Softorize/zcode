@@ -688,6 +688,79 @@ pub fn mapTerminalReason(reason: agent_runtime.TerminalReason) TerminalMapping {
     };
 }
 
+/// The reason a run reports when it took TWO turns and they disagree.
+///
+/// Fail closed: an error outranks a completion in either direction, so
+/// neither turn can launder the other. When both failed the LATER reason
+/// wins, because it is the one whose `final_text` and `api_error_status` the
+/// run reports alongside it and the envelope must not contradict itself.
+pub fn worstTerminalReason(
+    earlier: agent_runtime.TerminalReason,
+    later: agent_runtime.TerminalReason,
+) agent_runtime.TerminalReason {
+    if (agent_runtime.terminalReasonIsFailure(later)) return later;
+    if (agent_runtime.terminalReasonIsFailure(earlier)) return earlier;
+    return later;
+}
+
+/// What a run reports when finished background work started a second turn --
+/// see `agent_runtime.AgentRuntime.maybeRunBackgroundFollowUpTurn`.
+///
+/// The three headless drivers each build a different envelope out of the pair
+/// and each got the combining subtly wrong on their own, so the combining
+/// lives here, once. The per-turn METADATA a driver reports (tool traces,
+/// `api_error_status`, `final_usage`, `compaction_applied`) still comes from
+/// the last turn, which is the turn that produced it; what this decides is
+/// what describes the RUN -- its answer, its outcome, and what it spent.
+pub const CombinedTurns = struct {
+    /// The run's answer.
+    ///
+    /// The LAST turn's text, which is the documented contract -- except when
+    /// that turn produced no usable answer (it failed, or came back blank),
+    /// in which case the turn before it is reported instead. Otherwise a
+    /// provider hiccup, a cost ceiling or a `UserPromptSubmit` hook blocking
+    /// the synthesized follow-up prompt would replace a perfectly good answer
+    /// with an error sentence, and the answer the user actually asked for
+    /// would be lost with nothing printed in its place.
+    final_text: []const u8,
+    /// `worstTerminalReason` over the pair.
+    terminal_reason: agent_runtime.TerminalReason,
+    /// Fail closed, the way `--strict` has to be: a violation in EITHER turn
+    /// is a violation of the run.
+    strict_violation: bool,
+    /// Every agentic round the RUN made, both turns included. `num_turns` is
+    /// what a caller budgets against, so reporting only the last turn's
+    /// rounds would understate what was actually spent.
+    rounds: usize,
+    /// Whether `final_text` came from the follow-up turn, which is exactly
+    /// when the earlier turn's result is still unreported and a `text`-output
+    /// driver has to print it first. False when the follow-up turn's answer
+    /// was discarded, so the earlier result is printed once and only once.
+    reports_prior_result: bool,
+};
+
+pub fn combineTurns(
+    first: *const agent_runtime.TurnResult,
+    follow_up: ?*const agent_runtime.TurnResult,
+) CombinedTurns {
+    const f = follow_up orelse return .{
+        .final_text = first.final_text,
+        .terminal_reason = first.terminal_reason,
+        .strict_violation = first.strict_violation,
+        .rounds = first.rounds,
+        .reports_prior_result = false,
+    };
+    const follow_up_answered = !agent_runtime.terminalReasonIsFailure(f.terminal_reason) and
+        std.mem.trim(u8, f.final_text, " \t\r\n").len > 0;
+    return .{
+        .final_text = if (follow_up_answered) f.final_text else first.final_text,
+        .terminal_reason = worstTerminalReason(first.terminal_reason, f.terminal_reason),
+        .strict_violation = first.strict_violation or f.strict_violation,
+        .rounds = first.rounds + f.rounds,
+        .reports_prior_result = follow_up_answered,
+    };
+}
+
 /// The error arm's documented `errors: string[]` for a turn that ended for
 /// `reason` -- one stable sentence naming WHY the run failed.
 ///
@@ -1666,14 +1739,20 @@ fn runTurn(
     // every other way out of this function.
     runtime.revokeTurnAllowedTools(&tools_grant);
     runtime.restoreTurnSkillRestriction(&skill_mark);
-    var follow_up = try runtime.maybeRunBackgroundFollowUpTurn(first.final_text, reporter);
+    var follow_up = try runtime.maybeRunBackgroundFollowUpTurn(&first, reporter);
     defer if (follow_up) |*f| f.deinit(allocator);
     // "the last turn's result with `json` output": whichever turn ran last is
     // the one this function reports, and it is the ONLY one it reports -- a
     // second envelope on stdout would break the single-object parse a `json`
     // caller is promised. `text` never reaches this module (see the switch in
     // `runOutput`); the legacy text driver prints each turn's result itself.
+    //
+    // `result` is the last turn, and stays the source of the PER-TURN
+    // metadata below (`api_error_status`, `final_usage`, the tool traces).
+    // `combined` is the verdict of the PAIR -- answer, reason, rounds -- and
+    // fails closed in both directions: see `combineTurns`.
     const result: *agent_runtime.TurnResult = if (follow_up) |*f| f else &first;
+    const combined = combineTurns(&first, if (follow_up) |*f| f else null);
 
     // headless-sdk-07/missed-182: map the completed tool traces BEFORE
     // `first`/`follow_up` are freed above, so the ToolEvents own their own
@@ -1695,14 +1774,14 @@ fn runTurn(
     // cli-headless-01: the subtype comes from the turn's own terminal reason,
     // which already covers the round cap. No `--max-turns` override here --
     // see `max_turns_is_not_re_derived` on mapTerminalReason.
-    const seeded = mapTerminalReason(result.terminal_reason);
+    const seeded = mapTerminalReason(combined.terminal_reason);
     var subtype: output.ResultSubtype = seeded.subtype;
     var stop_reason: []const u8 = seeded.stop_reason;
     // The error arm's `errors: string[]`, derived from the typed reason rather
     // than from the answer slot -- see `terminalReasonErrors`. Re-assigned
     // below if the post-turn cost ceiling overrides the subtype, so the array
     // never disagrees with the subtype it ships next to.
-    var errors: []const []const u8 = terminalReasonErrors(result.terminal_reason);
+    var errors: []const []const u8 = terminalReasonErrors(combined.terminal_reason);
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -1749,12 +1828,8 @@ fn runTurn(
             .subtype = subtype,
             .errors = errors,
             .session_id = try allocator.dupe(u8, runtime.session_id),
-            .result_text = try allocator.dupe(u8, result.final_text),
-            // Every agentic round the RUN made, both turns included when
-            // background work started a second one: `num_turns` is what a
-            // caller budgets against, and reporting only the last turn's
-            // rounds would understate what was actually spent.
-            .num_turns = first.rounds + if (follow_up) |f| f.rounds else 0,
+            .result_text = try allocator.dupe(u8, combined.final_text),
+            .num_turns = combined.rounds,
             .total_cost_usd = est_cost,
             .usage = usage,
             .message_usage = usageFromResponse(result.final_usage),
@@ -1770,7 +1845,9 @@ fn runTurn(
             .api_error_status = result.api_error_status,
             // cli-headless-08: the model's own validated payload, not the
             // caller's schema echoed back.
-            .structured_output_json = try structuredOutputFor(allocator, rc.caps.json_schema, result.final_text),
+            // Parsed out of the answer the envelope actually reports, so the
+            // two can never disagree about what the model produced.
+            .structured_output_json = try structuredOutputFor(allocator, rc.caps.json_schema, combined.final_text),
             .uuid = try uuid_mod.allocV4(allocator),
             .final_thinking = if (result.final_thinking) |t| try allocator.dupe(u8, t) else "",
         },
@@ -4424,6 +4501,106 @@ test "cli-headless-01: mapTerminalReason gives every non-completed terminal reas
         output.ResultSubtype.error_max_structured_output_retries,
         mapTerminalReason(.max_structured_output_retries).subtype,
     );
+}
+
+test "terminalReasonAgreesWithSdkMapping: the agent loop's own failure predicate matches this module's" {
+    // `agent_runtime.terminalReasonIsFailure` exists because the agent loop
+    // cannot import this module, and the loop uses it to decide whether a
+    // failed turn may start the documented background follow-up turn. If the
+    // two ever disagree, a reason that exits non-zero here would buy an extra
+    // turn there (or the reverse), so they are pinned to each other.
+    inline for (@typeInfo(agent_runtime.TerminalReason).@"enum".field_values) |value| {
+        const reason: agent_runtime.TerminalReason = @fromBackingInt(@intCast(value));
+        try testing.expectEqual(
+            mapTerminalReason(reason).subtype.isError(),
+            agent_runtime.terminalReasonIsFailure(reason),
+        );
+    }
+}
+
+test "bench-r20 fix-up: combineTurns fails closed on the reason and never discards a good answer" {
+    const traces: []agent_runtime.ToolTrace = &.{};
+    var first: agent_runtime.TurnResult = .{
+        .final_text = @constCast("the answer the user asked for"),
+        .tool_traces = traces,
+        .rounds = 3,
+        .compaction_applied = false,
+        .strict_violation = false,
+        .preprocessor_summary = @constCast(""),
+        .terminal_reason = .completed,
+    };
+
+    // One turn: reported verbatim, and nothing is a "prior" result.
+    {
+        const c = combineTurns(&first, null);
+        try testing.expectEqualStrings("the answer the user asked for", c.final_text);
+        try testing.expectEqual(agent_runtime.TerminalReason.completed, c.terminal_reason);
+        try testing.expectEqual(@as(usize, 3), c.rounds);
+        try testing.expect(!c.reports_prior_result);
+    }
+
+    // The documented case: the follow-up turn answered, so IT is the run's
+    // answer and the first turn's result is a prior result the text drivers
+    // still have to print. Rounds are the pair's.
+    {
+        var follow_up = first;
+        follow_up.final_text = @constCast("the build finished and the tests passed");
+        follow_up.rounds = 2;
+        const c = combineTurns(&first, &follow_up);
+        try testing.expectEqualStrings("the build finished and the tests passed", c.final_text);
+        try testing.expectEqual(agent_runtime.TerminalReason.completed, c.terminal_reason);
+        try testing.expectEqual(@as(usize, 5), c.rounds);
+        try testing.expect(c.reports_prior_result);
+    }
+
+    // LOSS: the follow-up turn failed (provider error, cost ceiling, a
+    // `UserPromptSubmit` hook blocking the synthesized prompt). Its text is a
+    // diagnosis, not an answer, so the first turn's answer is reported
+    // instead -- and reported ONCE, which is what `reports_prior_result`
+    // false buys. The failure is still the run's: fail closed.
+    {
+        var follow_up = first;
+        follow_up.final_text = @constCast("Model error: HTTP 529 overloaded");
+        follow_up.terminal_reason = .api_error;
+        const c = combineTurns(&first, &follow_up);
+        try testing.expectEqualStrings("the answer the user asked for", c.final_text);
+        try testing.expectEqual(agent_runtime.TerminalReason.api_error, c.terminal_reason);
+        try testing.expect(!c.reports_prior_result);
+        try testing.expect(mapTerminalReason(c.terminal_reason).subtype.isError());
+    }
+
+    // A follow-up turn that completed but said nothing is no answer either.
+    {
+        var follow_up = first;
+        follow_up.final_text = @constCast("   \n\t ");
+        const c = combineTurns(&first, &follow_up);
+        try testing.expectEqualStrings("the answer the user asked for", c.final_text);
+        try testing.expect(!c.reports_prior_result);
+    }
+
+    // LAUNDERING: a clean follow-up turn must not turn a failed first turn
+    // into a success. The loop refuses the turn outright (see
+    // `maybeRunBackgroundFollowUpTurn`), and this is the backstop for it.
+    {
+        var failed_first = first;
+        failed_first.terminal_reason = .max_turns;
+        var follow_up = first;
+        follow_up.final_text = @constCast("the build finished");
+        const c = combineTurns(&failed_first, &follow_up);
+        try testing.expectEqual(agent_runtime.TerminalReason.max_turns, c.terminal_reason);
+        try testing.expect(mapTerminalReason(c.terminal_reason).subtype.isError());
+    }
+
+    // `--strict` fails closed across the pair in both directions.
+    {
+        var violating_first = first;
+        violating_first.strict_violation = true;
+        var clean_follow_up = first;
+        try testing.expect(combineTurns(&violating_first, &clean_follow_up).strict_violation);
+        var violating_follow_up = first;
+        violating_follow_up.strict_violation = true;
+        try testing.expect(combineTurns(&first, &violating_follow_up).strict_violation);
+    }
 }
 
 test "cli-headless-01: LIVE a hard provider failure emits an error result, not subtype success" {
