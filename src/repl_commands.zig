@@ -4810,6 +4810,7 @@ fn appendConfiguredCatalogFromString(
     list: *std.array_list.Managed(ModelCatalogItem),
     raw_models: []const u8,
     default_context: usize,
+    default_source: CatalogSource,
 ) !void {
     var body = std.mem.trim(u8, raw_models, " \t\r\n");
     if (body.len == 0) return;
@@ -4824,16 +4825,26 @@ fn appendConfiguredCatalogFromString(
 
         var model_id = token;
         var context_window = default_context;
+        // An `id:window` entry in `available_models` is a window a human
+        // wrote for THAT id specifically, so it enters at the explicit
+        // tier even when the global `model_context_window` did not; an
+        // entry with no window inherits whatever tier that global is on.
+        var source = default_source;
         if (std.mem.lastIndexOfScalar(u8, token, ':')) |idx| {
             const maybe_id = std.mem.trim(u8, token[0..idx], " \t");
             const maybe_ctx = std.mem.trim(u8, token[idx + 1 ..], " \t");
             if (maybe_id.len > 0 and maybe_ctx.len > 0) {
-                context_window = std.fmt.parseInt(usize, maybe_ctx, 10) catch default_context;
+                if (std.fmt.parseInt(usize, maybe_ctx, 10)) |parsed| {
+                    context_window = parsed;
+                    source = .configured_explicit;
+                } else |_| {
+                    context_window = default_context;
+                }
                 model_id = maybe_id;
             }
         }
 
-        try appendCatalogModel(allocator, list, model_id, context_window, .configured);
+        try appendCatalogModel(allocator, list, model_id, context_window, source);
     }
 }
 
@@ -4845,12 +4856,17 @@ fn appendConfiguredCatalogModels(
     list: *std.array_list.Managed(ModelCatalogItem),
 ) !void {
     const ctx = cfg.model_context_window;
+    // `.configured_explicit` only when a config file actually names
+    // `model_context_window`; otherwise this is the built-in default and
+    // a window the server reports is better information. See
+    // `context_window.Source`.
+    const src = context_window_mod.configuredSource(cfg);
 
-    try appendCatalogModel(allocator, list, active_model, ctx, .configured);
-    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx);
+    try appendCatalogModel(allocator, list, active_model, ctx, src);
+    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx, src);
 
     if (std.mem.eql(u8, cfg.default_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.default_model, ctx, src);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
         // `fallback_model` is a comma-separated chain, so every entry is a
@@ -4858,11 +4874,11 @@ fn appendConfiguredCatalogModels(
         // field as a whole is not a model id.
         var chain = fallback_model_mod.iterate(cfg.fallback_model);
         while (chain.next()) |entry| {
-            try appendCatalogModel(allocator, list, entry, ctx, .configured);
+            try appendCatalogModel(allocator, list, entry, ctx, src);
         }
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, src);
     }
 }
 
@@ -4957,7 +4973,7 @@ pub fn resolveModelCatalogForProvider(
     }
 
     if (catalog.items.len == 0) {
-        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, .configured);
+        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, context_window_mod.configuredSource(cfg));
     }
 
     return catalog.toOwnedSlice();

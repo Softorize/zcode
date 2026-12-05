@@ -161,6 +161,15 @@ comptime {
     _ = @import("core/telemetry_attributes.zig");
     _ = @import("core/prompt_analysis.zig");
     _ = @import("core/autocompact_threshold.zig");
+    // context_window holds the catalog's window arithmetic and the one
+    // write to `cfg.model_context_window`, which is the compaction
+    // budget, the context meter and `modelUsage.contextWindow`. It is
+    // imported at file scope by agent_runtime.zig and repl_commands.zig,
+    // both of which are registered below, so the explicit entry is the
+    // same orphan-discovery safety net as `core/at_file_refs.zig`'s
+    // above -- nothing this load-bearing should depend on another
+    // module continuing to import it for its tests to run at all.
+    _ = @import("core/context_window.zig");
     _ = @import("core/post_compact_files.zig");
     _ = @import("core/context_management.zig");
     _ = @import("core/context_room.zig");

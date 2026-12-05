@@ -51,6 +51,68 @@ pub const Flavor = enum {
     }
 };
 
+/// WHOSE catalog a `/v1/models` body is, which is a different question
+/// from `Flavor` and the one that decides whether a model id may be
+/// filtered.
+///
+///   `.openai_hosted`   -- api.openai.com itself. Its catalog mixes chat
+///                         models with embeddings, audio, image and
+///                         moderation models, the names are OpenAI's own
+///                         and known, and `isLikelyChatModel` can
+///                         therefore prune it safely.
+///   `.operator_named`  -- any other origin: vLLM, llama.cpp, LM Studio,
+///                         Ollama's compat route, an OpenRouter-shaped
+///                         gateway, a corporate proxy. The ids are
+///                         whatever the operator named their weights, so
+///                         no heuristic can place them and every id the
+///                         server lists is one it serves.
+///
+/// bench-r19: this split is the whole bug. The filter used to key off
+/// `Flavor`, so pointing the `openai` provider at a vLLM server --
+/// `OPENAI_BASE_URL` / `provider_base_url`, which is the documented way
+/// to route Claude-Code-shaped tools at a self-hosted endpoint -- ran a
+/// hosted-OpenAI name heuristic over the operator's own model ids. A
+/// name like `zephyr-9.9-flash` matches no prefix and carries no `/` and
+/// no `:`, so a perfectly well-formed one-model vLLM listing filtered
+/// down to zero, reported `error.NoModels` as a PARSE failure on every
+/// single run, and fell back to advertising `gpt-4.1` for a server that
+/// has never served it. The window the server reported
+/// (`max_model_len: 262144`) went with it, so the session kept the
+/// 200,000-token config default for its compaction threshold, its status
+/// line and `modelUsage.contextWindow`.
+pub const Catalog = enum { openai_hosted, operator_named };
+
+/// The host part of `url`, lowercase-comparable, with any scheme,
+/// userinfo, port and path removed. Empty when there is nothing to take.
+fn urlHost(url: []const u8) []const u8 {
+    var rest = std.mem.trim(u8, url, " \t\r\n");
+    if (std.mem.indexOf(u8, rest, "://")) |i| rest = rest[i + 3 ..];
+    if (std.mem.indexOfScalar(u8, rest, '/')) |i| rest = rest[0..i];
+    // Credentials in the authority, if any, precede the host.
+    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |i| rest = rest[i + 1 ..];
+    // A bracketed IPv6 literal keeps its brackets and cannot have its
+    // colons mistaken for a port separator.
+    if (std.mem.startsWith(u8, rest, "[")) {
+        if (std.mem.indexOfScalar(u8, rest, ']')) |i| return rest[0 .. i + 1];
+        return rest;
+    }
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |i| rest = rest[0..i];
+    return rest;
+}
+
+/// Which catalog the endpoint at `base_url` is serving.
+///
+/// Only OpenAI's own API host counts as hosted. Anything else -- a
+/// gateway that proxies OpenAI included -- is operator-named: a proxy is
+/// free to expose a renamed or trimmed catalog, and the operator who
+/// pointed zcode at it is the one who knows what it serves.
+fn catalogFor(base_url: []const u8) Catalog {
+    const host = urlHost(base_url);
+    if (host.len == 0) return .operator_named;
+    if (std.ascii.eqlIgnoreCase(host, "api.openai.com")) return .openai_hosted;
+    return .operator_named;
+}
+
 /// What an OpenAI-compatible server gets in its Authorization header
 /// when no key is configured. vLLM, llama.cpp and LM Studio ignore the
 /// header entirely unless started with `--api-key`; sending a fixed
@@ -178,14 +240,47 @@ fn deinit(ctx: *anyopaque, allocator: std.mem.Allocator) void {
     allocator.destroy(self);
 }
 
+/// Has this process already warned that model discovery failed?
+///
+/// bench-r19: a custom endpoint whose model ids zcode cannot place is the
+/// NORMAL case for a self-hosted server, and it used to put a `warn` line
+/// on stderr for every single invocation -- so `zcode -p` could not be
+/// used in a pipeline without filtering zcode's own noise, and the line
+/// cried wolf about a body that had parsed perfectly. A genuine failure
+/// (the endpoint is unreachable, or answers something that is not an
+/// OpenAI model list) is still worth saying, once, with the reason;
+/// repeating it per listing inside one session tells the operator
+/// nothing new. Per PROCESS rather than per adapter, because a session
+/// builds a fresh adapter for the startup probe, for `/model` and for
+/// each `zcode models`, all against the same endpoint.
+///
+/// Plain `var`, like `agent_runtime.startup_context_window_probed`: the
+/// only race two threads can lose here is emitting the warning twice.
+var discovery_warning_emitted: bool = false;
+
+/// Reset the once-per-session latch. Tests only.
+fn resetDiscoveryWarningForTest() void {
+    discovery_warning_emitted = false;
+}
+
+fn warnDiscoveryOnce(flavor: Flavor, stage: []const u8, err: anyerror) void {
+    if (discovery_warning_emitted) return;
+    discovery_warning_emitted = true;
+    std.log.warn(
+        "{s}: model discovery {s}: {s}; using the configured model and context window instead",
+        .{ flavor.providerName(), stage, @errorName(err) },
+    );
+}
+
 fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo {
     const self: *OpenAIAdapter = @ptrCast(@alignCast(ctx));
+    const catalog = catalogFor(self.base_url);
 
     // `.cloud` with no key cannot discover anything, so it does not try.
     // `.compatible` always tries: these servers answer /v1/models
     // unauthenticated, and it is the only way to learn the model id and
     // the context window the operator actually loaded.
-    const key = self.credential() catch return staticModels(allocator, self.flavor);
+    const key = self.credential() catch return staticModels(allocator, self.flavor, catalog);
 
     const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
     defer allocator.free(auth);
@@ -194,17 +289,28 @@ fn listModels(ctx: *anyopaque, allocator: std.mem.Allocator) ![]types.ModelInfo 
     defer allocator.free(endpoint);
 
     const raw = common.callHttpWithPolicy(allocator, .GET, endpoint, &.{auth}, null, self.listTimeoutMs(), self.flavor.egressPolicy()) catch |err| {
-        std.log.warn("{s}: model discovery failed: {s}", .{ self.flavor.providerName(), @errorName(err) });
-        return staticModels(allocator, self.flavor);
+        // Genuine failure: nothing came back at all.
+        warnDiscoveryOnce(self.flavor, "failed", err);
+        return staticModels(allocator, self.flavor, catalog);
     };
     {
         defer allocator.free(raw);
-        if (parseDiscoveredModels(allocator, raw, self.flavor)) |models| return models else |err| {
-            std.log.warn("{s}: model discovery parse failed ({s}); falling back to built-in list", .{ self.flavor.providerName(), @errorName(err) });
+        if (parseDiscoveredModels(allocator, raw, self.flavor, catalog)) |models| return models else |err| switch (err) {
+            // The body WAS an OpenAI model list; it just named nothing
+            // this endpoint can be used with. That is a fact about the
+            // server, not a failure of discovery, and on an endpoint
+            // serving one unknown model it was the common case.
+            error.NoModels => std.log.debug(
+                "{s}: /v1/models listed no usable model",
+                .{self.flavor.providerName()},
+            ),
+            // Non-JSON, or JSON that is not a model list: an HTML error
+            // page from a proxy, a login redirect, a bare `{}`.
+            else => warnDiscoveryOnce(self.flavor, "could not parse the /v1/models response", err),
         }
     }
 
-    return staticModels(allocator, self.flavor);
+    return staticModels(allocator, self.flavor, catalog);
 }
 
 fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
@@ -411,46 +517,82 @@ fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {
     defer freeModelInfos(allocator, models);
 }
 
+/// What a listing falls back to when discovery could not answer.
+///
+/// `.openai_hosted` has an honest built-in list: those two ids exist on
+/// api.openai.com whatever the listing said. Nowhere else does. An
+/// operator-named endpoint serves what the operator loaded, so naming
+/// `gpt-4.1` there is not a conservative default but a wrong answer:
+/// `/model` offers a model that cannot exist, and -- the way this was
+/// actually found -- `core/context_window.zig`'s startup probe gets a
+/// catalog that does not contain the session's own model id, so the
+/// window the server reported never reaches `cfg.model_context_window`.
+/// An empty list leaves `/model` and `zcode models` saying nothing was
+/// discovered, which is true.
+fn fallbackCatalogIsHonest(flavor: Flavor, catalog: Catalog) bool {
+    return flavor == .cloud and catalog == .openai_hosted;
+}
+
 const freeModelInfos = common.freeModelInfos;
 
 /// What the cloud provider's own models carry when nothing was
 /// discovered.
 const default_context_window: usize = 128_000;
 
-fn staticModels(allocator: std.mem.Allocator, flavor: Flavor) ![]types.ModelInfo {
+fn staticModels(allocator: std.mem.Allocator, flavor: Flavor, catalog: Catalog) ![]types.ModelInfo {
     var out = std.array_list.Managed(types.ModelInfo).init(allocator);
     errdefer common.freeAndDeinitModelList(&out, allocator);
-    // A compatible endpoint serves whatever the operator loaded, so
-    // there is no honest built-in list: guessing `gpt-4.1` would offer a
-    // model that cannot exist there. An empty list leaves `/model` and
-    // `zcode models` saying nothing was discovered, which is true.
-    if (flavor == .compatible) return out.toOwnedSlice();
+    if (!fallbackCatalogIsHonest(flavor, catalog)) return out.toOwnedSlice();
     try common.appendModelInfoOwned(allocator, &out, "gpt-4.1", "openai", default_context_window);
     try common.appendModelInfoOwned(allocator, &out, "gpt-4.1-mini", "openai", default_context_window);
     return out.toOwnedSlice();
 }
 
-fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8, flavor: Flavor) ![]types.ModelInfo {
+/// Read the standard `/v1/models` list shape, tolerantly.
+///
+/// The only fields this needs are `data` and each entry's `id`, both of
+/// which every OpenAI-compatible server publishes. Everything else an
+/// entry carries -- vLLM's `root`/`parent`/`permission[]`, llama.cpp's
+/// `meta`, a gateway's pricing block -- is ignored rather than refused,
+/// and an entry that is unusable (not an object, no string `id`) is
+/// skipped rather than failing the whole listing: one malformed row in a
+/// hundred must not cost the other ninety-nine.
+fn parseDiscoveredModels(
+    allocator: std.mem.Allocator,
+    json: []const u8,
+    flavor: Flavor,
+    catalog: Catalog,
+) ![]types.ModelInfo {
     var parsed = try parse_helpers.parseJsonBounded(std.json.Value, allocator, json);
     defer parsed.deinit();
 
-    if (parsed.value != .object) return error.InvalidResponse;
-    const data = parsed.value.object.get("data") orelse return error.InvalidResponse;
-    if (data != .array) return error.InvalidResponse;
+    // `{"object":"list","data":[...]}` is the documented shape. A bare
+    // top-level array is accepted too: some gateways answer that way,
+    // and the entries inside are identical.
+    const entries = switch (parsed.value) {
+        .array => |items| items.items,
+        .object => |obj| blk: {
+            const data = obj.get("data") orelse return error.InvalidResponse;
+            if (data != .array) return error.InvalidResponse;
+            break :blk data.array.items;
+        },
+        else => return error.InvalidResponse,
+    };
 
     var out = std.array_list.Managed(types.ModelInfo).init(allocator);
     errdefer common.freeAndDeinitModelList(&out, allocator);
 
-    for (data.array.items) |item| {
+    for (entries) |item| {
         if (item != .object) continue;
         const id = item.object.get("id") orelse continue;
         if (id != .string) continue;
-        // A compatible endpoint's model id is whatever the operator
+        const model_id = std.mem.trim(u8, id.string, " \t\r\n");
+        if (model_id.len == 0) continue;
+        // An operator-named endpoint's model id is whatever the operator
         // named their weights, so the chat-model heuristic -- which
         // exists to filter OpenAI's embedding and audio models out of a
-        // long catalog -- cannot be applied to it. These servers serve
-        // one or two models and they are the ones to use.
-        if (flavor == .cloud and !isLikelyChatModel(id.string)) continue;
+        // long HOSTED catalog -- cannot be applied to it. See `Catalog`.
+        if (catalog == .openai_hosted and !isLikelyChatModel(model_id)) continue;
 
         // A window the server reported is authoritative; the 128k cloud
         // fallback is a guess and must not displace a configured
@@ -459,7 +601,7 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8, flavor:
         try common.appendModelInfoOwnedWithWindowAuthority(
             allocator,
             &out,
-            id.string,
+            model_id,
             flavor.providerName(),
             reported orelse default_context_window,
             reported != null,
@@ -481,15 +623,72 @@ fn parseDiscoveredModels(allocator: std.mem.Allocator, json: []const u8, flavor:
 /// `context_window`. Without this every discovered model inherited the
 /// 128k OpenAI default, so an operator serving a 262144-token model was
 /// silently held to 128k and one serving 8k would have overflowed.
+///
+/// bench-r19: the key list is now the full documented set, and it is
+/// ordered SERVED-WINDOW-FIRST, because several servers publish both the
+/// window they are running with and the model's nominal one and only the
+/// former is a budget:
+///
+///   * `max_model_len`          -- vLLM, the `--max-model-len` it started with;
+///   * `loaded_context_length`  -- LM Studio, the window the loaded copy has;
+///   * `context_length`         -- OpenRouter, and llama.cpp-shaped servers;
+///   * `context_window`         -- gateways that spell it this way;
+///   * `max_context_length`     -- LM Studio, the model's nominal window;
+///   * `top_provider.context_length` -- OpenRouter's per-route block;
+///   * `meta.n_ctx`             -- llama.cpp, the context it was launched with;
+///   * `meta.n_ctx_train`       -- llama.cpp, what the weights were trained at.
+///
+/// A nominal window is still better than the 128k adapter default, so the
+/// nominal keys are read rather than ignored -- they just lose to a
+/// served one on the same entry.
 fn discoveredContextWindow(entry: std.json.ObjectMap) ?usize {
-    const keys = [_][]const u8{ "max_model_len", "context_length", "context_window" };
-    for (keys) |key| {
-        const value = entry.get(key) orelse continue;
-        if (value != .integer) continue;
-        if (value.integer <= 0) continue;
-        return @intCast(value.integer);
+    const flat = [_][]const u8{
+        "max_model_len",
+        "loaded_context_length",
+        "context_length",
+        "context_window",
+        "max_context_length",
+    };
+    for (flat) |key| {
+        if (positiveTokenCount(entry.get(key))) |n| return n;
+    }
+    // Nested shapes. Each is read only when the parent is an object, so
+    // a server that puts a string or null there is simply skipped.
+    const nested = [_]struct { parent: []const u8, child: []const u8 }{
+        .{ .parent = "top_provider", .child = "context_length" },
+        .{ .parent = "meta", .child = "n_ctx" },
+        .{ .parent = "meta", .child = "n_ctx_train" },
+    };
+    for (nested) |pair| {
+        const parent = entry.get(pair.parent) orelse continue;
+        if (parent != .object) continue;
+        if (positiveTokenCount(parent.object.get(pair.child))) |n| return n;
     }
     return null;
+}
+
+/// A JSON number read as a positive token count, or null when the value
+/// is absent, null, a string, negative or zero.
+///
+/// `.float` is accepted when it is integral: a JSON encoder that writes
+/// `262144.0` is describing the same window as one that writes `262144`,
+/// and refusing it would silently cost the operator their real budget. A
+/// fractional value is nonsense for a token count and is refused.
+fn positiveTokenCount(value: ?std.json.Value) ?usize {
+    const v = value orelse return null;
+    switch (v) {
+        .integer => |n| {
+            if (n <= 0) return null;
+            return @intCast(n);
+        },
+        .float => |f| {
+            if (!(f >= 1)) return null;
+            if (f != @floor(f)) return null;
+            if (f > @as(f64, @floatFromInt(std.math.maxInt(u53)))) return null;
+            return @intFromFloat(f);
+        },
+        else => return null,
+    }
 }
 
 fn isLikelyChatModel(id: []const u8) bool {
@@ -714,7 +913,7 @@ test "model discovery carries the compatible endpoint's own id and window" {
         "{\"object\":\"list\",\"data\":[{\"id\":\"my-org/local-model-32b\",\"object\":\"model\"," ++
         "\"owned_by\":\"vllm\",\"max_model_len\":262144}]}";
 
-    const models = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    const models = try parseDiscoveredModels(testing.allocator, body, .compatible, .operator_named);
     defer common.freeModelInfos(testing.allocator, models);
 
     try testing.expectEqual(@as(usize, 1), models.len);
@@ -736,7 +935,7 @@ test "a fallback window is not reported as the server's answer" {
         "{\"object\":\"list\",\"data\":[{\"id\":\"no-window-reported\",\"object\":\"model\"}," ++
         "{\"id\":\"with-window\",\"context_length\":8192}]}";
 
-    const models = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    const models = try parseDiscoveredModels(testing.allocator, body, .compatible, .operator_named);
     defer common.freeModelInfos(testing.allocator, models);
 
     try testing.expectEqual(@as(usize, 2), models.len);
@@ -746,35 +945,322 @@ test "a fallback window is not reported as the server's answer" {
     try testing.expect(models[1].window_is_authoritative);
 }
 
-test "model discovery keeps filtering OpenAI's catalog on the cloud flavor" {
+test "model discovery keeps filtering OpenAI's own hosted catalog" {
     const body =
         "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4.1\"}," ++
         // `local-model-32b` is deliberately not an OpenAI-shaped name
-        // and carries no `org/model` slash, so the cloud filter rejects
-        // it; see `isLikelyChatModel`.
+        // and carries no `org/model` slash, so the hosted-catalog filter
+        // rejects it; see `isLikelyChatModel`.
         "{\"id\":\"text-embedding-3-large\"},{\"id\":\"local-model-32b\"}]}";
 
-    const cloud = try parseDiscoveredModels(testing.allocator, body, .cloud);
+    const cloud = try parseDiscoveredModels(testing.allocator, body, .cloud, .openai_hosted);
     defer common.freeModelInfos(testing.allocator, cloud);
     try testing.expectEqual(@as(usize, 1), cloud.len);
     try testing.expectEqualStrings("gpt-4.1", cloud[0].id);
     try testing.expectEqual(@as(usize, default_context_window), cloud[0].context_window);
 
-    // The compatible flavor takes the list as given: the operator's
-    // model ids are not OpenAI's and cannot be pattern-matched.
-    const compatible = try parseDiscoveredModels(testing.allocator, body, .compatible);
+    // An operator-named endpoint's list is taken as given: the ids are
+    // the operator's own and cannot be pattern-matched.
+    const compatible = try parseDiscoveredModels(testing.allocator, body, .compatible, .operator_named);
     defer common.freeModelInfos(testing.allocator, compatible);
     try testing.expectEqual(@as(usize, 3), compatible.len);
 }
 
-test "staticModels offers no invented models for a compatible endpoint" {
-    const compatible = try staticModels(testing.allocator, .compatible);
+test "staticModels offers no invented models for an operator-named endpoint" {
+    const compatible = try staticModels(testing.allocator, .compatible, .operator_named);
     defer common.freeModelInfos(testing.allocator, compatible);
     try testing.expectEqual(@as(usize, 0), compatible.len);
 
-    const cloud = try staticModels(testing.allocator, .cloud);
+    // bench-r19: the `openai` provider pointed at a self-hosted server
+    // is the same situation, and used to fall back to `gpt-4.1` --
+    // offering a model the server has never served, and handing the
+    // startup context-window probe a catalog without the session's own
+    // model in it.
+    const cloud_custom = try staticModels(testing.allocator, .cloud, .operator_named);
+    defer common.freeModelInfos(testing.allocator, cloud_custom);
+    try testing.expectEqual(@as(usize, 0), cloud_custom.len);
+
+    const cloud = try staticModels(testing.allocator, .cloud, .openai_hosted);
     defer common.freeModelInfos(testing.allocator, cloud);
     try testing.expect(cloud.len > 0);
+}
+
+// --- bench-r19: OpenAI-compatible model discovery ---------------------
+//
+// Every body below is hand-written to the shape the server's OWN public
+// documentation describes, with invented model ids and windows. None of
+// it is a captured response.
+
+test "catalogFor: only OpenAI's own host owns the hosted catalog" {
+    // The `.cloud` default, in both spellings `normalizeBaseUrl` yields.
+    try testing.expectEqual(Catalog.openai_hosted, catalogFor("https://api.openai.com"));
+    try testing.expectEqual(Catalog.openai_hosted, catalogFor("https://api.openai.com/v1"));
+    try testing.expectEqual(Catalog.openai_hosted, catalogFor("https://API.OpenAI.com"));
+
+    // Everything an operator can point `OPENAI_BASE_URL` at. A gateway
+    // that merely proxies OpenAI counts as operator-named: it is free to
+    // rename or trim the catalog it exposes.
+    try testing.expectEqual(Catalog.operator_named, catalogFor("http://127.0.0.1:18080"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor("http://localhost:8000/v1"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor("https://gw.internal/openai"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor("https://openrouter.ai/api"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor("http://[::1]:8080"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor(""));
+
+    // A lookalike host must not inherit the hosted catalog's filter.
+    try testing.expectEqual(Catalog.operator_named, catalogFor("https://api.openai.com.evil.test"));
+    try testing.expectEqual(Catalog.operator_named, catalogFor("https://not-api.openai.com"));
+}
+
+test "urlHost strips scheme, userinfo, port and path" {
+    try testing.expectEqualStrings("api.openai.com", urlHost("https://api.openai.com/v1/models"));
+    try testing.expectEqualStrings("h.example", urlHost("http://user:pw@h.example:8080/x"));
+    try testing.expectEqualStrings("[::1]", urlHost("http://[::1]:8080/v1"));
+    try testing.expectEqualStrings("127.0.0.1", urlHost("127.0.0.1:18080"));
+    try testing.expectEqualStrings("", urlHost("   "));
+}
+
+test "a vLLM listing of one operator-named model survives the openai provider" {
+    // THE bench-r19 regression. vLLM's documented `/v1/models` entry
+    // carries `root`, `parent`, `permission[]` and `max_model_len`
+    // alongside the standard fields, and the id is whatever the operator
+    // named their weights. Under the old code this body filtered down to
+    // zero models on the `openai` provider -- `isLikelyChatModel` knows
+    // no `zephyr-` prefix, and the id has neither `/` nor `:` -- so the
+    // adapter reported `error.NoModels`, warned about a "parse failure"
+    // on every run, and advertised `gpt-4.1` for a server that has never
+    // served it. The 262144-token window went with it.
+    const body =
+        \\{"object":"list","data":[{"id":"zephyr-9.9-flash","object":"model",
+        \\"created":1700000000,"owned_by":"vllm","root":"/model","parent":null,
+        \\"max_model_len":262144,"permission":[{"id":"modelperm-abc","object":
+        \\"model_permission","created":1700000000,"allow_sampling":true,
+        \\"allow_logprobs":true,"allow_view":true,"allow_fine_tuning":false,
+        \\"organization":"*","group":null,"is_blocking":false}]}]}
+    ;
+
+    for ([_]Flavor{ .cloud, .compatible }) |flavor| {
+        const models = try parseDiscoveredModels(testing.allocator, body, flavor, .operator_named);
+        defer common.freeModelInfos(testing.allocator, models);
+        try testing.expectEqual(@as(usize, 1), models.len);
+        try testing.expectEqualStrings("zephyr-9.9-flash", models[0].id);
+        try testing.expectEqual(@as(usize, 262_144), models[0].context_window);
+        // Authoritative, which is what lets it reach
+        // `cfg.model_context_window` past the 200,000 config default.
+        try testing.expect(models[0].window_is_authoritative);
+    }
+}
+
+test "discovery reads the context field each documented server publishes" {
+    const cases = [_]struct {
+        what: []const u8,
+        entry: []const u8,
+        want: usize,
+    }{
+        // vLLM: the `--max-model-len` the server was started with.
+        .{ .what = "vllm", .entry =
+        \\{"id":"m","object":"model","owned_by":"vllm","max_model_len":32768}
+        , .want = 32_768 },
+        // LM Studio: the window the loaded copy actually has, which it
+        // publishes alongside the model's nominal one. The loaded value
+        // is the budget, so it has to win.
+        .{ .what = "lmstudio", .entry =
+        \\{"id":"m","object":"model","max_context_length":131072,"loaded_context_length":16384}
+        , .want = 16_384 },
+        // ... and the nominal one alone is still better than a guess.
+        .{ .what = "lmstudio nominal only", .entry =
+        \\{"id":"m","object":"model","max_context_length":131072}
+        , .want = 131_072 },
+        // OpenRouter: `context_length`, flat.
+        .{ .what = "openrouter", .entry =
+        \\{"id":"org/m","object":"model","context_length":200000,"pricing":{"prompt":"0.000003"}}
+        , .want = 200_000 },
+        // OpenRouter: the per-route block, when the flat field is absent.
+        .{ .what = "openrouter top_provider", .entry =
+        \\{"id":"org/m","object":"model","top_provider":{"context_length":64000,"is_moderated":false}}
+        , .want = 64_000 },
+        // llama.cpp: `meta.n_ctx` is the context it was launched with,
+        // `meta.n_ctx_train` what the weights were trained at.
+        .{ .what = "llama.cpp", .entry =
+        \\{"id":"m.gguf","object":"model","owned_by":"llamacpp","meta":{"n_vocab":32000,"n_ctx_train":32768,"n_ctx":8192,"n_embd":4096}}
+        , .want = 8_192 },
+        .{ .what = "llama.cpp train only", .entry =
+        \\{"id":"m.gguf","object":"model","meta":{"n_ctx_train":32768}}
+        , .want = 32_768 },
+        // A gateway that spells it `context_window`.
+        .{ .what = "gateway", .entry =
+        \\{"id":"m","context_window":16384}
+        , .want = 16_384 },
+        // An encoder that writes an integral JSON float.
+        .{ .what = "float", .entry =
+        \\{"id":"m","max_model_len":262144.0}
+        , .want = 262_144 },
+    };
+
+    for (cases) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        defer parsed.deinit();
+        const got = discoveredContextWindow(parsed.value.object);
+        testing.expectEqual(@as(?usize, c.want), got) catch |err| {
+            std.debug.print("case '{s}' got {?d}\n", .{ c.what, got });
+            return err;
+        };
+    }
+}
+
+test "a nonsense context field is ignored rather than believed" {
+    const bad = [_][]const u8{
+        \\{"id":"m","max_model_len":null}
+        ,
+        \\{"id":"m","max_model_len":"262144"}
+        ,
+        \\{"id":"m","max_model_len":-1}
+        ,
+        \\{"id":"m","max_model_len":0}
+        ,
+        // Fractional is not a token count.
+        \\{"id":"m","context_length":1.5}
+        ,
+        // A nested shape whose parent is not an object.
+        \\{"id":"m","meta":"n_ctx=8192"}
+        ,
+        \\{"id":"m","top_provider":null}
+        ,
+    };
+    for (bad) |entry| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, entry, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(?usize, null), discoveredContextWindow(parsed.value.object));
+    }
+}
+
+test "discovery tolerates unknown fields, odd rows and a bare array body" {
+    // Unknown top-level and per-entry fields, one row that is not an
+    // object, one with no id, one with a non-string id, one with a blank
+    // id: the usable rows still come back. A server that adds a field
+    // tomorrow must not cost an operator their model list.
+    const body =
+        \\{"object":"list","next_page":null,"usage":{"tokens":0},"data":[
+        \\"not-an-object",
+        \\{"object":"model"},
+        \\{"id":42},
+        \\{"id":"   "},
+        \\{"id":"good-a","object":"model","unknown_field":{"nested":[1,2]},"max_model_len":4096},
+        \\{"id":"  good-b  ","object":"model"}]}
+    ;
+    const models = try parseDiscoveredModels(testing.allocator, body, .compatible, .operator_named);
+    defer common.freeModelInfos(testing.allocator, models);
+    try testing.expectEqual(@as(usize, 2), models.len);
+    try testing.expectEqualStrings("good-a", models[0].id);
+    try testing.expectEqual(@as(usize, 4096), models[0].context_window);
+    // An id is trimmed, not rejected for its padding.
+    try testing.expectEqualStrings("good-b", models[1].id);
+
+    // Some gateways answer with the bare array. Same entries, same read.
+    const bare =
+        \\[{"id":"good-a","max_model_len":4096}]
+    ;
+    const from_array = try parseDiscoveredModels(testing.allocator, bare, .compatible, .operator_named);
+    defer common.freeModelInfos(testing.allocator, from_array);
+    try testing.expectEqual(@as(usize, 1), from_array.len);
+    try testing.expectEqualStrings("good-a", from_array[0].id);
+}
+
+test "an empty or unusable listing is told apart from a broken one" {
+    // `error.NoModels` means the body WAS a model list and named nothing
+    // usable. `listModels` logs that at debug and stays quiet, because
+    // on a one-model endpoint whose id zcode cannot place it was the
+    // common case and it warned on every run.
+    const empty =
+        \\{"object":"list","data":[]}
+    ;
+    try testing.expectError(error.NoModels, parseDiscoveredModels(testing.allocator, empty, .compatible, .operator_named));
+
+    // Everything below is a genuine failure to parse a model list -- the
+    // only case that still warns, and then once per session.
+    const broken = [_][]const u8{
+        "<html><body>502 Bad Gateway</body></html>",
+        \\{"error":{"message":"invalid api key","type":"auth"}}
+        ,
+        \\{"object":"list","data":{"id":"m"}}
+        ,
+        \\"a string"
+        ,
+    };
+    for (broken) |body| {
+        const result = parseDiscoveredModels(testing.allocator, body, .compatible, .operator_named);
+        if (result) |models| {
+            common.freeModelInfos(testing.allocator, models);
+            std.debug.print("expected a parse error for: {s}\n", .{body});
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expect(err != error.NoModels);
+        }
+    }
+}
+
+test "the discovery warning is emitted at most once per session" {
+    resetDiscoveryWarningForTest();
+    defer resetDiscoveryWarningForTest();
+
+    try testing.expect(!discovery_warning_emitted);
+    warnDiscoveryOnce(.cloud, "failed", error.ConnectionRefused);
+    try testing.expect(discovery_warning_emitted);
+    // A second, third and fourth listing in the same process -- the
+    // startup probe, `/model`, `zcode models` -- say nothing more.
+    warnDiscoveryOnce(.cloud, "failed", error.ConnectionRefused);
+    warnDiscoveryOnce(.compatible, "could not parse the /v1/models response", error.InvalidResponse);
+    warnDiscoveryOnce(.compatible, "failed", error.Timeout);
+    try testing.expect(discovery_warning_emitted);
+}
+
+test "the hosted catalog's filter never reaches an operator-named endpoint" {
+    // The two halves of the split, on one body. An embedding model is
+    // pruned from OpenAI's own catalog and KEPT on an operator's, because
+    // on an operator's endpoint the name proves nothing: `isLikelyChatModel`
+    // is a fact about OpenAI's naming, not about the world.
+    const body =
+        \\{"object":"list","data":[{"id":"gpt-4.1"},{"id":"text-embedding-3-small"},
+        \\{"id":"zephyr-9.9-flash","max_model_len":262144}]}
+    ;
+    const hosted = try parseDiscoveredModels(testing.allocator, body, .cloud, .openai_hosted);
+    defer common.freeModelInfos(testing.allocator, hosted);
+    try testing.expectEqual(@as(usize, 1), hosted.len);
+    try testing.expectEqualStrings("gpt-4.1", hosted[0].id);
+
+    const operator = try parseDiscoveredModels(testing.allocator, body, .cloud, .operator_named);
+    defer common.freeModelInfos(testing.allocator, operator);
+    try testing.expectEqual(@as(usize, 3), operator.len);
+    try testing.expectEqualStrings("zephyr-9.9-flash", operator[2].id);
+    try testing.expectEqual(@as(usize, 262_144), operator[2].context_window);
+}
+
+test "a configured base URL decides the catalog, not the provider name" {
+    // The `openai` provider with its default base URL is the hosted
+    // catalog; the same provider with `provider_base_url` /
+    // `OPENAI_BASE_URL` pointed at a server is not. This is the pairing
+    // `listModels` makes, asserted on the adapter it would make it from.
+    var hosted = try create(testing.allocator, .{
+        .name = "openai",
+        .api_key = "k", // sast: allow -- test fixture, not a real key
+        .base_url = null,
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+    });
+    defer hosted.deinit(testing.allocator);
+    const hosted_self: *OpenAIAdapter = @ptrCast(@alignCast(hosted.ctx));
+    try testing.expectEqual(Catalog.openai_hosted, catalogFor(hosted_self.base_url));
+
+    var custom = try create(testing.allocator, .{
+        .name = "openai",
+        .api_key = "none", // sast: allow -- test fixture, not a real key
+        .base_url = "http://127.0.0.1:18080/v1",
+        .timeout_ms = 60_000,
+        .retry_count = 2,
+    });
+    defer custom.deinit(testing.allocator);
+    const custom_self: *OpenAIAdapter = @ptrCast(@alignCast(custom.ctx));
+    try testing.expectEqual(Catalog.operator_named, catalogFor(custom_self.base_url));
 }
 
 test "the compatible flavor's timeout floor survives a short configured timeout" {

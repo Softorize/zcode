@@ -155,6 +155,10 @@ pub fn declaredWindowFor(model: []const u8) ?usize {
 pub const CatalogItem = struct {
     id: []u8,
     context_window: usize,
+    /// Where `context_window` came from, kept so a later duplicate can be
+    /// ranked against it rather than blindly overwriting it. Defaults to
+    /// `.configured` so an item built by hand behaves as it always did.
+    source: Source = .configured,
 };
 
 pub fn freeCatalog(allocator: std.mem.Allocator, items: []CatalogItem) void {
@@ -166,8 +170,23 @@ pub fn freeCatalog(allocator: std.mem.Allocator, items: []CatalogItem) void {
 /// decides who wins when the same model id arrives twice.
 pub const Source = enum {
     /// `model_context_window` from config: one global number attached to
-    /// every id the configuration happens to name.
+    /// every id the configuration happens to name. This is the tier the
+    /// 200,000-token DEFAULT lands in, so it is not evidence about the
+    /// endpoint and a window the server reported beats it.
     configured,
+    /// The same number, but a human wrote it: `model_context_window = …`
+    /// is present in a config file (`config.model_context_window_explicit`).
+    ///
+    /// bench-r19: the top tier. An operator who states the window is
+    /// usually describing a limit discovery cannot see -- a proxy's own
+    /// ceiling, a KV-cache budget, a deliberate margin under what the
+    /// weights allow -- which is exactly the case the docs give
+    /// `CLAUDE_CODE_MAX_CONTEXT_TOKENS` for ("Claude Code can't detect a
+    /// lower limit that the gateway or the server behind it enforces").
+    /// So `.discovered_authoritative` must not overwrite it, in either
+    /// direction: a server advertising MORE than the operator allowed is
+    /// the dangerous case, not the helpful one.
+    configured_explicit,
     /// The provider's own `/v1/models` (or `/api/tags`) answer, but the
     /// window on it is the ADAPTER's fallback: no server field carried
     /// one. Every adapter has to write something (the Anthropic one
@@ -208,7 +227,33 @@ pub fn appendCatalogModel(
         // shrink `model_context_window = …` to 200000 (anthropic) or
         // 128000 (openai) for any configured id that also shows up in
         // discovery.
-        if (source == .discovered_authoritative and context_window > 0) existing.context_window = context_window;
+        //
+        // bench-r19: and not over `.configured_explicit`, which is a
+        // number a human typed rather than the built-in default. The rule
+        // is written so the ANSWER DOES NOT DEPEND ON ARRIVAL ORDER --
+        // every caller happens to seed the configured tiers before
+        // discovery today, and a future one that does not must not get a
+        // different window.
+        if (context_window == 0) return;
+        switch (source) {
+            // A number a human typed beats everything except another
+            // such number: the first explicit mention of an id is the
+            // one that named it (the global `model_context_window`
+            // reaches an id only via the `src` seed, while
+            // `available_models`' `id:window` form names it directly).
+            .configured_explicit => if (existing.source == .configured_explicit) return,
+            // A window the server stated replaces anything weaker, and
+            // replaces an earlier server-stated one too: two listings in
+            // one catalog build (the active provider's, then a
+            // cross-provider pass) mean the later read is the current
+            // one. See the 262144-then-8192 case in the tests.
+            .discovered_authoritative => if (existing.source == .configured_explicit) return,
+            // Neither a repeat of the configured default nor an adapter's
+            // own guess is new information about this id.
+            .configured, .discovered => return,
+        }
+        existing.context_window = context_window;
+        existing.source = source;
         return;
     }
     try list.ensureUnusedCapacity(1);
@@ -216,7 +261,17 @@ pub fn appendCatalogModel(
     list.appendAssumeCapacity(.{
         .id = dup_id,
         .context_window = context_window,
+        .source = source,
     });
+}
+
+/// The tier `cfg.model_context_window` enters a catalog at: the top one
+/// when a config file actually names it, the ordinary configured tier
+/// when it is the built-in default. Every caller that seeds a catalog
+/// with the configured window goes through this rather than writing
+/// `.configured` by hand, so the two cannot drift apart.
+pub fn configuredSource(cfg: *const config_mod.Config) Source {
+    return if (cfg.model_context_window_explicit) .configured_explicit else .configured;
 }
 
 /// Resolve the context window for `model`, layering the `[1m]` long-context
@@ -557,4 +612,109 @@ test "context_window: the probe's own deadline is far below the self-hosted gene
     // listing deadline of its own instead of inheriting that floor.
     try testing.expect(PROBE_TIMEOUT_MS > 0);
     try testing.expect(PROBE_TIMEOUT_MS <= 10_000);
+}
+
+test "context_window: a window the operator typed outranks the one the server reports" {
+    // bench-r19. `appendCatalogModel` lets a server-reported window
+    // overwrite the configured one, which is right for the 200,000-token
+    // DEFAULT -- a self-hosted endpoint serving 262,144 should not be
+    // held to it. It is wrong for a number a human wrote: an operator
+    // who sets `model_context_window` is usually naming a limit
+    // discovery cannot see (a proxy ceiling, a KV-cache budget), and the
+    // dangerous direction is a server advertising MORE than they allowed.
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
+    const alloc = testing.allocator;
+
+    // The default tier: discovery wins, which is the round-17 behaviour
+    // and the reason the probe exists.
+    var defaulted = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (defaulted.items) |item| alloc.free(item.id);
+        defaulted.deinit();
+    }
+    try appendCatalogModel(alloc, &defaulted, "served-model", 200_000, .configured);
+    try appendCatalogModel(alloc, &defaulted, "served-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("served-model", defaulted.items, 200_000));
+
+    // The explicit tier: the operator's number stands, in both
+    // directions.
+    var explicit = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (explicit.items) |item| alloc.free(item.id);
+        explicit.deinit();
+    }
+    try appendCatalogModel(alloc, &explicit, "served-model", 32_000, .configured_explicit);
+    try appendCatalogModel(alloc, &explicit, "served-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_000), resolveForModel("served-model", explicit.items, 200_000));
+    try appendCatalogModel(alloc, &explicit, "served-model", 8_192, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_000), resolveForModel("served-model", explicit.items, 200_000));
+    try testing.expectEqual(Source.configured_explicit, explicit.items[0].source);
+
+    // A model only discovery knows about is unaffected: the explicit
+    // number was attached to an id, not to the session.
+    try appendCatalogModel(alloc, &explicit, "other-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("other-model", explicit.items, 200_000));
+
+    // Order-independence: the explicit tier wins whichever side arrives
+    // first, so a caller that lists before it seeds the config gets the
+    // same window as one that seeds first.
+    var reversed = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (reversed.items) |item| alloc.free(item.id);
+        reversed.deinit();
+    }
+    try appendCatalogModel(alloc, &reversed, "served-model", 262_144, .discovered_authoritative);
+    try appendCatalogModel(alloc, &reversed, "served-model", 32_000, .configured_explicit);
+    try testing.expectEqual(@as(usize, 32_000), resolveForModel("served-model", reversed.items, 200_000));
+
+    // And an explicit per-id window beats the configured DEFAULT, which
+    // is what `available_models = "id:262144"` means next to a config
+    // that never names `model_context_window`.
+    var per_id = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (per_id.items) |item| alloc.free(item.id);
+        per_id.deinit();
+    }
+    try appendCatalogModel(alloc, &per_id, "served-model", 200_000, .configured);
+    try appendCatalogModel(alloc, &per_id, "served-model", 262_144, .configured_explicit);
+    try testing.expectEqual(@as(usize, 262_144), resolveForModel("served-model", per_id.items, 200_000));
+}
+
+test "context_window: configuredSource reads the explicit bit, not the value" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    // A freshly built Config carries the built-in default, which is not
+    // a statement about anybody's endpoint.
+    try testing.expect(!cfg.model_context_window_explicit);
+    try testing.expectEqual(Source.configured, configuredSource(&cfg));
+
+    // Setting the SAME number explicitly is still explicit: the operator
+    // pinning 200,000 for a server that advertises 262,144 means it.
+    cfg.model_context_window_explicit = true;
+    try testing.expectEqual(Source.configured_explicit, configuredSource(&cfg));
+}
+
+test "context_window: applyToConfig leaves an explicitly configured window alone" {
+    try pinWindowEnvUnsetForTest();
+    defer env.clearOverrides();
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.model_context_window = 32_000;
+    cfg.model_context_window_explicit = true;
+
+    var catalog = std.array_list.Managed(CatalogItem).init(alloc);
+    defer {
+        for (catalog.items) |item| alloc.free(item.id);
+        catalog.deinit();
+    }
+    // Seeded exactly as the startup probe seeds it.
+    try appendCatalogModel(alloc, &catalog, "served-model", cfg.model_context_window, configuredSource(&cfg));
+    try appendCatalogModel(alloc, &catalog, "served-model", 262_144, .discovered_authoritative);
+
+    applyToConfig(&cfg, "served-model", catalog.items);
+    try testing.expectEqual(@as(usize, 32_000), cfg.model_context_window);
 }

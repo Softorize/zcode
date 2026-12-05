@@ -2697,6 +2697,11 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         cfg.egress_socks_proxy_port = try parseConfigInt(u16, key, value);
     } else if (std.mem.eql(u8, key, "model_context_window")) {
         cfg.model_context_window = try parseConfigInt(usize, key, value);
+        // Recorded so `core/context_window.zig` can let this number
+        // outrank a window discovery reports; see the field's comment.
+        // Set only on a value that parsed, so a malformed line leaves
+        // the discoverable default in force rather than pinning it.
+        cfg.model_context_window_explicit = true;
     } else if (std.mem.eql(u8, key, "reserved_output_tokens")) {
         cfg.reserved_output_tokens = try parseConfigInt(usize, key, value);
     } else if (std.mem.eql(u8, key, "reserved_reasoning_tokens")) {
@@ -7365,4 +7370,61 @@ test "a deployed managed config beats ZCODE_MANAGED_CONFIG" {
     const unmanaged = try resolveManagedConfigPathWithDefault(allocator, absent);
     defer if (unmanaged) |p| allocator.free(p);
     try testing.expectEqualStrings(forged, unmanaged.?);
+}
+
+test "model_context_window is marked explicit only when a config file names it" {
+    // bench-r19: the bit `core/context_window.zig` uses to decide whether
+    // a window discovery reports may overwrite the configured one. It has
+    // to mean "a human wrote this", so the 200,000-token default must not
+    // set it -- otherwise an endpoint's real `max_model_len` could never
+    // reach `cfg.model_context_window` on any installation at all.
+    const allocator = testing.allocator;
+    const env_mod = @import("env.zig");
+    const test_helpers = @import("test_helpers.zig");
+
+    const cases = [_]struct {
+        toml: []const u8,
+        want_explicit: bool,
+        want_window: usize,
+    }{
+        // Nothing said: the default, and discovery is free to improve it.
+        .{ .toml = "default_model = \"served-model\"\n", .want_explicit = false, .want_window = 200_000 },
+        // Said: pinned.
+        .{ .toml = "model_context_window = 32000\n", .want_explicit = true, .want_window = 32_000 },
+        // Said as the same number the default happens to be: still a
+        // statement, still pinned.
+        .{ .toml = "model_context_window = 200000\n", .want_explicit = true, .want_window = 200_000 },
+    };
+
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(rt.io, "home/.zcode");
+        try tmp.dir.createDirPath(rt.io, "ws");
+        try tmp.dir.writeFile(rt.io, .{
+            .sub_path = "home/.zcode/config.toml",
+            .data = c.toml,
+        });
+
+        const home_path = try test_helpers.tmpDirPath(allocator, &tmp, "home");
+        defer allocator.free(home_path);
+        const ws_path = try test_helpers.tmpDirPath(allocator, &tmp, "ws");
+        defer allocator.free(ws_path);
+
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", home_path);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+        const missing_managed = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.toml" });
+        defer allocator.free(missing_managed);
+        try env_mod.setOverride("ZCODE_MANAGED_CONFIG", missing_managed);
+        const missing_managed_json = try std.fs.path.join(allocator, &.{ ws_path, "no-managed.json" });
+        defer allocator.free(missing_managed_json);
+        try env_mod.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing_managed_json);
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, ws_path, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(c.want_explicit, loaded.config.model_context_window_explicit);
+        try testing.expectEqual(c.want_window, loaded.config.model_context_window);
+    }
 }
