@@ -2859,6 +2859,53 @@ fn pathContentMatches(
     return argsMatch(content, args);
 }
 
+/// Does a FILE tool's rule-content path pattern cover the path this call
+/// names, with the pattern anchored the way a permission rule anchors one?
+///
+/// `null` means "not a question this function can answer": the tool is not a
+/// file tool (so its content is not a path pattern at all), or the call names
+/// no single path argument. The caller then keeps whatever fallback it has.
+///
+/// This exists because permission-rule syntax is used in a second place --
+/// a hook's `if` field, which "filter[s] when this hook runs, such as
+/// `"Bash(git *)"` or `"Edit(*.ts)"`" -- and the anchoring is part of the
+/// grammar, not of the gate. Documented for both: "In an `if` condition for a
+/// file tool, a `dir/**` pattern such as `"Edit(src/**)"` matches only the
+/// `src` directory in the working directory and the files under it. To match a
+/// directory named `src` at any depth, write `"Edit(**/src/**)"`." Globbing the
+/// pattern unanchored against the serialized args blob instead -- which is
+/// what a non-path rule content has to do -- finds `src/**` inside
+/// `"file_path":"<cwd>/vendor/src/app.txt"` as a substring, so every nested
+/// copy of the directory matched too and the distinction the second sentence
+/// draws had no effect.
+///
+/// `.deny` is passed to `patternCoversPath` deliberately: an `if` is a
+/// SELECTION filter, not a grant, so it reads every form of the path (as
+/// written, resolved, canonicalized) rather than only the fully resolved one.
+/// A hook that guards `src/**` should still fire for a symlink into `src`;
+/// fail-closed for an `if` means "run the guard", not "skip it".
+pub fn filePathIfPatternCovers(
+    pattern: []const u8,
+    cwd: []const u8,
+    tool: []const u8,
+    args: []const u8,
+    form: ArgsForm,
+) ?bool {
+    if (!isFilePatternTool(tool)) return null;
+    const path_arg = pathArg(args, form) orelse return null;
+    const raw = switch (path_arg) {
+        .resolved => |p| p,
+        // Two different path arguments: there is no one path to anchor to.
+        .ambiguous => return null,
+    };
+
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = resolveLexical(&abs_buf, cwd, raw);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canonical = if (abs) |a| canonicalizePath(&real_buf, a) else null;
+    return patternCoversPath(pattern, .deny, cwd, canonical, abs, raw);
+}
+
 /// Does `pattern` cover a path, given the three forms it can be read as?
 ///
 /// The same asymmetry `pathContentMatches` applies to a tool call's path

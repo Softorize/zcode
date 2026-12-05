@@ -226,6 +226,45 @@ pub fn addsPlainStdoutAsContext(e: Event) bool {
     };
 }
 
+/// Does this event's `matcher` field filter anything at all?
+///
+/// The documented matcher table ("Matcher patterns") gives a row per event
+/// naming the field the matcher is tested against. Eleven events have the row
+/// "no matcher support | always fires on every occurrence" instead -- the ten
+/// listed together plus `CwdChanged`, which has its own row saying the same
+/// thing -- and the table is followed by: "If you add a `matcher` field to an
+/// event without matcher support, it is silently ignored."
+///
+/// *Silently ignored* is the whole point. These events carry no discriminating
+/// field, so a concrete matcher has nothing to be compared against; filtering
+/// on it anyway means comparing the operator's `Bash` to an empty string,
+/// which never matches, and the hook never runs. That is the mistake a user
+/// makes by copying a `PreToolUse` block and changing only the event key, and
+/// the docs promise it costs them nothing. So the matcher branch has to be
+/// SKIPPED for these events rather than evaluated leniently: a filter that is
+/// ignored and a filter that always passes are the same thing here, but only
+/// the first one is implementable without inventing a field.
+///
+/// Every dispatch path that filters a non-tool event by `matcher` has to ask
+/// this (`hooks.processDef` and `plugin_hooks.runForEvent`), or the same hook
+/// fires from one source and not the other.
+pub fn hasMatcherSupport(e: Event) bool {
+    return switch (e) {
+        .user_prompt_submit,
+        .post_tool_batch,
+        .stop,
+        .teammate_idle,
+        .task_created,
+        .task_completed,
+        .worktree_create,
+        .worktree_remove,
+        .message_display,
+        .cwd_changed,
+        => false,
+        else => true,
+    };
+}
+
 /// `StopFailure`'s `error` field is a FIXED TOKEN LIST, not free text. The
 /// documented values are exactly these eleven, and the same list is what a
 /// `StopFailure` matcher selects on -- which is also why the matcher grammar
@@ -519,6 +558,61 @@ test "every StopFailure matcher token survives the event's narrowed matcher gram
             try testing.expect(std.ascii.isAlphanumeric(c) or c == '_');
         }
     }
+}
+
+test "bench-r19: exactly the documented events have no matcher support" {
+    // The matcher table's "no matcher support | always fires on every
+    // occurrence" rows, which are the ten listed together plus `CwdChanged`.
+    const no_support = [_]Event{
+        .user_prompt_submit,
+        .post_tool_batch,
+        .stop,
+        .teammate_idle,
+        .task_created,
+        .task_completed,
+        .worktree_create,
+        .worktree_remove,
+        .message_display,
+        .cwd_changed,
+    };
+    for (no_support) |e| try testing.expect(!hasMatcherSupport(e));
+
+    // Every other event in the enum DOES filter on its matcher, so nothing
+    // here may silently widen: a hook that scopes itself with
+    // `{"matcher": "startup"}` or `{"matcher": "rate_limit"}` has to keep
+    // being filtered.
+    inline for (@typeInfo(Event).@"enum".field_values) |v| {
+        const e: Event = @fromBackingInt(@intCast(v));
+        const listed = blk: {
+            for (no_support) |n| {
+                if (n == e) break :blk true;
+            }
+            break :blk false;
+        };
+        try testing.expectEqual(!listed, hasMatcherSupport(e));
+    }
+
+    // Spot-check the rows that gained an arm in `hooks.matchFieldFor`, since
+    // this predicate is what decides whether that arm is ever consulted.
+    try testing.expect(hasMatcherSupport(.session_start));
+    try testing.expect(hasMatcherSupport(.notification));
+    try testing.expect(hasMatcherSupport(.pre_compact));
+    try testing.expect(hasMatcherSupport(.post_compact));
+    try testing.expect(hasMatcherSupport(.setup));
+    try testing.expect(hasMatcherSupport(.session_end));
+    try testing.expect(hasMatcherSupport(.config_change));
+    try testing.expect(hasMatcherSupport(.instructions_loaded));
+    try testing.expect(hasMatcherSupport(.file_changed));
+    try testing.expect(hasMatcherSupport(.stop_failure));
+    try testing.expect(hasMatcherSupport(.subagent_start));
+    try testing.expect(hasMatcherSupport(.subagent_stop));
+    try testing.expect(hasMatcherSupport(.elicitation));
+    try testing.expect(hasMatcherSupport(.elicitation_result));
+    try testing.expect(hasMatcherSupport(.user_prompt_expansion));
+    try testing.expect(hasMatcherSupport(.directory_added));
+    try testing.expect(hasMatcherSupport(.pre_model_switch));
+    try testing.expect(hasMatcherSupport(.post_model_switch));
+    try testing.expect(hasMatcherSupport(.pre_skill_shell_command));
 }
 
 test "exit-code disposition honors blocking capability" {

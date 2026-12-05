@@ -3,7 +3,10 @@
 //! value for non-tool events (e.g. SessionStart source `startup`). Reuses the
 //! rule engine's glob so there is one wildcard implementation.
 //!
-//! Pure: no allocation, no IO.
+//! No allocation. The one place that touches the filesystem is `matchesIf`'s
+//! file-tool branch, which resolves the call's path the same way the
+//! permission engine does (symlinks included) so an `if` pattern is anchored
+//! identically in both seams -- see `matchesIf`.
 
 const std = @import("std");
 const pr = @import("permission_rules.zig");
@@ -146,12 +149,29 @@ fn matchesFieldSegment(seg: []const u8, value: []const u8) bool {
 /// Per-hook `if` permission-rule pre-filter (`schemas/hooks.ts:19-27`,
 /// `utils/hooks.ts:1390/1822-1848`). The `if` parses as a permission rule
 /// `Tool(content)`; it matches when the tool name equals the call's tool and
-/// the content (a glob) matches the serialized tool input. An empty `if` is no
-/// filter (always matches). A bare `Tool` (no parens) matches the name only.
-/// This is the same `Tool(pattern)` shape as `matchesTool`'s parens branch.
-/// For non-tool events the `if` cannot be evaluated, so callers should skip a
-/// hook with a non-empty `if` rather than call this.
-pub fn matchesIf(if_cond: []const u8, tool_name: []const u8, tool_input: []const u8) bool {
+/// the content matches the call. An empty `if` is no filter (always matches).
+/// A bare `Tool` (no parens) matches the name only. This is the same
+/// `Tool(pattern)` shape as `matchesTool`'s parens branch. For non-tool events
+/// the `if` cannot be evaluated, so callers should skip a hook with a
+/// non-empty `if` rather than call this.
+///
+/// How the content is matched depends on the TOOL, exactly as it does in the
+/// permission engine, because the `if` field's documented grammar IS
+/// permission-rule syntax:
+///
+///   * A file tool's content is a PATH PATTERN, anchored against `cwd`
+///     through `pr.filePathIfPatternCovers`: "a `dir/**` pattern such as
+///     `"Edit(src/**)"` matches only the `src` directory in the working
+///     directory and the files under it. To match a directory named `src` at
+///     any depth, write `"Edit(**/src/**)"`."
+///   * Anything else -- `Bash(git *)`, a `WebFetch` domain, an MCP tool's
+///     arguments -- is globbed UNANCHORED against the serialized args blob,
+///     which is the only reading that can find `git *` inside
+///     `{"command":"git status"}`.
+///
+/// `cwd` is the working directory the call is resolved against; an empty one
+/// leaves a relative pattern unanchored, same as elsewhere in the engine.
+pub fn matchesIf(if_cond: []const u8, tool_name: []const u8, tool_input: []const u8, cwd: []const u8) bool {
     const c = std.mem.trim(u8, if_cond, " \t");
     if (c.len == 0) return true;
     if (std.mem.indexOfScalar(u8, c, '(')) |lp| {
@@ -161,6 +181,7 @@ pub fn matchesIf(if_cond: []const u8, tool_name: []const u8, tool_input: []const
         if (!(std.mem.eql(u8, tool, "*") or std.mem.eql(u8, tool, tool_name))) return false;
         const p = std.mem.trim(u8, pat, " \t");
         if (p.len == 0) return true;
+        if (pr.filePathIfPatternCovers(p, cwd, tool_name, tool_input, .blob)) |covered| return covered;
         return pr.globContains(p, tool_input);
     }
     // Bare `Tool` with no content matches the tool name only.
@@ -277,25 +298,61 @@ test "isGlobPattern: exactly the metacharacters this engine implements" {
 
 test "matchesIf: Tool(content) gates by tool name and input glob" {
     // matching tool + matching content
-    try testing.expect(matchesIf("Bash(git *)", "Bash", "git status"));
+    try testing.expect(matchesIf("Bash(git *)", "Bash", "git status", "/repo"));
     // matching tool + non-matching content
-    try testing.expect(!matchesIf("Bash(git *)", "Bash", "npm i"));
+    try testing.expect(!matchesIf("Bash(git *)", "Bash", "npm i", "/repo"));
     // wrong tool name never matches
-    try testing.expect(!matchesIf("Bash(git *)", "Read", "git status"));
+    try testing.expect(!matchesIf("Bash(git *)", "Read", "git status", "/repo"));
     // empty `if` is no filter
-    try testing.expect(matchesIf("", "Bash", "anything"));
+    try testing.expect(matchesIf("", "Bash", "anything", "/repo"));
     // unanchored: matches inside the serialized JSON tool args
-    try testing.expect(matchesIf("Bash(git *)", "Bash", "{\"command\":\"git status\"}"));
+    try testing.expect(matchesIf("Bash(git *)", "Bash", "{\"command\":\"git status\"}", "/repo"));
 }
 
 test "matchesIf: bare tool and wildcard forms" {
     // bare `Tool` (no parens) matches the name only
-    try testing.expect(matchesIf("Read", "Read", "any.zig"));
-    try testing.expect(!matchesIf("Read", "Write", "any.zig"));
+    try testing.expect(matchesIf("Read", "Read", "any.zig", "/repo"));
+    try testing.expect(!matchesIf("Read", "Write", "any.zig", "/repo"));
     // `*` tool wildcard with content gates on content alone
-    try testing.expect(matchesIf("*(git *)", "Bash", "git status"));
-    try testing.expect(!matchesIf("*(git *)", "Read", "npm i"));
+    try testing.expect(matchesIf("*(git *)", "Bash", "git status", "/repo"));
+    try testing.expect(!matchesIf("*(git *)", "Read", "npm i", "/repo"));
     // empty content matches any input for that tool
-    try testing.expect(matchesIf("Bash()", "Bash", "anything"));
-    try testing.expect(!matchesIf("Bash()", "Read", "anything"));
+    try testing.expect(matchesIf("Bash()", "Bash", "anything", "/repo"));
+    try testing.expect(!matchesIf("Bash()", "Read", "anything", "/repo"));
+}
+
+test "matchesIf: a file tool's dir/** pattern is anchored at the working directory" {
+    // Documented (hooks, common fields): "In an `if` condition for a file
+    // tool, a `dir/**` pattern such as `\"Edit(src/**)\"` matches only the
+    // `src` directory in the working directory and the files under it. To
+    // match a directory named `src` at any depth, write `\"Edit(**/src/**)\"`."
+    //
+    // Globbing the pattern unanchored against the args blob found `src/**`
+    // inside the nested path as a substring, so the second sentence described
+    // a distinction that did not exist.
+    const root_args = "{\"file_path\":\"/repo/src/app.txt\"}";
+    const nested_args = "{\"file_path\":\"/repo/vendor/src/app.txt\"}";
+
+    try testing.expect(matchesIf("Edit(src/**)", "Edit", root_args, "/repo"));
+    try testing.expect(!matchesIf("Edit(src/**)", "Edit", nested_args, "/repo"));
+
+    // The documented any-depth spelling reaches both.
+    try testing.expect(matchesIf("Edit(**/src/**)", "Edit", root_args, "/repo"));
+    try testing.expect(matchesIf("Edit(**/src/**)", "Edit", nested_args, "/repo"));
+
+    // An absolute pattern still works, and a cwd-relative one written for a
+    // different workspace does not reach in.
+    try testing.expect(matchesIf("Edit(//repo/src/**)", "Edit", root_args, "/repo"));
+    try testing.expect(!matchesIf("Edit(src/**)", "Edit", root_args, "/other"));
+}
+
+test "matchesIf: a non-path content on a file tool still falls back to the args blob" {
+    // A file tool whose call names no path argument has nothing to anchor to,
+    // so the blob glob is all there is -- and a `Bash`-shaped `if` must keep
+    // matching the command text (`pretooluse-matcher-regex-anchored` and the
+    // `if`-on-Bash scenarios depend on it).
+    try testing.expect(matchesIf("Grep(TODO*)", "Grep", "{\"pattern\":\"TODO fix\"}", "/repo"));
+    // Two different path arguments: no single path, so no anchoring claim.
+    const ambiguous = "{\"path\":\"/etc/hosts\",\"file_path\":\"/repo/src/app.txt\"}";
+    try testing.expect(matchesIf("Read(src/**)", "Read", ambiguous, "/repo"));
 }

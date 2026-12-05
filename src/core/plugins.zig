@@ -1184,6 +1184,66 @@ fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) ![]Plugin
     return out.toOwnedSlice();
 }
 
+/// Turn a plugin id into one path segment, the documented way: "`<id>` is the
+/// plugin identifier with every character other than letters, digits, `_`, and
+/// `-` replaced by `-`, so `my-plugin@my-marketplace` becomes
+/// `my-plugin-my-marketplace`."
+///
+/// Not `cache_paths.sanitizePath`, which answers a different question: it also
+/// folds `_` to `-` and caps long names with a hash suffix, both of which would
+/// make the mapping above untrue. The rule here is total over the byte range,
+/// which is also what keeps the result a single segment -- `/`, `\` and `.` are
+/// all replaced, so no id can traverse out of the data root.
+fn sanitizePluginIdSegment(allocator: std.mem.Allocator, plugin_id: []const u8) ![]u8 {
+    if (plugin_id.len == 0) return error.InvalidPluginId;
+    const out = try allocator.alloc(u8, plugin_id.len);
+    for (plugin_id, 0..) |c, i| {
+        const keep = (c >= 'A' and c <= 'Z') or
+            (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or
+            c == '_' or c == '-';
+        out[i] = if (keep) c else '-';
+    }
+    return out;
+}
+
+/// `${CLAUDE_PLUGIN_DATA}` for one plugin: "a directory that survives updates,
+/// for `node_modules`, virtual environments, and caches. It resolves to
+/// `~/.claude/plugins/data/<id>/` and is created when first referenced."
+///
+/// zcode's own config home stands in for `~/.claude`, so the path is
+/// `{zcode_home}/plugins/data/<sanitised id>`. The directory is created here,
+/// because "created when first referenced" is the only reading that lets the
+/// documented `SessionStart` example -- `cd "${CLAUDE_PLUGIN_DATA}" && npm
+/// install` -- work on a first run.
+///
+/// It deliberately does NOT live under `${CLAUDE_PLUGIN_ROOT}`. The variable's
+/// entire documented purpose is outliving that directory: "Each version has
+/// its own cache directory, so the path changes when the plugin updates. Don't
+/// write state there." A `<plugin_root>/data` is the one layout that cannot
+/// keep the promise, and every spawn path that exports the pair has to agree
+/// about which path it is -- `plugins.runSingle`, `plugin_hooks.runSingle` and
+/// `hooks.runPluginFileHooks` all come here.
+///
+/// Sibling-safe with plugin discovery: `appendPluginsFromRoot` skips a
+/// directory under the plugins root that carries no manifest, so `data/` is
+/// not mistaken for an installed plugin.
+///
+/// Caller owns the returned path. A plugin whose data directory cannot be
+/// created still gets the variable: the script decides what to do about an
+/// unwritable cache, and a hook must not be cancelled over it.
+pub fn dataDirAlloc(allocator: std.mem.Allocator, plugin_id: []const u8) ![]u8 {
+    const segment = try sanitizePluginIdSegment(allocator, plugin_id);
+    defer allocator.free(segment);
+
+    var path_set = try paths.resolve(allocator);
+    defer path_set.deinit(allocator);
+
+    const dir = try std.fs.path.join(allocator, &.{ path_set.zcode_home, "plugins", "data", segment });
+    std.Io.Dir.cwd().createDirPath(rt.io, dir) catch {};
+    return dir;
+}
+
 fn runSingle(allocator: std.mem.Allocator, plugin: PluginSpec, ctx: PluginContext) !PluginRunResult {
     const entrypoint = try resolveEntrypoint(allocator, plugin.root_path, plugin.entrypoint);
     defer allocator.free(entrypoint);
@@ -1235,10 +1295,12 @@ fn runSingle(allocator: std.mem.Allocator, plugin: PluginSpec, ctx: PluginContex
 
     // CLAUDE_* plugin alias set (PRD #534, hooks-09). Additive alongside
     // ZCODE_PLUGIN_*. CLAUDE_PLUGIN_ROOT is the plugin's install dir;
-    // CLAUDE_PLUGIN_DATA is a per-plugin data dir under that root. zcode's
-    // PluginSpec has no per-plugin "options" field, so CLAUDE_PLUGIN_OPTION_*
-    // has no source to populate from and is omitted (see Task 5 notes).
-    const plugin_data = try std.fs.path.join(allocator, &.{ plugin.root_path, "data" });
+    // CLAUDE_PLUGIN_DATA is the update-surviving data dir keyed on the
+    // plugin's id -- see `dataDirAlloc`, which all three spawn paths share.
+    // zcode's PluginSpec has no per-plugin "options" field, so
+    // CLAUDE_PLUGIN_OPTION_* has no source to populate from and is omitted
+    // (see Task 5 notes).
+    const plugin_data = try dataDirAlloc(allocator, plugin.plugin_id);
     defer allocator.free(plugin_data);
     try env_map.put("CLAUDE_PLUGIN_ROOT", plugin.root_path);
     try env_map.put("CLAUDE_PLUGIN_DATA", plugin_data);

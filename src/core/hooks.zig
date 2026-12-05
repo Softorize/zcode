@@ -98,8 +98,10 @@ pub const HookContext = struct {
     // Non-tool lifecycle discriminating fields (Task 3). Each event uses only
     // the field(s) that apply: SessionStart -> source; UserPromptSubmit ->
     // prompt; Notification -> message/title; PreCompact -> trigger; SessionEnd
-    // -> reason. They also drive matcher selection for non-tool events: the
-    // first non-empty field below is the value matched against `def.matcher`.
+    // -> reason. Some of them also drive matcher selection -- see
+    // `matchFieldFor`, which is asked only about the events the documented
+    // matcher table gives a field for. `prompt` is NOT one of them:
+    // UserPromptSubmit has no matcher support.
     source: []const u8 = "",
     prompt: []const u8 = "",
     message: []const u8 = "",
@@ -114,7 +116,8 @@ pub const HookContext = struct {
     // TaskCreated / TaskCompleted (swarm-tasks-15). The task id and subject are
     // carried so a TaskCreated hook can inspect the freshly-created task and
     // veto it (exit 2 -> block, which deletes the task). They are emitted on the
-    // payload as `task_id`/`task_subject`; the matcher tests against the subject.
+    // payload as `task_id`/`task_subject`. Neither event has matcher support,
+    // so the hook scopes itself by reading the payload, not with a `matcher`.
     task_id: []const u8 = "",
     task_subject: []const u8 = "",
     /// Suppress the universal `continue: false` stop latch for THIS dispatch.
@@ -303,15 +306,22 @@ fn pipeOnlyMatchEvent(event: HookEvent) bool {
 
 /// The single field value a non-tool event's `matcher` is tested against
 /// (`hook_matcher.matchesField`). SessionStart matches its `source`,
-/// UserPromptSubmit its `prompt`, Notification its `notification_type`
-/// (hooks-permissions-10 -- the reference's documented matcher target, not
-/// the free-text `message`), PreCompact its `trigger`, SessionEnd its
-/// `reason`. Events without a meaningful discriminator return "" (which
-/// `matchesField` treats as "match unless the matcher is a concrete value").
+/// Notification its `notification_type` (hooks-permissions-10 -- the
+/// reference's documented matcher target, not the free-text `message`),
+/// PreCompact its `trigger`, SessionEnd its `reason`. Events without a
+/// meaningful discriminator return "" (which `matchesField` treats as "match
+/// unless the matcher is a concrete value").
+///
+/// Only asked about an event with matcher support: the eleven that have none
+/// skip the matcher branch entirely (`hook_event.hasMatcherSupport`), so this
+/// function deliberately carries no arm for them. It used to answer `prompt`
+/// for UserPromptSubmit and `task_subject` for TaskCreated/TaskCompleted,
+/// which the documented matcher table contradicts -- all three are listed
+/// under "no matcher support ... always fires on every occurrence", and a
+/// value here could only ever narrow a hook the docs say nothing narrows.
 fn matchFieldFor(ctx: HookContext) []const u8 {
     return switch (ctx.event) {
         .session_start => ctx.source,
-        .user_prompt_submit => ctx.prompt,
         .notification => ctx.notification_type,
         // Setup's documented matcher is "which CLI flag triggered setup",
         // values `init` and `maintenance` -- the same `trigger` carrier
@@ -330,9 +340,6 @@ fn matchFieldFor(ctx: HookContext) []const u8 {
         // compactions -- could never be selected.
         .pre_compact, .post_compact, .setup => ctx.trigger,
         .session_end => ctx.reason,
-        // TaskCreated / TaskCompleted match against the task subject so a hook
-        // can scope itself with a matcher (swarm-tasks-15).
-        .task_created, .task_completed => ctx.task_subject,
         // hooks-permissions-03: reference matchFieldFor (bundle offset
         // ~20940163) -- ConfigChange matches `source`, InstructionsLoaded
         // matches `load_reason`, FileChanged matches `file_path`.
@@ -2216,17 +2223,28 @@ fn runPluginFileHooks(
         defer cfg.deinit();
         if (cfg.defs.len == 0) continue;
 
-        // `${CLAUDE_PLUGIN_DATA}` "resolves to `~/.claude/plugins/data/<id>/`"
-        // for a marketplace install; zcode has no such cache layout, so it
-        // keeps the per-root `data/` directory `plugins.runSingle` and
-        // `plugin_hooks.runSingle` already export, so all three spawn paths
-        // agree on what the variable means.
-        const plugin_data = std.fs.path.join(allocator, &.{ plugin.root_path, "data" }) catch continue;
+        // `${CLAUDE_PLUGIN_DATA}` "resolves to `~/.claude/plugins/data/<id>/`
+        // and is created when first referenced", keyed on the plugin's id and
+        // NOT on its root -- the variable exists to outlive the version
+        // directory `CLAUDE_PLUGIN_ROOT` names. `plugins.dataDirAlloc` is the
+        // one place that computes it, so this spawn path,
+        // `plugins.runSingle` and `plugin_hooks.runSingle` cannot drift about
+        // what the variable means.
+        const plugin_data = plugins.dataDirAlloc(allocator, plugin.plugin_id) catch continue;
         defer allocator.free(plugin_data);
         const origin: PluginOrigin = .{ .root = plugin.root_path, .data = plugin_data };
 
         for (cfg.defs) |def| {
-            var expanded = expandPluginVars(allocator, def, origin) catch continue;
+            // Re-tag the def with its real origin. `hook_config.parse` reads a
+            // settings-shaped document and so defaults every def to
+            // `.settings`, which made a plugin's copy of a handler collide
+            // with a settings file's in `dedupSeen` -- "a plugin's [...] copy
+            // of the same handler stays separate".
+            var tagged = def;
+            tagged.source = .plugin;
+            tagged.plugin_id = plugin.plugin_id;
+
+            var expanded = expandPluginVars(allocator, tagged, origin) catch continue;
             defer expanded.deinit(allocator);
             if (try processDef(allocator, ctx, expanded.def, zcode_home, dedup, ran, last_output, failed, elicit, origin)) |early| {
                 return early;
@@ -2384,6 +2402,13 @@ fn processDef(
     // lifecycle events match on their single discriminating field.
     if (tool_event) {
         if (!hook_matcher.matchesTool(def.matcher, ctx.tool_name, ctx.tool_args)) return null;
+    } else if (!hook_event.hasMatcherSupport(engine_event)) {
+        // "If you add a `matcher` field to an event without matcher support,
+        // it is silently ignored." No filtering at all for these eleven --
+        // see `hook_event.hasMatcherSupport`. Evaluating the matcher instead
+        // compared a concrete value against the empty discriminator these
+        // events have, which never matches, so a `Stop` hook written with a
+        // leftover `"matcher": "Bash"` was dropped on the floor.
     } else if (engine_event == .file_changed) {
         // FileChanged's matcher is the watch list as well as the filter, so
         // which field a segment is compared against depends on the segment.
@@ -2402,7 +2427,7 @@ fn processDef(
     // cannot be evaluated, so the hook is skipped
     // (utils/hooks.ts:1835-1840).
     if (tool_event) {
-        if (!hook_matcher.matchesIf(def.if_cond, ctx.tool_name, ctx.tool_args)) return null;
+        if (!hook_matcher.matchesIf(def.if_cond, ctx.tool_name, ctx.tool_args, ctx.cwd)) return null;
     } else if (std.mem.trim(u8, def.if_cond, " \t").len > 0) {
         return null;
     }
@@ -3157,21 +3182,89 @@ fn failureResult(
 }
 
 /// Task 13 (hooks-19): dedup identity check. Returns true when `def` was already
-/// seen (a duplicate to skip), false when it is new (and records it). The key is
-/// `<shell|bash>\0<body>\0<if>` mirroring the reference's shell\0command\0if
-/// (utils/hooks.ts:1735-1756). The key bytes are duped onto `allocator` and
-/// owned by `seen`, so they outlive the per-source `cfg` whose def slices they
-/// were built from. `shell` defaults to "bash" when unset (the exec-time
-/// default), so an explicit `shell:"bash"` and an unset shell dedup together.
+/// seen (a duplicate to skip), false when it is new (and records it). The key bytes
+/// are duped onto `allocator` and owned by `seen`, so they outlive the per-source
+/// `cfg` whose def slices they were built from.
+///
+/// The key is `<source>\0<plugin id>\0<shell|bash>\0<body>\0<if>`. The last
+/// three are the handler itself, mirroring the reference's shell\0command\0if
+/// (utils/hooks.ts:1735-1756); `shell` defaults to "bash" when unset (the
+/// exec-time default), so an explicit `shell:"bash"` and an unset shell dedup
+/// together.
+///
+/// The first two are the handler's ORIGIN, and they are what make the
+/// documented sentence hold in both directions: "If you define the same
+/// handler in more than one settings file, it runs once. A plugin's or skill's
+/// copy of the same handler stays separate." The key has to be
+///
+///   * blind to which settings FILE a def came from -- every settings source
+///     is `.settings` with no plugin id, so the user's and the project's copy
+///     of one command collapse (`same-hook-handler-in-two-settings-files-runs-once`);
+///   * aware of which KIND of source it came from -- a plugin's and a skill's
+///     copy carry their own `SourceKind`, so a byte-identical command declared
+///     in both a settings file and a plugin runs twice;
+///   * aware of WHICH plugin, so two plugins shipping the same handler each
+///     run their own.
+///
+/// Collapsing on the command string alone meant a plugin's copy was skipped
+/// before any matcher or exec work, which is indistinguishable from the
+/// plugin's hook not being loaded at all.
 fn dedupSeen(allocator: std.mem.Allocator, seen: *std.StringHashMap(void), def: hook_config.HookDef) !bool {
     const shell = if (def.shell.len == 0) "bash" else def.shell;
-    const key = try std.fmt.allocPrint(allocator, "{s}\x00{s}\x00{s}", .{ shell, def.body, def.if_cond });
+    const key = try std.fmt.allocPrint(
+        allocator,
+        "{s}\x00{s}\x00{s}\x00{s}\x00{s}",
+        .{ @tagName(def.source), def.plugin_id, shell, def.body, def.if_cond },
+    );
     if (seen.contains(key)) {
         allocator.free(key);
         return true;
     }
     try seen.put(key, {});
     return false;
+}
+
+test "bench-r19: the dedup key collapses settings files and keeps a plugin's copy separate" {
+    // "If you define the same handler in more than one settings file, it runs
+    // once. A plugin's or skill's copy of the same handler stays separate."
+    // Both halves at once, because the key cannot be the command string alone
+    // and cannot be the full origin either.
+    const alloc = testing.allocator;
+    var seen = std.StringHashMap(void).init(alloc);
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        seen.deinit();
+    }
+
+    const settings_copy: hook_config.HookDef = .{
+        .event = .pre_tool_use,
+        .hook_type = .command,
+        .body = "./count.sh",
+    };
+    // First sight records it.
+    try testing.expect(!try dedupSeen(alloc, &seen, settings_copy));
+    // A second settings file declaring the byte-identical handler collapses,
+    // whichever scope it came from -- the key carries no file path.
+    try testing.expect(try dedupSeen(alloc, &seen, settings_copy));
+
+    // A plugin's copy of the same command is a separate handler and runs.
+    var plugin_copy = settings_copy;
+    plugin_copy.source = .plugin;
+    plugin_copy.plugin_id = "benchtwice@inline";
+    try testing.expect(!try dedupSeen(alloc, &seen, plugin_copy));
+    try testing.expect(try dedupSeen(alloc, &seen, plugin_copy));
+
+    // So is a SECOND plugin's copy: two plugins shipping one handler each run
+    // their own, so the plugin id is part of the identity, not just the kind.
+    var other_plugin = plugin_copy;
+    other_plugin.plugin_id = "otherplug@inline";
+    try testing.expect(!try dedupSeen(alloc, &seen, other_plugin));
+
+    // And a skill's copy, which the same sentence names.
+    var skill_copy = settings_copy;
+    skill_copy.source = .skill_frontmatter;
+    try testing.expect(!try dedupSeen(alloc, &seen, skill_copy));
 }
 
 /// What a synchronous command hook produced. `stderr` is captured, not
@@ -8205,4 +8298,365 @@ test "bench-r8: expandPluginVarsIn substitutes both spellings and leaves everyth
         defer alloc.free(out);
         try testing.expectEqualStrings("${CLAUDE_PLUGIN_ROOT/x", out);
     }
+}
+
+// ── bench-r19: hook dispatch filtering and plugin hook identity ──────────
+
+test "bench-r19: a Stop hook written with a tool-name matcher still fires" {
+    // Documented (hooks, "Matcher patterns"): `Stop` is listed under "no
+    // matcher support ... always fires on every occurrence", and "If you add a
+    // `matcher` field to an event without matcher support, it is silently
+    // ignored."
+    //
+    // This is the mistake a user makes by copying a `PreToolUse` block and
+    // changing only the event key. Evaluating the matcher anyway compared
+    // `Bash` against the empty discriminator a Stop context has, which never
+    // matches, so the hook was filtered out and never ran -- while the sibling
+    // group with no matcher fired, which is what made the symptom look like a
+    // matcher problem rather than a dead event.
+    //
+    // Pins the parity-bench scenario
+    // `hooks/matcher-on-an-event-without-matcher-support-is-ignored`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{
+        \\  "Stop":[
+        \\    {"matcher":"Bash","hooks":[{"type":"command","command":"echo MATCHER_IGNORED > ./matched.txt"}]},
+        \\    {"hooks":[{"type":"command","command":"echo PLAIN > ./plain.txt"}]}
+        \\  ],
+        \\  "SessionStart":[
+        \\    {"matcher":"resume","hooks":[{"type":"command","command":"echo WRONG_SOURCE > ./session.txt"}]}
+        \\  ]
+        \\}}
+    );
+
+    var result = try run(alloc, .{ .event = .stop, .cwd = cwd });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    // Both groups ran: the one with no matcher, and the one whose matcher the
+    // docs say is ignored.
+    const plain = try tmp.dir.readFileAlloc(rt.io, "proj/plain.txt", alloc, .limited(1024));
+    defer alloc.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "PLAIN") != null);
+    const matched = try tmp.dir.readFileAlloc(rt.io, "proj/matched.txt", alloc, .limited(1024));
+    defer alloc.free(matched);
+    try testing.expect(std.mem.indexOf(u8, matched, "MATCHER_IGNORED") != null);
+
+    // The guard in the other direction: an event that DOES have matcher
+    // support is still filtered, so this did not switch matching off wholesale.
+    var session = try run(alloc, .{ .event = .session_start, .cwd = cwd, .source = "startup" });
+    defer session.deinit(alloc);
+    try testing.expect(!session.ran);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.readFileAlloc(rt.io, "proj/session.txt", alloc, .limited(1024)),
+    );
+}
+
+test "bench-r19: an if field of Edit(src/**) does not reach a nested copy of the directory" {
+    // Documented (hooks, common fields): "In an `if` condition for a file
+    // tool, a `dir/**` pattern such as `"Edit(src/**)"` matches only the
+    // `src` directory in the working directory and the files under it. To
+    // match a directory named `src` at any depth, write `"Edit(**/src/**)"`."
+    //
+    // The `if` content was globbed UNANCHORED against the serialized args
+    // blob, in which `src/**` is a substring of
+    // `"file_path":"<cwd>/vendor/src/app.txt"`, so the hook ran for the nested
+    // edit too and the second sentence described nothing.
+    //
+    // Pins the parity-bench scenario
+    // `hooks/if-field-directory-glob-does-not-reach-a-nested-copy-of-the-path`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj/src");
+    try tmp.dir.createDirPath(rt.io, "proj/vendor/src");
+    try writeFileMakingDirs(tmp.dir, "proj/src/app.txt", "root\n");
+    try writeFileMakingDirs(tmp.dir, "proj/vendor/src/app.txt", "nested\n");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[
+        \\  {"type":"command","command":"echo FIRED >> ./if-log.txt","if":"Edit(src/**)"}
+        \\]}]}}
+    );
+
+    const root_args = try std.fmt.allocPrint(alloc, "{{\"file_path\":\"{s}/src/app.txt\"}}", .{cwd});
+    defer alloc.free(root_args);
+    const nested_args = try std.fmt.allocPrint(alloc, "{{\"file_path\":\"{s}/vendor/src/app.txt\"}}", .{cwd});
+    defer alloc.free(nested_args);
+
+    {
+        var hit = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = root_args });
+        defer hit.deinit(alloc);
+        try testing.expect(hit.ran);
+    }
+    {
+        var miss = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Edit", .tool_args = nested_args });
+        defer miss.deinit(alloc);
+        try testing.expect(!miss.ran);
+    }
+
+    // The log holds exactly one line: the working directory's src, and not
+    // the nested copy.
+    const log = try tmp.dir.readFileAlloc(rt.io, "proj/if-log.txt", alloc, .limited(4096));
+    defer alloc.free(log);
+    try testing.expectEqualStrings("FIRED\n", log);
+}
+
+test "bench-r19: an if field of Bash(git *) still matches the command text" {
+    // The companion guard for the change above: only a FILE tool's `if`
+    // content is a path pattern. `Bash(git *)` has to keep being globbed
+    // against the serialized args blob, or every documented command-shaped
+    // `if` would stop firing.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+        \\  {"type":"command","command":"echo GIT_HOOK_RAN","if":"Bash(git *)"}
+        \\]}]}}
+    );
+
+    {
+        var hit = try run(alloc, .{
+            .event = .pre_tool_use,
+            .cwd = cwd,
+            .tool_name = "Bash",
+            .tool_args = "{\"command\":\"git status\"}",
+        });
+        defer hit.deinit(alloc);
+        try testing.expect(hit.ran);
+        try testing.expect(std.mem.indexOf(u8, hit.output, "GIT_HOOK_RAN") != null);
+    }
+    {
+        var miss = try run(alloc, .{
+            .event = .pre_tool_use,
+            .cwd = cwd,
+            .tool_name = "Bash",
+            .tool_args = "{\"command\":\"npm install\"}",
+        });
+        defer miss.deinit(alloc);
+        try testing.expect(!miss.ran);
+    }
+}
+
+test "bench-r19: a plugin's copy of a settings-file handler runs separately" {
+    // Documented (hooks, "Hook handler fields"): "If you define the same
+    // handler in more than one settings file, it runs once. A plugin's or
+    // skill's copy of the same handler stays separate."
+    //
+    // The dedup key was the command string alone, and a plugin's defs come out
+    // of the same `hook_config.parse` call tagged `.settings`, so the plugin's
+    // byte-identical command collided with the user's and was skipped before
+    // any matcher or exec work -- indistinguishable from the plugin's hooks
+    // not loading at all.
+    //
+    // Pins the parity-bench scenario
+    // `hooks/a-plugins-copy-of-a-settings-file-hook-handler-runs-separately`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One handler, declared once in user settings and once in the plugin's
+    // hooks/hooks.json, as the same command bytes. It appends one byte per
+    // run, so the file length is the count.
+    const command = "printf x >> ./count.txt";
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Write\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}",
+        .{command},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+    try writeUserPluginHooksFile(&tmp, "plug", "benchtwice", settings, "#!/bin/sh\nexit 0\n");
+
+    var result = try run(alloc, .{
+        .event = .pre_tool_use,
+        .cwd = cwd,
+        .tool_name = "Write",
+        .tool_args = "{\"file_path\":\"notes.txt\"}",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const count = try tmp.dir.readFileAlloc(rt.io, "proj/count.txt", alloc, .limited(1024));
+    defer alloc.free(count);
+    try testing.expectEqualStrings("xx", count);
+}
+
+test "bench-r19: the same handler in two settings files still runs once" {
+    // The other half of the sentence, which the key above must not break:
+    // the user scope is two files on disk (`~/.claude/settings.json` and
+    // `{zcode_home}/settings.json`), so declaring one handler in both is the
+    // documented "more than one settings file" case and has to collapse.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const settings =
+        \\{"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"printf x >> ./count.txt"}]}]}}
+    ;
+    try writeFileMakingDirs(tmp.dir, ".claude/settings.json", settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try run(alloc, .{
+        .event = .pre_tool_use,
+        .cwd = cwd,
+        .tool_name = "Write",
+        .tool_args = "{\"file_path\":\"notes.txt\"}",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const count = try tmp.dir.readFileAlloc(rt.io, "proj/count.txt", alloc, .limited(1024));
+    defer alloc.free(count);
+    try testing.expectEqualStrings("x", count);
+}
+
+/// Records both plugin path variables and proves the data directory is usable,
+/// which is what "created when first referenced" has to mean for a script.
+const bench_r19_plugin_data_script =
+    "#!/bin/sh\n" ++
+    "cat > /dev/null\n" ++
+    "printf 'data=%s\\n' \"$CLAUDE_PLUGIN_DATA\" > ./plugin-data.txt\n" ++
+    "printf 'root=%s\\n' \"$CLAUDE_PLUGIN_ROOT\" >> ./plugin-data.txt\n" ++
+    "printf 'BENCH\\n' > \"$CLAUDE_PLUGIN_DATA/bench-note.txt\" 2>/dev/null\n" ++
+    "if [ -f \"$CLAUDE_PLUGIN_DATA/bench-note.txt\" ]; then printf 'wrote=yes\\n' >> ./plugin-data.txt; fi\n" ++
+    "exit 0\n";
+
+test "bench-r19: CLAUDE_PLUGIN_DATA is the id-keyed directory that outlives the plugin root" {
+    // Documented (plugins/components, "Reference plugin paths and store
+    // data"): "`${CLAUDE_PLUGIN_DATA}`: a directory that survives updates,
+    // for `node_modules`, virtual environments, and caches. It resolves to
+    // `~/.claude/plugins/data/<id>/` and is created when first referenced",
+    // against "`${CLAUDE_PLUGIN_ROOT}`: the plugin's install directory. Each
+    // version has its own cache directory, so the path changes when the
+    // plugin updates. Don't write state there."
+    //
+    // All three spawn paths computed `<plugin_root>/data`, which is the one
+    // layout that cannot keep the promise the variable exists for.
+    //
+    // Pins the parity-bench scenario
+    // `hooks/plugin-hook-receives-the-plugin-data-directory`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+
+    try writeUserPluginHooksFile(
+        &tmp,
+        "plug",
+        "benchdata",
+        bench_r8_plugin_hooks_json,
+        bench_r19_plugin_data_script,
+    );
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var result = try run(alloc, .{
+        .event = .pre_tool_use,
+        .cwd = cwd,
+        .tool_name = "Write",
+        .tool_args = "{\"file_path\":\"notes.txt\"}",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const out = try tmp.dir.readFileAlloc(rt.io, "proj/plugin-data.txt", alloc, .limited(16 * 1024));
+    defer alloc.free(out);
+
+    // The documented location, with the `@` of the `<name>@<origin>` id folded
+    // to `-` for a single path segment.
+    const expected = try std.fs.path.join(alloc, &.{ root, ".zcode", "plugins", "data", "benchdata-local" });
+    defer alloc.free(expected);
+    const expected_line = try std.fmt.allocPrint(alloc, "data={s}\n", .{expected});
+    defer alloc.free(expected_line);
+    try testing.expect(std.mem.indexOf(u8, out, expected_line) != null);
+
+    // It is NOT under the version directory CLAUDE_PLUGIN_ROOT names.
+    const plugin_root = try std.fs.path.join(alloc, &.{ root, ".zcode", "plugins", "plug" });
+    defer alloc.free(plugin_root);
+    try testing.expect(!std.mem.startsWith(u8, expected, plugin_root));
+
+    // "created when first referenced": the script could write into it.
+    try testing.expect(std.mem.indexOf(u8, out, "wrote=yes") != null);
+
+    // And the data root is not mistaken for an installed plugin -- it carries
+    // no manifest, so the discovery walk skips it.
+    const listed = try plugins.list(alloc, cwd);
+    defer plugins.freeList(alloc, listed);
+    for (listed) |p| try testing.expect(!std.mem.eql(u8, p.name, "data"));
 }
