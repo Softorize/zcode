@@ -8440,6 +8440,17 @@ pub const AgentRuntime = struct {
                 const wt = worktree_launch.createWorktreeFor(self.allocator, self.cwd, .{
                     .name = wt_name,
                     .path = want_path,
+                    // No branch: this worktree lives for one Agent call and
+                    // the teardown below is `git worktree remove --force`,
+                    // which deletes the directory and NOT a ref. Checking out
+                    // a branch here (the shared helper's default, which is
+                    // right for `--worktree` and `EnterWorktree`, whose
+                    // worktrees outlive the process) left a permanent
+                    // `agent-<hex>` branch in the user's repository behind
+                    // every worktree-isolated spawn -- a few dozen
+                    // delegations and `git branch` is unreadable, with
+                    // nothing, `git worktree prune` included, to clean it up.
+                    .detach = true,
                     .hook_ctx = self.worktreeCreateHookContext(),
                 }) catch |err| {
                     return .{
@@ -8468,6 +8479,23 @@ pub const AgentRuntime = struct {
                 };
             },
         }
+    }
+
+    /// The subagent type a spawn actually resolves to: the trimmed
+    /// `subagent_type` the Agent call named, or the documented default when it
+    /// named none -- "any other type -- or omitting it -- starts a fresh agent
+    /// (general-purpose by default)".
+    ///
+    /// Any gate that is about WHICH built-in type runs has to ask this rather
+    /// than `config.agent`, because the omitted spelling is not "no type", it
+    /// is a built-in one. Gates about what the CALL asked for (a deny rule,
+    /// the `fork` spawn mode) keep reading `config.agent` and do nothing when
+    /// it is absent.
+    fn effectiveAgentType(config: @import("tools/agent.zig").AgentRunConfig) []const u8 {
+        const named = config.agent orelse return agents_mod.DEFAULT_TYPE_NAME;
+        const trimmed = std.mem.trim(u8, named, " \t\r\n");
+        if (trimmed.len == 0) return agents_mod.DEFAULT_TYPE_NAME;
+        return trimmed;
     }
 
     /// bench-r21: the operator lockdowns on the BUILT-IN subagent types --
@@ -8651,15 +8679,32 @@ pub const AgentRuntime = struct {
             if (parse_helpers.eqlIgnoreCase(requested, "fork")) {
                 return spawnForkAgent(self, config, &slot_handed_off);
             }
-            // bench-r21: the two operator lockdowns on the BUILT-IN types.
-            // Ahead of the zero-tools gate below because they are about WHICH
-            // type was asked for rather than what it could do with its tool
-            // list: a type the operator switched off is refused for being
-            // switched off, whatever its `tools:` would have resolved to. Also
-            // below the `fork` intercept, since a fork is a spawn MODE with no
-            // spec (and so no scope) of its own. See
-            // `builtinAgentSpawnRefusal`.
-            if (try self.builtinAgentSpawnRefusal(requested)) |msg| return msg;
+        }
+
+        // bench-r21: the two operator lockdowns on the BUILT-IN types.
+        //
+        // Deliberately OUTSIDE the `config.agent` block above, and reading the
+        // EFFECTIVE type rather than the requested one: "any other type -- or
+        // omitting it -- starts a fresh agent (general-purpose by default)",
+        // and `general-purpose` is itself one of the built-in types. Gated on
+        // the requested name, `Agent(prompt=...)` with no `subagent_type`
+        // walked straight past `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` and
+        // built a child runtime for the built-in default anyway -- the one
+        // spelling that needs no argument at all, so a hole that left the
+        // switch worth nothing in exactly the runs it is scoped to.
+        //
+        // The deny and `fork` gates above stay on the EXPLICIT name: a deny
+        // rule matches the type the call named, and `fork` is a spawn mode
+        // only a call can ask for. So this sits between them and the
+        // zero-tools gate below -- after the `fork` intercept, since a fork is
+        // a spawn MODE with no spec (and so no scope) of its own, and ahead of
+        // zero-tools because a type the operator switched off is refused for
+        // being switched off, whatever its `tools:` would have resolved to.
+        // See `builtinAgentSpawnRefusal`.
+        if (try self.builtinAgentSpawnRefusal(effectiveAgentType(config))) |msg| return msg;
+
+        if (config.agent) |agent_name| {
+            const requested = std.mem.trim(u8, agent_name, " \t\r\n");
             // bench-r15: "Every entry in the subagent's `tools` list failed
             // to match a usable tool, so Claude Code refused to launch the
             // subagent: with no tools, it couldn't act." It sits here, with
@@ -8815,7 +8860,7 @@ pub const AgentRuntime = struct {
         const child_agent_type: []const u8 = if (child.activeAgentType().len > 0)
             child.activeAgentType()
         else
-            "general-purpose";
+            agents_mod.DEFAULT_TYPE_NAME;
         {
             const sub_start = child.fireLifecycleHook(.{
                 .event = .subagent_start,
@@ -13227,6 +13272,71 @@ test "bench-r21 builtin lockdown: both variables refuse a built-in spawn before 
     h.runtime.session_interactive = false;
 }
 
+test "bench-r21 builtin lockdown: omitting subagent_type does not get past the SDK switch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background threads this test spawns
+    try testing.expect(!h.runtime.session_interactive);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // "any other type -- or omitting it -- starts a fresh agent
+    // (general-purpose by default)", and `general-purpose` IS a built-in type
+    // -- the registry entry the `SubagentStart` payload already names for a
+    // spawn with no spec. So `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`, which
+    // "Disables all built-in subagent types in non-interactive mode", has to
+    // refuse this call exactly as it refuses the explicit spelling. Gated on
+    // the requested name instead of the effective one, the switch was
+    // bypassable by simply leaving the argument out -- the one spelling that
+    // takes no argument at all.
+    const omitted = @import("tools/agent.zig").AgentRunConfig{
+        .prompt = "investigate",
+        .run_in_background = true,
+    };
+    try testing.expect(omitted.agent == null);
+
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+    {
+        const refused = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(refused);
+        try testing.expect(tool_error_mod.isError(refused));
+        try testing.expect(std.mem.indexOf(u8, refused, subagent_scope.SDK_DISABLE_BUILTIN_ENV) != null);
+        // The refusal names the type it refused, which for an omitted
+        // argument is the default one.
+        try testing.expect(std.mem.indexOf(u8, refused, agents_mod.DEFAULT_TYPE_NAME) != null);
+    }
+
+    // The narrow switch names two types and `general-purpose` is neither, so
+    // an omitted argument still runs under it. Widening the effective-type
+    // resolution must not widen THIS variable's reach.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.DISABLE_EXPLORE_PLAN_ENV, "1");
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+
+    // ...and the SDK switch is still scoped to non-interactive runs.
+    env_mod.clearOverrides();
+    try env_mod.setOverride(subagent_scope.SDK_DISABLE_BUILTIN_ENV, "1");
+    h.runtime.session_interactive = true;
+    {
+        const allowed = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), omitted);
+        defer alloc.free(allowed);
+        try testing.expect(!tool_error_mod.isError(allowed));
+    }
+    h.runtime.session_interactive = false;
+}
+
 test "bench-r21 builtin lockdown: a user definition shadowing a built-in name is not disabled" {
     const test_helpers = @import("core/test_helpers.zig");
     const alloc = testing.allocator;
@@ -13333,6 +13443,98 @@ test "bench-r21 agent isolation: the Agent call's isolation outranks the frontma
         const iso = h.runtime.specIsolationAlloc(Config{ .prompt = "p" });
         try testing.expect(iso == null);
     }
+}
+
+test "bench-r21 agent isolation: a subagent worktree leaves no branch in the repository" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const runGit = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) bool {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return false;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        }
+    }.run;
+    const gitOut = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) ?[]u8 {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return null;
+            defer a.free(res.stderr);
+            if (res.term != .exited or res.term.exited != 0) {
+                a.free(res.stdout);
+                return null;
+            }
+            return res.stdout;
+        }
+    }.run;
+
+    if (!runGit(alloc, root, &.{ "git", "init", "-q" })) return error.SkipZigTest;
+    _ = runGit(alloc, root, &.{ "git", "config", "user.email", "t@example.com" });
+    _ = runGit(alloc, root, &.{ "git", "config", "user.name", "T" });
+    _ = runGit(alloc, root, &.{ "git", "config", "commit.gpgsign", "false" });
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "seed.txt", .data = "seed\n" });
+    if (!runGit(alloc, root, &.{ "git", "add", "seed.txt" })) return error.SkipZigTest;
+    if (!runGit(alloc, root, &.{ "git", "commit", "-q", "-m", "init" })) return error.SkipZigTest;
+
+    const before = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(before);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    // `isolation: worktree` is per-Agent-call scaffolding: the directory is
+    // created for the spawn and torn down with `git worktree remove --force`
+    // when it returns -- a command that deletes the directory and NOT a ref.
+    // So a create that checked out a branch left an `agent-<hex>` ref behind
+    // every single worktree-isolated spawn, which nothing collects (`git
+    // worktree prune` does not), and a session that delegates a few dozen
+    // times permanently fills the user's `git branch`.
+    const iso = h.runtime.resolveChildCwd(.{
+        .prompt = "p",
+        .isolation = "worktree",
+    }) catch return error.SkipZigTest;
+    defer alloc.free(iso.cwd);
+    defer if (iso.notice) |n| alloc.free(n);
+    if (iso.err) |msg| {
+        alloc.free(msg);
+        return error.SkipZigTest;
+    }
+    const wt_path = iso.worktree_path orelse return error.SkipZigTest;
+    defer alloc.free(wt_path);
+    // It really is a separate checkout, so the no-branch assertion below is
+    // about a worktree that exists rather than one that was never made.
+    try testing.expect(std.mem.indexOf(u8, wt_path, "/.zcode/worktrees/agent-") != null);
+    std.Io.Dir.accessAbsolute(core_rt.io, wt_path, .{}) catch return error.SkipZigTest;
+
+    const during = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(during);
+    try testing.expectEqualStrings(before, during);
+
+    // And after the teardown the spawn path runs, the repository is exactly
+    // as it was.
+    agent_isolation.removeWorktree(alloc, root, wt_path);
+    const after = gitOut(alloc, root, &.{ "git", "branch", "--format=%(refname:short)" }) orelse
+        return error.SkipZigTest;
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "bench-r4 subagent-scope: the AgentRun dispatch layer adds no depth cap of its own" {

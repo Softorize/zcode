@@ -710,6 +710,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-explore-plan-agents-env-leaves-an-agent-call-with-no-subagent-type-alone": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "disable-explore-plan-agents-env-refuses-the-explore-subagent": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -2204,6 +2208,10 @@
     },
     "sandbox-filesystem-disabled-lets-a-denied-read-through": {
       "category": "sandbox",
+      "status": "pass"
+    },
+    "sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "sdk-disable-builtin-agents-env-refuses-the-explore-subagent": {

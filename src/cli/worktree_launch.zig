@@ -193,7 +193,23 @@ pub const CreateRequest = struct {
     /// both would mean creating one worktree and using another.
     path: ?[]const u8 = null,
     /// `EnterWorktree`'s optional `branch`; defaults to the worktree name.
+    /// Ignored when `detach` is set, which is the caller saying it wants no
+    /// branch at all.
     branch: ?[]const u8 = null,
+    /// Create the worktree with `git worktree add --detach`, leaving no ref
+    /// behind, instead of checking out (or creating) a branch.
+    ///
+    /// bench-r21: the subagent spawn path sets this. A subagent's worktree is
+    /// created for the duration of one Agent call and torn down with `git
+    /// worktree remove --force` when the call returns -- and that command
+    /// deletes the directory, not the branch. With a branch, every
+    /// worktree-isolated subagent spawn therefore left a permanent
+    /// `agent-<hex>` ref in the user's repository that nothing, `git worktree
+    /// prune` included, ever cleaned up; a session that delegates a few dozen
+    /// times fills `git branch` with them. The launch-time routes
+    /// (`--worktree`, `EnterWorktree`) want the branch: their worktree is
+    /// where the user's work goes and outlives the process.
+    detach: bool = false,
     /// Extra `WorktreeCreate` payload context from a caller that has a session
     /// to name -- the subagent spawn path, which fires the event from a live
     /// runtime and so can fill the base fields (`session_id`,
@@ -214,6 +230,41 @@ pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: 
     return resolveWorktreePathFor(allocator, cwd, .{ .name = name });
 }
 
+/// The `git worktree add` argv for one creation, as a pure function of the
+/// branch decision so the three shapes are testable without a repository.
+///
+/// - `branch == null` -> `add --detach <path>`: a worktree with no ref of its
+///   own, so `git worktree remove` leaves nothing behind.
+/// - the branch already exists -> `add <path> <branch>`: check it out.
+/// - otherwise -> `add -b <branch> <path>`: create it.
+fn worktreeAddArgv(
+    buf: *[8][]const u8,
+    root: []const u8,
+    path: []const u8,
+    branch: ?[]const u8,
+    branch_exists: bool,
+) []const []const u8 {
+    buf[0] = "git";
+    buf[1] = "-C";
+    buf[2] = root;
+    buf[3] = "worktree";
+    buf[4] = "add";
+    const b = branch orelse {
+        buf[5] = "--detach";
+        buf[6] = path;
+        return buf[0..7];
+    };
+    if (branch_exists) {
+        buf[5] = path;
+        buf[6] = b;
+        return buf[0..7];
+    }
+    buf[5] = "-b";
+    buf[6] = b;
+    buf[7] = path;
+    return buf[0..8];
+}
+
 fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: CreateRequest) ![]u8 {
     const root = try repoRoot(allocator, cwd);
     defer allocator.free(root);
@@ -224,10 +275,13 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
     // makes an unvalidated name dangerous: `../..` here would put the
     // session's supposedly isolated checkout outside the repository.
     if (!nameIsSafe(wt_name)) return error.InvalidWorktreeName;
-    const branch = req.branch orelse wt_name;
+    // null means "no ref of its own" -- see `CreateRequest.detach`.
+    const branch: ?[]const u8 = if (req.detach) null else (req.branch orelse wt_name);
     // A branch name reaches `git worktree add -b <branch>`, so it is held to
     // the same ref-shape rules as the name it defaults to.
-    if (!nameIsSafe(branch)) return error.InvalidWorktreeName;
+    if (branch) |b| {
+        if (!nameIsSafe(b)) return error.InvalidWorktreeName;
+    }
 
     const path = if (req.path) |explicit|
         try std.fs.path.resolve(allocator, &.{ cwd, explicit })
@@ -241,10 +295,14 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
         return path;
     }
 
-    const argv: []const []const u8 = if (branchExists(allocator, root, branch))
-        &.{ "git", "-C", root, "worktree", "add", path, branch }
-    else
-        &.{ "git", "-C", root, "worktree", "add", "-b", branch, path };
+    var argv_buf: [8][]const u8 = undefined;
+    const argv = worktreeAddArgv(
+        &argv_buf,
+        root,
+        path,
+        branch,
+        if (branch) |b| branchExists(allocator, root, b) else false,
+    );
 
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv,
@@ -573,6 +631,71 @@ test "resolveWorktreePath creates a new branch and worktree directory" {
 
     try testing.expect(std.mem.indexOf(u8, path, "feature-x") != null);
     std.Io.Dir.accessAbsolute(rt.io, path, .{}) catch return error.SkipZigTest;
+}
+
+test "bench-r21: a detached create leaves no branch behind for the teardown to miss" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    // What the subagent spawn path asks for: a worktree for the duration of
+    // one Agent call, torn down with `git worktree remove --force`. That
+    // command deletes the directory and NOT a ref, so a create that made a
+    // branch would leave `agent-abc123` in the user's repository for good --
+    // `git worktree prune` does not collect it either.
+    const path = resolveWorktreePathFor(alloc, root, .{
+        .name = "agent-abc123",
+        .detach = true,
+    }) catch return error.SkipZigTest;
+    defer alloc.free(path);
+    std.Io.Dir.accessAbsolute(rt.io, path, .{}) catch return error.SkipZigTest;
+
+    try testing.expect(!branchExists(alloc, root, "agent-abc123"));
+
+    // And it survives the teardown's own command: removing the worktree
+    // leaves the repository with exactly the refs it started with.
+    const removed = try std.process.run(alloc, rt.io, .{
+        .argv = &.{ "git", "-C", root, "worktree", "remove", "--force", path },
+        .stdout_limit = .limited(16 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    });
+    alloc.free(removed.stdout);
+    alloc.free(removed.stderr);
+    try testing.expect(!branchExists(alloc, root, "agent-abc123"));
+
+    // The launch-time routes still get their branch: `--worktree <name>` and
+    // `EnterWorktree` create a checkout the user's work lives in and that
+    // outlives the process, so a ref is the point there.
+    const kept = resolveWorktreePathFor(alloc, root, .{ .name = "feature-kept" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(kept);
+    try testing.expect(branchExists(alloc, root, "feature-kept"));
+}
+
+test "bench-r21: worktreeAddArgv picks detach, checkout and create by the branch decision" {
+    var buf: [8][]const u8 = undefined;
+
+    const detached = worktreeAddArgv(&buf, "/repo", "/repo/wt", null, false);
+    try testing.expectEqual(@as(usize, 7), detached.len);
+    try testing.expectEqualStrings("--detach", detached[5]);
+    try testing.expectEqualStrings("/repo/wt", detached[6]);
+    // `--detach` is the whole point: no `-b` anywhere in the command.
+    for (detached) |arg| try testing.expect(!std.mem.eql(u8, arg, "-b"));
+
+    const existing = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", true);
+    try testing.expectEqual(@as(usize, 7), existing.len);
+    try testing.expectEqualStrings("/repo/wt", existing[5]);
+    try testing.expectEqualStrings("feature", existing[6]);
+
+    const created = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false);
+    try testing.expectEqual(@as(usize, 8), created.len);
+    try testing.expectEqualStrings("-b", created[5]);
+    try testing.expectEqualStrings("feature", created[6]);
+    try testing.expectEqualStrings("/repo/wt", created[7]);
 }
 
 test "resolveWorktreePath reuses an existing worktree on a second call" {

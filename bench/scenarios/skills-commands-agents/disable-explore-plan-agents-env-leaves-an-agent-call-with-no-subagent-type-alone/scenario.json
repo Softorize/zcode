@@ -1,0 +1,95 @@
+{
+  "id": "disable-explore-plan-agents-env-leaves-an-agent-call-with-no-subagent-type-alone",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS does not refuse an Agent call that omits subagent_type",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "'CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS | Disables the built-in Explore and Plan subagents.' It names two types, and the type a call with no subagent_type resolves to -- 'any other type -- or omitting it -- starts a fresh agent (general-purpose by default)' -- is neither of them, so this call runs. The negative half of the pair with sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type: a CLI that resolved the omitted type in order to enforce the wider switch must not thereby widen this narrower one into every delegation.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate the investigation.",
+    "env": {
+      "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS": "1"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_default_agent_2",
+            "name": "Agent",
+            "input": {
+              "description": "investigate the repository",
+              "prompt": "Write delegated.txt holding the single word ok, then stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_default_agent_2_write",
+            "name": "Write",
+            "input": {
+              "file_path": "delegated.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "DEFAULTAGENT-DONE-7C31",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Delegated and finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_equals",
+      "path": "delegated.txt",
+      "value": "ok\n"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

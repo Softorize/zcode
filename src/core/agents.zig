@@ -13,6 +13,14 @@ const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
 const discovery_roots = @import("discovery_roots.zig");
 
+/// The built-in type a spawn with no `subagent_type` resolves to: "any other
+/// type -- or omitting it -- starts a fresh agent (general-purpose by
+/// default)". Named rather than spelled out at each site because callers that
+/// decide anything about the DEFAULT agent -- the `SubagentStart` payload's
+/// `agent_type`, the built-in-lockdown gate -- must agree with the registry
+/// entry below on which built-in that is.
+pub const DEFAULT_TYPE_NAME: []const u8 = "general-purpose";
+
 pub const AgentScope = enum {
     builtin,
     user,
@@ -895,7 +903,7 @@ const builtin_agent_templates = [_]BuiltinAgentTemplate{
         // access, matching the omitted-subagent_type default of "no agent
         // restriction applied" already implemented at the AgentRun call
         // site).
-        .name = "general-purpose",
+        .name = DEFAULT_TYPE_NAME,
         .description = "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries, use this agent to perform the search for you.",
         .system_prompt =
         \\You are a general-purpose agent. You have the full tool set available.
