@@ -1,4 +1,14 @@
 const std = @import("std");
+const env = @import("env.zig");
+
+/// Env var an operator sets to pick the sampling temperature for model calls
+/// that do not name one of their own -- which, until bench-r20, was the whole
+/// agent loop silently inheriting `types.ModelRequest`'s 0.2 struct default.
+///
+/// Registered in `env_registry.zig`. A value outside [0, 2], or one that is
+/// not a number, is ignored rather than clamped: a typo should not quietly
+/// resample the agent at some other temperature.
+pub const temperature_env = "ZCODE_TEMPERATURE";
 
 /// Per-model wire-shape tuning shared across providers. Each provider's
 /// `send` / `stream` / `streamLive` path consults `lookup()` and uses
@@ -13,6 +23,17 @@ pub const Profile = struct {
     /// Override for `temperature`. `null` means "pass the user's
     /// requested value through unchanged".
     temperature: ?f32 = null,
+    /// Whether `temperature` is a hard API requirement rather than a
+    /// recommendation.
+    ///
+    /// bench-r20 split the two because they answer to different authorities. A
+    /// REQUIRED value is a constraint of the upstream API -- Moonshot's
+    /// thinking models reject anything but their pinned value -- so it outranks
+    /// an operator's `ZCODE_TEMPERATURE`, which would otherwise turn a
+    /// deliberate override into a 400. A RECOMMENDED value is the model
+    /// vendor's suggested sampling setting, which an operator is entitled to
+    /// disagree with.
+    temperature_is_required: bool = false,
     /// True when the model expects a `thinking.type = disabled` field
     /// in the request body. Currently honored by the openai-compatible
     /// adapter for Moonshot Kimi.
@@ -34,6 +55,7 @@ pub fn lookup(model_name: []const u8) Profile {
     if (std.mem.eql(u8, model_name, "kimi-k2.5")) {
         return .{
             .temperature = 0.6,
+            .temperature_is_required = true,
             .disable_thinking = true,
         };
     }
@@ -43,9 +65,19 @@ pub fn lookup(model_name: []const u8) Profile {
     {
         return .{
             .temperature = 1.0,
+            .temperature_is_required = true,
             .is_reasoning_model = true,
             .min_max_output_tokens = 16384,
         };
+    }
+    // Zhipu/Z.ai GLM family. The vendor's own guidance for agentic and coding
+    // use of the GLM-4.5/4.6 line is ~0.6, and an OpenAI-compatible endpoint
+    // serving one of these had no entry here at all -- so it got whatever the
+    // caller passed, which for the agent loop was `ModelRequest`'s 0.2 struct
+    // default. A recommendation, not an API constraint: `ZCODE_TEMPERATURE`
+    // still wins over it.
+    if (isGlmFamily(model_name)) {
+        return .{ .temperature = 0.6 };
     }
     // OpenAI o-series and gpt-5 family accept a `reasoning_effort`
     // field; their tuning is handled in openai.zig's
@@ -73,11 +105,47 @@ pub fn lookup(model_name: []const u8) Profile {
     return .{};
 }
 
-/// Effective temperature: profile override if present, else the
-/// user-requested value. Provider adapters call this once per request
-/// build so they don't have to inline the null-check.
+/// Whether `model_name` names a Zhipu/Z.ai GLM model.
+///
+/// Matched on the `glm-` stem so the vendor's own ids (`glm-4.6`,
+/// `glm-4.5-air`), a HuggingFace-style route (`zai-org/GLM-4.6`) and a
+/// self-hosted serving name all land on the same profile. Case-insensitive
+/// because the id is whatever the endpoint's `/v1/models` happens to spell.
+fn isGlmFamily(model_name: []const u8) bool {
+    return std.ascii.findIgnoreCase(model_name, "glm-") != null;
+}
+
+/// The one place a request's sampling temperature is decided, in precedence
+/// order:
+///
+///   1. a profile value the upstream API *requires* (`temperature_is_required`),
+///   2. the operator's `ZCODE_TEMPERATURE`,
+///   3. the model vendor's recommended value from the profile,
+///   4. what the caller asked for.
+///
+/// bench-r20 made this the single resolver. Before it, the agent loop never
+/// set `temperature` at all, so every main model call shipped
+/// `types.ModelRequest`'s 0.2 struct default -- a value nobody chose for the
+/// agent loop, with no way to change it short of a rebuild -- and the per-model
+/// registry only reached the one provider that happened to consult it.
 pub fn effectiveTemperature(model_name: []const u8, requested: f32) f32 {
-    return lookup(model_name).temperature orelse requested;
+    const profile = lookup(model_name);
+    if (profile.temperature_is_required) {
+        if (profile.temperature) |pinned| return pinned;
+    }
+    if (operatorTemperature()) |override| return override;
+    return profile.temperature orelse requested;
+}
+
+/// `ZCODE_TEMPERATURE` as a usable temperature, or null when it is unset,
+/// empty, unparseable or outside [0, 2].
+pub fn operatorTemperature() ?f32 {
+    const raw = env.getenv(temperature_env) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const value = std.fmt.parseFloat(f32, trimmed) catch return null;
+    if (!std.math.isFinite(value) or value < 0 or value > 2) return null;
+    return value;
 }
 
 /// Effective max_output_tokens: max(user_requested, profile floor).
@@ -133,4 +201,59 @@ test "effectiveMaxOutputTokens raises kimi-k2.6 floor" {
 
 test "effectiveMaxOutputTokens leaves higher values untouched" {
     try testing.expectEqual(@as(usize, 32768), effectiveMaxOutputTokens("kimi-k2.6", 32768));
+}
+
+// --- bench-r20: the temperature nobody chose --------------------------------
+
+test "bench-r20: the GLM family gets its vendor-recommended temperature" {
+    // An OpenAI-compatible endpoint serving GLM had no entry here, so it got
+    // whatever the caller passed -- and the agent loop passed nothing, i.e.
+    // `types.ModelRequest`'s 0.2 struct default.
+    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("glm-4.6", 0.2));
+    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("zai-org/GLM-4.6", 0.2));
+    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("glm-5.3-flash", 0.2));
+    // A recommendation, not an API requirement.
+    try testing.expect(!lookup("glm-4.6").temperature_is_required);
+    // And it does not catch models that merely contain the letters.
+    try testing.expectEqual(@as(?f32, null), lookup("gpt-4o").temperature);
+    try testing.expectEqual(@as(?f32, null), lookup("algometric").temperature);
+}
+
+test "bench-r20: ZCODE_TEMPERATURE overrides a recommendation but not an API pin" {
+    defer env.clearOverrides();
+    try env.setOverride(temperature_env, "0.9");
+
+    // A model with no profile: the operator's value is the answer.
+    try testing.expectEqual(@as(f32, 0.9), effectiveTemperature("gpt-4o", 0.2));
+    // A vendor recommendation yields to it.
+    try testing.expectEqual(@as(f32, 0.9), effectiveTemperature("glm-4.6", 0.2));
+    // An API requirement does not: kimi-k2.6 rejects anything but 1.0, so
+    // honouring the override there would turn a preference into a 400.
+    try testing.expectEqual(@as(f32, 1.0), effectiveTemperature("kimi-k2.6", 0.2));
+    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("kimi-k2.5", 0.2));
+}
+
+test "bench-r20: an unusable ZCODE_TEMPERATURE is ignored, not clamped" {
+    defer env.clearOverrides();
+    // A typo must not quietly resample the agent at some other temperature, so
+    // every one of these falls back to the value the caller asked for.
+    for ([_][]const u8{ "", "  ", "hot", "2.5", "-0.1", "nan", "inf" }) |bad| {
+        try env.setOverride(temperature_env, bad);
+        try testing.expectEqual(@as(?f32, null), operatorTemperature());
+        try testing.expectEqual(@as(f32, 0.35), effectiveTemperature("gpt-4o", 0.35));
+    }
+    // The bounds themselves are usable.
+    try env.setOverride(temperature_env, "0");
+    try testing.expectEqual(@as(f32, 0.0), effectiveTemperature("gpt-4o", 0.35));
+    try env.setOverride(temperature_env, " 2 ");
+    try testing.expectEqual(@as(f32, 2.0), effectiveTemperature("gpt-4o", 0.35));
+}
+
+test "bench-r20: ZCODE_TEMPERATURE is listed in the env registry" {
+    // Otherwise `zcode --list-env` and `doctor` do not know the knob exists,
+    // which is most of the point of adding one.
+    const registry = @import("env_registry.zig");
+    const table = try registry.renderTable(testing.allocator);
+    defer testing.allocator.free(table);
+    try testing.expect(std.mem.indexOf(u8, table, temperature_env) != null);
 }

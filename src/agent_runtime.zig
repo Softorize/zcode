@@ -8,6 +8,7 @@ const config_mod = @import("core/config.zig");
 const paths_mod = @import("core/paths.zig");
 const logger_mod = @import("core/logger.zig");
 const prompt_engine = @import("core/prompt_engine.zig");
+const model_tuning = @import("core/model_tuning.zig");
 const git_instructions = @import("core/git_instructions.zig");
 const prompt_helpers = @import("core/prompt_helpers.zig");
 const prompt_sections = @import("core/prompt_sections.zig");
@@ -891,6 +892,20 @@ const WIRE_ROUND_DIRECTIVE_TAG = "round-directive";
 /// read-only mode's "Do NOT use mutation tools" directive instead of leaving
 /// it on the wire beside the mutation tools the round now advertises.
 const WIRE_MODE_INSTRUCTION_TAG = "mode-instruction";
+
+/// Name of the `wire_turn` volatile block that restates this turn's task as
+/// the LAST text of a mid-turn request (`prompt_engine.renderActiveRequestBlock`).
+///
+/// bench-r20. The opening message ends with `[USER]`, but from round 2 on that
+/// message is buried under the round's assistant/tool_result traffic and the
+/// per-round delta, so the authority for the work was never the last thing the
+/// model read. Installed after every other volatile block for that reason.
+///
+/// Volatile rather than appended, and that is the whole point: the task text
+/// must appear exactly ONCE per request. Appending it would put a copy in
+/// every round's message and recreate, in a new place, the duplication this
+/// tag exists to remove.
+const WIRE_ACTIVE_REQUEST_TAG = "active-request";
 
 /// Phase 7 (compaction-04): cap on consecutive failed LLM auto-compaction
 /// attempts before the circuit breaker trips for the rest of the session.
@@ -4782,6 +4797,16 @@ pub const AgentRuntime = struct {
                     const mode_directive = try self.renderWireDirective(modeInstruction(effective_mode));
                     defer self.allocator.free(mode_directive);
                     try wire_conv.setVolatileText(WIRE_MODE_INSTRUCTION_TAG, mode_directive);
+                    // bench-r20: and the task itself goes last, after the
+                    // directives, so the final text in the request is what the
+                    // user actually asked for. `[USER]` already carries it at
+                    // the end of message 0 -- which is why this is installed
+                    // only on the else branch, where message 0 is several
+                    // thousand bytes of tool traffic back. Volatile, so there
+                    // is still exactly one copy per request.
+                    const active_request = try prompt_engine.renderActiveRequestBlock(self.allocator, prompt);
+                    defer self.allocator.free(active_request);
+                    try wire_conv.setVolatileText(WIRE_ACTIVE_REQUEST_TAG, active_request);
                     // With no delta and no newly activated instruction there may
                     // be nothing after the previous round's assistant message,
                     // and `lastRole` already accounts for a volatile block
@@ -4820,6 +4845,18 @@ pub const AgentRuntime = struct {
                     .prompt = rendered_prompt.user,
                     .wire_messages = wire_messages,
                     .max_output_tokens = effective_output_cap,
+                    // bench-r20: named, not inherited. Omitting this field
+                    // shipped `types.ModelRequest`'s 0.2 struct default on
+                    // every agent round -- a value chosen for the one-shot
+                    // internal callers, never for the loop -- and the only
+                    // provider that consulted the per-model registry was the
+                    // OpenAI-shaped one, so a model with a pinned temperature
+                    // got it on some providers and not others. Resolving here
+                    // means every adapter receives the decided value.
+                    .temperature = model_tuning.effectiveTemperature(
+                        self.active_model,
+                        types.default_temperature,
+                    ),
                     .context_window = self.cfg.model_context_window,
                     .cache_hints = effective_cache_hints,
                     .tool_schemas = if (allow_tools) tool_schemas else &.{},
@@ -8709,7 +8746,13 @@ pub const AgentRuntime = struct {
 
         try writer.writeAll("This block is regenerated every model round and is authoritative for continuation.\n");
         try writer.print("cwd={s}\n", .{self.cwd});
-        try writer.print("shell_cwd={s}\n", .{self.shell_cwd});
+        // Two absolute paths that are the same string in all but a session that
+        // has `cd`-ed the shell, and both are re-sent every round. An absolute
+        // repo path is routinely 60-120 bytes, so the redundant copy is the
+        // single cheapest line in this block to stop paying for.
+        if (!std.mem.eql(u8, self.shell_cwd, self.cwd)) {
+            try writer.print("shell_cwd={s}\n", .{self.shell_cwd});
+        }
         try writer.print("mode={s}\n", .{@tagName(state.mode)});
         try writer.print("round={d}\n", .{state.round});
         try writer.print("allow_tools={}\n", .{state.allow_tools});
@@ -8723,9 +8766,29 @@ pub const AgentRuntime = struct {
         try writer.print("consecutive_read_only_stall_rounds={d}\n", .{state.consecutive_read_only_stall_rounds});
         try writer.print("read_only_stall_block_rounds={d}\n", .{state.read_only_stall_block_rounds});
         try writer.print("action_reprompt_attempts={d}\n", .{state.action_reprompt_attempts});
-        try writer.writeAll("latest_user_request:\n");
-        try writeIndentedContextBlock(writer, latest_prompt, 1200);
-        if (state.latest_assistant_text.len > 0) {
+        // bench-r20: the task text does NOT get restated here.
+        //
+        // It used to, as a 1200-byte indented `latest_user_request:` block in
+        // the middle of this one. Every request then carried the authoritative
+        // instruction twice -- here, and in the packet's own `[USER]` block --
+        // and neither copy was the last thing the model read: this block sits
+        // above `[CONTEXT]`, and from round 2 on it rides as the volatile tail
+        // while `[USER]` is buried in message 0. Two copies, both far from the
+        // generation point, is the shape that loses an instruction rather than
+        // reinforcing it.
+        //
+        // So there is exactly one copy and it goes last: `[USER]` closes the
+        // opening packet, and `WIRE_ACTIVE_REQUEST_TAG` restates it as the
+        // final block of every later round's request. This line is the pointer
+        // to it, because the fields below (`short_follow_up`, `input_route`)
+        // are classifications OF that text and the model has to know which
+        // text they are about.
+        try writer.writeAll("active_request=the task is stated last in this request ([ACTIVE_REQUEST], or [USER] on the first round); it is the authority for what to do next.\n");
+        // `latest_assistant_text` is likewise the previous round's assistant
+        // turn, which a wire request already carries as a real assistant
+        // message. Only a provider fed the flattened single-prompt packet has
+        // no structural copy, so only that path still gets one here.
+        if (state.wire == null and state.latest_assistant_text.len > 0) {
             try writer.writeAll("latest_assistant_text:\n");
             try writeIndentedContextBlock(writer, state.latest_assistant_text, 1200);
         }
@@ -8752,13 +8815,14 @@ pub const AgentRuntime = struct {
         }
         try writer.print("required_next_action={s}\n", .{required_next_action});
         try writer.print("concrete_action_tools={s}\n", .{agent_tools.actionToolNamesSummary()});
-        try writer.writeAll("context_packet_contract=Every model call receives WORKING_CONTEXT, INSTRUCTIONS, TOOLS, HISTORY, CONTEXT, and the latest USER section. Continue from this full packet; never rely on unstated memory.\n");
-        try writer.writeAll("continuation_rules:\n");
-        try writer.writeAll("  - Treat short confirmations/selections (for example `yes`, `do first one`, `ok continue`) as continuation of the previous open task from HISTORY, not as a new isolated request.\n");
-        try writer.writeAll("  - If required_next_action is concrete_action_tool_or_FINAL_NO_ACTION or concrete_action_tool_required, do not keep reading. Use the smallest concrete action tool that advances the requested change, or return FINAL_NO_ACTION with the exact blocker.\n");
-        try writer.writeAll("  - If you announce an intent or next step, include the tool_call that performs it in the same response.\n");
-        try writer.writeAll("  - A failed Edit/Write/MultiEdit/Bash mutation does not satisfy the action contract. Correct the arguments or explain the blocker.\n");
-        try writer.writeAll("  - After a tool result, continue autonomously until the task is done, blocked, or verification has run.\n");
+        // bench-r20: `context_packet_contract` and the five `continuation_rules`
+        // used to be written here, ~1.3 KB of fixed policy prose regenerated
+        // and re-sent on every single round of every turn. None of it is round
+        // state -- the rules say the same thing in round 1 and round 12 -- so
+        // they now live in `prompt_engine.prompt_guide_text`, above the
+        // packet's static boundary: inside the prompt-cache prefix, shipped
+        // once per turn instead of once per round. See
+        // `prompt_engine.continuation_rules_text` for the text itself.
 
         try writeContextStringList(writer, "open_tasks", self.snapshot.open_tasks, 8, 600);
         try writeContextStringList(writer, "completed_tasks", self.snapshot.completed_tasks, 6, 400);
@@ -17628,4 +17692,189 @@ test "bench-r18-r2: an interactive session still lists a lazily configured MCP s
         try testing.expect(AgentRuntime.renderMcpPromptListing(arena.allocator(), alloc, &client) == null);
         try testing.expect(!client.isConnected("designs"));
     }
+}
+
+// --- bench-r20: one copy of the task, and it goes last -----------------------
+//
+// Measured off a kept bench capture: the first request of a trivial scenario
+// was 55,798 body chars, and the `[WORKING_CONTEXT]` inside it re-stated the
+// WHOLE task under `latest_user_request:` on top of ~1.3 KB of fixed
+// continuation prose -- all of it regenerated and re-sent every model round.
+// So the authoritative instruction appeared twice in the decisive request and
+// neither copy was the last thing the model read.
+
+/// The task text these tests look for. Deliberately not a phrase that occurs
+/// anywhere else in a packet, so a `count` of it is a count of copies of the
+/// task and nothing else.
+const R20_TASK = "ZZ-SENTINEL-TASK reverse the order of the two names";
+
+/// A rendered packet whose `[USER]` block is `R20_TASK`.
+fn r20Packet(comptime round: []const u8) []const u8 {
+    return "<prompt-context>\n[TOOLS]\nBash\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[WORKING_CONTEXT]\nround=" ++ round ++ "\nrequired_next_action=inspect_then_act\n\n" ++
+        "[USER]\n" ++ R20_TASK ++ "\n</prompt-context>\n";
+}
+
+/// The volatile installs the round body makes, in production order: the
+/// per-round delta first, the task restatement last. Mirrors the `else` branch
+/// of the turn loop, which is the only branch that installs either -- round 1
+/// sends the whole packet, whose `[USER]` block is already its final text.
+fn r20CarryRound(
+    allocator: std.mem.Allocator,
+    conv: *wire_turn.Conversation,
+    rendered_user: []const u8,
+) !void {
+    if (conv.isEmpty()) {
+        try conv.addText(.user, rendered_user);
+        return;
+    }
+    const delta = prompt_engine.splitRoundDelta(rendered_user);
+    try conv.setVolatileText(WIRE_ROUND_DELTA_TAG, delta.volatile_region);
+    const active = try prompt_engine.renderActiveRequestBlock(allocator, R20_TASK);
+    defer allocator.free(active);
+    try conv.setVolatileText(WIRE_ACTIVE_REQUEST_TAG, active);
+}
+
+test "bench-r20: the task is the last thing a mid-turn request says, exactly once" {
+    const allocator = testing.allocator;
+
+    var conv = wire_turn.Conversation.init(allocator);
+    defer conv.deinit();
+
+    try r20CarryRound(allocator, &conv, r20Packet("1"));
+    try conv.addToolUse("t2", "Read", "{\"file_path\":\"src/a.zig\"}");
+    try conv.addToolResult("t2", "read src/a.zig", false);
+    try r20CarryRound(allocator, &conv, r20Packet("2"));
+    try conv.addToolUse("t3", "Read", "{\"file_path\":\"src/b.zig\"}");
+    try conv.addToolResult("t3", "read src/b.zig", false);
+    try r20CarryRound(allocator, &conv, r20Packet("3"));
+
+    const msgs = try conv.messages();
+    const text = try concatWireText(allocator, msgs);
+    defer allocator.free(text);
+
+    // Two copies after three rounds, not one per round: message 0's `[USER]`,
+    // which is the turn's own record of what was asked, and the single live
+    // restatement the volatile slot holds. The slot is what keeps it at one --
+    // appending would have made it one per round, which is the shape being
+    // fixed, not a different spelling of it.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, R20_TASK));
+
+    // And the restatement is the LAST text of the request. This is the whole
+    // point: `[USER]` is thousands of bytes of tool traffic back by now, and
+    // before this the final text was a budget line and a state dump.
+    const last = msgs[msgs.len - 1];
+    try testing.expectEqualStrings("user", last.role);
+    const tail = last.content[last.content.len - 1];
+    switch (tail) {
+        .text => |t| {
+            try testing.expect(std.mem.startsWith(u8, t.text, prompt_engine.active_request_header));
+            try testing.expect(std.mem.indexOf(u8, t.text, R20_TASK) != null);
+        },
+        else => return error.TestExpectedTextBlock,
+    }
+}
+
+test "bench-r20: [WORKING_CONTEXT] states round state, not the task and not fixed policy" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    var conv = wire_turn.Conversation.init(alloc);
+    defer conv.deinit();
+
+    const wc = try h.runtime.buildWorkingContext(R20_TASK, .{
+        .round = 4,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = true,
+        .successful_action_seen = false,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "QQ-SENTINEL-ASSISTANT I will read the file next.",
+        .wire = &conv,
+    });
+    defer alloc.free(wc);
+
+    // The task does not appear here at all. It is in `[USER]` at the end of the
+    // opening packet and in `[ACTIVE_REQUEST]` at the end of a later round's
+    // request; a third copy in the middle of a state dump was the duplication.
+    try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "latest_user_request") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "active_request=the task is stated last") != null);
+
+    // Nor does the previous assistant turn, on a request that carries it as a
+    // real assistant message.
+    try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") == null);
+
+    // Fixed policy moved to the cached prefix (`prompt_engine.continuation_rules_text`).
+    try testing.expect(std.mem.indexOf(u8, wc, "continuation_rules:") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "context_packet_contract=") == null);
+    try testing.expect(std.mem.indexOf(u8, wc, "A failed Edit/Write/MultiEdit/Bash mutation") == null);
+
+    // What is left is round state, which is what this block is for.
+    try testing.expect(std.mem.indexOf(u8, wc, "round=4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "required_next_action=concrete_action_tool_required\n") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "concrete_action_tools=") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "input_route=normal_request\n") != null);
+
+    // `shell_cwd` is elided while it is the same absolute path as `cwd`, which
+    // it is until the session `cd`s the shell -- two 60-120 byte paths per
+    // round for one fact.
+    try testing.expect(std.mem.indexOf(u8, wc, "cwd=") != null);
+    try testing.expect(std.mem.indexOf(u8, wc, "shell_cwd=") == null);
+}
+
+test "bench-r20: a flattened single-prompt provider still gets the previous assistant turn" {
+    // The elision above is conditional on the request carrying a real assistant
+    // message. A provider fed the flattened packet has no such message, so
+    // dropping the text there would delete the only copy.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+
+    const wc = try h.runtime.buildWorkingContext(R20_TASK, .{
+        .round = 2,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = false,
+        .successful_action_seen = true,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "QQ-SENTINEL-ASSISTANT I will read the file next.",
+        .wire = null,
+    });
+    defer alloc.free(wc);
+
+    try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") != null);
+    // Still no second copy of the task, on any provider.
+    try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
 }

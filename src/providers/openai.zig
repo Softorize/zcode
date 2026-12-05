@@ -815,10 +815,15 @@ fn modelTuning(model: []const u8, requested: f32) ModelTuning {
     // Per-model overrides live in src/core/model_tuning.zig so every
     // provider (anthropic, gemini, deepseek, groq, ...) can adopt the
     // same registry instead of scattering "if model == X" branches.
-    const profile = @import("../core/model_tuning.zig").lookup(model);
+    const tuning = @import("../core/model_tuning.zig");
     return .{
-        .temperature = profile.temperature orelse requested,
-        .disable_thinking = profile.disable_thinking,
+        // bench-r20: `effectiveTemperature`, not `profile.temperature orelse
+        // requested`. The resolver is what knows that an operator's
+        // ZCODE_TEMPERATURE outranks a vendor recommendation but not an API
+        // requirement; reimplementing the `orelse` here would silently drop
+        // the override for every model that has a profile.
+        .temperature = tuning.effectiveTemperature(model, requested),
+        .disable_thinking = tuning.lookup(model).disable_thinking,
     };
 }
 

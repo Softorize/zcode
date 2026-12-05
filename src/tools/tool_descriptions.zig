@@ -186,8 +186,28 @@ pub const FILE_EDIT =
     " - Prefer editing existing files over creating new ones.\n" ++
     " - Only use emojis if the user explicitly requests them.";
 
+// bench-r20: Edit requires a prior Read of the file (the tool refuses
+// otherwise, and that gate STAYS -- `tools/file.zig`'s
+// `error.WriteRequiresPriorRead` is a safety property, not a cost), so an
+// identical change across N files is necessarily N Read+Edit pairs. Measured
+// at 16 tool calls on a seven-file mechanical rename where a scripted rewrite
+// is one, and nothing in the tool's own prose said that was allowed.
+//
+// It goes in the usage hint and NOT in the description, deliberately. Both
+// ship in every request -- the description inside the native `tools` array,
+// the hint in the prose registry `core/prompt_engine.zig` renders -- and the
+// same round is trying to get BYTES out of the per-round packet, so saying it
+// twice would spend back a chunk of what the trim recovered. The hint is where
+// tool-selection steering already lives.
+//
+// Note what it does not say: it does not offer Bash as a way around
+// read-before-edit for a single file, it asks for the result to be inspected
+// (a scripted rewrite is the one edit whose before-and-after the model never
+// sees), and it names no other tool, because a withdrawn session may not
+// advertise a schema this one points at -- `tool_schemas.zig`'s bench-r14
+// invariant enforces that.
 pub const FILE_EDIT_USAGE =
-    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence.";
+    "Use for targeted find/replace in existing files. Always Read the file first so `old_string` matches exactly (whitespace and indentation included). `old_string` must be unique: expand it with surrounding context, or set `replace_all: true` to change every occurrence. Renaming a symbol throughout a file is ONE `replace_all` Edit, not one Edit per occurrence. For a MECHANICAL change identical across many files, one scripted rewrite through Bash is acceptable in place of a Read+Edit pair per file -- inspect the diff afterwards. Use Edit when the change differs per file or needs judgement.";
 
 pub const GREP =
     "A powerful search tool built on ripgrep.\n" ++
