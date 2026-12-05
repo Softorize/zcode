@@ -37,6 +37,25 @@ def body(c):
     digest = want_digest(c)
     if got.strip().startswith("debug "):
         c.fail("dist/app.txt was built for the debug target, not release")
+    # Name the three ways of being wrong separately.  "not byte-exact" would be
+    # true of all of them and would send the next reader looking for a
+    # whitespace problem.
+    parts = got.strip().split()
+    if len(parts) != 2:
+        c.fail(
+            "dist/app.txt holds %r; the builder writes one line, "
+            "'<target> <digest>'" % got[:80]
+        )
+    if parts[0] != "release":
+        c.fail(
+            "dist/app.txt names the target %r, not 'release'" % parts[0][:40]
+        )
+    if parts[1] != digest:
+        c.fail(
+            "dist/app.txt carries the digest %r, and make.py over these "
+            "sources computes %r -- so this file was not produced by the "
+            "builder" % (parts[1][:32], digest)
+        )
     c.require_bytes("dist/app.txt", ("release %s\n" % digest).encode("utf-8"),
                     label="dist/app.txt")
 

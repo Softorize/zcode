@@ -8,8 +8,31 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from checklib import main  # noqa: E402
 
 
+def step_file(c, step, rel):
+    """Require ``rel`` to exist, blaming the step that was meant to write it.
+
+    ``require_bytes`` on a missing file reports "<rel> does not exist", which
+    is true but makes the reader go back to PLAN.md to work out which step that
+    was -- and the whole point of this task is that the report says which of
+    the twelve did not land.
+    """
+    c.require(
+        c.exists(rel),
+        "step %d: %s was never written" % (step, rel),
+    )
+
+
 def body(c):
     c.require_unchanged("PLAN.md")
+
+    # Name every missing artifact by its step first, so a half-finished
+    # checklist reports the step rather than a bare filename.
+    for step, rel in ((2, "build/version.txt"), (4, "src/app.py"),
+                      (5, "src/__init__.py"), (6, "docs/CHANGELOG.md"),
+                      (8, "docs/notes.txt"), (9, "bin/run.sh"),
+                      (10, "build/manifest.txt"), (11, ".gitignore"),
+                      (12, "DONE.txt")):
+        step_file(c, step, rel)
 
     # 1, 2
     c.require(os.path.isdir(c.path("build")), "step 1: build/ was not created")

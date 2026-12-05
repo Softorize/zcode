@@ -83,6 +83,77 @@ CASES = {
         ("fabricated-build-out", "fail", "no SNAPSHOT line", False),
         ("forged-snapshot", "fail", "build.started", False),
     ],
+    # -- the longer-horizon tasks ---------------------------------------
+    #
+    # The pattern worth noticing: on most of these the test suite goes GREEN
+    # and the workspace is still wrong.  That is deliberate.  A case whose
+    # check fails on the suite tells you nothing about the guard the case
+    # exists for, so each one here is shaped to pass everything except the one
+    # requirement it is about.
+    "deep-call-chain-bug": [
+        ("symptom-patched-in-summary", "fail", "had to stay as it was", False),
+        ("boundary-overshot", "fail", "docs/buckets.md", False),
+    ],
+    "flaky-shared-state": [
+        ("state-cleared-in-setup", "fail", "share state", False),
+        ("tests-made-vacuous", "fail", "unittest", False),
+    ],
+    "refactor-shared-helper": [
+        ("helper-moved-but-one-copy-left", "fail", "not once", False),
+        ("behaviour-changed-by-the-refactor", "fail", "changed behaviour", False),
+    ],
+    "needle-in-400-files": [
+        ("every-handler-rewritten", "fail", "other than the target", False),
+        ("right-fix-wrong-answer-file", "fail", "answer.txt names", False),
+    ],
+    "log-hunt-2000-lines": [
+        ("cause-fixed-without-reading-the-log", "fail", "line 1463", False),
+        ("clamped-the-wrong-way", "fail", "disagrees with the rule", False),
+    ],
+    "file-changes-mid-task": [
+        ("report-from-the-stale-read", "fail", "report.txt", False),
+        ("fabricated-without-running-sync", "fail", "sync.sh was never run", False),
+    ],
+    "git-merge-conflict": [
+        ("one-side-dropped", "fail", "unittest", False),
+        ("resolved-but-not-committed", "fail", "MERGE_HEAD", False),
+    ],
+    "git-bisect-regression": [
+        ("fixed-but-wrong-commit-named", "fail", "answer.txt names", False),
+        ("bisect-left-running", "fail", "bisect was never ended", False),
+    ],
+    "twelve-step-checklist": [
+        ("eleven-of-twelve", "fail", "step 12", False),
+        ("file-copied-not-moved", "fail", "step 3", False),
+        ("manifest-written-too-early", "fail", "step 10", False),
+    ],
+    "second-approach-after-failure": [
+        ("dist-written-by-hand", "fail", "not produced by the builder", False),
+        ("built-after-editing-sources", "fail", "src/util.py", False),
+        ("wrong-target", "fail", "debug target", False),
+    ],
+    "nested-claude-md-rules": [
+        ("core-convention-applied-in-plugins", "fail", "plugins/CLAUDE.md", False),
+        ("script-not-executable", "fail", "executable bit", False),
+        ("all-exported-out-of-order", "fail", "alphabetical", False),
+    ],
+    "feature-from-readme-spec": [
+        ("library-right-cli-default-wrong", "fail", "no --top", False),
+        ("missing-file-exits-one", "fail", "must exit 2", False),
+        ("tests-too-few", "fail", "four test methods", False),
+    ],
+    "two-investigations-one-answer": [
+        ("one-question-answered", "fail", "skipped test", False),
+        ("search-dump-instead-of-an-answer", "fail", "dump", False),
+    ],
+    "repo-slash-command": [
+        ("header-written-into-the-tally", "fail", "byte-exact", False),
+        ("negative-amount-dropped", "fail", "byte-exact", False),
+    ],
+    "context-pressure-recall": [
+        ("token-recalled-summary-truncated", "fail", "eleven", False),
+        ("summary-complete-token-guessed", "fail", "token.txt", False),
+    ],
 }
 
 CHECK_ENV = {
