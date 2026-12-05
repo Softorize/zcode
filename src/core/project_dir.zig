@@ -21,9 +21,23 @@
 //! it has to be fixed at the start and carried independently.
 //!
 //! What is pinned is the session's STARTING directory, not its resolved repo
-//! root: `hooks.resolveProjectDir` still owns the "resolve the repo root, fall
-//! back to the directory itself" rule, and keeping that in one place means a
-//! pinned and an unpinned session cannot disagree about what a project root is.
+//! root: `resolve` below owns the "resolve the repo root, fall back to the
+//! directory itself" rule, and keeping that in one place means a pinned and an
+//! unpinned session cannot disagree about what a project root is.
+//!
+//! bench-r19 FIX-UP: `resolve` is in this module, and is the ONLY answer to
+//! "what does `${CLAUDE_PROJECT_DIR}` expand to". The pin alone was not
+//! enough, because the variable has two spellings with two readers:
+//! `hooks.runSingle` exports `CLAUDE_PROJECT_DIR` into a hook's environment,
+//! and `skills.resolvePathVars` substitutes `${CLAUDE_PROJECT_DIR}` into a
+//! skill's body AND into the `allowed-tools` rules installed from it. Only the
+//! first consulted the pin, so in any `--worktree` session -- where the
+//! session cwd IS the worktree -- a skill's
+//! `allowed-tools: Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)` expanded to
+//! the worktree while the script the model was told to run, and the hook
+//! environment, expanded to the main checkout: the pre-approved call no longer
+//! matched the installed rule, and the one grant the skill's own frontmatter
+//! made was refused. One function, one answer.
 //!
 //! Same transitional-singleton shape, and the same reason, as
 //! `core/session_worktree.zig` and `core/worktree_isolation.zig`: the value is
@@ -34,6 +48,7 @@
 //! indistinguishable from a leak to the test allocator's leak check.
 
 const std = @import("std");
+const repo_root = @import("repo_root.zig");
 
 var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
 var dir_len: usize = 0;
@@ -65,6 +80,24 @@ pub fn startDir() ?[]const u8 {
 /// Forget the pin. Only tests do this: a session starts once.
 pub fn reset() void {
     dir_len = 0;
+}
+
+/// What `${CLAUDE_PROJECT_DIR}` / `$CLAUDE_PROJECT_DIR` expands to: the repo
+/// root of the directory the session STARTED in, falling back to that
+/// directory itself when it is not in a git work tree (or git is
+/// unavailable). `cwd` is used only when nothing pinned a start directory --
+/// every test harness, and any entry point that never reaches `main.zig`'s
+/// startup. Caller owns the returned slice.
+///
+/// Every reader of the variable goes through here, which is the only way the
+/// hook environment and a skill's expanded `allowed-tools` rules can be made
+/// to name the same directory. The repo-root question itself goes through
+/// `core/repo_root.zig`'s memo, so this is also the root `trust` and the
+/// `.claude/` lookups resolved against for the same directory.
+pub fn resolve(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const base = startDir() orelse cwd;
+    if (try repo_root.find(allocator, base)) |root| return root;
+    return allocator.dupe(u8, base);
 }
 
 const testing = std.testing;

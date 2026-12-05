@@ -17,6 +17,7 @@ const shell_refs = @import("command_shell_refs.zig");
 const bare_mode = @import("bare_mode.zig");
 const restricted_mode = @import("restricted_mode.zig");
 const repo_root = @import("repo_root.zig");
+const project_dir_mod = @import("project_dir.zig");
 const discovery_roots = @import("discovery_roots.zig");
 
 // The skill data model + frontmatter parser live in skill_types.zig (a leaf
@@ -643,9 +644,21 @@ pub fn resolvePathVars(
 /// through `core/repo_root.zig`'s per-process memo, so the root substituted
 /// into this skill's `allowed-tools` grants is the same root the trust
 /// decision and the `.claude/` lookups were made against.
+///
+/// bench-r19 FIX-UP: and it is now the same FUNCTION, `project_dir.resolve`,
+/// not merely the same memo. Sharing the memo made the two spellings agree
+/// only as long as they asked about the same directory, and
+/// `${CLAUDE_PROJECT_DIR}` is documented not to follow the session into a
+/// worktree ("it still points at the project root where the session started"
+/// -- worktrees, "Hook paths don't follow the worktree"). The hook
+/// environment honoured that from the session's pinned start directory while
+/// this one kept deriving from the session cwd, so in any `--worktree`
+/// session a skill's `allowed-tools` grant on
+/// `Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)` expanded to the worktree,
+/// the body told the model to run the main checkout's copy, and the grant the
+/// frontmatter made no longer matched the call it was written for.
 fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    if (try repo_root.find(allocator, cwd)) |root| return root;
-    return allocator.dupe(u8, cwd);
+    return project_dir_mod.resolve(allocator, cwd);
 }
 
 /// skills-03: expand the path variables in a skill's `allowed-tools` rule
@@ -1125,6 +1138,89 @@ test "a rendered skill's ${CLAUDE_PROJECT_DIR} is the memoized repo root" {
     const expected = try std.fmt.allocPrint(testing.allocator, "{s}/scripts/x.sh", .{primed});
     defer testing.allocator.free(expected);
     try testing.expect(std.mem.indexOf(u8, rendered, expected) != null);
+}
+
+test "bench-r19 fix-up: a skill's ${CLAUDE_PROJECT_DIR} stays put when the session is in a worktree" {
+    // worktrees, "Hook paths don't follow the worktree": "${CLAUDE_PROJECT_DIR}
+    // stays put: it still points at the project root where the session
+    // started". The hook environment honoured that from the session's pinned
+    // start directory while THIS expansion kept deriving from the session cwd
+    // -- which for any `--worktree` session IS the worktree. So the same
+    // variable named two directories in one session: a skill's
+    // `allowed-tools: Bash("${CLAUDE_PROJECT_DIR}/tools/lint.sh" *)` grant
+    // expanded to the worktree, the body told the model to run the main
+    // checkout's copy, and the pre-approved call no longer matched the
+    // installed rule.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "main");
+    try tmp.dir.createDirPath(rt.io, "wt/.zcode/skills/projdir");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "wt/.zcode/skills/projdir/SKILL.md",
+        .data = "Run ${CLAUDE_PROJECT_DIR}/tools/lint.sh\n",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const main_dir = try std.fs.path.join(alloc, &.{ root, "main" });
+    defer alloc.free(main_dir);
+    const wt_dir = try std.fs.path.join(alloc, &.{ root, "wt" });
+    defer alloc.free(wt_dir);
+
+    try isolateHome(wt_dir);
+    defer env.clearOverrides();
+
+    // Two distinct repo roots, or the two directories resolve to the same
+    // enclosing root and the test discriminates nothing.
+    for ([_][]const u8{ main_dir, wt_dir }) |dir| {
+        const res = std.process.run(alloc, rt.io, .{
+            .argv = &.{ "git", "-C", dir, "init", "-q" },
+            .stdout_limit = .limited(8 * 1024),
+            .stderr_limit = .limited(8 * 1024),
+        }) catch return error.SkipZigTest;
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+        if (!(res.term == .exited and res.term.exited == 0)) return error.SkipZigTest;
+    }
+
+    repo_root.resetCacheForTest();
+    defer repo_root.resetCacheForTest();
+
+    const main_root = (try repo_root.find(alloc, main_dir)) orelse return error.SkipZigTest;
+    defer alloc.free(main_root);
+    const wt_root = (try repo_root.find(alloc, wt_dir)) orelse return error.SkipZigTest;
+    defer alloc.free(wt_root);
+    if (std.mem.eql(u8, main_root, wt_root)) return error.SkipZigTest;
+
+    project_dir_mod.reset();
+    defer project_dir_mod.reset();
+    project_dir_mod.pinStartDir(main_dir);
+
+    const rendered = try renderRun(alloc, wt_dir, "projdir", "", "sid");
+    defer alloc.free(rendered);
+
+    const expected = try std.fmt.allocPrint(alloc, "{s}/tools/lint.sh", .{main_root});
+    defer alloc.free(expected);
+    try testing.expect(std.mem.indexOf(u8, rendered, expected) != null);
+    // And emphatically not the worktree's own copy.
+    const wrong = try std.fmt.allocPrint(alloc, "{s}/tools/lint.sh", .{wt_root});
+    defer alloc.free(wrong);
+    try testing.expect(std.mem.indexOf(u8, rendered, wrong) == null);
+
+    // The grants installed from the frontmatter expand through the same
+    // answer -- that identity is the whole point, since a rule that names a
+    // different directory than the command the model is told to run refuses
+    // it.
+    var spec = try skill_types.makeBuiltin(alloc, "projdir", "", "", &.{}, .{
+        .allowed_tools = &.{"Bash(\"${CLAUDE_PROJECT_DIR}/tools/lint.sh\" *)"},
+    });
+    defer spec.deinit(alloc);
+    const rules = try expandAllowedToolVars(alloc, &spec, wt_dir);
+    defer skill_types.freeStrList(alloc, rules);
+    try testing.expectEqual(@as(usize, 1), rules.len);
+    try testing.expect(std.mem.indexOf(u8, rules[0], expected) != null);
 }
 
 test "--bare skips skill auto-discovery but keeps the built-in skills" {

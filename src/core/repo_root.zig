@@ -16,11 +16,21 @@
 //! bench sandbox configures no hooks: `hooks.resolveProjectDir`, which runs
 //! once per hook COMMAND (a configured PreToolUse+PostToolUse pair therefore
 //! paid two git children on every tool call), and `skills.resolveProjectDir`,
-//! once per skill render. Those two also have to agree with `trust`'s answer:
-//! `CLAUDE_PROJECT_DIR` and `${CLAUDE_PROJECT_DIR}` are supposed to name the
-//! root that `.claude/` was resolved against, and a memoized trust root beside
-//! an unmemoized hook root is how they come apart. `spawnGitRevParse` below
-//! records which callers deliberately do NOT come through here, and why.
+//! once per skill render. `spawnGitRevParse` below records which callers
+//! deliberately do NOT come through here, and why.
+//!
+//! Sharing the memo is NOT what keeps `CLAUDE_PROJECT_DIR` and
+//! `${CLAUDE_PROJECT_DIR}` from naming two different roots -- bench-r19's
+//! fix-up found that out the hard way. The memo is keyed per DIRECTORY, so two
+//! callers asking about two directories get two different (correct) answers
+//! from it; and in a worktree session the hook environment asks about the
+//! session's pinned start directory while a skill render asks about the
+//! session cwd. Both spellings of the variable therefore go through
+//! `core/project_dir.zig`'s `resolve`, which decides WHICH directory to ask
+//! about, and this module answers the repo-root question for whatever it is
+//! handed. `trust` and `instructions` keep asking about the directory the
+//! session is working in, because they are locating the `.claude/` files that
+//! session is actually using, not expanding that variable.
 //!
 //! Measured with `sample(1)` on a ReleaseFast build driven by a zero-latency
 //! stand-in endpoint, so no model time is in the figure: of 9,381 main-thread
@@ -169,9 +179,9 @@ fn store(dir: []const u8, answer: ?[]const u8) void {
 ///     `zcode --worktree` launch.
 ///
 /// Everything that asks in order to LOCATE files under a root -- `trust`,
-/// `instructions`, `hooks` (`CLAUDE_PROJECT_DIR`) and `skills`
-/// (`${CLAUDE_PROJECT_DIR}`) -- goes through `find`, which is also what keeps
-/// those four from disagreeing about which workspace they are in.
+/// `instructions`, and (through `core/project_dir.zig`) `hooks`
+/// (`CLAUDE_PROJECT_DIR`) and `skills` (`${CLAUDE_PROJECT_DIR}`) -- goes
+/// through `find`, so no two of them pay for the same answer twice.
 fn spawnGitRevParse(allocator: std.mem.Allocator, dir: []const u8) !?[]u8 {
     const argv = [_][]const u8{ "git", "-C", dir, "rev-parse", "--show-toplevel" };
     const result = std.process.run(allocator, rt.io, .{

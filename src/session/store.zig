@@ -138,7 +138,35 @@ pub const Store = struct {
     /// `session/transcript.zig`); empty for every other store, so no
     /// pre-existing path resolution changes. Keys and values are owned and
     /// freed in `deinit`.
+    ///
+    /// bench-r19 FIX-UP -- the file is the user's, not the store's. Adopting
+    /// it moves the CONVERSATION there and nothing else:
+    ///
+    ///   * `sidecarPath` keeps every `<id>.<suffix>` metadata file in this
+    ///     store's own bucket (`isExternal` is what it asks), so resuming
+    ///     `~/notes/chat.jsonl` does not scatter `.origin`/`.label`/
+    ///     `.firstprompt`/... beside the user's notes, nor `ensureDir` a
+    ///     directory zcode was never given.
+    ///   * `appendTurn` does not chmod it. 0600 is the right mode for a file
+    ///     the store created; silently tightening the permissions of a file
+    ///     the caller merely POINTED AT is not part of resuming it.
+    ///   * nothing deletes it. `removeOwnArtifacts` -- what
+    ///     `--no-session-persistence` reaches -- refuses an external id, so
+    ///     the flag cannot unlink a transcript zcode did not create.
     external_paths: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Whether this run was asked to leave nothing on disk
+    /// (`--no-session-persistence` / `CLAUDE_CODE_SKIP_PROMPT_HISTORY`; set
+    /// once from `main.zig`, default false).
+    ///
+    /// It gates exactly one thing: appending to an ADOPTED transcript. A
+    /// store-owned session keeps being written and then deleted, which is
+    /// what every existing caller expects. But "sessions are not saved to
+    /// disk" cannot be honoured after the fact for a file the user named --
+    /// deleting it is out of the question (it is theirs), and truncating the
+    /// appended turns back off is a rewrite of their file. So the turn is
+    /// simply not written: the named transcript is byte-for-byte what it was,
+    /// and the run is as unrecorded as the flag asks.
+    persistence_disabled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, sessions_dir: []const u8, encryption_enabled: bool) !Store {
         try paths.ensureDir(sessions_dir);
@@ -212,6 +240,56 @@ pub const Store = struct {
         gop.value_ptr.* = path_copy;
     }
 
+    /// Does `session_id` name a transcript this store ADOPTED from a path the
+    /// caller gave it, rather than one it created?
+    ///
+    /// The distinction decides what may be done to the file: an adopted
+    /// transcript is read and (unless persistence is off) appended to, and
+    /// that is all. It is never deleted, never chmod'd, and never has
+    /// sidecars written beside it. See `external_paths`.
+    pub fn isExternal(self: *const Store, session_id: []const u8) bool {
+        return self.external_paths.contains(session_id);
+    }
+
+    /// Delete the on-disk artifacts THIS STORE created for `session_id` --
+    /// what `--no-session-persistence` (and
+    /// `CLAUDE_CODE_SKIP_PROMPT_HISTORY`) reach, via
+    /// `sdk/headless.removeSessionArtifacts`.
+    ///
+    /// "zcode created it" is the whole precondition, which is why the removal
+    /// lives here rather than being re-derived by the caller from
+    /// `sessionPath`. For an ADOPTED transcript (`--resume <path>`)
+    /// `sessionPath` is a file somewhere in the user's own tree, and
+    /// `--no-session-persistence` is not consent to unlink it: the transcript
+    /// is left exactly as it was found. Its store-side sidecars are still
+    /// swept, because those ARE zcode's.
+    ///
+    /// Best-effort throughout: a missing file, or any other filesystem error,
+    /// is ignored. This runs after the turn has already been answered and
+    /// must never fail it.
+    pub fn removeOwnArtifacts(self: *Store, session_id: []const u8) void {
+        // Resolved BEFORE anything is deleted. Both resolvers answer by
+        // looking for the file (project bucket, then the legacy flat dir,
+        // then every other bucket), so asking again after the transcript is
+        // gone can hand back a DIFFERENT directory -- the fresh-session
+        // fallback -- and the `.origin` beside the real transcript would
+        // survive.
+        const origin = self.sidecarPath(session_id, ".origin") catch return;
+        defer self.allocator.free(origin);
+
+        if (!self.isExternal(session_id)) {
+            const path = self.sessionPath(session_id) catch return;
+            defer self.allocator.free(path);
+            std.Io.Dir.cwd().deleteFile(rt.io, path) catch {};
+        }
+
+        // `.origin` is the breadcrumb a picker/resume flow discovers a
+        // session by, so leaving it behind would still advertise a session
+        // that is supposed to have left nothing -- it goes whether or not the
+        // transcript was ours, since the sidecar always is.
+        std.Io.Dir.cwd().deleteFile(rt.io, origin) catch {};
+    }
+
     /// Mint a session id. sessions-storage-03: Claude Code session ids are
     /// RFC4122 UUIDv4 strings (and `--session-id <uuid>` lets a caller pin an
     /// exact one via `pinNextSessionId`), so we mint the same shape
@@ -245,6 +323,18 @@ pub const Store = struct {
     /// reads the legacy shape transparently (additive migration: existing
     /// session files are never rewritten).
     pub fn appendTurn(self: *Store, session_id: []const u8, role: types.HistoryRole, content: []const u8, turn_uuid: []const u8) !void {
+        const external = self.isExternal(session_id);
+
+        // bench-r19 FIX-UP: a run that was told to leave nothing on disk does
+        // not write into an ADOPTED transcript. For a store-owned session the
+        // write still happens and the file is deleted afterwards (unchanged
+        // behaviour, and the only way the live turn's own replay reads back);
+        // but the file behind `--resume <path>` belongs to the caller, so
+        // there is no after-the-fact way to honour the flag on it -- deleting
+        // it is not ours to do and truncating it is a rewrite. Not appending
+        // is. See `persistence_disabled`.
+        if (external and self.persistence_disabled) return;
+
         const path = try self.sessionPath(session_id);
         defer self.allocator.free(path);
         if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
@@ -259,9 +349,15 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
-        };
+        // 0600 is the right mode for a transcript the store CREATED. An
+        // adopted one is the caller's file: silently tightening its
+        // permissions (irreversibly, as far as this process is concerned) is
+        // no part of "resume the session stored in that file".
+        if (!external) {
+            file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
+                std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
+            };
+        }
         healTornTail(path, file);
 
         var minted: [36]u8 = undefined;
@@ -325,7 +421,12 @@ pub const Store = struct {
         }
 
         try self.appendRecordLine(file, record_buf.items());
-        self.trimIfOversized(path);
+        // zcode's own size cap is a policy for zcode's own storage. Dropping
+        // the oldest records out of a transcript the caller named -- and
+        // splicing a `transcript_trimmed` marker into it -- is a destructive
+        // rewrite of someone else's file, which no part of "resume the
+        // session stored in that file" asks for.
+        if (!external) self.trimIfOversized(path);
     }
 
     /// Append a snapshot record. `origin_cwd` is an optional breadcrumb
@@ -343,6 +444,12 @@ pub const Store = struct {
     /// called, this snapshot is preceded by a `compact_boundary` system
     /// record and marked `isCompactSummary: true`.
     pub fn appendSnapshot(self: *Store, session_id: []const u8, snapshot: *const types.SessionSnapshot, conversation_summary: []const u8, origin_cwd: []const u8) !void {
+        // Same two rules as `appendTurn`, for the same reason: an ADOPTED
+        // transcript is written to only when the run is allowed to persist
+        // anything at all, and its permissions are the caller's business.
+        const external = self.isExternal(session_id);
+        if (external and self.persistence_disabled) return;
+
         const path = try self.sessionPath(session_id);
         defer self.allocator.free(path);
         if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
@@ -353,9 +460,11 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
-        };
+        if (!external) {
+            file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
+                std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
+            };
+        }
         healTornTail(path, file);
 
         const timestamp = try formatIso8601(self.allocator, clock.nowSeconds());
@@ -443,7 +552,7 @@ pub const Store = struct {
         }, .{})});
 
         try self.appendRecordLine(file, record_buf.items());
-        self.trimIfOversized(path);
+        if (!external) self.trimIfOversized(path);
     }
 
     /// Emit a `{"type":"system","subtype":"compact_boundary",...}` marker
@@ -912,8 +1021,18 @@ pub const Store = struct {
     /// actually is (or will be) -- essential once sessions-storage-02
     /// per-project buckets exist, since a session's real directory is no
     /// longer always the flat `sessions_dir`.
+    ///
+    /// bench-r19 FIX-UP: resolved through `ownedSessionPath`, so it is always
+    /// a path in a directory this store owns. An ADOPTED transcript
+    /// (`--resume <path>`) is the one case where that differs from
+    /// `sessionPath`, and the difference is the point: resuming
+    /// `~/notes/chat.jsonl` must not start writing `~/notes/chat.origin`,
+    /// `.label`, `.firstprompt`, `.aititle`, `.parent`, `.branch`, `.mode`,
+    /// `.color` or `.prlinks` beside the user's own file, nor `ensureDir` a
+    /// directory zcode was only ever given one file in. The conversation goes
+    /// where the caller pointed; zcode's bookkeeping stays zcode's.
     fn sidecarPath(self: *Store, session_id: []const u8, suffix: []const u8) ![]u8 {
-        const session_file = try self.sessionPath(session_id);
+        const session_file = try self.ownedSessionPath(session_id);
         defer self.allocator.free(session_file);
         const base = session_file[0 .. session_file.len - ".jsonl".len];
         return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base, suffix });
@@ -2189,6 +2308,19 @@ pub const Store = struct {
         // cross-project scan below may win over it.
         if (self.external_paths.get(session_id)) |p| return self.allocator.dupe(u8, p);
 
+        return self.ownedSessionPath(session_id);
+    }
+
+    /// Where `session_id`'s `.jsonl` lives (or would live) in THIS STORE's own
+    /// directories, ignoring any adopted external path.
+    ///
+    /// This is `sessionPath`'s body; the split exists so the store's own
+    /// metadata can be addressed independently of where the conversation is
+    /// being read from. `sidecarPath` is the caller that needs it: an adopted
+    /// transcript's `.origin`/`.label`/`.tags`/... belong in zcode's bucket,
+    /// not scattered next to a file in the user's tree (see
+    /// `external_paths`).
+    fn ownedSessionPath(self: *Store, session_id: []const u8) ![]u8 {
         const filename = try std.fmt.allocPrint(self.allocator, "{s}.jsonl", .{session_id});
         defer self.allocator.free(filename);
 
@@ -5035,4 +5167,202 @@ test "projectDirForCwd resolves a worktree checkout to the SAME bucket as its ma
     defer allocator.free(dir_from_worktree);
 
     try testing.expectEqualStrings(dir_from_main, dir_from_worktree);
+}
+
+test "bench-r19 fix-up: --no-session-persistence never deletes an ADOPTED transcript" {
+    // The blocker this test exists for: `sessionPath` answers an adopted id
+    // with the file the caller named (`--resume <transcript-path>`), and the
+    // `--no-session-persistence` cleanup deleted whatever `sessionPath`
+    // returned. So `--resume ~/notes/chat.jsonl --print ...
+    // --no-session-persistence` unlinked the user's own transcript -- and its
+    // `.origin` neighbour -- outside any zcode-owned directory.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const notes = try std.fs.path.join(allocator, &.{ root, "notes" });
+    defer allocator.free(notes);
+    try paths.ensureDir(notes);
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+        "\"sessionId\":\"adopted-keepme\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"keep me\"}}\n";
+    const transcript = try std.fs.path.join(allocator, &.{ notes, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, rows);
+
+    // A sibling the user owns, named exactly the way the cleanup derived its
+    // `.origin` path: it must survive too.
+    const neighbour = try std.fs.path.join(allocator, &.{ notes, "chat.origin" });
+    defer allocator.free(neighbour);
+    try writeFileForTest(neighbour, "the user's own file\n");
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    try store.adoptExternalTranscript("adopted-keepme", transcript);
+    try testing.expect(store.isExternal("adopted-keepme"));
+
+    store.removeOwnArtifacts("adopted-keepme");
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, transcript, allocator, .limited(4096));
+    defer allocator.free(after);
+    try testing.expectEqualStrings(rows, after);
+
+    const neighbour_after = try std.Io.Dir.cwd().readFileAlloc(rt.io, neighbour, allocator, .limited(4096));
+    defer allocator.free(neighbour_after);
+    try testing.expectEqualStrings("the user's own file\n", neighbour_after);
+
+    // A session the store DID create is still removed, transcript and
+    // `.origin` both -- the flag has to keep working for everything that is
+    // actually ours.
+    try store.appendTurn("ours-0001", .user, "hi", "");
+    const ours = try store.sessionPath("ours-0001");
+    defer allocator.free(ours);
+    try testing.expect(fileExists(ours));
+    const ours_origin = try store.sidecarPath("ours-0001", ".origin");
+    defer allocator.free(ours_origin);
+    try testing.expect(fileExists(ours_origin));
+
+    store.removeOwnArtifacts("ours-0001");
+    try testing.expect(!fileExists(ours));
+    try testing.expect(!fileExists(ours_origin));
+
+    // ... including one in the pre-migration flat layout while `active_cwd`
+    // names a project. Both paths are resolved by LOOKING for the file, so
+    // deleting the transcript first and then asking again would answer with
+    // the project bucket and leave this `.origin` behind.
+    {
+        const legacy_jsonl = try std.fs.path.join(allocator, &.{ sessions_dir, "ours-0003.jsonl" });
+        defer allocator.free(legacy_jsonl);
+        const legacy_origin = try std.fs.path.join(allocator, &.{ sessions_dir, "ours-0003.origin" });
+        defer allocator.free(legacy_origin);
+        try writeFileForTest(legacy_jsonl, "{\"type\":\"user\"}\n");
+        try writeFileForTest(legacy_origin, root);
+        try testing.expect(fileExists(legacy_origin));
+
+        store.removeOwnArtifacts("ours-0003");
+        try testing.expect(!fileExists(legacy_jsonl));
+        try testing.expect(!fileExists(legacy_origin));
+    }
+}
+
+test "bench-r19 fix-up: an adopted transcript gets no sidecars beside it and no chmod" {
+    // Resuming a file is not permission to colonise its directory. Every
+    // `<id>.<suffix>` metadata file is derived from `sessionPath`, so before
+    // this the first answering turn wrote `~/notes/chat.origin` next to the
+    // user's transcript (and `.label`/`.firstprompt`/... as those features
+    // fired), `ensureDir`'d that directory, and chmod'd the transcript 0600.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const notes = try std.fs.path.join(allocator, &.{ root, "notes" });
+    defer allocator.free(notes);
+    try paths.ensureDir(notes);
+    const transcript = try std.fs.path.join(allocator, &.{ notes, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, "");
+    {
+        const f = try std.Io.Dir.cwd().openFile(rt.io, transcript, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        f.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o644)) catch return error.SkipZigTest;
+    }
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    try store.adoptExternalTranscript("adopted-sidecars", transcript);
+
+    try store.appendTurn("adopted-sidecars", .user, "a question", "");
+    try store.setLabel("adopted-sidecars", "a label");
+
+    // The conversation went where the caller pointed.
+    {
+        var loaded = try store.load("adopted-sidecars");
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("a question", loaded.history[0].content);
+    }
+
+    // The bookkeeping did not.
+    const stray_origin = try std.fs.path.join(allocator, &.{ notes, "chat.origin" });
+    defer allocator.free(stray_origin);
+    try testing.expect(!fileExists(stray_origin));
+    const stray_label = try std.fs.path.join(allocator, &.{ notes, "chat.label" });
+    defer allocator.free(stray_label);
+    try testing.expect(!fileExists(stray_label));
+
+    // ... it went to the store's own bucket, where it is still readable.
+    const own_origin = try store.sidecarPath("adopted-sidecars", ".origin");
+    defer allocator.free(own_origin);
+    try testing.expect(std.mem.startsWith(u8, own_origin, store.zcode_home));
+    try testing.expect(fileExists(own_origin));
+    const label = (try store.readLabel("adopted-sidecars")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(label);
+    try testing.expectEqualStrings("a label", label);
+
+    // And the user's file keeps the mode the user gave it.
+    const stat = std.Io.Dir.cwd().statFile(rt.io, transcript, .{}) catch return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+}
+
+test "bench-r19 fix-up: with persistence disabled an adopted transcript is not written at all" {
+    // "Disable session persistence so sessions are not saved to disk"
+    // (cli-reference, --no-session-persistence). For a store-owned session
+    // that is honoured by deleting the file afterwards; for a file the CALLER
+    // named there is no after-the-fact way to honour it -- deleting it is not
+    // ours to do and truncating it is a rewrite -- so the turn is never
+    // appended and the named transcript stays byte-for-byte what it was.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555552\",\"parentUuid\":null," ++
+        "\"sessionId\":\"adopted-ephemeral\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"prior\"}}\n";
+    const transcript = try std.fs.path.join(allocator, &.{ root, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, rows);
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    store.persistence_disabled = true;
+    try store.adoptExternalTranscript("adopted-ephemeral", transcript);
+
+    try store.appendTurn("adopted-ephemeral", .user, "a question", "");
+    try store.appendTurn("adopted-ephemeral", .assistant, "an answer", "");
+    store.removeOwnArtifacts("adopted-ephemeral");
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, transcript, allocator, .limited(4096));
+    defer allocator.free(after);
+    try testing.expectEqualStrings(rows, after);
+
+    // The gate is external-only: a store-owned session still writes (and is
+    // still deleted afterwards), which is what every other caller expects.
+    try store.appendTurn("ours-0002", .user, "hi", "");
+    const ours = try store.sessionPath("ours-0002");
+    defer allocator.free(ours);
+    try testing.expect(fileExists(ours));
+}
+
+fn writeFileForTest(path: []const u8, data: []const u8) !void {
+    const f = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, data);
 }

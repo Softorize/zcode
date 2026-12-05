@@ -3481,9 +3481,7 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
 /// itself, and it sits on the per-tool-call path -- `runSingle` is reached once
 /// per hook command executed, so a configured PreToolUse+PostToolUse pair paid
 /// two git children on every single tool call. It now goes through
-/// `core/repo_root.zig`, which is both where the measurement lives and the
-/// reason CLAUDE_PROJECT_DIR cannot name a different root than the one
-/// `trust`/`plugins`/`skills` resolved `.claude/` against.
+/// `core/repo_root.zig`'s memo, which is where the measurement lives.
 ///
 /// bench-r19: resolved from the directory the session STARTED in whenever one
 /// was pinned (`core/project_dir.zig`), not from the directory it happens to
@@ -3495,10 +3493,16 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
 /// this variable followed the session into it and every hook referencing a
 /// script by that path stopped finding one. The fallback is the unchanged
 /// derive-from-`cwd` behaviour, for every caller that pinned nothing.
+///
+/// bench-r19 FIX-UP: the rule itself now lives in `project_dir.resolve`, and
+/// this is a one-line forwarder. `skills` substitutes the SAME variable into a
+/// skill's body and `allowed-tools` rules and had its own copy of the
+/// derive-from-cwd rule, so for a `--worktree` session the two spellings of
+/// `${CLAUDE_PROJECT_DIR}` named two different directories and a skill's
+/// pre-approved `Bash("${CLAUDE_PROJECT_DIR}/...")` grant stopped matching the
+/// call it was written for.
 fn resolveProjectDir(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const base = project_dir_mod.startDir() orelse cwd;
-    if (try repo_root.find(allocator, base)) |root| return root;
-    return allocator.dupe(u8, base);
+    return project_dir_mod.resolve(allocator, cwd);
 }
 
 /// The directory a hook's payload reports as `cwd`, and the directory its

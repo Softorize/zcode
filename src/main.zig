@@ -2441,6 +2441,17 @@ pub fn main(init: std.process.Init) !void {
     };
     defer store.deinit();
 
+    // bench-r19 FIX-UP: tell the store the run was asked to leave nothing on
+    // disk. The four `removeSessionArtifacts` call sites delete what the store
+    // CREATED after the fact, which cannot work for a transcript the caller
+    // named with `--resume <path>`: that file is the user's, so it is neither
+    // deleted nor rewritten. `Store.appendTurn` is what honours the flag for
+    // such a session, by not writing to it at all -- which it can only do if
+    // it knows. Read from `cfg` rather than `opts` because
+    // `CLAUDE_CODE_SKIP_PROMPT_HISTORY` (applied above, "does the same in any
+    // mode") lands in both and this is a Config reader.
+    store.persistence_disabled = loaded_cfg.config.no_session_persistence;
+
     // Tell the store which project this run belongs to, ONCE, for every
     // command -- `store.active_cwd` is what selects
     // `<zcode_home>/projects/<name>/` over the pre-sharding flat

@@ -1581,6 +1581,22 @@ fn handleEnterWorktree(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req
     // bench-r19: and the origin is now whoever actually created it. A
     // hook-created worktree must be released through `WorktreeRemove`; git
     // cannot remove a directory it never knew about.
+    // bench-r19 FIX-UP: installing this is also what MOVES the session.
+    // `agent_runtime.syncSessionWorktreeCwd` runs right after this dispatch
+    // returns and points `shell_cwd` -- and so the next
+    // `ToolExecContext.cwd`, which is what every relative path in a tool call
+    // resolves against -- at `wt.path`. Without that half, the sentence
+    // below, the hook payload's `cwd` and `$ZCODE_CWD` all described a
+    // directory the session was not actually working in.
+    //
+    // "The move takes the session's working directory, write access, and
+    // project configuration such as CLAUDE.md and settings to that location"
+    // (worktrees, "Ask Claude to create a worktree"). The working directory
+    // and the write access move; the CONFIGURATION half does not yet -- the
+    // session's `.claude/` discovery root (`HookContext.cwd`,
+    // `instructions.discover`) is still the directory the session launched
+    // in. That is a narrower claim than the tool result makes, and the
+    // result deliberately says only where the session is working.
     session_worktree.install(wt.path, if (wt.from_hook) .hook else .git);
 
     return std.fmt.allocPrint(
