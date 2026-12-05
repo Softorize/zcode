@@ -487,15 +487,53 @@ pub fn runOneShot(
     // stay open until it exits (bounded) before this run's caller is allowed
     // to see the process go away.
     defer awaitMovedBackgroundCommands();
-    var result = try runtime.handlePromptDetailed(prompt);
-    defer result.deinit(allocator);
+    var first = try runtime.handlePromptDetailed(prompt);
+    defer first.deinit(allocator);
+
+    // "The run waits until the command exits or reaches its time limit.
+    // Claude then takes one more turn with the outcome." The wait above is the
+    // EXIT wait and runs after everything here, so the turn the outcome starts
+    // has to be taken now, before the caller is handed anything to print.
+    var follow_up = try runtime.maybeRunBackgroundFollowUpTurn(&first, null);
+    defer if (follow_up) |*f| f.deinit(allocator);
+    // Whichever turn ran last is the one whose METADATA (tool traces, round
+    // count, compaction) `body` reports, with `text` output and with the
+    // legacy `exec --json` blob alike. What the RUN reports -- the answer,
+    // the terminal reason, the strict verdict, the rounds -- is the combined
+    // verdict of the pair, which fails closed in both directions: see
+    // `sdk_headless.combineTurns`.
+    const result: *agent_runtime.TurnResult = if (follow_up) |*f| f else &first;
+    const combined = sdk_headless.combineTurns(&first, if (follow_up) |*f| f else null);
 
     if (!json_mode) {
+        // "the run prints each turn's result with the default `text` output":
+        // the turn the follow-up followed has had nothing printed for it yet,
+        // so its result travels out alongside the last turn's and main.zig
+        // renders it first. Skipped when the follow-up turn produced no
+        // answer and `combined.final_text` IS the first turn's text, which
+        // would otherwise be printed twice.
+        var prior: [][]u8 = &.{};
+        errdefer {
+            for (prior) |b| allocator.free(b);
+            allocator.free(prior);
+        }
+        if (combined.reports_prior_result) {
+            const dup = try allocator.dupe(u8, first.final_text);
+            // The slice is allocated AFTER the text it will hold, so a
+            // failure here leaves `prior` empty rather than one entry long
+            // and uninitialised.
+            prior = allocator.alloc([]u8, 1) catch |err| {
+                allocator.free(dup);
+                return err;
+            };
+            prior[0] = dup;
+        }
         return .{
-            .body = try allocator.dupe(u8, result.final_text),
-            .strict_violation = result.strict_violation,
+            .body = try allocator.dupe(u8, combined.final_text),
+            .strict_violation = combined.strict_violation,
             .session_id = try allocator.dupe(u8, runtime.session_id),
-            .terminal_reason = result.terminal_reason,
+            .terminal_reason = combined.terminal_reason,
+            .prior_bodies = prior,
         };
     }
 
@@ -520,20 +558,20 @@ pub fn runOneShot(
             runtime.session_id,
             runtime.active_provider,
             runtime.active_model,
-            result.rounds,
+            combined.rounds,
             result.compaction_applied,
-            result.strict_violation,
+            combined.strict_violation,
             // cli-headless-01: the exec-json blob carried no error channel at
             // all, so `exec --json` reported a hard provider failure as an
             // ordinary `response` string with nothing to branch on.
-            sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError(),
-            @tagName(result.terminal_reason),
-            result.final_text,
+            sdk_headless.mapTerminalReason(combined.terminal_reason).subtype.isError(),
+            @tagName(combined.terminal_reason),
+            combined.final_text,
             json_traces,
         ),
-        .strict_violation = result.strict_violation,
+        .strict_violation = combined.strict_violation,
         .session_id = try allocator.dupe(u8, runtime.session_id),
-        .terminal_reason = result.terminal_reason,
+        .terminal_reason = combined.terminal_reason,
     };
 }
 
@@ -701,6 +739,14 @@ pub fn freeHeadlessResult(allocator: std.mem.Allocator, result: *sdk_output.Resu
     if (result.structured_output_json.len > 0) allocator.free(result.structured_output_json);
 }
 
+/// Free a `prior_texts_out` slice filled by `runHeadlessResumeResult`, and
+/// reset it to empty so a double free is a no-op.
+pub fn freeHeadlessPriorTexts(allocator: std.mem.Allocator, texts: *[][]u8) void {
+    for (texts.*) |t| allocator.free(t);
+    allocator.free(texts.*);
+    texts.* = &.{};
+}
+
 /// sessions-storage-09/12: the headless analogue of `resumeSessionInteractive`
 /// -- load an EXISTING session's history and answer exactly one more prompt
 /// against it non-interactively, the same way `runHeadlessResult` does for a
@@ -711,6 +757,13 @@ pub fn freeHeadlessResult(allocator: std.mem.Allocator, result: *sdk_output.Resu
 /// same shape a future `--resume <id> --print "<prompt>"` CLI route would
 /// need. Caller owns the returned result's allocations (free via
 /// freeHeadlessResult).
+///
+/// `prior_texts_out`, when supplied, receives the result of every turn that
+/// ran BEFORE the one this returns -- see `agent_runtime.OneShotOutput.
+/// prior_bodies` for why that is not always none, and
+/// `freeHeadlessPriorTexts` for the free. A caller that passes null still
+/// gets the follow-up turn; it just has nothing to print the earlier result
+/// with, which is the right answer for a `json`-shaped caller.
 pub fn runHeadlessResumeResult(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -725,6 +778,7 @@ pub fn runHeadlessResumeResult(
     auto_approve_high: bool,
     strict: bool,
     yolo_mode: bool,
+    prior_texts_out: ?*[][]u8,
 ) !sdk_output.Result {
     store.active_cwd = cwd;
 
@@ -748,8 +802,31 @@ pub fn runHeadlessResumeResult(
     // Same measured pair as runHeadlessResult -- a resumed turn reports its
     // OWN duration, not the duration of the session it continues.
     var span = metrics_mod.DurationSpan.start();
-    var result = try runtime.handlePromptDetailed(prompt);
-    defer result.deinit(allocator);
+    var first = try runtime.handlePromptDetailed(prompt);
+    defer first.deinit(allocator);
+
+    // The turn finished background work starts -- see
+    // `AgentRuntime.maybeRunBackgroundFollowUpTurn`. A resumed `--print` turn
+    // is as much "a command that the main conversation started" as a fresh
+    // one, so it gets the same extra turn, before the exit wait above.
+    var follow_up = try runtime.maybeRunBackgroundFollowUpTurn(&first, null);
+    defer if (follow_up) |*f| f.deinit(allocator);
+    const result: *agent_runtime.TurnResult = if (follow_up) |*f| f else &first;
+    // Same combined verdict over the pair as `runOneShot` -- the answer, the
+    // reason and the round count are the RUN's, not the last turn's alone.
+    const combined = sdk_headless.combineTurns(&first, if (follow_up) |*f| f else null);
+    if (prior_texts_out) |out| {
+        if (combined.reports_prior_result) {
+            const dup = try allocator.dupe(u8, first.final_text);
+            const prior = allocator.alloc([]u8, 1) catch |err| {
+                allocator.free(dup);
+                return err;
+            };
+            prior[0] = dup;
+            out.* = prior;
+        }
+    }
+    errdefer if (prior_texts_out) |out| freeHeadlessPriorTexts(allocator, out);
 
     const usage = blk: {
         runtime.token_status_lock.lock(rt.io) catch {};
@@ -776,15 +853,15 @@ pub fn runHeadlessResumeResult(
     // cli-headless-01: the resumed-turn result used to hardcode
     // `.success`/"end_turn", so `--resume --print --output-format json` told
     // its caller the turn succeeded even when the provider call failed hard.
-    const seeded = sdk_headless.mapTerminalReason(result.terminal_reason);
+    const seeded = sdk_headless.mapTerminalReason(combined.terminal_reason);
     return .{
         .subtype = seeded.subtype,
         // Same reason-derived error arm as `runHeadlessResult` -- see
         // `sdk_headless.terminalReasonErrors`.
-        .errors = sdk_headless.terminalReasonErrors(result.terminal_reason),
+        .errors = sdk_headless.terminalReasonErrors(combined.terminal_reason),
         .session_id = try allocator.dupe(u8, runtime.session_id),
-        .result_text = try allocator.dupe(u8, result.final_text),
-        .num_turns = result.rounds,
+        .result_text = try allocator.dupe(u8, combined.final_text),
+        .num_turns = combined.rounds,
         .total_cost_usd = est_cost,
         .usage = usage,
         .duration_ms = span.wallMs(),
@@ -1252,6 +1329,7 @@ test "runHeadlessResumeResult answers one more turn on an EXISTING session witho
         true, // auto_approve_high
         false, // strict
         true, // yolo_mode
+        null, // prior_texts_out
     );
     defer freeHeadlessResult(alloc, &result);
 
@@ -1265,6 +1343,325 @@ test "runHeadlessResumeResult answers one more turn on an EXISTING session witho
     defer loaded.deinit(alloc);
     try testing_alloc.expect(loaded.history.len >= 3); // prior + new user + assistant reply
     try testing_alloc.expectEqualStrings("earlier turn", loaded.history[0].content);
+}
+
+test "bench-r20: a pending run_in_background command starts another turn, and the text path keeps both results" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+
+    // A fixed reply, so what is under test is the number of TURNS and what
+    // comes back from each, not the mock's default two-round script. The text
+    // is an ordinary launch report: not a blocker, and not a command reported
+    // as deliberately left running, so the documented follow-up turn is owed.
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(
+        "ZCODE_MOCK_RESPONSE",
+        "{\"assistant\":\"Kicked off the build in the background.\",\"tool_calls\":[]}",
+    );
+    // Both waits in milliseconds, so this test costs milliseconds: the hold
+    // bound governs the in-loop hold AND the follow-up turn's wait, and the
+    // exit wait is what runs after both.
+    try env_mod.setOverride("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS", "50");
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "100");
+
+    // See `AdoptedBackgroundChild`: a real double-forked child, long-lived so
+    // it outlives the in-loop hold's budget. What this case pins is the
+    // DRIVER, and a command the hold drains leaves the driver nothing to be
+    // owed a turn for.
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+    const child = try AdoptedBackgroundChild.start(alloc);
+    defer child.stop();
+
+    var one_shot = try runOneShot(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "start the build, then reply",
+        false, // json_mode: the documented `text` half
+        true, // auto_approve_high
+        false, // strict
+        true, // yolo_mode
+        null, // initial_agent
+    );
+    defer one_shot.deinit(alloc);
+
+    // "the run prints each turn's result with the default `text` output": the
+    // turn the user asked for travels out alongside the turn the finished
+    // command started, so main.zig can print both. Before the fix there was
+    // only ever one turn and `prior_bodies` could not have been non-empty.
+    try testing_alloc.expectEqual(@as(usize, 1), one_shot.prior_bodies.len);
+    try testing_alloc.expect(one_shot.prior_bodies[0].len > 0);
+    try testing_alloc.expect(one_shot.body.len > 0);
+
+    // An adopted command that outlives the hold is LEFT RUNNING, not killed:
+    // the turn it bought is over and the exit wait is over, but the command is
+    // still the model's to collect from its log file.
+    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+
+    // Both turns are in the transcript -- the follow-up ran on the SAME
+    // session, so the model answered with the first turn behind it.
+    var loaded = try h.store.load(one_shot.session_id);
+    defer loaded.deinit(alloc);
+    try testing_alloc.expect(loaded.history.len >= 4); // user + reply, twice
+}
+
+test "bench-r20: a command the model left running on purpose does not add a turn" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+
+    // The canonical use of `run_in_background`: a service that is MEANT never
+    // to exit. Waiting for its exit waits for the failure case, so the run
+    // must answer at once and leave the command to the exit wait -- the
+    // bench-r19 fix-up this must not undo.
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(
+        "ZCODE_MOCK_RESPONSE",
+        "{\"assistant\":\"The dev server is up and listening on port 3000; I left it running.\",\"tool_calls\":[]}",
+    );
+
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+    const child = try AdoptedBackgroundChild.start(alloc);
+    defer child.stop();
+
+    // The exit wait would otherwise sit on this command for its whole bound,
+    // which is not what this case is about.
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "50");
+
+    const started = clock.nowNanos();
+    var one_shot = try runOneShot(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "start the dev server and tell me the port",
+        false,
+        true,
+        false,
+        true,
+        null,
+    );
+    defer one_shot.deinit(alloc);
+    const elapsed = clock.nowNanos() - started;
+
+    // One turn, one result, and no seconds spent waiting for a command whose
+    // exit would be the failure.
+    try testing_alloc.expectEqual(@as(usize, 0), one_shot.prior_bodies.len);
+    try testing_alloc.expect(elapsed < @as(i128, 20 * std.time.ns_per_s));
+    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+}
+
+/// A real double-forked child registered as ADOPTED (`run_in_background`),
+/// the staging the follow-up-turn tests share.
+///
+/// Reparented to init, so it is not ours to `wait` on and liveness is
+/// `kill(pid, 0)` -- see `core/detached_commands`' own tests for why the
+/// redirect is load-bearing. Long-lived on purpose: the mock provider is a
+/// NON-NATIVE adapter, so the in-loop hold runs too, and a command that exits
+/// quickly would drain the registry there and leave the driver nothing to be
+/// owed a turn for.
+const AdoptedBackgroundChild = struct {
+    pid: i64,
+
+    fn start(allocator: std.mem.Allocator) !AdoptedBackgroundChild {
+        const spawned = try std.process.run(allocator, rt.io, .{
+            .argv = &.{ "/bin/sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!" },
+            .stdout_limit = .limited(64),
+            .stderr_limit = .limited(64),
+        });
+        defer allocator.free(spawned.stdout);
+        defer allocator.free(spawned.stderr);
+        const pid = try std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+        if (!detached_commands.adopt(pid)) {
+            std.posix.kill(@intCast(pid), std.posix.SIG.KILL) catch {};
+            return error.AdoptRejected;
+        }
+        return .{ .pid = pid };
+    }
+
+    fn stop(self: AdoptedBackgroundChild) void {
+        std.posix.kill(@intCast(self.pid), std.posix.SIG.KILL) catch {};
+        detached_commands.forget(self.pid);
+    }
+};
+
+test "bench-r20 fix-up: a first turn that ran out of rounds buys no follow-up turn and is not laundered into a success" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+
+    // One tool round, against the mock's default two-round script (a
+    // git_status call, then a stop): the turn runs out of rounds before it
+    // produces an answer, which is exactly what `--max-turns N` does to a run
+    // and what `max_tool_rounds` does without the flag.
+    h.cfg.max_tool_rounds = 1;
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS", "50");
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "100");
+
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+    const child = try AdoptedBackgroundChild.start(alloc);
+    defer child.stop();
+
+    var one_shot = try runOneShot(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "start a build in the background and show me the git status",
+        false, // json_mode
+        true, // auto_approve_high
+        false, // strict
+        true, // yolo_mode
+        null, // initial_agent
+    );
+    defer one_shot.deinit(alloc);
+
+    // The whole point. The round budget is spent, so the run has nothing left
+    // to spend a second turn with -- and because the run reports the LAST
+    // turn's reason, a clean follow-up turn would have reported
+    // `subtype: success` / exit 0 over a run that never answered.
+    try testing_alloc.expectEqual(agent_runtime.TerminalReason.max_turns, one_shot.terminal_reason);
+    try testing_alloc.expect(sdk_headless.mapTerminalReason(one_shot.terminal_reason).subtype.isError());
+    // No extra turn, so no second result and no second fresh round budget.
+    try testing_alloc.expectEqual(@as(usize, 0), one_shot.prior_bodies.len);
+    try testing_alloc.expect(std.mem.indexOf(u8, one_shot.body, "max tool rounds") != null);
+
+    // The turn was REFUSED, not merely discarded afterwards: neither of the
+    // two prompts `maybeRunBackgroundFollowUpTurn` can send is in the
+    // transcript, so no second round budget was handed out and no second
+    // provider request was paid for. Without this the case would also pass
+    // through the `combineTurns` backstop, which is a second line of defence
+    // and not the one under test.
+    var loaded = try h.store.load(one_shot.session_id);
+    defer loaded.deinit(alloc);
+    for (loaded.history) |entry| {
+        try testing_alloc.expect(std.mem.indexOf(u8, entry.content, "extra turn you were promised") == null);
+        try testing_alloc.expect(std.mem.indexOf(u8, entry.content, "the last one this run will take for it") == null);
+    }
+
+    // The command is still the exit wait's to collect -- refusing the turn
+    // does not kill it.
+    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+}
+
+test "bench-r20 fix-up: zcode commands run prints every turn's result and owns every byte of them" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/brief.md",
+        .data = "---\ndescription: start the nightly build\n---\nStart the nightly build in the background, then report.\n",
+    });
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+
+    // A fixed reply, so BOTH turns answer with the same sentence and the
+    // assertion below can simply count it: one occurrence means the first
+    // turn's result was dropped on the floor, which is what every
+    // `runOneShot` surface outside main.zig did.
+    const answer = "Kicked off the nightly build in the background.";
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(
+        "ZCODE_MOCK_RESPONSE",
+        "{\"assistant\":\"" ++ answer ++ "\",\"tool_calls\":[]}",
+    );
+    try env_mod.setOverride("ZCODE_BACKGROUND_HOLD_TIMEOUT_MS", "50");
+    try env_mod.setOverride("ZCODE_BACKGROUND_WAIT_TIMEOUT_MS", "100");
+
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+    const child = try AdoptedBackgroundChild.start(alloc);
+    defer child.stop();
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    // `cmdSkillsRun` and the `run` RPC method are the same two lines, so this
+    // pins the shape for all three.
+    //
+    // What it pins is the DROPPED RESULT, not the leak that came with it.
+    // These three surfaces freed `body` and `session_id` by hand and never
+    // touched `prior_bodies`, so the first turn's answer leaked whole -- but
+    // `tools/test_runner.zig` deliberately initialises one `SafeAllocator`
+    // for the entire run and never checks it (see its comment on per-test
+    // leak attribution), so no test in this tree can observe a leak. The
+    // shared `one_shot.deinit` is what closes it; this case is what keeps the
+    // call sites from drifting back to hand-rolled frees, because a surface
+    // that forgets `prior_bodies` also forgets to print it.
+    try cmdCommandsRun(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "brief",
+        null,
+        out.writer(),
+        true, // auto_approve_high
+        false, // strict
+        true, // yolo_mode
+        null, // initial_agent
+    );
+
+    var seen: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, out.items(), at, answer)) |found| {
+        seen += 1;
+        at = found + answer.len;
+    }
+    try testing_alloc.expectEqual(@as(usize, 2), seen);
 }
 
 test "commands-12: prepBackgroundRuntime mints a fresh session under the pinned id when nothing was ever flushed to the store" {

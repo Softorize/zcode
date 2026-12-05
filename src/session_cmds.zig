@@ -429,6 +429,11 @@ pub fn runResumePrint(
     yolo_mode: bool,
     fork_session: bool,
     writer: anytype,
+    /// "the run prints each turn's result with the default `text` output":
+    /// receives the result of every turn that ran before the one returned,
+    /// which is non-empty only when finished background work started another
+    /// turn. Freed with `session_mgmt.freeHeadlessPriorTexts`.
+    prior_texts_out: *[][]u8,
 ) !sdk_output.Result {
     store.active_cwd = cwd;
 
@@ -440,7 +445,7 @@ pub fn runResumePrint(
     const effective_session_id = try resolveForkTarget(allocator, store, session_id, fork_session, writer);
     defer allocator.free(effective_session_id);
 
-    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode);
+    return session_mgmt.runHeadlessResumeResult(allocator, cwd, cfg, policy, audit, store, mcp, browser, effective_session_id, prompt, auto_approve_high, strict, yolo_mode, prior_texts_out);
 }
 
 pub fn cmdSessionContinue(
@@ -2044,6 +2049,28 @@ fn renderSkillForOneShot(
     };
 }
 
+/// Write every turn's result a one-shot run produced to `writer`, each on its
+/// own line.
+///
+/// "When background work starts another turn, the run prints each turn's
+/// result with the default `text` output and the last turn's result with
+/// `json` output" (headless, "Background tasks at exit"). `prior_bodies` is
+/// empty on every run that took one turn, which is all but the documented
+/// case, so this prints exactly one answer for an ordinary run.
+///
+/// The `text`-shaped `runOneShot` surfaces share this because each of them
+/// wrote only `body` and so dropped the first turn's answer on the floor --
+/// `main.zig` has its own copy of the loop only because it renders through
+/// `renderOneShotText`, which strips tool-call envelopes.
+fn writeOneShotTurns(writer: anytype, one_shot: agent_runtime.OneShotOutput) !void {
+    for (one_shot.prior_bodies) |prior| {
+        try writer.writeAll(prior);
+        if (!std.mem.endsWith(u8, prior, "\n")) try writer.writeByte('\n');
+    }
+    try writer.writeAll(one_shot.body);
+    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+}
+
 pub fn cmdCommandsRun(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -2074,11 +2101,9 @@ pub fn cmdCommandsRun(
     };
     defer allocator.free(rendered);
 
-    const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
-    defer allocator.free(one_shot.body);
-    defer allocator.free(one_shot.session_id);
-    try writer.writeAll(one_shot.body);
-    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+    var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
+    defer one_shot.deinit(allocator);
+    try writeOneShotTurns(writer, one_shot);
 }
 
 pub fn cmdSkillsList(allocator: std.mem.Allocator, cwd: []const u8, writer: anytype) !void {
@@ -2119,11 +2144,9 @@ pub fn cmdSkillsRun(
     const rendered = try renderSkillForOneShot(allocator, cwd, name, args orelse "", std_io.stderrWriter());
     defer allocator.free(rendered);
 
-    const one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
-    defer allocator.free(one_shot.body);
-    defer allocator.free(one_shot.session_id);
-    try writer.writeAll(one_shot.body);
-    if (!std.mem.endsWith(u8, one_shot.body, "\n")) try writer.writeByte('\n');
+    var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, rendered, false, auto_approve_high, strict, yolo_mode, initial_agent);
+    defer one_shot.deinit(allocator);
+    try writeOneShotTurns(writer, one_shot);
 }
 
 // --- Helpers ---

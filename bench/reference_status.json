@@ -1294,6 +1294,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "max-turns-error-survives-a-pending-background-command": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "mcp-allow-wildcard-permits-tool": {
       "category": "mcp",
       "status": "pass"

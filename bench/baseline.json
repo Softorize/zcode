@@ -319,6 +319,7 @@
     "max-turns-caps-model-requests",
     "max-turns-env-caps-model-requests",
     "max-turns-error-result",
+    "max-turns-error-survives-a-pending-background-command",
     "mcp-allow-wildcard-permits-tool",
     "mcp-allowlist-env-keeps-the-shell-environment-out-of-a-stdio-server",
     "mcp-always-load-server-advertises-its-tools-upfront",
