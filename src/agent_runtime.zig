@@ -4052,9 +4052,15 @@ pub const AgentRuntime = struct {
         // look at the file the user is already pointing at. Sub-
         // agents (depth > 0) skip this -- they receive already-
         // processed prompts from the parent and shouldn't re-expand.
+        //
+        // The two gates in front of the expansion -- the
+        // `CLAUDE_CODE_DISABLE_FILE_MENTIONS` kill switch and the `Read`
+        // deny rules -- live inside `at_file_refs.expand`, not here, because
+        // `core/ide_at_mention.zig` reaches the same function for an
+        // IDE-pushed selection. All this call site owes is the rule store.
         const prompt_for_history: []const u8 = blk: {
             if (self.depth > 0) break :blk effective_prompt;
-            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt) catch |err| switch (err) {
+            const expansion = at_file_refs.expand(self.allocator, self.cwd, effective_prompt, &self.permission_rules) catch |err| switch (err) {
                 // Any failure (OOM, filesystem error) should not
                 // block the turn -- fall through to the raw prompt.
                 else => break :blk prompt,

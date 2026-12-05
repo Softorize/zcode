@@ -3321,7 +3321,29 @@ pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.Cl
             return error.InvalidCwd;
         };
         dir.close(rt.io);
-        return allocator.dupe(u8, value);
+        if (std.fs.path.isAbsolute(value)) return allocator.dupe(u8, value);
+
+        // A relative `--cwd` must not leave this function. Every consumer of
+        // the session cwd treats it as absolute, and each one fails quietly
+        // rather than loudly when it is not:
+        //
+        //   * `core/permission_rules.zig`'s `resolveLexical` returns null for
+        //     a relative anchor, so a `Read(./notes.txt)` rule stops matching
+        //     the paths it is supposed to cover;
+        //   * `core/at_file_refs.zig`'s `resolveInsideWorkspace` joins cwd and
+        //     the ref with `std.fs.path.resolve`, which is `resolveAllocPosix`
+        //     in 0.17 and documented to resolve `.`/`..` but NOT to "convert
+        //     relative paths to an absolute path";
+        //   * `$CLAUDE_PROJECT_DIR` is pinned from this value, and a hook or a
+        //     subprocess that expands it runs with its own cwd.
+        //
+        // The dir has just been opened above, so the join is against a
+        // directory that exists. Lexical rather than `realPath`: a workspace
+        // reached through a symlink should keep the name the user gave it,
+        // which is also what the no-`--cwd` branch below does.
+        const proc_cwd = try std.process.currentPathAlloc(rt.io, allocator);
+        defer allocator.free(proc_cwd);
+        return std.fs.path.resolve(allocator, &.{ proc_cwd, value });
     }
     // currentPathAlloc returns a sentinel-terminated [:0]u8 (allocation is
     // len+1). Callers free the result as a plain []u8 (len), which is an
@@ -3337,6 +3359,46 @@ pub fn resolveWorkingDirectory(allocator: std.mem.Allocator, opts: *const cli.Cl
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "bench-r21-r2: a relative --cwd resolves to an absolute session cwd" {
+    const allocator = testing.allocator;
+
+    // Everything downstream of this value treats it as absolute: the
+    // permission store's `resolveLexical` returns null outright for a
+    // relative anchor, `core/at_file_refs.zig`'s `resolveInsideWorkspace`
+    // joins it with `std.fs.path.resolve` (which does NOT absolutize), and
+    // `$CLAUDE_PROJECT_DIR` is pinned from it. Handing back `--cwd`'s raw
+    // text meant a relative one poisoned all three at once.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "sub");
+
+    const abs_sub = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "sub");
+    defer allocator.free(abs_sub);
+    const proc_cwd = try std.process.currentPathAlloc(rt.io, allocator);
+    defer allocator.free(proc_cwd);
+    const rel_sub = try std.fs.path.relative(allocator, proc_cwd, null, proc_cwd, abs_sub);
+    defer allocator.free(rel_sub);
+    try testing.expect(!std.fs.path.isAbsolute(rel_sub));
+
+    var opts = cli.CliOptions{ .cwd = rel_sub };
+    const resolved = try resolveWorkingDirectory(allocator, &opts);
+    defer allocator.free(resolved);
+
+    try testing.expect(std.fs.path.isAbsolute(resolved));
+    // ...and it is still the SAME directory, not merely some absolute path.
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var probe = try std.Io.Dir.cwd().openDir(rt.io, resolved, .{});
+    defer probe.close(rt.io);
+    const probe_real = try probe.realPath(rt.io, &probe_buf);
+    try testing.expectEqualStrings(abs_sub, probe_buf[0..probe_real]);
+
+    // An absolute `--cwd` is passed through unchanged.
+    var abs_opts = cli.CliOptions{ .cwd = abs_sub };
+    const abs_resolved = try resolveWorkingDirectory(allocator, &abs_opts);
+    defer allocator.free(abs_resolved);
+    try testing.expectEqualStrings(abs_sub, abs_resolved);
+}
 
 test "bench-r1 headless-contract: a -p run with no mode flag falls back to Manual, not tiered-auto" {
     // "In Claude Code v2.1.302 or later, `claude -p` and Agent SDK runs with
