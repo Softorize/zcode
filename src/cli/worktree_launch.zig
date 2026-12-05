@@ -1,10 +1,19 @@
 //! cli-flags-08: `-w, --worktree [name]` / `--tmux[=classic]` -- create (or
 //! reuse) a git worktree for THIS session before it starts, then run inside
-//! it, mirroring the reference's launch-time worktree creation. This is
-//! deliberately a separate, standalone implementation rather than a call
-//! into `tools/tool_dispatch.zig`'s (private, model-facing) EnterWorktree
-//! handler -- that module is owned by a different parity package and its
-//! `handleEnterWorktree`/`handleExitWorktree` functions are not `pub`.
+//! it, mirroring the reference's launch-time worktree creation.
+//!
+//! bench-r19: this is also where the model-facing `EnterWorktree` tool creates
+//! its worktree. "A session becomes isolated when you start it with
+//! `--worktree` but not `--tmux`, or Claude moves it with `EnterWorktree`" --
+//! two routes into one state, and the documented `WorktreeCreate` contract
+//! ("Configuring a WorktreeCreate hook replaces that default git behavior
+//! [...] must return the path to the created worktree directory") belongs to
+//! both of them. `tool_dispatch.handleEnterWorktree` used to run `git worktree
+//! add` itself and fire `WorktreeCreate` afterwards as a fire-and-forget
+//! observer whose stdout was discarded, so a hook that was supposed to REPLACE
+//! git neither placed the worktree nor was allowed to fail the call. It now
+//! calls `createWorktree` here, so there is one implementation of the contract
+//! and one set of refusals.
 //!
 //! Scope: creates the worktree under `<repo_root>/.zcode-worktrees/<name>`
 //! on a branch named `<name>` (new branch if it doesn't exist yet, checked
@@ -158,21 +167,51 @@ fn generateName(buf: []u8) []const u8 {
     }) catch "zcode-worktree";
 }
 
+/// What a caller is asking `createWorktree` for.
+pub const CreateRequest = struct {
+    /// `--worktree [name]`, or `EnterWorktree`'s `name`. null auto-generates
+    /// one -- both spellings make the name optional, so neither route may
+    /// refuse a call that omits it.
+    name: ?[]const u8 = null,
+    /// `EnterWorktree`'s optional `path`: a zcode extension for a caller that
+    /// wants the directory somewhere other than
+    /// `<repo_root>/.zcode-worktrees/<name>`. Resolved against `cwd`.
+    ///
+    /// Ignored when a `WorktreeCreate` hook is configured, because the hook
+    /// "replaces that default git behavior" and is itself the thing that
+    /// "must return the path to the created worktree directory" -- honouring
+    /// both would mean creating one worktree and using another.
+    path: ?[]const u8 = null,
+    /// `EnterWorktree`'s optional `branch`; defaults to the worktree name.
+    branch: ?[]const u8 = null,
+};
+
 /// Create (or reuse) a git worktree for `cwd`'s repository, on branch
 /// `name` (or an auto-generated name when `name` is null), and return its
 /// absolute path. The caller frees the returned slice.
 pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: ?[]const u8) ![]u8 {
+    return resolveWorktreePathFor(allocator, cwd, .{ .name = name });
+}
+
+fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: CreateRequest) ![]u8 {
     const root = try repoRoot(allocator, cwd);
     defer allocator.free(root);
 
     var name_buf: [64]u8 = undefined;
-    const branch = name orelse generateName(&name_buf);
+    const wt_name = req.name orelse generateName(&name_buf);
     // The floor under the CLI's own check, because the join below is what
     // makes an unvalidated name dangerous: `../..` here would put the
     // session's supposedly isolated checkout outside the repository.
+    if (!nameIsSafe(wt_name)) return error.InvalidWorktreeName;
+    const branch = req.branch orelse wt_name;
+    // A branch name reaches `git worktree add -b <branch>`, so it is held to
+    // the same ref-shape rules as the name it defaults to.
     if (!nameIsSafe(branch)) return error.InvalidWorktreeName;
 
-    const path = try std.fs.path.join(allocator, &.{ root, ".zcode-worktrees", branch });
+    const path = if (req.path) |explicit|
+        try std.fs.path.resolve(allocator, &.{ cwd, explicit })
+    else
+        try std.fs.path.join(allocator, &.{ root, ".zcode-worktrees", wt_name });
     errdefer allocator.free(path);
 
     if (pathExists(path)) {
@@ -220,8 +259,16 @@ pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: 
 /// back would hand the session the MAIN checkout under the name of an
 /// isolated one, which is the exact outcome `--worktree` exists to prevent.
 pub fn createWorktree(allocator: std.mem.Allocator, cwd: []const u8, name: ?[]const u8) !Worktree {
+    return createWorktreeFor(allocator, cwd, .{ .name = name });
+}
+
+/// `createWorktree` with `EnterWorktree`'s optional `path`/`branch` overrides.
+/// See `CreateRequest`; everything else -- the hook-replaces-git contract and
+/// every refusal -- is identical, which is the point of there being one of
+/// these rather than one per route.
+pub fn createWorktreeFor(allocator: std.mem.Allocator, cwd: []const u8, req: CreateRequest) !Worktree {
     var name_buf: [64]u8 = undefined;
-    const wt_name = name orelse generateName(&name_buf);
+    const wt_name = req.name orelse generateName(&name_buf);
     // Checked before the hook too, not just before the join: the name is in
     // the `WorktreeCreate` payload, and a hook that places its directory by
     // that name would inherit the traversal.
@@ -240,7 +287,7 @@ pub fn createWorktree(allocator: std.mem.Allocator, cwd: []const u8, name: ?[]co
         return .{ .path = hook_path, .main_checkout = main_checkout, .from_hook = true };
     }
 
-    const path = try resolveWorktreePath(allocator, cwd, name);
+    const path = try resolveWorktreePathFor(allocator, cwd, req);
     return .{ .path = path, .main_checkout = main_checkout, .from_hook = false };
 }
 

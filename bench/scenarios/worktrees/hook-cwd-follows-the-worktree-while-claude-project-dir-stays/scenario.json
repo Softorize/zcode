@@ -3,7 +3,7 @@
   "category": "worktrees",
   "title": "After EnterWorktree a hook's cwd is the worktree and CLAUDE_PROJECT_DIR is the main checkout",
   "doc_url": "https://code.claude.com/docs/en/worktrees#ask-claude-to-create-a-worktree",
-  "notes": "worktrees.md, 'Hook paths don't follow the worktree': '${CLAUDE_PROJECT_DIR} stays put: it still points at the project root where the session started, so a hook command such as ${CLAUDE_PROJECT_DIR}/.claude/hooks/check-style.sh still runs the script in the main checkout', while 'cwd follows Claude: the cwd field in the hook's input JSON is the worktree root'. A WorktreeCreate hook places the worktree outside the checkout, so the two paths cannot be confused: the recorded CLAUDE_PROJECT_DIR must still be the .../work checkout and the recorded cwd must be the hook's own directory. A CLI that moved the project directory with the session would break every hook that references a script by that path.",
+  "notes": "worktrees.md, 'Hook paths don't follow the worktree': '${CLAUDE_PROJECT_DIR} stays put: it still points at the project root where the session started, so a hook command such as ${CLAUDE_PROJECT_DIR}/.claude/hooks/check-style.sh still runs the script in the main checkout', while 'cwd follows Claude: the cwd field in the hook's input JSON is the worktree root'. A WorktreeCreate hook places the worktree outside the checkout, so the two paths cannot be confused: the recorded CLAUDE_PROJECT_DIR must still be the .../work checkout and the recorded cwd must be the hook's own directory. A CLI that moved the project directory with the session would break every hook that references a script by that path. The Write that follows pins down the other half: 'cwd follows Claude' is a claim about where the session WORKS, so the relative inside.txt must land in the worktree and not in the main checkout -- a CLI that reported the worktree to hooks while still resolving tool paths against the launch directory would leave a path-based PreToolUse guard validating a different file than the one being written.",
   "timeout_sec": 90,
   "setup": {
     "git_init": true,
@@ -118,6 +118,15 @@
       "type": "file_not_contains",
       "path": "{TMPDIR}/hook-project-dir.txt",
       "value": "wtcwd-dir"
+    },
+    {
+      "type": "file_contains",
+      "path": "{TMPDIR}/wtcwd-dir/inside.txt",
+      "value": "BENCH-WTCWD-6A39"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{WORKDIR}/inside.txt"
     },
     {
       "type": "wall_time",

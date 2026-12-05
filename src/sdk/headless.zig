@@ -1754,24 +1754,24 @@ fn removeSessionFile(rc: RunContext, session_id: []const u8) void {
 /// `runOutput`/`removeSessionFile` at all).
 ///
 /// Removes both the `<id>.jsonl` transcript AND the `<id>.origin` breadcrumb
-/// sidecar (`session/store.zig`'s `sidecarPath` derives the latter by
-/// stripping the `.jsonl` suffix off `sessionPath()`'s result and appending
-/// `.origin`; that derivation is duplicated here rather than exposing
-/// `sidecarPath` itself, since store.zig is owned by wp7 and this needs no
-/// new surface there). Leaving the `.origin` sidecar behind after deleting
-/// the transcript would still let a picker/resume flow discover the session
-/// existed, which defeats "leaves no session file behind".
+/// sidecar: leaving the `.origin` behind after deleting the transcript would
+/// still let a picker/resume flow discover the session existed, which defeats
+/// "leaves no session file behind".
+///
+/// bench-r19 FIX-UP: the removal itself is `Store.removeOwnArtifacts`, and
+/// this is now only the call site. It used to re-derive both paths here from
+/// `store.sessionPath()` -- which was correct right up until `--resume
+/// <transcript-path>` taught `sessionPath` to answer with a file in the
+/// USER's tree (`Store.external_paths`). At that point this function
+/// `deleteFile`d the very transcript the caller had pointed `--resume` at,
+/// plus its `.origin` neighbour, outside any zcode-owned directory: a plain
+/// `--resume ~/notes/chat.jsonl --print ... --no-session-persistence` destroyed
+/// the user's file. "Which files are ours to delete" is a fact about the
+/// store, so it is answered inside the store, once, rather than by every
+/// caller that wants a session gone.
 pub fn removeSessionArtifacts(allocator: std.mem.Allocator, store: *session_store.Store, session_id: []const u8) void {
-    const path = store.sessionPath(session_id) catch return;
-    defer allocator.free(path);
-    std.Io.Dir.cwd().deleteFile(rt.io, path) catch {};
-
-    if (std.mem.endsWith(u8, path, ".jsonl")) {
-        const base = path[0 .. path.len - ".jsonl".len];
-        const origin_path = std.fmt.allocPrint(allocator, "{s}.origin", .{base}) catch return;
-        defer allocator.free(origin_path);
-        std.Io.Dir.cwd().deleteFile(rt.io, origin_path) catch {};
-    }
+    _ = allocator;
+    store.removeOwnArtifacts(session_id);
 }
 
 /// Credential source for `system:init.apiKeySource` (headless-sdk-03), mapped

@@ -87,6 +87,7 @@ const memory_gate_mod = @import("core/memory_gate.zig");
 const effort_level_mod = @import("core/effort_level.zig");
 const extract_memories_mod = @import("core/extract_memories.zig");
 const session_memory_mod = @import("core/session_memory.zig");
+const session_worktree_mod = @import("core/session_worktree.zig");
 const memory_mod = @import("core/memory.zig");
 const memory_prompt_mod = @import("core/memory_prompt.zig");
 const subagent_scope = @import("core/subagent_scope.zig");
@@ -6870,10 +6871,29 @@ pub const AgentRuntime = struct {
         if (std.ascii.eqlIgnoreCase(name, "Skill")) {
             if (try self.tryExecuteSkillRun(name, args)) |trace| return trace;
         }
+        // `EnterWorktree`/`ExitWorktree` move the session between checkouts,
+        // and the session's working directory has to follow -- but only when
+        // the call really moved it. An `ExitWorktree` that finds no worktree
+        // to exit, or one refused for uncommitted work, still returns a
+        // result, and snapping `shell_cwd` on those would undo an earlier
+        // `cd`. `session_worktree.generation` is what tells the two apart (the
+        // path itself cannot be held across the call: it borrows module
+        // storage that `install` overwrites in place).
+        const moves_session = isWorktreeMoveTool(name);
+        const binding_before = if (moves_session) session_worktree_mod.generation() else 0;
+
         const trace = try agent_tools.executeToolCall(self.buildToolExecContext(), name, args);
         // This is also the one place that sees every file tool the MAIN loop
         // ran, which is what the session's file focus is supposed to record.
         self.recordFileFocusFromToolCall(name, args, trace.executed);
+        // Done here rather than at the agent loop's call site so a second
+        // dispatch route cannot miss the move: the very next
+        // `buildToolExecContext` has to resolve relative paths in the
+        // directory the model was just told the session is working in. See
+        // `syncSessionWorktreeCwd`.
+        if (moves_session and session_worktree_mod.generation() != binding_before) {
+            self.syncSessionWorktreeCwd();
+        }
         return trace;
     }
 
@@ -9188,6 +9208,58 @@ pub const AgentRuntime = struct {
                 self.shell_cwd = next;
             } else |_| {}
         }
+    }
+
+    /// bench-r19 FIX-UP: `EnterWorktree` / `ExitWorktree` MOVE the session,
+    /// so `shell_cwd` follows them.
+    ///
+    /// The lane that taught a hook's payload `cwd` to follow the session into
+    /// its worktree left tool execution behind: `ToolExecContext.cwd` is
+    /// `shell_cwd`, which nothing updated, so relative paths still resolved
+    /// against the main checkout. That split is worse than either half alone:
+    ///
+    ///   * the tool result told the model "the session is now working in this
+    ///     directory", which was false, so every relative path it produced
+    ///     next went somewhere it did not mean;
+    ///   * a `PreToolUse` guard that resolves the tool's relative `file_path`
+    ///     against the payload `cwd` (or `$ZCODE_CWD`, or its own working
+    ///     directory -- all three were the worktree) validated a file in the
+    ///     worktree while the `Write` landed in the main checkout. A
+    ///     path-based guard that inspects the wrong file is fail-OPEN, which
+    ///     is the one way a hook must never be wrong.
+    ///
+    /// The worktree is also declared as a session working directory, because
+    /// a session cwd the write guards and the `cd` containment reset do not
+    /// recognise would be the same split in another place -- `shouldResetCwd`
+    /// would snap the session straight back out on the next `cd`.
+    /// `addSessionWorkingDirectory` is deliberately the narrow, fail-closed
+    /// grant (session-scoped, never persisted, refused outright for a path a
+    /// `deny` rule covers), so a refusal leaves the boundary where it was and
+    /// the writes are refused rather than silently redirected.
+    ///
+    /// `original_cwd` is untouched: `ExitWorktree` "returns to the original
+    /// working directory", and this is what returns it there.
+    fn syncSessionWorktreeCwd(self: *AgentRuntime) void {
+        const target: []const u8 = session_worktree_mod.path() orelse self.original_cwd;
+        if (std.mem.eql(u8, self.shell_cwd, target)) return;
+        if (session_worktree_mod.path() != null) {
+            _ = self.addSessionWorkingDirectory(target) catch {};
+        }
+        const next = self.allocator.dupe(u8, target) catch return;
+        self.fireCwdChangedHook(self.shell_cwd, next);
+        self.allocator.free(self.shell_cwd);
+        self.shell_cwd = next;
+    }
+
+    /// Can this tool call move the session between checkouts? Both documented
+    /// spellings of each name, since the dispatch table accepts either and the
+    /// model calls it by whichever it likes. Whether it DID move is
+    /// `session_worktree.generation`'s answer, not this one's.
+    fn isWorktreeMoveTool(name: []const u8) bool {
+        return std.mem.eql(u8, name, "EnterWorktree") or
+            std.mem.eql(u8, name, "enter_worktree") or
+            std.mem.eql(u8, name, "ExitWorktree") or
+            std.mem.eql(u8, name, "exit_worktree");
     }
 
     /// hooks-permissions-03: fire `CwdChanged` whenever `shell_cwd` actually
@@ -14375,6 +14447,114 @@ fn skills10PinHome(alloc: std.mem.Allocator, root: []const u8, zcode_home: []con
     _ = setenv("HOME", root_z, 1);
     _ = unsetenv("XDG_CONFIG_HOME");
     paths_mod.ensureDir(zcode_home) catch {};
+}
+
+test "bench-r19 fix-up: EnterWorktree moves the session, so the next relative write lands in the worktree" {
+    // The lane taught a hook's payload `cwd` to follow the session into its
+    // worktree and told the model "the session is now working in this
+    // directory", but left `ToolExecContext.cwd` on `shell_cwd`, which
+    // nothing moved. So the claim was false and -- worse -- a `PreToolUse`
+    // guard resolving the tool's relative `file_path` against the payload
+    // `cwd` inspected a file in the worktree while the `Write` landed in the
+    // main checkout: a path-based guard checking the wrong file, fail-open.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    const runGit = struct {
+        fn run(a: std.mem.Allocator, cwd: []const u8, argv: []const []const u8) bool {
+            const res = std.process.run(a, core_rt.io, .{
+                .argv = argv,
+                .cwd = .{ .path = cwd },
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            }) catch return false;
+            defer a.free(res.stdout);
+            defer a.free(res.stderr);
+            return res.term == .exited and res.term.exited == 0;
+        }
+    }.run;
+
+    if (!runGit(alloc, root, &.{ "git", "init", "-q" })) return error.SkipZigTest;
+    _ = runGit(alloc, root, &.{ "git", "config", "user.email", "t@example.com" });
+    _ = runGit(alloc, root, &.{ "git", "config", "user.name", "T" });
+    _ = runGit(alloc, root, &.{ "git", "config", "commit.gpgsign", "false" });
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "seed.txt", .data = "seed\n" });
+    if (!runGit(alloc, root, &.{ "git", "add", "seed.txt" })) return error.SkipZigTest;
+    if (!runGit(alloc, root, &.{ "git", "commit", "-q", "-m", "init" })) return error.SkipZigTest;
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
+    session_worktree_mod.clear();
+    defer session_worktree_mod.clear();
+    try h.runtime.permission_rules.addRule(.allow, .global, "EnterWorktree", "*", "test", 1, "test");
+    try h.runtime.permission_rules.addRule(.allow, .global, "ExitWorktree", "*", "test", 1, "test");
+    try h.runtime.permission_rules.addRule(.allow, .global, "Write", "*", "test", 1, "test");
+
+    const before = try alloc.dupe(u8, h.runtime.shell_cwd);
+    defer alloc.free(before);
+
+    {
+        var trace = try h.runtime.executeToolCallDispatch("EnterWorktree", "name=movecheck");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+        if (std.mem.indexOf(u8, trace.output, "worktree failed") != null) return error.SkipZigTest;
+    }
+
+    // The session really moved: this is what `ToolExecContext.cwd` is built
+    // from, and what the hook payload's `cwd` already reported.
+    const worktree = session_worktree_mod.path() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(worktree, h.runtime.shell_cwd);
+    try testing.expect(!std.mem.eql(u8, before, h.runtime.shell_cwd));
+
+    // ... and so a relative path from the very next tool call resolves there,
+    // not in the main checkout.
+    {
+        var trace = try h.runtime.executeToolCallDispatch("Write", "file_path=inside.txt;content=BENCH-R19-MOVED");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    const in_worktree = try std.fs.path.join(alloc, &.{ worktree, "inside.txt" });
+    defer alloc.free(in_worktree);
+    const landed = try std.Io.Dir.cwd().readFileAlloc(core_rt.io, in_worktree, alloc, .limited(4096));
+    defer alloc.free(landed);
+    try testing.expect(std.mem.indexOf(u8, landed, "BENCH-R19-MOVED") != null);
+
+    const in_main = try std.fs.path.join(alloc, &.{ before, "inside.txt" });
+    defer alloc.free(in_main);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(core_rt.io, in_main, .{}));
+
+    // "Exits the current git worktree and returns to the original working
+    // directory" -- the same mechanism takes it back.
+    {
+        var trace = try h.runtime.executeToolCallDispatch("ExitWorktree", "action=keep");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    try testing.expect(session_worktree_mod.path() == null);
+    try testing.expectEqualStrings(h.runtime.original_cwd, h.runtime.shell_cwd);
+
+    // A call that moves nothing moves nothing: a second `ExitWorktree` has no
+    // worktree to exit, and must not snap the session's directory back out
+    // from under a `cd` the model made earlier.
+    try tmp.dir.createDirPath(core_rt.io, "sub");
+    const sub = try test_helpers.tmpDirPath(alloc, &tmp, "sub");
+    defer alloc.free(sub);
+    alloc.free(h.runtime.shell_cwd);
+    h.runtime.shell_cwd = try alloc.dupe(u8, sub);
+    {
+        var trace = try h.runtime.executeToolCallDispatch("ExitWorktree", "action=keep");
+        defer trace.deinit(alloc);
+        try testing.expect(trace.executed);
+    }
+    try testing.expectEqualStrings(sub, h.runtime.shell_cwd);
 }
 
 test "updatedPermissions: the sink applies addRules, setMode and addDirectories to the session" {

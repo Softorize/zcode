@@ -350,6 +350,7 @@ comptime {
     // which is what `ExitWorktree` exits and what decides whether the
     // `WorktreeRemove` hook or git removes it. Register so its tests run.
     _ = @import("core/session_worktree.zig");
+    _ = @import("core/project_dir.zig");
     // wp1b-commands-new: new-in-2.1.261 commands (background/list-agents/
     // subtask/goal/team-onboarding/fewer-permission-prompts/auto-mode-setup/
     // bug/import/skill-doctor/reload-skills) + the codex/gemini config
@@ -1695,6 +1696,15 @@ pub fn main(init: std.process.Init) !void {
                 break :blk ".";
             }
         };
+        // bench-r19: "${CLAUDE_PROJECT_DIR} stays put: it still points at the
+        // project root where the session started" -- and for a `--worktree`
+        // launch the session's own cwd is about to BECOME the worktree, whose
+        // `git rev-parse --show-toplevel` is itself. Pin the launch directory
+        // before that happens, so every hook's `$CLAUDE_PROJECT_DIR` keeps
+        // naming the main checkout. Pinned here rather than after the block
+        // because `pinStartDir` keeps the FIRST value it is given.
+        @import("core/project_dir.zig").pinStartDir(base_cwd);
+
         // `createWorktree` fires the documented `WorktreeCreate` hook first
         // and only falls back to `git worktree add` when no hook is
         // configured -- "Configuring a WorktreeCreate hook replaces that
@@ -1779,6 +1789,13 @@ pub fn main(init: std.process.Init) !void {
     // worktree path (or errored/exited above) -- see the comment on
     // `worktree_owned_cwd`'s declaration.
     defer if (worktree_owned_cwd) |p| allocator.free(p);
+
+    // bench-r19: the session has started, and this is the directory it
+    // started in -- the value `$CLAUDE_PROJECT_DIR` is resolved from for the
+    // rest of the process, so that `EnterWorktree` moving the session later
+    // cannot move it. A no-op when the `--worktree` block above already
+    // pinned the pre-worktree launch directory.
+    @import("core/project_dir.zig").pinStartDir(cwd);
 
     // Idempotent startup pass that renames/relocates deprecated config keys
     // before the config is parsed, so migrated keys are picked up by load().
@@ -2433,6 +2450,17 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     defer store.deinit();
+
+    // bench-r19 FIX-UP: tell the store the run was asked to leave nothing on
+    // disk. The four `removeSessionArtifacts` call sites delete what the store
+    // CREATED after the fact, which cannot work for a transcript the caller
+    // named with `--resume <path>`: that file is the user's, so it is neither
+    // deleted nor rewritten. `Store.appendTurn` is what honours the flag for
+    // such a session, by not writing to it at all -- which it can only do if
+    // it knows. Read from `cfg` rather than `opts` because
+    // `CLAUDE_CODE_SKIP_PROMPT_HISTORY` (applied above, "does the same in any
+    // mode") lands in both and this is a Config reader.
+    store.persistence_disabled = loaded_cfg.config.no_session_persistence;
 
     // Tell the store which project this run belongs to, ONCE, for every
     // command -- `store.active_cwd` is what selects
@@ -4176,6 +4204,7 @@ comptime {
     _ = @import("tools/task.zig");
     _ = @import("session/store.zig");
     _ = @import("session/bundles.zig");
+    _ = @import("session/transcript.zig");
     _ = @import("mcp/client.zig");
     _ = @import("mcp/websocket.zig");
     _ = @import("core/sdk_message.zig");

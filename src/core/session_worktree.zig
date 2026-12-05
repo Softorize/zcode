@@ -64,6 +64,8 @@ pub const Origin = enum {
 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
 var path_len: usize = 0;
 var origin_kind: Origin = .git;
+/// Bumped by every `install` and every `clear`. See `generation`.
+var binding_generation: u32 = 0;
 
 /// Record the worktree this session is working in. Called once from
 /// `main.zig` for `--worktree`, and again by the `EnterWorktree` tool when
@@ -81,6 +83,23 @@ pub fn install(worktree_path: []const u8, kind: Origin) void {
     @memcpy(path_buf[0..worktree_path.len], worktree_path);
     path_len = worktree_path.len;
     origin_kind = kind;
+    binding_generation +%= 1;
+}
+
+/// A counter that changes whenever the binding does.
+///
+/// `path()` borrows module storage, so a caller cannot hold the OLD value
+/// across a call that might `install` or `clear` -- the bytes behind its slice
+/// are overwritten in place. This is how such a caller asks "did that change
+/// the binding?" without copying a path out first:
+/// `agent_runtime.executeToolCallDispatch` reads it either side of an
+/// `EnterWorktree`/`ExitWorktree` call, and only moves the session's working
+/// directory when it moved. Without that, an `ExitWorktree` that found no
+/// worktree to exit -- a no-op that still returns a result -- would have
+/// snapped `shell_cwd` back to the launch directory out from under an earlier
+/// `cd`.
+pub fn generation() u32 {
+    return binding_generation;
 }
 
 /// The worktree this session is in, or null when it is in none. Borrows
@@ -107,8 +126,12 @@ pub fn active() bool {
 /// "leaves the worktree and branch on disk" while the session stops treating
 /// it as the active one, so a second `ExitWorktree` has nothing left to exit.
 pub fn clear() void {
+    // Clearing nothing is not a change: `generation` has to stay still, or an
+    // `ExitWorktree` with no worktree to exit would look like a move.
+    const had_one = path_len != 0;
     path_len = 0;
     origin_kind = .git;
+    if (had_one) binding_generation +%= 1;
 }
 
 /// Test-only alias for `clear`, named like `worktree_isolation.reset` so a
