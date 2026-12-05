@@ -158,21 +158,88 @@ removed.
 
 ### The model id and the context window
 
-`openai-compatible` does not ship a built-in model list — the model is whatever
-you loaded, and inventing `gpt-4.1` would offer something that cannot exist on
-your server. The id comes from `--model` / `default_model` and is sent verbatim.
+Neither `openai-compatible` nor `openai` pointed at a custom base URL ships a
+built-in model list — the model is whatever you loaded, and inventing `gpt-4.1`
+would offer something that cannot exist on your server. The id comes from
+`--model` / `default_model` and is sent verbatim.
 
-`zcode models` and `/model` discover what the server actually serves from
-`GET /v1/models`, unauthenticated, including its context window:
-`max_model_len` (vLLM — the window the server was *started* with, which is
-often smaller than the model's nominal one), `context_length` (llama.cpp, LM
-Studio) or `context_window` (OpenRouter-style gateways), in that order. Picking
-a model with `/model` adopts the discovered window. For a non-interactive run,
-set it explicitly:
+Discovery reads `GET /v1/models`, unauthenticated, and takes every id the
+server lists from `data[].id`. The ids are **not** filtered by name: a
+heuristic that knows OpenAI's own catalog cannot place a name you gave your
+own weights, so `zephyr-9.9-flash` is as valid as `gpt-4.1`. Unknown fields
+anywhere in the body are ignored, so a server that adds one does not cost you
+your model list. The name filter applies to `api.openai.com` only, where it
+prunes the embedding, audio, image and moderation models out of a long
+catalog.
+
+One listing contributes at most 64 models, as it does for every provider. When
+a listing is longer than that — a proxy passing OpenAI's own catalog through,
+a gateway fronting hundreds of models — the entries that look like chat models
+take the slots first, whichever endpoint answered, so the cap drops embedding,
+audio, image and moderation padding before it drops something you could run.
+Beyond 64 chat-shaped entries the listing is truncated in server order.
+
+Each entry's context window is read from the first of these it carries, which
+is ordered so the window the server is **actually serving** beats the model's
+nominal one:
+
+| field | server |
+| --- | --- |
+| `max_model_len` | vLLM — the `--max-model-len` it started with |
+| `loaded_context_length` | LM Studio — the window the loaded copy has |
+| `context_length` | OpenRouter, llama.cpp-shaped servers |
+| `context_window` | gateways that spell it this way |
+| `max_context_length` | LM Studio — the model's nominal window |
+| `top_provider.context_length` | OpenRouter's per-route block |
+| `meta.n_ctx` | llama.cpp — the context it was launched with |
+| `meta.n_ctx_train` | llama.cpp — what the weights were trained at |
+
+A value that is not a positive whole number of tokens — a string, a negative, a
+zero, a fraction — is not read, and nor is one larger than any server serves
+(the bound is 64Mi tokens, three orders of magnitude above the longest real
+window). An endpoint is not trusted to set the session's budget without limit:
+the number it reports is multiplied out when the prompt is built.
+
+An entry carrying none of them keeps the 128,000-token adapter fallback, which
+is marked as a guess and never displaces a configured window. Ollama's
+OpenAI-compatible `/v1/models` is in that group: it publishes the id and
+nothing about the context, so there is no served window to read and the
+configured number stands. (The `local` / `ollama` provider reads Ollama's own
+`/api/tags`, which carries no context length either.)
+
+The discovered window is what the session runs on: it drives the
+auto-compaction threshold, the context meter and `modelUsage.contextWindow`,
+in an interactive session and in a `--print` run alike. A session on an
+endpoint reporting `max_model_len: 262144` therefore gets 262,144 rather than
+the 200,000-token default, and one served with `--max-model-len 32768` gets
+32,768 rather than over-committing the request.
+
+The one window that is refused is a discovered one too small to hold what the
+config already reserves (`reserved_output_tokens + reserved_reasoning_tokens`,
+18,432 by default). Applying it would leave the turn loop with no input budget
+at all, so the previous window is kept and the refusal is logged. Lower the
+`reserved_*` keys to run against an endpoint that really does serve that
+little.
+
+Set the window yourself only when discovery cannot see the real limit — a
+gateway or proxy that enforces a ceiling it does not advertise:
 
 ```toml
-model_context_window = 262144
+model_context_window = 32000
 ```
+
+Written in a config file, that number **outranks** what the server reports, in
+both directions. The 200,000-token default does not: an installation that
+never names the key keeps using whatever the endpoint says.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` is the environment form and outranks both.
+
+A discovery failure is reported **once per session**, naming the reason, and
+only when it genuinely failed — the endpoint was unreachable, or answered
+something that is not an OpenAI model list (a proxy error page, an auth
+error). A listing that parsed but named no usable model is not a failure and
+says nothing; the run continues on the configured model and window.
+Set `ZCODE_DISABLE_CONTEXT_WINDOW_DISCOVERY=1` to skip the startup
+`/v1/models` probe entirely.
 
 ### Reasoning models
 

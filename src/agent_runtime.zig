@@ -2168,13 +2168,15 @@ pub const AgentRuntime = struct {
 
         // The configured number first, so the authority tier in
         // `appendCatalogModel` is what decides -- exactly as it does on the
-        // `/model` path.
+        // `/model` path. `configuredSource` is what makes a window a human
+        // TYPED outrank the server's, while leaving the 200,000-token
+        // default to lose to it.
         context_window_mod.appendCatalogModel(
             allocator,
             &catalog,
             cfg.default_model,
             cfg.model_context_window,
-            .configured,
+            context_window_mod.configuredSource(cfg),
         ) catch return;
         for (discovered) |model| {
             context_window_mod.appendCatalogModel(

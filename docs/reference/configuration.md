@@ -97,7 +97,7 @@ not taking effect.
 | `provider_retry_count` | `2` | Retries per request. |
 | `approval_mode` | `default` | `default`, `tiered-auto`, `manual` or `strict` (plus the reference spellings `acceptEdits`, `plan`, `bypassPermissions`, `dontAsk`, `auto`). See the permissions guide. |
 | `sandbox` | `workspace-write` | `read-only`, `workspace-write`, `no-network`, `danger-full-access`. |
-| `model_context_window` | `200000` | Budget used for context selection. Kept as set, except when the provider reports a real window for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which wins because it is the window the model is actually served with. A provider adapter's own default never overrides it. |
+| `model_context_window` | `200000` | Budget used for context selection. Written in a config file it is **kept as set**, in both directions, because an operator naming the window is usually naming a ceiling discovery cannot see. The `200000` default is not such a statement: it loses to a real window the provider reports for that exact model id (vLLM's `max_model_len`, llama.cpp's `context_length`), which is the window the model is actually served with. A provider adapter's own fallback window never overrides either, and nor does a reported window far larger than any server serves. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` outranks all of them. See the providers guide. |
 | `reserved_output_tokens` | `16384` | Headroom reserved for the reply. |
 | `reserved_reasoning_tokens` | `2048` | Headroom reserved for reasoning. |
 | `max_history_turns` | `24` | Conversation turns kept in the prompt. |

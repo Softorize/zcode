@@ -216,6 +216,24 @@ pub const Config = struct {
     /// 0 means unset/disabled. Placeholder only (see above).
     egress_socks_proxy_port: u16,
     model_context_window: usize,
+    /// Did a human WRITE `model_context_window`, or is this the 200,000
+    /// default above?
+    ///
+    /// bench-r19: the two cases have to be told apart because discovery
+    /// outranks one and not the other. The window a server reports on
+    /// `/v1/models` (vLLM's `max_model_len`) is better information than
+    /// the built-in default -- that is the whole point of the startup
+    /// probe, and without it a session on a 262,144-token endpoint
+    /// compacted at the 200,000 default. It is NOT better information
+    /// than a number the operator typed: someone who sets
+    /// `model_context_window = 32000` for a server that advertises
+    /// 262,144 is usually saying something discovery cannot see (a
+    /// proxy's own ceiling, a KV-cache budget, a deliberate margin), and
+    /// the documented contract for the equivalent environment variable
+    /// is the same -- an explicit declaration wins. Defaults to false so
+    /// every `Config` built in code keeps the discoverable behaviour;
+    /// `config_parse` sets it when the key is actually present.
+    model_context_window_explicit: bool = false,
     reserved_output_tokens: usize,
     reserved_reasoning_tokens: usize,
     instruction_file_cap_bytes: usize,

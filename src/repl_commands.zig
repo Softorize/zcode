@@ -4810,6 +4810,7 @@ fn appendConfiguredCatalogFromString(
     list: *std.array_list.Managed(ModelCatalogItem),
     raw_models: []const u8,
     default_context: usize,
+    default_source: CatalogSource,
 ) !void {
     var body = std.mem.trim(u8, raw_models, " \t\r\n");
     if (body.len == 0) return;
@@ -4824,6 +4825,22 @@ fn appendConfiguredCatalogFromString(
 
         var model_id = token;
         var context_window = default_context;
+        // Every entry enters at the tier the global `model_context_window`
+        // is on, `id:window` form included.
+        //
+        // bench-r19 fix-up: an earlier pass promoted the `id:window` form
+        // to `.configured_explicit`, which made it block the server's own
+        // `max_model_len` in BOTH directions -- so an operator with
+        // `available_models = "served-model:262144"` who restarted vLLM
+        // with `--max-model-len 32768` kept a 262k compaction budget on a
+        // 32k endpoint and grew the prompt until the server refused it.
+        // That is the over-commit case the discovery path exists to
+        // prevent. The explicit tier belongs to `model_context_window`,
+        // which is the key the docs describe as outranking discovery and
+        // the only one `config.model_context_window_explicit` tracks; the
+        // `id:window` suffix here is an undocumented convenience
+        // (docs/reference/configuration.md describes `available_models`
+        // as an allow-list), so it stays where it always was.
         if (std.mem.lastIndexOfScalar(u8, token, ':')) |idx| {
             const maybe_id = std.mem.trim(u8, token[0..idx], " \t");
             const maybe_ctx = std.mem.trim(u8, token[idx + 1 ..], " \t");
@@ -4833,7 +4850,7 @@ fn appendConfiguredCatalogFromString(
             }
         }
 
-        try appendCatalogModel(allocator, list, model_id, context_window, .configured);
+        try appendCatalogModel(allocator, list, model_id, context_window, default_source);
     }
 }
 
@@ -4845,12 +4862,17 @@ fn appendConfiguredCatalogModels(
     list: *std.array_list.Managed(ModelCatalogItem),
 ) !void {
     const ctx = cfg.model_context_window;
+    // `.configured_explicit` only when a config file actually names
+    // `model_context_window`; otherwise this is the built-in default and
+    // a window the server reports is better information. See
+    // `context_window.Source`.
+    const src = context_window_mod.configuredSource(cfg);
 
-    try appendCatalogModel(allocator, list, active_model, ctx, .configured);
-    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx);
+    try appendCatalogModel(allocator, list, active_model, ctx, src);
+    try appendConfiguredCatalogFromString(allocator, list, cfg.available_models, ctx, src);
 
     if (std.mem.eql(u8, cfg.default_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.default_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.default_model, ctx, src);
     }
     if (cfg.fallback_model.len > 0 and std.mem.eql(u8, cfg.fallback_provider, provider_name)) {
         // `fallback_model` is a comma-separated chain, so every entry is a
@@ -4858,11 +4880,11 @@ fn appendConfiguredCatalogModels(
         // field as a whole is not a model id.
         var chain = fallback_model_mod.iterate(cfg.fallback_model);
         while (chain.next()) |entry| {
-            try appendCatalogModel(allocator, list, entry, ctx, .configured);
+            try appendCatalogModel(allocator, list, entry, ctx, src);
         }
     }
     if (cfg.preprocessor_enabled and cfg.preprocessor_model.len > 0 and std.mem.eql(u8, cfg.preprocessor_provider, provider_name)) {
-        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, .configured);
+        try appendCatalogModel(allocator, list, cfg.preprocessor_model, ctx, src);
     }
 }
 
@@ -4957,7 +4979,7 @@ pub fn resolveModelCatalogForProvider(
     }
 
     if (catalog.items.len == 0) {
-        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, .configured);
+        try appendCatalogModel(allocator, &catalog, active_model, cfg.model_context_window, context_window_mod.configuredSource(cfg));
     }
 
     return catalog.toOwnedSlice();
@@ -8861,6 +8883,50 @@ test "configured model token matcher handles provider prefixes and ctx suffix" {
     try testing.expect(configuredModelTokenExists(raw, "deepseek/deepseek-chat"));
     try testing.expect(configuredModelTokenExists(raw, "local/qwen2.5-coder"));
     try testing.expect(!configuredModelTokenExists(raw, "deepseek/deepseek-reasoner"));
+}
+
+test "an available_models window does not outrank the server's own" {
+    // bench-r19 fix-up. `available_models = "id:window"` is an undocumented
+    // convenience (docs/reference/configuration.md describes the key as an
+    // allow-list), and it is not `model_context_window` -- the key the lane
+    // goal named and the only one `config.model_context_window_explicit`
+    // tracks. Promoting it to the explicit tier made it block the server's
+    // own `max_model_len` in BOTH directions, so an operator who had
+    // pinned 262144 and then restarted vLLM with `--max-model-len 32768`
+    // kept a 262k compaction budget on a 32k endpoint and grew the prompt
+    // until the server refused it. That is the over-commit case the
+    // pre-existing code called out, and it used to be handled correctly.
+    const alloc = testing.allocator;
+    var list = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer freeModelCatalog(alloc, list.toOwnedSlice() catch unreachable);
+
+    // No `model_context_window` in the config file, so the global default
+    // arrives at `.configured`.
+    try appendConfiguredCatalogFromString(alloc, &list, "served-model:262144,other-model", 200_000, .configured);
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expectEqualStrings("served-model", list.items[0].id);
+    try testing.expectEqual(@as(usize, 262_144), list.items[0].context_window);
+
+    // The server now reports the window it was restarted with. It must win.
+    try appendCatalogModel(alloc, &list, "served-model", 32_768, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_768), list.items[0].context_window);
+    try testing.expectEqual(CatalogSource.discovered_authoritative, list.items[0].source);
+
+    // An entry with no `:window` still inherits the tier of the global,
+    // and an adapter's own fallback window still loses to it.
+    try testing.expectEqual(CatalogSource.configured, list.items[1].source);
+    try appendCatalogModel(alloc, &list, "other-model", 128_000, .discovered);
+    try testing.expectEqual(@as(usize, 200_000), list.items[1].context_window);
+
+    // And `model_context_window` written by a human still outranks
+    // discovery -- that tier is reached through `configuredSource`, not
+    // through the `id:window` form.
+    var explicit = std.array_list.Managed(ModelCatalogItem).init(alloc);
+    defer freeModelCatalog(alloc, explicit.toOwnedSlice() catch unreachable);
+    try appendConfiguredCatalogFromString(alloc, &explicit, "served-model", 32_000, .configured_explicit);
+    try appendCatalogModel(alloc, &explicit, "served-model", 262_144, .discovered_authoritative);
+    try testing.expectEqual(@as(usize, 32_000), explicit.items[0].context_window);
+    try testing.expectEqual(CatalogSource.configured_explicit, explicit.items[0].source);
 }
 
 test "known provider helper recognizes deepseek and local" {
