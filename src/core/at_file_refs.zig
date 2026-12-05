@@ -89,9 +89,24 @@ pub const Expansion = struct {
 ///
 /// Fail closed. `abs_path` must be the absolute path `expand` will actually
 /// open -- `Store.readDeniesPath` canonicalizes it through symlinks before
-/// matching, so a planted link cannot walk around a rule. A path that is
-/// not absolute here is a path whose deny status cannot be settled against
-/// a rule like `Read(./notes.txt)`, and it is refused rather than read.
+/// matching, so a planted link cannot walk around a rule.
+///
+/// A path that never became absolute cannot be settled against a rule like
+/// `Read(./notes.txt)`: the store's `resolveLexical` returns null outright
+/// for a relative anchor, so the pattern match degrades to the raw text and
+/// a `..` or a symlink could walk around the rule. Such a path is refused
+/// -- but only when the store actually holds a `Read`-family `deny`/`ask`
+/// rule that could bite (`anyFileRuleCouldMatch`). With no such rule there
+/// is nothing for the mention to run into, and refusing anyway would turn
+/// the whole feature off for a session whose cwd happens to be relative
+/// (`--cwd sub`) rather than enforce anything. That is the fail-closed
+/// direction only in appearance; silently dropping every mention of a
+/// session with an empty rule set protects nothing.
+///
+/// In production this arm is unreachable: `config_parse`'s
+/// `resolveWorkingDirectory` absolutizes the session cwd before anything
+/// sees it, so `resolveInsideWorkspace` always yields an absolute path. It
+/// stays as a backstop for any future caller that does not.
 ///
 /// A null store means the caller has no rule store at all (unit tests, the
 /// orphan-discovery path in `main.zig`); there are then no rules in the
@@ -103,7 +118,7 @@ fn readMentionDenied(
     abs_path: []const u8,
 ) bool {
     const rules = read_rules orelse return false;
-    if (!std.fs.path.isAbsolute(abs_path)) return true;
+    if (!std.fs.path.isAbsolute(abs_path)) return rules.anyFileRuleCouldMatch(cwd, .read);
     return rules.readDeniesPath(cwd, abs_path);
 }
 
@@ -884,6 +899,73 @@ test "bench-r21: readMentionDenied fails closed on a path it cannot settle" {
 
     // No store at all means no rules in the process for anything to violate.
     try testing.expect(!readMentionDenied(null, "/ws", "notes.txt"));
+}
+
+test "bench-r21-r2: a relative session cwd with no rules still expands a mention" {
+    // The regression: `readMentionDenied` refused every path that was not
+    // absolute as soon as it was handed a store, and the production call site
+    // passes the session's store whether or not it holds a single rule. The
+    // path it is handed is only absolute when the SESSION cwd is -- and
+    // `resolveInsideWorkspace` builds it with `std.fs.path.resolve`, which is
+    // `resolveAllocPosix` in 0.17 and documented not to make relative paths
+    // absolute. So `--cwd <relative>` turned the whole feature off silently.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.md", .data = "PAYLOAD-REL\n" });
+
+    const abs_cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(abs_cwd);
+    const proc_cwd = try std.process.currentPathAlloc(rt.io, testing.allocator);
+    defer testing.allocator.free(proc_cwd);
+    // A cwd shaped exactly like the one `--cwd <relative>` leaves behind: it
+    // names the same directory, but only relative to the process cwd.
+    const rel_cwd = try std.fs.path.relative(testing.allocator, proc_cwd, null, proc_cwd, abs_cwd);
+    defer testing.allocator.free(rel_cwd);
+    try testing.expect(!std.fs.path.isAbsolute(rel_cwd));
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    // An empty store: not one permission rule in the process for a mention
+    // to run into.
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+
+    var exp = try expand(testing.allocator, rel_cwd, "explain @notes.md", &store);
+    defer exp.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), exp.expanded_count);
+    try testing.expectEqual(@as(usize, 0), exp.denied_count);
+    try testing.expect(std.mem.indexOf(u8, exp.rewritten.?, "PAYLOAD-REL") != null);
+}
+
+test "bench-r21-r2: an unsettleable path is refused only when a Read rule could bite" {
+    const alloc = testing.allocator;
+
+    // No rule at all: nothing to fail closed against, so the mention stands.
+    var empty = permission_rules.Store.init(alloc);
+    defer empty.deinit();
+    try testing.expect(!readMentionDenied(&empty, "ws", "notes.txt"));
+
+    // An `allow` rule is not a reason to escalate either -- same reading as
+    // `anyFileRuleCouldMatch`'s own contract.
+    var allow_only = permission_rules.Store.init(alloc);
+    defer allow_only.deinit();
+    try allow_only.addRule(.allow, .global, "Read", "./notes.txt", "", 0, "test");
+    try testing.expect(!readMentionDenied(&allow_only, "ws", "notes.txt"));
+
+    // A rule whose scope this session is outside of cannot apply.
+    var other_ws = permission_rules.Store.init(alloc);
+    defer other_ws.deinit();
+    try other_ws.addRule(.deny, .{ .workspace = "/some/other/project" }, "Read", "./notes.txt", "", 0, "test");
+    try testing.expect(!readMentionDenied(&other_ws, "/ws", "notes.txt"));
+
+    // But a Read-family deny in force still fails closed on a path that
+    // cannot be settled against it.
+    var denying = permission_rules.Store.init(alloc);
+    defer denying.deinit();
+    try denying.addRule(.deny, .global, "Read", "./notes.txt", "", 0, "test");
+    try testing.expect(readMentionDenied(&denying, "/ws", "notes.txt"));
 }
 
 test "bench-r21: a deny rule outside the workspace scope does not apply" {
