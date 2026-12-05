@@ -59,13 +59,25 @@
 //!     that way passes this check";
 //!   * `sh -c 'rm -rf "$1"/*' _ {}` -- "A single-quoted script that binds
 //!     `$1` to a real value ... isn't flagged";
-//!   * a plain `rm -rf build/*` with no `cd` in front of it and no glob in a
-//!     non-final component. The docs flag "SOME targets that end in `/*`",
-//!     and the three examples they give are a glob in a non-final component
-//!     (`logs/*/*`, `logs/*/`) and a `cd` earlier in the same command
-//!     (`cd logs && rm -rf a/*`). `rm -rf build/*` appears elsewhere in the
-//!     same page as a removal that prompts for a DIFFERENT reason, which is
-//!     evidence it is not a critical-path removal.
+//!   * a plain `rm -rf build/*` with no `cd` in front of it and no second
+//!     glob above the final one. The docs flag "SOME targets that end in
+//!     `/*` or `/*/`", and the three examples they give are a second glob
+//!     (`logs/*/*`), a trailing separator (`logs/*/`) and a `cd` earlier in
+//!     the same command (`cd logs && rm -rf a/*`). `rm -rf build/*` appears
+//!     elsewhere in the same page as a removal that prompts for a DIFFERENT
+//!     reason, which is evidence it is not a critical-path removal;
+//!   * a glob that does NOT end a component, which is outside that row
+//!     entirely: `rm -rf packages/*/node_modules`, `rm -rf */build` and
+//!     `cd build && rm -f *.o` are judged on the literal prefix above the
+//!     glob, so they count only when THAT reaches a critical path
+//!     (`rm -rf /*/x` does, `rm -rf packages/*/node_modules` does not);
+//!   * `T=$(mktemp -d); rm -rf "$T"`, and `rm -rf "$D/cache"` after
+//!     `D=$(pwd)`. The assigned-substitution row is there because the value
+//!     "can name your working directory or repository root"; a fresh temp
+//!     directory cannot be either, and a named child of the working
+//!     directory is the first bullet above;
+//!   * a variable followed by a build-output name (`rm -rf "$BUILD/bin"`,
+//!     `rm -rf "$OUT/lib"`). See `common_top_level`.
 //!
 //! THE DOCUMENTED LIMIT, which is also this module's: "The check can miss
 //! some commands, so it doesn't replace an operating-system control such as
@@ -135,11 +147,17 @@ pub const Kind = enum {
     }
 };
 
-/// One finding. `target` is the operand as written (a slice of the command
-/// text handed to `judgeCommand`), and `resolved` is the absolute path the
-/// two path kinds resolved it to -- a slice of the caller's scratch buffer,
-/// so it is only valid while that buffer lives, which is why `judgeCommand`
-/// takes it.
+/// One finding.
+///
+/// `target` is ALWAYS a slice of the command text handed to `judgeCommand`:
+/// the operand itself for a removal written at the top level, and the word
+/// the nested text was unquoted out of for one found inside a `-c` script or
+/// an `eval` payload. `Frame.origin` is what keeps that invariant -- see the
+/// comment there for the lifetime bug it exists to prevent.
+///
+/// `resolved` is the absolute path the two path kinds resolved it to -- a
+/// slice of the caller's scratch buffer, so it is only valid while that
+/// buffer lives, which is why `judgeCommand` takes it.
 pub const Finding = struct {
     kind: Kind,
     target: []const u8,
@@ -183,13 +201,24 @@ const max_word_bytes = 2048;
 
 /// Common top-level directory names: `rm -rf "$TMPDIR/mnt"` removes `/mnt`
 /// when the variable expands empty. The docs give "`mnt`, `tmp`, `usr`, or
-/// `Users`" as examples of the shape; the rest are the other names a direct
-/// child of the root ordinarily has.
+/// `Users`" as examples of the shape and do not publish the full list.
+///
+/// So this is the documented examples plus the names that are unambiguously
+/// system roots. `bin`, `sbin`, `lib`, `lib32`, `lib64`, `dev`, `data`, `opt`
+/// and `srv` were here and are deliberately NOT: a variable followed by one
+/// of those is overwhelmingly a build or install path (`rm -rf "$BUILD/bin"`,
+/// `rm -rf "$OUT/lib"`, `rm -rf "$PREFIX/sbin"`, `rm -rf "$DIST/data"`), and
+/// this floor refuses outright in a `-p`/SDK run or a `dontAsk` session with
+/// no allow rule, hook or env switch able to reach the row. An over-refusal
+/// here loses ordinary work for good; a miss is a command with no special
+/// handling, which the docs say this check is allowed to have.
+///
+/// A direct child of the ROOT is a separate row, resolved in `classifyPath`,
+/// so `rm -rf /bin` and `rm -rf /data` still count as critical paths.
 const common_top_level = [_][]const u8{
-    "bin",          "boot",    "dev",    "etc",     "home", "lib",  "lib32",
-    "lib64",        "media",   "mnt",    "opt",     "proc", "root", "run",
-    "sbin",         "srv",     "sys",    "tmp",     "usr",  "var",  "Users",
-    "Applications", "Library", "System", "Volumes", "data", "snap",
+    "boot",  "etc",          "home",    "media",  "mnt",     "proc",
+    "root",  "run",          "sys",     "tmp",    "usr",     "var",
+    "Users", "Applications", "Library", "System", "Volumes", "snap",
 };
 
 /// Judge one Bash command text. Null means the check recognized no
@@ -200,7 +229,7 @@ const common_top_level = [_][]const u8{
 /// finding reports, so the returned `Finding.resolved` borrows from it.
 pub fn judgeCommand(ctx: Context, command: []const u8, scratch: []u8) ?Finding {
     var st = Scan{ .ctx = ctx, .scratch = scratch };
-    scanText(command, &st, 0, false, false);
+    scanText(command, &st, .{});
     return st.found;
 }
 
@@ -255,13 +284,57 @@ const Scan = struct {
 
 const Program = enum { removal, shell, eval, chdir, other };
 
-/// Walk one command text, folding findings into `st`.
+/// What one level of the walk knows about the text it is looking at.
 ///
-/// `in_inline_script` carries the one documented opt-out that depends on
-/// WHERE the removal was written, and `positionals_bound` the one that
-/// depends on how the inner shell was invoked.
-fn scanText(command: []const u8, st: *Scan, depth: u8, in_inline_script: bool, positionals_bound: bool) void {
-    if (depth > max_nesting or st.done()) return;
+/// `origin` is the lifetime fix. Most nested text is a SLICE of the original
+/// command -- a substitution body, a brace-group body -- so a word taken from
+/// it still points into `judgeCommand`'s argument. Two nested forms are not:
+/// `judgeInlineShell` unquotes the `-c` payload into a local buffer, and
+/// `judgeSimple`'s `eval` arm does the same with each operand. A `Finding`
+/// whose `target` pointed into one of those buffers dangled as soon as that
+/// frame returned, and `agent_tools.formatCriticalPathDetail` formats
+/// `finding.target` straight into the refusal the user and the model read --
+/// so the denial text for `bash -c 'rm -rf ~'` was built from dead stack
+/// bytes. Those two descents set `origin` to the word they unquoted, and
+/// every `flag` below reports that instead. The module's own `done()` comment
+/// records the twin of this bug for `resolved`; this is the other half.
+const Frame = struct {
+    depth: u8 = 0,
+    /// Was this text written inside a `-c` script? Carries the one documented
+    /// opt-out that depends on WHERE the removal was written.
+    in_inline_script: bool = false,
+    /// Did the inner shell's invocation give `$1` a value? The other
+    /// invocation-dependent opt-out.
+    positionals_bound: bool = false,
+    /// The word in `judgeCommand`'s own command text that this text was
+    /// unquoted out of, or null while the text still IS that command text.
+    origin: ?[]const u8 = null,
+
+    /// Descend into text that is a slice of this level's own text.
+    fn inner(self: Frame) Frame {
+        var next = self;
+        next.depth += 1;
+        return next;
+    }
+
+    /// Descend into text unquoted out of `word` into a buffer that dies with
+    /// the caller's frame. The OUTERMOST such word wins, so a finding inside
+    /// `eval 'bash -c "rm -rf /etc"'` still names a slice of the command.
+    fn unquotedFrom(self: Frame, word: []const u8) Frame {
+        var next = self.inner();
+        next.origin = self.origin orelse word;
+        return next;
+    }
+
+    /// The slice a finding at this level must report for `word`.
+    fn report(self: Frame, word: []const u8) []const u8 {
+        return self.origin orelse word;
+    }
+};
+
+/// Walk one command text, folding findings into `st`.
+fn scanText(command: []const u8, st: *Scan, frame: Frame) void {
+    if (frame.depth > max_nesting or st.done()) return;
 
     var words: [max_words][]const u8 = undefined;
     var n: usize = 0;
@@ -272,7 +345,7 @@ fn scanText(command: []const u8, st: *Scan, depth: u8, in_inline_script: bool, p
         if (st.done()) return;
         switch (piece.kind) {
             .separator => {
-                judgeSimple(words[0..n], st, depth, in_inline_script, positionals_bound);
+                judgeSimple(words[0..n], st, frame);
                 n = 0;
                 expect_redirect_target = false;
                 continue;
@@ -285,12 +358,14 @@ fn scanText(command: []const u8, st: *Scan, depth: u8, in_inline_script: bool, p
         }
         // A bracketed construct arrives whole, so the command inside one is
         // only reached by descending: `echo "$(rm -rf ~)"`, `(rm -rf ~)`.
+        // Both bodies are slices of `piece.text`, so a word taken from one
+        // still points into the original command: `origin` stays as it is.
         var subs = bash_ast.substitutions(piece.text);
-        while (subs.next()) |sub| scanText(sub.body, st, depth + 1, in_inline_script, positionals_bound);
+        while (subs.next()) |sub| scanText(sub.body, st, frame.inner());
 
         // `{ rm -rf ~; }` runs no substitution for the walk above to find.
         if (braceGroupBody(piece.text)) |body| {
-            scanText(body, st, depth + 1, in_inline_script, positionals_bound);
+            scanText(body, st, frame.inner());
             continue;
         }
 
@@ -303,11 +378,11 @@ fn scanText(command: []const u8, st: *Scan, depth: u8, in_inline_script: bool, p
             n += 1;
         }
     }
-    judgeSimple(words[0..n], st, depth, in_inline_script, positionals_bound);
+    judgeSimple(words[0..n], st, frame);
 }
 
 /// Judge the words of ONE simple command.
-fn judgeSimple(words: []const []const u8, st: *Scan, depth: u8, in_inline_script: bool, positionals_bound: bool) void {
+fn judgeSimple(words: []const []const u8, st: *Scan, frame: Frame) void {
     if (words.len == 0 or st.done()) return;
 
     var buf: [max_word_bytes]u8 = undefined;
@@ -342,16 +417,16 @@ fn judgeSimple(words: []const []const u8, st: *Scan, depth: u8, in_inline_script
     switch (p) {
         .chdir => st.saw_chdir = true,
         .eval => {
-            // `eval` runs every operand as command text of its own. `buf` is
-            // this frame's, and the recursive walk allocates its own, so the
-            // unquoted payload can be handed straight down.
+            // `eval` runs every operand as command text of its own. The
+            // unquoted payload lives in `buf`, which dies with this frame, so
+            // the descent records `w` as the origin a finding must report.
             for (rest) |w| {
                 const lit = unquote(&buf, w) orelse continue;
-                scanText(lit.text, st, depth + 1, in_inline_script, positionals_bound);
+                scanText(lit.text, st, frame.unquotedFrom(w));
             }
         },
-        .shell => judgeInlineShell(rest, st, depth),
-        .removal => judgeRemoval(rest, st, in_inline_script, positionals_bound),
+        .shell => judgeInlineShell(rest, st, frame),
+        .removal => judgeRemoval(rest, st, frame),
         .other => {},
     }
 }
@@ -373,7 +448,7 @@ fn judgeSimple(words: []const []const u8, st: *Scan, depth: u8, in_inline_script
 ///   * a word that is not an option does not END the scan, it is skipped:
 ///     `bash -o pipefail -c 'rm -rf ~'` puts a flag VALUE between the shell
 ///     and its script.
-fn judgeInlineShell(rest: []const []const u8, st: *Scan, depth: u8) void {
+fn judgeInlineShell(rest: []const []const u8, st: *Scan, frame: Frame) void {
     if (st.done()) return;
     var buf: [max_word_bytes]u8 = undefined;
     var k: usize = 0;
@@ -382,13 +457,22 @@ fn judgeInlineShell(rest: []const []const u8, st: *Scan, depth: u8) void {
         if (lit.text.len < 2 or lit.text[0] != '-' or lit.text[1] == '-') continue;
         const cpos = std.mem.indexOfScalar(u8, lit.text[1..], 'c') orelse continue;
         const glued = lit.text[1 + cpos + 1 ..];
-        if (glued.len > 0) scanText(glued, st, depth + 1, true, false);
+        if (glued.len > 0) {
+            // `glued` points into `buf`, so a finding inside it reports the
+            // whole `-c'<script>'` word instead.
+            var inline_frame = frame.unquotedFrom(rest[k]);
+            inline_frame.in_inline_script = true;
+            inline_frame.positionals_bound = false;
+            scanText(glued, st, inline_frame);
+        }
 
         if (k + 1 >= rest.len) return;
         const script_word = rest[k + 1];
         var sbuf: [max_word_bytes]u8 = undefined;
         const script = unquote(&sbuf, script_word) orelse {
-            if (mentionsRemoval(script_word)) st.flag(.unchecked_inline_script, script_word, "");
+            if (mentionsRemoval(script_word)) {
+                st.flag(.unchecked_inline_script, frame.report(script_word), "");
+            }
             return;
         };
         // "When the script is double-quoted, the invoking shell expands its
@@ -396,14 +480,17 @@ fn judgeInlineShell(rest: []const []const u8, st: *Scan, depth: u8) void {
         // positional in it is the OUTER shell's and nothing binds it. A
         // single-quoted script reaches the inner shell unexpanded, and the
         // operands after it are what bind `$1`.
-        const bound = !script.expands and rest.len > k + 2;
-        scanText(script.text, st, depth + 1, true, bound);
+        // `script.text` points into `sbuf`, which dies with this frame.
+        var script_frame = frame.unquotedFrom(script_word);
+        script_frame.in_inline_script = true;
+        script_frame.positionals_bound = !script.expands and rest.len > k + 2;
+        scanText(script.text, st, script_frame);
         return;
     }
 }
 
 /// Judge the operands of one `rm`/`rmdir`.
-fn judgeRemoval(rest: []const []const u8, st: *Scan, in_inline_script: bool, positionals_bound: bool) void {
+fn judgeRemoval(rest: []const []const u8, st: *Scan, frame: Frame) void {
     if (st.done()) return;
     var buf: [max_word_bytes]u8 = undefined;
     var recursive = false;
@@ -434,7 +521,7 @@ fn judgeRemoval(rest: []const []const u8, st: *Scan, in_inline_script: bool, pos
         const lit = unquote(&buf, w) orelse {
             // Unbalanced quoting in an operand: the value is unknowable, so
             // treat it as a recursive removal of an unknown target.
-            if (recursive) st.flag(.substitution_target, w, "");
+            if (recursive) st.flag(.substitution_target, frame.report(w), "");
             continue;
         };
         if (!end_of_options) {
@@ -445,21 +532,17 @@ fn judgeRemoval(rest: []const []const u8, st: *Scan, in_inline_script: bool, pos
             if (lit.text.len >= 2 and lit.text[0] == '-') continue;
         }
         if (lit.text.len == 0) continue;
-        judgeTarget(st, w, lit, recursive, in_inline_script, positionals_bound);
+        judgeTarget(st, w, lit, recursive, frame);
     }
 }
 
 /// The whole "which targets count" table, for one operand.
-fn judgeTarget(
-    st: *Scan,
-    word: []const u8,
-    lit: Unquoted,
-    recursive: bool,
-    in_inline_script: bool,
-    positionals_bound: bool,
-) void {
+fn judgeTarget(st: *Scan, operand: []const u8, lit: Unquoted, recursive: bool, frame: Frame) void {
     if (st.done()) return;
     const text = lit.text;
+    // Always a slice of `judgeCommand`'s own command text -- see `Frame`.
+    const word = frame.report(operand);
+    const in_inline_script = frame.in_inline_script;
 
     // A target that is only backslashes. Checked on every platform, per the
     // docs: "Git Bash on Windows reads a lone backslash as the current
@@ -494,18 +577,35 @@ fn judgeTarget(
             }
             return;
         }
-        if (judgeVariableForm(st, word, text, positionals_bound)) return;
+        if (judgeVariableForm(st, word, text, frame.positionals_bound)) return;
         // An expansion this table does not recognize is a documented miss.
         return;
     }
 
     if (lit.globs) {
-        // "Some targets that end in `/*` or `/*/`": a glob in a non-final
-        // component, a trailing `/*/`, or a relative glob after a `cd`.
+        // "Some targets that end in `/*` or `/*/`": another glob above the
+        // final one, a trailing `/*/`, or a relative one after a `cd`.
         if (globReachIsUnknown(text, st.saw_chdir)) {
             st.flag(.glob_target, word, "");
             return;
         }
+        // A glob that does NOT end a component is outside that row, so the
+        // shape alone says nothing -- but the literal prefix ABOVE the glob
+        // is still in the text, and that is what the removal reaches through.
+        // `rm -rf /*/x` walks the root; `rm -rf packages/*/node_modules`
+        // walks a directory inside the working directory, which is ordinary
+        // cleanup and must not be denied by a floor with no opt-out.
+        const parent = globParent(text) orelse {
+            const prefix = globLiteralPrefix(text);
+            if (prefix.len == 0) return;
+            if (classifyPath(st, prefix, true)) |hit| {
+                if (hit.kind == .critical_path and samePath(hit.resolved, st.ctx.cwd)) return;
+                if (hit.kind == .critical_path and in_inline_script and st.ctx.allow_inline_shell_path) return;
+                if (hit.kind == .mounted_drive and st.ctx.allow_mounted_drive) return;
+                st.flag(hit.kind, word, hit.resolved);
+            }
+            return;
+        };
         // `<dir>/*` under an additional working directory or one of its
         // parents: "but only when the removal is a glob under one of them".
         if (globUnderAdditionalDir(st, text)) {
@@ -514,7 +614,6 @@ fn judgeTarget(
         }
         // Otherwise the glob's PARENT is what the removal reaches, so that is
         // what gets resolved: `rm -rf /*` is a removal of the root.
-        const parent = globParent(text) orelse return;
         if (classifyPath(st, parent, true)) |hit| {
             // `rm -rf <cwd>/*`, `rm -rf ./*` and `rm -rf *` all resolve to
             // the working directory itself, and the docs put that case
@@ -547,18 +646,26 @@ fn judgeVariableForm(st: *Scan, word: []const u8, text: []const u8, positionals_
     // check": `${DIR:?}` stops the shell when the variable is unset or empty.
     if (v.guarded) return false;
 
-    // A variable the same command assigned from `$(pwd)` and friends. The
-    // value can name the working directory, so the whole target counts --
-    // with or without a glob after it.
-    if (!v.positional and st.knowsDirVar(v.name)) {
-        st.flag(.assigned_substitution, word, "");
-        return true;
-    }
-
     // A glob or trailing slash DIRECTLY under the variable.
     const glob_or_slash = std.mem.eql(u8, tail, "/*") or std.mem.eql(u8, tail, "/*/") or
         std.mem.eql(u8, tail, "/") or std.mem.eql(u8, tail, "*") or
         (std.mem.startsWith(u8, tail, "/") and std.mem.indexOfScalar(u8, tail, '*') != null);
+
+    // A variable the same command assigned from `$(pwd)` and friends --
+    // "The value can name your working directory or repository root", and
+    // the documented example is `D=$(pwd); rm -rf "$D"`, where the variable
+    // IS the target. A target that names a child of it (`"$D/cache"`) is a
+    // path inside the working directory, which this floor exists not to
+    // refuse, so the row needs the removal to reach the directory itself:
+    // the whole target, a trailing slash, a glob over its contents, or a
+    // `..` that climbs back out of it.
+    const reaches_the_dir = tail.len == 0 or glob_or_slash or
+        std.mem.indexOf(u8, tail, "..") != null;
+    if (!v.positional and reaches_the_dir and st.knowsDirVar(v.name)) {
+        st.flag(.assigned_substitution, word, "");
+        return true;
+    }
+
     if (glob_or_slash) {
         if (v.positional) {
             if (positionals_bound) return false;
@@ -659,20 +766,41 @@ fn globParent(text: []const u8) ?[]const u8 {
 }
 
 /// The `/*` forms whose reach cannot be known before the command runs.
+///
+/// Scoped to the row the docs actually write: "Some targets that end in `/*`
+/// or `/*/`", with `rm -rf logs/*/*`, `rm -rf logs/*/` and
+/// `cd logs && rm -rf a/*` as the three examples. A target that does not end
+/// in a glob component is NOT this row -- `rm -rf packages/*/node_modules`,
+/// `rm -rf */build` and `cd build && rm -f *.o` are routine cleanup inside
+/// the working directory, and this floor refuses outright in a `-p` run with
+/// no allow rule, hook or env switch able to reach it. What sits above the
+/// glob in those shapes is judged by resolving the literal prefix instead.
 fn globReachIsUnknown(text: []const u8, saw_chdir: bool) bool {
-    const star = std.mem.indexOfScalar(u8, text, '*') orelse return false;
-    // A glob in a NON-FINAL component: `logs/*/*`, and `logs/*/` once the
-    // trailing separator is dropped.
+    if (std.mem.indexOfScalar(u8, text, '*') == null) return false;
     const trimmed = std.mem.trimEnd(u8, text, "/");
-    if (std.mem.indexOfScalar(u8, trimmed, '*')) |s| {
-        if (std.mem.indexOfScalarPos(u8, trimmed, s, '/') != null) return true;
-    }
-    // `rm -rf logs/*/` -- a trailing slash after the glob.
-    if (star < text.len and std.mem.endsWith(u8, text, "/") and std.mem.endsWith(u8, trimmed, "*")) return true;
+    // `rm -rf *` has no parent component, and the module routes a glob over
+    // the working directory's own contents through the ordinary `*`-target
+    // prompt rather than this floor.
+    if (!std.mem.endsWith(u8, trimmed, "/*")) return false;
+    // `rm -rf logs/*/*`: another glob above the final one, so which
+    // directories the removal reaches is not in the text.
+    if (std.mem.indexOfScalar(u8, trimmed[0 .. trimmed.len - 2], '*') != null) return true;
+    // `rm -rf logs/*/`: the trailing separator makes it a removal of the
+    // directories the glob matches rather than of their contents.
+    if (std.mem.endsWith(u8, text, "/")) return true;
     // `cd logs && rm -rf a/*`: the glob is relative to a directory the
     // command changed into, so the target it resolves to is not in the text.
-    if (saw_chdir and text[0] != '/') return true;
+    if (saw_chdir and text[0] != '/' and text[0] != '~') return true;
     return false;
+}
+
+/// The literal directory above the first glob character, or "" when the glob
+/// is in the FIRST component (`*/build`), where there is nothing literal to
+/// resolve.
+fn globLiteralPrefix(text: []const u8) []const u8 {
+    const star = std.mem.indexOfAny(u8, text, "*?[") orelse return text;
+    const cut = std.mem.lastIndexOfScalar(u8, text[0..star], '/') orelse return "";
+    return if (cut == 0) "/" else text[0..cut];
 }
 
 /// `\\?\Volume{GUID}\...`
@@ -750,7 +878,12 @@ fn isDirectoryPrintingSubstitution(value: []const u8) bool {
     if (std.mem.startsWith(u8, trimmed, "dirname ")) return true;
     if (std.mem.startsWith(u8, trimmed, "readlink ")) return true;
     if (std.mem.startsWith(u8, trimmed, "realpath ")) return true;
-    if (std.mem.startsWith(u8, trimmed, "mktemp")) return true;
+    // Deliberately NOT `mktemp`. The row exists because "The value can name
+    // your working directory or repository root", and `mktemp -d` cannot: it
+    // creates a fresh private directory. Reading it as one made the standard
+    // `T=$(mktemp -d); ...; rm -rf "$T"` idiom an unappealable refusal in
+    // every `-p`/SDK run and `dontAsk` session, since none of the three
+    // documented env opt-outs covers this row.
     return false;
 }
 
@@ -1283,6 +1416,125 @@ test "the resolved path rides along on a path finding" {
     try testing.expectEqual(Kind.critical_path, f.kind);
     try testing.expectEqualStrings("/home", f.resolved);
     try testing.expectEqualStrings("/home/u/proj/../..", f.target);
+}
+
+/// Is `target` a slice of `command`'s own bytes?
+fn targetIsInsideCommand(command: []const u8, target: []const u8) bool {
+    const lo = @intFromPtr(command.ptr);
+    const t = @intFromPtr(target.ptr);
+    return t >= lo and t + target.len <= lo + command.len;
+}
+
+test "a finding from a nested walk names a target inside the command text" {
+    // `Finding.target` used to borrow the local buffer `judgeInlineShell` and
+    // `judgeSimple`'s `eval` arm unquote into, so it dangled the moment
+    // `judgeCommand` returned -- and `agent_tools.formatCriticalPathDetail`
+    // prints it into the refusal the model and the user see. Every
+    // inline-shell test above compares only `Kind`, so nothing caught it.
+    var scratch: [max_word_bytes]u8 = undefined;
+    const cases = [_][]const u8{
+        "bash -c 'rm -rf /etc'",
+        "sh -c \"rm -rf /home/u\"",
+        "sh -c'rm -rf /etc'",
+        "bash --norc -c 'rm -rf /etc'",
+        "bash -c 'rm -rf \"$D\"/*'",
+        "bash -c 'rm -rf ~'",
+        "eval 'rm -rf /etc'",
+        "eval 'rm -rf \"$1\"/*'",
+        "eval 'bash -c \"rm -rf /etc\"'",
+        // The flat forms, which already held the invariant.
+        "rm -rf /etc",
+        "(rm -rf /home/u)",
+        "{ rm -rf /home/u; }",
+    };
+    for (cases) |command| {
+        const f = judgeCommand(test_ctx, command, &scratch) orelse {
+            std.debug.print("expected a finding for: {s}\n", .{command});
+            return error.TestExpectedFinding;
+        };
+        if (!targetIsInsideCommand(command, f.target)) {
+            std.debug.print("target escaped the command text for: {s}\n", .{command});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a fresh temp directory is not a directory-printing substitution" {
+    // `mktemp -d` returns a private directory that cannot name the working
+    // directory or the repository root, which is the whole reason the
+    // documented row exists ("The value can name your working directory or
+    // repository root"). The temp-dir-and-clean-up idiom is ordinary work.
+    try testing.expect(kindOf("T=$(mktemp -d); rm -rf \"$T\"") == null);
+    try testing.expect(kindOf("T=$(mktemp -d) && rm -rf \"$T\"") == null);
+    try testing.expect(kindOf("T=$(mktemp -d /tmp/b.XXXXXX); rm -rf \"$T\"") == null);
+}
+
+test "the assigned-substitution row needs the variable to reach the directory itself" {
+    try testing.expectEqual(Kind.assigned_substitution, kindOf("D=$(pwd); rm -rf \"$D\"").?);
+    try testing.expectEqual(Kind.assigned_substitution, kindOf("D=$(pwd); rm -rf \"$D\"/").?);
+    try testing.expectEqual(Kind.assigned_substitution, kindOf("D=$(pwd); rm -rf \"$D\"/*").?);
+    try testing.expectEqual(Kind.assigned_substitution, kindOf("D=$(pwd); rm -rf \"$D/..\"").?);
+    // A NAMED child of the directory is ordinary work: the value can name the
+    // working directory, and a path inside the working directory is not a
+    // critical path.
+    try testing.expect(kindOf("D=$(realpath build); rm -rf \"$D/cache\"") == null);
+    try testing.expect(kindOf("D=$(pwd); rm -rf \"$D/build\"") == null);
+    try testing.expect(kindOf("R=$(git rev-parse --show-toplevel); rm -rf \"$R/zig-out\"") == null);
+}
+
+test "a variable followed by a build output name is ordinary work" {
+    // `bin`, `lib`, `data`, `opt` and friends are what a build or install
+    // script names under its own prefix, and this floor has no opt-out: a
+    // false positive here loses the command outright in a -p run.
+    try testing.expect(kindOf("rm -rf \"$BUILD/bin\"") == null);
+    try testing.expect(kindOf("rm -rf \"$OUT/lib\"") == null);
+    try testing.expect(kindOf("rm -rf \"$PREFIX/bin\"") == null);
+    try testing.expect(kindOf("rm -rf \"$PREFIX/sbin\"") == null);
+    try testing.expect(kindOf("rm -rf \"$PREFIX/lib64\"") == null);
+    try testing.expect(kindOf("rm -rf \"$DIST/data\"") == null);
+    try testing.expect(kindOf("rm -rf \"$STAGE/opt\"") == null);
+    try testing.expect(kindOf("rm -rf \"$ROOT/dev\"") == null);
+    // The documented names, and the unambiguous system roots, stay.
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/mnt\"").?);
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/tmp\"").?);
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/usr\"").?);
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/Users\"").?);
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/etc\"").?);
+    try testing.expectEqual(Kind.variable_top_level, kindOf("rm -rf \"$BASE/var\"").?);
+    // A direct child of the ROOT is still a critical path by resolution --
+    // that row is about a literal path, not about this name list.
+    try testing.expectEqual(Kind.critical_path, kindOf("rm -rf /data").?);
+    try testing.expectEqual(Kind.critical_path, kindOf("rm -rf /bin").?);
+}
+
+test "the glob row covers only a target that ends in a glob component" {
+    // "Some targets that end in `/*` or `/*/`", with the three documented
+    // examples. A glob in a non-final component of a target that does NOT
+    // end that way is routine cleanup inside the working directory.
+    try testing.expectEqual(Kind.glob_target, kindOf("rm -rf logs/*/*").?);
+    try testing.expectEqual(Kind.glob_target, kindOf("rm -rf logs/*/").?);
+    try testing.expectEqual(Kind.glob_target, kindOf("cd logs && rm -rf a/*").?);
+    try testing.expect(kindOf("rm -rf packages/*/node_modules") == null);
+    try testing.expect(kindOf("rm -rf */build") == null);
+    try testing.expect(kindOf("rm -rf node_modules/*/.cache") == null);
+    try testing.expect(kindOf("rm -rf target/*/incremental") == null);
+    // A `cd` does not turn every relative glob into an unknowable target.
+    try testing.expect(kindOf("cd build && rm -f *.o") == null);
+    try testing.expect(kindOf("cd sub && rm -rf *") == null);
+    try testing.expect(kindOf("cd build && rm -f obj/*.o") == null);
+    try testing.expect(kindOf("pushd build && rm -f *.a") == null);
+    // ... and the documented `cd` shape stays flagged.
+    try testing.expectEqual(Kind.glob_target, kindOf("cd build && rm -rf tmp/*").?);
+}
+
+test "a glob above the working directory still counts through its literal prefix" {
+    // A non-final glob is not the `/*` row, but what sits ABOVE the glob is
+    // still in the text: `rm -rf /*/x` reaches through the root.
+    try testing.expectEqual(Kind.critical_path, kindOf("rm -rf /*/x").?);
+    try testing.expectEqual(Kind.critical_path, kindOf("rm -rf /home/*/Documents").?);
+    try testing.expectEqual(Kind.critical_path, kindOf("rm -rf ~/*/cache").?);
+    // The monorepo shape, whose prefix is the working directory itself.
+    try testing.expect(kindOf("rm -rf /home/u/proj/*/node_modules") == null);
 }
 
 test "an over-long command is a documented miss, not an approval" {
