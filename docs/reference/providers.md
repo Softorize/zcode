@@ -172,6 +172,13 @@ your model list. The name filter applies to `api.openai.com` only, where it
 prunes the embedding, audio, image and moderation models out of a long
 catalog.
 
+One listing contributes at most 64 models, as it does for every provider. When
+a listing is longer than that — a proxy passing OpenAI's own catalog through,
+a gateway fronting hundreds of models — the entries that look like chat models
+take the slots first, whichever endpoint answered, so the cap drops embedding,
+audio, image and moderation padding before it drops something you could run.
+Beyond 64 chat-shaped entries the listing is truncated in server order.
+
 Each entry's context window is read from the first of these it carries, which
 is ordered so the window the server is **actually serving** beats the model's
 nominal one:
@@ -186,6 +193,12 @@ nominal one:
 | `top_provider.context_length` | OpenRouter's per-route block |
 | `meta.n_ctx` | llama.cpp — the context it was launched with |
 | `meta.n_ctx_train` | llama.cpp — what the weights were trained at |
+
+A value that is not a positive whole number of tokens — a string, a negative, a
+zero, a fraction — is not read, and nor is one larger than any server serves
+(the bound is 64Mi tokens, three orders of magnitude above the longest real
+window). An endpoint is not trusted to set the session's budget without limit:
+the number it reports is multiplied out when the prompt is built.
 
 An entry carrying none of them keeps the 128,000-token adapter fallback, which
 is marked as a guess and never displaces a configured window. Ollama's

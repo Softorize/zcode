@@ -237,10 +237,10 @@ pub fn appendCatalogModel(
         if (context_window == 0) return;
         switch (source) {
             // A number a human typed beats everything except another
-            // such number: the first explicit mention of an id is the
-            // one that named it (the global `model_context_window`
-            // reaches an id only via the `src` seed, while
-            // `available_models`' `id:window` form names it directly).
+            // such number: the first explicit mention of an id is the one
+            // that named it. Only `model_context_window` reaches this
+            // tier (via `configuredSource`), so in practice the repeats
+            // are the same global number arriving for a second id.
             .configured_explicit => if (existing.source == .configured_explicit) return,
             // A window the server stated replaces anything weaker, and
             // replaces an earlier server-stated one too: two listings in
@@ -668,9 +668,9 @@ test "context_window: a window the operator typed outranks the one the server re
     try appendCatalogModel(alloc, &reversed, "served-model", 32_000, .configured_explicit);
     try testing.expectEqual(@as(usize, 32_000), resolveForModel("served-model", reversed.items, 200_000));
 
-    // And an explicit per-id window beats the configured DEFAULT, which
-    // is what `available_models = "id:262144"` means next to a config
-    // that never names `model_context_window`.
+    // And the explicit tier beats the configured DEFAULT when the two
+    // arrive for the same id, which is what a seed built before
+    // `config_parse` saw the key followed by one built after it means.
     var per_id = std.array_list.Managed(CatalogItem).init(alloc);
     defer {
         for (per_id.items) |item| alloc.free(item.id);

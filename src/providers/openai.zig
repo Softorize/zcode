@@ -539,6 +539,29 @@ const freeModelInfos = common.freeModelInfos;
 /// discovered.
 const default_context_window: usize = 128_000;
 
+/// How many models one `/v1/models` answer may contribute. The tree-wide
+/// bound (every adapter carries the same 64) on a listing that is, in
+/// principle, as long as the server cares to make it.
+const max_discovered_models: usize = 64;
+
+/// The largest context window a `/v1/models` entry is believed to be
+/// reporting.
+///
+/// This number leaves the adapter: `appendModelInfoOwnedWithWindowAuthority`
+/// marks it authoritative, `context_window.appendCatalogModel` lets it beat
+/// the configured default, `applyToConfig` writes it into
+/// `cfg.model_context_window` -- and from there `prompt_engine.getCharBudget`
+/// multiplies it by `CHARS_PER_TOKEN` in plain `usize` arithmetic. A body
+/// claiming `max_model_len: 5000000000000000000` would therefore panic on the
+/// first prompt build under ReleaseSafe and wrap to a nonsense skill-listing
+/// budget under ReleaseFast, before the session's first turn.
+///
+/// 64Mi tokens is three orders of magnitude above the longest window any
+/// server really serves (the 10M-token frontier models included), so nothing
+/// real is refused; above it the configured window simply stands. It is a
+/// sanity bound on a value the endpoint controls, not a product limit.
+const max_discovered_context_window: usize = 1 << 26;
+
 fn staticModels(allocator: std.mem.Allocator, flavor: Flavor, catalog: Catalog) ![]types.ModelInfo {
     var out = std.array_list.Managed(types.ModelInfo).init(allocator);
     errdefer common.freeAndDeinitModelList(&out, allocator);
@@ -582,17 +605,47 @@ fn parseDiscoveredModels(
     var out = std.array_list.Managed(types.ModelInfo).init(allocator);
     errdefer common.freeAndDeinitModelList(&out, allocator);
 
+    // How the cap is shared out, decided before a single row is kept.
+    //
+    // bench-r19 fix-up: the name prune applies to `api.openai.com` only,
+    // which is right -- but a proxy or gateway fronting OpenAI's real
+    // catalog is operator-named, so its listing now arrives unpruned and
+    // `max_discovered_models` used to truncate it in SERVER order. OpenAI
+    // lists embedding, audio, image, moderation and legacy base models
+    // alongside the chat ones, so those took slots and a `gpt-*` id the
+    // operator had configured could fall off the end: missing from
+    // `zcode models` and `/model`, and missing from the catalog the
+    // startup probe matches `cfg.default_model` against, which loses the
+    // discovered window -- the very symptom this lane set out to fix.
+    //
+    // So the cap is selective rather than positional: when it bites, the
+    // chat-shaped ids take their slots first, whichever catalog answered,
+    // and only the leftovers go to the padding. Under the cap nothing is
+    // preferred over anything and the server's own order stands.
+    var usable: usize = 0;
+    var chat_shaped: usize = 0;
     for (entries) |item| {
-        if (item != .object) continue;
-        const id = item.object.get("id") orelse continue;
-        if (id != .string) continue;
-        const model_id = std.mem.trim(u8, id.string, " \t\r\n");
-        if (model_id.len == 0) continue;
-        // An operator-named endpoint's model id is whatever the operator
-        // named their weights, so the chat-model heuristic -- which
-        // exists to filter OpenAI's embedding and audio models out of a
-        // long HOSTED catalog -- cannot be applied to it. See `Catalog`.
-        if (catalog == .openai_hosted and !isLikelyChatModel(model_id)) continue;
+        const model_id = discoverableModelId(item, catalog) orelse continue;
+        usable += 1;
+        if (isLikelyChatModel(model_id)) chat_shaped += 1;
+    }
+    const chat_slots = @min(chat_shaped, max_discovered_models);
+    const other_slots = if (usable <= max_discovered_models)
+        max_discovered_models
+    else
+        max_discovered_models - chat_slots;
+    var chat_taken: usize = 0;
+    var other_taken: usize = 0;
+
+    for (entries) |item| {
+        const model_id = discoverableModelId(item, catalog) orelse continue;
+        if (isLikelyChatModel(model_id)) {
+            if (chat_taken >= chat_slots) continue;
+            chat_taken += 1;
+        } else {
+            if (other_taken >= other_slots) continue;
+            other_taken += 1;
+        }
 
         // A window the server reported is authoritative; the 128k cloud
         // fallback is a guess and must not displace a configured
@@ -606,11 +659,33 @@ fn parseDiscoveredModels(
             reported orelse default_context_window,
             reported != null,
         );
-        if (out.items.len >= 64) break;
     }
 
     if (out.items.len == 0) return error.NoModels;
     return out.toOwnedSlice();
+}
+
+/// The model id on one `/v1/models` row, or null when the row carries
+/// none this adapter can use: not an object, no `id`, an `id` that is not
+/// a string or is blank once trimmed, or -- on OpenAI's OWN catalog -- a
+/// name that is not a chat model's.
+///
+/// An operator-named endpoint's model id is whatever the operator named
+/// their weights, so the chat-model heuristic (which exists to prune
+/// OpenAI's embedding, audio and image models out of a long HOSTED
+/// catalog) cannot be applied to it as a filter. See `Catalog`.
+///
+/// Factored out because the cap below has to answer "is this row usable,
+/// and does it look like a chat model?" twice over the same rows: once to
+/// size the two halves of the cap, once to fill them.
+fn discoverableModelId(item: std.json.Value, catalog: Catalog) ?[]const u8 {
+    if (item != .object) return null;
+    const id = item.object.get("id") orelse return null;
+    if (id != .string) return null;
+    const model_id = std.mem.trim(u8, id.string, " \t\r\n");
+    if (model_id.len == 0) return null;
+    if (catalog == .openai_hosted and !isLikelyChatModel(model_id)) return null;
+    return model_id;
 }
 
 /// The context window a `/v1/models` entry advertises.
@@ -668,25 +743,38 @@ fn discoveredContextWindow(entry: std.json.ObjectMap) ?usize {
 }
 
 /// A JSON number read as a positive token count, or null when the value
-/// is absent, null, a string, negative or zero.
+/// is absent, null, a string, negative, zero, or larger than any server
+/// can be serving (`max_discovered_context_window`).
 ///
 /// `.float` is accepted when it is integral: a JSON encoder that writes
 /// `262144.0` is describing the same window as one that writes `262144`,
 /// and refusing it would silently cost the operator their real budget. A
 /// fractional value is nonsense for a token count and is refused.
+///
+/// bench-r19 fix-up: the ceiling is applied to BOTH arms. `.float` was
+/// bounded from the start and `.integer` was not, which left the widest
+/// route -- a plain JSON integer in the server's own `max_model_len` --
+/// as the one that could walk an arbitrary i64 into
+/// `cfg.model_context_window` and overflow the prompt builder's
+/// `window * CHARS_PER_TOKEN`. Whose number this is decides how far it is
+/// trusted: it is the endpoint's, not the operator's, so it gets a bound.
 fn positiveTokenCount(value: ?std.json.Value) ?usize {
     const v = value orelse return null;
+    const ceiling = max_discovered_context_window;
     switch (v) {
         .integer => |n| {
             if (n <= 0) return null;
+            if (n > @as(i64, @intCast(ceiling))) return null;
             return @intCast(n);
         },
         .float => |f| {
             if (!(f >= 1)) return null;
             if (f != @floor(f)) return null;
-            if (f > @as(f64, @floatFromInt(std.math.maxInt(u53)))) return null;
+            if (f > @as(f64, @floatFromInt(ceiling))) return null;
             return @intFromFloat(f);
         },
+        // A number too large for an i64 arrives as `.number_string` and
+        // is refused with everything else that is not a number.
         else => return null,
     }
 }
@@ -1126,12 +1214,139 @@ test "a nonsense context field is ignored rather than believed" {
         ,
         \\{"id":"m","top_provider":null}
         ,
+        // bench-r19 fix-up: a window no server can be serving. The value
+        // reaches `cfg.model_context_window` and `prompt_engine`
+        // multiplies it by 4 in plain `usize` arithmetic, so believing a
+        // body that says 5e18 panics on the first prompt build in
+        // ReleaseSafe and wraps to a garbage budget in ReleaseFast. The
+        // float arm next door was already bounded; the integer arm was
+        // not, and `max_model_len` is server-controlled.
+        \\{"id":"m","max_model_len":5000000000000000000}
+        ,
+        \\{"id":"m","max_model_len":9223372036854775807}
+        ,
+        \\{"id":"m","context_length":5000000000000000000.0}
+        ,
+        \\{"id":"m","meta":{"n_ctx":1000000000}}
+        ,
+        \\{"id":"m","top_provider":{"context_length":4000000000}}
+        ,
     };
     for (bad) |entry| {
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, entry, .{});
         defer parsed.deinit();
-        try testing.expectEqual(@as(?usize, null), discoveredContextWindow(parsed.value.object));
+        const got = discoveredContextWindow(parsed.value.object);
+        testing.expectEqual(@as(?usize, null), got) catch |err| {
+            std.debug.print("entry {s} got {?d}\n", .{ entry, got });
+            return err;
+        };
     }
+
+    // The ceiling is a sanity bound, not a tight one: every window any
+    // server really serves is far below it and still believed.
+    const sane = [_]struct { entry: []const u8, want: usize }{
+        .{ .entry =
+        \\{"id":"m","max_model_len":262144}
+        , .want = 262_144 },
+        // Gemini-class 10M, and the largest value the bound admits.
+        .{ .entry =
+        \\{"id":"m","max_model_len":10485760}
+        , .want = 10_485_760 },
+        .{ .entry =
+        \\{"id":"m","max_model_len":67108864}
+        , .want = max_discovered_context_window },
+    };
+    for (sane) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.entry, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(?usize, c.want), discoveredContextWindow(parsed.value.object));
+    }
+}
+
+test "an absurd max_model_len leaves the configured window standing" {
+    // The end-to-end shape of the same defect: the entry is kept (the
+    // model is real and the operator may well want to run it), but its
+    // window falls back to the adapter default and is NOT marked
+    // authoritative, so `context_window.appendCatalogModel` keeps the
+    // configured number and `cfg.model_context_window` never sees 5e18.
+    const body =
+        \\{"object":"list","data":[{"id":"served-model","object":"model",
+        \\"owned_by":"vllm","max_model_len":5000000000000000000}]}
+    ;
+    const models = try parseDiscoveredModels(testing.allocator, body, .cloud, .operator_named);
+    defer common.freeModelInfos(testing.allocator, models);
+
+    try testing.expectEqual(@as(usize, 1), models.len);
+    try testing.expectEqualStrings("served-model", models[0].id);
+    try testing.expectEqual(@as(usize, default_context_window), models[0].context_window);
+    try testing.expect(!models[0].window_is_authoritative);
+}
+
+test "the listing cap drops padding before it drops a chat model" {
+    // bench-r19 fix-up. The hosted-catalog name prune now applies to
+    // api.openai.com only, which is right -- but a proxy or gateway that
+    // fronts OpenAI's real catalog is operator-named, so its ~80-entry
+    // listing arrives unpruned and the 64-entry cap used to truncate it
+    // in server order. OpenAI lists embeddings, audio, image and
+    // moderation models too, so the team's own `gpt-*` id could fall off
+    // the end: gone from `zcode models list` and from `/model`, and
+    // absent from the catalog the startup probe matches `default_model`
+    // against, which is the very symptom this lane set out to fix.
+    const alloc = testing.allocator;
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try body.appendSlice("{\"object\":\"list\",\"data\":[");
+
+    const padding = 50;
+    const chat = 20;
+    for (0..padding) |i| {
+        if (i > 0) try body.appendSlice(",");
+        const row = try std.fmt.allocPrint(alloc, "{{\"id\":\"text-embedding-9-{d:0>3}\",\"object\":\"model\"}}", .{i});
+        defer alloc.free(row);
+        try body.appendSlice(row);
+    }
+    for (0..chat) |i| {
+        const row = try std.fmt.allocPrint(alloc, ",{{\"id\":\"gpt-9.{d}-test\",\"object\":\"model\"}}", .{i});
+        defer alloc.free(row);
+        try body.appendSlice(row);
+    }
+    try body.appendSlice("]}");
+
+    const models = try parseDiscoveredModels(alloc, body.items, .cloud, .operator_named);
+    defer common.freeModelInfos(alloc, models);
+
+    // Still capped.
+    try testing.expectEqual(max_discovered_models, models.len);
+
+    // Every chat-shaped id survived, and the padding gave up the slots.
+    var chat_seen: usize = 0;
+    for (models) |m| {
+        if (std.mem.startsWith(u8, m.id, "gpt-")) chat_seen += 1;
+    }
+    try testing.expectEqual(@as(usize, chat), chat_seen);
+
+    // Server order is preserved among the entries that were kept: the
+    // cap chooses WHICH rows to drop, it does not reshuffle the listing.
+    try testing.expectEqualStrings("text-embedding-9-000", models[0].id);
+    try testing.expectEqualStrings("gpt-9.0-test", models[max_discovered_models - chat].id);
+    try testing.expectEqualStrings("gpt-9.19-test", models[max_discovered_models - 1].id);
+}
+
+test "the listing cap leaves a listing that fits in server order" {
+    // The common case must be untouched: under the cap, nothing is
+    // preferred over anything and the operator's own ordering stands --
+    // including a non-chat-shaped id ahead of a chat-shaped one.
+    const body =
+        \\{"object":"list","data":[{"id":"text-embedding-9-small"},
+        \\{"id":"zephyr-9.9-flash","max_model_len":262144},{"id":"gpt-9.9-test"}]}
+    ;
+    const models = try parseDiscoveredModels(testing.allocator, body, .cloud, .operator_named);
+    defer common.freeModelInfos(testing.allocator, models);
+
+    try testing.expectEqual(@as(usize, 3), models.len);
+    try testing.expectEqualStrings("text-embedding-9-small", models[0].id);
+    try testing.expectEqualStrings("zephyr-9.9-flash", models[1].id);
+    try testing.expectEqualStrings("gpt-9.9-test", models[2].id);
 }
 
 test "discovery tolerates unknown fields, odd rows and a bare array body" {
