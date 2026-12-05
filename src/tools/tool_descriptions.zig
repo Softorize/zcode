@@ -78,15 +78,35 @@ pub const SHELL =
     // envelope, which knows the run shape; what stays here is the instruction
     // that holds in every mode: read the file before you report a result.
     //
-    // The pid warning is here for the same reason. The start result reports
-    // the command's pid, and in three of three live runs the model used it the
-    // only way a pid can be used -- `kill -0 $pid` / `ps -p $pid` -- and was
-    // told the command had already exited, seconds after starting it. Shell
-    // commands run under a sandbox profile that allows signals only within
-    // itself and no process-info reads at all, so both probes fail on a pid
-    // outside it and a failed probe is indistinguishable from a dead process.
-    // The pid is for the user and for `TaskStop`, not for liveness.
-    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read: `Read` the output file and report what the command actually did, or say plainly that it is still running and what is in the log so far. The start result for each command tells you whether this run will give you a further turn with its outcome. Do NOT test whether it is still running with the reported pid: `ps`/`kill -0` on it are refused by the shell sandbox and read as \"already exited\" even while the command runs. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
+    // The pid warning is here for the same reason. The start result reports a
+    // pid, and in three of three live runs the model used it the only way a
+    // pid can be used -- `kill -0 $pid` / `ps -p $pid` -- and was told the
+    // command had already exited, seconds after starting it.
+    //
+    // bench-r21 fix-up: this used to give the SANDBOX as the reason ("`ps`/
+    // `kill -0` on it are refused by the shell sandbox"). The OS sandbox is
+    // now opt-in and off by default, so that sentence is false in a default
+    // session -- `ps -p <pid>` is in zcode's own read-only command set
+    // (`core/bash_read_only.zig`), runs without a prompt and answers. A model
+    // told a working check is "refused" is steered off it for a reason that
+    // does not hold, which is the same failure the `ran_how` note in
+    // `agent_tools.zig` exists to avoid in the other direction. This string
+    // is one comptime constant read by every session, so it cannot be
+    // conditioned on `sandbox.shellSandboxActive`; what it says instead is
+    // the part that is true in EVERY session. The pid belongs to the wrapper
+    // shell zcode started (see `tools/task.zig`'s kill-tree notes), it is
+    // kept so the command can be stopped and listed, and the output file is
+    // the route that actually reports what the command did. The sandbox case
+    // is kept, as a case: when it is on, the probes are refused outright and
+    // a refusal is indistinguishable from a dead process.
+    //
+    // It says "stopping the command" rather than naming `TaskStop`, which is
+    // a DEFERRED tool: an advertised description that tells the model to call
+    // a schema the request does not carry buys a wasted ToolSearch hop, and
+    // `tool_schemas.zig`'s bench-r8 guard fails on it. The user's own
+    // `/tasks` view is not a tool and is not the model's route either, so
+    // neither is named.
+    "- `run_in_background: true` runs the command detached and returns at once with `[background_task_id=...]` and `[background_output=<path>]`. The command's own output is already captured for you there, so pass the command exactly as you would in the foreground: no `&`, and no `>`/`2>&1` redirection of your own. A command that redirects a stream to a file of its own, or carries a bare `&`, is refused rather than started, because either one collides with the file above. `Read` the `[background_output=<path>]` path to see its output -- no other tool is needed. The command keeps running until it exits, so do not sit in a foreground poll loop and do not end your turn promising a result you have not read: `Read` the output file and report what the command actually did, or say plainly that it is still running and what is in the log so far. The start result for each command tells you whether this run will give you a further turn with its outcome. Do NOT test whether it is still running with the reported pid: that pid is the wrapper shell, kept for stopping the command rather than for liveness, and if this session runs under an OS sandbox profile a `ps`/`kill -0` on it is refused outright and reads as \"already exited\" even while the command runs. The output file is the check that works either way. To wait for a condition, background the whole wait (`until <check>; do sleep 2; done`) rather than sleeping in the foreground, where a `sleep`-prefixed command is stopped at its timeout instead of being moved to the background.\n" ++
     "\n" ++
     "# Git\n" ++
     "- Interactive flags (`-i`, e.g. `git rebase -i`, `git add -i`) are not supported in this environment.\n" ++
@@ -270,3 +290,35 @@ pub const GIT_APPLY =
 
 pub const GIT_APPLY_USAGE =
     "Use to apply multi-file unified diffs. Prefer Edit/MultiEdit for single-file changes. The patch must include correct workspace-relative paths.";
+
+const std = @import("std");
+const testing = std.testing;
+
+test "bench-r21 fix-up: the Bash description does not blame the sandbox for a probe the default session allows" {
+    // The OS sandbox became opt-in in this lane, so every instruction string
+    // that asserted a sandbox REFUSAL as the reason for something is now
+    // false in the default session. This one told the model `ps`/`kill -0` on
+    // a background pid "are refused by the shell sandbox" -- while `ps -p 1`
+    // is in zcode's own read-only command set, is auto-allowed and answers.
+    // Steering the model off a working check for a reason that does not hold
+    // is the failure mode the `ran_how` note in `agent_tools.zig` was written
+    // to avoid; this is the same sentence on the other surface.
+    try testing.expect(std.mem.indexOf(u8, SHELL, "refused by the shell sandbox") == null);
+    // The steer itself stays -- the pid is still the wrong way to check.
+    try testing.expect(std.mem.indexOf(u8, SHELL, "Do NOT test whether it is still running with the reported pid") != null);
+    // And the reason it gives has to be one that holds with the sandbox off:
+    // what the pid is for, and the file that does answer.
+    try testing.expect(std.mem.indexOf(u8, SHELL, "kept for stopping the command") != null);
+    try testing.expect(std.mem.indexOf(u8, SHELL, "The output file is the check that works either way") != null);
+    // And it does not buy the reason at the price of naming a DEFERRED tool:
+    // `TaskStop` is not in the advertised set, so pointing the model at it
+    // from a description costs a ToolSearch hop. `tool_schemas.zig`'s
+    // bench-r8 guard is the one that fails on it; this keeps the two
+    // assertions next to the sentence they are about.
+    try testing.expect(std.mem.indexOf(u8, SHELL, "TaskStop") == null);
+    // The sandbox may still be named, but only as a case, never as the
+    // unconditional rule.
+    if (std.mem.indexOf(u8, SHELL, "OS sandbox profile")) |idx| {
+        try testing.expect(std.mem.lastIndexOf(u8, SHELL[0..idx], "if this session runs under an ") != null);
+    }
+}

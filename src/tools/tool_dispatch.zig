@@ -723,9 +723,17 @@ fn renderManagedBackgroundShellStart(
     // `[background_task_pid=]` stays, because `TaskStop` and the user's own
     // `/tasks` view need it, and it is now labelled: every live run that saw
     // this envelope tried `kill -0`/`ps -p` on that pid and was told the
-    // command had already exited, because the shell sandbox allows signals
-    // only within itself and permits no process-info reads. A pid that cannot
-    // be probed must not be offered as the way to check.
+    // command had already exited. A pid that is not a liveness handle must
+    // not be offered as the way to check.
+    //
+    // bench-r21 fix-up: the reason this sentence gave was the shell sandbox,
+    // which is now opt-in and off by default -- so "refused by the shell
+    // sandbox" is false in a default session, where `ps -p <pid>` is
+    // auto-allowed as a read-only command and answers. The reason that holds
+    // in every session is what the pid IS: the wrapper shell zcode started
+    // and kept for `TaskStop`, not the command, with the task's output file
+    // as the record of what the command did. The sandbox stays named as the
+    // case where the probe cannot even be attempted.
     // bench-r19 fix-up: the extra turn is promised ONLY to the run that takes
     // it. The loop's hold is gated on a non-interactive run at depth 0
     // (`agent_tools.runCollectsBackgroundOutcome`), so in an interactive REPL
@@ -748,7 +756,7 @@ fn renderManagedBackgroundShellStart(
             "The command is running detached and its output -- stdout and stderr -- is being captured to the path above. " ++
             "`Read` that path when you want to see it; no other tool is needed. " ++
             "{s}" ++
-            "The pid above is for stopping the command (TaskStop id={s}), NOT for checking on it: `ps`/`kill -0` on it are refused by the shell sandbox and look exactly like a command that has already exited.\n",
+            "The pid above is the wrapper shell, for stopping the command (TaskStop id={s}), NOT for checking on it: it is not a liveness handle, and under an OS sandbox profile a `ps`/`kill -0` on it is refused and looks exactly like a command that has already exited. Read the output file instead.\n",
         .{ command, task_id, pid_text, output_path, collection_sentence, task_id },
     );
 }
@@ -3976,12 +3984,20 @@ test "bench-r19: the background envelope says the run collects the outcome and w
 
     // The pid is reported (TaskStop needs it) and is explicitly NOT the way to
     // check on the command: in three of three live runs the model tried
-    // `ps -p`/`kill -0` on it and was told the command had already exited,
-    // because the shell sandbox allows no process-info reads and no signals
-    // outside itself.
+    // `ps -p`/`kill -0` on it and was told the command had already exited.
     try testing.expect(std.mem.indexOf(u8, out, "[background_task_pid=") != null);
     try testing.expect(std.mem.indexOf(u8, out, "NOT for checking on it") != null);
     try testing.expect(std.mem.indexOf(u8, out, "kill -0") != null);
+
+    // bench-r21 fix-up: and the reason it gives is not a sandbox refusal.
+    // The OS sandbox is opt-in now, so in a default session `ps -p <pid>` is
+    // auto-allowed as a read-only command and answers; an envelope that
+    // called it "refused by the shell sandbox" told the model something false
+    // about the session it was in. What holds either way is what the pid is.
+    try testing.expect(std.mem.indexOf(u8, out, "refused by the shell sandbox") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "the wrapper shell") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "not a liveness handle") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "under an OS sandbox profile") != null);
 }
 
 test "bench-r19 fix-up: the envelope only promises the extra turn to the run that takes it" {

@@ -180,7 +180,10 @@ with `/bin/ps: Operation not permitted` and exit 126, reported to the model as
 the command's own failure. Turn the sandbox on for defence in depth; know that
 a tool incompatible with the sandbox is then a tool that does not run.
 
-`zcode doctor enterprise` prints which of the two states a session is in.
+`zcode doctor enterprise` prints which of the two states a session is in, and
+`/doctor` reports the off state as a **WARN** rather than a pass row: the
+default is weaker than the sandboxed one and the place an operator goes to look
+should say so, not show green.
 
 ### The `sandbox` settings.json family
 
@@ -210,7 +213,7 @@ and is read from every settings scope the session loads:
 
 | Key | Effect |
 | --- | --- |
-| `enabled` | Turns the OS sandbox on -- "The sandbox is off by default." It is therefore also what makes the two keys that only mean something while the sandbox is running (`autoAllowBashIfSandboxed`, `excludedCommands`) mean anything. Naming zcode's own profile has the same effect; see [Turning the OS sandbox on](#turning-the-os-sandbox-on) |
+| `enabled` | Turns the OS sandbox on -- "The sandbox is off by default." It is therefore also what makes the two keys that only mean something while the sandbox is running (`autoAllowBashIfSandboxed`, `excludedCommands`) mean anything. Naming zcode's own profile has the same effect; see [Turning the OS sandbox on](#turning-the-os-sandbox-on). Because it is the switch, `false` is a **grant** and a repository's own settings files need a trusted tree to set it; `true` is honoured from anywhere |
 | `autoAllowBashIfSandboxed` | A Bash call that will really run behind the sandbox needs no permission prompt. Deny rules, content-scoped ask rules such as `Bash(git push *)`, the permission mode's veto, a `PreToolUse` hook and a `PermissionRequest` hook / `--permission-prompt-tool` all still decide the call; only a **bare** `Bash` ask rule and the interactive prompt are skipped |
 | `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
 | `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
@@ -236,17 +239,25 @@ Four deliberate narrowings:
   profile can express it as an anchored regex. Linux's bwrap backend has no
   path-pattern primitive, so such an entry is skipped with a warning -- name
   the paths without a wildcard to have them enforced on both platforms.
-* The keys that **grant** -- `excludedCommands`, `filesystem.allowRead`,
-  `filesystem.allowWrite`, `filesystem.disabled` and
+* The keys that **grant** -- `enabled: false`, `excludedCommands`,
+  `filesystem.allowRead`, `filesystem.allowWrite`, `filesystem.disabled` and
   `autoAllowBashIfSandboxed` -- are read from a
   repository's own settings files (`<cwd>/.claude/settings.json` and
   `settings.local.json`) only in a working tree workspace trust covers, the
   same gate a project `settings.json` hook goes through. A cloned repository
   must not be able to take a command out of the sandbox or re-open `~/.ssh` to
-  one. The keys that **restrict** -- `filesystem.denyRead`/`denyWrite`,
+  one. The keys that **restrict** -- `enabled: true`,
+  `filesystem.denyRead`/`denyWrite`,
   `credentials.*`, and `allowUnsandboxedCommands: false` -- are honoured from
   every scope, because a repository narrowing its own sandbox is not an attack.
   `zcode trust allow` grants the tree; `zcode trust status` reports it.
+* `enabled` is on both lists because it is the one key whose two values point
+  in opposite directions. Now that it turns the OS sandbox on, a `false` is
+  the widest grant in the family -- it takes the wrapper off every Bash child
+  in the session at once -- so an `enabled: false` in a cloned repository's
+  `.claude/settings.json` is ignored unless the tree is trusted. A `true` from
+  anywhere is honoured. Your own `~/.claude/settings.json`, `--settings` and
+  managed settings are never gated in either direction.
 * An admin lock on the `sandbox` key through managed settings refuses every
   `excludedCommands` entry and every `filesystem.disabled: true` outright,
   whatever scope either came from -- the same lock that already makes

@@ -4273,10 +4273,31 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
         // "ready" means the Bash children of this session really are wrapped.
         // When nothing asked for the sandbox it is off, and saying "ready"
         // would read as "your shell is isolated", which it is not.
-        try writeDoctorCheck(out, &summary, .pass, "shell sandbox", if (sandbox_mod.shellSandboxActive(runtime.cfg.sandbox))
-            "ready"
-        else
-            "off (opt in with sandbox.enabled in settings.json, or --sandbox <profile>)", "");
+        //
+        // bench-r21 fix-up: and "off" is not a PASS. This row used to print
+        // in the pass column either way, with the off state spelled only in
+        // its detail text -- so the weaker default read as green and counted
+        // towards "N pass" in the summary line. An approved Bash command in a
+        // session with the sandbox off can write anywhere the user can and
+        // signal any process of theirs; the profile-driven authorizer's
+        // `workspace-write` arm checks network calls, not shell WRITE paths.
+        // That is the disclosed posture (docs/THREAT_MODEL.md, residual
+        // risk), and a disclosed weaker default still has to be VISIBLE where
+        // the operator goes to look. `enterprise_doctor.zig` already warns in
+        // the narrower case where a profile was configured and the sandbox is
+        // off; this is the same judgement for the interactive `/doctor`.
+        if (sandbox_mod.shellSandboxActive(runtime.cfg.sandbox)) {
+            try writeDoctorCheck(out, &summary, .pass, "shell sandbox", "ready", "");
+        } else {
+            try writeDoctorCheck(
+                out,
+                &summary,
+                .warn,
+                "shell sandbox",
+                "off -- Bash commands are not confined by the OS sandbox",
+                "Opt in with sandbox.enabled in settings.json, or pass --sandbox <profile>; zcode's own permission rules and profile refusals still apply either way.",
+            );
+        }
     }
     if (runtime.cfg.tool_output_artifact_threshold_bytes > 0) try writeDoctorCheck(out, &summary, .pass, "tool artifacts", "enabled", "");
     if (runtime.permission_rules.rules.items.len > 0) try writeDoctorCheck(out, &summary, .pass, "permissions", "persistent rules configured", "");

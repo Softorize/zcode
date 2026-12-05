@@ -28,6 +28,13 @@ looks like.
    and Seatbelt refuses `forbidden-exec-sugid` categorically, so an
    always-on wrapper made `ps aux` -- a documented no-prompt
    read-only command -- impossible to run.
+   Because `sandbox.enabled` is the switch, an `enabled: false`
+   GRANTS (it removes the wrapper from every Bash child at once),
+   so `sandbox_settings.load` reads it from a repository's own
+   `.claude/settings.json` / `settings.local.json` only in a tree
+   workspace trust covers -- the same gate `excludedCommands` and
+   `filesystem.disabled: true` sit behind. An `enabled: true` is
+   restrictive and is honoured from every scope.
    The **credential floor** is not part of the wrapper and applies
    either way (`shell.applyCredentialFloorToPlan`): zcode's own
    provider keys, `ZCODE_*`, the loader overrides and the named
