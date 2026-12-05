@@ -15,6 +15,16 @@
 //! calls `createWorktree` here, so there is one implementation of the contract
 //! and one set of refusals.
 //!
+//! bench-r21: and a THIRD route -- a spawned subagent whose Agent call or
+//! `isolation:` frontmatter asks for `worktree`. "Subagents can run in their
+//! own worktrees so parallel edits don't conflict." That path
+//! (`agent_runtime.resolveChildCwd`) had its own `git worktree add --detach`
+//! in `core/agent_isolation.zig` and fired `WorktreeCreate` afterwards as an
+//! observer with its stdout discarded, so the hook that was supposed to
+//! REPLACE git neither placed the subagent's worktree nor could fail the
+//! spawn. It now comes through `createWorktreeFor` too, which is also what
+//! lets a subagent isolate in a repository the hook exists to work around.
+//!
 //! Scope: creates the worktree under `<repo_root>/.zcode-worktrees/<name>`
 //! on a branch named `<name>` (new branch if it doesn't exist yet, checked
 //! out if it does), and reuses an existing worktree directory unchanged on a
@@ -184,6 +194,17 @@ pub const CreateRequest = struct {
     path: ?[]const u8 = null,
     /// `EnterWorktree`'s optional `branch`; defaults to the worktree name.
     branch: ?[]const u8 = null,
+    /// Extra `WorktreeCreate` payload context from a caller that has a session
+    /// to name -- the subagent spawn path, which fires the event from a live
+    /// runtime and so can fill the base fields (`session_id`,
+    /// `transcript_path`, `prompt_id`, `agent_id`, `permission_mode`) every
+    /// hook call carries. `event`, `cwd` and `worktree_name` are always
+    /// overwritten by `hookWorktreePath`, which owns those three.
+    ///
+    /// The launch-time routes leave this at its zero value, which
+    /// `hook_io.writeBaseFields` treats as "omit the field", so their payload
+    /// shape is unchanged.
+    hook_ctx: hooks.HookContext = .{ .event = .worktree_create, .cwd = "" },
 };
 
 /// Create (or reuse) a git worktree for `cwd`'s repository, on branch
@@ -281,7 +302,7 @@ pub fn createWorktreeFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cre
     const main_checkout: []u8 = repoRoot(allocator, cwd) catch try allocator.dupe(u8, "");
     errdefer allocator.free(main_checkout);
 
-    if (try hookWorktreePath(allocator, cwd, wt_name)) |hook_path| {
+    if (try hookWorktreePath(allocator, cwd, wt_name, req.hook_ctx)) |hook_path| {
         errdefer allocator.free(hook_path);
         try verifySeparateCheckout(allocator, hook_path, main_checkout);
         return .{ .path = hook_path, .main_checkout = main_checkout, .from_hook = true };
@@ -293,12 +314,18 @@ pub fn createWorktreeFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cre
 
 /// Fire `WorktreeCreate` and read the path it returns, or null when no hook is
 /// configured for the event (the caller then uses git).
-fn hookWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, wt_name: []const u8) !?[]u8 {
-    var result = hooks.runEvent(allocator, .{
-        .event = .worktree_create,
-        .cwd = cwd,
-        .worktree_name = wt_name,
-    }) catch return error.HookFailed;
+fn hookWorktreePath(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    wt_name: []const u8,
+    base_ctx: hooks.HookContext,
+) !?[]u8 {
+    var ctx = base_ctx;
+    // The three fields this function owns, whatever the caller put in them.
+    ctx.event = .worktree_create;
+    ctx.cwd = cwd;
+    ctx.worktree_name = wt_name;
+    var result = hooks.runEvent(allocator, ctx) catch return error.HookFailed;
     defer result.deinit(allocator);
 
     // No hook ran -> the default git behaviour is NOT replaced.

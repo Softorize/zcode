@@ -36,6 +36,14 @@
 //!     number: the limit is on subagents running **at once**, so the module
 //!     also owns the live in-flight count (`tryAcquireConcurrencySlot` /
 //!     `releaseConcurrencySlot`).
+//!   - `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` -- "Disables the built-in
+//!     Explore and Plan subagents." An operator ceiling on *which* subagents
+//!     may be spawned rather than how many or on what model, and the only
+//!     thing that makes it worth anything is that the Agent call is REFUSED
+//!     rather than quietly run: see `BuiltinSpawnDecision`.
+//!   - `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` -- "Disables all built-in
+//!     subagent types in non-interactive mode." The wider of the pair, and a
+//!     separate switch, not a synonym: see `builtinSpawnDecision`.
 //!   - `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` -- "Set `5m` or `1h` ... to
 //!     choose the prompt cache TTL for requests outside the main
 //!     conversation, such as subagents, workflows, and background work."
@@ -122,6 +130,106 @@ pub fn maxSpawnDepthFromEnv() u8 {
 /// permits exactly that one layer.
 pub fn spawnExceedsDepth(parent_depth: u8, max_depth: u8) bool {
     return @as(u16, parent_depth) + 1 > @as(u16, max_depth);
+}
+
+/// `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`: "Disables the built-in Explore
+/// and Plan subagents."
+pub const DISABLE_EXPLORE_PLAN_ENV: []const u8 = "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS";
+
+/// `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`: "Disables all built-in subagent
+/// types in non-interactive mode."
+pub const SDK_DISABLE_BUILTIN_ENV: []const u8 = "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS";
+
+/// Which lockdown refused a spawn of a built-in subagent type, or `.admitted`.
+///
+/// The two variables above are SEPARATE switches with deliberately different
+/// reach, and a CLI that implemented one as a synonym for the other would
+/// leave half the lockdown unenforced either way round:
+///
+///   - `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` names exactly two types and
+///     applies in every kind of run, interactive included.
+///   - `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` names *all* of them, and
+///     only "in non-interactive mode" -- it is the variable an SDK host sets
+///     when the only subagents it wants are the ones it shipped itself, so it
+///     is scoped to the runs that host drives and leaves a human at a REPL
+///     alone.
+pub const BuiltinSpawnDecision = enum {
+    admitted,
+    /// Refused by `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`.
+    explore_plan_disabled,
+    /// Refused by `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`.
+    builtin_disabled,
+};
+
+/// Is `name` one of the two types `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS`
+/// names? Case-insensitive, because the registry resolves a requested type
+/// case-insensitively too: a model that spells the documented `Explore` as
+/// `explore` reaches the same built-in template and must reach the same
+/// lockdown.
+pub fn isExplorePlanType(name: []const u8) bool {
+    const trimmed = std.mem.trim(u8, name, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "Explore") or
+        std.ascii.eqlIgnoreCase(trimmed, "Plan");
+}
+
+/// The pure lockdown decision for one spawn.
+///
+/// `is_builtin` is whether the type the spawn resolved to is a BUILT-IN one
+/// rather than a user/workspace/plugin/`--agents` definition. Both variables
+/// are about the built-in types; a custom subagent a user wrote and happened
+/// to call `Explore` shadows the template in the registry and is not what
+/// either variable disables.
+///
+/// `interactive` is the SESSION's mode, not the spawning agent's: a nested
+/// subagent inside a REPL session is still part of an interactive run.
+///
+/// The narrower, name-specific switch is reported first when both are set, so
+/// the refusal names the variable whose documentation explains it.
+pub fn builtinSpawnDecision(
+    is_builtin: bool,
+    name: []const u8,
+    explore_plan_disabled: bool,
+    builtin_disabled: bool,
+    interactive: bool,
+) BuiltinSpawnDecision {
+    if (!is_builtin) return .admitted;
+    if (explore_plan_disabled and isExplorePlanType(name)) return .explore_plan_disabled;
+    if (builtin_disabled and !interactive) return .builtin_disabled;
+    return .admitted;
+}
+
+/// Has the operator configured either built-in-subagent lockdown at all?
+///
+/// The spawn site asks this BEFORE resolving the requested type, so a session
+/// with neither variable set pays nothing for the gate (resolving a type is a
+/// scan of every agent source on disk).
+pub fn anyBuiltinLockdownConfigured() bool {
+    return env.isEnvTruthy(DISABLE_EXPLORE_PLAN_ENV) or
+        env.isEnvTruthy(SDK_DISABLE_BUILTIN_ENV);
+}
+
+/// `builtinSpawnDecision` with both switches read from the environment.
+pub fn builtinSpawnDecisionFromEnv(
+    is_builtin: bool,
+    name: []const u8,
+    interactive: bool,
+) BuiltinSpawnDecision {
+    return builtinSpawnDecision(
+        is_builtin,
+        name,
+        env.isEnvTruthy(DISABLE_EXPLORE_PLAN_ENV),
+        env.isEnvTruthy(SDK_DISABLE_BUILTIN_ENV),
+        interactive,
+    );
+}
+
+/// The variable a decision refuses on, for the refusal text.
+pub fn builtinSpawnDecisionEnvName(decision: BuiltinSpawnDecision) []const u8 {
+    return switch (decision) {
+        .admitted => "",
+        .explore_plan_disabled => DISABLE_EXPLORE_PLAN_ENV,
+        .builtin_disabled => SDK_DISABLE_BUILTIN_ENV,
+    };
 }
 
 /// `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`: how many subagents may be running
@@ -728,4 +836,118 @@ test "joinSystemPrompt appends at the end and copies either way" {
     const only_base = try joinSystemPrompt(testing.allocator, "agent prompt", "");
     defer testing.allocator.free(only_base);
     try testing.expectEqualStrings("agent prompt", only_base);
+}
+
+test "bench-r21 builtin lockdown: the two variables are separate switches with different reach" {
+    // `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS` names exactly two types, and
+    // nothing in its documentation scopes it to a kind of run.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Explore", true, false, false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Plan", true, false, true),
+    );
+    // ...so it leaves the other built-in types alone. A CLI that read it as
+    // "disable the built-ins" would take `general-purpose` away from every
+    // operator who only wanted the two investigation agents gone.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "general-purpose", true, false, false),
+    );
+
+    // `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS` is the wider one: every
+    // built-in type, including the ones the narrow switch does not name...
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecision(true, "general-purpose", false, true, false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecision(true, "Explore", false, true, false),
+    );
+    // ...and "in non-interactive mode" only, so a human at a REPL keeps them.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "Explore", false, true, true),
+    );
+
+    // Neither one touches a definition the user, the workspace, a plugin or
+    // `--agents` supplied -- including one that shadows a built-in name, which
+    // is what the registry's own case-insensitive upsert makes possible.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(false, "Explore", true, true, false),
+    );
+
+    // Nothing set: nothing refused.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecision(true, "Explore", false, false, false),
+    );
+
+    // Both set, so the refusal names the narrower switch, whose documentation
+    // explains why this particular type is gone.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecision(true, "Explore", true, true, false),
+    );
+    try testing.expectEqualStrings(
+        DISABLE_EXPLORE_PLAN_ENV,
+        builtinSpawnDecisionEnvName(.explore_plan_disabled),
+    );
+    try testing.expectEqualStrings(
+        SDK_DISABLE_BUILTIN_ENV,
+        builtinSpawnDecisionEnvName(.builtin_disabled),
+    );
+}
+
+test "bench-r21 builtin lockdown: the type names match the way the registry resolves them" {
+    // The registry resolves a requested type case-insensitively, so a model
+    // spelling the documented `Explore` in lower case reaches the same
+    // template -- and must reach the same lockdown.
+    try testing.expect(isExplorePlanType("Explore"));
+    try testing.expect(isExplorePlanType("explore"));
+    try testing.expect(isExplorePlanType(" Plan "));
+    try testing.expect(isExplorePlanType("PLAN"));
+    try testing.expect(!isExplorePlanType("general-purpose"));
+    try testing.expect(!isExplorePlanType("planner"));
+    try testing.expect(!isExplorePlanType(""));
+}
+
+test "bench-r21 builtin lockdown: the env short-circuit and the env-read decision agree" {
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    // Nothing configured: the spawn site may skip resolving the type at all.
+    try testing.expect(!anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+
+    try env.setOverride(DISABLE_EXPLORE_PLAN_ENV, "1");
+    try testing.expect(anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+    // Interactive or not, this one applies.
+    try testing.expectEqual(
+        BuiltinSpawnDecision.explore_plan_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", true),
+    );
+
+    env.clearOverrides();
+    try env.setOverride(SDK_DISABLE_BUILTIN_ENV, "1");
+    try testing.expect(anyBuiltinLockdownConfigured());
+    try testing.expectEqual(
+        BuiltinSpawnDecision.builtin_disabled,
+        builtinSpawnDecisionFromEnv(true, "Explore", false),
+    );
+    try testing.expectEqual(
+        BuiltinSpawnDecision.admitted,
+        builtinSpawnDecisionFromEnv(true, "Explore", true),
+    );
 }
