@@ -365,19 +365,19 @@ pub fn parse(
             .prompt = try allocator.dupe(u8, block.rest),
             .scope = scope,
             .source_path = try allocator.dupe(u8, source_path),
-            .allowed_tools = try parseCommaList(allocator, getEither(fm, "allowed-tools", "allowedTools") orelse ""),
-            .arg_names = try parseSpaceList(allocator, frontmatter.getValue(fm, "arguments") orelse ""),
+            .allowed_tools = try parseFmListEither(allocator, fm, "allowed-tools", "allowedTools"),
+            .arg_names = try parseArgNames(allocator, fm),
             .model = try allocator.dupe(u8, frontmatter.getValue(fm, "model") orelse ""),
             .effort = try allocator.dupe(u8, frontmatter.getValue(fm, "effort") orelse ""),
             .context = parseContext(frontmatter.getValue(fm, "context")),
             .agent = try allocator.dupe(u8, frontmatter.getValue(fm, "agent") orelse ""),
-            .paths = try parseCommaList(allocator, frontmatter.getValue(fm, "paths") orelse ""),
+            .paths = try parseFmList(allocator, fm, "paths"),
             .user_invocable = parseBool(getEither(fm, "user-invocable", "user_invocable"), true),
             .disable_model_invocation = parseBool(getEither(fm, "disable-model-invocation", "disableModelInvocation"), false),
             .version = try allocator.dupe(u8, frontmatter.getValue(fm, "version") orelse ""),
-            .aliases = try parseCommaList(allocator, frontmatter.getValue(fm, "aliases") orelse ""),
+            .aliases = try parseFmList(allocator, fm, "aliases"),
             .hooks_json = try jsonObjectAlloc(allocator, fm, "hooks"),
-            .disallowed_tools = try parseCommaList(allocator, getEither(fm, "disallowed-tools", "disallowedTools") orelse ""),
+            .disallowed_tools = try parseFmListEither(allocator, fm, "disallowed-tools", "disallowedTools"),
             .argument_hint = try allocator.dupe(u8, getEither(fm, "argument-hint", "argumentHint") orelse ""),
             .metadata_json = try jsonObjectAlloc(allocator, fm, "metadata"),
         };
@@ -668,11 +668,102 @@ fn parseBool(v: ?[]const u8, default: bool) bool {
 // allowed-tools / list parsing (deep module #2)
 // ===========================================================================
 
-/// Parse a comma-separated frontmatter value into an owned list of trimmed,
-/// non-empty entries. Handles the `allowed-tools` and `paths` fields. The YAML
-/// inline-list/block-sequence forms are out of scope (flat frontmatter only).
+/// Parse an already-extracted comma-separated value into an owned list of
+/// trimmed, non-empty entries. This is the raw splitter only: a frontmatter
+/// key whose value is a list goes through `parseFmList`, which also accepts
+/// the flow- and block-sequence spellings this one cannot see.
 pub fn parseCommaList(allocator: std.mem.Allocator, value: []const u8) ![][]u8 {
     return splitList(allocator, value, ',');
+}
+
+/// Parse a LIST-valued frontmatter key in any of the three spellings YAML
+/// allows, which is what every list-shaped key in a SKILL.md's frontmatter is
+/// documented to accept:
+///
+///     allowed-tools: Read, Grep
+///     allowed-tools: [Read, Grep]
+///     allowed-tools:
+///       - Read
+///       - Grep
+///
+/// `parseCommaList` over `frontmatter.getValue` handles only the first.
+/// `getValue` returns the text after the colon on the key's own line, so the
+/// flow sequence parsed to the entries `[Read` and `Grep]`, and the BLOCK
+/// sequence parsed to nothing at all -- the key line has nothing after its
+/// colon, which reads as "the key was never declared". For `arguments:` that
+/// meant a skill written the way the docs write it declared no names, so its
+/// `$issue`/`$branch` placeholders stayed literal in the rendered body.
+///
+/// `frontmatter.getListValue` is the reader that already knows all three
+/// spellings, per-item quoting included (`agents.parseFmList` goes through it
+/// for the same reason). Its result is `[]const []const u8`; `SkillSpec` owns
+/// `[][]u8`, hence the copy.
+fn parseFmList(allocator: std.mem.Allocator, fm: []const u8, key: []const u8) ![][]u8 {
+    const items = try frontmatter.getListValue(allocator, fm, key);
+    defer frontmatter.freeList(allocator, items);
+
+    const out = try allocator.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |item, i| {
+        out[i] = try allocator.dupe(u8, item);
+        filled = i + 1;
+    }
+    return out;
+}
+
+/// `parseFmList` over whichever of two spellings of the same key is present.
+/// `getValue` is the presence test on purpose: it answers non-null for every
+/// spelling of the value, the block sequence included (whose key line reads as
+/// the empty string), so an `allowed-tools:` block is not skipped in favour of
+/// an absent `allowedTools`.
+fn parseFmListEither(
+    allocator: std.mem.Allocator,
+    fm: []const u8,
+    key_a: []const u8,
+    key_b: []const u8,
+) ![][]u8 {
+    const key = if (frontmatter.getValue(fm, key_a) != null) key_a else key_b;
+    return parseFmList(allocator, fm, key);
+}
+
+/// Parse the `arguments:` frontmatter key into the ordered list of named
+/// positional argument names that `argument_substitution` maps to positions.
+///
+/// The field "accepts a space-separated string or a YAML list", so it is the
+/// one list key with a fourth spelling -- `arguments: issue branch` names two
+/// arguments, not one called "issue branch". Every YAML list spelling goes
+/// through `parseFmList`'s reader, and each item is then split on whitespace,
+/// which leaves all four forms naming the same two arguments:
+///
+///     arguments: issue branch
+///     arguments: issue, branch
+///     arguments: [issue, branch]
+///     arguments:
+///       - issue
+///       - branch
+fn parseArgNames(allocator: std.mem.Allocator, fm: []const u8) ![][]u8 {
+    const items = try frontmatter.getListValue(allocator, fm, "arguments");
+    defer frontmatter.freeList(allocator, items);
+
+    var out = std.array_list.Managed([]u8).init(allocator);
+    errdefer freeStrListManaged(allocator, &out);
+    for (items) |item| {
+        const words = try parseSpaceList(allocator, item);
+        defer allocator.free(words);
+        // Ownership of each word moves into `out` as it is appended; anything
+        // not yet moved is still this loop's to free.
+        var moved: usize = 0;
+        errdefer for (words[moved..]) |w| allocator.free(w);
+        for (words) |w| {
+            try out.append(w);
+            moved += 1;
+        }
+    }
+    return out.toOwnedSlice();
 }
 
 /// Parse a whitespace-separated value into an owned list (for `arguments`).
@@ -820,6 +911,80 @@ test "bundled-skills-02: a bare frontmatter name is re-namespaced under the call
         var spec = try parse(testing.allocator, raw, "dirname", .user, "/p");
         defer spec.deinit(testing.allocator);
         try testing.expectEqualStrings("committer", spec.name);
+    }
+}
+
+test "parse reads every list key in all of YAML's list spellings" {
+    const alloc = testing.allocator;
+
+    // bench-r20: the documented spelling of `arguments` in skills.md is a YAML
+    // list, and the block sequence is how a multi-line one is normally written.
+    // Read with the scalar reader it yielded NO names at all, so `$issue` and
+    // `$branch` were never substituted and shipped to the model literally
+    // while `$ARGUMENTS[0]`/`$1` in the same body expanded.
+    {
+        const raw =
+            "---\nname: bench-args\ndescription: d\narguments:\n  - issue\n  - branch\n" ++
+            "allowed-tools:\n  - Read\n  - \"Bash(git status:*)\"\ndisallowed-tools:\n  - WebFetch\n" ++
+            "paths:\n  - src/**/*.zig\naliases:\n  - ba\n---\nbody\n";
+        var spec = try parse(alloc, raw, "bench-args", .user, "/p");
+        defer spec.deinit(alloc);
+
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+        // The sibling list keys had the same bug: a block sequence read as
+        // "no allowed-tools declared", which for a tool restriction fails
+        // OPEN.
+        try testing.expectEqual(@as(usize, 2), spec.allowed_tools.len);
+        try testing.expectEqualStrings("Read", spec.allowed_tools[0]);
+        try testing.expectEqualStrings("Bash(git status:*)", spec.allowed_tools[1]);
+        try testing.expectEqual(@as(usize, 1), spec.disallowed_tools.len);
+        try testing.expectEqualStrings("WebFetch", spec.disallowed_tools[0]);
+        try testing.expectEqual(@as(usize, 1), spec.paths.len);
+        try testing.expectEqualStrings("src/**/*.zig", spec.paths[0]);
+        try testing.expectEqual(@as(usize, 1), spec.aliases.len);
+        try testing.expectEqualStrings("ba", spec.aliases[0]);
+    }
+
+    // The flow sequence, which the `$name` docs use verbatim
+    // (`arguments: [issue, branch]`), and which the comma splitter used to
+    // mangle into `[issue` and `branch]`.
+    {
+        const raw = "---\nname: z\ndescription: d\narguments: [issue, branch]\nallowed-tools: [Read, Grep]\n---\nbody\n";
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+        try testing.expectEqual(@as(usize, 2), spec.allowed_tools.len);
+        try testing.expectEqualStrings("Read", spec.allowed_tools[0]);
+        try testing.expectEqualStrings("Grep", spec.allowed_tools[1]);
+    }
+
+    // `arguments` alone also accepts a space-separated string ("Accepts a
+    // space-separated string or a YAML list"), so the inline forms must not
+    // regress into one name with a space in it.
+    for ([_][]const u8{
+        "---\nname: z\ndescription: d\narguments: issue branch\n---\nbody\n",
+        "---\nname: z\ndescription: d\narguments: issue, branch\n---\nbody\n",
+        "---\nname: z\ndescription: d\narguments:\n  - issue branch\n---\nbody\n",
+    }) |raw| {
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 2), spec.arg_names.len);
+        try testing.expectEqualStrings("issue", spec.arg_names[0]);
+        try testing.expectEqualStrings("branch", spec.arg_names[1]);
+    }
+
+    // An absent key still yields an empty list, not a one-entry list of "".
+    {
+        const raw = "---\nname: z\ndescription: d\n---\nbody\n";
+        var spec = try parse(alloc, raw, "z", .user, "/p");
+        defer spec.deinit(alloc);
+        try testing.expectEqual(@as(usize, 0), spec.arg_names.len);
+        try testing.expectEqual(@as(usize, 0), spec.allowed_tools.len);
+        try testing.expectEqual(@as(usize, 0), spec.paths.len);
     }
 }
 
