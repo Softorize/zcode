@@ -8666,11 +8666,19 @@ pub const AgentRuntime = struct {
         self.snapshot.file_focus = new_slice;
     }
 
-    /// skills-04 sticky activation. Recompute the conditional-skill activation
-    /// set from the current `file_focus` and the available skills, merging it
-    /// with the prior set, and replace `snapshot.activated_conditional_skills`.
+    /// skills-04 sticky activation. Recompute the activation set from the
+    /// current `file_focus` and the available skills, merging it with the prior
+    /// set, and replace `snapshot.activated_conditional_skills`.
     /// `computeActivatedConditionalSkills` returns a freshly-owned list bounded
-    /// to skills that still exist, so a deleted skill's stale name is dropped.
+    /// to things that still exist, so a deleted skill's stale name (or a
+    /// removed nested skills root's marker) is dropped.
+    ///
+    /// Two kinds of entry, one lifetime: a `paths`-gated skill's name, and a
+    /// marker for a nested `.claude/skills` root a touched file has brought
+    /// into play. This runs BEFORE `prompt_engine.build` each round, so a root
+    /// whose file was touched this very round is already recorded when the
+    /// model listing is rendered -- and stays recorded once `file_focus`
+    /// (20 entries) has rotated past the file that earned it.
     fn updateActivatedConditionalSkills(self: *AgentRuntime) !void {
         const skills_mod = @import("core/skills.zig");
         const next = try skills_mod.computeActivatedConditionalSkills(

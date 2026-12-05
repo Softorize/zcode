@@ -3,8 +3,8 @@
 //! A custom slash command and a user-invocable skill are both "a Markdown file
 //! whose body becomes the turn's prompt". The docs describe one invocation
 //! syntax for them -- `/name`, with `/dir:name` for a `commands/` subdirectory
-//! and `/plugin:skill` for a plugin's skill -- and one resolution order: custom
-//! commands first, then skills.
+//! and `/plugin:skill` for a plugin's skill -- and one resolution order: a
+//! skill the user authored, then a custom command, then a skill zcode bundles.
 //!
 //! This module is that resolution, and nothing else: no runtime, no dispatch,
 //! no terminal. It lives in `core` rather than in the REPL because the REPL is
@@ -93,9 +93,43 @@ pub fn parse(command: []const u8) ?Invocation {
     return .{ .name = name, .args = args };
 }
 
-/// Resolve `command` (a leading-slash token) against the custom-command
-/// registry and then user-invocable skills. Built-ins are matched by the caller
-/// BEFORE this runs, so they always win.
+/// Where a skill of a given name comes from, as far as this resolver's
+/// precedence is concerned.
+///
+/// The only distinction that matters here is "the user wrote it" versus "zcode
+/// ships it", because the two sit on OPPOSITE sides of the command registry:
+/// skills.md's "Resolve skills that share a name" says a skill beats a file in
+/// `.claude/commands/`, and in the very next row that anything a user authored
+/// beats a bundled skill ("Any of those locations and a bundled skill | Your
+/// skill"). A `.claude/commands/<name>.md` is one of those authored files --
+/// "the older form of skills" -- so a bundled skill must not take the name
+/// away from it.
+///
+/// `.mcp` counts as authored: an MCP prompt exists because the user configured
+/// that server, and it is not something zcode ships.
+const SkillOrigin = enum { absent, authored, bundled };
+
+fn skillOrigin(allocator: std.mem.Allocator, cwd: []const u8, name: []const u8) !SkillOrigin {
+    var skill = (try skills_mod.findByName(allocator, cwd, name)) orelse return .absent;
+    defer skill.deinit(allocator);
+    return switch (skill.scope) {
+        .builtin => .bundled,
+        .user, .workspace, .plugin, .mcp => .authored,
+    };
+}
+
+/// Resolve `command` (a leading-slash token) against user-invocable skills and
+/// the custom-command registry. Built-ins are matched by the caller BEFORE this
+/// runs, so they always win.
+///
+/// Three steps, in the order the docs' precedence table gives them:
+///
+///   1. an AUTHORED skill -- "A skill and a file in `.claude/commands/` | The
+///      skill";
+///   2. a custom command;
+///   3. a BUNDLED skill -- "Any of those locations and a bundled skill | Your
+///      skill", which puts anything the user wrote (a `commands/*.md` included)
+///      ahead of what zcode ships.
 pub fn resolve(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -104,7 +138,36 @@ pub fn resolve(
 ) !Outcome {
     const inv = parse(command) orelse return .none;
 
-    // 1. Custom commands. `findSpecByName` errors with CommandNotFound when
+    // Which side of the command registry this name's skill falls on. Probed
+    // before any rendering so a bundled skill that loses the name has run
+    // nothing: `resolveSkill` expands `` !`cmd` `` refs, records a usage hit and
+    // registers the skill's `hooks:` block, none of which may happen for an
+    // invocation that a command file is about to answer instead.
+    const origin = try skillOrigin(allocator, cwd, inv.name);
+
+    // 1. An authored skill, which OUTRANKS a `.claude/commands/` file of the
+    //    same name: public docs, skills.md "Resolve skills that share a name"
+    //    -- "A skill and a file in `.claude/commands/` | The skill". Commands
+    //    are "the older form of skills" (plugins/create, "Plugin layout"), and
+    //    both surfaces are expanded by this one dispatcher, so the order of
+    //    these steps IS the rule.
+    //
+    //    Only a genuine miss (`.none`) falls through to the command. A skill
+    //    that exists but may not be invoked -- not user-invocable, or hidden
+    //    by `skillOverrides` -- has already won the name, and its `.message`
+    //    is the answer: falling through would let a same-named command file
+    //    run in place of a skill the settings deliberately turned off.
+    //    `.aborted` likewise stands, because a failed `` !`cmd` `` means "this
+    //    invocation ran nothing", not "try something else".
+    if (origin == .authored) {
+        const skill_outcome = try resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+        switch (skill_outcome) {
+            .none => {},
+            else => return skill_outcome,
+        }
+    }
+
+    // 2. Custom commands. `findSpecByName` errors with CommandNotFound when
     //    absent; treat that (and only that) as a miss so genuine errors still
     //    surface.
     if (commands_mod.findSpecByName(allocator, cwd, inv.name)) |found| {
@@ -131,8 +194,23 @@ pub fn resolve(
         else => return err,
     }
 
-    // 2. Skills.
-    return resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+    // 3. A bundled skill, LAST -- "Any of those locations and a bundled skill |
+    //    Your skill". Several bundled names (`test`, `plan`, `run`, `batch`,
+    //    `simplify`, `fix-bug`, `commit`, ...) are ordinary command names too,
+    //    and headless `--print "/name"` has no built-in arm ahead of this
+    //    resolver, so resolving them before the registry made a workspace's own
+    //    `commands/<name>.md` unreachable. The gates inside `resolveSkill`
+    //    still apply: a bundled skill the settings turned off reports that,
+    //    rather than silently matching nothing.
+    if (origin == .bundled) {
+        const bundled_outcome = try resolveSkill(allocator, cwd, inv.name, inv.args, session_id);
+        switch (bundled_outcome) {
+            .none => {},
+            else => return bundled_outcome,
+        }
+    }
+
+    return .none;
 }
 
 /// Resolve a SKILL invocation by name, with no custom-command step.
@@ -296,6 +374,50 @@ test "resolve expands a project command's body, its $ARGUMENTS and its allowed-t
             try testing.expectEqual(@as(usize, 1), e.allowed_tools.len);
             try testing.expectEqualStrings("Bash(touch:*)", e.allowed_tools[0]);
             try testing.expectEqualStrings("brief", e.name);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve runs the skill when a .claude/commands file shares its name" {
+    // skills.md, "Resolve skills that share a name": "A skill and a file in
+    // `.claude/commands/` | The skill". Both surfaces are expanded by this one
+    // dispatcher, so the order of its two steps IS the rule.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/benchrelease");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/benchrelease/SKILL.md",
+        .data =
+        \\---
+        \\name: benchrelease
+        \\description: Release from the skill.
+        \\---
+        \\SKILL-BODY-MARKER is the skill release brief.
+        ,
+    });
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/benchrelease.md",
+        .data = "COMMAND-BODY-MARKER is the command release brief.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    var outcome = try resolve(allocator, cwd, "/benchrelease", "");
+    defer switch (outcome) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "SKILL-BODY-MARKER") != null);
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "COMMAND-BODY-MARKER") == null);
         },
         else => return error.TestUnexpectedResult,
     }
@@ -682,6 +804,77 @@ test "resolve refuses a /name whose skill skillOverrides turned off" {
     };
     switch (open_outcome) {
         .expanded => |e| try testing.expect(std.mem.indexOf(u8, e.prompt, "HIDDEN-BODY") != null),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "resolve runs a .claude/commands file in preference to a BUNDLED skill of the same name" {
+    // skills.md, "Resolve skills that share a name": "Any of those locations
+    // and a bundled skill | Your skill" -- what a user authored outranks what
+    // the CLI ships. A `.claude/commands/<name>.md` is one of those authored
+    // files ("the older form of skills"), so zcode's own bundled `test` skill
+    // must not take the name away from it.
+    //
+    // `test`, `plan`, `run`, `batch`, `simplify`, `fix-bug` and friends are all
+    // bundled skill names AND perfectly ordinary command names, and in headless
+    // `--print "/name"` there is no built-in arm ahead of this resolver to
+    // intercept them, so without this rule a workspace's own command file is
+    // unreachable.
+    const allocator = testing.allocator;
+    const rt = @import("zcode_runtime");
+    const env = @import("env.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    // Keep the real machine's ~/.claude/skills out of the resolution.
+    try env.setOverride("HOME", cwd);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    defer env.clearOverrides();
+
+    try tmp.dir.createDirPath(rt.io, ".claude/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/commands/test.md",
+        .data = "PROJECT-TEST-COMMAND-BODY runs this repo's own test gate.\n",
+    });
+
+    var outcome = try resolve(allocator, cwd, "/test", "");
+    defer switch (outcome) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| {
+            try testing.expect(std.mem.indexOf(u8, e.prompt, "PROJECT-TEST-COMMAND-BODY") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "a bundled skill still answers for its own name when no command file claims it" {
+    // The other side of the rule above: deferring `.builtin` skills past the
+    // command registry must not make them unreachable.
+    const allocator = testing.allocator;
+    const env = @import("env.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    defer env.clearOverrides();
+
+    var outcome = try resolve(allocator, cwd, "/test", "");
+    defer switch (outcome) {
+        .none => {},
+        .message, .aborted => |m| allocator.free(m),
+        .expanded => |*e| e.deinit(allocator),
+    };
+    switch (outcome) {
+        .expanded => |e| try testing.expectEqualStrings("test", e.name),
         else => return error.TestUnexpectedResult,
     }
 }

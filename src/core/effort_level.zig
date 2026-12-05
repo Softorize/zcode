@@ -384,6 +384,76 @@ pub fn resolveStartupCapped(persisted_str: []const u8, cap_str: []const u8) Reas
     return applyCap(resolveStartup(persisted_str), parseCap(cap_str));
 }
 
+/// The session's effort level, for the one reader that has no session object to
+/// ask: `${CLAUDE_EFFORT}`.
+///
+/// Public docs, skills.md "Available string substitutions": "`${CLAUDE_EFFORT}`
+/// | The current effort level: `low`, `medium`, `high`, `xhigh`, or `max`. Use
+/// this to adapt skill instructions to the active effort setting."
+///
+/// A session-scoped holder, rather than a parameter threaded down to
+/// `skills.PathVars`, because the substitution happens inside skill rendering,
+/// which is reached from six call sites in three modules (the `/name`
+/// expander, the `/skill` built-in, and the `Skill` tool) -- and from
+/// `expandAllowedToolVars`, which renders a skill's `allowed-tools` rules with
+/// no prompt in hand at all. One holder, read from both, is what keeps the
+/// body and the rules agreeing on the level -- the same reason
+/// `skills.PathVars` resolves the path variables from one place.
+///
+/// Mutable, not install-once: `/effort <level>` changes the setting
+/// mid-session, and a skill invoked after that has to see the new one. Its two
+/// writers are therefore `main.zig` at startup and `repl_commands`' `/effort`
+/// handler -- and only those two. A skill's or subagent's `effort:`
+/// frontmatter, which goes through `AgentRuntime.setReasoningEffort` like
+/// `/effort` does, is scoped to that one invocation rather than being the
+/// session's setting, and a forked child writing a process-wide holder would
+/// redefine the main session's answer.
+///
+/// `null` means "no level to name" -- see `resolveVarLevel`.
+var session_var_level: ?ReasoningEffort = null;
+
+/// Record the level `${CLAUDE_EFFORT}` reports. The value is what
+/// `resolveVarLevel` returned, so the holder stores no model and borrows no
+/// string: it is an enum whose lifetime is the process.
+pub fn installSessionVarLevel(level: ?ReasoningEffort) void {
+    session_var_level = level;
+}
+
+/// The string `${CLAUDE_EFFORT}` expands to, or `null` when there is no level
+/// to name. `PathVars` leaves the variable literal on `null`, the same
+/// fail-closed outcome an unresolved `${CLAUDE_SKILL_DIR}` gets.
+pub fn sessionVarValue() ?[]const u8 {
+    const level = session_var_level orelse return null;
+    return level.toString();
+}
+
+/// Which of the five documented levels a session running at `level` on `model`
+/// reports through `${CLAUDE_EFFORT}`.
+///
+/// `auto` is not one of those five, because it is not a level: it means
+/// "nothing named one". The documented resolution chain already says what such
+/// a session runs at -- step 5, "the model's default effort" -- so that is what
+/// the variable reports, resolved through the same `modelDefaultEffort` the
+/// wire format uses rather than a second guess at the default. `ultracode`
+/// reports `xhigh`, the effort it asks for, matching `wireName`.
+///
+/// What it deliberately does NOT do is clamp to the model the way
+/// `resolveWireEffort` does: the docs call this "the active effort setting",
+/// which is the level the session is set to, not the one a particular request
+/// was lowered to. A skill adapting its instructions wants the setting the
+/// user chose; `xhigh` running as `high` on a model without `xhigh` is a
+/// per-request detail of that one call.
+///
+/// `null` when there is genuinely no level: a model with no effort levels at
+/// all, where the request carries no effort parameter either.
+pub fn resolveVarLevel(level: ReasoningEffort, model: []const u8) ?ReasoningEffort {
+    return switch (level) {
+        .auto => modelDefaultEffort(model),
+        .ultracode => .xhigh,
+        else => level,
+    };
+}
+
 /// Build the user-facing message for `/effort <level>`, mirroring the
 /// reference's setEffortValue / unsetEffortLevel messaging (effort.tsx:15-110):
 ///
@@ -563,6 +633,33 @@ test "applyCap: auto stays auto under any cap" {
     for ([_]?ReasoningEffort{ null, .low, .medium, .high, .xhigh, parseCap("max") }) |cap| {
         try testing.expectEqual(ReasoningEffort.auto, applyCap(.auto, cap));
     }
+}
+
+test "resolveVarLevel names the level ${CLAUDE_EFFORT} reports" {
+    // skills.md, "Available string substitutions": "`${CLAUDE_EFFORT}` | The
+    // current effort level: `low`, `medium`, `high`, `xhigh`, or `max`."
+    const model = "claude-opus-5";
+    try testing.expectEqual(ReasoningEffort.high, resolveVarLevel(.high, model).?);
+    try testing.expectEqual(ReasoningEffort.low, resolveVarLevel(.low, model).?);
+    try testing.expectEqual(ReasoningEffort.max, resolveVarLevel(.max, model).?);
+    // `ultracode` asks for `xhigh` effort, so that is the level it reports --
+    // matching `wireName`.
+    try testing.expectEqual(ReasoningEffort.xhigh, resolveVarLevel(.ultracode, model).?);
+    // `auto` is not one of the five: it means "nothing named a level", so the
+    // variable reports step 5 of the documented chain, the model's default.
+    try testing.expectEqual(modelDefaultEffort(model).?, resolveVarLevel(.auto, model).?);
+    // A model with no effort levels has no level to name at all.
+    try testing.expect(resolveVarLevel(.auto, "gpt-4o-mini") == null);
+}
+
+test "installSessionVarLevel is what sessionVarValue reports" {
+    defer installSessionVarLevel(null);
+    installSessionVarLevel(.xhigh);
+    try testing.expectEqualStrings("xhigh", sessionVarValue().?);
+    installSessionVarLevel(.medium);
+    try testing.expectEqualStrings("medium", sessionVarValue().?);
+    installSessionVarLevel(null);
+    try testing.expect(sessionVarValue() == null);
 }
 
 test "bench-r15-r2: a capped session's startup level keeps the user's auto" {

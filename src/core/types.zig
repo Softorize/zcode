@@ -409,11 +409,23 @@ pub const SessionSnapshot = struct {
     /// or replay snapshots that pass 0 through appendSnapshot; the
     /// consistency check treats 0 as "skip, no reference available".
     message_count_at_snapshot: usize = 0,
-    /// Names of conditional (`paths`-gated) skills that have matched a touched
-    /// file at some point this session (skills-04 sticky activation). Once a
-    /// skill is here it stays visible to the model even after the matching file
-    /// leaves `file_focus`. Persisted on the snapshot so activation survives
-    /// compaction and resume. Defaults to empty for legacy/replay snapshots.
+    /// What a touched file has activated at some point this session
+    /// (skills-04 sticky activation). Once an entry is here it stays, so the
+    /// thing it names keeps reaching the model even after the matching file
+    /// leaves `file_focus` -- which it does quickly, that list being a 20-entry
+    /// most-recent-first window. Persisted on the snapshot so activation
+    /// survives compaction and resume. Defaults to empty for legacy/replay
+    /// snapshots.
+    ///
+    /// Two kinds of entry, told apart by a trailing `:` (`core/skills.zig`
+    /// `nestedRootMarker` owns the convention, and
+    /// `computeActivatedConditionalSkills` is the only writer):
+    ///
+    ///   * the NAME of a conditional (`paths`-gated) skill whose globs matched;
+    ///   * `"<dir>:"` for a nested `.claude/skills` root below the session root
+    ///     that has loaded -- skills.md: "They load the first time Claude reads
+    ///     or edits a file in that subdirectory and stay available for the rest
+    ///     of the session."
     activated_conditional_skills: []const []const u8 = &.{},
 };
 
