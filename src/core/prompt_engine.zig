@@ -23,12 +23,24 @@ const tool_search_policy = @import("tool_search_policy.zig");
 /// skills-09: model-awareness listing budget constants, mirroring Claude
 /// Code's prompt.ts getCharBudget (SKILL_BUDGET_CONTEXT_PERCENT=0.01,
 /// CHARS_PER_TOKEN=4, DEFAULT_CHAR_BUDGET=8000). The per-turn skill listing
-/// gets ~1% of the model context window in characters; an explicit
+/// gets ~1% of the model context window in characters by default; settings.json
+/// `skillListingBudgetFraction` moves that share, and an explicit
 /// SLASH_COMMAND_TOOL_CHAR_BUDGET env value overrides the computed figure.
 const CHARS_PER_TOKEN: usize = 4;
 const SKILL_BUDGET_CONTEXT_PERCENT_NUM: usize = 1; // 0.01 == 1/100
 const SKILL_BUDGET_CONTEXT_PERCENT_DEN: usize = 100;
 const DEFAULT_CHAR_BUDGET: usize = 8000;
+
+// Compile-time proof that the two constants above and the `Config` field's
+// default still express the same share, now that the budget is computed from
+// a configurable fraction rather than from the NUM/DEN pair directly.
+comptime {
+    const from_constants = @as(f64, @floatFromInt(SKILL_BUDGET_CONTEXT_PERCENT_NUM)) /
+        @as(f64, @floatFromInt(SKILL_BUDGET_CONTEXT_PERCENT_DEN));
+    if (from_constants != config_mod.default_skill_listing_budget_fraction) {
+        @compileError("skill listing budget default disagrees with SKILL_BUDGET_CONTEXT_PERCENT");
+    }
+}
 
 /// sessions-memory-02: reconcile the two auto-compaction threshold models
 /// into the single percent-of-input-budget knob `compaction.maybeCompact`
@@ -127,14 +139,37 @@ pub fn windowShareCompactPercent(
 /// PURE: the env override is resolved by the caller and passed in so this
 /// function does no IO. When `env_override` is a positive value it wins
 /// outright. Otherwise, when a context-window token count is known, the
-/// budget is 1% of the context window in chars (tokens * 4 / 100). With no
-/// tokens (0), fall back to DEFAULT_CHAR_BUDGET.
-pub fn getCharBudget(context_window_tokens: usize, env_override: ?usize) usize {
+/// budget is `fraction` of the context window in chars (tokens * 4 *
+/// fraction). With no tokens (0), fall back to DEFAULT_CHAR_BUDGET.
+///
+/// bench-r20: `fraction` is settings.json `skillListingBudgetFraction` --
+/// "Raise this key to keep more descriptions visible at the cost of more
+/// context per turn", default 0.01. The env override still wins over it: the
+/// docs offer the two together ("set the `skillListingBudgetFraction`
+/// setting ... or the `SLASH_COMMAND_TOOL_CHAR_BUDGET` environment variable
+/// to a fixed character count"), and a fixed character count is the more
+/// specific instruction. A fraction outside the documented range ("greater
+/// than `0` and at most `1`") falls back to
+/// `config.default_skill_listing_budget_fraction` rather than reserving none
+/// of the window, so a `Config` that never went through the settings bridge
+/// still gets the stock budget.
+///
+/// The product is rounded rather than floored: `800_000 * 0.01` is not
+/// exactly 8000 in binary floating point, and flooring a hair under would
+/// shave a char off every budget for no reason.
+pub fn getCharBudget(context_window_tokens: usize, env_override: ?usize, fraction: f64) usize {
     if (env_override) |v| {
         if (v > 0) return v;
     }
     if (context_window_tokens == 0) return DEFAULT_CHAR_BUDGET;
-    return context_window_tokens * CHARS_PER_TOKEN * SKILL_BUDGET_CONTEXT_PERCENT_NUM / SKILL_BUDGET_CONTEXT_PERCENT_DEN;
+    const effective = if (fraction > 0 and fraction <= 1)
+        fraction
+    else
+        config_mod.default_skill_listing_budget_fraction;
+    const chars = @as(f64, @floatFromInt(context_window_tokens * CHARS_PER_TOKEN)) * effective;
+    const rounded = @round(chars);
+    if (!(rounded > 0)) return 0;
+    return @intFromFloat(rounded);
 }
 
 /// Read SLASH_COMMAND_TOOL_CHAR_BUDGET from the process environment, parsing
@@ -405,7 +440,11 @@ pub fn build(
     // rather than at the point of use so the history window below can charge
     // for a section that is rendered after it. It is a CHARACTER budget, so
     // the ceiling in tokens is known without rendering anything.
-    const skill_listing_budget = getCharBudget(cfg.model_context_window, readCharBudgetEnvOverride());
+    const skill_listing_budget = getCharBudget(
+        cfg.model_context_window,
+        readCharBudgetEnvOverride(),
+        cfg.skill_listing_budget_fraction,
+    );
 
     // sessions-memory-01: size the history window against what is actually
     // LEFT of `input_budget`, not against a fixed share of all of it.
@@ -2436,23 +2475,55 @@ test "roundDelta is empty when the packet has no boundary or no user turn" {
     try testing.expectEqualStrings("", roundDelta("[USER]\nonly a user turn\n"));
 }
 
+/// The documented default fraction, spelled out so these tests pin the
+/// stock budget rather than whatever the constant happens to say.
+const stock_fraction: f64 = 0.01;
+
 test "getCharBudget returns default with no tokens and no override" {
-    try testing.expectEqual(@as(usize, 8000), getCharBudget(0, null));
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(0, null, stock_fraction));
 }
 
 test "getCharBudget computes 1% of context window in chars" {
     // 200_000 tokens * 4 chars/token * 1/100 == 8000.
-    try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, null));
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, null, stock_fraction));
     // 1_000_000 tokens -> 40_000 chars.
-    try testing.expectEqual(@as(usize, 40_000), getCharBudget(1_000_000, null));
+    try testing.expectEqual(@as(usize, 40_000), getCharBudget(1_000_000, null, stock_fraction));
 }
 
 test "getCharBudget env override wins when positive" {
-    try testing.expectEqual(@as(usize, 200), getCharBudget(200_000, 200));
+    try testing.expectEqual(@as(usize, 200), getCharBudget(200_000, 200, stock_fraction));
     // A zero override is ignored (falls back to computed value).
-    try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, 0));
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, 0, stock_fraction));
     // Zero override with zero tokens falls back to the default.
-    try testing.expectEqual(@as(usize, 8000), getCharBudget(0, 0));
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(0, 0, stock_fraction));
+}
+
+test "bench-r20: skillListingBudgetFraction scales the whole-listing budget" {
+    // "Type: number, a fraction greater than 0 and at most 1";
+    // "Default: 0.01, which reserves 1% of the context window".
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, null, 0.01));
+    // "Raise this key to keep more descriptions visible": 0.02 == 2%.
+    try testing.expectEqual(@as(usize, 16_000), getCharBudget(200_000, null, 0.02));
+    // And it can be lowered far enough that nothing but the names fits --
+    // which is the documented degradation, not a broken budget.
+    try testing.expectEqual(@as(usize, 80), getCharBudget(200_000, null, 0.0001));
+    // The documented upper boundary reserves the whole window.
+    try testing.expectEqual(@as(usize, 800_000), getCharBudget(200_000, null, 1.0));
+
+    // A fraction outside the documented range is not a budget the key can
+    // express, so the stock share applies rather than "no listing at all"
+    // or "more than the window".
+    for ([_]f64{ 0, -0.5, 1.5, std.math.nan(f64) }) |bad| {
+        try testing.expectEqual(@as(usize, 8000), getCharBudget(200_000, null, bad));
+    }
+
+    // SLASH_COMMAND_TOOL_CHAR_BUDGET still wins: the docs offer the setting
+    // and the env variable side by side, and the fixed character count is
+    // the more specific of the two.
+    try testing.expectEqual(@as(usize, 512), getCharBudget(200_000, 512, 0.0001));
+    // With no context window to take a share of, the fraction has nothing to
+    // scale and the flat default stands.
+    try testing.expectEqual(@as(usize, 8000), getCharBudget(0, null, 0.5));
 }
 
 fn expectNeedleAfter(haystack: []const u8, needle: []const u8, anchor: []const u8) !void {

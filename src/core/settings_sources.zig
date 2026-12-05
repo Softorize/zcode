@@ -711,6 +711,29 @@ pub fn getInt(value: std.json.Value, key: []const u8) ?i64 {
     };
 }
 
+/// Read a number-valued key from a parsed object as an f64. Returns null on
+/// missing key, non-object root, or non-numeric value.
+///
+/// A JSON number is `.float` only when it was written with a fractional part
+/// or an exponent, so a fraction-shaped key (`skillListingBudgetFraction`,
+/// documented as "a fraction greater than `0` and at most `1`") has to accept
+/// `.integer` too or the legitimate boundary `1` would read as absent.
+/// `.number_string` is what the parser yields for a literal too wide for i64;
+/// it is still a number, so it is parsed rather than dropped.
+pub fn getFloat(value: std.json.Value, key: []const u8) ?f64 {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return null,
+    };
+    const entry = obj.get(key) orelse return null;
+    return switch (entry) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
+}
+
 /// Read an array-valued key from a parsed object. Returns null on missing
 /// key, non-object root, or non-array value. The returned slice borrows
 /// from the Parsed handle and is valid until that handle is freed.
@@ -1020,6 +1043,34 @@ test "lenient accessors tolerate wrong types and missing keys" {
     try testing.expect(getInt(parsed.value, "s") == null);
     // Missing key -> null.
     try testing.expect(getString(parsed.value, "missing") == null);
+}
+
+test "bench-r20: getFloat reads every numeric spelling and nothing else" {
+    const alloc = testing.allocator;
+    var parsed = try parse_helpers.parseJsonBounded(
+        std.json.Value,
+        alloc,
+        "{\"frac\":0.0001,\"one\":1,\"zero\":0,\"neg\":-0.5,\"huge\":1e400,\"s\":\"0.02\",\"b\":true}",
+    );
+    defer parsed.deinit();
+
+    try testing.expectEqual(@as(f64, 0.0001), getFloat(parsed.value, "frac").?);
+    // An integral literal is `.integer`, not `.float`: a fraction key's
+    // documented boundary of 1 must not read as absent.
+    try testing.expectEqual(@as(f64, 1), getFloat(parsed.value, "one").?);
+    // Out-of-range values come back as themselves -- the RANGE is the
+    // caller's to judge, so that an invalid value is distinguishable from an
+    // absent key.
+    try testing.expectEqual(@as(f64, 0), getFloat(parsed.value, "zero").?);
+    try testing.expectEqual(@as(f64, -0.5), getFloat(parsed.value, "neg").?);
+    // Too wide for i64/f64 arrives as `.number_string`, which is still a
+    // number.
+    try testing.expect(getFloat(parsed.value, "huge") != null);
+
+    // Wrong type -> null, including the string spelling of a number.
+    try testing.expect(getFloat(parsed.value, "s") == null);
+    try testing.expect(getFloat(parsed.value, "b") == null);
+    try testing.expect(getFloat(parsed.value, "missing") == null);
 }
 
 // config-layout-01: user-scope settings.json falls back to

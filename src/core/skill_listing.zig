@@ -56,9 +56,22 @@ pub const Options = struct {
 /// tight budget. When the full listing exceeds `char_budget`, only the
 /// non-bundled ("rest") entries degrade: first their descriptions are trimmed
 /// to a per-rest max, and once that max falls below MIN_DESC_LENGTH the rest
-/// becomes names-only. If even bundled-full plus rest-names-only overflows,
-/// bundled entries are still all emitted (never truncated) and only the rest
-/// names are trimmed to as many as fit. Returns "" when skills is empty.
+/// becomes names-only. Returns "" when skills is empty.
+///
+/// bench-r20: names-only is the FLOOR, not a stage with a stage after it.
+/// Every skill's name is emitted even when that overflows `char_budget`,
+/// because what the budget is documented to shed is descriptions: "the
+/// listing always contains every skill name, but if you have many skills,
+/// Claude Code drops some descriptions to fit the listing's character
+/// budget", and over the cap it "keeps every skill's name but drops the
+/// descriptions of the least-used skills, so Claude can still invoke those
+/// skills but is less likely to choose one on its own". Dropping the NAME
+/// costs more than the characters it saves: a skill the model cannot see
+/// cannot be invoked at all, so a tight budget would silently disable
+/// skills rather than de-emphasise them. `char_budget` was already a soft
+/// cap in exactly this direction for an all-bundled set (bundled entries
+/// are never trimmed), so the floor only grows from "every bundled entry in
+/// full" to "every bundled entry in full, plus every other name".
 pub fn render(allocator: std.mem.Allocator, skills: []const SkillSpec, char_budget: usize) ![]u8 {
     return renderWithOptions(allocator, skills, char_budget, .{});
 }
@@ -129,23 +142,10 @@ pub fn renderWithOptions(
         allocator.free(trimmed);
     }
 
-    // 3. Bundled full + rest names-only. If it fits, return it.
-    {
-        const names = try renderPartitioned(allocator, skills, bundled.items, rest.items, .none, 0, opts);
-        if (names.len <= char_budget) return names;
-        allocator.free(names);
-    }
-
-    // 4. Last resort: bundled is still fully preserved (never dropped). Trim the
-    //    rest names to as many as fit under the budget; if even zero rest names
-    //    overflow, emit bundled-only (still never truncated).
-    var fit: usize = rest.items.len;
-    while (true) {
-        const candidate = try renderPartitionedRestCount(allocator, skills, bundled.items, rest.items, fit, opts);
-        if (candidate.len <= char_budget or fit == 0) return candidate;
-        allocator.free(candidate);
-        fit -= 1;
-    }
+    // 3. The floor: bundled full + every remaining skill by name. Returned
+    //    whether or not it fits -- see `render`'s doc comment on why a name is
+    //    never the thing the budget sheds.
+    return renderPartitioned(allocator, skills, bundled.items, rest.items, .none, 0, opts);
 }
 
 /// Degradation mode for the non-bundled ("rest") entries.
@@ -169,26 +169,6 @@ fn renderPartitioned(
 
     try w.writeAll(header);
     try writeMerged(w, skills, bundled, rest, rest_mode, rest_desc_max, rest.len, opts);
-    try w.writeByte('\n');
-    return out.toOwnedSlice();
-}
-
-/// Like renderPartitioned but emits only the first `rest_count` rest names
-/// (bundled always full). Used by the final names-truncation fallback.
-fn renderPartitionedRestCount(
-    allocator: std.mem.Allocator,
-    skills: []const SkillSpec,
-    bundled: []const usize,
-    rest: []const usize,
-    rest_count: usize,
-    opts: Options,
-) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-    const w = out.writer();
-
-    try w.writeAll(header);
-    try writeMerged(w, skills, bundled, rest, .none, 0, rest_count, opts);
     try w.writeByte('\n');
     return out.toOwnedSlice();
 }
@@ -437,24 +417,52 @@ test "names-only fallback when budget too small for summaries" {
     try testing.expect(std.mem.indexOf(u8, r, "- alpha:") == null);
 }
 
-test "names-only truncated to as many entries as fit; header always present" {
-    // Use .user scope so these entries are degradable/droppable; bundled
-    // (.builtin) entries are never dropped (covered by skills-09 tests).
-    const a = testSpecScoped("alpha", "d", "", .user);
-    const b = testSpecScoped("bravo", "d", "", .user);
-    const c = testSpecScoped("charlie", "d", "", .user);
+test "bench-r20: every name survives a budget that fits only one of them" {
+    // "The listing always contains every skill name, but if you have many
+    // skills, Claude Code drops some descriptions to fit the listing's
+    // character budget" -- the budget sheds DESCRIPTIONS, never names. A name
+    // the model never sees is a skill it cannot invoke, so trimming the name
+    // list to fit would silently disable skills instead of de-emphasising
+    // them.
+    const a = testSpecScoped("alpha", "a description long enough to force degradation", "", .user);
+    const b = testSpecScoped("bravo", "a description long enough to force degradation", "", .user);
+    const c = testSpecScoped("charlie", "a description long enough to force degradation", "", .user);
     const in = [_]SkillSpec{ a, b, c };
 
     // Room for the header + exactly one name line ("\n- alpha" = 8 chars).
-    const budget = header.len + 8 + 1; // +1 trailing newline slack
+    const budget = header.len + 8 + 1;
     const r = try render(testing.allocator, &in, budget);
     defer testing.allocator.free(r);
 
-    try testing.expect(r.len <= budget);
     try testing.expect(std.mem.startsWith(u8, r, header));
     try testing.expect(std.mem.indexOf(u8, r, "- alpha") != null);
-    // bravo / charlie should not all fit.
-    try testing.expect(std.mem.indexOf(u8, r, "- charlie") == null);
+    try testing.expect(std.mem.indexOf(u8, r, "- bravo") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "- charlie") != null);
+    // Names only: no description survives such a budget.
+    try testing.expect(std.mem.indexOf(u8, r, "degradation") == null);
+}
+
+test "bench-r20: a bundled block alone over budget still keeps every other name" {
+    // The shape a very small `skillListingBudgetFraction` produces in a real
+    // session: the bundled skills alone already exceed the budget, so the
+    // per-rest description allowance is zero. Previously the rest names were
+    // then trimmed to "as many as fit" -- which, with nothing fitting, listed
+    // none of the user's own skills at all and left the model unable to
+    // invoke them.
+    const bundled = testSpecScoped("aaa-bundled", comptime_str.repeat("B", 200), "", .builtin);
+    const user_one = testSpecScoped("mmm-user1", "SENTINEL-ONE long enough to need a budget", "", .user);
+    const user_two = testSpecScoped("mmm-user2", "SENTINEL-TWO long enough to need a budget", "", .user);
+    const in = [_]SkillSpec{ bundled, user_one, user_two };
+
+    const r = try render(testing.allocator, &in, 80);
+    defer testing.allocator.free(r);
+
+    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user1") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user2") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "SENTINEL-ONE") == null);
+    try testing.expect(std.mem.indexOf(u8, r, "SENTINEL-TWO") == null);
+    // The bundled entry is still never truncated.
+    try testing.expect(std.mem.indexOf(u8, r, comptime_str.repeat("B", 200)) != null);
 }
 
 test "empty input returns empty owned string" {
@@ -501,10 +509,10 @@ test "skills-09 everything fits is unchanged full detailed listing" {
     try testing.expect(i_bundled < i_user);
 }
 
-test "skills-09 bundled entries never dropped even under names-only truncation" {
-    // Several user skills plus two bundled. Budget is so tight that not all
-    // user names fit, forcing names-only truncation of the rest -- but BOTH
-    // bundled skills must still appear at full description.
+test "skills-09 bundled entries keep full descriptions while every other name survives" {
+    // Several user skills plus two bundled, under a budget with no room for a
+    // single user description. The bundled block is never trimmed, and the
+    // user skills degrade to names -- all of them, in sort order.
     const b1 = testSpecScoped("aaa-bundled", "kept full one", "", .builtin);
     const b2 = testSpecScoped("zzz-bundled", "kept full two", "", .builtin);
     const us1 = testSpecScoped("mmm-user1", "u1 desc", "", .user);
@@ -518,12 +526,14 @@ test "skills-09 bundled entries never dropped even under names-only truncation" 
     const r = try render(testing.allocator, &in, budget);
     defer testing.allocator.free(r);
 
-    try testing.expect(r.len <= budget);
     // Both bundled skills present at full description.
     try testing.expect(std.mem.indexOf(u8, r, "- aaa-bundled: kept full one") != null);
     try testing.expect(std.mem.indexOf(u8, r, "- zzz-bundled: kept full two") != null);
-    // Not all user skills fit -- at least the last one is dropped.
-    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user3") == null);
+    // Every user skill is still listed by name, and none by description.
+    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user1") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user2") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "- mmm-user3") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "u3 desc") == null);
 }
 
 test "skills-09 all-bundled set is never degraded under tight budget" {

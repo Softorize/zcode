@@ -1248,6 +1248,22 @@ fn applySettingsJsonBridge(
             }
         }
 
+        // bench-r20: "skillListingBudgetFraction" (number) ->
+        // skill_listing_budget_fraction. The WHOLE-listing cap, as a share of
+        // the model's context window; see that field's doc comment.
+        //
+        // Documented type: "a fraction greater than `0` and at most `1`".
+        // Anything outside that range -- 0, negative, above 1, or a NaN the
+        // parser accepted -- keeps the documented 0.01 default instead: a 0
+        // would reserve no context for the listing at all, and a fraction
+        // above 1 would reserve more than the window, neither of which is a
+        // thing the key can express.
+        if (settings_sources.getFloat(parsed.value, "skillListingBudgetFraction")) |fraction| {
+            if (fraction > 0 and fraction <= 1) {
+                cfg.skill_listing_budget_fraction = fraction;
+            }
+        }
+
         // config-layout-17: "autoCompactWindow" -> auto_compact_window (a
         // token count). The reference accepts a raw/shorthand string
         // ("auto", "500k", "200000") or a bare number; both forms are
@@ -5362,6 +5378,55 @@ test "bench-r8: .claude/settings.json skillListingMaxDescChars bridges into Conf
         defer loaded.deinit(allocator);
 
         try testing.expectEqual(case.expect, loaded.config.skill_listing_max_desc_chars);
+    }
+}
+
+test "bench-r20: .claude/settings.json skillListingBudgetFraction bridges into Config" {
+    const allocator = testing.allocator;
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+
+    const cases = [_]struct { data: []const u8, expect: f64 }{
+        // The documented example: "skillListingBudgetFraction": 0.02 == 2%.
+        .{ .data = "{\"skillListingBudgetFraction\":0.02}", .expect = 0.02 },
+        // The documented default, stated explicitly.
+        .{ .data = "{\"skillListingBudgetFraction\":0.01}", .expect = 0.01 },
+        // A very small share is legitimate -- it is what drops every
+        // description while the names stay listed.
+        .{ .data = "{\"skillListingBudgetFraction\":0.0001}", .expect = 0.0001 },
+        // The upper boundary is "at most 1", and an integral 1 arrives from
+        // the JSON parser as `.integer`, not `.float`.
+        .{ .data = "{\"skillListingBudgetFraction\":1}", .expect = 1 },
+        // Outside the documented range ("greater than 0 and at most 1"), so
+        // the default stands: 0 would reserve no context for the listing and
+        // 1.5 more than the window exists.
+        .{ .data = "{\"skillListingBudgetFraction\":0}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":-0.2}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":1.5}", .expect = stock },
+        // A wrong-shaped value is skipped, not coerced.
+        .{ .data = "{\"skillListingBudgetFraction\":\"0.02\"}", .expect = stock },
+        // Absent.
+        .{ .data = "{}", .expect = stock },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.data });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.skill_listing_budget_fraction);
     }
 }
 
