@@ -545,6 +545,26 @@ pub const Config = struct {
     /// default. Default "auto".
     reasoning_effort: []u8,
 
+    /// PROVENANCE for the field above, not a config key: true once a
+    /// zcode-native layer -- any `config.toml` scope, the managed policy file,
+    /// or `/config set` -- has written `reasoning_effort` through
+    /// `config_parse.applyKeyValue`. False while the field holds only its
+    /// built-in default or a value the settings.json bridge put there.
+    ///
+    /// It exists because `config_parse.resolveModelSettings` runs at the very
+    /// end of `load()` (the per-model `modelSettings` map is keyed by model,
+    /// and the model is not settled until every layer has merged) and has to
+    /// know whether one of those later layers claimed this field. Asking the
+    /// VALUE cannot answer that, and the two ways it got the answer wrong were
+    /// both silent: a later layer writing the same canonical spelling the
+    /// bridge had already left looked like silence, and an explicit
+    /// `reasoning_effort = "auto"` is byte-identical to the untouched default.
+    /// So this is tracked at the one door those layers go through instead.
+    ///
+    /// Deliberately NOT set by the settings.json bridge: the bridge is the
+    /// layer the per-model map is allowed to beat.
+    reasoning_effort_native: bool,
+
     /// `maxEffortLevel`: "Cap the effort level a session can use, leaving
     /// lower levels available. Any higher level runs at the cap instead,
     /// including one from `/effort`, the `/model` picker, `--effort`,
@@ -898,6 +918,7 @@ pub const Config = struct {
             .spinner_tips_custom = try allocator.dupe(u8, ""),
             .spinner_tips_exclude_default = false,
             .reasoning_effort = try allocator.dupe(u8, default_reasoning_effort),
+            .reasoning_effort_native = false,
             .max_effort_level = try allocator.dupe(u8, ""),
             .permission_mode = try allocator.dupe(u8, ""),
             .allowed_tools = try allocator.dupe(u8, ""),

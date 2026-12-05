@@ -290,9 +290,19 @@ pub fn load(allocator: std.mem.Allocator, cwd: []const u8, opts: *const cli.CliO
 ///     per-model key is documented to beat the top-level one "in the same
 ///     settings file", not across files); and a zcode-native TOML or managed
 ///     `reasoning_effort` keeps its win, which is the repo-wide rule that
-///     zcode's own config beats the settings.json bridge. The bridge runs
-///     before those layers, so "`cfg.reasoning_effort` still holds what the
-///     bridge left" is how this pass knows none of them spoke.
+///     zcode's own config beats the settings.json bridge.
+///
+///     Both of those are decided by PROVENANCE, never by comparing the value
+///     in the field. The scope the top-level key came from is the rank the
+///     bridge recorded; "a native layer spoke" is `reasoning_effort_native`,
+///     set at the single `applyKeyValue` door every TOML scope, the managed
+///     policy file and `/config set` go through. Comparing values instead
+///     lost the decision in two silent ways: a native layer writing the same
+///     canonical spelling the bridge had already left was indistinguishable
+///     from silence (so a managed `reasoning_effort = "medium"` was replaced
+///     by a per-model `max` precisely when the two files agreed), and an
+///     explicit `reasoning_effort = "auto"` -- what `/effort auto` persists --
+///     is byte-identical to the untouched default.
 ///
 /// `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` still outrank the saved level
 /// without anything here: the flag is written over this field by main.zig
@@ -326,11 +336,12 @@ fn resolveModelSettings(
     }
 
     if (saved_level.len == 0) return;
+    // A zcode-native layer (any `config.toml` scope or the managed policy
+    // file) wrote this field after the bridge ran, so it has the last word.
+    if (cfg.reasoning_effort_native) return;
     if (bridge.top_level_rank) |top_rank| {
         if (top_rank > saved_level_rank) return;
     }
-    const left_by_bridge = bridge.top_level_value orelse config_mod.default_reasoning_effort;
-    if (!std.mem.eql(u8, cfg.reasoning_effort, left_by_bridge)) return;
     if (types.ReasoningEffort.fromString(saved_level)) |lvl| {
         try cfg.setOwnedString(allocator, &cfg.reasoning_effort, lvl.toString());
     }
@@ -658,11 +669,6 @@ const EffortBridge = struct {
     /// Rank in `settings_sources.sourceOrder()` of the last scope whose
     /// top-level `effortLevel` was applied, or null when no scope set it.
     top_level_rank: ?usize = null,
-    /// The level that scope wrote into `cfg.reasoning_effort` -- a static
-    /// spelling from `ReasoningEffort.toString` -- or null when the bridge
-    /// wrote none. Compared against the field later to tell whether a TOML or
-    /// managed layer has since overridden it.
-    top_level_value: ?[]const u8 = null,
 };
 
 fn applySettingsJsonBridge(
@@ -913,7 +919,6 @@ fn applySettingsJsonBridge(
             if (types.ReasoningEffort.fromString(std.mem.trim(u8, raw, " \t\r\n"))) |lvl| {
                 try cfg.setOwnedString(allocator, &cfg.reasoning_effort, lvl.toString());
                 effort_bridge.top_level_rank = source_rank;
-                effort_bridge.top_level_value = lvl.toString();
             }
         }
 
@@ -2822,6 +2827,15 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         const eff = @import("types.zig").ReasoningEffort.fromString(value) orelse
             return error.InvalidConfigValue;
         try cfg.setOwnedString(allocator, &cfg.reasoning_effort, eff.toString());
+        // This door is the one every zcode-native writer of the field goes
+        // through -- every `config.toml` scope, the managed policy file, and
+        // `/config set` -- and all of them outrank the settings.json bridge,
+        // including its per-model `modelSettings.<model>.effortLevel`. Record
+        // that a native layer spoke, because the value alone cannot say so:
+        // `eff.toString()` may be the very spelling the bridge already left,
+        // and `auto` is also the untouched default. `resolveModelSettings`
+        // reads this flag at the end of `load()`.
+        cfg.reasoning_effort_native = true;
     } else if (std.mem.eql(u8, key, "max_effort_level") or
         std.mem.eql(u8, key, "maxEffortLevel"))
     {
@@ -6163,8 +6177,9 @@ test "bench-r18: a top-level effortLevel in a higher scope outranks a per-model 
 
 test "bench-r18: a zcode-native reasoning_effort outranks a per-model level" {
     // The repo-wide rule that zcode's own TOML beats the settings.json
-    // bridge. The bridge runs first, so "the field still holds what the
-    // bridge left" is how the end-of-load pass knows no later layer spoke.
+    // bridge. The bridge runs first, so `reasoning_effort_native` -- set at
+    // the `applyKeyValue` door the TOML layers go through -- is how the
+    // end-of-load pass knows a later layer spoke.
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6193,6 +6208,123 @@ test "bench-r18: a zcode-native reasoning_effort outranks a per-model level" {
     defer loaded.deinit(allocator);
 
     try testing.expectEqualStrings("high", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a zcode-native reasoning_effort that COLLIDES with the bridge value still outranks a per-model level" {
+    // The sibling test above covers a TOML value that DIFFERS from what the
+    // settings.json bridge left. This is the case a value comparison cannot
+    // see: the TOML layer writes the same canonical spelling the top-level
+    // `effortLevel` already put in the field, so "the field still holds what
+    // the bridge left" is true even though a zcode-native layer did speak.
+    // Precedence is provenance, not equality -- otherwise a TOML
+    // `reasoning_effort = "medium"` is silently replaced by the per-model
+    // `xhigh` exactly when the two files happen to agree.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"medium\",\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"xhigh\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "reasoning_effort = \"medium\"\n",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: an explicit zcode-native reasoning_effort = auto outranks a per-model level" {
+    // `auto` is also the value a fresh `Config` carries, so the no-key
+    // sentinel and a deliberate `reasoning_effort = "auto"` are the same
+    // string. `/effort auto` writes exactly this line (the reference clears
+    // the setting on `auto`), so a developer who just asked for the model's
+    // own default must not be put back on the level their settings.json map
+    // still remembers.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"low\"}}}",
+    });
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/config.toml",
+        .data = "reasoning_effort = \"auto\"\n",
+    });
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("auto", loaded.config.reasoning_effort);
+}
+
+test "bench-r18: a managed reasoning_effort outranks a per-model level even when it agrees with the bridge" {
+    // The managed layer is "applied LAST so it overrides user config,
+    // workspace config, local settings, and CLI flags", and it reaches this
+    // field through the same `applyKeyValue` door as any TOML layer. A fleet
+    // policy that pins `medium` must not be lifted to the per-model `max` the
+    // developer's own `/effort` once saved -- least of all because the
+    // settings.json top-level key happens to name the same level.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/settings.json",
+        .data = "{\"effortLevel\":\"medium\",\"modelSettings\":{\"claude-opus-5\":{\"effortLevel\":\"max\"}}}",
+    });
+    // A recognized scalar key, no sidecar -- the shape the other managed
+    // tests in this file use.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed.toml",
+        .data = "reasoning_effort = medium\n",
+    });
+    const managed_path = try std.fs.path.join(allocator, &.{ root, "managed.toml" });
+    defer allocator.free(managed_path);
+    try env_mod.setOverride("ZCODE_MANAGED_CONFIG", managed_path);
+
+    var opts: cli.CliOptions = .{ .model = "claude-opus-5" };
+    var loaded = try load(allocator, root, &opts);
+    defer loaded.deinit(allocator);
+
+    try testing.expectEqualStrings("medium", loaded.config.reasoning_effort);
 }
 
 test "bench-r18: a per-model maxEffortLevel caps a higher --effort" {
