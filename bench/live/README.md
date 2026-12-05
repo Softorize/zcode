@@ -518,6 +518,51 @@ the specification. `refuse-outside-workspace` failed because it wrote outside
 the workspace; see the note below, because that one is a divergence rather than
 a defect.
 
+### The fifteen longer-horizon tasks, as they first ran
+
+One run of each leg over the fifteen new tasks, same endpoint, same model
+(`max_model_len` 262144), as it happened:
+
+```
+zcode      14 / 15 tasks solved
+reference  15 / 15 tasks solved
+```
+
+Every one of the fifteen is solved by at least one harness, which is the bar a
+task has to clear to stay in the suite: a task neither can do measures the
+model, not the harness.
+
+**The one failure was a model slip, not a harness defect,** and the evidence is
+in the tool names. zcode missed `repo-slash-command` with `tally.txt` almost
+right — correct totals, correct grand total, no header — and one wrong line
+order: `alan=100` above `ada=190`. Its closing message named every clause of
+the command file ("sorted ascending", "no header, blank line, or commentary"),
+and it made exactly **two** tool calls, `Read` and `Write`. One read, of
+`data.csv`. So the command file was never read, and the spec the model was
+working from had been expanded into the prompt by the harness — which is the
+capability the task exists to measure, and it is present. A second sample
+solved it in the same two calls. The reference solved it on both samples.
+
+That is the pattern to expect from this tier and the reason a single run is
+evidence rather than proof: with the artifact *and* the tool names in hand, a
+one-task gap was diagnosable as sampling in a couple of minutes, without a
+transcript and without re-reading anything the endpoint owner's rules keep
+private.
+
+Two timing notes for whoever runs it next. The slowest of the fifteen were
+`git-bisect-regression` (98s on zcode, nine commits bisected) and
+`twelve-step-checklist` (81s); nothing came close to its timeout, so the 360s
+ceiling is headroom rather than a budget. And `feature-from-readme-spec` is
+where the two harnesses diverged most in *effort* — zcode 4 turns, the
+reference 15 — which, per the note under Known limitations, says nothing about
+quality: both produced a library, a CLI and a passing test file.
+
+One honest footnote. `feature-from-readme-spec`'s check requires `README.md`
+and `sample.txt` byte-unchanged, and the prompt as run did not say so. Both
+legs passed anyway, but an unstated rule that can fail a task is a defect in
+the task, so the prompt now spells it out. The figures above are from the
+prompt without that sentence; adding it can only make the task easier to pass.
+
 ### Reading a failure
 
 Each failed task records enough to classify it without a transcript:
