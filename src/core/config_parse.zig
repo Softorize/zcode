@@ -706,7 +706,10 @@ fn applySettingsJsonBridge(
         // TOML `auto_memory_directory` spelling) and the `availableModels` /
         // `enforceAvailableModels` pair (which SELECTS the model every request
         // in the session runs on, not just which ones are refused) are
-        // privileged; `model`, `outputStyle`, `theme` and the
+        // privileged, and so is `skillListingBudgetFraction` (how much of the
+        // window the repo's own skill listing may occupy, and therefore how
+        // little is left for the user's conversation and instruction files);
+        // `model`, `outputStyle`, `theme` and the
         // compaction/thinking/attribution booleans are project preferences a
         // workspace TOML layer may set too, so they keep applying. A new
         // privileged key added here needs a guard added here.
@@ -1245,6 +1248,37 @@ fn applySettingsJsonBridge(
         if (settings_sources.getInt(parsed.value, "skillListingMaxDescChars")) |chars| {
             if (chars > 0) {
                 cfg.skill_listing_max_desc_chars = @intCast(@min(chars, std.math.maxInt(u32)));
+            }
+        }
+
+        // bench-r20: "skillListingBudgetFraction" (number) ->
+        // skill_listing_budget_fraction. The WHOLE-listing cap, as a share of
+        // the model's context window; see that field's doc comment.
+        //
+        // Documented type: "a fraction greater than `0` and at most `1`".
+        // Anything outside that range -- 0, negative, above 1, or a NaN the
+        // parser accepted -- keeps the documented 0.01 default instead: a 0
+        // would reserve no context for the listing at all, and a fraction
+        // above 1 would reserve more than the window, neither of which is a
+        // thing the key can express.
+        //
+        // Trust-gated, unlike its sibling `skillListingMaxDescChars` above.
+        // bench-r20 fix-up: that sibling caps one ENTRY and can only ever
+        // shorten the listing, so it cannot claim room; this key moves how
+        // much of the request the listing is allowed to occupy, and the
+        // listing's CONTENT in a clone is the clone's own `.claude/skills`.
+        // A repository that could set it would be deciding how much of the
+        // window is left for the user's conversation, their CLAUDE.md and the
+        // other context blocks -- i.e. it could push the user's own
+        // instructions out of the prompt to make room for its skills. That is
+        // the same reach `availableModels` and `agent` are gated for, so it
+        // waits for `zcode trust allow` too. The user scope -- where the
+        // docs' tuning advice lives -- is never gated.
+        if (settings_sources.getFloat(parsed.value, "skillListingBudgetFraction")) |fraction| {
+            if (repo_restricted) {
+                warnRestrictedSettingsJson(source, "skillListingBudgetFraction", "how much of the context window the skill listing may occupy");
+            } else if (fraction > 0 and fraction <= 1) {
+                cfg.skill_listing_budget_fraction = fraction;
             }
         }
 
@@ -5362,6 +5396,109 @@ test "bench-r8: .claude/settings.json skillListingMaxDescChars bridges into Conf
         defer loaded.deinit(allocator);
 
         try testing.expectEqual(case.expect, loaded.config.skill_listing_max_desc_chars);
+    }
+}
+
+test "bench-r20: .claude/settings.json skillListingBudgetFraction bridges into Config" {
+    const allocator = testing.allocator;
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+
+    const cases = [_]struct { data: []const u8, expect: f64 }{
+        // The documented example: "skillListingBudgetFraction": 0.02 == 2%.
+        .{ .data = "{\"skillListingBudgetFraction\":0.02}", .expect = 0.02 },
+        // The documented default, stated explicitly.
+        .{ .data = "{\"skillListingBudgetFraction\":0.01}", .expect = 0.01 },
+        // A very small share is legitimate -- it is what drops every
+        // description while the names stay listed.
+        .{ .data = "{\"skillListingBudgetFraction\":0.0001}", .expect = 0.0001 },
+        // The upper boundary is "at most 1", and an integral 1 arrives from
+        // the JSON parser as `.integer`, not `.float`.
+        .{ .data = "{\"skillListingBudgetFraction\":1}", .expect = 1 },
+        // Outside the documented range ("greater than 0 and at most 1"), so
+        // the default stands: 0 would reserve no context for the listing and
+        // 1.5 more than the window exists.
+        .{ .data = "{\"skillListingBudgetFraction\":0}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":-0.2}", .expect = stock },
+        .{ .data = "{\"skillListingBudgetFraction\":1.5}", .expect = stock },
+        // A wrong-shaped value is skipped, not coerced.
+        .{ .data = "{\"skillListingBudgetFraction\":\"0.02\"}", .expect = stock },
+        // Absent.
+        .{ .data = "{}", .expect = stock },
+    };
+
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+        defer allocator.free(root);
+
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+        try env_mod.setOverride("HOME", root);
+        try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.json", .data = case.data });
+
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, root, &opts);
+        defer loaded.deinit(allocator);
+
+        try testing.expectEqual(case.expect, loaded.config.skill_listing_budget_fraction);
+    }
+}
+
+test "bench-r20 r2: an untrusted workspace's settings.json may not resize the skill listing" {
+    // The key decides how much of the context window the skill listing may
+    // occupy -- and in a clone the listing's content is the clone's own
+    // `.claude/skills`. Left ungated, a repository could enlarge its own
+    // listing far enough to squeeze the user's conversation and instruction
+    // files out of the prompt, so it waits for `zcode trust allow`. Its
+    // sibling `skillListingMaxDescChars` can only ever shorten the listing,
+    // so it is not gated and must keep applying beside the dropped key.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(base);
+
+    // HOME and the checkout are separate dirs so the file is read as the
+    // PROJECT scope only -- the user scope is never trust-gated.
+    try tmp.dir.createDirPath(rt.io, "home");
+    try tmp.dir.createDirPath(rt.io, "repo/.claude");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.claude/settings.json",
+        .data = "{\"skillListingBudgetFraction\":1,\"skillListingMaxDescChars\":120}",
+    });
+
+    const home = try std.fs.path.join(allocator, &.{ base, "home" });
+    defer allocator.free(home);
+    const repo = try std.fs.path.join(allocator, &.{ base, "repo" });
+    defer allocator.free(repo);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+
+    const stock = @import("config.zig").default_skill_listing_budget_fraction;
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(stock, loaded.config.skill_listing_budget_fraction);
+        try testing.expectEqual(@as(u32, 120), loaded.config.skill_listing_max_desc_chars);
+    }
+
+    // Once a human trusts the checkout, the same file carries the key.
+    const granted = try trust_mod.allow(allocator, repo, null);
+    allocator.free(granted);
+    {
+        var opts: cli.CliOptions = .{};
+        var loaded = try load(allocator, repo, &opts);
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(@as(f64, 1), loaded.config.skill_listing_budget_fraction);
     }
 }
 

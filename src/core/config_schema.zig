@@ -297,6 +297,7 @@ pub const SettingsKeySpec = struct {
 const shape_string = [_]JsonShape{.string};
 const shape_boolean = [_]JsonShape{.boolean};
 const shape_integer = [_]JsonShape{.integer};
+const shape_number = [_]JsonShape{.number};
 const shape_object = [_]JsonShape{.object};
 const shape_array = [_]JsonShape{.array};
 /// `autoCompactWindow` is documented as "auto", a `<n>k` shorthand or a bare
@@ -361,6 +362,12 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "outputStyle", .shapes = &shape_string },
     .{ .name = "permissions", .shapes = &shape_object },
     .{ .name = "promptCacheTtl", .shapes = &shape_string },
+    // "a fraction greater than `0` and at most `1`" -- `.number`, because the
+    // documented values are fractional and the boundary `1` arrives as an
+    // integer. The RANGE is the bridge's own validation, like the per-model
+    // effort spellings above: a number outside it is a value error, not a
+    // shape error, and keeps the documented default.
+    .{ .name = "skillListingBudgetFraction", .shapes = &shape_number },
     .{ .name = "skillListingMaxDescChars", .shapes = &shape_integer },
     .{ .name = "skillOverrides", .shapes = &shape_object },
     .{ .name = "statusLine", .shapes = &shape_object },
@@ -687,6 +694,50 @@ test "settings.json value validation reports a wrong-typed block, not just a sca
     try testing.expect(std.mem.indexOf(u8, buf.items(), "hooks") != null);
 }
 
+test "bench-r20: skillListingBudgetFraction accepts a fraction and an integral 1, not a string" {
+    const allocator = testing.allocator;
+
+    // Every numeric spelling the documented range can be written in stays
+    // silent -- in particular a fractional one, which `.integer` alone would
+    // have called a type error.
+    for ([_][]const u8{
+        "{\"skillListingBudgetFraction\":0.02}",
+        "{\"skillListingBudgetFraction\":0.0001}",
+        "{\"skillListingBudgetFraction\":1}",
+        // Out of range, but numeric: the bridge keeps the default and the
+        // SHAPE report has nothing to say about it.
+        "{\"skillListingBudgetFraction\":1.5}",
+    }) |src| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, src, .{});
+        defer parsed.deinit();
+        var buf = std_io.StringBuilder.init(allocator);
+        defer buf.deinit();
+        try testing.expectEqual(
+            @as(usize, 0),
+            try reportInvalidSettingsValues(buf.writer(), "x", parsed.value),
+        );
+    }
+
+    // A quoted number is the fail-open this entry exists for: `getFloat`
+    // returns null for it exactly as for an absent key, so the listing would
+    // keep the stock 1% share with nothing naming the key.
+    var quoted = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "{\"skillListingBudgetFraction\":\"0.02\"}",
+        .{},
+    );
+    defer quoted.deinit();
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try testing.expectEqual(
+        @as(usize, 1),
+        try reportInvalidSettingsValues(buf.writer(), "/home/u/.claude/settings.json", quoted.value),
+    );
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "skillListingBudgetFraction") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "expected number") != null);
+}
+
 test "settings.json value validation reports a non-boolean autoMemoryEnabled" {
     // The fail-open this guards: `getBool` returns null for a wrong-typed
     // value exactly as it does for an absent key, so `auto_memory_enabled`
@@ -737,6 +788,7 @@ const bridge_accessors = [_]struct { call: []const u8, shape: JsonShape }{
     .{ .call = "settings_sources.getString(parsed.value, \"", .shape = .string },
     .{ .call = "settings_sources.getBool(parsed.value, \"", .shape = .boolean },
     .{ .call = "settings_sources.getInt(parsed.value, \"", .shape = .integer },
+    .{ .call = "settings_sources.getFloat(parsed.value, \"", .shape = .number },
     .{ .call = "settings_sources.getObject(parsed.value, \"", .shape = .object },
     .{ .call = "settings_sources.getArray(parsed.value, \"", .shape = .array },
 };

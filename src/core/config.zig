@@ -39,6 +39,14 @@ pub const resolveWorkingDirectory = config_parse.resolveWorkingDirectory;
 /// user instead of zcode's own execution/planning session-mode toggle.
 pub const default_approval_mode = "default";
 
+/// settings.json `skillListingBudgetFraction`'s documented default: "`0.01`,
+/// which reserves 1% of the context window". Named because three places need
+/// to agree on it -- the `Config` field's own default, the settings.json
+/// bridge's out-of-range fallback, and `prompt_engine.getCharBudget`, which
+/// must compute the stock budget for a `Config` that never went through the
+/// bridge at all.
+pub const default_skill_listing_budget_fraction: f64 = 0.01;
+
 /// The `reasoning_effort` a fresh `Config` carries: "auto" means "no persisted
 /// override", so the runtime falls through to the model's own default. Named
 /// because `config_parse.resolveModelSettings` has to recognise the untouched
@@ -303,9 +311,44 @@ pub const Config = struct {
     /// 0 means unset: `skill_listing.MAX_ENTRY_CHARS` applies. Honoured by
     /// `prompt_engine.build`, which hands it to
     /// `skills.renderModelListing`. Orthogonal to the whole-listing
-    /// character budget (`SLASH_COMMAND_TOOL_CHAR_BUDGET`), which still gets
-    /// the last word on how much of the capped listing fits.
+    /// character budget (`skill_listing_budget_fraction` below, or
+    /// `SLASH_COMMAND_TOOL_CHAR_BUDGET`), which still gets the last word on
+    /// how much of the capped listing fits.
     skill_listing_max_desc_chars: u32 = 0,
+    /// settings.json `skillListingBudgetFraction` -- "Reserve more or less
+    /// context for the skill listing". The per-turn awareness listing is
+    /// capped at this share of the model's context window; over the cap,
+    /// "Claude Code keeps every skill's name but drops the descriptions of
+    /// the least-used skills".
+    ///
+    /// Documented type: "a fraction greater than `0` and at most `1`";
+    /// documented default: "`0.01`, which reserves 1% of the context window",
+    /// which is the value carried here so an absent key and the key written
+    /// as its own default behave identically. A value outside that range
+    /// leaves this default in place rather than reserving zero (or more than
+    /// all) of the window; a value of the wrong JSON SHAPE is additionally
+    /// named on stderr by `config_schema.reportInvalidSettingsValues`, since
+    /// the lenient accessor cannot tell `"0.02"` from an absent key.
+    ///
+    /// Read by `prompt_engine.getCharBudget`. The
+    /// `SLASH_COMMAND_TOOL_CHAR_BUDGET` env variable still wins over it --
+    /// the docs offer both and a fixed character count is the more specific
+    /// instruction. Orthogonal to `skill_listing_max_desc_chars`, which caps
+    /// one ENTRY; this caps the whole listing.
+    ///
+    /// It is a CEILING on the listing, not a reserve taken off the request:
+    /// `prompt_engine.build` renders the listing before it sizes the history
+    /// window and charges the rendered length, and
+    /// `prompt_engine.listingCharBudget` clamps the ceiling to the room the
+    /// request actually has left. Raising the key therefore widens the
+    /// listing without evicting conversation turns or context blocks.
+    ///
+    /// Trust-gated in the settings bridge, unlike
+    /// `skill_listing_max_desc_chars`: it moves how much of the window the
+    /// listing may occupy, and in a clone the listing's content is the
+    /// clone's own `.claude/skills`. See the `repo_restricted` note in
+    /// `config_parse.applySettingsJsonBridge`.
+    skill_listing_budget_fraction: f64 = default_skill_listing_budget_fraction,
     /// settings.json `alwaysThinkingEnabled`: "Turn extended thinking off for
     /// every session by setting this to `false`. Thinking is on by default, so
     /// `true` changes nothing."
