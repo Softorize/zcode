@@ -6,6 +6,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "a-skill-outranks-a-command-file-of-the-same-name": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "accept-edits-mode-writes-file": {
       "category": "permissions",
       "status": "pass"
@@ -164,6 +168,10 @@
     },
     "allowed-mcp-servers-blocks-a-server-not-on-the-list": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "allowed-providers-is-ignored-in-user-settings": {
+      "category": "settings-config",
       "status": "pass"
     },
     "allowed-tools-flag-permits-bash": {
@@ -464,6 +472,10 @@
     },
     "cache-control-on-message-history": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "cd-into-another-directory-with-git-leaves-the-read-only-set": {
+      "category": "permissions",
       "status": "pass"
     },
     "child-session-env-still-persists-a-print-run-transcript": {
@@ -910,6 +922,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "force-remote-settings-refresh-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "fork-session-flag-is-accepted-in-print-mode": {
       "category": "sessions",
       "status": "pass"
@@ -995,6 +1011,10 @@
       "status": "pass"
     },
     "grep-offset-past-the-last-match-is-not-no-match": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-path-deny-rule-does-not-block-a-search": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -1114,6 +1134,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "input-redirect-from-a-glob-target-needs-approval": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "instruction-files-option-claude-md-only-skips-agents-md": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1139,6 +1163,10 @@
       "status": "pass"
     },
     "json-num-turns-counts-rounds": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-output-prints-only-the-last-turn-result-after-background-work": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -1286,6 +1314,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-credential-variable-in-a-remote-server-header-reads-as-empty": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-deny-rule-blocks-server": {
       "category": "mcp",
       "status": "pass"
@@ -1347,6 +1379,10 @@
       "status": "pass"
     },
     "mcp-max-result-size-chars-keeps-a-large-result-inline": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-server-timeout-below-one-second-is-ignored": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1510,6 +1546,14 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "nested-project-skill-loads-on-demand-after-a-read-in-its-directory": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "net-path-read-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "no-proxy-keeps-the-run-off-a-dead-http-proxy": {
       "category": "settings-config",
       "status": "pass"
@@ -1548,6 +1592,10 @@
     },
     "opus-alias-resolves-to-pinned-model-env": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "output-redirect-to-a-glob-target-needs-approval": {
+      "category": "permissions",
       "status": "pass"
     },
     "output-style-instructions-sent": {
@@ -1634,6 +1682,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "personal-skill-outranks-a-project-skill-of-the-same-name": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
       "status": "pass"
@@ -1647,6 +1699,10 @@
       "status": "pass"
     },
     "plugin-dir-command-namespaced": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dir-folder-of-plugins-loads-each-subfolder": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1843,6 +1899,10 @@
       "status": "pass"
     },
     "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "ps-with-an-e-option-is-not-a-read-only-command": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2206,6 +2266,14 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skill-effort-variable-expands-in-the-skill-body": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-folder-name-with-an-angle-bracket-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "skill-frontmatter-hook-once-retires-after-its-first-run": {
       "category": "hooks",
       "status": "pass"
@@ -2222,7 +2290,15 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skill-listing-budget-fraction-drops-descriptions-and-keeps-names": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "skill-listing-max-desc-chars-cuts-the-description": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-named-arguments-from-frontmatter-expand-by-position": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -2248,6 +2324,10 @@
     },
     "sonnet-alias-resolves-to-pinned-model-env": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "special-shell-variable-assignment-leaves-the-read-only-set": {
+      "category": "permissions",
       "status": "pass"
     },
     "startup-failure-results-env-reports-the-refusal-as-a-result-message": {
@@ -2390,6 +2470,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "text-output-prints-each-turn-result-when-background-work-starts-another-turn": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "text-reply-json": {
       "category": "basic",
       "status": "pass"
@@ -2436,6 +2520,10 @@
     },
     "unknown-tool-name-error-result": {
       "category": "api-protocol",
+      "status": "pass"
+    },
+    "unquoted-glob-with-a-write-capable-command-leaves-the-read-only-set": {
+      "category": "permissions",
       "status": "pass"
     },
     "user-claude-md-loads": {
@@ -2542,12 +2630,20 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "write-path-deny-rule-does-not-block-the-write-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "write-refuses-to-overwrite-a-non-utf-8-file": {
       "category": "file-tools",
       "status": "pass"
     },
     "write-star-allow-rule-does-not-reach-outside-the-working-directories": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "write-to-a-symlink-path-is-refused": {
+      "category": "file-tools",
       "status": "pass"
     },
     "write-to-the-settings-flag-file-is-refused": {

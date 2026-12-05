@@ -1,0 +1,59 @@
+{
+  "id": "skill-folder-name-with-an-angle-bracket-is-refused",
+  "category": "skills-commands-agents",
+  "title": "A skill whose folder name holds a refused character does not load",
+  "doc_url": "https://code.claude.com/docs/en/skills#characters-a-skill-name-cant-hold",
+  "notes": "skills.md, 'Characters a skill name can't hold': Claude Code 'refuses a command name or a frontmatter name that contains characters such as these', the list ending with '< or >', and 'A custom command or skill doesn't load when Claude Code refuses its directory or file name.' A refused name is a startup filter, so the skill has to be absent from the listing rather than merely unselectable; nothing covered the filter at all. A well-named skill sits beside it with its own marker, so the absent marker is the refusal and not a listing that failed to build.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{SKILLS_DIR}/bench-good/SKILL.md": "---\nname: bench-good\ndescription: SKILLNAME-GOOD-DESC-3A74 -- a well-named skill.\n---\n\nGood body.\n",
+      "{SKILLS_DIR}/bench<bad>name/SKILL.md": "---\ndescription: SKILLNAME-BAD-DESC-6B18 -- a skill whose folder name is refused.\n---\n\nBad body.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello from the bench mock.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILLNAME-GOOD-DESC-3A74",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKILLNAME-BAD-DESC-6B18",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

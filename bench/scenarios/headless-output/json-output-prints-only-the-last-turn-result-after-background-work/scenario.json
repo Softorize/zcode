@@ -1,0 +1,83 @@
+{
+  "id": "json-output-prints-only-the-last-turn-result-after-background-work",
+  "category": "headless-output",
+  "title": "With json output, only the result of the turn that finished background work started is printed",
+  "doc_url": "https://code.claude.com/docs/en/headless#background-tasks-at-exit",
+  "notes": "headless.md, 'Background tasks at exit': 'When background work starts another turn, the run prints each turn's result with the default text output and the last turn's result with json output.' This is the json half of the pair; a pipeline parses one object, so a second result object on stdout would break the parse and a first-turn result in the field would report the wrong answer. stdout_json is asserted alongside, which is what fails if a CLI prints two envelopes.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Start the background job, then reply."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgturnj_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'sleep 3; echo BENCH-BGTURN-DONE > {WORKDIR}/bg-done.txt'",
+              "description": "Start the background job",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-FIRSTTURN-JSON-5D21",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "fallback": {
+      "text": "BENCH-SECONDTURN-JSON-9F63",
+      "stop_reason": "end_turn"
+    }
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_contains",
+      "path": "bg-done.txt",
+      "value": "BENCH-BGTURN-DONE"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "BENCH-SECONDTURN-JSON-9F63"
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "BENCH-FIRSTTURN-JSON-5D21"
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 3,
+      "max_sec": 80
+    }
+  ]
+}

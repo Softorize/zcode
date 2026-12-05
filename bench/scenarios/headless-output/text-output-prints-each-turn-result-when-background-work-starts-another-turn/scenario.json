@@ -1,0 +1,79 @@
+{
+  "id": "text-output-prints-each-turn-result-when-background-work-starts-another-turn",
+  "category": "headless-output",
+  "title": "With text output, a turn started by finished background work prints its own result line too",
+  "doc_url": "https://code.claude.com/docs/en/headless#background-tasks-at-exit",
+  "notes": "headless.md, 'Background tasks at exit': 'When background work starts another turn, the run prints each turn's result with the default text output and the last turn's result with json output.' bash-background-does-not-block and print-bg-wait-ceiling-env-still-waits-for-a-running-background-command pin that the run waits; what it prints afterwards is a separate contract, and it is the one a shell script reading stdout depends on. The first turn's reply and the reply to the turn the finished command starts are two distinct strings this scenario planted in the mock script, so both have to be on stdout.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-text",
+    "prompt": "Start the background job, then reply."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bgturn_1",
+            "name": "Bash",
+            "input": {
+              "command": "sh -c 'sleep 3; echo BENCH-BGTURN-DONE > {WORKDIR}/bg-done.txt'",
+              "description": "Start the background job",
+              "run_in_background": true
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-FIRSTTURN-RESULT-3C90",
+        "stop_reason": "end_turn"
+      }
+    ],
+    "fallback": {
+      "text": "BENCH-SECONDTURN-RESULT-8A17",
+      "stop_reason": "end_turn"
+    }
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_contains",
+      "path": "bg-done.txt",
+      "value": "BENCH-BGTURN-DONE"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-FIRSTTURN-RESULT-3C90"
+    },
+    {
+      "type": "stdout_contains",
+      "value": "BENCH-SECONDTURN-RESULT-8A17"
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 3,
+      "max_sec": 80
+    }
+  ]
+}

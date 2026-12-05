@@ -1,0 +1,87 @@
+{
+  "id": "nested-project-skill-loads-on-demand-after-a-read-in-its-directory",
+  "category": "skills-commands-agents",
+  "title": "A skill under a subdirectory is absent at startup and listed after Claude reads a file there",
+  "doc_url": "https://code.claude.com/docs/en/skills#load-skills-in-monorepos-and-subdirectories",
+  "notes": "skills.md, 'Load skills in monorepos and subdirectories': 'Skills in a .claude/skills/ directory below where you started don't load at startup. They load the first time Claude reads or edits a file in that subdirectory and stay available for the rest of the session.' memory-instructions/nested-claude-md-on-demand pins the same lazy rule for CLAUDE.md; the skill-listing half had no scenario, and it is the difference between a monorepo's per-package skills being advertised every turn and never. The root skill's marker is present in both requests, so the absence in the first one is about where the nested skill lives.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/skills/bench-root/SKILL.md": "---\nname: bench-root\ndescription: NESTEDSKILL-ROOT-DESC-2D77 -- the root skill.\n---\n\nRoot body. Reply with one line.\n",
+      "{WORKDIR}/apps/web/.claude/skills/bench-web/SKILL.md": "---\nname: bench-web\ndescription: NESTEDSKILL-WEB-DESC-8F31 -- the nested web skill.\n---\n\nNested body. Reply with one line.\n",
+      "apps/web/app.ts": "export const bench = 1;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the web app file, then reply."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nestskill_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/apps/web/app.ts"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Read it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "NESTEDSKILL-ROOT-DESC-2D77",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "NESTEDSKILL-WEB-DESC-8F31",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_nestskill_1",
+      "is_error": false
+    },
+    {
+      "type": "request_marker",
+      "value": "NESTEDSKILL-WEB-DESC-8F31",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}
