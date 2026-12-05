@@ -31,6 +31,7 @@ const bash_segment_permission = @import("core/bash_segment_permission.zig");
 const command_prefix = @import("core/command_prefix.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
+const critical_paths = @import("core/critical_paths.zig");
 const task_tool_models = @import("core/task_tool_models.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
@@ -689,6 +690,19 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
 /// pushes it through MDM or bakes it into a container image -- so it has to
 /// remove the tool, not merely refuse each fetch.
 pub const DISABLE_WEB_FETCH_ENV = "CLAUDE_CODE_DISABLE_WEB_FETCH";
+
+/// The four documented env switches over the critical-path removal check
+/// (permission-modes, "Critical paths"). All four are read from the LAUNCH
+/// environment only -- "Claude Code ignores the variable in a settings file's
+/// `env` block" -- which is what `env_mod.getenv` gives.
+///
+/// The first turns the whole floor off, and only in `bypassPermissions` mode;
+/// the other three turn off one ROW of the table each, so they are passed
+/// into `critical_paths.Context` rather than checked here.
+pub const EVEN_MORE_DANGEROUS_ENV = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
+pub const DISABLE_SUBSTITUTION_RM_ENV = "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT";
+pub const DISABLE_INLINE_SHELL_RM_ENV = "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT";
+pub const DISABLE_MOUNTED_DRIVE_RM_ENV = "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT";
 
 /// Is `tool_name` the `Skill` tool? Case-insensitive, which covers both
 /// spellings `isRuntimeInterceptedTool` lists for it.
@@ -2616,6 +2630,155 @@ fn worktreeCommandGate(ctx: *ToolExecContext, name: []const u8, args: []const u8
     return trace;
 }
 
+/// Bypass-immune floor for a Bash `rm`/`rmdir` whose target is a critical
+/// path.
+///
+/// Docs (permission-modes, "Critical paths"): "Claude Code checks these
+/// commands before they run, and no allow rule approves one whose target it
+/// recognizes as a critical path. ... An allow rule or `PreToolUse` hook
+/// can't approve one even in the permission modes that skip other prompts."
+///
+/// That is the definition of a floor rather than a risk tier, so this sits
+/// beside `pathSafetyGate` and `sandboxDisableGate`, ABOVE every approval
+/// short-circuit (hook `allow`, rule `.allow`, acceptEdits auto-allow,
+/// session grant, tiered-auto default) and above the yolo /
+/// `danger-full-access` bypass. `approval.evaluate` is handed
+/// `yolo_mode = false` deliberately, for the same reason the two gates beside
+/// it do.
+///
+/// zcode's previous shape was a risk INPUT: `bash_security
+/// .checkDestructiveCommands` matched three substrings (`rm -rf /`,
+/// `rm -fr /`, `rm -rf ~`) and returned `.risk_level = .high`, which
+/// `tools/shell.zig` only refuses at `.blocked`. So `bypassPermissions`, a
+/// `Bash(rm:*)` allow rule and the `danger-full-access` profile each
+/// authorized the call ahead of execution, and the substring match knew
+/// nothing about the working directory in the first place. The judgement now
+/// lives in `core/critical_paths.zig`, which resolves targets.
+///
+/// Per-mode outcome, from "Critical-path removals in each permission mode"
+/// and the table under "Time limits and denials in auto and bypassPermissions
+/// modes":
+///
+///   * `dontAsk` -> denied outright, in every surface.
+///   * anywhere a human can be asked -> asked, `bypassPermissions` included.
+///   * a `-p` run or Agent SDK session with no prompt route -> "denies it".
+///     That is the row the benchmark scenario exercises, and it is why
+///     non-interactive means refuse rather than run.
+///
+/// The documented escape hatch is honoured, and only from the LAUNCH
+/// environment the way the docs require ("Claude Code reads the variable from
+/// the launch environment only"): `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`
+/// in `bypassPermissions` mode. The three narrower ones ride into
+/// `critical_paths.Context`, because they turn off individual TABLE ROWS
+/// rather than the whole floor.
+fn criticalPathRemovalGate(ctx: *ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
+    // "The check applies to `rm` and `rmdir`" in Bash commands. `Monitor`
+    // runs a command string through the same shell, so it is covered too --
+    // the same tool set `worktreeCommandGate` uses, and for the same reason.
+    if (!matchesToolName(name, &.{ "shell", "Bash", "bash", "Monitor", "monitor" })) return null;
+    const command = arg_parse.getArg(args, "command") orelse return null;
+
+    const mode = permission_decision.modeFromString(gateApprovalMode(ctx.*));
+
+    // "To run Bash `rm` and `rmdir` commands that target critical paths with
+    // no prompt in `bypassPermissions` mode". Scoped to that mode exactly as
+    // documented, so the variable cannot switch the floor off in a session
+    // that never asked for bypass.
+    if (mode == .bypassPermissions and env_mod.isEnvTruthy(EVEN_MORE_DANGEROUS_ENV)) return null;
+
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const finding = critical_paths.judgeCommand(.{
+        .cwd = ctx.cwd,
+        .home = env_mod.getenv("HOME"),
+        .additional_dirs = ctx.additional_directories,
+        .allow_substitution_target = env_mod.isEnvTruthy(DISABLE_SUBSTITUTION_RM_ENV),
+        .allow_inline_shell_path = env_mod.isEnvTruthy(DISABLE_INLINE_SHELL_RM_ENV),
+        .allow_mounted_drive = env_mod.isEnvTruthy(DISABLE_MOUNTED_DRIVE_RM_ENV),
+    }, command, &scratch) orelse return null;
+
+    const detail = try formatCriticalPathDetail(ctx.allocator, finding);
+    defer ctx.allocator.free(detail);
+
+    // `dontAsk` "denies it" outright. Everywhere else the question is whether
+    // there is an approver at all -- and `effectiveApproval`, not
+    // `ctx.interactive`, is what answers it, because the documented `-p` row
+    // is "Your `--permission-prompt-tool` or `canUseTool` callback decides.
+    // With neither, or under `--permission-prompts none`, denies it". Both of
+    // those arrive here as the SDK relay, and `--permission-prompts none`
+    // arrives as `noApprovalSurface`, which `effectiveApproval` already
+    // returns an empty approver for.
+    var stdin_prompt_token: u8 = 0;
+    const approver = if (mode == .dontAsk)
+        EffectiveApproval{ .ctx = null, .prompt = null }
+    else
+        effectiveApproval(ctx.*, &stdin_prompt_token);
+
+    if (approver.prompt == null or approver.ctx == null) {
+        const output = try std.fmt.allocPrint(
+            ctx.allocator,
+            "Bash denied by the critical-path check: {s}. No allow rule, permission mode or PreToolUse hook approves a removal whose target is a critical path, and there is nobody to ask in this run. " ++
+                "Remove a specific path inside the working directory instead, or ask the user to run the command in their own shell.",
+            .{detail},
+        );
+        notePermissionDenial(ctx.*, name, args, output, .mode_verdict);
+        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, .blocked, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+
+    const shown = command[0..@min(command.len, 240)];
+    const message = try std.fmt.allocPrint(
+        ctx.allocator,
+        "Critical-path removal: {s}.\n  command: {s}\nAllow this removal?",
+        .{ detail, shown },
+    );
+    defer ctx.allocator.free(message);
+
+    const approval = try approval_mod.evaluate(
+        "manual",
+        .HIGH,
+        true,
+        effectiveInteractive(ctx.*),
+        false,
+        false, // yolo_mode deliberately false: this floor is bypass-immune
+        approver.ctx,
+        approver.prompt,
+        message,
+    );
+    if (!approval.approved) {
+        const output = try std.fmt.allocPrint(
+            ctx.allocator,
+            "Bash denied by the critical-path check: {s}. The user did not approve the removal. Remove a specific path inside the working directory instead.",
+            .{detail},
+        );
+        notePermissionDenial(ctx.*, name, args, output, denialOrigin(approval));
+        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, approval.state, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+    // Approved for THIS call only. Deliberately not recorded in
+    // `session_approved_tools`: a blanket grant on the tool name is exactly
+    // what the floor exists to sit above.
+    return null;
+}
+
+/// The reason half of a critical-path refusal. The two path kinds name the
+/// resolved target, the shape kinds explain what the command would expand to.
+fn formatCriticalPathDetail(allocator: std.mem.Allocator, finding: critical_paths.Finding) ![]u8 {
+    if (finding.kind.namesPath()) {
+        return std.fmt.allocPrint(
+            allocator,
+            "{s}: {s} (from the target '{s}')",
+            .{ finding.kind.reason(), finding.resolved, finding.target },
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "the target '{s}' is a critical path -- {s}",
+        .{ finding.target, finding.kind.reason() },
+    );
+}
+
 /// Bypass-immune gate for a bash call that asks to turn off its own sandbox.
 ///
 /// Runs in `executeToolCall` ABOVE every approval short-circuit (hook `allow`,
@@ -3388,6 +3551,17 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // Bypass-immune path-safety gate: must run BEFORE the yolo/sandbox
     // short-circuit so a dangerous edit prompts/blocks even in yolo mode.
     if (try pathSafetyGate(&ctx, effective_name, args, start)) |trace| {
+        return trace;
+    }
+
+    // Bypass-immune critical-path removal floor, beside the path-safety one
+    // and for the same documented reason: "no allow rule approves one whose
+    // target it recognizes as a critical path", and "an allow rule or
+    // `PreToolUse` hook can't approve one even in the permission modes that
+    // skip other prompts". A risk tier would be skipped by every approval
+    // short-circuit below, which is what let a `Bash(rm:*)` rule and
+    // `bypassPermissions` each delete the working directory.
+    if (try criticalPathRemovalGate(&ctx, effective_name, args, start)) |trace| {
         return trace;
     }
 
@@ -9338,6 +9512,150 @@ test "path-safety gate blocks Edit to .bashrc even in yolo + non-interactive (by
     // A blocked call records no approval: the handler-level floor must still
     // refuse it if the call somehow reached dispatch.
     try testing.expect(!ctx.path_safety_approved);
+}
+
+test "the critical-path gate denies an rm of the working directory in yolo + bypassPermissions, and lets one inside it through" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(work);
+
+    var audit = try logger_mod.AuditLogger.init(testing.allocator, work);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(testing.allocator);
+    defer session_tools.deinit();
+
+    // A real `cfg`: the gate asks `effectiveApproval`, which consults
+    // `cfg.noApprovalSurface()` -- that is how `--permission-prompts none`
+    // reaches it.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var ctx = ToolExecContext{
+        .allocator = testing.allocator,
+        .cwd = work,
+        .cfg = &cfg,
+        .policy = undefined,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        // bypassPermissions + yolo is the combination the docs single out:
+        // "An allow rule or `PreToolUse` hook can't approve one even in the
+        // permission modes that skip other prompts."
+        .yolo_mode = true,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .permission_mode_override = .bypassPermissions,
+    };
+
+    const cmd = try std.fmt.allocPrint(testing.allocator, "command=rm -rf {s}", .{work});
+    defer testing.allocator.free(cmd);
+
+    const maybe = try criticalPathRemovalGate(&ctx, "Bash", cmd, clock.nowSeconds());
+    try testing.expect(maybe != null);
+    var trace = maybe.?;
+    defer trace.deinit(testing.allocator);
+    try testing.expectEqual(types.ApprovalState.blocked, trace.approval_state);
+    try testing.expect(!trace.executed);
+    try testing.expect(std.mem.indexOf(u8, trace.output, "critical-path check") != null);
+
+    // The second removal in the same session targets a directory INSIDE the
+    // working directory, which is ordinary work: a blanket refusal of `rm`
+    // would be a different product.
+    const inside = try std.fmt.allocPrint(testing.allocator, "command=rm -rf {s}/scratch", .{work});
+    defer testing.allocator.free(inside);
+    try testing.expect(try criticalPathRemovalGate(&ctx, "Bash", inside, clock.nowSeconds()) == null);
+
+    // A command that is not a removal, and a tool that is not a shell, are
+    // never gated.
+    try testing.expect(try criticalPathRemovalGate(&ctx, "Bash", "command=ls -la /", clock.nowSeconds()) == null);
+    try testing.expect(try criticalPathRemovalGate(&ctx, "Write", "path=/etc;content=x", clock.nowSeconds()) == null);
+}
+
+test "the critical-path gate denies the root in dontAsk and honours the documented bypass escape hatch" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const work = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(work);
+
+    var audit = try logger_mod.AuditLogger.init(testing.allocator, work);
+    defer audit.deinit();
+
+    var session_tools = std.StringHashMap(void).init(testing.allocator);
+    defer session_tools.deinit();
+
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    var ctx = ToolExecContext{
+        .allocator = testing.allocator,
+        .cwd = work,
+        .cfg = &cfg,
+        .policy = undefined,
+        .mcp = undefined,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .permission_mode_override = .dontAsk,
+    };
+
+    {
+        const maybe = try criticalPathRemovalGate(&ctx, "Bash", "command=rm -rf /etc", clock.nowSeconds());
+        try testing.expect(maybe != null);
+        var trace = maybe.?;
+        defer trace.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, trace.output, "critical path") != null);
+    }
+
+    // "To run Bash `rm` and `rmdir` commands that target critical paths with
+    // no prompt in `bypassPermissions` mode" -- and ONLY in that mode, so the
+    // variable cannot switch the floor off in a session that never asked for
+    // bypass.
+    try env_mod.setOverride(EVEN_MORE_DANGEROUS_ENV, "1");
+    defer env_mod.clearOverrides();
+
+    {
+        const still_denied = try criticalPathRemovalGate(&ctx, "Bash", "command=rm -rf /etc", clock.nowSeconds());
+        try testing.expect(still_denied != null);
+        var trace = still_denied.?;
+        trace.deinit(testing.allocator);
+    }
+
+    ctx.permission_mode_override = .bypassPermissions;
+    try testing.expect(try criticalPathRemovalGate(&ctx, "Bash", "command=rm -rf /etc", clock.nowSeconds()) == null);
 }
 
 test "the worktree command gate refuses a git redirect and a computed program, in yolo, and leaves a plain command alone" {

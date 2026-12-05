@@ -7,6 +7,7 @@ const clock = @import("../core/clock.zig");
 const builtin = @import("builtin");
 const sandbox_mod = @import("../core/sandbox.zig");
 const sandbox_settings = @import("../core/sandbox_settings.zig");
+const credential_sentinel = @import("../core/credential_sentinel.zig");
 const http_common = @import("../providers/common.zig");
 const hint_protocol = @import("../core/hint_protocol.zig");
 const tool_helpers = @import("helpers.zig");
@@ -1646,11 +1647,20 @@ fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
     // credential, and then the marker alone is the whole prefix -- no need to
     // read the environment.
     const scrub = subprocessEnvScrubEnabled();
-    const denied = sandbox_settings.current().denied_env_vars;
-    if (!scrub and denied.len == 0) return renderBackgroundEnvPrefix(allocator, &.{});
+    const policy = sandbox_settings.current();
+    if (!scrub and policy.denied_env_vars.len == 0 and policy.masked_env_vars.len == 0) {
+        return renderBackgroundEnvPrefix(allocator, &.{}, &.{});
+    }
 
     var names = std.array_list.Managed([]const u8).init(allocator);
     defer names.deinit();
+    // Masked names are SET, not unset, so they need their own list and their
+    // own sentinel strings -- which this function owns and frees.
+    var masked = std.array_list.Managed(MaskedAssignment).init(allocator);
+    defer {
+        for (masked.items) |m| allocator.free(m.sentinel);
+        masked.deinit();
+    }
 
     var parent = try env_mod.parentEnvMap(allocator);
     defer parent.deinit();
@@ -1662,8 +1672,27 @@ fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
         // a backgrounded command is still a command the operator said may not
         // see that variable, and this string is the ONLY way to reach a child
         // that takes no env map.
-        if (sandbox_settings.current().deniesEnvVar(key)) {
+        if (policy.deniesEnvVar(key)) {
             try names.append(key);
+            continue;
+        }
+        // A mask reaches this child the same way: as an `env` OPERAND that
+        // overwrites the inherited value with the sentinel. `env -u` would be
+        // the `deny` outcome, which is the wrong one -- the command is
+        // supposed to see a placeholder, not an unset variable.
+        if (policy.masksEnvVar(key)) {
+            // `env` parses an operand as `NAME=value` ITSELF, so a name that
+            // is not a plain shell word cannot be written as an assignment at
+            // all -- quoting it would make it an ordinary argument and leave
+            // the inherited credential in place. Such a name is unset
+            // instead: the `deny` outcome, which is the fail-closed one.
+            if (!envNameIsShellWord(key)) {
+                try names.append(key);
+                continue;
+            }
+            const sentinel = try credential_sentinel.forName(allocator, key);
+            errdefer allocator.free(sentinel);
+            try masked.append(.{ .name = key, .sentinel = sentinel });
             continue;
         }
         if (scrub and subprocessEnvScrubRemoves(key)) try names.append(key);
@@ -1674,13 +1703,25 @@ fn backgroundEnvPrefix(allocator: std.mem.Allocator) ![]u8 {
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lessThan);
+    std.mem.sort(MaskedAssignment, masked.items, {}, struct {
+        fn lessThan(_: void, a: MaskedAssignment, b: MaskedAssignment) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
 
-    return try renderBackgroundEnvPrefix(allocator, names.items);
+    return try renderBackgroundEnvPrefix(allocator, names.items, masked.items);
 }
+
+/// One `NAME=<sentinel>` operand of the background `env` prefix.
+const MaskedAssignment = struct { name: []const u8, sentinel: []const u8 };
 
 /// String half of `backgroundEnvPrefix`, split out so the rendering is
 /// testable without touching the process environment.
-fn renderBackgroundEnvPrefix(allocator: std.mem.Allocator, unset_names: []const []const u8) ![]u8 {
+fn renderBackgroundEnvPrefix(
+    allocator: std.mem.Allocator,
+    unset_names: []const []const u8,
+    masked: []const MaskedAssignment,
+) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     try buf.appendSlice("/usr/bin/env");
@@ -1698,6 +1739,21 @@ fn renderBackgroundEnvPrefix(allocator: std.mem.Allocator, unset_names: []const 
             defer allocator.free(quoted);
             try buf.appendSlice(quoted);
         }
+    }
+    // The masked assignments are operands, so they go after the `-u` flags,
+    // beside the marker. `backgroundEnvPrefix` has already diverted any name
+    // that is not a plain shell word into `unset_names`, because `env` parses
+    // an operand as `NAME=value` itself and a quoted name would not be an
+    // assignment at all; the assertion keeps a future caller from
+    // reintroducing that hole.
+    for (masked) |m| {
+        std.debug.assert(envNameIsShellWord(m.name));
+        try buf.appendSlice(" ");
+        try buf.appendSlice(m.name);
+        try buf.appendSlice("=");
+        const quoted = try tool_helpers.shellQuoteAlloc(allocator, m.sentinel);
+        defer allocator.free(quoted);
+        try buf.appendSlice(quoted);
     }
     // The marker goes after the `-u` flags, where `env` expects its operands.
     // Name and value are compile-time constants from `core/env.zig`, so there
@@ -2015,25 +2071,26 @@ fn buildDirectPlan(
     // on an otherwise-unconfined command breaks `git push`, proxies and every
     // activated toolchain while buying no isolation.
     if (subprocessEnvScrubEnabled()) plan.env_map = try buildScrubbedParentEnvMap(allocator);
-    // A `sandbox.credentials.envVars` deny applies here too. The documented
-    // sentence is about "sandboxed commands", and an excluded command is by
-    // definition not one -- but the entry names a credential the operator said
-    // a Bash child may not see, and reading that as "unless the command is the
-    // one you took out of the sandbox" would hand the credential to exactly
-    // the least confined command in the session.
-    try applyCredentialDeniesToPlan(allocator, &plan);
+    // A `sandbox.credentials.envVars` entry applies here too, in either mode.
+    // The documented sentence is about "sandboxed commands", and an excluded
+    // command is by definition not one -- but the entry names a credential
+    // the operator said a Bash child may not see, and reading that as "unless
+    // the command is the one you took out of the sandbox" would hand the
+    // credential to exactly the least confined command in the session.
+    try applyCredentialPolicyToPlan(allocator, &plan);
     try applySessionEnvToPlan(allocator, &plan, child_env);
     return plan;
 }
 
-/// Remove the denied credential names from a plan that may not have an env map
+/// Apply the credential env policy to a plan that may not have an env map
 /// yet. Builds one from the parent environment when it has to, because an
-/// absent map means "inherit everything", which is the one shape a deny
-/// cannot be expressed in.
-fn applyCredentialDeniesToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan) !void {
-    if (sandbox_settings.current().denied_env_vars.len == 0) return;
+/// absent map means "inherit everything", which is the one shape neither a
+/// deny nor a mask can be expressed in.
+fn applyCredentialPolicyToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan) !void {
+    const policy = sandbox_settings.current();
+    if (policy.denied_env_vars.len == 0 and policy.masked_env_vars.len == 0) return;
     if (plan.env_map == null) plan.env_map = try env_mod.parentEnvMap(allocator);
-    removeDeniedCredentialEnvVars(&plan.env_map.?);
+    applyCredentialEnvPolicy(&plan.env_map.?);
 }
 
 fn buildMacosSeatbeltPlan(
@@ -2911,7 +2968,7 @@ fn buildSandboxedEnvMap(
     errdefer env_map.deinit();
 
     // (4) the operator's own deny list, under either posture.
-    removeDeniedCredentialEnvVars(&env_map);
+    applyCredentialEnvPolicy(&env_map);
 
     const dir = temp_dir orelse return env_map;
 
@@ -3120,16 +3177,54 @@ fn sandboxEnvIsAllowlisted(sandbox_profile: []const u8) bool {
         std.mem.eql(u8, sandbox_profile, "no-network");
 }
 
-/// Remove every name `sandbox.credentials.envVars` withholds.
+/// Apply `sandbox.credentials.envVars` to a child environment: unset every
+/// DENIED name, and replace every MASKED name's value with this session's
+/// sentinel.
 ///
-/// "With `\"mode\": \"deny\"`, Claude Code removes the variable from the
-/// environment of sandboxed commands." Applied last, after both scrubs, so a
-/// name the operator listed is gone whatever else decided about it.
-fn removeDeniedCredentialEnvVars(env_map: *std.process.Environ.Map) void {
+/// Applied last, after both scrubs, so a name the operator listed is handled
+/// whatever else decided about it.
+///
+/// The two modes are deliberately different outcomes, not one outcome with
+/// two spellings. "For entries with `\"mode\": \"deny\"` ... environment
+/// variables are unset before each sandboxed command runs", so a denied name
+/// is simply gone. A masked one is "a per-session placeholder called the
+/// sentinel": set, but not to the credential. Collapsing `mask` into `deny`
+/// -- which this did until bench-r19 -- made `printf '%s' "$TOKEN"` print an
+/// empty string for both, so an operator could not tell a credential that was
+/// withheld from one that was masked, and a tool that checks whether its
+/// token is configured at all took the wrong branch.
+///
+/// A name the parent environment does not carry is NOT invented here: there
+/// is no credential to mask, and putting a sentinel in its place would tell
+/// the command a variable is configured when the operator never set one.
+///
+/// That also settles the conflict with the scrubs ABOVE this step. When the
+/// named-credential floor, the allowlist posture of `read-only`/`no-network`,
+/// or `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` has already removed a name the
+/// policy masks, the variable is gone by the time this runs and stays gone:
+/// restrictive wins, the same way `deny` wins over `mask` for one name. A
+/// `mask` entry is a request to WEAKEN what the child sees relative to
+/// nothing, so it must not re-introduce a name a stronger control took out.
+///
+/// Allocation note: `Environ.Map.put` copies the value, so the sentinel is
+/// freed immediately. A failure to build one is not swallowed -- it unsets
+/// the variable instead, which is the fail-closed direction (the `deny`
+/// outcome, never the real value).
+fn applyCredentialEnvPolicy(env_map: *std.process.Environ.Map) void {
     const policy = sandbox_settings.current();
-    if (policy.denied_env_vars.len == 0) return;
     for (policy.denied_env_vars) |name| {
         _ = env_map.swapRemove(name);
+    }
+    for (policy.masked_env_vars) |name| {
+        if (env_map.get(name) == null) continue;
+        const sentinel = credential_sentinel.forName(env_map.allocator, name) catch {
+            _ = env_map.swapRemove(name);
+            continue;
+        };
+        defer env_map.allocator.free(sentinel);
+        env_map.put(name, sentinel) catch {
+            _ = env_map.swapRemove(name);
+        };
     }
 }
 
@@ -5548,6 +5643,126 @@ test "the sandboxed child inherits an operator variable the deny list does not n
     }
 }
 
+test "a masked credential reaches the sandboxed child as the sentinel, not as nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // sandboxing, "Mask environment variables": "The command and anything it
+    // logs never hold the real credential". The distinction from `deny` is
+    // the whole feature -- a denied variable arrives UNSET, a masked one
+    // arrives set to "a per-session placeholder called the sentinel" -- and
+    // folding `mask` into `deny` made the two indistinguishable to the
+    // command, to its logs and to the operator reading them.
+    _ = setenv("ZBENCH_MASKED_TOKEN", "real-8d30", 1);
+    defer _ = unsetenv("ZBENCH_MASKED_TOKEN");
+    _ = setenv("ZBENCH_KEPT_TOKEN", "kept-1c77", 1);
+    defer _ = unsetenv("ZBENCH_KEPT_TOKEN");
+    _ = setenv("ZBENCH_DENIED_TOKEN", "denied-5c19", 1);
+    defer _ = unsetenv("ZBENCH_DENIED_TOKEN");
+
+    credential_sentinel.installSuffixForTesting("beef");
+    defer credential_sentinel.resetForTesting();
+
+    const masked = [_][]const u8{"ZBENCH_MASKED_TOKEN"};
+    const denied = [_][]const u8{"ZBENCH_DENIED_TOKEN"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .masked_env_vars = &masked,
+        .denied_env_vars = &denied,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, false);
+    defer env_map.deinit();
+
+    const seen = env_map.get("ZBENCH_MASKED_TOKEN").?;
+    try testing.expect(credential_sentinel.isSentinel(seen));
+    try testing.expect(std.mem.indexOf(u8, seen, "real-8d30") == null);
+    try testing.expect(seen.len > 0);
+    // The deny beside it still unsets, and an unlisted variable is untouched.
+    try testing.expect(env_map.get("ZBENCH_DENIED_TOKEN") == null);
+    try testing.expectEqualStrings("kept-1c77", env_map.get("ZBENCH_KEPT_TOKEN").?);
+}
+
+test "a deny beats a mask for the same variable" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // "When the same variable is listed with `deny` in any scope, `deny`
+    // takes precedence." `sandbox_settings.load` is what enforces that, by
+    // filtering the mask list; this pins the shell layer's half -- given a
+    // policy that (wrongly) carried both, the variable must still be unset
+    // rather than set to the sentinel.
+    _ = setenv("ZBENCH_BOTH_TOKEN", "real-7a41", 1);
+    defer _ = unsetenv("ZBENCH_BOTH_TOKEN");
+
+    const both = [_][]const u8{"ZBENCH_BOTH_TOKEN"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .masked_env_vars = &both,
+        .denied_env_vars = &both,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, false);
+    defer env_map.deinit();
+    try testing.expect(env_map.get("ZBENCH_BOTH_TOKEN") == null);
+}
+
+test "a mask does not re-introduce a name a stronger control removed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // The hardened profiles get the allowlist and "no credential at all". A
+    // `mask` entry asks for a WEAKER outcome than that, so it must not put
+    // the name back -- restrictive wins, the same way `deny` beats `mask`.
+    _ = setenv("ZBENCH_HARDENED_MASKED", "real-3b07", 1);
+    defer _ = unsetenv("ZBENCH_HARDENED_MASKED");
+
+    credential_sentinel.installSuffixForTesting("1234");
+    defer credential_sentinel.resetForTesting();
+
+    const masked = [_][]const u8{"ZBENCH_HARDENED_MASKED"};
+    sandbox_settings.installForTesting(.{ .enabled = true, .masked_env_vars = &masked });
+    defer sandbox_settings.resetForTesting();
+
+    var env_map = try buildSandboxedEnvMap(testing.allocator, null, false, true);
+    defer env_map.deinit();
+    try testing.expect(env_map.get("ZBENCH_HARDENED_MASKED") == null);
+    try testing.expect(env_map.get("PATH") != null);
+}
+
+test "a masked credential reaches the unsandboxed plan an exclusion selected" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    _ = setenv("ZBENCH_EXCLUDED_MASKED", "real-1d96", 1);
+    defer _ = unsetenv("ZBENCH_EXCLUDED_MASKED");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    credential_sentinel.installSuffixForTesting("f00d");
+    defer credential_sentinel.resetForTesting();
+
+    const masked = [_][]const u8{"ZBENCH_EXCLUDED_MASKED"};
+    const excluded = [_][]const u8{"true"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .masked_env_vars = &masked,
+        .excluded_commands = &excluded,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    var plan = try buildExecutionPlan(testing.allocator, cwd, "true", "workspace-write", null, .{}, .foreground_stopped);
+    defer plan.deinit(testing.allocator);
+    try testing.expect(plan.excluded_from_sandbox);
+    // An absent map means "inherit everything", which is the one shape a mask
+    // cannot be expressed in, so the plan has to grow one.
+    try testing.expect(plan.env_map != null);
+    const seen = plan.env_map.?.get("ZBENCH_EXCLUDED_MASKED").?;
+    try testing.expect(credential_sentinel.isSentinel(seen));
+    try testing.expect(std.mem.indexOf(u8, seen, "real-1d96") == null);
+}
+
 test "the named credential floor withholds third-party credentials by default" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     // The invariant the parent-env change must not cost: a Bash command the
@@ -6450,7 +6665,7 @@ test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB scrubs an unsandboxed command too" {
 }
 
 test "renderBackgroundEnvPrefix names each variable once, quoted, with an absolute env" {
-    const prefix = try renderBackgroundEnvPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" });
+    const prefix = try renderBackgroundEnvPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" }, &.{});
     defer testing.allocator.free(prefix);
     // Absolute path so a PATH entry cannot decide what `env` means, the marker
     // as the last operand before the command, and a trailing space so the argv
@@ -6461,19 +6676,44 @@ test "renderBackgroundEnvPrefix names each variable once, quoted, with an absolu
     // `CLAUDECODE=1 ` assignment: the caller composes this after a command
     // name, where shell assignment syntax is not parsed and the first word is
     // simply exec'd.
-    const no_unsets = try renderBackgroundEnvPrefix(testing.allocator, &.{});
+    const no_unsets = try renderBackgroundEnvPrefix(testing.allocator, &.{}, &.{});
     defer testing.allocator.free(no_unsets);
     try testing.expectEqualStrings("/usr/bin/env CLAUDECODE=1 ", no_unsets);
 
     // A plain name stays bare so the line is readable, but the parent
     // environment is not ours to trust: a name with shell metacharacters must
     // not become shell syntax.
-    const nasty = try renderBackgroundEnvPrefix(testing.allocator, &.{"A'; rm -rf /; '"});
+    const nasty = try renderBackgroundEnvPrefix(testing.allocator, &.{"A'; rm -rf /; '"}, &.{});
     defer testing.allocator.free(nasty);
     // Unquoted, the name would appear verbatim and its `;` would end the
     // `env` command; quoted, the literal never survives as typed.
     try testing.expect(std.mem.indexOf(u8, nasty, "A'; rm") == null);
     try testing.expect(std.mem.startsWith(u8, nasty, "/usr/bin/env -u '"));
+}
+
+test "renderBackgroundEnvPrefix sets a masked name instead of unsetting it" {
+    credential_sentinel.installSuffixForTesting("cafe");
+    defer credential_sentinel.resetForTesting();
+
+    const sentinel = try credential_sentinel.forName(testing.allocator, "NPM_TOKEN");
+    defer testing.allocator.free(sentinel);
+
+    const prefix = try renderBackgroundEnvPrefix(
+        testing.allocator,
+        &.{"ANTHROPIC_API_KEY"},
+        &.{.{ .name = "NPM_TOKEN", .sentinel = sentinel }},
+    );
+    defer testing.allocator.free(prefix);
+
+    // A deny is `-u`; a mask is an assignment operand. The difference is the
+    // whole point: `-u NPM_TOKEN` would hand the command an UNSET variable,
+    // which is the `deny` outcome.
+    try testing.expect(std.mem.indexOf(u8, prefix, "-u ANTHROPIC_API_KEY") != null);
+    try testing.expect(std.mem.indexOf(u8, prefix, "-u NPM_TOKEN") == null);
+    try testing.expect(std.mem.indexOf(u8, prefix, "NPM_TOKEN=") != null);
+    try testing.expect(std.mem.indexOf(u8, prefix, sentinel) != null);
+    // The marker still ends the operand list.
+    try testing.expect(std.mem.endsWith(u8, prefix, "CLAUDECODE=1 "));
 }
 
 test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB reaches a backgrounded Bash command" {

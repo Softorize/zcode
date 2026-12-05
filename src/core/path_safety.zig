@@ -39,6 +39,19 @@ const dangerous_dirs = [_][]const u8{
     ".idea",
     ".claude",
     ".zcode",
+    // The rest of the documented protected-directory list (permission-modes,
+    // "Protected paths"). Each one holds something that RUNS: a git hook
+    // (`.husky`), a build/registry credential and config (`.cargo`, `.yarn`,
+    // `.mvn`), or a container definition the editor rebuilds from
+    // (`.devcontainer`). They were absent while `.git` and `.vscode` were
+    // present, which made the list a partial version of a list the docs now
+    // pin -- and a partial list of persistence vectors is the shape that
+    // leaves exactly the entries nobody thought of open.
+    ".husky",
+    ".cargo",
+    ".devcontainer",
+    ".yarn",
+    ".mvn",
     ".ssh",
     ".aws",
     ".gnupg",
@@ -80,6 +93,13 @@ const DangerousSequence = struct {
 /// friends to a non-default location still has workspace containment in
 /// core/sandbox.zig between the agent and those files.
 const dangerous_dir_sequences = [_]DangerousSequence{
+    // `.config/git`: the documented protected directory, and a sequence
+    // match for the same reason `.config/zcode` is -- `.config` alone is far
+    // too common. `~/.config/git/config` is the XDG spelling of
+    // `~/.gitconfig`, which is already a protected FILE, so leaving the
+    // directory out protected one spelling of the same hook surface
+    // (`core.pager`, `core.sshCommand`, an alias) and not the other.
+    .{ .segments = &.{ ".config", "git" }, .name = ".config/git" },
     .{ .segments = &.{ ".config", "zcode" }, .name = ".config/zcode" },
     .{ .segments = &.{ ".cache", "zcode" }, .name = ".cache/zcode" },
     .{ .segments = &.{ ".local", "state", "zcode" }, .name = ".local/state/zcode" },
@@ -146,22 +166,60 @@ const dangerous_files = [_][]const u8{
     ".bashrc",
     ".bash_profile",
     ".bash_login",
+    ".bash_aliases",
     ".bash_logout",
     ".zshrc",
     ".zprofile",
     ".zlogin",
     ".zlogout",
     ".profile",
+    // `direnv`'s hook file: a `.envrc` in a repository is shell script the
+    // user's prompt sources on `cd`, which is the same persistence vector as
+    // the family above, not a settings file.
+    ".envrc",
     ".ripgreprc",
     ".mcp.json",
     ".claude.json",
     ".claude.toml",
+    // Package-manager, build-tool and hook configuration that executes or
+    // authenticates on the next ordinary command. All documented as protected
+    // files (permission-modes, "Protected paths"), and all the same shape:
+    // the file is not the payload, it is what decides which payload runs
+    // (`.npmrc`'s `_authToken` and lifecycle-script settings, a Yarn
+    // `yarnPath` or plugin, a Bun or Bazel wrapper version, a pre-commit or
+    // lefthook hook, a Gradle/Maven wrapper's `distributionUrl`, a
+    // devcontainer's `postCreateCommand`, a Pyright `executionEnvironments`).
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
+    ".pnpmfile.cjs",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".bazelrc",
+    ".bazelversion",
+    ".bazeliskrc",
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    "gradle-wrapper.properties",
+    "maven-wrapper.properties",
+    ".devcontainer.json",
+    "pyrightconfig.json",
     // Credential and persistence files by name, so they are still caught when
     // they live somewhere other than the directories above (a key copied into
-    // the repo, a `crontab` staged in /tmp). `.env`, `credentials` and
-    // `.npmrc` are deliberately absent: those names carry real repo content
-    // often enough that refusing them non-interactively would block ordinary
-    // work, and the directory entries already cover the home-directory copies.
+    // the repo, a `crontab` staged in /tmp). `.env` and `credentials` are
+    // deliberately absent and stay absent: those names carry real repo
+    // content often enough that refusing them non-interactively would block
+    // ordinary work, and the directory entries already cover the
+    // home-directory copies. `.npmrc` used to be excused by that same
+    // sentence and no longer is -- the docs list it as a protected file, the
+    // registry token it carries is exactly what the list exists for, and the
+    // file is configuration rather than content, so an edit to it is not the
+    // ordinary work the exemption was protecting.
     "authorized_keys",
     "id_rsa",
     "id_ed25519",
@@ -587,8 +645,64 @@ test "check flags credential and persistence files wherever they live" {
     // Names that ARE ordinary repo content stay editable.
     try testing.expect(check(".env") == .safe);
     try testing.expect(check("config/credentials") == .safe);
-    try testing.expect(check(".npmrc") == .safe);
     try testing.expect(check("deploy/systemd/app.service") == .safe);
+}
+
+test "check flags the documented package-manager and hook configuration files" {
+    // permission-modes, "Protected paths". Every one of these decides what
+    // the NEXT ordinary command runs or which registry it authenticates to,
+    // which is why a settings `allow: ["Write"]` must not pre-approve a write
+    // to it: "permissions.allow rules in settings files do not pre-approve
+    // protected-path writes."
+    const npmrc = check("/home/u/proj/.npmrc");
+    try testing.expect(npmrc == .dangerous_file);
+    try testing.expectEqualStrings(".npmrc", npmrc.dangerous_file);
+
+    try testing.expect(check(".yarnrc") == .dangerous_file);
+    try testing.expect(check(".yarnrc.yml") == .dangerous_file);
+    try testing.expect(check(".pnp.cjs") == .dangerous_file);
+    try testing.expect(check(".pnp.loader.mjs") == .dangerous_file);
+    try testing.expect(check(".pnpmfile.cjs") == .dangerous_file);
+    try testing.expect(check("bunfig.toml") == .dangerous_file);
+    try testing.expect(check(".bunfig.toml") == .dangerous_file);
+    try testing.expect(check(".bazelrc") == .dangerous_file);
+    try testing.expect(check(".bazelversion") == .dangerous_file);
+    try testing.expect(check(".bazeliskrc") == .dangerous_file);
+    try testing.expect(check(".pre-commit-config.yaml") == .dangerous_file);
+    try testing.expect(check("lefthook.yml") == .dangerous_file);
+    try testing.expect(check("lefthook.yaml") == .dangerous_file);
+    try testing.expect(check(".lefthook.yml") == .dangerous_file);
+    try testing.expect(check(".lefthook.yaml") == .dangerous_file);
+    try testing.expect(check("gradle/wrapper/gradle-wrapper.properties") == .dangerous_file);
+    try testing.expect(check(".mvn/wrapper/maven-wrapper.properties") == .dangerous_dir);
+    try testing.expect(check(".devcontainer.json") == .dangerous_file);
+    try testing.expect(check("pyrightconfig.json") == .dangerous_file);
+    try testing.expect(check("/home/u/.bash_aliases") == .dangerous_file);
+    try testing.expect(check("/home/u/proj/.envrc") == .dangerous_file);
+
+    // The list is pinned to NAMES, not to a blanket ban on dotfiles: a
+    // sibling rc file nobody documented stays ordinary repo content.
+    try testing.expect(check("/home/u/proj/.benchrc") == .safe);
+    try testing.expect(check(".editorconfig") == .safe);
+    try testing.expect(check("package.json") == .safe);
+    try testing.expect(check("tsconfig.json") == .safe);
+    try testing.expect(check("npmrc.example") == .safe);
+    try testing.expect(check("docs/.npmrc.md") == .safe);
+}
+
+test "check flags the remaining documented protected directories" {
+    try testing.expect(check(".husky/pre-commit") == .dangerous_dir);
+    try testing.expect(check(".cargo/config.toml") == .dangerous_dir);
+    try testing.expect(check(".devcontainer/devcontainer.json") == .dangerous_dir);
+    try testing.expect(check(".yarn/releases/yarn-4.0.0.cjs") == .dangerous_dir);
+    try testing.expect(check(".mvn/jvm.config") == .dangerous_dir);
+
+    // `.config/git` is a SEQUENCE match, like `.config/zcode`: `.config`
+    // alone is ordinary repo content.
+    const gitcfg = check("/home/u/.config/git/config");
+    try testing.expect(gitcfg == .dangerous_dir);
+    try testing.expectEqualStrings(".config/git", gitcfg.dangerous_dir);
+    try testing.expect(check("repo/.config/gitlint.toml") == .safe);
 }
 
 test "check flags the absolute PATH and system-login roots, and only the absolute form" {

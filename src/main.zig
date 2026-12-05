@@ -192,6 +192,7 @@ comptime {
     _ = @import("core/shadow_detection.zig");
     _ = @import("core/denial_tracking.zig");
     _ = @import("core/path_safety.zig");
+    _ = @import("core/critical_paths.zig");
     _ = @import("core/path_utils.zig");
     _ = @import("core/hook_event.zig");
     _ = @import("core/mini_regex.zig");
@@ -212,6 +213,7 @@ comptime {
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/sandbox_settings.zig");
+    _ = @import("core/credential_sentinel.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
     _ = @import("core/mcp_name.zig");
@@ -1412,6 +1414,14 @@ pub fn main(init: std.process.Init) !void {
     // Same pattern for the credential-helper TTL cache: it holds the last
     // credential the helper minted for the life of the process.
     defer @import("core/credential_helper.zig").deinitGlobals();
+    // Same pattern for the sandbox settings family: `install` keeps the
+    // parsed policy's arena for the life of the process because `current()`
+    // hands out slices borrowed from it, so it can only be released here,
+    // after every consumer is done. This is the leak that showed up as the
+    // one `error SafeAllocator: leaked` line in the parity benchmark, on the
+    // `sandbox.credentials` scenarios -- the arena allocates only when the
+    // family actually has entries.
+    defer @import("core/sandbox_settings.zig").deinitGlobals();
     const allocator = init.gpa;
 
     // Convert init.minimal.args.vector ([*:0]const u8 sentinel ptrs)
