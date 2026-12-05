@@ -685,6 +685,16 @@ pub fn maybeCompact(
     // `pinned_facts` is the short, capped, "always active" channel built from
     // the user's own emphasis, which `promoteToMemory` writes through to
     // persistent memory.
+    //
+    // `open_tasks` is emptied here for a DIFFERENT reason, and emptying it is
+    // not the whole story: the field is not an extract at all, it is the
+    // TodoWrite store (`core/todos.zig`), and this function cannot fill it
+    // because it is handed a history, never the live snapshot. It is the
+    // INSTALLING caller that has to carry it across -- see
+    // `carryStructuredStores` below, which every install site goes through.
+    // The `unresolved_tasks:` section of the summary above still reports what
+    // `extractSignals` found in the conversation, which is prose and belongs
+    // in the summary.
     const facts_owned = try allocator.alloc([]const u8, 0);
     errdefer freeStringSlice(allocator, facts_owned);
     const decisions_owned = try allocator.alloc([]const u8, 0);
@@ -718,6 +728,44 @@ pub fn maybeCompact(
         .summary_hash = summary_hash,
         .pre_compact_tokens = token_total,
     };
+}
+
+/// The snapshot buckets a compaction result CANNOT speak for, carried across
+/// from the live snapshot it is about to replace.
+///
+/// `maybeCompact` / `withoutCompaction` are handed a history and a budget and
+/// never see the live session state, so every bucket of the snapshot they
+/// return is derived from the conversation -- except these, which are not
+/// conversation at all but structured stores other code owns and writes
+/// through:
+///
+///   * `open_tasks` and `completed_tasks` -- the TodoWrite store.
+///     `core/todos.zig` `write` is its only writer, `snapshot.open_tasks` IS
+///     the list, and `/todos`, the `open_tasks` CONTEXT block and `/snapshot`
+///     all read it straight back out.
+///   * `activated_conditional_skills` -- sticky `paths`-gated skill
+///     activation, which its own declaration in `core/types.zig` says is
+///     "persisted on the snapshot so activation survives compaction and
+///     resume".
+///
+/// A caller that installs a compaction result's snapshot over a live one
+/// without this carry deletes the user's checklist as a side effect of
+/// summarising the conversation -- `/compact`, the in-turn auto compaction and
+/// `zcode session compact` (which writes the emptied buckets to disk) all go
+/// through such an install. Compaction frees CONVERSATION; it is not a reset
+/// of session state.
+///
+/// The returned snapshot BORROWS these three slices from `live`: deep-copy it
+/// (`cloneSnapshot`) or serialise it before `live` is freed.
+pub fn carryStructuredStores(
+    compacted: types.SessionSnapshot,
+    live: *const types.SessionSnapshot,
+) types.SessionSnapshot {
+    var out = compacted;
+    out.open_tasks = live.open_tasks;
+    out.completed_tasks = live.completed_tasks;
+    out.activated_conditional_skills = live.activated_conditional_skills;
+    return out;
 }
 
 fn extractSignals(
@@ -1882,6 +1930,30 @@ test "a compacted snapshot carries the summary, not the turns the summary replac
     // above trip it, which is why this history isolates the three buckets
     // that did.
     try testing.expectEqual(@as(usize, 0), result.snapshot.pinned_facts.len);
+
+    // `open_tasks` reads 0 above because this function cannot speak for it,
+    // NOT because a compaction empties it: the field is the TodoWrite store,
+    // and the installing caller carries it across. Asserted here beside the
+    // emptied buckets so the two are never conflated again.
+    const live = types.SessionSnapshot{
+        .facts = &.{"live facts are discarded"},
+        .decisions = &.{},
+        .open_tasks = &.{ "- [-] Wiring the parser", "- [ ] Add the regression test" },
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "live summary is discarded",
+        .completed_tasks = &.{"[done] Read the docs"},
+        .activated_conditional_skills = &.{"zig-review"},
+    };
+    const carried = carryStructuredStores(result.snapshot, &live);
+    try testing.expectEqual(@as(usize, 2), carried.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", carried.open_tasks[0]);
+    try testing.expectEqual(@as(usize, 1), carried.completed_tasks.len);
+    try testing.expectEqual(@as(usize, 1), carried.activated_conditional_skills.len);
+    // Everything else stays the compaction's: the carry is three buckets
+    // wide, not a merge of two snapshots.
+    try testing.expectEqual(@as(usize, 0), carried.facts.len);
+    try testing.expect(std.mem.indexOf(u8, carried.handoff_summary, "MODEL-SUMMARY") != null);
 }
 
 test "an auto-compaction request is billed to the mapped inference profile" {

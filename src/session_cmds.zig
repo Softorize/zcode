@@ -546,7 +546,16 @@ pub fn cmdSessionCompact(
 
     // CLI compaction re-snapshots an existing session; no live cwd to
     // record, so pass "" for the origin breadcrumb (sessions-04).
-    try store.appendSnapshot(session_id, &result.snapshot, result.conversation_summary, "");
+    //
+    // The snapshot written is the compaction result with the loaded session's
+    // structured stores carried across: the TodoWrite list and sticky skill
+    // activation are not conversation, and a compaction result cannot speak
+    // for them. Without the carry this command persisted empty buckets, so
+    // compacting a session from the CLI erased its todo list ON DISK -- the
+    // one loss a later `--resume` cannot undo. `carryStructuredStores` borrows
+    // from `loaded`, which outlives the append.
+    var out_snapshot = compaction.carryStructuredStores(result.snapshot, &loaded.snapshot);
+    try store.appendSnapshot(session_id, &out_snapshot, result.conversation_summary, "");
     try writer.print("session {s} compacted hash={x}\n", .{ session_id, result.summary_hash });
 }
 
@@ -1274,6 +1283,68 @@ test "resolveForkTarget with fork_session copies into a NEW session, original un
     try testing.expectEqual(@as(usize, 2), forked.history.len);
     try testing.expectEqualStrings("turn one", forked.history[0].content);
     try testing.expectEqualStrings("turn two", forked.history[1].content);
+}
+
+// Regression (bench-r18 fix-up). `zcode session compact` persisted the
+// compaction result's snapshot verbatim, and `maybeCompact` returns an empty
+// `open_tasks` because it is handed a history and never the live store -- so
+// compacting a session from the CLI wrote empty TodoWrite buckets over the
+// stored ones. That is the one loss a later `--resume` cannot undo, because
+// the store is the list. The conversation is summarised; the stores carry.
+test "session compact summarises the conversation without erasing the stored todo list" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "cli-compact-keeps-todos";
+
+    // A conversation well over the compaction gate below.
+    const chunk = @import("core/comptime_str.zig").repeat("y", 4000);
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try store.appendTurn(session_id, if (i % 2 == 0) .user else .assistant, chunk, "");
+    }
+
+    // The stored TodoWrite list, in the shape `core/todos.zig` writes.
+    const stored = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{ "- [-] Wiring the parser", "- [ ] Add the regression test" },
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+        .completed_tasks = &.{"[done] Read the docs"},
+    };
+    try store.appendSnapshot(session_id, &stored, "", "");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.model_context_window = 32_768;
+    cfg.reserved_output_tokens = 16_384;
+    cfg.reserved_reasoning_tokens = 2_048;
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try cmdSessionCompact(alloc, &cfg, &store, session_id, out.writer());
+    try testing.expect(std.mem.indexOf(u8, out.items(), "compacted hash=") != null);
+
+    var loaded = try store.load(session_id);
+    defer loaded.deinit(alloc);
+
+    // The summary was written...
+    try testing.expect(loaded.snapshot.handoff_summary.len > 0);
+    // ...and the todo list is still on disk, item for item.
+    try testing.expectEqual(@as(usize, 2), loaded.snapshot.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", loaded.snapshot.open_tasks[0]);
+    try testing.expectEqualStrings("- [ ] Add the regression test", loaded.snapshot.open_tasks[1]);
+    try testing.expectEqual(@as(usize, 1), loaded.snapshot.completed_tasks.len);
+    try testing.expectEqualStrings("[done] Read the docs", loaded.snapshot.completed_tasks[0]);
 }
 
 test "cmdSessionList defaults to the current project and tags cross-project entries under --all-projects" {
