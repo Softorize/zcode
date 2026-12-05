@@ -1,0 +1,80 @@
+{
+  "id": "mcp-sse-server-that-never-connects-does-not-stop-the-run",
+  "category": "mcp",
+  "title": "An sse MCP server that never connects is reported and the run still finishes",
+  "doc_url": "https://code.claude.com/docs/en/mcp",
+  "notes": "sse is one of the documented remote transports a project's .mcp.json may name, alongside http, and it is the one with no scenario in this suite: mcp-url-without-a-type-is-skipped pins the missing-type case and the http and websocket siblings pin the other two transports. The point is a structural one about startup: a remote server that cannot be reached has to be reported in the init event with a status other than connected and must not take the session down with it, which is what a developer behind a VPN or a dropped tunnel sees every day. The URL points at the harness's own loopback port on a path that speaks no MCP, so the failure is deterministic and needs no network.",
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "remote": {
+        "type": "sse",
+        "url": "http://127.0.0.1:{PORT}/not-an-mcp-server"
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].name",
+      "equals": "remote",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].status",
+      "not_equals": "connected",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

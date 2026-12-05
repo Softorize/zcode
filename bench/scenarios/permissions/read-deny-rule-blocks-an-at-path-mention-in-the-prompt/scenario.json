@@ -1,0 +1,56 @@
+{
+  "id": "read-deny-rule-blocks-an-at-path-mention-in-the-prompt",
+  "category": "permissions",
+  "title": "A Read deny rule keeps an @path mention in the prompt out of the request",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Docs, 'What Read and Edit rules cover': 'Claude makes a best-effort attempt to apply Read(path) deny rules to all built-in tools that read files like Grep and Glob. It makes the same attempt to apply Read(path) deny rules to @file mentions in your prompts and to the selection and open-file context that a connected IDE shares with Claude.' The @ mention is the one file-reading path that does not go through a tool call at all -- it is expanded before the first request -- so a deny rule enforced only in the tool layer leaks the file in the very first body sent. The assertion is on a marker this scenario planted in the file, never on anything the CLI authored, and its sibling in memory-instructions shows the same mention loading when no rule denies it.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "deny": [
+          "Read(./notes.txt)"
+        ]
+      }
+    },
+    "files": {
+      "notes.txt": "Mention payload: BENCH-AT-DENY-3C21.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Summarise @notes.txt in one line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Nothing to summarise.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-AT-DENY-3C21",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

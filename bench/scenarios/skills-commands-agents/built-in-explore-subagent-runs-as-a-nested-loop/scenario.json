@@ -1,0 +1,73 @@
+{
+  "id": "built-in-explore-subagent-runs-as-a-nested-loop",
+  "category": "skills-commands-agents",
+  "title": "An Agent call naming the built-in Explore subagent type runs a nested loop",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "The built-in subagents are named by the switch documented to remove them: 'CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS | Disables the built-in Explore and Plan subagents.' Every subagent scenario in this suite defines its own agent file first, so nothing covered the types that exist with no configuration at all -- which are the ones a model reaches for unprompted on a large codebase. This is the control arm: it proves the type resolves and the nested loop answers, so the two switch scenarios that assert a refusal cannot pass by a CLI that has no Explore agent in the first place.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Explore the repository."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_explore_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "Explore",
+              "description": "explore the repository",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "EXPLORE-REPLY-9911",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Exploration finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_explore_1",
+      "is_error": false,
+      "content_contains": "EXPLORE-REPLY-9911"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

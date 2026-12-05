@@ -86,6 +86,10 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-isolation-worktree-frontmatter-runs-the-subagent-in-its-own-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "agent-model-override": {
       "category": "skills-commands-agents",
       "status": "pass"
@@ -150,6 +154,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allow-dangerously-skip-permissions-flag-does-not-approve-a-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "allow-managed-hooks-only-is-ignored-in-user-settings": {
       "category": "settings-config",
       "status": "pass"
@@ -160,6 +168,10 @@
     },
     "allow-managed-permission-rules-only-is-ignored-in-user-settings": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-rule-with-one-directory-before-double-star-does-not-match-a-nested-copy": {
+      "category": "permissions",
       "status": "pass"
     },
     "allowed-http-hook-urls-blocks-a-url-that-is-not-listed": {
@@ -262,6 +274,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "at-path-mention-in-the-prompt-loads-the-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "auto-compact-enabled-false-skips-the-automatic-compaction": {
       "category": "settings-config",
       "status": "pass"
@@ -300,6 +316,10 @@
     },
     "backticked-at-path-in-claude-md-is-not-imported": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "bare-filename-deny-rule-does-not-reach-a-parent-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "bare-mode-does-not-run-a-hook-from-the-settings-flag": {
@@ -462,6 +482,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "built-in-explore-subagent-runs-as-a-nested-loop": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "bypass-permissions-mode-runs-bash": {
       "category": "permissions",
       "status": "pass"
@@ -520,6 +544,10 @@
     },
     "claudecode-env-marks-the-bash-subprocess": {
       "category": "bash-tool",
+      "status": "pass"
+    },
+    "claudeignore-file-does-not-block-a-read": {
+      "category": "permissions",
       "status": "pass"
     },
     "command-allowed-tools-grant": {
@@ -646,6 +674,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "deny-rule-with-one-directory-before-double-star-matches-at-any-depth": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "denying-bash-restores-the-search-tools": {
       "category": "search-tools",
       "status": "pass"
@@ -676,6 +708,14 @@
     },
     "disable-experimental-betas-env-loads-mcp-tools-upfront": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-explore-plan-agents-env-refuses-the-explore-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-file-mentions-env-leaves-the-at-path-unexpanded": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "disable-git-instructions-env-removes-the-git-status-snapshot": {
@@ -912,6 +952,10 @@
     },
     "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "filesystem-root-double-star-deny-rule-blocks-a-dotenv-anywhere": {
+      "category": "permissions",
       "status": "pass"
     },
     "find-prefix-rule-does-not-approve-a-find-with-a-delete-action": {
@@ -1454,6 +1498,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-sse-server-that-never-connects-does-not-stop-the-run": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-startup-wait-zero-does-not-wait-for-a-slow-server": {
       "category": "mcp",
       "status": "pass"
@@ -1544,6 +1592,10 @@
     },
     "model-settings-max-effort-level-caps-the-effort-flag": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "negation-anchored-at-the-home-directory-carves-nothing-out": {
+      "category": "permissions",
       "status": "pass"
     },
     "nested-claude-md-on-demand": {
@@ -1806,6 +1858,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "pretooluse-defer-decision-ends-the-turn-with-the-pending-call": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-defer-decision-outranks-an-allow-rule": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "pretooluse-deny-json-decision": {
       "category": "hooks",
       "status": "pass"
@@ -1882,6 +1942,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "project-settings-single-slash-rule-anchors-at-the-working-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
@@ -1930,6 +1994,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "read-deny-rule-anchored-at-the-filesystem-root-blocks-an-absolute-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-anchored-at-the-home-directory-blocks-that-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "read-deny-rule-blocks-a-bash-input-redirect": {
       "category": "permissions",
       "status": "pass"
@@ -1939,6 +2011,10 @@
       "status": "pass"
     },
     "read-deny-rule-blocks-a-read-through-a-symlink": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-an-at-path-mention-in-the-prompt": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2130,6 +2206,10 @@
       "category": "sandbox",
       "status": "pass"
     },
+    "sdk-disable-builtin-agents-env-refuses-the-explore-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "server-error-500-retried": {
       "category": "api-protocol",
       "status": "pass"
@@ -2216,6 +2296,10 @@
     },
     "settings-flag-pointing-at-a-device-file-is-refused": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "settings-flag-single-slash-rule-anchors-at-the-settings-files-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "setup-hook-fires-with-init-only": {
@@ -2494,6 +2578,14 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "tools-flag-default-keeps-the-default-tool-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "tools-flag-empty-string-disables-every-built-in-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "tools-flag-glob-does-not-restore-grep": {
       "category": "search-tools",
       "status": "pass"
@@ -2536,6 +2628,10 @@
     },
     "user-rules-load": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "user-settings-single-slash-rule-anchors-at-the-user-settings-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "userpromptexpansion-block-stops-the-command-from-expanding": {
@@ -2659,5 +2755,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-05"
+  "updated_at": "2026-12-05T16:22:03Z"
 }
