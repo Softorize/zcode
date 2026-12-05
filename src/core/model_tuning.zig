@@ -235,7 +235,8 @@ test "bench-r20: the GLM family gets its vendor-recommended temperature" {
     // `types.ModelRequest`'s 0.2 struct default.
     try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("glm-4.6", 0.2));
     try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("zai-org/GLM-4.6", 0.2));
-    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("glm-5.3-flash", 0.2));
+    // An id the profile's comment does not enumerate still matches the stem.
+    try testing.expectEqual(@as(f32, 0.6), effectiveTemperature("glm-4.5-flash", 0.2));
     // A recommendation, not an API requirement.
     try testing.expect(!lookup("glm-4.6").temperature_is_required);
     // And it does not catch models that merely contain the letters.

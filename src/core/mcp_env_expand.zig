@@ -148,7 +148,8 @@ pub fn isCoveredCredentialName(name: []const u8) bool {
     for (env_registry.entries) |entry| {
         if (entry.sensitive and std.ascii.eqlIgnoreCase(name, entry.name)) return true;
     }
-    // (2) The enumerated third-party / cloud / proxy names.
+    // (2) The enumerated cloud-provider and own-credential names the
+    //     registry has no entry for.
     for (covered_credential_names) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
     }

@@ -4,6 +4,354 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 20 (0.12.99)
+
+Round 20 of the parity loop, six lanes. The scripted suite is 664 ids --
+reference `claude` 2.1.333 passes every one -- and the round closes 13 of the
+14 open failures, taking the score to 663/664. The interactive tier
+(`bench/tui/`) holds at 66/66 (61/61 scored). Every item below is a zcode
+behaviour change unless its bullet names a benchmark, CI or documentation
+file.
+
+The one still open is `permissions/ps-with-an-e-option-is-not-a-read-only-command`,
+and only its *permission* half was the gap: `ps auxe` and `ps aux -e` now ask
+for approval where they used to pass vacuously, and `ps aux` / `ps -ef` now
+reach the shell unprompted. They reach a shell that cannot run them. On macOS
+`/bin/ps` is set-uid root and seatbelt refuses `process-exec` of a set-uid
+binary categorically (`deny(1) forbidden-exec-sugid`), so the call comes back
+`exit_code=126`. The only SBPL rule that lifts it runs the child with no
+sandbox at all, which is not a trade worth making for `ps`. The divergence
+underneath is separate and still open: the sandboxing docs say the sandbox is
+off until `/sandbox` or `sandbox.enabled` turns it on, while
+`src/core/config.zig` defaults `cfg.sandbox` to `workspace-write`, so every
+Bash call is sandboxed with no setting asking for it -- and zcode has no
+equivalent of the documented unsandboxed retry. Both candidate fixes loosen a
+security boundary, so neither was taken here. `/bin/ps` is not set-uid on
+Linux, so this id may well pass on the Ubuntu runners.
+
+#### A remote MCP server never receives a credential variable
+
+- Security: a remote MCP server's `url` and `headers` no longer expand
+  credential environment variables. A project `.mcp.json`, a `--mcp-config`
+  file or a plugin can name any host, so a reference such as
+  `${ANTHROPIC_API_KEY}` in a header now reads as empty rather than handing
+  that host the session's own credential, and a `:-default` fallback on a
+  covered name is ignored.
+- Covered names are exactly the two documented categories and no wider: this
+  tool's own credentials (read off the `sensitive` entries of the env-var
+  registry, so a new one is covered without a second edit) and the cloud
+  providers' credentials (`AWS_*`, `GOOGLE_*`, `GCLOUD_ACCESS_TOKEN`,
+  `AZURE_CLIENT_SECRET`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_FOUNDRY_API_KEY`). A credential-shaped name inside a namespace
+  zcode or a major cloud owns is covered even if nobody listed it, so the guard
+  fails closed.
+- A name outside that set, such as `API_KEY`, a project's own `*_TOKEN`, a
+  developer's `GITHUB_TOKEN`/`NPM_TOKEN`/`DATABASE_URL` or a proxy URL, still
+  expands -- those are how a legitimate remote MCP server authenticates, and
+  the docs' own canonical remote setup is an `Authorization: Bearer
+  ${GITHUB_TOKEN}` header. A provider base URL still expands too, so `"url":
+  "${ANTHROPIC_BASE_URL}/mcp"` keeps working, and a local (stdio/sdk) server's
+  `command`, `args` and `env` are unaffected and expand every name as written.
+- A remote server that references a covered variable now raises one
+  warning-severity validation error per masked name ("credential variable
+  '<NAME>' is never expanded toward a remote server, so it read as empty in
+  server '<SERVER>'"), so the resulting 401 from the credential-less request is
+  not mistaken for a broken server. It names the variable, never its value, and
+  is not a missing-variable warning -- a covered name reads as empty whether or
+  not it is set.
+- `src/core/mcp_env_expand.zig`: trimmed `covered_credential_names` from ~40
+  rows to the two documented categories (`CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_FOUNDRY_API_KEY`, `AWS_*`, `GOOGLE_*`, `GCLOUD_ACCESS_TOKEN`,
+  `AZURE_CLIENT_SECRET`); dropped the forge, registry, datastore, service and
+  proxy rows and the fabricated doc quote that justified them, with a comment
+  saying which names must not be re-added and why.
+- `src/core/mcp_env_expand.zig`: `Resolver.resolve` now returns a three-way
+  `Resolution` (`.value` / `.masked` / `.unset`) instead of an empty string, so
+  masking is a distinct case rather than a fake set-but-empty value; the
+  `:-default` is still skipped on a masked name.
+- `src/core/mcp_env_expand.zig`: removed the `log.debug` line that only fired
+  when the masked variable was set; `ExpandResult` gained `masked`, and
+  `expandServerConfig` now returns a `ServerExpansion { missing, masked }` with
+  a `deinit`; `appendMissingDedup` renamed `appendNameDedup` and a `freeNames`
+  helper replaces the repeated free-slice-of-slices blocks; dropped the
+  now-unused scoped log.
+- `src/core/mcp_config.zig`: `expandAccumServers` raises one warning-severity
+  `ValidationError` per masked reference ("credential variable '<NAME>' is
+  never expanded toward a remote server, so it read as empty in server
+  '<SERVER>'"), with no `skip` so it stays out of `mcp_server_errors`;
+  `parseMcpJson`'s doc comment states the set's limit and the new warning.
+- `src/core/mcp_env_expand.zig` / `src/core/mcp_config.zig`: five new
+  regression tests; updated the lane's own now-wrong assertions
+  (`HTTPS_PROXY`/`NPM_TOKEN`/`DATABASE_URL` are no longer covered; the existing
+  exfiltration test's masked header switched from `NPM_TOKEN` to
+  `AWS_SESSION_TOKEN` and now also asserts `masked.len`).
+
+#### Skill and plugin discovery, and which name wins
+
+- skills: a personal skill (`~/.claude/skills`) now outranks a project skill of
+  the same name, matching "Enterprise over personal, and personal over
+  project". Custom commands keep their own opposite, project-first ordering.
+- skills: one `SKILL.md` reachable through both the user and the workspace root
+  (a session started in the home directory) stays workspace-scoped, so its
+  body's shell refs and `hooks:` block still pass the workspace trust gate.
+- skills: `/name` runs a skill in preference to a `.claude/commands/<name>.md`
+  of the same name; a skill hidden by `skillOverrides` reports that rather than
+  letting the command file run in its place.
+- skills: a nested `.claude/skills` directory below the session root is listed
+  to the model only after Claude reads or edits a file in that subdirectory.
+  `zcode skills list` / `skills show` and the `/` menu still show every nested
+  skill.
+- skills: a skill whose directory name holds a character Claude Code refuses --
+  a control, zero-width, bidi, private-use or noncharacter codepoint, a blank
+  other than one plain space between words, or `<` / `>` -- no longer loads; a
+  refused frontmatter `name` falls back to the directory name, and a plugin's
+  own `skills/` folder is hyphenated instead of dropped.
+- skills: `${CLAUDE_EFFORT}` expands to the session's effort level in a skill
+  body and in its `allowed-tools` rules; a session that named no level reports
+  the model's default.
+- plugins: `--plugin-dir` pointed at a folder of plugins loads each immediate
+  subfolder that has a `.claude-plugin/plugin.json` manifest, skipping
+  dot-prefixed and manifest-less subfolders without an error.
+- `src/core/slash_expansion.zig`: `resolve()` split into three precedence steps
+  -- authored skill, custom command, bundled skill -- with a new private
+  `SkillOrigin`/`skillOrigin` probe that classifies the name before any
+  rendering, so a bundled skill losing the name has no side effects.
+- `src/core/slash_expansion.zig`: module header and `resolve()` doc comment
+  restate the real order; two new regression tests (command file beats bundled
+  skill; a bundled skill is still reachable when no command file claims its
+  name).
+- `src/core/skills.zig`: new private `NestedRootGate {touched, activated}`
+  replaces the bare touched-files gate on
+  `discoverScatteredWorkspaceSkills`/`walkForScatteredSkills`; `isEmpty()`
+  skips the walk only when neither half has anything.
+- `src/core/skills.zig`: new `nestedRootMarker`, `isNestedRootMarker`,
+  `nestedRootActivated` and `nestedRootHolderDir` helpers;
+  `computeActivatedConditionalSkills` now also records and carries a `"<dir>:"`
+  marker per nested root, deduped case-sensitively because it is a path.
+- `src/core/skills.zig`: `listWithTouched`/`listInner` take `activated`;
+  `renderModelListing` forwards the activation set it already receives;
+  `list()` passes empty for both.
+- `src/core/skills.zig`: the existing nested-root gate test gained four sticky
+  assertions -- marker recorded on the triggering touch, root still listed
+  after eviction, still gated out without the sticky set, marker carried across
+  a round with no touch under it.
+- `src/core/types.zig`: `SessionSnapshot.activated_conditional_skills`
+  documents its two entry kinds and the trailing-colon convention.
+- `src/agent_runtime.zig`: `updateActivatedConditionalSkills`' doc comment
+  covers nested-root markers and why it runs before `prompt_engine.build`.
+- `src/repl_commands.zig`: `resolveCustomOrSkill`'s doc comment no longer
+  claims commands-first resolution.
+
+#### The read-only Bash set, and inert path rules
+
+- permissions: `ps` joins the built-in read-only Bash command set with the
+  documented `e`-option carve-out -- `ps aux` and `ps -ef` run without a
+  prompt, while a BSD-style cluster carrying `e` (`ps auxe`) or a dashed `-e`
+  beside one (`ps aux -e`) still asks.
+- permissions: a `cd` whose target resolves to the current working directory no
+  longer arms the cd+git bare-repository guard, so `cd . && git status --short`
+  runs; every cd that changes directory, and every target this analysis cannot
+  read as staying put, still prompts.
+- permissions: a plain input redirect (`cat < seed.txt`) stays inside the
+  read-only tier and is decided by the `Read` allow and deny rules, as the
+  Redirections docs describe. A glob target, a `~`, an absolute path and a
+  target after a `cd` in the same command still need approval.
+- permissions: a path-scoped `Write(...)`, `NotebookEdit(...)`,
+  `MultiEdit(...)`, `Glob(...)` or `Grep(...)` rule now matches nothing, as the
+  documentation warns -- write `Edit(path)` or `Read(path)` in its place. The
+  bare tool name, `Tool(*)` and `Tool(param:value)` keep their own meanings.
+- tools: the empty-workspace dispatch guard no longer refuses an exploration
+  call that names a path that exists, so a Grep or Read of the one directory
+  the model was asked about is not answered with "write a source file instead".
+- `src/core/permission_rules.zig`: gate the documented inert path-rule
+  carve-out on content that actually reads as a path (new `contentIsPath`, a
+  path-separator test shared in spirit with `filePathIfPatternCovers` and
+  `pathPatternMatches`), so `Write(*API_KEY*)`, `MultiEdit(*secret*)`,
+  `Grep(TODO*)`, `Glob(*.pem)` and `Write(**)` keep matching while
+  `Write(docs/**)` / `Grep(./docs/**)` stay inert.
+- `src/core/permission_rules.zig`: new deduped stderr warning
+  (`warnInertPathRule` / `writeInertPathRuleWarning` /
+  `inertPathRuleReplacement`) emitted from `addRuleFlagged`, the one funnel
+  every rule source passes through, naming the `Edit(...)`/`Read(...)` spelling
+  to use instead.
+- `src/core/bash_read_only.zig`: `acceptPsArg` treats `E` as the environment
+  option in both syntaxes -- `indexOfAny("eE")` for a dashless BSD cluster, and
+  a dashed word carrying `E` refuses immediately, since `-E` has no benign
+  second meaning the way `-e` does.
+- `src/core/bash_read_only.zig`: doc comment records the macOS `-e` is "Same as
+  -E" aliasing as a knowingly accepted parity gap for the documented-promptless
+  `ps -ef`, rather than leaving the omission to read as an oversight.
+- `docs/guides/permissions-and-sandbox.md`: new "A path-scoped `Write`, `Glob`
+  or `Grep` rule matches nothing" subsection beside the `Write(*)` paragraph --
+  replacement table, the warning line, the three spellings that are not inert,
+  and a note that zcode-native surfaces (`rules.tsv`, `/permissions add`)
+  behave the same.
+- tests: `bench-r20-r2: a separator-free file-tool pattern is content, not a
+  path` (four content-shaped deny rules still match; five path spellings still
+  inert; `Write(**)` not inert) and `bench-r20-r2: an inert path rule says so,
+  naming the spelling to use` (exact warning text and the per-family Edit/Read
+  replacement).
+- tests: `ps -E`, `ps aux -E`, `ps auxE`, `ps -Ee`, `ps -E -p 1` added to the
+  not-read-only list in the bench-r20 `ps` test.
+
+#### Per-round request shape, and the sampling temperature
+
+- agent: the turn's task now appears once in a model request and it is last.
+  `[WORKING_CONTEXT]` no longer restates the whole prompt, and from the second
+  round of a turn the request ends with an `[ACTIVE_REQUEST]` block carrying it
+  (volatile, so round N+1 replaces round N's copy rather than adding one).
+- agent: the fixed continuation rules and the context-packet contract moved out
+  of the per-round `[WORKING_CONTEXT]` into the packet's cached prefix as
+  `[CONTINUATION_RULES]`, so a turn ships ~1.3 KB of unchanging policy once
+  instead of once per round. Measured on `write-creates-file`:
+  `[WORKING_CONTEXT]` 2,703 -> 1,624 chars and the whole per-round region 2,797
+  -> 1,961.
+- agent: `shell_cwd` is omitted from `[WORKING_CONTEXT]` while it equals `cwd`,
+  and the previous assistant turn is omitted on providers whose request already
+  carries it as a real assistant message.
+- model: the agent loop now decides its sampling temperature instead of
+  silently inheriting `ModelRequest`'s 0.2 struct default, and every provider
+  gets the decided value rather than only the OpenAI-shaped one.
+  `ZCODE_TEMPERATURE` (0-2) is a new operator override; it outranks a model's
+  recommended value but not one its API pins.
+- model: the Zhipu/Z.ai GLM family gets its vendor-recommended temperature 0.6,
+  where before it had no tuning profile at all.
+- fix(providers): the OpenAI-compatible adapter no longer overrides a caller's
+  deliberate temperature -- `ZCODE_TEMPERATURE` and a model's recommended value
+  apply to agent-loop rounds only, so compaction and the summarizers stay at
+  0.0 and an API-pinned model still gets its pin.
+- fix(agent): `[ACTIVE_REQUEST]` is now last in every mid-turn request,
+  including the rounds where a stall guard, action reprompt or mode switch
+  first fires -- the volatile tail order is declared rather than incidental.
+- fix(tools): Edit and MultiEdit no longer suggest a scripted Bash rewrite for
+  multi-file mechanical changes, which would have routed around Edit/Write
+  permission rules, `PreToolUse` hooks and the read-before-edit gate; the
+  `replace_all`-per-file steer covers the case inside the gates.
+
+#### Skill frontmatter lists, and the listing's character budget
+
+- skills: a list-valued key in a SKILL.md's frontmatter is now read in every
+  YAML spelling the docs say it accepts -- comma-separated, flow sequence and
+  block sequence. `arguments:` went through the scalar reader, so the
+  documented block form (`arguments:` then `  - issue` / `  - branch`) declared
+  no names and `$issue`/`$branch` shipped to the model as literal text while
+  `$ARGUMENTS[0]` and `$1` in the same body expanded; the flow form `arguments:
+  [issue, branch]` parsed to the names `[issue` and `branch]`. `arguments`
+  keeps its documented space-separated string form on top of the three list
+  spellings.
+- skills: `allowed-tools:`, `disallowed-tools:`, `paths:` and `aliases:` in a
+  SKILL.md had the same bug, and for a tool restriction it failed OPEN -- a
+  block sequence read as "no tools declared", which means "inherit every tool"
+  -- so a skill whose author restricted it got the full tool set.
+- settings: new `skillListingBudgetFraction` (number, greater than 0 and at
+  most 1, default 0.01 = 1% of the context window) sizes the per-turn skill
+  listing's whole-listing character budget. It had no reader anywhere: the
+  budget was a hardcoded 1% and only `SLASH_COMMAND_TOOL_CHAR_BUDGET` could
+  move it. A value outside the documented range keeps the default, a
+  wrong-typed value is named on stderr rather than dropped in silence, and the
+  env variable still wins over the setting.
+- skills: the skill listing no longer drops a skill's NAME to fit its character
+  budget. Over the cap it sheds descriptions only -- "the listing always
+  contains every skill name" -- where zcode had one more stage that trimmed the
+  names to as many as fit, which under a tight budget listed none of the user's
+  own skills and left the model unable to invoke them at all.
+- prompt: the per-turn skill awareness listing is rendered before the history
+  window is sized and charged at its measured length, instead of the request
+  reserving the listing's whole character ceiling in tokens whether or not a
+  listing that size exists. Raising `skillListingBudgetFraction` now widens the
+  listing instead of evicting conversation turns and budgeted context blocks;
+  at the documented maximum of `1` it no longer collapses the history window to
+  a single token.
+- prompt: new `prompt_engine.listingCharBudget` clamps the listing's ceiling to
+  half of what `BudgetPlan.input_budget` actually has left after the request's
+  other fixed sections, so the listing can never become the whole request
+  however the fraction is written. At the stock 0.01 the clamp never binds and
+  the default listing is byte-identical.
+- settings: `skillListingBudgetFraction` from a project/local
+  `.claude/settings.json` is now ignored in an untrusted workspace (named on
+  stderr) until `zcode trust allow`, because it decides how much of the context
+  window the clone's own skill listing occupies and therefore how little is
+  left for the user's conversation and instruction files. Its sibling
+  `skillListingMaxDescChars`, which can only shorten the listing, keeps
+  applying.
+
+#### The documented extra turn after background work finishes
+
+- headless: a `--print` run now takes the documented extra turn when a
+  `run_in_background` command the main conversation started finishes, instead
+  of collecting the command on the way out with no loop left to report it.
+- headless: when background work starts that turn, the default `text` output
+  prints each turn's result and `--output-format json` prints only the last
+  turn's result, still as a single object.
+- `src/agent_runtime.zig`: added `terminalReasonIsFailure(reason)` next to
+  `TerminalReason` -- the agent loop's copy of "this turn produced no answer",
+  since it cannot import `sdk/headless.zig`. Pinned to `mapTerminalReason` by a
+  new test.
+- `src/agent_runtime.zig`: `maybeRunBackgroundFollowUpTurn` now takes
+  `first_turn: *const TurnResult` instead of just its text, and returns null
+  outright when that turn ended in failure. Documents why each reason
+  independently forbids a second turn (round budget spent, cost ceiling spent,
+  host interrupt, provider failure, loop gave up). The exit wait still collects
+  the command.
+- `src/agent_runtime.zig`: corrected `OneShotOutput.prior_bodies`' doc --
+  `body` is no longer always the LAST turn's result, and `prior_bodies` stays
+  empty when the follow-up turn produced no usable answer, so nothing is
+  printed twice.
+- `src/sdk/headless.zig`: new `worstTerminalReason(earlier, later)` -- an error
+  outranks a completion in either direction; the later error wins when both
+  failed, so the reason cannot contradict the `final_text`/`api_error_status`
+  shipped beside it.
+- `src/sdk/headless.zig`: new `CombinedTurns` + `combineTurns(first,
+  follow_up)` -- the single place the two-turn pair is combined. Reports the
+  last turn's text unless that turn failed or came back blank (then the earlier
+  turn's, so a provider hiccup or a blocking `UserPromptSubmit` hook cannot
+  replace a good answer with an error sentence), fails closed on the reason,
+  ORs `strict_violation`, sums `rounds`, and exposes `reports_prior_result` so
+  text drivers print each result exactly once.
+- `src/sdk/headless.zig` `runTurn`: subtype, stop_reason, `errors[]`,
+  `result_text`, `num_turns` and `structured_output_json` now come from
+  `combined`; per-turn metadata (`api_error_status`, `final_usage`, tool
+  traces, `final_thinking`) still comes from the last turn.
+- `src/session_mgmt.zig` `runOneShot`: body, `strict_violation`,
+  `terminal_reason` and the exec-json blob's
+  `rounds`/`is_error`/`terminal_reason`/`response` all come from `combined`;
+  `prior_bodies` is populated only when `combined.reports_prior_result`.
+- `src/session_mgmt.zig` `runHeadlessResumeResult`: same combined verdict;
+  `num_turns` now reports the run's rounds rather than only the last turn's.
+- `src/session_cmds.zig`: new `writeOneShotTurns(writer, one_shot)` shared by
+  `cmdCommandsRun` and `cmdSkillsRun`; both switched from hand-rolled
+  `allocator.free(body)`/`free(session_id)` to `one_shot.deinit(allocator)`.
+- `src/api_server.zig`: the `run` RPC method switched to
+  `one_shot.deinit(allocator)` and now joins every turn's result into its
+  single `output` field (blank-line separated), with `body` appended verbatim
+  so a one-turn run's `output` is unchanged.
+- `src/session_mgmt.zig` tests: new `AdoptedBackgroundChild` helper (one copy
+  of the double-forked adopted-child staging, replacing the copy in each of the
+  two existing bench-r20 cases); new regression test that a `.max_turns` first
+  turn with an adopted command pending buys no follow-up turn (asserted via the
+  transcript, not just the reported reason) and is not laundered into a
+  success; new regression test that `zcode commands run` emits BOTH turns'
+  results.
+- `src/sdk/headless.zig` tests: `terminalReasonAgreesWithSdkMapping` over every
+  `TerminalReason`; `combineTurns` unit test covering one-turn, documented
+  two-turn, failed follow-up (fallback + error reason kept), blank follow-up,
+  the laundering backstop, and `strict_violation` in both directions.
+
+#### Benchmark, build and CI
+
+- bench: new scenario
+  `headless-output/max-turns-error-survives-a-pending-background-command`
+  (reference PASS, zcode PASS), added to `reference_status.json` and
+  `baseline.json`.
+- `src/core/model_tuning.zig`: the GLM profile test's third id is a neutral
+  `glm-4.5-flash` rather than a model id tied to one operator's private
+  deployment; it still pins that an id the profile's comment does not enumerate
+  matches the `glm-` stem.
+- `src/core/mcp_env_expand.zig`: the inline comment over the enumerated table
+  no longer calls it the "third-party / cloud / proxy" list, which the r2 trim
+  made untrue.
+- `build.zig.zon`: version 0.12.98 -> 0.12.99.
+
 ### Parity benchmark, round 19 (0.12.98)
 
 Round 19 of the parity loop, seven lanes. The scripted suite is 639 ids after

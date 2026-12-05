@@ -115,9 +115,12 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 639 / 639 = 100%** (zcode 0.12.98, reference `claude` 2.1.333).
-The interactive tier (`bench/tui/`) scores **61 / 61 = 100%** of its scored
-scenarios separately (all 66 pass; five are `scored: false`).
+**Current score: 663 / 664 = 99.8%** (zcode 0.12.99, reference `claude` 2.1.333).
+The one open id is `permissions/ps-with-an-e-option-is-not-a-read-only-command`,
+whose permission half is fixed and which now fails on macOS only, because
+seatbelt refuses to exec the set-uid `/bin/ps`; see the 0.12.99 section of
+`CHANGELOG.md`. The interactive tier (`bench/tui/`) scores **61 / 61 = 100%**
+of its scored scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found
@@ -665,6 +668,46 @@ heuristic built for api.openai.com's hosted catalog, discovering zero models
 and holding a 262,144-token endpoint to the 200,000-token default. The live
 tier grew from 17 to 32 longer-horizon tasks, with 34 more calibration cases.
 See the 0.12.98 section of `CHANGELOG.md`.
+
+A nineteenth completeness pass then added 24 more scenarios, taking the suite
+to 663 and the score to 649/663. Round 20 closed 13 of the 14 across six lanes
+and added one scenario of its own
+(`headless-output/max-turns-error-survives-a-pending-background-command`,
+which pins that a round-budget failure with a background command still pending
+buys no second turn and is not laundered into a success). The suite is now 664
+and the score **663/664 = 99.8%**; the ratchet went from 648 to 663 ids and
+nothing was removed. The interactive tier holds at 66/66 (61/61 scored). The 14
+findings clustered in five places. A remote MCP server's `url` and `headers`
+expanded credential variables straight out of the live environment, so a
+project `.mcp.json`, a `--mcp-config` file or a plugin could interpolate
+`${ANTHROPIC_API_KEY}` into a header and ship the session's own credential to
+any host it named. Skill discovery had six: a project skill outranked a
+personal one of the same name, a `.claude/commands/<name>.md` beat a skill of
+that name, both nested-skill walks ran unconditionally for the model's listing
+rather than on demand, a directory name holding a refused codepoint loaded
+anyway, `${CLAUDE_EFFORT}` had no expander, and `--plugin-dir` pointed at a
+folder of plugins recorded a missing manifest instead of loading the
+subfolders. Skill frontmatter had two more: every list-valued key went through
+the scalar reader, so the documented YAML block sequence declared nothing --
+fail-OPEN for `allowed-tools`, where "no tools declared" means "inherit every
+tool" -- and `skillListingBudgetFraction` had no reader at all while the
+renderer dropped skill *names* to fit a tight budget, which is the one thing
+the docs say it never does. The permission evaluator had four: `ps` was absent
+from the read-only set, the cd+git guard armed on a `cd .` that changes
+nothing, a plain input redirect left the read-only tier instead of being
+decided by the `Read` rules, and a path-scoped `Write`/`Glob`/`Grep` rule
+matched where the documentation says it matches nothing. The fifth was the
+documented extra turn after a `run_in_background` command finishes, which had
+no implementation on the path every Anthropic-shaped `--print` run takes: both
+headless drivers declare the exit wait in a `defer`, so the command was
+collected after the result line with no loop left to report it. One lane
+carried no scripted scenario and cut per-request weight and sampling
+temperature: the turn's task was restated in `[WORKING_CONTEXT]` every round
+instead of appearing once and last, the fixed continuation rules rode the
+per-round delta rather than the cached prefix, and the agent loop inherited
+`ModelRequest`'s 0.2 struct default rather than deciding a temperature, with
+the GLM family carrying no tuning profile at all. See the 0.12.99 section of
+`CHANGELOG.md`.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
