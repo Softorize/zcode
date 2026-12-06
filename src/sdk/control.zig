@@ -685,7 +685,11 @@ pub fn dispatchLiveControl(
             fnptr(mutator.ctx) catch |err| {
                 return errorResponseFromErr(allocator, req.request_id, err);
             };
-            return encodeSuccessResponse(allocator, req.request_id, "");
+            // The interrupt RECEIPT, not a bare success. See
+            // `encodeInterruptReceipt` for why `still_queued` is empty.
+            const receipt = try encodeInterruptReceipt(allocator, &.{});
+            defer allocator.free(receipt);
+            return encodeSuccessResponse(allocator, req.request_id, receipt);
         },
         .set_permission_mode => {
             const mode = parseStringField(req.raw_request, "mode") orelse
@@ -725,6 +729,45 @@ pub fn dispatchLiveControl(
             return encodeErrorResponse(allocator, req.request_id, msg, &.{});
         },
     }
+}
+
+/// Encode the `SDKControlInterruptResponse` receipt that rides inside a
+/// successful `interrupt` control_response -- the payload the
+/// `interrupt_receipt_v1` capability promises, in place of the empty success
+/// payload a pre-receipt CLI answered with ("Earlier CLIs answer the interrupt
+/// with an empty success payload, so `interrupt()` resolves to `undefined`").
+///
+/// `still_queued` is "the UUIDs of the user messages that were pending when
+/// the interrupt arrived: messages still in the queue, plus any messages
+/// Claude Code had already taken off the queue for the next turn".
+///
+/// zcode's stream-json input loop (`structured_io.runDispatchLoop`) is
+/// strictly serial: it reads one line, runs that turn to completion, and only
+/// then reads the next line. There is no main-thread message queue, so an
+/// `interrupt` is read between turns and nothing can be pending when it
+/// arrives -- hence the one caller passes an empty slice, which the docs
+/// explicitly allow ("Only messages that were enqueued with a UUID appear. An
+/// empty array doesn't mean nothing else will run"). The parameter exists so
+/// that a future queue fills the receipt here rather than re-deriving the
+/// shape; whoever adds that queue has to pass its UUIDs through.
+///
+/// `cancelled` is deliberately absent: it belongs to `cancel_queued: true`,
+/// which is the separate `interrupt_cancel_queued_v1` capability this build
+/// does NOT advertise, so the field is ignored the way the docs say an older
+/// CLI ignores it. Caller owns the result.
+pub fn encodeInterruptReceipt(allocator: std.mem.Allocator, still_queued: []const []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    const w = out.writer();
+
+    try w.writeAll("{\"still_queued\":[");
+    for (still_queued, 0..) |uuid, idx| {
+        if (idx != 0) try w.writeAll(",");
+        try writeJsonString(w, uuid);
+    }
+    try w.writeAll("]}");
+
+    return allocator.dupe(u8, out.items());
 }
 
 /// Build an error response from a Zig error value, embedding the error name so
@@ -1627,6 +1670,26 @@ test "dispatchLiveControl: interrupt sets the abort flag and returns success" {
     const resp = p.value.object.get("response").?.object;
     try testing.expectEqualStrings("success", resp.get("subtype").?.string);
     try testing.expectEqualStrings("ri1", resp.get("request_id").?.string);
+
+    // agent-sdk/typescript, `SDKControlInterruptResponse`: the success payload
+    // is the interrupt receipt, not the empty payload a pre-receipt CLI sent
+    // ("Earlier CLIs answer the interrupt with an empty success payload, so
+    // `interrupt()` resolves to `undefined`"). This is the behaviour
+    // `system:init`'s `interrupt_receipt_v1` capability advertises.
+    const receipt = resp.get("response").?.object;
+    try testing.expect(receipt.get("still_queued").? == .array);
+    try testing.expectEqual(@as(usize, 0), receipt.get("still_queued").?.array.items.len);
+    // `cancelled` belongs to interrupt_cancel_queued_v1, which this build does
+    // not advertise, so it must not appear.
+    try testing.expect(receipt.get("cancelled") == null);
+}
+
+test "encodeInterruptReceipt: lists the pending user-message uuids it is handed" {
+    const allocator = testing.allocator;
+    const pending = [_][]const u8{ "uuid-a", "uuid-b" };
+    const receipt = try encodeInterruptReceipt(allocator, &pending);
+    defer allocator.free(receipt);
+    try testing.expectEqualStrings("{\"still_queued\":[\"uuid-a\",\"uuid-b\"]}", receipt);
 }
 
 test "dispatchLiveControl: set_max_thinking_tokens parses an integer and a null clear" {
