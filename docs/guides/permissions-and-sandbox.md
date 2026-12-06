@@ -311,6 +311,26 @@ minus four things:
    postures. This is the control to reach for to keep a variable neither floor
    knows about out of a command.
 
+### Capping how often a script may run
+
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` has a companion that bounds *invocations*
+rather than environments: `CLAUDE_CODE_SCRIPT_CAPS`, a JSON object of
+`{"<substring>": <limit>}` entries that is in force only while the scrub is
+set. Each key is matched as a substring of the command text, so
+`{"deploy.sh": 2}` lets a session run `sh ./deploy.sh`, `bash
+/opt/release/deploy.sh` and `./deploy.sh $(hostname)` twice between them, and
+refuses the third. A refused command is **not spawned**: the model gets a
+`tool_result` carrying `is_error: true` and a `[script_cap_reached=true]` line
+naming the key and its limit.
+
+Two deliberate choices. A cap value that is not an integer counts as `0` rather
+than as "no cap", so a typo refuses the command instead of silently retiring
+the control; a value that is not a JSON object at all names no script and is
+ignored with a warning. And runtime fan-out is not detected -- a single
+`xargs -n1 ./deploy.sh` or `find . -name '*.sh' -exec {} \;` is one invocation
+as far as the counter is concerned -- so this is defence in depth over the
+permission rules, not a replacement for them.
+
 ### Letting a file tool out of the working directories
 
 An `Edit(*)`, `Write(*)` or `NotebookEdit(*)` allow rule pre-approves that
