@@ -47,6 +47,10 @@ policy) - see [Configuration](../reference/configuration.md).
 | `http` | an HTTP request | 10 minutes |
 | `mcp_tool` | a tool on a connected MCP server | 10 minutes |
 
+A hook's own `timeout` (in seconds) overrides its type default. `SessionEnd` is
+the one event with a second, tighter bound on top of that - see
+[the SessionEnd exit budget](#sessionend-hooks-share-an-exit-budget).
+
 ### Events
 
 Keys are PascalCase. **Blocking** means exit code 2 (or a
@@ -276,6 +280,55 @@ in both interactive and `zcode -p` runs. A round that only called tools, with
 no text to display, fires nothing. `index` is a JSON number and `final` a JSON
 boolean, so the documented `if .final` end-of-message test works; `final`, not
 a non-empty `delta`, is the signal. Output and exit code are ignored.
+
+### `Stop` and `SubagentStop` carry the turn's final text
+
+Both events carry `last_assistant_message` - the final assistant text of the
+turn that just ended, read from the live conversation. Use it rather than
+opening `transcript_path`: the transcript is written asynchronously and can lag
+what the model just said, so a hook that reads the file sometimes logs the
+*previous* answer.
+
+Both also carry `stop_hook_active`, a JSON boolean. It is `false` on the first
+stop of a turn and `true` when the turn is only still running because a `Stop`
+hook blocked and forced a continuation, so the documented loop guard works:
+
+```sh
+[ "$(jq -r .stop_hook_active)" = true ] && exit 0
+```
+
+`SubagentStop` adds `agent_transcript_path` alongside `transcript_path`. They
+are different files: `transcript_path` is the main session's, and
+`agent_transcript_path` is the finished subagent's own, written in a nested
+`subagents/` folder beside it. The subagent's records carry
+`"isSidechain": true`, and a subagent transcript is not offered by
+`zcode session list` or `--resume` - it is the sidechain of the turn that
+delegated, not a conversation of its own. It is swept by the same retention
+window as any other transcript.
+
+### `SessionEnd` hooks share an exit budget
+
+`SessionEnd` runs while the user is waiting for the process to go away, so the
+10-minute `command` default would be a hang rather than a backstop. The whole
+`SessionEnd` hook set therefore shares one wall-clock budget, which starts when
+the first of them runs:
+
+- **1.5 seconds** by default.
+- Raised to the highest `timeout` declared by a `SessionEnd` hook **in a
+  settings file**, up to 60 seconds. A plugin's `timeout` never raises it, and
+  neither does a skill- or agent-frontmatter one: an installed plugin must not
+  be able to hold a session open on exit.
+- `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` overrides the budget outright. It
+  is a ceiling, not a floor - it caps a hook that asked for longer, and it is
+  not bound by the 60-second limit on the automatic raise. It is also the
+  effective timeout for each hook that declares none of its own. `0` means
+  "exit now"; an unparseable value is ignored.
+
+Each hook is bounded by whichever is smaller, its own timeout or what the
+budget has left, so a slow first hook shortens the ones after it. A hook cut
+off by the budget is a timed-out hook: non-blocking, and the session still
+exits `success`. An `async` hook is not charged to the budget, because nothing
+waits on it.
 
 ### A blocking `TaskCreated` hook returns the tool's *error*
 

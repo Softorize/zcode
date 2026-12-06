@@ -72,6 +72,169 @@ pub fn computeTimeoutMs(hook_type: hook_config.HookType, timeout_s: ?u32) u64 {
     };
 }
 
+/// The SessionEnd exit budget, in milliseconds, when nothing raises it.
+///
+/// env-vars, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`: "Override the time
+/// budget in milliseconds for SessionEnd hooks. The value is also the timeout
+/// for each hook that sets no timeout of its own. Applies to session exit ...
+/// By default the budget is 1.5 seconds, automatically raised to the highest
+/// per-hook timeout configured in settings files, up to 60 seconds. Timeouts
+/// on plugin-provided hooks do not raise the budget."
+///
+/// It exists because SessionEnd runs while the user is waiting for the process
+/// to go away. Every other event's hooks run inside a turn, where the ordinary
+/// 10-minute command default is a backstop; at exit it would be a hang, so the
+/// default here is short and only a settings file -- never a plugin -- may
+/// lengthen it.
+pub const SESSION_END_DEFAULT_BUDGET_MS: u64 = 1_500;
+
+/// The ceiling on the AUTOMATIC raise: "automatically raised to the highest
+/// per-hook timeout configured in settings files, **up to 60 seconds**". An
+/// explicit `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` is not bound by it --
+/// that value is the operator stating the budget outright, which is the one
+/// thing the variable is for.
+pub const SESSION_END_MAX_RAISED_BUDGET_MS: u64 = 60_000;
+
+/// The documented override/ceiling for the SessionEnd budget.
+pub const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
+
+/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a budget, or null when it is
+/// unset or unparseable.
+///
+/// `0` is honoured as itself ("run no SessionEnd hook to completion"), not
+/// treated as unset: an operator who writes `0` is asking for the session to
+/// exit immediately, and silently restoring the 1.5s default would be the
+/// opposite of what the variable is for. A non-numeric value is ignored rather
+/// than fatal -- a typo in an env var must not stop a session from exiting.
+fn sessionEndBudgetEnvMs() ?u64 {
+    const raw = env_mod.getenv(SESSION_END_BUDGET_ENV) orelse return null;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
+}
+
+/// `forEachConfiguredDefs` visitor that answers "how high may the SessionEnd
+/// exit budget be raised?".
+///
+/// Only a def from a settings file counts, which is the whole discriminator
+/// the documented last sentence asks for: "Timeouts on plugin-provided hooks
+/// do not raise the budget." Without it an installed plugin could hold a
+/// session open on exit for as long as its own `timeout` asked, which is
+/// exactly the thing a budget exists to stop -- and it is not a thing the user
+/// configured, which is why a plugin's value is the one that does not count.
+///
+/// Session-scoped (skill / agent frontmatter) registrations do not raise it
+/// either: the sentence names settings FILES, and frontmatter is no more the
+/// operator's own statement of an exit budget than a plugin's manifest is.
+const SessionEndBudgetProbe = struct {
+    highest_settings_timeout_ms: u64 = 0,
+
+    fn visit(
+        self: *SessionEndBudgetProbe,
+        allocator: std.mem.Allocator,
+        defs: []const hook_config.HookDef,
+        origin: DefOrigin,
+    ) !void {
+        _ = allocator;
+        if (origin != .settings) return;
+        for (defs) |def| {
+            if (def.event != .session_end) continue;
+            const secs = def.timeout_s orelse continue;
+            const ms = @as(u64, secs) * std.time.ms_per_s;
+            if (ms > self.highest_settings_timeout_ms) self.highest_settings_timeout_ms = ms;
+        }
+    }
+};
+
+/// A wall-clock budget one dispatch's whole hook set shares.
+///
+/// Mutable and passed by pointer (`HookContext.exit_budget`) because the
+/// deadline is armed LAZILY, on the first hook that is actually about to run,
+/// and not when the dispatch starts. That distinction is the difference
+/// between a budget and a coin toss: between `run` and the first spawn sit the
+/// policy snapshot, the legacy `.sh` scan, every settings file in every scope,
+/// the trust fingerprints and -- the expensive one -- plugin discovery, and
+/// with the deadline armed up front a 1.5-second budget could be entirely
+/// spent before any hook existed, so the hook was handed 1ms and killed before
+/// its first line. The documented budget is "the time budget for SessionEnd
+/// hooks", not for finding them.
+///
+/// Once armed it is absolute, so the hooks after the first get only what their
+/// predecessors left -- which is what makes it one budget for the set rather
+/// than a per-hook allowance repeated N times.
+pub const ExitBudget = struct {
+    /// What the whole set gets, from the moment the first hook runs.
+    total_ms: u64,
+    /// Absolute monotonic deadline, null until the first `remainingMs` call
+    /// arms it.
+    deadline_ns: ?u64 = null,
+
+    /// Milliseconds left, arming the budget on first use.
+    pub fn remainingMs(self: *ExitBudget) u64 {
+        const now = clock.monotonicNanos();
+        const deadline = self.deadline_ns orelse {
+            self.deadline_ns = now +| (self.total_ms *| std.time.ns_per_ms);
+            return self.total_ms;
+        };
+        return if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0;
+    }
+};
+
+/// Bound one hook's own timeout by what is left of the dispatch's shared
+/// budget, when there is one.
+///
+/// The whole of the documented budget rule falls out of this `@min`:
+///
+///   * a hook that declares no timeout of its own carries the per-type
+///     default (10 minutes for a command), so the budget is what it actually
+///     gets -- "the value is also the timeout for each hook that sets no
+///     timeout of its own";
+///   * a hook that declares MORE than the budget is cut off at the budget --
+///     the env var "outranks" a per-hook value instead of being a floor under
+///     it;
+///   * a hook that declares LESS keeps its own shorter timeout, because the
+///     budget is a ceiling and never a grant;
+///   * and with several hooks, each one is bounded by the time its
+///     predecessors left, which is what makes the budget a budget rather than
+///     a per-hook allowance repeated N times.
+///
+/// Floored at 1ms rather than 0: an exhausted budget means "stop now", and
+/// `std.process.run` is handed this as a duration, where 0 is the one value
+/// whose meaning ("no wait at all" vs "no limit") is not worth depending on.
+/// A 1ms hook is spawned and immediately reaped, which is the same
+/// observable outcome -- `timed_out`, a non-blocking error -- as not running
+/// it.
+///
+/// `remaining_ms` rather than an `*ExitBudget`, so the precedence is pure and
+/// unit-testable without a clock or a spawn.
+pub fn clampToExitBudget(timeout_ms: u64, remaining_ms: ?u64) u64 {
+    const remaining = remaining_ms orelse return timeout_ms;
+    return @max(1, @min(timeout_ms, remaining));
+}
+
+/// What is left of `ctx`'s shared budget, or null when this dispatch has none.
+fn exitBudgetRemainingMs(ctx: HookContext) ?u64 {
+    const budget = ctx.exit_budget orelse return null;
+    return budget.remainingMs();
+}
+
+/// The wall-clock budget this session's SessionEnd hooks share, in ms.
+///
+/// See `SESSION_END_DEFAULT_BUDGET_MS` for the documented rule. The order here
+/// IS that precedence, and the env var is a CEILING rather than a floor: an
+/// operator who bounds how long a session takes to exit needs that bound to
+/// outrank whatever a settings file asked for, not to be the minimum under it.
+/// So the variable returns outright, before the settings scan is even paid
+/// for.
+///
+/// Errors in the walk degrade to "nothing raises it", i.e. the short default:
+/// an unreadable settings file must not be able to lengthen the exit.
+pub fn sessionEndBudgetMs(allocator: std.mem.Allocator, cwd: []const u8) u64 {
+    if (sessionEndBudgetEnvMs()) |ms| return ms;
+    var probe: SessionEndBudgetProbe = .{};
+    forEachConfiguredDefs(allocator, cwd, &probe) catch {};
+    const raised = @min(probe.highest_settings_timeout_ms, SESSION_END_MAX_RAISED_BUDGET_MS);
+    return @max(SESSION_END_DEFAULT_BUDGET_MS, raised);
+}
+
 pub const HookScope = enum {
     user,
     workspace,
@@ -229,7 +392,50 @@ pub const HookContext = struct {
     // semantics ("fires instead of Stop when an API error ended the turn").
     error_message: []const u8 = "",
     error_details: []const u8 = "",
+    /// The final assistant text of the turn (or, on SubagentStop, of the
+    /// delegated run) that just ended. Carried by Stop, SubagentStop and
+    /// StopFailure, which is the whole reason it exists: "hooks that need the
+    /// final assistant text of the current turn should use
+    /// `last_assistant_message` on Stop and SubagentStop instead of reading
+    /// the transcript", because "the transcript file is written
+    /// asynchronously and may lag the in-memory conversation". A hook that
+    /// read the transcript instead would race the writer and sometimes see
+    /// the previous turn's answer.
     last_assistant_message: []const u8 = "",
+    /// Stop / SubagentStop's loop guard: true when this dispatch is happening
+    /// because a Stop hook already blocked once and the turn was resumed.
+    /// Plain `bool` rather than `?bool` because the two events that carry it
+    /// always carry it -- `buildEventPayload` emits `false` on a first stop
+    /// rather than omitting the key, so the documented
+    /// `if (.stop_hook_active) exit 0` guard can be written at all.
+    stop_hook_active: bool = false,
+    /// A wall-clock budget EVERY hook of this dispatch shares, after which no
+    /// hook of it keeps running.
+    ///
+    /// It is not a per-hook timeout -- those stay `def.timeout_s` /
+    /// `computeTimeoutMs` -- but a ceiling over the whole set: each hook is
+    /// bounded by whichever of the two is smaller, and the ones that run last
+    /// get only what the ones before them left. That is what makes it
+    /// expressible that "the value is also the timeout for each hook that
+    /// sets no timeout of its own" and that the budget caps a hook which
+    /// asked for longer, in one rule rather than two.
+    ///
+    /// Set by `run` for SessionEnd, where the user is waiting on the process
+    /// to exit (see `SESSION_END_DEFAULT_BUDGET_MS`), and null everywhere
+    /// else -- every other event's hooks run inside a turn and keep the
+    /// ordinary per-type defaults. A caller may pass one explicitly; `run`
+    /// then leaves it alone.
+    ///
+    /// A POINTER, and the one mutable thing on this context, because the
+    /// budget has to be shared across the dispatch's hooks rather than copied
+    /// per hook -- see `ExitBudget`. It points at storage owned by `run`'s
+    /// frame, which outlives the whole dispatch.
+    exit_budget: ?*ExitBudget = null,
+    /// SubagentStop only: the finished subagent's OWN transcript path, which
+    /// is a different file from `transcript_path` (the main session's) and
+    /// lives in the nested `subagents/` folder `session/store.zig` resolves
+    /// a marked subagent session into.
+    agent_transcript_path: []const u8 = "",
     // MessageDisplay only: the batch's `index`/`final`/`delta` plus the
     // message's own `message_id`. See `hook_io.LifecycleFields` for the
     // documented meaning of each, and `agent_runtime.fireMessageDisplayHook`
@@ -623,6 +829,39 @@ fn buildEventPayload(allocator: std.mem.Allocator, ctx: HookContext) ![]u8 {
             fields.@"error" = nonEmptyOrNull(ctx.error_message);
             fields.error_details = nonEmptyOrNull(ctx.error_details);
             fields.last_assistant_message = nonEmptyOrNull(ctx.last_assistant_message);
+        },
+        // Stop / SubagentStop. Both had NO arm at all, so both fell to the
+        // `else` below and shipped nothing beyond the common fields -- the two
+        // events whose documented input is the reason `last_assistant_message`
+        // exists ("hooks that need the final assistant text of the current
+        // turn should use `last_assistant_message` on Stop and SubagentStop
+        // instead of reading the transcript", since "the transcript file is
+        // written asynchronously and may lag the in-memory conversation") sent
+        // neither it nor the loop guard every documented Stop hook opens with.
+        //
+        // `stop_hook_active` is set unconditionally, not filtered the way the
+        // string fields are: the key is emitted on every dispatch of these two
+        // events, `false` included, because `if .stop_hook_active then exit 0`
+        // is the documented way to keep a blocking Stop hook from looping and
+        // an absent key makes that test unwritable.
+        //
+        // `last_assistant_message` IS optional -- a turn that produced no
+        // assistant text has no final message to report, and an empty string
+        // would read as "the assistant said nothing" rather than "there was
+        // nothing to say".
+        .stop => {
+            fields.stop_hook_active = ctx.stop_hook_active;
+            fields.last_assistant_message = nonEmptyOrNull(ctx.last_assistant_message);
+        },
+        // SubagentStop adds the second transcript: "the `transcript_path` is
+        // the main session's transcript, while `agent_transcript_path` is the
+        // subagent's own transcript stored in a nested `subagents/` folder."
+        // `agent_id` / `agent_type`, the event's other two documented fields,
+        // are base fields and already emitted by `writeBaseFields`.
+        .subagent_stop => {
+            fields.stop_hook_active = ctx.stop_hook_active;
+            fields.last_assistant_message = nonEmptyOrNull(ctx.last_assistant_message);
+            fields.agent_transcript_path = nonEmptyOrNull(ctx.agent_transcript_path);
         },
         // MessageDisplay: the batch triple plus the message's id. `delta`
         // deliberately does NOT go through `nonEmptyOrNull` -- an empty delta
@@ -1063,11 +1302,33 @@ pub fn hasConfiguredEvent(allocator: std.mem.Allocator, cwd: []const u8, event: 
     return probe.found;
 }
 
+/// Which KIND of source a batch of defs handed to a `forEachConfiguredDefs`
+/// visitor came from.
+///
+/// The walk reads three kinds of source and a visitor can need to tell them
+/// apart: the SessionEnd exit budget may be raised by a settings file and
+/// explicitly may not be raised by a plugin (see `SessionEndBudgetProbe`).
+/// It is passed as an argument rather than read off `def.source`, because
+/// `hook_config.parse` reads a settings-SHAPED document and so tags every def
+/// it parses `.settings` -- including a plugin's `hooks/hooks.json`, which is
+/// documented as being in exactly that shape. Only the walk knows which file
+/// it just opened.
+pub const DefOrigin = enum {
+    /// A `settings.json` of any scope (user / project / local / policy /
+    /// `--settings`).
+    settings,
+    /// An enabled plugin's `hooks/hooks.json`.
+    plugin,
+    /// A skill- or agent-frontmatter registration, live for this session only.
+    session,
+};
+
 /// Visit every hook DEF this session would consider at fire time, source by
 /// source, under the same disable/policy/trust gates `runConfiguredFromSources`
 /// applies.
 ///
-/// `visitor` is anything with `fn visit(self: *@This(), allocator, defs) !void`.
+/// `visitor` is anything with
+/// `fn visit(self: *@This(), allocator, defs, origin: DefOrigin) !void`.
 /// Factored out of `fileChangedWatchNames` when `hasConfiguredEvent` needed the
 /// identical walk: two copies of this traversal would have been two places for
 /// a gate to be forgotten, and a missed gate here means a session polls (or
@@ -1100,7 +1361,7 @@ fn forEachConfiguredDefs(
             defer allocator.free(data);
             var cfg = hook_config.parse(allocator, data) catch continue;
             defer cfg.deinit();
-            try visitor.visit(allocator, cfg.defs);
+            try visitor.visit(allocator, cfg.defs, .settings);
         }
     }
 
@@ -1117,7 +1378,7 @@ fn forEachConfiguredDefs(
                 defer allocator.free(data);
                 var cfg = hook_config.parse(allocator, data) catch continue;
                 defer cfg.deinit();
-                try visitor.visit(allocator, cfg.defs);
+                try visitor.visit(allocator, cfg.defs, .plugin);
             }
         } else |_| {}
     }
@@ -1126,7 +1387,7 @@ fn forEachConfiguredDefs(
     // wholesale under `policy_scope_only` for the same reason
     // `runConfiguredFromSources` skips them.
     if (!gate.policy_scope_only) {
-        try visitor.visit(allocator, session_hooks.instance.all());
+        try visitor.visit(allocator, session_hooks.instance.all(), .session);
     }
 }
 
@@ -1135,7 +1396,16 @@ const WatchNameCollector = struct {
     allocator: std.mem.Allocator,
     out: std.ArrayList([]u8) = .empty,
 
-    fn visit(self: *WatchNameCollector, allocator: std.mem.Allocator, defs: []const hook_config.HookDef) !void {
+    fn visit(
+        self: *WatchNameCollector,
+        allocator: std.mem.Allocator,
+        defs: []const hook_config.HookDef,
+        origin: DefOrigin,
+    ) !void {
+        // Every source names watch files: a plugin's `hooks/hooks.json` is
+        // "the same shape as the `hooks` object in `settings.json`", and a
+        // skill's frontmatter FileChanged hook has to be watched for too.
+        _ = origin;
         try appendWatchNames(allocator, &self.out, defs);
     }
 
@@ -1153,8 +1423,15 @@ const EventProbe = struct {
     event: HookEvent,
     found: bool = false,
 
-    fn visit(self: *EventProbe, allocator: std.mem.Allocator, defs: []const hook_config.HookDef) !void {
+    fn visit(
+        self: *EventProbe,
+        allocator: std.mem.Allocator,
+        defs: []const hook_config.HookDef,
+        origin: DefOrigin,
+    ) !void {
         _ = allocator;
+        // "Is anybody listening" is true of any source.
+        _ = origin;
         for (defs) |def| {
             if (def.event == self.event) {
                 self.found = true;
@@ -1614,7 +1891,20 @@ pub fn runTaskCompletedHook(
 /// (cli-headless-07) with what happened. The dispatch itself is unchanged --
 /// `runDispatch` below is the original body -- so an error path reports
 /// nothing and behaves exactly as it did before.
-pub fn run(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+pub fn run(allocator: std.mem.Allocator, ctx_in: HookContext) !HookRunResult {
+    var ctx = ctx_in;
+    // Arm the SessionEnd exit budget here, in the one funnel every hook event
+    // of every source passes through, so a settings hook, a plugin's
+    // `hooks/hooks.json` hook and a frontmatter hook all answer to the same
+    // deadline -- and so the budget is computed ONCE per dispatch rather than
+    // re-derived per hook, which would hand each hook the full budget again
+    // and make "the budget" mean nothing with more than one hook configured.
+    // See `HookContext.exit_budget` and `sessionEndBudgetMs`.
+    var session_end_budget: ExitBudget = .{ .total_ms = 0 };
+    if (ctx.event == .session_end and ctx.exit_budget == null) {
+        session_end_budget.total_ms = sessionEndBudgetMs(allocator, ctx.cwd);
+        ctx.exit_budget = &session_end_budget;
+    }
     const result = try runDispatch(allocator, ctx);
     if (event_observer) |obs| obs.onEvent(obs.ctx, .{
         .event = ctx.event,
@@ -2560,7 +2850,7 @@ fn processDef(
             var field_table = hook_exec_mcp_tool.buildFields(allocator, ctx.tool_name, ctx.tool_args) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer field_table.deinit();
-            const mcp_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
+            const mcp_timeout_ms = clampToExitBudget(computeTimeoutMs(def.hook_type, def.timeout_s), exitBudgetRemainingMs(ctx));
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
             var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
@@ -2672,6 +2962,13 @@ fn processDef(
     // later drains finished background hooks via
     // async_hook_registry.checkResponses. A spawn failure degrades to
     // "skip this hook" rather than crashing the turn.
+    //
+    // A shared exit budget (`ctx.exit_budget`) deliberately does NOT bound
+    // this branch: the budget is how long the session WAITS on its hooks, and
+    // an `async` hook is the one kind nothing waits on. Charging it to the
+    // budget would shorten the synchronous hooks after it for a run that never
+    // delayed the exit, and bounding it to a 1.5-second exit budget would make
+    // `async` mean the opposite of what it says.
     if (def.is_async or def.async_rewake) {
         spawnAsyncCommand(allocator, def, sessionCwd(ctx), ctx.cwd, zcode_home, payload, engine_event, plugin_origin) catch {};
         return null;
@@ -2686,6 +2983,13 @@ fn processDef(
     // in seconds) overrides the command default; on expiry the hook is a
     // non-blocking error (continue to the next hook), matching the
     // reference's cancelled/abort outcome.
+    // The hook's OWN budget. A shared dispatch budget (`ctx.exit_budget`) is
+    // applied by `runCommandWithStdin` immediately before the spawn rather
+    // than here, so the payload temp file, the env map and the project-dir
+    // resolution between the two are not charged to it. Those are file I/O,
+    // and on a loaded machine they are a material slice of a 1.5-second
+    // SessionEnd budget -- charged here, the hook could be killed before its
+    // first line for reasons that have nothing to do with the hook.
     const cmd_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
     // hooks-permissions-07 / -missed-163: a `script` hook, or a `command` hook
     // carrying exec-form `args`, is spawned directly (no shell) so its args
@@ -2714,7 +3018,7 @@ fn processDef(
         }
         break :blk def.body;
     };
-    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, sessionCwd(ctx), ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms, plugin_origin) catch
+    const run_res = runCommandWithStdin(allocator, command_path, def.args, direct_spawn, sessionCwd(ctx), ctx.cwd, zcode_home, payload, engine_event, cmd_timeout_ms, ctx.exit_budget, plugin_origin) catch
         return failureResult(allocator, ctx, def, last_output, failed, "could not start");
     defer allocator.free(run_res.stdout);
     defer allocator.free(run_res.stderr);
@@ -3335,7 +3639,7 @@ fn writeInlineScriptTempFile(allocator: std.mem.Allocator, home: []const u8, scr
 /// `$CLAUDE_PROJECT_DIR` is resolved from, which does not: see `sessionCwd`
 /// and `resolveProjectDir`. The two are the same string for every session that
 /// never entered a worktree.
-fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, project_cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64, plugin_origin: ?PluginOrigin) !CommandResult {
+fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: []const []const u8, direct: bool, cwd: []const u8, project_cwd: []const u8, home: []const u8, payload: []const u8, event: HookEvent, timeout_ms: u64, exit_budget: ?*ExitBudget, plugin_origin: ?PluginOrigin) !CommandResult {
     const nonce = clock.nowNanos();
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}/.hook-input-{x}.json", .{ home, nonce });
     defer allocator.free(tmp_path);
@@ -3406,13 +3710,26 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     // Task 8: bound the hook's wall-clock. error.Timeout means the runner
     // already reaped the killed child (no manual wait); surface it as a
     // non-blocking timed_out result so a hung hook cannot stall the agent.
+    //
+    // A shared dispatch budget is folded in HERE, at the last statement before
+    // the spawn, so everything this function did to prepare the child (the
+    // payload temp file, the env map, the project-dir resolution, the
+    // `CLAUDE_ENV_FILE` creation) is not charged against it -- the budget is
+    // for running the hooks, not for getting ready to. It also arms the budget
+    // on first use, so the clock starts at the first hook's spawn and each
+    // later hook of the same dispatch gets only what is left.
+    // See `ExitBudget`.
+    const effective_timeout_ms = clampToExitBudget(
+        timeout_ms,
+        if (exit_budget) |b| b.remainingMs() else null,
+    );
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv_storage.items,
         .cwd = .{ .path = cwd },
         .environ_map = &env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
-        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = effective_timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
     }) catch |err| switch (err) {
         error.Timeout => {
             if (env_file) |f| {
@@ -8956,4 +9273,340 @@ test "bench-r19: CLAUDE_PLUGIN_DATA is the id-keyed directory that outlives the 
     const listed = try plugins.list(alloc, cwd);
     defer plugins.freeList(alloc, listed);
     for (listed) |p| try testing.expect(!std.mem.eql(u8, p.name, "data"));
+}
+
+test "bench-r23: a Stop hook's payload carries last_assistant_message and stop_hook_active" {
+    // hooks, "Common fields": "Hooks that need the final assistant text of
+    // the current turn should use `last_assistant_message` on Stop and
+    // SubagentStop instead of reading the transcript", because "the
+    // transcript file is written asynchronously and may lag the in-memory
+    // conversation". Stop's own input also carries `stop_hook_active`, "`true`
+    // when Claude Code is already continuing as a result of a Stop hook".
+    //
+    // Both were absent: `buildEventPayload` had no `.stop` arm at all, so the
+    // event shipped only the common fields and neither documented field
+    // existed on the wire. Pins the parity-bench scenario
+    // `hooks/stop-hook-payload-carries-the-last-assistant-message`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "stop.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    // First stop of the turn: no Stop hook has blocked yet.
+    {
+        var result = try run(alloc, .{
+            .event = .stop,
+            .cwd = cwd,
+            .last_assistant_message = "The marker is BENCH-STOP-UNIT.",
+            .stop_hook_active = false,
+        });
+        defer result.deinit(alloc);
+        try testing.expect(result.ran);
+
+        const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
+        defer alloc.free(data);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("Stop", parsed.value.object.get("hook_event_name").?.string);
+        try testing.expectEqualStrings(
+            "The marker is BENCH-STOP-UNIT.",
+            parsed.value.object.get("last_assistant_message").?.string,
+        );
+        // Emitted, and emitted as a JSON boolean -- `if .stop_hook_active` is
+        // the documented guard, so the key has to exist on a first stop and
+        // the string "false" would be truthy in every shell test for it.
+        try testing.expectEqual(false, parsed.value.object.get("stop_hook_active").?.bool);
+    }
+
+    // The re-run after a block: the guard is what tells the hook to stand down.
+    {
+        var result = try run(alloc, .{
+            .event = .stop,
+            .cwd = cwd,
+            .last_assistant_message = "Resumed and finished.",
+            .stop_hook_active = true,
+        });
+        defer result.deinit(alloc);
+        const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
+        defer alloc.free(data);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(true, parsed.value.object.get("stop_hook_active").?.bool);
+    }
+}
+
+test "bench-r23: a SubagentStop hook's payload carries the subagent's reply and its own transcript path" {
+    // hooks, "SubagentStop input": the event receives "`stop_hook_active`,
+    // `agent_id`, `agent_type`, `agent_transcript_path`, and
+    // `last_assistant_message`. The `transcript_path` is the main session's
+    // transcript, while `agent_transcript_path` is the subagent's own
+    // transcript stored in a nested `subagents/` folder. The
+    // `last_assistant_message` field contains the text content of the
+    // subagent's final response."
+    //
+    // Pins the parity-bench scenario
+    // `hooks/subagentstop-payload-carries-the-subagents-final-message`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const sentinel = try std.fs.path.join(alloc, &.{ root, "substop.json" });
+    defer alloc.free(sentinel);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"SubagentStop":[{{"hooks":[{{"type":"command","command":"cat > '{s}'"}}]}}]}}}}
+    , .{sentinel});
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    var result = try run(alloc, .{
+        .event = .subagent_stop,
+        .cwd = cwd,
+        .session_id = "11111111-2222-4333-8444-555555555555",
+        .transcript_path = "/main/11111111-2222-4333-8444-555555555555.jsonl",
+        .agent_id = "agent_1",
+        .agent_type = "bench-reporter",
+        .last_assistant_message = "BENCH-SUBREPORT-UNIT",
+        .agent_transcript_path = "/main/subagents/99999999-2222-4333-8444-555555555555.jsonl",
+    });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(8192));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("SubagentStop", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("BENCH-SUBREPORT-UNIT", parsed.value.object.get("last_assistant_message").?.string);
+    // The two transcripts are DIFFERENT fields and must not be conflated: the
+    // whole point of `agent_transcript_path` is that it is not the session's.
+    try testing.expectEqualStrings(
+        "/main/subagents/99999999-2222-4333-8444-555555555555.jsonl",
+        parsed.value.object.get("agent_transcript_path").?.string,
+    );
+    try testing.expectEqualStrings(
+        "/main/11111111-2222-4333-8444-555555555555.jsonl",
+        parsed.value.object.get("transcript_path").?.string,
+    );
+    try testing.expectEqual(false, parsed.value.object.get("stop_hook_active").?.bool);
+    // The event's other two documented fields come from the base set.
+    try testing.expectEqualStrings("agent_1", parsed.value.object.get("agent_id").?.string);
+    try testing.expectEqualStrings("bench-reporter", parsed.value.object.get("agent_type").?.string);
+}
+
+test "bench-r23: clampToExitBudget is a ceiling over a per-hook timeout, never a grant" {
+    // env-vars, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: the budget "is also
+    // the timeout for each hook that sets no timeout of its own", and an
+    // explicit value outranks a per-hook timeout rather than acting as a
+    // floor under it. Both sentences are this one `@min`.
+
+    // No budget: the hook's own timeout is untouched.
+    try testing.expectEqual(@as(u64, COMMAND_HOOK_TIMEOUT_MS), clampToExitBudget(COMMAND_HOOK_TIMEOUT_MS, null));
+
+    // A hook that declared nothing carries the 10-minute command default, so
+    // the budget is what it actually gets.
+    try testing.expectEqual(@as(u64, 1_500), clampToExitBudget(COMMAND_HOOK_TIMEOUT_MS, 1_500));
+
+    // A hook that asked for 30s under a 2.5s budget is cut off at the budget.
+    try testing.expectEqual(@as(u64, 2_500), clampToExitBudget(30_000, 2_500));
+
+    // A hook that asked for LESS keeps its own shorter timeout: a ceiling is
+    // not a grant.
+    try testing.expectEqual(@as(u64, 800), clampToExitBudget(800, 2_500));
+
+    // An exhausted budget stops the next hook now, and never asks
+    // `std.process.run` for a zero-length timeout.
+    try testing.expectEqual(@as(u64, 1), clampToExitBudget(30_000, 0));
+}
+
+test "bench-r23: an ExitBudget arms on first use, so discovery is not charged to it" {
+    // The budget is "the time budget for SessionEnd hooks", not for finding
+    // them. Armed at creation, the settings walk + trust fingerprints +
+    // plugin discovery between `run` and the first spawn could eat a
+    // 1.5-second budget whole and the hook would be killed before its first
+    // line -- which is exactly what happened before the arming was made lazy.
+    var budget: ExitBudget = .{ .total_ms = 1_500 };
+    try testing.expect(budget.deadline_ns == null);
+    // The first reading is the WHOLE budget, however long the caller spent
+    // getting here.
+    try testing.expectEqual(@as(u64, 1_500), budget.remainingMs());
+    try testing.expect(budget.deadline_ns != null);
+    // And from then on it is absolute, so later hooks get only what is left.
+    try testing.expect(budget.remainingMs() <= 1_500);
+}
+
+test "bench-r23: the SessionEnd budget defaults to 1.5s and only a settings timeout raises it" {
+    // env-vars, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "By default the
+    // budget is 1.5 seconds, automatically raised to the highest per-hook
+    // timeout configured in settings files, up to 60 seconds. Timeouts on
+    // plugin-provided hooks do not raise the budget."
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Nothing configured at all: the documented default.
+    try testing.expectEqual(SESSION_END_DEFAULT_BUDGET_MS, sessionEndBudgetMs(alloc, cwd));
+
+    // A SessionEnd hook with no timeout of its own does not raise it either --
+    // there is no per-hook value to raise it to.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"true"}]}]}}
+    );
+    try testing.expectEqual(SESSION_END_DEFAULT_BUDGET_MS, sessionEndBudgetMs(alloc, cwd));
+
+    // A settings file's own `timeout` raises it, and the highest one wins.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"true","timeout":10},{"type":"command","command":"false","timeout":4}]}]}}
+    );
+    try testing.expectEqual(@as(u64, 10_000), sessionEndBudgetMs(alloc, cwd));
+
+    // ...up to 60 seconds.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"true","timeout":600}]}]}}
+    );
+    try testing.expectEqual(SESSION_END_MAX_RAISED_BUDGET_MS, sessionEndBudgetMs(alloc, cwd));
+
+    // A timeout on an event that is NOT SessionEnd is irrelevant: the budget
+    // is the exit budget, not the session's longest hook.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true","timeout":45}]}]}}
+    );
+    try testing.expectEqual(SESSION_END_DEFAULT_BUDGET_MS, sessionEndBudgetMs(alloc, cwd));
+
+    // And a PLUGIN's SessionEnd timeout does not raise it: an installed
+    // plugin must not be able to hold a session open on exit.
+    try writeUserPluginHooksFile(
+        &tmp,
+        "endplug",
+        "benchendplug",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"true","timeout":30}]}]}}
+    ,
+        "#!/bin/sh\nexit 0\n",
+    );
+    try testing.expectEqual(SESSION_END_DEFAULT_BUDGET_MS, sessionEndBudgetMs(alloc, cwd));
+    // The plugin IS discovered and would have run -- the exclusion is about
+    // its timeout, not about the hook.
+    try testing.expect(hasConfiguredEvent(alloc, cwd, .session_end));
+}
+
+test "bench-r23: CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS outranks a per-hook timeout" {
+    // env-vars: "Override the time budget in milliseconds for SessionEnd
+    // hooks." An operator who sets it to bound how long a session takes to
+    // exit needs it to outrank what a settings file asked for, not to be the
+    // floor under it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // A hook that on its own would raise the budget to thirty seconds.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"true","timeout":30}]}]}}
+    );
+    try testing.expectEqual(@as(u64, 30_000), sessionEndBudgetMs(alloc, cwd));
+
+    // The variable caps it instead.
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "2500");
+    try testing.expectEqual(@as(u64, 2_500), sessionEndBudgetMs(alloc, cwd));
+
+    // It is an outright override, not a maximum: it also RAISES past the
+    // 60-second automatic ceiling, because that ceiling bounds the automatic
+    // raise and this value is the operator stating the budget.
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "90000");
+    try testing.expectEqual(@as(u64, 90_000), sessionEndBudgetMs(alloc, cwd));
+
+    // `0` means "exit now", not "unset".
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "0");
+    try testing.expectEqual(@as(u64, 0), sessionEndBudgetMs(alloc, cwd));
+
+    // A typo must not stop a session from exiting: it is ignored, and the
+    // configured budget stands.
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "soon");
+    try testing.expectEqual(@as(u64, 30_000), sessionEndBudgetMs(alloc, cwd));
+}
+
+test "bench-r23: the SessionEnd budget cuts off a hook that asked for longer" {
+    // The end-to-end shape of the three parity-bench budget scenarios, with
+    // the budget forced low enough to keep the test fast: the hook declares
+    // `timeout: 30`, the variable sets the budget to 250ms, and the dispatch
+    // comes back in a fraction of the thirty seconds the hook asked for.
+    //
+    // The assertion is the ELAPSED time of the dispatch, not a marker file a
+    // long-sleeping hook failed to write: `sh -c 'sleep 30'` execs into
+    // `sleep`, so the kill actually reaps the sleeper, while a compound
+    // command would leave a grandchild holding the pipe open and make the
+    // test's own runtime depend on how the shell reaps it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"sleep 30","timeout":30}]}]}}
+    );
+
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "250");
+    var timer = try clock.Timer.start();
+    var result = try run(alloc, .{ .event = .session_end, .cwd = cwd, .reason = "exit" });
+    defer result.deinit(alloc);
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+
+    // It RAN -- the budget bounds the hook, it does not refuse to start it...
+    try testing.expect(result.ran);
+    // ...and the session did not wait out the thirty seconds the hook asked
+    // for. The bound is generous against a loaded CI box while still being an
+    // order of magnitude below the hook's own timeout, which is the thing
+    // under test.
+    try testing.expect(elapsed_ms < 10_000);
 }

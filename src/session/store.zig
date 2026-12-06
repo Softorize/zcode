@@ -154,6 +154,32 @@ pub const Store = struct {
     ///     `--no-session-persistence` reaches -- refuses an external id, so
     ///     the flag cannot unlink a transcript zcode did not create.
     external_paths: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Session ids whose transcript is a SUBAGENT's own, rather than a
+    /// resumable conversation of its own.
+    ///
+    /// A spawned subagent mints its own `session_id` and so gets its own
+    /// `.jsonl`, but that file is not a session a user resumes: it is the
+    /// sidechain of the turn that delegated to it, and the hooks contract
+    /// says where it lives -- "`agent_transcript_path` is the subagent's own
+    /// transcript stored in a nested `subagents/` folder" (hooks,
+    /// SubagentStop input). `ownedSessionPath` therefore resolves a marked id
+    /// to `<bucket>/subagents/<id>.jsonl`, which is what keeps the main
+    /// session's bucket a list of real sessions while still giving the
+    /// delegated run a transcript a hook can point an auditor at.
+    ///
+    /// Keys are owned and freed in `deinit`. Empty for every store that never
+    /// spawns a subagent, so no pre-existing path resolution changes.
+    subagent_sessions: std.StringHashMapUnmanaged(void) = .empty,
+    /// Guards `subagent_sessions` ONLY.
+    ///
+    /// It is the one map on this Store that is written mid-session, and the
+    /// Store is shared with every background agent's thread -- each of which
+    /// calls `appendTurn` and so reads this map through `ownedSessionPath`.
+    /// A `getOrPut` that rehashes while another thread is reading is not a
+    /// stale answer, it is a corrupt one, so the insert and the lookup are
+    /// both taken under this. `external_paths` needs no such guard: it is
+    /// populated once from `--resume` before any thread exists.
+    subagent_lock: std.Io.Mutex = .init,
     /// Whether this run was asked to leave nothing on disk
     /// (`--no-session-persistence` / `CLAUDE_CODE_SKIP_PROMPT_HISTORY`; set
     /// once from `main.zig`, default false).
@@ -218,6 +244,39 @@ pub const Store = struct {
             self.allocator.free(entry.value_ptr.*);
         }
         self.external_paths.deinit(self.allocator);
+        var sub_it = self.subagent_sessions.keyIterator();
+        while (sub_it.next()) |key| self.allocator.free(key.*);
+        self.subagent_sessions.deinit(self.allocator);
+    }
+
+    /// Record that `session_id` is a spawned subagent's own session, so its
+    /// transcript resolves into the nested `subagents/` folder the hooks
+    /// contract names. See `subagent_sessions`.
+    ///
+    /// Idempotent: marking an id twice keeps one owned key.
+    pub fn markSubagentSession(self: *Store, session_id: []const u8) !void {
+        try validateSessionId(session_id);
+        try self.subagent_lock.lock(rt.io);
+        defer self.subagent_lock.unlock(rt.io);
+        const gop = try self.subagent_sessions.getOrPut(self.allocator, session_id);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.allocator.dupe(u8, session_id) catch |err| {
+                _ = self.subagent_sessions.remove(session_id);
+                return err;
+            };
+        }
+    }
+
+    /// Is `session_id` a spawned subagent's own session? See
+    /// `subagent_sessions`.
+    ///
+    /// A failed lock answers "no" rather than guessing: the flat path is
+    /// where every subagent transcript lived before this existed, so it is
+    /// the safe answer, and a transcript is not worth failing a turn over.
+    pub fn isSubagentSession(self: *Store, session_id: []const u8) bool {
+        self.subagent_lock.lock(rt.io) catch return false;
+        defer self.subagent_lock.unlock(rt.io);
+        return self.subagent_sessions.contains(session_id);
     }
 
     /// Record that `session_id`'s transcript lives at `abs_path`, outside this
@@ -376,6 +435,12 @@ pub const Store = struct {
         defer if (branch) |b| self.allocator.free(b);
 
         const cc_type = ccRecordTypeForRole(role);
+        // A delegated run's turns ARE the sidechain Claude's own transcript
+        // schema uses the flag for, and `agent_transcript_path` hands a hook
+        // this very file -- so the records say which conversation they
+        // belong to rather than claiming to be the main one. False for every
+        // session nothing marked; see `subagent_sessions`.
+        const is_sidechain = self.isSubagentSession(session_id);
 
         var record_buf = std_io.StringBuilder.init(self.allocator);
         defer record_buf.deinit();
@@ -398,7 +463,7 @@ pub const Store = struct {
                 .version = build_options.app_version,
                 .gitBranch = branch orelse "",
                 .message = .{ .role = "tool", .content = content },
-                .isSidechain = false,
+                .isSidechain = is_sidechain,
                 .userType = "external",
                 .requestId = @as(?[]const u8, null),
                 .toolUseResult = content,
@@ -414,7 +479,7 @@ pub const Store = struct {
                 .version = build_options.app_version,
                 .gitBranch = branch orelse "",
                 .message = .{ .role = cc_type, .content = content },
-                .isSidechain = false,
+                .isSidechain = is_sidechain,
                 .userType = "external",
                 .requestId = @as(?[]const u8, null),
             }, .{})});
@@ -1843,6 +1908,14 @@ pub const Store = struct {
         };
     }
 
+    /// The nested folder a spawned subagent's own transcript lives in, inside
+    /// whichever bucket the parent session's transcript lives in. Named by
+    /// the hooks contract (`agent_transcript_path` is "the subagent's own
+    /// transcript stored in a nested `subagents/` folder"), so it is a
+    /// constant rather than a literal spelled at each of the three places
+    /// that need it: `ownedSessionPath`, the retention sweep, and the tests.
+    pub const SUBAGENT_DIR_NAME = "subagents";
+
     /// Every `<id>.<suffix>` metadata file written next to a session's
     /// `.jsonl`. ONE list: the retention sweep has to delete all of them,
     /// and a suffix that is added to `sidecarPath`'s callers but forgotten
@@ -1903,6 +1976,7 @@ pub const Store = struct {
         // Legacy flat layout first: a session sitting there predates
         // sharding (or was written by a caller that never set `active_cwd`).
         try self.cleanupSessionDir(self.sessions_dir, cutoff_ns, &guard, &result);
+        self.cleanupSubagentDir(self.sessions_dir, cutoff_ns, &guard, &result);
 
         const projects_root = try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" });
         defer self.allocator.free(projects_root);
@@ -1921,8 +1995,32 @@ pub const Store = struct {
             self.cleanupSessionDir(sub_dir, cutoff_ns, &guard, &result) catch {
                 result.errors += 1;
             };
+            self.cleanupSubagentDir(sub_dir, cutoff_ns, &guard, &result);
         }
         return result;
+    }
+
+    /// Sweep a bucket's nested `subagents/` folder with the same rules as the
+    /// bucket itself.
+    ///
+    /// `cleanupSessionDir` skips every non-file entry, so a bucket's
+    /// `subagents/` directory is invisible to it -- which would make a
+    /// delegated run's transcript the one thing retention never removed. It
+    /// is a plain extra directory to sweep, not a recursive walk: the layout
+    /// is exactly one level deep by construction (`ownedSessionPath`).
+    ///
+    /// A missing folder is the common case and an unreadable one is counted,
+    /// never fatal: the parent sweep has already deleted real transcripts by
+    /// the time this runs.
+    fn cleanupSubagentDir(self: *Store, bucket: []const u8, cutoff_ns: i128, guard: *const LiveGuard, result: *CleanupResult) void {
+        const nested = std.fs.path.join(self.allocator, &.{ bucket, SUBAGENT_DIR_NAME }) catch {
+            result.errors += 1;
+            return;
+        };
+        defer self.allocator.free(nested);
+        self.cleanupSessionDir(nested, cutoff_ns, guard, result) catch {
+            result.errors += 1;
+        };
     }
 
     /// Sweep one session directory. Collects the expired ids first and only
@@ -2323,6 +2421,21 @@ pub const Store = struct {
     fn ownedSessionPath(self: *Store, session_id: []const u8) ![]u8 {
         const filename = try std.fmt.allocPrint(self.allocator, "{s}.jsonl", .{session_id});
         defer self.allocator.free(filename);
+
+        // A subagent's transcript has exactly one home and is never searched
+        // for: it is written by the run that just minted the id, so none of
+        // the "where might this already be?" fallbacks below apply -- and
+        // letting them apply would resolve the nested path to the bucket's
+        // flat one, which is the layout this exists to keep it out of. See
+        // `subagent_sessions`.
+        if (self.isSubagentSession(session_id)) {
+            if (self.active_cwd.len > 0) {
+                const project_dir = try self.projectDirForCwd(self.active_cwd);
+                defer self.allocator.free(project_dir);
+                return std.fs.path.join(self.allocator, &.{ project_dir, SUBAGENT_DIR_NAME, filename });
+            }
+            return std.fs.path.join(self.allocator, &.{ self.sessions_dir, SUBAGENT_DIR_NAME, filename });
+        }
 
         var project_candidate: ?[]u8 = null;
         errdefer if (project_candidate) |p| self.allocator.free(p);
@@ -5365,4 +5478,113 @@ fn writeFileForTest(path: []const u8, data: []const u8) !void {
     const f = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
     defer f.close(rt.io);
     try f.writeStreamingAll(rt.io, data);
+}
+
+test "bench-r23: a marked subagent session's transcript lives in a nested subagents/ folder" {
+    // hooks, SubagentStop input: "`agent_transcript_path` is the subagent's
+    // own transcript stored in a nested `subagents/` folder". Before the
+    // field could be reported honestly there had to BE such a folder: a
+    // spawned child minted its own session id and wrote a flat `.jsonl` in
+    // the project bucket, indistinguishable from a resumable session.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    // This test reads a record's `isSidechain` field out of the file, so the
+    // records have to be on disk in the clear. `encryption_enabled = false`
+    // is not enough: `loadSessionKey` still adopts a `ZCODE_SESSION_KEY` or
+    // an OS-keychain key when it finds one, so whether the transcript is
+    // encrypted depends on the developer's machine. Dropping the key here
+    // makes the assertion about the record shape and nothing else.
+    store.encryption_key = null;
+
+    const slug = try paths.projectSlug(alloc, root);
+    defer alloc.free(slug);
+    const bucket = try std.fs.path.join(alloc, &.{ root, "projects", slug });
+    defer alloc.free(bucket);
+
+    // The parent: an ordinary session, flat in the bucket.
+    try store.appendTurn("parent-0001", .user, "delegate this", "");
+    const parent_path = try store.sessionPath("parent-0001");
+    defer alloc.free(parent_path);
+    const expected_parent = try std.fs.path.join(alloc, &.{ bucket, "parent-0001.jsonl" });
+    defer alloc.free(expected_parent);
+    try testing.expectEqualStrings(expected_parent, parent_path);
+
+    // The child, once marked.
+    try store.markSubagentSession("child-0001");
+    try testing.expect(store.isSubagentSession("child-0001"));
+    const child_path = try store.sessionPath("child-0001");
+    defer alloc.free(child_path);
+    const expected_child = try std.fs.path.join(alloc, &.{ bucket, Store.SUBAGENT_DIR_NAME, "child-0001.jsonl" });
+    defer alloc.free(expected_child);
+    try testing.expectEqualStrings(expected_child, child_path);
+
+    // Marking is idempotent, and resolution is stable across calls.
+    try store.markSubagentSession("child-0001");
+    const again = try store.sessionPath("child-0001");
+    defer alloc.free(again);
+    try testing.expectEqualStrings(expected_child, again);
+
+    // Writing a turn actually creates the nested folder and the file in it,
+    // and leaves no flat twin behind for a session picker to offer.
+    try store.appendTurn("child-0001", .assistant, "BENCH-SUBREPORT", "");
+    try testing.expect(fileExists(expected_child));
+    const flat_twin = try std.fs.path.join(alloc, &.{ bucket, "child-0001.jsonl" });
+    defer alloc.free(flat_twin);
+    try testing.expect(!fileExists(flat_twin));
+
+    // A delegated run's turns are the sidechain the flag names.
+    const rows = try std.Io.Dir.cwd().readFileAlloc(rt.io, expected_child, alloc, .limited(64 * 1024));
+    defer alloc.free(rows);
+    try testing.expect(std.mem.indexOf(u8, rows, "\"isSidechain\":true") != null);
+
+    // ...and the parent's are not.
+    const parent_rows = try std.Io.Dir.cwd().readFileAlloc(rt.io, expected_parent, alloc, .limited(64 * 1024));
+    defer alloc.free(parent_rows);
+    try testing.expect(std.mem.indexOf(u8, parent_rows, "\"isSidechain\":false") != null);
+}
+
+test "bench-r23: retention sweeps a bucket's nested subagents/ folder too" {
+    // `cleanupSessionDir` skips every non-file entry, so without the nested
+    // sweep a delegated run's transcript would be the one thing retention
+    // never removed -- a transcript that outlives its own session forever.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    try store.markSubagentSession("child-0002");
+    try store.appendTurn("child-0002", .user, "hi", "");
+    const child_path = try store.sessionPath("child-0002");
+    defer alloc.free(child_path);
+    try testing.expect(fileExists(child_path));
+
+    // Backdate it well past any retention window and sweep.
+    {
+        const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+        const f = try std.Io.Dir.cwd().openFile(rt.io, child_path, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        try f.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+        });
+    }
+    const result = try store.cleanupOldSessions(30);
+    try testing.expect(result.deleted >= 1);
+    try testing.expect(!fileExists(child_path));
 }
