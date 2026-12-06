@@ -368,6 +368,85 @@ pub fn check(path: []const u8) Verdict {
     return .safe;
 }
 
+// ── plugin component paths ───────────────────────────────────────
+
+/// Why a plugin manifest's component path was refused, or `.ok`.
+///
+/// `plugins/loading`, "Paths that escape the plugin directory": Claude Code
+/// "doesn't let it declare components outside its own directory. It rejects a
+/// component path that resolves outside the plugin root, whether the path is
+/// declared in `plugin.json` or in a marketplace entry". The three listed
+/// cases map onto this enum: a path that points outside as written, a symlink
+/// that leads outside, and "On macOS and Linux, a path that contains a
+/// backslash anywhere in it, even when the path stays inside the plugin".
+///
+/// Only the two pure cases live here. The symlink arm needs IO, so it is the
+/// caller's job (see `core/commands.zig`), exactly as the module header says
+/// about the symlink-resolving wrapper for `check`.
+pub const ComponentPathVerdict = enum {
+    ok,
+    /// Empty, absolute, or carrying a `..` segment: it names something the
+    /// plugin root does not contain.
+    escapes_root,
+    /// A '\\' anywhere in the path, off Windows.
+    backslash_separator,
+
+    pub fn isOk(self: ComponentPathVerdict) bool {
+        return self == .ok;
+    }
+};
+
+/// The documented verdict on one manifest component path, for an explicit
+/// target OS. Pure: no IO, no allocation.
+///
+/// Split from `checkPluginComponentPath` so the Windows arm of the backslash
+/// rule is testable from a POSIX host -- the rule's whole point is that the
+/// same manifest loads a component on one OS and not on another, and a
+/// `comptime` host check would leave half of it unasserted.
+///
+/// The `./` prefix that `plugins/manifest-reference` asks every component path
+/// to carry is deliberately NOT enforced: that page lists it under path rules
+/// for `claude plugin validate`, and the load-time failures it names are the
+/// containment and existence ones. So `./commands/x.md` and `commands/x.md`
+/// both resolve here, and only a path that escapes is refused.
+pub fn checkPluginComponentPathOn(
+    path: []const u8,
+    os_tag: std.Target.Os.Tag,
+) ComponentPathVerdict {
+    if (path.len == 0) return .escapes_root;
+
+    // Checked before containment so a backslash path gets the verdict that
+    // names the real rule, not a generic escape: `.\commands\brief.md` stays
+    // inside the plugin, and is refused anyway.
+    if (os_tag != .windows and std.mem.indexOfScalar(u8, path, '\\') != null) {
+        return .backslash_separator;
+    }
+
+    // An absolute path names a location the plugin root does not contain, in
+    // either separator convention (`/x`, `C:\x`, `\\server\share`).
+    if (std.fs.path.isAbsolutePosix(path) or std.fs.path.isAbsoluteWindows(path)) {
+        return .escapes_root;
+    }
+
+    // Any `..` SEGMENT, which is what the reference reports as
+    // `Path contains ".." which could be a path traversal attempt`. Segment-
+    // wise rather than a substring scan, so a legitimate `my..plugin.md`
+    // still loads while `a/../../etc` does not. A path whose `..`s cancel out
+    // (`a/../b`) is refused too: it is a traversal spelling of `b`, and the
+    // docs draw the line at containing `..` rather than at where it lands.
+    var it = SegmentIterator{ .path = path };
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return .escapes_root;
+    }
+
+    return .ok;
+}
+
+/// `checkPluginComponentPathOn` for the host this build targets.
+pub fn checkPluginComponentPath(path: []const u8) ComponentPathVerdict {
+    return checkPluginComponentPathOn(path, @import("builtin").target.os.tag);
+}
+
 // ── helpers ──────────────────────────────────────────────────────
 
 /// Iterates path segments split on '/' and '\\'. Empty segments
@@ -736,4 +815,81 @@ test "check flags the absolute PATH and system-login roots, and only the absolut
     try testing.expect(check("src/usr/bin/fixture.txt") == .safe);
     // `/etc/...` is not blanket-refused -- only the roots named above.
     try testing.expect(check("/etc/hosts") == .safe);
+}
+
+test "plugin component path accepts an ordinary relative path" {
+    for ([_]std.Target.Os.Tag{ .macos, .linux, .windows }) |tag| {
+        try testing.expectEqual(
+            ComponentPathVerdict.ok,
+            checkPluginComponentPathOn("./commands/brief.md", tag),
+        );
+        // The `./` prefix is a validator lint, not a load-time gate.
+        try testing.expectEqual(
+            ComponentPathVerdict.ok,
+            checkPluginComponentPathOn("commands/brief.md", tag),
+        );
+        try testing.expectEqual(
+            ComponentPathVerdict.ok,
+            checkPluginComponentPathOn("./commands/db/migrate.md", tag),
+        );
+        // A dot inside a segment is not a traversal.
+        try testing.expectEqual(
+            ComponentPathVerdict.ok,
+            checkPluginComponentPathOn("./commands/my..brief.md", tag),
+        );
+    }
+}
+
+test "plugin component path refuses a backslash off Windows only" {
+    // "On macOS and Linux, a path that contains a backslash anywhere in it,
+    // even when the path stays inside the plugin. Components declared with
+    // backslash paths therefore load on Windows only."
+    for ([_]std.Target.Os.Tag{ .macos, .linux }) |tag| {
+        try testing.expectEqual(
+            ComponentPathVerdict.backslash_separator,
+            checkPluginComponentPathOn(".\\commands\\brief.md", tag),
+        );
+        try testing.expectEqual(
+            ComponentPathVerdict.backslash_separator,
+            checkPluginComponentPathOn("./commands\\brief.md", tag),
+        );
+    }
+    // The Windows arm is unreachable from this repository's CI, so it is
+    // pinned here rather than claimed as observed.
+    try testing.expectEqual(
+        ComponentPathVerdict.ok,
+        checkPluginComponentPathOn(".\\commands\\brief.md", .windows),
+    );
+}
+
+test "plugin component path refuses escapes on every platform" {
+    for ([_]std.Target.Os.Tag{ .macos, .linux, .windows }) |tag| {
+        try testing.expectEqual(
+            ComponentPathVerdict.escapes_root,
+            checkPluginComponentPathOn("", tag),
+        );
+        try testing.expectEqual(
+            ComponentPathVerdict.escapes_root,
+            checkPluginComponentPathOn("../outside/brief.md", tag),
+        );
+        try testing.expectEqual(
+            ComponentPathVerdict.escapes_root,
+            checkPluginComponentPathOn("./commands/../../brief.md", tag),
+        );
+        // `..`s that cancel out are still a traversal spelling.
+        try testing.expectEqual(
+            ComponentPathVerdict.escapes_root,
+            checkPluginComponentPathOn("./commands/../commands/brief.md", tag),
+        );
+        try testing.expectEqual(
+            ComponentPathVerdict.escapes_root,
+            checkPluginComponentPathOn("/etc/passwd", tag),
+        );
+    }
+    // A Windows drive-absolute path is absolute on Windows too, where the
+    // backslash rule does not fire.
+    try testing.expectEqual(
+        ComponentPathVerdict.escapes_root,
+        checkPluginComponentPathOn("C:\\Windows\\brief.md", .windows),
+    );
 }

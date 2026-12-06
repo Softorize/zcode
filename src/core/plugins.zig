@@ -143,13 +143,49 @@ pub const PluginEvent = enum {
     post_compact,
 };
 
+/// Where one declared command's body comes from. `plugins/manifest-reference`,
+/// `commands`: "Each value sets exactly one of `source` or `content`, and an
+/// entry that sets both or neither fails validation."
+pub const PluginCommandBody = union(enum) {
+    /// "Path to the command's Markdown file, relative to the plugin root."
+    source: []u8,
+    /// "Inline Markdown for the command body, instead of `source`." A plugin
+    /// can ship a command with no `.md` file anywhere on disk.
+    content: []u8,
+
+    fn deinit(self: *PluginCommandBody, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .source => |s| allocator.free(s),
+            .content => |c| allocator.free(c),
+        }
+    }
+};
+
+/// One entry of the manifest `commands` object map: "each key becomes the
+/// command name after the plugin prefix. For example, `"about"` in plugin
+/// `deploy-tools` runs as `/deploy-tools:about`."
 pub const PluginCommand = struct {
     name: []u8,
     description: []u8,
+    /// The declared body. `null` only for an entry that declares metadata and
+    /// nothing to run (the legacy `[{name, description}]` array shape zcode
+    /// accepted before the documented forms were read); such an entry is
+    /// listed but contributes no command.
+    body: ?PluginCommandBody = null,
+    /// `argumentHint`: "Argument hint shown after the command name". Empty when absent.
+    argument_hint: []u8 = &.{},
+    /// `model`: "Default model for the command". Empty when absent.
+    model: []u8 = &.{},
+    /// `allowedTools`: "Tools the command may use without prompting".
+    allowed_tools: []const []const u8 = &.{},
 
     pub fn deinit(self: *PluginCommand, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.description);
+        if (self.body) |*b| b.deinit(allocator);
+        allocator.free(self.argument_hint);
+        allocator.free(self.model);
+        freeStringList(allocator, self.allowed_tools);
     }
 };
 
@@ -197,7 +233,23 @@ pub const PluginSpec = struct {
     enabled: bool,
     permissions: []const []const u8,
     events: []PluginEvent,
+    /// Entries of the manifest `commands` OBJECT MAP form, each naming one
+    /// command and its `source` or `content`.
     commands: []PluginCommand,
+    /// Scan roots from the manifest `commands` PATH forms -- "a path, an array
+    /// of paths" naming "flat `.md` command files, directories of them". Each
+    /// is kept as declared, relative to the plugin root; the loader
+    /// (`core/commands.zig`) is what resolves and refuses them.
+    command_paths: []const []const u8,
+    /// Whether the manifest carried a `commands` key at all. `commands`
+    /// "Replaces the default `commands/` scan", and manifest-reference says it
+    /// plainly: "If a plugin has a default folder such as `commands/` and also
+    /// sets the manifest key that replaces it, Claude Code loads the manifest
+    /// paths and not the folder." So this flag, not the entry count, is what
+    /// suppresses the convention -- a `commands` key whose every entry was
+    /// refused still suppresses it, which is the only reading under which a
+    /// rejected component path cannot be smuggled back in through the walk.
+    commands_declared: bool,
     /// MCP servers declared in the plugin manifest's `mcpServers` block
     /// (mcp-11). Each is namespaced `plugin:<plugin-name>:<server>` and stamped
     /// with `plugin_source = <plugin-name>` so the merge layer can dedup them
@@ -235,6 +287,7 @@ pub const PluginSpec = struct {
         allocator.free(self.events);
         for (self.commands) |*command| command.deinit(allocator);
         allocator.free(self.commands);
+        freeStringList(allocator, self.command_paths);
         mcp_config.freeServerConfigs(allocator, self.mcp_servers);
         for (self.hook_matchers) |*m| m.deinit(allocator);
         allocator.free(self.hook_matchers);
@@ -939,6 +992,8 @@ fn parseManifestFile(
     });
     errdefer allocator.free(version);
 
+    const parsed_commands = try parseCommands(allocator, obj.get("commands"));
+
     return .{
         .name = try allocator.dupe(u8, name),
         .version = version,
@@ -954,7 +1009,9 @@ fn parseManifestFile(
         .enabled = effective_enabled,
         .permissions = try parseStringArray(allocator, obj.get("permissions")),
         .events = try parseEventArray(allocator, obj.get("events")),
-        .commands = try parseCommands(allocator, obj.get("commands")),
+        .commands = parsed_commands.entries,
+        .command_paths = parsed_commands.paths,
+        .commands_declared = parsed_commands.declared,
         .mcp_servers = try parsePluginMcpServers(allocator, obj.get("mcpServers"), name),
         .hook_matchers = try parseHookMatchers(allocator, obj.get("hooks")),
         .dependencies = try parseStringArray(allocator, obj.get("dependencies")),
@@ -1265,32 +1322,156 @@ fn parseEventArray(allocator: std.mem.Allocator, value: ?std.json.Value) ![]Plug
     return out.toOwnedSlice();
 }
 
-fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) ![]PluginCommand {
-    const v = value orelse return allocator.alloc(PluginCommand, 0);
-    if (v != .array) return allocator.alloc(PluginCommand, 0);
+/// The manifest `commands` key, parsed into the two things it can declare.
+/// Owned by the caller, which moves the three fields straight onto the
+/// `PluginSpec` (so a partial result is freed only by `PluginSpec.deinit`).
+const ParsedCommands = struct {
+    /// Whether the value DECLARED a command, which is what retires the
+    /// `commands/` convention -- not whether the key was present. See
+    /// `parseCommands`.
+    declared: bool,
+    paths: []const []const u8,
+    entries: []PluginCommand,
+};
 
-    var out = std.array_list.Managed(PluginCommand).init(allocator);
+/// Read the manifest `commands` key in every documented form.
+///
+/// `plugins/manifest-reference`, `commands`: the key "takes a path, an array
+/// of paths, or an object map. A path names a flat `.md` command file or a
+/// directory. In the object map, each key becomes the command name after the
+/// plugin prefix." Each map value "sets exactly one of `source` or `content`,
+/// and an entry that sets both or neither fails validation."
+///
+/// An array may mix path strings with the legacy `{name, description}`
+/// metadata objects zcode accepted before, so neither shape has to be guessed
+/// from the other. A malformed value yields nothing rather than failing the
+/// whole manifest -- same contract as `parseHookMatchers`.
+///
+/// `declared` answers a narrower question than "was the key present": did the
+/// value declare something that can YIELD a command? Only then does the key
+/// replace the default `commands/` scan, and only then is a refusal
+/// authoritative -- a rejection that still leaves the walk running is not a
+/// rejection, so a declared path that is refused contributes nothing rather
+/// than falling back to the very file the refusal was about. The string form,
+/// an array holding at least one path string or at least one named entry with
+/// a body, and the object map all declare. These do NOT:
+///
+///   - the legacy metadata array alone, which "contributes listing metadata
+///     only" and is this repo's own documented example: a plugin that follows
+///     `docs/PLUGIN_API.md` AND ships `commands/` must keep its commands,
+///   - an empty array and an empty object: nothing declared, nothing refused,
+///   - a JSON `null` and any non-string/array/object scalar.
+///
+/// Fail *open* for those: refusing them would delete working commands over a
+/// key that asked for nothing, which is a strictly worse failure than loading
+/// a folder whose owner never said to stop loading it.
+fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) !ParsedCommands {
+    const v = value orelse return .{ .declared = false, .paths = &.{}, .entries = &.{} };
+
+    var path_list = std.array_list.Managed([]const u8).init(allocator);
     errdefer {
-        for (out.items) |c| {
-            allocator.free(c.name);
-            allocator.free(c.description);
-        }
-        out.deinit();
+        for (path_list.items) |p| allocator.free(p);
+        path_list.deinit();
     }
-    for (v.array.items) |item| {
-        if (item != .object) continue;
-        const name = getString(item.object, "name") orelse continue;
-        const description = getString(item.object, "description") orelse "";
-        try out.ensureUnusedCapacity(1);
-        const dup_name = try allocator.dupe(u8, name);
-        errdefer allocator.free(dup_name);
-        const dup_description = try allocator.dupe(u8, description);
-        out.appendAssumeCapacity(.{
-            .name = dup_name,
-            .description = dup_description,
-        });
+    var entries = std.array_list.Managed(PluginCommand).init(allocator);
+    errdefer {
+        for (entries.items) |*c| c.deinit(allocator);
+        entries.deinit();
     }
-    return out.toOwnedSlice();
+
+    var declared = false;
+    switch (v) {
+        .string => |s| {
+            declared = true;
+            try path_list.append(try allocator.dupe(u8, s));
+        },
+        .array => |items| for (items.items) |item| switch (item) {
+            .string => |s| {
+                declared = true;
+                try path_list.append(try allocator.dupe(u8, s));
+            },
+            .object => |obj| {
+                const name = getString(obj, "name") orelse continue;
+                // A named array object that points at a body declares a real
+                // command; the legacy `{name, description}` metadata shape
+                // names no body, so it declares nothing. An entry that sets
+                // BOTH still declares -- it fails validation, and that
+                // refusal has to stick.
+                if (getString(obj, "source") != null or getString(obj, "content") != null) {
+                    declared = true;
+                }
+                try entries.append(try parseCommandEntry(allocator, name, obj));
+            },
+            else => continue,
+        },
+        // The object map is the one shape whose keys ARE command names, so
+        // any key declares a command even when its value fails validation.
+        .object => |map| {
+            declared = map.count() > 0;
+            var it = map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != .object) continue;
+                try entries.append(try parseCommandEntry(
+                    allocator,
+                    kv.key_ptr.*,
+                    kv.value_ptr.object,
+                ));
+            }
+        },
+        else => {},
+    }
+
+    const owned_paths = try path_list.toOwnedSlice();
+    errdefer freeStringList(allocator, owned_paths);
+    return .{
+        .declared = declared,
+        .paths = owned_paths,
+        .entries = try entries.toOwnedSlice(),
+    };
+}
+
+/// One `commands` map value (or legacy metadata object) into a `PluginCommand`.
+/// `name` is the map key, which "becomes the command name after the plugin
+/// prefix"; for the legacy array shape it is the object's own `name`.
+fn parseCommandEntry(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    obj: std.json.ObjectMap,
+) !PluginCommand {
+    const dup_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(dup_name);
+    const description = try allocator.dupe(u8, getString(obj, "description") orelse "");
+    errdefer allocator.free(description);
+    const argument_hint = try allocator.dupe(u8, getString(obj, "argumentHint") orelse
+        getString(obj, "argument-hint") orelse "");
+    errdefer allocator.free(argument_hint);
+    const model = try allocator.dupe(u8, getString(obj, "model") orelse "");
+    errdefer allocator.free(model);
+    const allowed_tools = try parseStringArray(allocator, obj.get("allowedTools"));
+    errdefer freeStringList(allocator, allowed_tools);
+
+    // "an entry that sets both or neither fails validation": with no body to
+    // trust, the entry is kept as metadata and contributes no command. Fail
+    // closed -- an ambiguous declaration must not pick one of the two.
+    const source = getString(obj, "source");
+    const content = getString(obj, "content");
+    const body: ?PluginCommandBody = if (source != null and content != null)
+        null
+    else if (source) |s|
+        .{ .source = try allocator.dupe(u8, s) }
+    else if (content) |c|
+        .{ .content = try allocator.dupe(u8, c) }
+    else
+        null;
+
+    return .{
+        .name = dup_name,
+        .description = description,
+        .body = body,
+        .argument_hint = argument_hint,
+        .model = model,
+        .allowed_tools = allowed_tools,
+    };
 }
 
 /// Turn a plugin id into one path segment, the documented way: "`<id>` is the
@@ -1519,6 +1700,110 @@ test "parse manifest fields" {
     try testing.expectEqualStrings("1.2.3", plugins[0].version);
     try testing.expectEqual(@as(usize, 2), plugins[0].events.len);
     try testing.expectEqual(@as(usize, 1), plugins[0].commands.len);
+}
+
+test "parseCommands reads every documented shape of the commands key" {
+    // plugins/manifest-reference, `commands`: the key "takes a path, an array
+    // of paths, or an object map", and each map value "sets exactly one of
+    // `source` or `content`".
+    const allocator = testing.allocator;
+
+    const Case = struct {
+        json: []const u8,
+        paths: usize,
+        entries: usize,
+        /// Whether this shape retires the `commands/` convention -- true only
+        /// when the value declares something that could yield a command.
+        declared: bool,
+    };
+    const cases = [_]Case{
+        // A single path.
+        .{ .json = "\"./commands/\"", .paths = 1, .entries = 0, .declared = true },
+        // An array of paths, the documented way to keep the default folder.
+        .{ .json = "[\"./commands/\", \"./extras/audit.md\"]", .paths = 2, .entries = 0, .declared = true },
+        // An object map.
+        .{ .json = "{\"about\":{\"content\":\"hi\"},\"brief\":{\"source\":\"./b.md\"}}", .paths = 0, .entries = 2, .declared = true },
+        // The legacy metadata array zcode accepted before still parses, and
+        // mixes with path strings without either shape guessing the other.
+        // The path string is a declaration, so this value is one.
+        .{ .json = "[\"./commands/\", {\"name\":\"demo.review\"}]", .paths = 1, .entries = 1, .declared = true },
+        // An array object that carries a body declares a real command too.
+        .{ .json = "[{\"name\":\"about\",\"content\":\"hi\"}]", .paths = 0, .entries = 1, .declared = true },
+        // The legacy array ALONE declares no body: it "contributes listing
+        // metadata only", so it cannot replace the folder it says nothing
+        // about.
+        .{ .json = "[{\"name\":\"demo.review\",\"description\":\"d\"}]", .paths = 0, .entries = 1, .declared = false },
+        // Neither does an empty array, a JSON null, or a scalar.
+        .{ .json = "[]", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "null", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "42", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "{}", .paths = 0, .entries = 0, .declared = false },
+    };
+
+    for (cases) |case| {
+        var parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, case.json, .{});
+        defer parsed_json.deinit();
+
+        const got = try parseCommands(allocator, parsed_json.value);
+        defer {
+            freeStringList(allocator, got.paths);
+            for (got.entries) |*e| e.deinit(allocator);
+            allocator.free(got.entries);
+        }
+        try testing.expectEqual(case.declared, got.declared);
+        try testing.expectEqual(case.paths, got.paths.len);
+        try testing.expectEqual(case.entries, got.entries.len);
+    }
+
+    // No key at all: not declared, so the `commands/` convention still applies.
+    const absent = try parseCommands(allocator, null);
+    defer {
+        freeStringList(allocator, absent.paths);
+        allocator.free(absent.entries);
+    }
+    try testing.expect(!absent.declared);
+}
+
+test "parseCommands refuses an entry that sets both source and content" {
+    // "an entry that sets both or neither fails validation": the entry is
+    // kept as metadata, with no body to run.
+    const allocator = testing.allocator;
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        \\{
+        \\  "both": {"source": "./a.md", "content": "inline"},
+        \\  "neither": {"description": "nothing to run"},
+        \\  "inline": {"content": "BODY", "argumentHint": "[x]", "model": "haiku",
+        \\             "allowedTools": ["Read", "Grep"]}
+        \\}
+    ,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    const got = try parseCommands(allocator, parsed_json.value);
+    defer {
+        freeStringList(allocator, got.paths);
+        for (got.entries) |*e| e.deinit(allocator);
+        allocator.free(got.entries);
+    }
+
+    try testing.expectEqual(@as(usize, 3), got.entries.len);
+    var seen_inline = false;
+    for (got.entries) |entry| {
+        if (std.mem.eql(u8, entry.name, "both") or std.mem.eql(u8, entry.name, "neither")) {
+            try testing.expect(entry.body == null);
+            continue;
+        }
+        seen_inline = true;
+        try testing.expect(entry.body != null);
+        try testing.expectEqualStrings("BODY", entry.body.?.content);
+        try testing.expectEqualStrings("[x]", entry.argument_hint);
+        try testing.expectEqualStrings("haiku", entry.model);
+        try testing.expectEqual(@as(usize, 2), entry.allowed_tools.len);
+    }
+    try testing.expect(seen_inline);
 }
 
 // config-layout-07: `~/.claude/plugins` (each plugin dir carrying its own
