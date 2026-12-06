@@ -2512,25 +2512,46 @@ pub const AgentRuntime = struct {
         yolo_mode: bool,
         emit_session_start: bool,
     ) !AgentRuntime {
-        // Validate the requested output_style up front. Without this
-        // check, a typo in `--output-style investigate` (missing 'd')
-        // silently fell back to the default style inside prompt
-        // builder, so the operator's requested style was never
-        // actually applied and no diagnostic fired. Empty string and
-        // "default" both mean the built-in default, but a non-empty
-        // name that doesn't match any builtin or workspace style
-        // aborts startup with a named error.
+        // Resolve the requested output_style up front, so a name that matches
+        // nothing is reported rather than silently falling back to the default
+        // style inside the prompt builder. Empty string and "default" both
+        // mean the built-in default and resolve trivially.
+        //
+        // What an unresolved name *does* depends on where it came from, and
+        // only an explicit `--output-style` aborts startup:
+        //
+        //   * A `--output-style investigate` (missing 'd') is a typo. Nobody
+        //     passes a flag wanting the default, so the session stops with a
+        //     named error rather than quietly producing default-style output.
+        //
+        //   * An `outputStyle` inherited from a settings file or config.toml
+        //     fails open, per output-styles, "Change your output style": "A
+        //     value that doesn't match a style name exactly, such as
+        //     `explanatory`, gives you the Default style." Refusing here
+        //     turned two documented no-ops into an unstartable session: a
+        //     style renamed by its frontmatter is *meant* to be unselectable
+        //     by its file name ("The file name becomes the style name unless
+        //     you set `name` in the frontmatter"), and a settings file that
+        //     outlives the style directory it names -- a shared
+        //     `~/.claude/settings.json`, a worktree without the style checked
+        //     out -- is a stale setting, not a broken install. The style is
+        //     left unapplied and the run proceeds on the default.
         const trimmed_style = std.mem.trim(u8, cfg.output_style, " \t\r\n");
         if (trimmed_style.len > 0 and !std.mem.eql(u8, trimmed_style, "default")) {
             var found = output_styles.findByName(allocator, cwd, trimmed_style) catch null;
             if (found) |*s| {
                 s.deinit(allocator);
-            } else {
+            } else if (cfg.output_style_explicit) {
                 std_io.stderrWriter().print(
                     "error: unknown output style '{s}'.\n  - Run `zcode /output-style` (or edit .zcode/output-styles/) for the list.\n",
                     .{trimmed_style},
                 ) catch {};
                 return error.UnknownOutputStyle;
+            } else {
+                std.log.debug(
+                    "output style '{s}' from settings matches no style; continuing on the default",
+                    .{trimmed_style},
+                );
             }
         }
         // bench-r17: the one startup step that decides the session's context
