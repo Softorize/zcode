@@ -960,7 +960,7 @@ pub const Store = struct {
                 if (rule.action != want) continue;
                 if (rule.negated) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!ruleToolCovers(rule, tool, .{})) continue;
+                if (!ruleToolCovers(rule, tool, false, .{})) continue;
                 // A tool-wide rule (a bare `Read`, or a `*` content) covers
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
@@ -1005,7 +1005,7 @@ pub const Store = struct {
             if (rule.action == .allow) continue;
             if (rule.negated) continue;
             if (!scopeMatches(rule.scope, cwd)) continue;
-            if (!ruleToolCovers(rule, tool, .{})) continue;
+            if (!ruleToolCovers(rule, tool, false, .{})) continue;
             return true;
         }
         return false;
@@ -1103,7 +1103,7 @@ pub const Store = struct {
                 if (!std.mem.eql(u8, rule.source_path, matched.source_path)) continue;
                 if (!std.mem.eql(u8, rule.source_label, matched.source_label)) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
-                if (!ruleToolCovers(rule, tool, .{})) continue;
+                if (!ruleToolCovers(rule, tool, false, .{})) continue;
                 if (pathPatternMatches(rule.args_contains, cwd, ruleAnchorDir(rule, cwd, &anchor_buf), ancestor)) return true;
             }
             if (ancestor.len == 1 and isPathSep(ancestor[0])) break;
@@ -2010,7 +2010,10 @@ fn ruleMatches(
     // the entries above it (`Store.negationCarvesOut`). See `Rule.negated`.
     if (rule.negated) return false;
     if (!scopeMatches(rule.scope, cwd)) return false;
-    if (!ruleToolCovers(rule, tool, call)) return false;
+    // Derived here rather than declared on `CallContext`: `args`/`form` are
+    // already in hand, so no caller can forget to say it and accidentally
+    // widen an allow rule. See `bashFamilyRuleCovers`.
+    if (!ruleToolCovers(rule, tool, callRunsACommand(args, form), call)) return false;
     var anchor_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (rule.args_contains.len > 0 and
         !contentMatches(rule.action, tool, rule.args_contains, cwd, ruleAnchorDir(rule, cwd, &anchor_buf), args, form)) return false;
@@ -2088,9 +2091,14 @@ const READ_FAMILY_CALLS = [_][]const u8{ "Read", "NotebookRead", "Grep", "Glob" 
 ///   1. `isBashTool` -- so a `Bash(rm:*)` rule's CONTENT is matched against a
 ///      Monitor call's `command` with the command matcher, not with the
 ///      free-text fallback;
-///   2. `bashFamilyCovers`, via `ruleToolCovers` -- so a `Bash` rule's TOOL
-///      position reaches a Monitor call at all, in `decideCall` and in
-///      `decideRawCommand` (the compound-command evaluator);
+///   2. `bashFamilyCovers`, via `bashFamilyRuleCovers` and `ruleToolCovers`
+///      -- so a `Bash` rule's TOOL position reaches a Monitor call at all, in
+///      `decideCall` and in `decideRawCommand` (the compound-command
+///      evaluator). Note which half of the docs is quoted where: the bare-form
+///      coverage above is written about a **Deny rule** and an **Ask rule**,
+///      and the Monitor sentence is scoped to "When Monitor runs a command",
+///      so `bashFamilyRuleCovers` lets an ALLOW rule through only for a call
+///      that carries one;
 ///   3. `agent_tools.denyRulesRemoveTool` -- so a bare `Bash` deny in place
 ///      at startup takes Monitor out of the ADVERTISED set.
 ///
@@ -2113,9 +2121,65 @@ pub fn isMonitorTool(tool: []const u8) bool {
 /// also one-directional -- the rule-format table lists no `Monitor(specifier)`
 /// row, so a `Monitor` rule governs Monitor alone and never Bash. Widening it
 /// the other way would let `allow: ["Monitor"]` hand out every Bash command.
+///
+/// NAME-LEVEL only, and that is all the two deny-side callers outside this
+/// module need: `agent_tools.denyRulesRemoveTool` (no call exists yet) and
+/// `agent_tools.permissionRuleDenyTrace` (the wording of a refusal already
+/// decided). The rule engine asks `bashFamilyRuleCovers` instead, which adds
+/// the one asymmetry the docs put on the ALLOW side.
 pub fn bashFamilyCovers(pattern: []const u8, tool: []const u8) bool {
     if (!isMonitorTool(tool)) return false;
     return std.mem.eql(u8, tool_name_map.canonicalCallName(pattern), "Bash");
+}
+
+/// Does `rule`'s Bash tool position reach THIS Monitor call -- the
+/// name-level `bashFamilyCovers`, plus the asymmetry the documented wording
+/// carries?
+///
+/// A deny or ask rule reaches the whole tool. The docs state that half
+/// outright ("Bash rules that deny or prompt for WebSocket watches"), and
+/// they state it for the bare form specifically: the section enumerates a
+/// **Deny rule** row -- "Claude doesn't have the Monitor tool, so it can't
+/// start the watch" -- and an **Ask rule** row, and "A rule on every Bash
+/// command also covers these WebSocket watches."
+///
+/// An ALLOW rule reaches only a call that actually RUNS a command. Nothing
+/// documented puts the url-only WebSocket-watch form under an allow rule:
+/// that section has no allow row, and the Monitor-tool sentence the
+/// substitution rests on is scoped -- "**When Monitor runs a command**, it
+/// uses the same permission rules as Bash, so `allow` and `deny` patterns you
+/// have set for Bash apply here too." Without this gate the new arm fired
+/// above `ruleToolCovers`'s content check, so a bare (or `*`-content)
+/// `allow: ["Bash"]` auto-approved `Monitor{ws:{url:...}}` -- a capability
+/// nobody granted, reached by a call that runs no command at all. The
+/// spelling that does pre-approve a watch is a `Monitor` allow rule, which
+/// `toolMatchesCall` matches on its own.
+///
+/// Same direction as every other asymmetry in this file: the refusal half
+/// covers more, the grant half covers less.
+fn bashFamilyRuleCovers(rule: *const Rule, tool: []const u8, runs_a_command: bool) bool {
+    if (!bashFamilyCovers(rule.tool, tool)) return false;
+    if (rule.action != .allow) return true;
+    return runs_a_command;
+}
+
+/// Does this call carry a shell command for the gate to judge?
+///
+/// A `.raw_command` payload IS the command -- that is the form
+/// `core/bash_segment_permission.zig` hands each segment of a compound
+/// command, so a non-empty one always runs. A `.blob` has to carry a
+/// non-empty `command` argument, read with the same `primaryArg` the
+/// dispatcher's own `getArg` resolution mirrors (`bashCommandFromArgs`), so
+/// the gate and the executor agree on whether there is a command at all.
+///
+/// Deliberately NOT `bashCommandFromArgs(...).len > 0`: that falls back to
+/// the whole args text when no `command` argument is present, which is right
+/// for MATCHING a command against a pattern and wrong for the question here.
+/// A Monitor watch payload is not a command because it mentions a URL.
+fn callRunsACommand(args: []const u8, form: ArgsForm) bool {
+    if (form == .raw_command) return std.mem.trim(u8, args, " \t\r\n").len > 0;
+    const command = primaryArg(args, "command", form) orelse return false;
+    return command.len > 0;
 }
 
 /// The tools a `Read` DENY rule additionally reaches. Documented: "A `Read`
@@ -2293,7 +2357,12 @@ fn inList(list: []const []const u8, tool: []const u8) bool {
 /// every tool that could change `x`. Without that cascade,
 /// `deny: ["Read(secret/**)"]` plus `allow: ["Write"]` let `Write` create
 /// `secret/leak.txt`.
-fn ruleToolCovers(rule: *const Rule, tool: []const u8, call: CallContext) bool {
+///
+/// `runs_a_command` is read by the Bash-family arm alone
+/// (`bashFamilyRuleCovers`), so the three file-access callers above pass
+/// `false`: their `tool` is `Read` or `Edit`, which that arm rejects on the
+/// name before it looks, and `false` is the closed value either way.
+fn ruleToolCovers(rule: *const Rule, tool: []const u8, runs_a_command: bool, call: CallContext) bool {
     // Before the name check, not after: the inert spellings are inert even
     // against their OWN tool, which is the whole content of the warning.
     if (pathScopedRuleIsInert(rule)) return false;
@@ -2301,8 +2370,9 @@ fn ruleToolCovers(rule: *const Rule, tool: []const u8, call: CallContext) bool {
     // The Bash family, ABOVE the content gate the file families sit behind:
     // a BARE `Bash` rule covers Monitor as well, which is the one place the
     // two family shapes differ. See `isMonitorTool` for both documented
-    // halves.
-    if (bashFamilyCovers(rule.tool, tool)) return true;
+    // halves, and `bashFamilyRuleCovers` for why the ALLOW side additionally
+    // needs the call to run a command.
+    if (bashFamilyRuleCovers(rule, tool, runs_a_command)) return true;
     if (rule.args_contains.len == 0) return false;
     if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
     if (std.mem.eql(u8, rule.tool, "Read")) {
@@ -7804,4 +7874,96 @@ test "bench-r22: a Monitor allow rule does not outrank a Bash deny, and never re
     // And no unrelated tool is dragged in.
     try testing.expect(!bashFamilyCovers("Bash", "Read"));
     try testing.expect(!bashFamilyCovers("Read", "Monitor"));
+}
+
+test "bench-r22 (r2): a Bash ALLOW rule covers a Monitor command, never a url-only watch" {
+    // The Bash->Monitor substitution has to stop at the ALLOW side of the
+    // url-only watch form, because the docs put it nowhere else.
+    //
+    // Both documented halves are scoped. "Bash rules that deny or prompt for
+    // WebSocket watches" enumerates a **Deny rule** row and an **Ask rule**
+    // row and no allow row; the Monitor-tool sentence is scoped to "When
+    // Monitor runs a command, it uses the same permission rules as Bash". A
+    // `ws.url` watch runs no command, so nothing documented makes
+    // `allow: ["Bash"]` an auto-approval for one -- and inventing one would
+    // be a widened allow, which `ruleToolCovers` names as the one direction a
+    // permission gate may never drift. The documented spelling that does
+    // pre-approve a watch is a `Monitor` allow rule, which is exactly what
+    // the `monitor-websocket-*` scenarios set.
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    const command_blob = "command=tail -f /repo/log;timeout_ms=5000";
+    // The watch form, in both encodings that reach the gate: the raw JSON
+    // object a scenario's tool input arrives as, and the native kv blob.
+    const watch_json = "{\"description\":\"Watch the feed\",\"ws\":{\"url\":\"ws://host/feed\"},\"timeout_ms\":5000}";
+    const watch_kv = "description=Watch the feed;url=ws://host/feed;timeout_ms=5000";
+
+    try store.addRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try testing.expectEqual(
+        Action.allow,
+        store.decideCall("/repo", "Monitor", command_blob, .{}).?.action,
+    );
+    try testing.expect(store.decideCall("/repo", "Monitor", watch_json, .{}) == null);
+    try testing.expect(store.decideCall("/repo", "Monitor", watch_kv, .{}) == null);
+    // `/permissions explain` has to answer the same as the gate, or it names a
+    // rule that decided nothing.
+    try testing.expect(store.match("/repo", "Monitor", command_blob) != null);
+    try testing.expect(store.match("/repo", "Monitor", watch_json) == null);
+
+    // `Bash(*)` widens the same way if the tool position is the only gate:
+    // the `*` content matches every payload.
+    store.clear();
+    try store.addRuleString(.allow, .global, "Bash(*)", "settings.json", "user");
+    try testing.expectEqual(
+        Action.allow,
+        store.decideCall("/repo", "Monitor", command_blob, .{}).?.action,
+    );
+    try testing.expect(store.decideCall("/repo", "Monitor", watch_json, .{}) == null);
+
+    // A `command` present but EMPTY is not a command either.
+    store.clear();
+    try store.addRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try testing.expect(store.decideCall("/repo", "Monitor", "command=;timeout_ms=5000", .{}) == null);
+
+    // The refusal directions are untouched: a bare Bash deny and a bare Bash
+    // ask both still reach the watch, which is the half the docs do state.
+    store.clear();
+    try store.addRuleString(.deny, .global, "Bash", "settings.json", "project");
+    try testing.expectEqual(
+        Action.deny,
+        store.decideCall("/repo", "Monitor", watch_json, .{}).?.action,
+    );
+    store.clear();
+    try store.addRuleString(.ask, .global, "Bash", "settings.json", "user");
+    try testing.expectEqual(
+        Action.ask,
+        store.decideCall("/repo", "Monitor", watch_json, .{}).?.action,
+    );
+    // ...and so is the narrow deny pattern, which reads the `command` the
+    // watch form does not carry and so falls through rather than matching.
+    store.clear();
+    try store.addRuleString(.deny, .global, "Bash(rm:*)", "settings.json", "project");
+    try testing.expectEqual(
+        Action.deny,
+        store.decideCall("/repo", "Monitor", "command=rm -rf /repo/doomed", .{}).?.action,
+    );
+
+    // The documented spelling for pre-approving a watch still works.
+    store.clear();
+    try store.addRuleString(.allow, .global, "Monitor", "settings.json", "user");
+    try testing.expectEqual(
+        Action.allow,
+        store.decideCall("/repo", "Monitor", watch_json, .{}).?.action,
+    );
+
+    // And the predicate itself: name-level coverage is unchanged, while the
+    // rule-level one carries the action/command asymmetry.
+    try testing.expect(bashFamilyCovers("Bash", "Monitor"));
+    try testing.expect(!callRunsACommand(watch_json, .blob));
+    try testing.expect(callRunsACommand(command_blob, .blob));
+    // A raw segment IS the command by construction -- the compound-command
+    // evaluator never hands over a watch.
+    try testing.expect(callRunsACommand("rm -rf /repo/doomed", .raw_command));
+    try testing.expect(!callRunsACommand("   ", .raw_command));
 }
