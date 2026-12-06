@@ -6,6 +6,32 @@ const clock = @import("clock.zig");
 const paths = @import("paths.zig");
 const json = std.json;
 
+/// `CLAUDE_CODE_DISABLE_CRON`: "Set to 1 to disable session-scoped scheduled
+/// tasks. The `/loop` skill and `CronCreate` become unavailable and any
+/// already-scheduled tasks stop firing, including tasks that are already
+/// running mid-session" (env-vars reference).
+///
+/// Declared in this leaf module so the three readers of the sentence's three
+/// halves share one name: `pollDue`/`pollDueForCwd` below (the tasks),
+/// `agent_tools.DISABLE_CRON_ENV` (the `CronCreate` schema), and
+/// `bundled_skills`'s per-skill `enabled` gate (the `/loop` skill).
+pub const DISABLE_CRON_ENV = "CLAUDE_CODE_DISABLE_CRON";
+
+/// Is `DISABLE_CRON_ENV` truthy right now?
+///
+/// "any already-scheduled tasks stop firing, including tasks that are already
+/// running mid-session" is why this is checked at the POLL rather than only
+/// where a job is created: a durable entry loaded off disk, or one a `/loop`
+/// armed before the operator flipped the switch, has to stop firing too. Read
+/// on every poll rather than cached, so a mid-session change takes effect the
+/// way that clause says it does.
+///
+/// Nothing is deleted: the switch suspends firing, and `CronList` /
+/// `CronDelete` still see the entries so an operator can clean up.
+pub fn cronDisabled() bool {
+    return @import("env.zig").isEnvTruthy(DISABLE_CRON_ENV);
+}
+
 /// A scheduled task that fires at a cron-like interval.
 pub const CronEntry = struct {
     id: []u8,
@@ -112,7 +138,10 @@ pub const CronStore = struct {
     /// next mutation). For one-shot entries, returns an owned dupe
     /// that the caller must free. One-shot entries are removed after
     /// firing. Returns null when no entries are due.
+    ///
+    /// `CLAUDE_CODE_DISABLE_CRON` stops every fire: see `cronDisabled`.
     pub fn pollDue(self: *CronStore) ?[]const u8 {
+        if (cronDisabled()) return null;
         const now = clock.nowSeconds();
         for (self.entries.items, 0..) |*entry, i| {
             if (entry.next_run_ts <= now) {
@@ -151,7 +180,10 @@ pub const CronStore = struct {
     /// last_run_ts / next_run_ts. One-shot entries are removed after
     /// firing and returned as an owned dupe the caller must free.
     /// Returns null when nothing is due for this project.
+    ///
+    /// `CLAUDE_CODE_DISABLE_CRON` stops every fire: see `cronDisabled`.
     pub fn pollDueForCwd(self: *CronStore, cwd: []const u8) ?[]const u8 {
+        if (cronDisabled()) return null;
         const now = clock.nowSeconds();
         for (self.entries.items, 0..) |*entry, i| {
             if (entry.cwd.len != 0 and !std.mem.eql(u8, entry.cwd, cwd)) continue;
@@ -488,4 +520,42 @@ test "describeSchedule formats common patterns" {
     try testing.expectEqualStrings("Every 5 minutes", describeSchedule("*/5 * * * *", &buf));
     try testing.expectEqualStrings("Every 30 minutes", describeSchedule("*/30 * * * *", &buf));
     try testing.expectEqualStrings("Every hour", describeSchedule("*/60 * * * *", &buf));
+}
+
+test "bench-r22: CLAUDE_CODE_DISABLE_CRON stops an already-scheduled task firing" {
+    // env-vars, CLAUDE_CODE_DISABLE_CRON: "any already-scheduled tasks stop
+    // firing, including tasks that are already running mid-session". So the
+    // switch has to be read at the POLL: an entry armed before it was set --
+    // or a durable one loaded off disk -- must stop too, and withholding the
+    // CronCreate tool alone cannot do that.
+    const env = @import("env.zig");
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var store = CronStore.init(testing.allocator);
+    defer store.deinit();
+
+    // Due immediately, in both the global and the project-scoped bucket.
+    _ = try store.addWithCwd("*/5 * * * *", "armed before the switch", true, "");
+    store.entries.items[0].next_run_ts = 0;
+
+    try testing.expect(store.pollDue() != null);
+    store.entries.items[0].next_run_ts = 0;
+    try testing.expect(store.pollDueForCwd("/repo") != null);
+
+    try env.setOverride(DISABLE_CRON_ENV, "1");
+    store.entries.items[0].next_run_ts = 0;
+    try testing.expect(cronDisabled());
+    try testing.expect(store.pollDue() == null);
+    try testing.expect(store.pollDueForCwd("/repo") == null);
+
+    // Nothing was deleted: the switch suspends firing, so CronList and
+    // CronDelete can still show and clean up what is there.
+    try testing.expectEqual(@as(usize, 1), store.list().len);
+
+    // Read per poll rather than cached, so turning it back off inside one
+    // session resumes firing the way the mid-session wording implies.
+    env.clearOverrides();
+    store.entries.items[0].next_run_ts = 0;
+    try testing.expect(store.pollDue() != null);
 }
