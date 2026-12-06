@@ -273,6 +273,23 @@ pub const Config = struct {
     /// call site via notifier.channelFromConfig.
     preferred_notif_channel: []u8,
     output_style: []u8,
+    /// True only when `output_style` was named by `--output-style` on the
+    /// command line, as opposed to inherited from a settings file or
+    /// config.toml.
+    ///
+    /// The two provenances have different documented behaviour when the name
+    /// resolves to no style. A settings value fails open -- output-styles,
+    /// "Change your output style": "A value that doesn't match a style name
+    /// exactly, such as `explanatory`, gives you the Default style." A
+    /// configured name may legitimately miss: a style renamed by its
+    /// frontmatter is unselectable by its file name, and a style directory
+    /// that is simply not checked out yet should not stop the session.
+    ///
+    /// An explicit flag is the opposite case: nobody typed
+    /// `--output-style investigate` wanting the default, so a miss there is a
+    /// typo worth refusing over (`agent_runtime.initInternal`). Same
+    /// explicit-wins-loudly split as `sandbox_explicit`.
+    output_style_explicit: bool,
     append_system_prompt: []u8,
     /// `--append-subagent-system-prompt` / `--append-subagent-system-prompt-file`:
     /// "Append custom text to the end of every subagent's system prompt,
@@ -949,6 +966,7 @@ pub const Config = struct {
             .feature_kill_switches = try allocator.dupe(u8, ""),
             .preferred_notif_channel = try allocator.dupe(u8, "auto"),
             .output_style = try allocator.dupe(u8, "default"),
+            .output_style_explicit = false,
             .append_system_prompt = try allocator.dupe(u8, ""),
             .append_subagent_system_prompt = try allocator.dupe(u8, ""),
             .max_history_turns = 0,

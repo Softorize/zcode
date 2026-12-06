@@ -1354,3 +1354,173 @@ test "prompt inspect exits cleanly when stdout pipe closes" {
     try testing.expectEqual(@as(u8, 0), exit_code);
     try testing.expect(result.stdout.len > 0);
 }
+
+// ── bench-r23: an `outputStyle` setting that resolves to no style ──────────
+//
+// output-styles, "Change your output style": "A value that doesn't match a
+// style name exactly, such as `explanatory`, gives you the Default style." A
+// configured name can miss for documented reasons -- a style renamed by its
+// frontmatter is unselectable by its file name, and a settings file can
+// outlive the style directory it names -- so the session has to start anyway.
+
+/// Lay out a workspace whose project settings select `style_name` and whose
+/// `.claude/output-styles/` holds one style file, plus a HOME that carries no
+/// user-scope config.
+const StyleWorkspace = struct {
+    home: []u8,
+    workspace: []u8,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        tmp: *std.testing.TmpDir,
+        style_name: []const u8,
+        style_file: []const u8,
+        style_body: []const u8,
+    ) !StyleWorkspace {
+        try tmp.dir.createDirPath(rt.io(), "home");
+        try tmp.dir.createDirPath(rt.io(), "workspace/.claude/output-styles");
+
+        const settings = try std.fmt.allocPrint(allocator, "{{\"outputStyle\":\"{s}\"}}\n", .{style_name});
+        defer allocator.free(settings);
+        try tmp.dir.writeFile(rt.io(), .{ .sub_path = "workspace/.claude/settings.json", .data = settings });
+
+        const style_path = try std.fmt.allocPrint(allocator, "workspace/.claude/output-styles/{s}", .{style_file});
+        defer allocator.free(style_path);
+        try tmp.dir.writeFile(rt.io(), .{ .sub_path = style_path, .data = style_body });
+
+        const home = try realPathAlloc(allocator, tmp.dir, "home");
+        errdefer allocator.free(home);
+        const workspace = try realPathAlloc(allocator, tmp.dir, "workspace");
+        return .{ .home = home, .workspace = workspace };
+    }
+
+    /// Re-point the project settings at a different style name, leaving the
+    /// style file alone. Used to run the same workspace as a positive control.
+    fn setStyle(
+        self: *const StyleWorkspace,
+        allocator: std.mem.Allocator,
+        tmp: *std.testing.TmpDir,
+        style_name: []const u8,
+    ) !void {
+        _ = self;
+        const settings = try std.fmt.allocPrint(allocator, "{{\"outputStyle\":\"{s}\"}}\n", .{style_name});
+        defer allocator.free(settings);
+        try tmp.dir.writeFile(rt.io(), .{ .sub_path = "workspace/.claude/settings.json", .data = settings });
+    }
+
+    fn deinit(self: *StyleWorkspace, allocator: std.mem.Allocator) void {
+        allocator.free(self.home);
+        allocator.free(self.workspace);
+    }
+};
+
+/// `prompt inspect` runs the same `AgentRuntime` constructor an ordinary
+/// session does -- the one that used to refuse an unresolved style -- and
+/// reports the rendered system prompt, so one run answers both "did the
+/// session start?" and "did the style apply?".
+fn inspectSystemPrompt(allocator: std.mem.Allocator, ws: StyleWorkspace) !RunResult {
+    return runZcodeWithEnvAtPath(allocator, &.{
+        "prompt", "inspect", "--json", "hi",
+    }, &.{
+        .{ .key = "HOME", .value = ws.home },
+    }, ws.workspace);
+}
+
+test "bench-r23: an outputStyle naming a renamed style starts the session without it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `bench-named.md` sets `name: BenchNamed`, so `bench-named` names no
+    // style that exists. This used to abort startup with
+    // `error: unknown output style 'bench-named'` and exit 2.
+    var ws = try StyleWorkspace.init(testing.allocator, &tmp, "bench-named", "bench-named.md", "---\n" ++
+        "name: BenchNamed\n" ++
+        "description: A bench harness style with its own name\n" ++
+        "keep-coding-instructions: true\n" ++
+        "---\n\n" ++
+        "Follow the bench house style, codename MI-NAMEDSTYLE-7B41.\n");
+    defer ws.deinit(testing.allocator);
+
+    const result = try inspectSystemPrompt(testing.allocator, ws);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try expectExitZero(result);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const system_prompt = try objectString(parsed.value.object, "system_prompt");
+
+    // Failing open must not become a basename fallback: a style the author
+    // deliberately renamed out of reach stays out of reach.
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "MI-NAMEDSTYLE-7B41") == null);
+
+    // Positive control, so the absence above cannot pass because the settings
+    // file was never read at all: the same style, selected by the name its
+    // frontmatter gives it, does reach the prompt.
+    try ws.setStyle(testing.allocator, &tmp, "BenchNamed");
+    const selected = try inspectSystemPrompt(testing.allocator, ws);
+    defer testing.allocator.free(selected.stdout);
+    defer testing.allocator.free(selected.stderr);
+
+    try expectExitZero(selected);
+
+    var selected_parsed = try parseJsonOutput(testing.allocator, selected.stdout);
+    defer selected_parsed.deinit();
+    const selected_prompt = try objectString(selected_parsed.value.object, "system_prompt");
+    try testing.expect(std.mem.indexOf(u8, selected_prompt, "MI-NAMEDSTYLE-7B41") != null);
+}
+
+test "bench-r23: an outputStyle naming a style with unparseable frontmatter still applies it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The frontmatter does not parse, so every field defaults and the style
+    // loads under its file name -- which is the name `outputStyle` gives. The
+    // lenient line scanner used to load it as `[unclosed` instead, leaving
+    // `bench-broken` unresolvable and the house style silently dropped.
+    var ws = try StyleWorkspace.init(testing.allocator, &tmp, "bench-broken", "bench-broken.md", "---\n" ++
+        "name: [unclosed\n" ++
+        "  : : :\n" ++
+        "keep-coding-instructions: true\n" ++
+        "---\n\n" ++
+        "Follow the bench house style, codename MI-BROKENSTYLE-4E09.\n");
+    defer ws.deinit(testing.allocator);
+
+    const result = try inspectSystemPrompt(testing.allocator, ws);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try expectExitZero(result);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const system_prompt = try objectString(parsed.value.object, "system_prompt");
+
+    if (std.mem.indexOf(u8, system_prompt, "MI-BROKENSTYLE-4E09") == null) {
+        std.debug.print("\n--- system prompt missing the style body:\n{s}\n", .{system_prompt});
+    }
+    try testing.expect(std.mem.indexOf(u8, system_prompt, "MI-BROKENSTYLE-4E09") != null);
+}
+
+test "bench-r23: an explicit --output-style that names nothing is still refused" {
+    // The other provenance. Nobody passes `--output-style investigate`
+    // (missing 'd') wanting default-style output, so the flag keeps its
+    // fail-loud diagnostic while the settings value above fails open.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io(), "home");
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, "home");
+    defer testing.allocator.free(home_dir);
+
+    const result = try runZcodeWithEnv(testing.allocator, &.{
+        "prompt", "inspect", "--json", "--output-style", "zzzz-bogus", "hi",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try testing.expectEqual(@as(u8, 2), result.exit_code);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "error: unknown output style 'zzzz-bogus'") != null);
+}

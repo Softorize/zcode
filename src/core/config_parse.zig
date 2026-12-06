@@ -3140,6 +3140,10 @@ fn applyCliOverrides(allocator: std.mem.Allocator, cfg: *Config, opts: *const cl
     }
     if (opts.output_style) |v| {
         try cfg.setOwnedString(allocator, &cfg.output_style, v);
+        // The operator named the style on the command line, so a name that
+        // resolves to nothing is a typo rather than a stale setting. See
+        // `Config.output_style_explicit`.
+        cfg.output_style_explicit = true;
     }
     if (opts.append_system_prompt) |v| {
         // CLI override replaces whatever came from config.toml.
@@ -3757,6 +3761,51 @@ test "naming the sandbox profile is what records the operator's own choice" {
         try mergeLayerConfigBody(allocator, &cfg, "sandbox = \"none\"\n", "/repo/.zcode/config.toml", .restricted);
         try testing.expectEqualStrings("workspace-write", cfg.sandbox);
         try testing.expect(!cfg.sandbox_explicit);
+    }
+}
+
+test "bench-r23: only --output-style records the operator's own output-style choice" {
+    // An unresolved output style fails open when it came from a settings file
+    // ("A value that doesn't match a style name exactly ... gives you the
+    // Default style") but aborts startup when it came from the flag, so
+    // `agent_runtime.initInternal` needs the two provenances kept apart. See
+    // `Config.output_style_explicit`.
+    const allocator = testing.allocator;
+
+    // The default: nobody asked.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try testing.expect(!cfg.output_style_explicit);
+    }
+
+    // A config file key is not the flag.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try mergeLine(allocator, &cfg, "output_style = investigative");
+        try testing.expectEqualStrings("investigative", cfg.output_style);
+        try testing.expect(!cfg.output_style_explicit);
+    }
+
+    // Neither is a settings.json `outputStyle`.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        try applyKeyValue(allocator, &cfg, "output_style", "investigative");
+        try testing.expectEqualStrings("investigative", cfg.output_style);
+        try testing.expect(!cfg.output_style_explicit);
+    }
+
+    // The flag -- including when it names the built-in default, which is the
+    // case a "differs from the default" test would have missed.
+    {
+        var cfg = try Config.init(allocator);
+        defer cfg.deinit(allocator);
+        const opts: cli.CliOptions = .{ .output_style = "default" };
+        try applyCliOverrides(allocator, &cfg, &opts);
+        try testing.expectEqualStrings("default", cfg.output_style);
+        try testing.expect(cfg.output_style_explicit);
     }
 }
 
