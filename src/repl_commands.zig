@@ -78,6 +78,7 @@ const autocompact_threshold_mod = @import("core/autocompact_threshold.zig");
 const command_canonical = @import("core/command_canonical.zig");
 const cc_stub_commands = @import("core/cc_stub_commands.zig");
 const removed_commands = @import("core/removed_commands.zig");
+const doctor_command = @import("core/doctor_command.zig");
 const model_alias = @import("core/model_alias.zig");
 const fallback_model_mod = @import("core/fallback_model.zig");
 const model_allowlist = @import("core/model_allowlist.zig");
@@ -262,6 +263,16 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // reference. This short-circuits their now-unreachable handlers. See
     // core/removed_commands.zig for the reviewable/vetoable list.
     if (removed_commands.isRemoved(command)) return null;
+
+    // `DISABLE_DOCTOR_COMMAND`: "Set to 1 to hide the /doctor setup checkup
+    // skill and its /checkup alias. Useful for managed deployments where
+    // users shouldn't run setup diagnostics from a session." Hidden has to
+    // mean unreachable, not merely unlisted, so it rides the same
+    // "unrecognized command" exit the removals above take -- and it sits here,
+    // before every handler, so no later arm can answer `/doctor` anyway.
+    // `zcode doctor` on the command line is unaffected (see
+    // core/doctor_command.zig).
+    if (doctor_command.isHiddenCommand(command)) return null;
 
     // Reference commands zcode recognizes but answers with a stub or local
     // alternative (niche/easter-egg/cloud-only). None of these names collide
@@ -11491,6 +11502,45 @@ test "commands-07: /checkup is an alias for /doctor" {
     try testing.expect(std.mem.indexOf(u8, via_doctor.?, "=== zcode doctor ===") != null);
     try testing.expect(std.mem.indexOf(u8, via_checkup.?, "=== zcode doctor ===") != null);
     try testing.expect(std.mem.indexOf(u8, via_checkup.?, "git:") != null);
+}
+
+test "bench-r23: DISABLE_DOCTOR_COMMAND makes /doctor and /checkup unrecognized" {
+    // env-vars, DISABLE_DOCTOR_COMMAND: "Set to 1 to hide the /doctor setup
+    // checkup skill and its /checkup alias. Useful for managed deployments
+    // where users shouldn't run setup diagnostics from a session." A managed
+    // deployment that set this must not be able to reach the checkup by typing
+    // its name anyway, so "hidden" is the same null the removed-command list
+    // returns -- an unrecognized command, not a listing omission.
+    const allocator = testing.allocator;
+    const env = @import("core/env.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    var h = try RewindTestHarness.init(allocator, root);
+    defer h.deinit();
+    const runtime = &h.runtime;
+
+    defer env.clearOverrides();
+    try env.setOverride(doctor_command.DISABLE_DOCTOR_ENV, "1");
+
+    const via_doctor = try replCommandCallback(runtime, allocator, "/doctor");
+    defer if (via_doctor) |v| allocator.free(v);
+    const via_checkup = try replCommandCallback(runtime, allocator, "/checkup");
+    defer if (via_checkup) |v| allocator.free(v);
+    const with_args = try replCommandCallback(runtime, allocator, "/doctor prompt-audit");
+    defer if (with_args) |v| allocator.free(v);
+
+    try testing.expect(via_doctor == null);
+    try testing.expect(via_checkup == null);
+    try testing.expect(with_args == null);
+
+    // Disjoint from the bundled-skills switch, and from the differently-named
+    // per-skill cost report: `/skill-doctor` is a separate command the docs
+    // never put behind this variable.
+    const skill_doctor = try replCommandCallback(runtime, allocator, "/skill-doctor");
+    defer if (skill_doctor) |v| allocator.free(v);
+    try testing.expect(skill_doctor != null);
 }
 
 test "commands-08: /settings is an alias for /config" {

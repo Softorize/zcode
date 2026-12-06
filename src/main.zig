@@ -319,6 +319,8 @@ comptime {
     _ = @import("tools/repl_tool.zig");
     _ = @import("core/side_question.zig");
     _ = @import("core/removed_commands.zig");
+    _ = @import("core/doctor_command.zig");
+    _ = @import("core/command_inventory.zig");
     _ = @import("core/skill_types.zig");
     _ = @import("core/skill_listing.zig");
     _ = @import("core/skill_visibility.zig");

@@ -3,6 +3,7 @@ const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const keybindings = @import("keybindings.zig");
 const removed_commands = @import("../core/removed_commands.zig");
+const doctor_command = @import("../core/doctor_command.zig");
 const terminal_response = @import("../core/terminal_response.zig");
 const terminal_caps = @import("../core/terminal_caps.zig");
 const term_restore = @import("../core/term_restore.zig");
@@ -1732,6 +1733,10 @@ const BuiltinSuggestionIter = struct {
             const cmd = table[self.entry_idx];
             self.entry_idx += 1;
             if (removed_commands.isRemoved(cmd)) continue; // PRD #534
+            // `DISABLE_DOCTOR_COMMAND` hides `/doctor` and `/checkup`: the
+            // dispatcher already refuses them, and a typeahead that still
+            // offered them would be offering an unknown command.
+            if (doctor_command.isHiddenCommand(cmd)) continue;
             if (!std.mem.startsWith(u8, cmd, self.query)) continue;
             // Cross-table dedupe: the curated table wins, so "/mode" is
             // listed once even though both tables name it.

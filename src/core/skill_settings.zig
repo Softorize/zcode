@@ -1,12 +1,14 @@
-//! settings.json keys that govern the skill surface: `skillOverrides` and
-//! `disableSkillShellExecution`.
+//! settings.json keys that govern the skill surface: `skillOverrides`,
+//! `disableSkillShellExecution` and `disableBundledSkills`.
 //!
-//! Both are documented keys with no home in `Config`. `skillOverrides` is a
+//! All three are documented keys with no home in `Config`. `skillOverrides` is a
 //! per-skill map, not a scalar, and the code that needs it (`skills.list`, the
 //! `/name` resolver) is reached from call sites that hold no `Config` at all;
 //! `disableSkillShellExecution` is read inside `command_shell_refs.expand`,
-//! which is likewise handed a body and a cwd and nothing else. So both are read
-//! straight from the five settings sources here, the same way
+//! which is likewise handed a body and a cwd and nothing else; and
+//! `disableBundledSkills` is read inside `skills.appendBuiltinSkills`, which is
+//! reached from the same `Config`-less call sites `skillOverrides` is. So all
+//! three are read straight from the five settings sources here, the same way
 //! `hook_exec_http.zig` reads `allowedHttpHookUrls` and `credential_helper.zig`
 //! reads `apiKeyHelper`. `skillListingMaxDescChars` is the odd one out and does
 //! live on `Config`: it is a plain integer and its only consumer
@@ -19,8 +21,56 @@
 //! useful in managed settings, where users cannot override it".
 
 const std = @import("std");
+const env = @import("env.zig");
 const settings_sources = @import("settings_sources.zig");
 const skill_types = @import("skill_types.zig");
+
+pub const DISABLE_BUNDLED_SKILLS_ENV = "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS";
+pub const DISABLE_BUNDLED_SKILLS_KEY = "disableBundledSkills";
+
+/// Test-only seam for `disableBundledSkills`, the same shape (and for the same
+/// reason) as `test_entries` below: `skills.list` runs in dozens of unit tests
+/// and a developer's real `~/.claude/settings.json` must not be able to empty
+/// the bundled set out from under one of them. `null` = "no source sets the
+/// key", which is the documented default.
+pub var test_disable_bundled_skills: ?bool = null;
+
+/// `disableBundledSkills` / `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`: whether this
+/// session ships the bundled skills at all.
+///
+/// settings-reference#disablebundledskills
+/// (https://code.claude.com/docs/en/settings-reference#disablebundledskills):
+/// "Turn off the skills and workflows included with Claude Code. Claude Code
+/// removes bundled skills and workflows entirely, while built-in commands such
+/// as `/init` stay typable but are hidden from the model", scope "Any file",
+/// type `true`: "Claude Code removes bundled skills and workflows and hides
+/// built-in commands such as `/init` from the model", and "Per-session
+/// overrides:
+/// `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` set to `1` turns bundled skills off
+/// for one session; **whichever of the two turns them off, the other can't
+/// turn them back on**".
+///
+/// env-vars (https://code.claude.com/docs/en/env-vars) carries the same three
+/// clauses for the variable: "bundled skills and workflows are removed
+/// entirely, while built-in commands like `/init` stay typable but are hidden
+/// from the model. `/doctor` stays typable like the built-in commands; hide it
+/// with `DISABLE_DOCTOR_COMMAND` instead. Skills from plugins,
+/// `.claude/skills/`, and `.claude/commands/` are unaffected."
+///
+/// That last clause is why the env arm is an OR and not a precedence tier: a
+/// truthy variable disables on its own, and no settings file -- including a
+/// later-winning one -- can answer `false` over it. Between settings files the
+/// ordinary `sourceOrder()` precedence applies (later source wins), because
+/// the key carries no "managed settings can't be overridden" note of its own.
+///
+/// What this does NOT cover: `/doctor`. skills.md puts it beside the built-in
+/// commands ("stays typable when `disableBundledSkills` is on") and gives it
+/// its own switch -- see `core/doctor_command.zig`.
+pub fn bundledSkillsDisabled(allocator: std.mem.Allocator, cwd: []const u8) bool {
+    if (env.isEnvTruthy(DISABLE_BUNDLED_SKILLS_ENV)) return true;
+    if (@import("builtin").is_test) return test_disable_bundled_skills orelse false;
+    return settings_sources.mergedScalarBool(allocator, cwd, null, DISABLE_BUNDLED_SKILLS_KEY) orelse false;
+}
 
 /// `skillOverrides`, resolved into an owned name -> state table.
 pub const Overrides = struct {

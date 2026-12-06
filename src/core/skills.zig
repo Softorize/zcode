@@ -102,7 +102,7 @@ fn listInner(
         out.deinit();
     }
 
-    try appendBuiltinSkills(allocator, &out);
+    try appendBuiltinSkills(allocator, &out, cwd);
 
     // `--bare` skips skill auto-discovery (public docs, "Start faster with
     // bare mode"). The gate sits AFTER the built-in skills: those ship inside
@@ -832,7 +832,17 @@ pub fn expandAllowedToolVars(
     return out;
 }
 
-fn appendBuiltinSkills(allocator: std.mem.Allocator, out: *std.array_list.Managed(SkillSpec)) !void {
+fn appendBuiltinSkills(allocator: std.mem.Allocator, out: *std.array_list.Managed(SkillSpec), cwd: []const u8) !void {
+    // `disableBundledSkills` / `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`: "Claude
+    // Code removes bundled skills and workflows entirely ... Skills from
+    // plugins, `.claude/skills/`, and `.claude/commands/` are unaffected."
+    //
+    // So this is the scope-level form of the per-skill `enabled()` gate just
+    // below, and it sits in the same place for the same reason: everything
+    // this function appends is a skill that ships inside the binary, and
+    // everything the rest of `listInner` appends comes from one of the three
+    // sources the docs exempt. One `return` is the whole switch.
+    if (skill_settings.bundledSkillsDisabled(allocator, cwd)) return;
     for (bundled.skills) |skill| {
         // skills-15 gate: a bundled skill whose `enabled()` returns false (e.g.
         // the authoring-only `skillify` skill when its opt-in is unset) is not
@@ -1609,6 +1619,67 @@ test "--bare skips skill auto-discovery but keeps the built-in skills" {
         try testing.expectEqual(SkillScope.builtin, s.scope);
     }
     try testing.expectEqual(builtin_count, bare.len);
+}
+
+test "bench-r23: disableBundledSkills removes the bundled skills and leaves the workspace ones" {
+    // settings-reference, `disableBundledSkills`: "Claude Code removes bundled
+    // skills and workflows entirely ... Skills from plugins,
+    // `.claude/skills/`, and `.claude/commands/` are unaffected." The mirror
+    // image of the `--bare` test above: there the built-ins survive and the
+    // disk scan is skipped, here the disk scan survives and the built-ins go.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+
+    try tmp.dir.createDirPath(rt.io, ".claude/skills/lockdown-probe");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/skills/lockdown-probe/SKILL.md",
+        .data = "# Lockdown Probe\n\nA workspace skill planted by the test.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    try isolateHome(cwd);
+    defer env.clearOverrides();
+
+    // Control: both halves are present by default.
+    {
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        var saw_probe = false;
+        var saw_builtin = false;
+        for (found) |s| {
+            if (std.mem.eql(u8, s.name, "lockdown-probe")) saw_probe = true;
+            if (s.scope == .builtin) saw_builtin = true;
+        }
+        try testing.expect(saw_probe);
+        try testing.expect(saw_builtin);
+    }
+
+    // The settings arm.
+    {
+        skill_settings.test_disable_bundled_skills = true;
+        defer skill_settings.test_disable_bundled_skills = null;
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        var saw_probe = false;
+        for (found) |s| {
+            try testing.expect(s.scope != .builtin);
+            if (std.mem.eql(u8, s.name, "lockdown-probe")) saw_probe = true;
+        }
+        try testing.expect(saw_probe);
+    }
+
+    // The per-session arm, which a settings `false` cannot undo: "whichever of
+    // the two turns them off, the other can't turn them back on."
+    {
+        skill_settings.test_disable_bundled_skills = false;
+        defer skill_settings.test_disable_bundled_skills = null;
+        try env.setOverride(skill_settings.DISABLE_BUNDLED_SKILLS_ENV, "1");
+        const found = try list(alloc, cwd);
+        defer freeList(alloc, found);
+        for (found) |s| try testing.expect(s.scope != .builtin);
+    }
 }
 
 test "bench-r7 restricted: --restricted skips skill auto-discovery and keeps the built-ins" {

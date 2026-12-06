@@ -335,6 +335,7 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "cleanupPeriodDays", .shapes = &shape_integer },
     .{ .name = "deniedModels", .shapes = &shape_array },
     .{ .name = "disableAllHooks", .shapes = &shape_boolean },
+    .{ .name = "disableBundledSkills", .shapes = &shape_boolean },
     .{ .name = "disableSkillShellExecution", .shapes = &shape_boolean },
     .{ .name = "effortLevel", .shapes = &shape_string },
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },

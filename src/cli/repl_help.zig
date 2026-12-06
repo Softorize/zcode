@@ -3,6 +3,7 @@ const comptime_str = @import("../core/comptime_str.zig");
 const std_io = @import("../core/std_io.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const removed_commands = @import("../core/removed_commands.zig");
+const doctor_command = @import("../core/doctor_command.zig");
 const commands_mod = @import("../core/commands.zig");
 const skills_mod = @import("../core/skills.zig");
 const display_safe = @import("../core/display_safe.zig");
@@ -394,6 +395,7 @@ pub fn findEntryForUsagePrefix(prefix_raw: []const u8) ?HelpEntry {
     for (GROUPS) |group| {
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue; // hide removed commands (PRD #534)
+            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (!std.mem.startsWith(u8, entry.usage, prefix)) continue;
             if (entry.usage.len < best_usage_len) {
                 best = entry;
@@ -452,6 +454,7 @@ fn writeHelpGroups(writer: anytype, groups: []const HelpGroup, use_color: bool, 
         }
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue; // hide removed commands (PRD #534)
+            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (entry.is_hidden and !show_hidden) continue; // commands-37
             try writeHelpEntry(writer, entry, use_color);
         }
@@ -843,6 +846,7 @@ pub fn buildAvailableCommandEntries(allocator: std.mem.Allocator) ![]command_lis
     for (GROUPS) |group| {
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue;
+            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (entry.is_hidden) continue;
             const parsed = parseUsage(entry.usage);
             if (parsed.name.len == 0) continue;
@@ -947,6 +951,7 @@ pub fn buildHelpOverlayCommandLines(allocator: std.mem.Allocator) ![]HelpOverlay
         var any_visible = false;
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue;
+            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (entry.is_hidden) continue;
             any_visible = true;
             break;
@@ -956,6 +961,7 @@ pub fn buildHelpOverlayCommandLines(allocator: std.mem.Allocator) ![]HelpOverlay
         try list.append(.{ .text = group.title, .is_section = true });
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue;
+            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (entry.is_hidden) continue;
             const line = try formatHelpOverlayEntryLine(allocator, entry.usage, entry.desc);
             try list.append(.{ .text = line });
