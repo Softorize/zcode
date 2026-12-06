@@ -21,6 +21,7 @@ const system_prompt_mod = @import("../core/system_prompt.zig");
 const model_overrides = @import("../core/model_overrides.zig");
 const prompt_cache_ttl = @import("../core/prompt_cache_ttl.zig");
 const effort_level = @import("../core/effort_level.zig");
+const gateway_hints = @import("../core/gateway_hints.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -257,11 +258,26 @@ fn betaValueForRequest(allocator: std.mem.Allocator, request: types.ModelRequest
 /// zcode-namespaced:
 ///   - `X-Zcode-Session-Id: <session_id>` when `request.session_id` is non-empty.
 ///   - `x-client-request-id: <request_id>` when `request.request_id` is non-empty.
+///   - `x-claude-code-request-class: <class>` when the hint headers are
+///     allowed on `base_url` (see `core/gateway_hints.zig`). This one is
+///     documented as "sent on every request", so there is no per-request
+///     condition on it beyond that gate -- the class itself always has a
+///     value.
 ///   - each `request.custom_headers` entry verbatim (already `Name: Value`).
 ///
-/// Pure with respect to IO: it only reads `request` and allocates strings, so it
-/// is unit-testable without a live call (assert on the returned list).
-fn buildExtraHeaders(allocator: std.mem.Allocator, request: types.ModelRequest) !std.ArrayList([]const u8) {
+/// `base_url` is this adapter's endpoint, not a header: it is the only input
+/// that can answer "may a routing hint about this session go to whoever is
+/// listening there". Passing it in rather than reading it off a global is what
+/// keeps the decision testable.
+///
+/// Pure with respect to IO: it only reads `request`, the endpoint and the
+/// environment and allocates strings, so it is unit-testable without a live
+/// call (assert on the returned list).
+fn buildExtraHeaders(
+    allocator: std.mem.Allocator,
+    request: types.ModelRequest,
+    base_url: []const u8,
+) !std.ArrayList([]const u8) {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer freeExtraHeaders(allocator, &list);
 
@@ -271,6 +287,14 @@ fn buildExtraHeaders(allocator: std.mem.Allocator, request: types.ModelRequest) 
     }
     if (request.request_id.len > 0) {
         const h = try std.fmt.allocPrint(allocator, "x-client-request-id: {s}", .{request.request_id});
+        try list.append(allocator, h);
+    }
+    if (gateway_hints.headersEnabled(base_url)) {
+        const h = try std.fmt.allocPrint(
+            allocator,
+            "x-claude-code-request-class: {s}",
+            .{request.request_class.wireValue()},
+        );
         try list.append(allocator, h);
     }
     for (request.custom_headers) |h| {
@@ -376,7 +400,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             [_][]const u8{ key_header, "anthropic-version: 2023-06-01", "" };
         const base_headers: []const []const u8 = if (beta_header != null) headers_with_beta[0..3] else headers_with_beta[0..2];
 
-        var extra_headers = try buildExtraHeaders(allocator, request);
+        var extra_headers = try buildExtraHeaders(allocator, request, self.base_url);
         defer freeExtraHeaders(allocator, &extra_headers);
         const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
         defer allocator.free(headers);
@@ -513,7 +537,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     else
         [_][]const u8{ key_header, "anthropic-version: 2023-06-01", "Accept: text/event-stream", "" };
     const base_headers: []const []const u8 = if (beta_header != null) headers_with_beta[0..4] else headers_with_beta[0..3];
-    var extra_headers = try buildExtraHeaders(allocator, request);
+    var extra_headers = try buildExtraHeaders(allocator, request, self.base_url);
     defer freeExtraHeaders(allocator, &extra_headers);
     const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
     defer allocator.free(headers);
@@ -551,7 +575,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     else
         [_][]const u8{ key_header, "anthropic-version: 2023-06-01", "Accept: text/event-stream", "" };
     const base_headers: []const []const u8 = if (beta_header != null) headers_with_beta[0..4] else headers_with_beta[0..3];
-    var extra_headers = try buildExtraHeaders(allocator, request);
+    var extra_headers = try buildExtraHeaders(allocator, request, self.base_url);
     defer freeExtraHeaders(allocator, &extra_headers);
     const headers = try mergeHeaders(allocator, base_headers, extra_headers.items);
     defer allocator.free(headers);
@@ -3047,20 +3071,42 @@ fn headerListContains(headers: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// A base URL that is not Anthropic's own API, for the tests that are about
+/// something other than the gateway-hint gate. Every such test also pins the
+/// hint variable to the empty string, which `env.isTruthy`/`isDefinedFalsy`
+/// both reject -- that is the deterministic spelling of "the operator set
+/// nothing", and it shadows a value the test runner's own environment might
+/// carry.
+const test_proxy_base_url = "http://127.0.0.1:4010";
+
+fn clearHintEnvForTest() !void {
+    const env_mod = @import("../core/env.zig");
+    env_mod.clearOverrides();
+    try env_mod.setOverride(gateway_hints.HINT_HEADERS_ENV, "");
+}
+
 test "buildExtraHeaders injects session-id header when session_id set" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+
     const req = types.ModelRequest{
         .model = "claude-sonnet-4-5",
         .prompt = "hi",
         .max_output_tokens = 64,
         .session_id = "sess-abc-123",
     };
-    var extras = try buildExtraHeaders(testing.allocator, req);
+    var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
     defer freeExtraHeaders(testing.allocator, &extras);
 
     try testing.expect(headerListContains(extras.items, "X-Zcode-Session-Id: sess-abc-123"));
 }
 
 test "buildExtraHeaders injects request-id and custom headers; omits absent ones" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+
     const custom = [_][]const u8{ "X-Team: platform", "X-Trace: t-9" };
     const req = types.ModelRequest{
         .model = "claude-sonnet-4-5",
@@ -3070,7 +3116,7 @@ test "buildExtraHeaders injects request-id and custom headers; omits absent ones
         .custom_headers = &custom,
         // session_id intentionally left empty -- must NOT appear.
     };
-    var extras = try buildExtraHeaders(testing.allocator, req);
+    var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
     defer freeExtraHeaders(testing.allocator, &extras);
 
     try testing.expect(headerListContains(extras.items, "x-client-request-id: req-xyz"));
@@ -3080,14 +3126,118 @@ test "buildExtraHeaders injects request-id and custom headers; omits absent ones
 }
 
 test "buildExtraHeaders empty when nothing set" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+
     const req = types.ModelRequest{
         .model = "claude-sonnet-4-5",
         .prompt = "hi",
         .max_output_tokens = 64,
     };
-    var extras = try buildExtraHeaders(testing.allocator, req);
+    var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
     defer freeExtraHeaders(testing.allocator, &extras);
     try testing.expectEqual(@as(usize, 0), extras.items.len);
+}
+
+test "buildExtraHeaders: a custom base URL gets no gateway hint header by default" {
+    // The fail-closed half. A loopback endpoint is a third party, and the
+    // class of work a request belongs to is a fact about the session that must
+    // not reach it until an operator opts in.
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .request_class = .main,
+    };
+    var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    try testing.expect(!headerListContains(extras.items, "x-claude-code-request-class"));
+    // The sibling hint header zcode does not implement must not appear either.
+    try testing.expect(!headerListContains(extras.items, "x-claude-code-prompt-id"));
+}
+
+test "buildExtraHeaders: the hint variable opts a custom base URL in" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(gateway_hints.HINT_HEADERS_ENV, "1");
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .request_class = .main,
+    };
+    var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    try testing.expect(headerListContains(extras.items, "x-claude-code-request-class: main"));
+}
+
+test "buildExtraHeaders: the direct Anthropic API gets the hint header without asking" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .request_class = .subagent,
+    };
+    var extras = try buildExtraHeaders(testing.allocator, req, "https://api.anthropic.com");
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    try testing.expect(headerListContains(extras.items, "x-claude-code-request-class: subagent"));
+}
+
+test "buildExtraHeaders: 0 stops the hint header on the direct API too" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(gateway_hints.HINT_HEADERS_ENV, "0");
+
+    const req = types.ModelRequest{
+        .model = "claude-sonnet-4-5",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .request_class = .main,
+    };
+    var extras = try buildExtraHeaders(testing.allocator, req, "https://api.anthropic.com");
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    try testing.expect(!headerListContains(extras.items, "x-claude-code-request-class"));
+}
+
+test "buildExtraHeaders: each request class reaches the wire under its own name" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(gateway_hints.HINT_HEADERS_ENV, "1");
+
+    const cases = [_]struct { class: gateway_hints.RequestClass, line: []const u8 }{
+        .{ .class = .main, .line = "x-claude-code-request-class: main" },
+        .{ .class = .subagent, .line = "x-claude-code-request-class: subagent" },
+        .{ .class = .compaction, .line = "x-claude-code-request-class: compaction" },
+        .{ .class = .auxiliary, .line = "x-claude-code-request-class: auxiliary" },
+    };
+    for (cases) |c| {
+        const req = types.ModelRequest{
+            .model = "claude-sonnet-4-5",
+            .prompt = "hi",
+            .max_output_tokens = 64,
+            .request_class = c.class,
+        };
+        var extras = try buildExtraHeaders(testing.allocator, req, test_proxy_base_url);
+        defer freeExtraHeaders(testing.allocator, &extras);
+        try testing.expect(headerListContains(extras.items, c.line));
+    }
 }
 
 test "mergeHeaders appends extras after base preserving order" {

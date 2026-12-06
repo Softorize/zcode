@@ -1,6 +1,7 @@
 const std = @import("std");
 const common = @import("../providers/common.zig");
 const wire_protocol = @import("wire_protocol.zig");
+const gateway_hints = @import("gateway_hints.zig");
 
 pub const StreamChunkCallback = common.StreamChunkCallback;
 
@@ -648,6 +649,25 @@ pub const ModelRequest = struct {
     /// header line. The provider adapter appends them to the curl header
     /// array verbatim. Empty by default. Borrowed; the adapter does not own.
     custom_headers: []const []const u8 = &.{},
+    /// What kind of request this is, for the `x-claude-code-request-class`
+    /// gateway hint header: a turn of the main conversation, a subagent's
+    /// turn, the summarisation that compacts a conversation, or a side request
+    /// (session titles, classifiers, summaries).
+    ///
+    /// It cannot be derived here. A subagent turn and a main-loop turn are the
+    /// same shape on the wire, so the only layer that knows which this is is
+    /// the one that owns the conversation -- which is why the field travels on
+    /// the request instead of being guessed at by the adapter.
+    ///
+    /// `auxiliary` is the default because it is the truthful answer for the
+    /// many one-shot internal callers that build a `ModelRequest` for a side
+    /// errand and never think about routing; the two callers whose requests
+    /// are something else -- the agent loop (`main`, or `subagent` below the
+    /// root runtime) and `core/compaction.zig` -- say so. Whether the header
+    /// is emitted at all is a
+    /// separate, endpoint-dependent decision the provider adapter makes --
+    /// see `core/gateway_hints.zig`.
+    request_class: gateway_hints.RequestClass = .auxiliary,
     /// Optional native Anthropic context-management edits config. When
     /// non-null, the Anthropic adapter embeds it verbatim into the request
     /// body as the `context_management` field so the server clears old
