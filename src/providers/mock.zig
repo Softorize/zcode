@@ -79,6 +79,79 @@ const WireRecord = struct {
     }
 };
 
+/// Test-only seam: the ADVERTISED tool block of every request the mock has
+/// answered since the last reset -- the `tool_schemas` array in the request
+/// body -- recorded per request as `,Name,Name,`.
+///
+/// bench-r22 r2. `WireRecord` covers the message array, which is the other
+/// half of a request; the tool block is not in it, and it is the half whose
+/// byte-stability across the rounds of a turn decides whether the server's
+/// prefix cache can be reused at all. A per-round restriction that quietly
+/// dropped one schema was therefore invisible to every test in the tree.
+///
+/// Fixed buffers, like `WireRecord`: recording cannot fail or allocate on the
+/// adapter's path. A turn with more rounds than `spans.len` stops recording
+/// rather than wrapping, so an index that exists is always the request with
+/// that number.
+const ToolRecord = struct {
+    const Span = struct { from: usize, to: usize };
+
+    var buf: [16 * 1024]u8 = undefined;
+    var len: usize = 0;
+    var spans: [64]Span = undefined;
+    var count: usize = 0;
+
+    fn record(schemas: []const types.ToolSchema) void {
+        if (count >= spans.len) return;
+        const from = len;
+        if (len < buf.len) {
+            buf[len] = ',';
+            len += 1;
+        }
+        for (schemas) |schema| {
+            if (len + schema.name.len + 1 > buf.len) break;
+            @memcpy(buf[len..][0..schema.name.len], schema.name);
+            len += schema.name.len;
+            buf[len] = ',';
+            len += 1;
+        }
+        spans[count] = .{ .from = from, .to = len };
+        count += 1;
+    }
+
+    fn reset() void {
+        len = 0;
+        count = 0;
+    }
+};
+
+/// The advertised tool names of request `request_index` (0-based), as
+/// `,Name,Name,`, or "" when the mock has not answered that many requests.
+pub fn advertisedToolsForTest(request_index: usize) []const u8 {
+    if (request_index >= ToolRecord.count) return "";
+    const span = ToolRecord.spans[request_index];
+    return ToolRecord.buf[span.from..span.to];
+}
+
+/// How many tool schemas request `request_index` advertised.
+pub fn advertisedToolCountForTest(request_index: usize) usize {
+    const names = advertisedToolsForTest(request_index);
+    if (names.len == 0) return 0;
+    return std.mem.count(u8, names, ",") - 1;
+}
+
+/// Whether request `request_index` advertised `name`.
+pub fn advertisesToolForTest(request_index: usize, name: []const u8) bool {
+    const names = advertisedToolsForTest(request_index);
+    if (names.len == 0) return false;
+    var needle_buf: [128]u8 = undefined;
+    if (name.len + 2 > needle_buf.len) return false;
+    needle_buf[0] = ',';
+    @memcpy(needle_buf[1..][0..name.len], name);
+    needle_buf[name.len + 1] = ',';
+    return std.mem.indexOf(u8, names, needle_buf[0 .. name.len + 2]) != null;
+}
+
 /// The recorded text of the mock's most recent request (see `WireRecord`).
 pub fn lastWireTextForTest() []const u8 {
     return WireRecord.buf[0..WireRecord.len];
@@ -94,6 +167,7 @@ pub fn requestCountForTest() usize {
 pub fn resetWireRecordForTest() void {
     WireRecord.len = 0;
     WireRecord.requests = 0;
+    ToolRecord.reset();
 }
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
@@ -177,6 +251,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
     const self: *MockAdapter = @ptrCast(@alignCast(ctx));
 
     WireRecord.record(request);
+    ToolRecord.record(request.tool_schemas);
 
     if (injectedProviderError(allocator)) |err| return err;
 

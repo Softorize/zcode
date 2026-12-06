@@ -467,6 +467,76 @@ pub fn isWebResearchTool(name: []const u8) bool {
     return matchesToolName(name, &.{ "WebFetch", "web_fetch", "WebSearch", "web_search" });
 }
 
+/// A restriction the agent loop can put on a single round.
+pub const RoundRestriction = enum {
+    /// Nothing special about this round.
+    none,
+    /// Repeated read-only rounds stalled the task, so this round must produce
+    /// an action or a final answer. Enforced at dispatch: an inspection call
+    /// comes back as a `blocked:` tool result.
+    action_tools_only,
+    /// The same restriction after the model has already spent a whole round
+    /// ignoring it. The prose and the dispatch refusal stay; the inspection
+    /// schemas come out of the request as well.
+    ///
+    /// bench-r22 r2. Withholding the schemas IS what the guard used to do on
+    /// its first round, and it worked -- the model could not see `Read`, so it
+    /// acted. bench-r22 replaced it with prose plus a dispatch refusal for the
+    /// prefix-cache win below, which is real, but the repo's own history says
+    /// models ignore prose prohibitions on an empty workspace
+    /// (`prompt_helpers.emptyWorkspaceAdvisory`, the kimi-k2.6 screenshots),
+    /// and a refused round that merely repeats the prose ends the turn two
+    /// rounds later with a give-up string where the answer belongs.
+    ///
+    /// So the expensive restriction is kept, demoted to the backstop it was
+    /// always described as: the first guard round leaves the block alone (the
+    /// measured common case, where the model obeys), and only a round that was
+    /// spent on refused inspection calls escalates to this.
+    action_tools_only_enforced,
+    /// The loop breaker: the model repeated itself, so this round gets no
+    /// tools at all and must answer from the history it already has.
+    tools_disabled,
+};
+
+/// Whether a round restriction may rewrite the ADVERTISED tool block -- the
+/// list of tool schemas in the request body.
+///
+/// bench-r22 (per-round latency). The advertised block is the first thing in
+/// every prompt, and an inference server's prefix cache can reuse a prompt
+/// only up to the first byte that changed. Dropping one tool from the block
+/// for one round therefore costs a full re-prefill of the whole conversation
+/// on that round AND on the next one (when the tool comes back). Against the
+/// local model that was 22.6s + 20.4s on a 39k-token prompt where the
+/// surrounding pure-append rounds answered in 2.8s.
+///
+/// So a restriction that is already enforced where the call is dispatched
+/// leaves the block alone on its FIRST round: the model may still see `Read`,
+/// and calling it comes back as an error that says why.
+///
+/// Two restrictions still rewrite it, and both are bounded:
+///
+///   * `tools_disabled` -- an empty block IS its enforcement, there is no
+///     dispatch-side check behind it, and it fires at most once, on the round
+///     that forces a final answer, so no later round pays for the break.
+///   * `action_tools_only_enforced` -- the escalation after a whole round was
+///     spent on refused inspection calls. One re-prefill on a turn that has
+///     already lost two rounds is a far better trade than ending the turn with
+///     an advisory string, which is what the prose-only guard does two rounds
+///     later. See that variant.
+pub fn rewritesAdvertisedToolBlock(restriction: RoundRestriction) bool {
+    return switch (restriction) {
+        .none, .action_tools_only => false,
+        .action_tools_only_enforced, .tools_disabled => true,
+    };
+}
+
+/// `schemas` minus the local inspection-only tools, for
+/// `RoundRestriction.action_tools_only_enforced`. Web research is kept: for a
+/// "research an external API" task WebFetch/WebSearch ARE the action, the
+/// round's own directive says so, and the stall counter already treats them as
+/// forward motion.
+///
+/// Caller owns the result and every string in it.
 pub fn filterNonInspectionSchemas(allocator: std.mem.Allocator, schemas: []const types.ToolSchema) ![]types.ToolSchema {
     var filtered = std.array_list.Managed(types.ToolSchema).init(allocator);
     errdefer {
@@ -480,8 +550,6 @@ pub fn filterNonInspectionSchemas(allocator: std.mem.Allocator, schemas: []const
     }
 
     for (schemas) |schema| {
-        // Keep web-research tools available even when forcing action: for a
-        // "research an external API" task, WebFetch/WebSearch ARE the action.
         if (isInspectionOnlyTool(schema.name) and !isWebResearchTool(schema.name)) continue;
         try filtered.ensureUnusedCapacity(1);
         const dup_name = try allocator.dupe(u8, schema.name);
@@ -1319,8 +1387,10 @@ fn bashRemovedFromSession(
 /// Each branch repeats the condition the chain guards its own pass with, so a
 /// tool the chain keeps is never dropped here. The two passes left out are the
 /// ones that are not name-only policy: the non-git-workspace filter and the
-/// read-only-stall `filterNonInspectionSchemas` guard, neither of which can
-/// match an `mcp__*` name.
+/// read-only-stall guard's escalation (`filterNonInspectionSchemas`), neither
+/// of which can match an `mcp__*` name. The guard's FIRST round is not a pass
+/// at all -- it refuses the call at dispatch and leaves the advertised block
+/// alone; see `rewritesAdvertisedToolBlock`.
 pub const ToolVisibility = struct {
     cfg: *const @import("core/config.zig").Config,
     read_only_tools: bool,
@@ -9259,7 +9329,33 @@ test "filterGitToolSchemas drops git tools, keeps the rest" {
     try testing.expectEqualStrings("Write", out[1].name);
 }
 
-test "filterNonInspectionSchemas keeps web research tools but drops local inspection" {
+test "bench-r22: the read-only stall guard leaves the advertised tool block alone" {
+    // The guard used to drop every local inspection tool from the request for
+    // its one round. That moved the front of the advertised block -- `Read`
+    // sits at index 1 of the default set -- and an inference server's prefix
+    // cache can reuse a prompt only up to the first byte that changed, so the
+    // guard round AND the round after it (when `Read` came back) each
+    // re-prefilled the whole conversation.
+    //
+    // The guard is enforced at dispatch instead: the agent loop appends a
+    // `blocked:` tool result for an inspection call on such a round.
+    try testing.expect(!rewritesAdvertisedToolBlock(.action_tools_only));
+    try testing.expect(!rewritesAdvertisedToolBlock(.none));
+
+    // `tools_disabled` clears the block: an empty block is its whole
+    // enforcement, and it fires on the round that forces a final answer, so no
+    // later round pays for the break.
+    try testing.expect(rewritesAdvertisedToolBlock(.tools_disabled));
+
+    // bench-r22 r2: and so does the guard's ESCALATION, which is the only
+    // thing that still has the teeth the schema filter had. It is reached only
+    // after a whole round was spent on refused inspection calls, so the common
+    // case -- the model obeys the prose on the first guard round -- keeps the
+    // stable block the measurement above is about.
+    try testing.expect(rewritesAdvertisedToolBlock(.action_tools_only_enforced));
+}
+
+test "bench-r22 r2: the escalated stall guard withholds local inspection but keeps web research" {
     const schemas = [_]types.ToolSchema{
         .{ .name = "Read", .description = "d", .json_schema = "{}" },
         .{ .name = "WebFetch", .description = "d", .json_schema = "{}" },
@@ -9276,10 +9372,28 @@ test "filterNonInspectionSchemas keeps web research tools but drops local inspec
         }
         testing.allocator.free(out);
     }
-    // Read and Grep dropped (local inspection); WebFetch kept (research) + Write kept (action)
+    // Read and Grep dropped (local inspection); WebFetch kept (research, which
+    // the escalated round's directive still points the model at) + Write kept.
     try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqualStrings("WebFetch", out[0].name);
     try testing.expectEqualStrings("Write", out[1].name);
+}
+
+test "bench-r22: the dispatch-side predicate still names the tools the stall guard refuses" {
+    // Removing the schemas is what the guard no longer does; refusing the call
+    // is what it still does. These are the names the loop matches on, so the
+    // guard keeps its teeth with the advertised block left intact.
+    try testing.expect(isInspectionOnlyTool("Read"));
+    try testing.expect(isInspectionOnlyTool("Grep"));
+    try testing.expect(isInspectionOnlyTool("Glob"));
+    try testing.expect(!isInspectionOnlyTool("Write"));
+    try testing.expect(!isInspectionOnlyTool("Edit"));
+    try testing.expect(!isInspectionOnlyTool("Bash"));
+
+    // WebFetch/WebSearch are research, which counts as forward motion, so the
+    // guard must not refuse them either.
+    try testing.expect(isWebResearchTool("WebFetch"));
+    try testing.expect(isWebResearchTool("WebSearch"));
 }
 
 test "filterAutoMemSchemas keeps the auto-mem allowlist and drops everything else" {

@@ -482,60 +482,23 @@ pub fn renderDynamicSystemPolicy(
         },
     );
 
-    // Empty-workspace advisory: when the cwd has no source files,
-    // tell the model in imperative, high-prominence language. The
-    // previous passive note ("workspace_state=empty / ... do NOT
-    // run GitStatus") was ignored by kimi-k2.6 -- screenshots 2026-
-    // 05-16 13:53 and 2026-05-17 21:20 both show the model running
-    // ListDir / GitStatus / Bash ls on an empty workspace, then
-    // returning empty content when it realizes there's nothing
-    // there. A SYSTEM-REMINDER block with prohibition language and
-    // intent-specific routing changes that behavior.
-    // PRD #533: the per-prompt "DETECTED INTENT" routing was dropped (it was a
-    // zcode-only steering addition with no Claude Code equivalent). The
-    // empty-workspace prohibition is kept -- it prevents the model from burning
-    // a turn searching a workspace that has no source files.
-    if (workspaceIsEffectivelyEmpty(cwd)) {
-        try out.writer().writeAll(
-            "\n<system-reminder>\n" ++
-                "EMPTY-WORKSPACE PROTOCOL ACTIVE.\n" ++
-                "The current working directory has no source files (only scratch dirs like wiki/, notes/, .git/, .zcode/, or a README). There is NOTHING to discover with repository-search tools.\n" ++
-                "\n" ++
-                "FORBIDDEN on this turn (and every turn until source files exist):\n" ++
-                "  - GitStatus, GitDiff, GitLog\n" ++
-                // bench-r14: this bullet used to name `Grep` and `Glob`, two
-                // tools the documented default set withdraws on macOS, Linux
-                // and WSL -- and this reminder goes out on every turn of an
-                // empty workspace, so it named a schema the request need not
-                // carry. The prohibition is about the ACT of searching, which
-                // covers both the tools and the shell equivalents in the
-                // bullet below, so it is worded that way instead.
-                "  - ListDir, Stat, Read, or any file-name or file-content search on workspace paths\n" ++
-                "  - Bash commands like `ls`, `find`, `cat`, `grep`, `tree`\n" ++
-                "These tools WILL return nothing on this workspace and waste tokens. Calling them is a hard failure of the protocol.\n" ++
-                "\n" ++
-                "REQUIRED on this turn -- pick exactly one:\n" ++
-                "  (a) BUILD: call Write to create the first project file (manifest + entry point).\n" ++
-                "  (b) RESEARCH: call WebFetch / WebSearch for any external API or library named in the user prompt.\n",
-        );
-        // bench-r16: the third arm exists only where something can answer it.
-        // This reminder goes out on EVERY turn of an empty workspace, and in a
-        // `-p` run `AskUserQuestion`'s schema is not in the request at all
-        // (`tool_schemas.canFireInSession`), so offering it as one of three
-        // required choices steered the model at a tool it could not call.
-        // Asking the request rather than `is_headless` also covers the runs
-        // where a `--tools` list or a deny rule took it away.
-        if (askUserQuestionInRequest(advertised_tool_schemas)) {
-            try out.writer().writeAll(
-                "  (c) CLARIFY: call AskUserQuestion ONCE with concrete options if a required design choice is genuinely missing.\n",
-            );
-        } else {
-            try out.writer().writeAll(
-                "  (c) STATE THE BLOCKER: if a required design choice is genuinely missing, say which one and stop. Nothing in this session can answer a question mid-task.\n",
-            );
-        }
-        try out.writer().writeAll("</system-reminder>\n");
-    }
+    // bench-r22: the empty-workspace advisory used to be emitted HERE, in the
+    // middle of the system prefix. It is per-round state, not a session fact:
+    // its own text says "every turn until source files exist", so the first
+    // Write the model does removes it -- and removing ~930 bytes from the
+    // middle of the prefix invalidates the server's prefix cache for
+    // everything after it. Measured on `context-pressure-recall`: the round
+    // where the first file appeared re-prefilled 135 KB of otherwise
+    // unchanged prompt and cost 20.4s of time-to-first-token.
+    //
+    // It now goes out in a volatile trailing block of its own, which the round
+    // loop replaces every round and empties the round the condition goes false
+    // (see `emptyWorkspaceAdvisory` and `agent_runtime`'s
+    // `WIRE_EMPTY_WORKSPACE_TAG`). Same text, same rounds, no cache break --
+    // and, unlike a round directive or the re-rendered packet, no copy left
+    // behind to contradict the live one. bench-r22 r2 fixed that part: the
+    // first home after this one was `[WORKING_CONTEXT]`, whose round-1
+    // rendering is frozen into wire message 0 for the rest of the turn.
     try out.writer().print("output_style={s}\n", .{resolved_style.name});
     if (resolved_style.prompt.len > 0) {
         try out.writer().print("output_style_prompt:\n{s}\n", .{resolved_style.prompt});
@@ -1075,6 +1038,87 @@ pub fn isResearchRequest(prompt: []const u8) bool {
 ///   * a directory that itself contains source files (src/, lib/,
 ///     app/, internal/, cmd/, pkg/, components/).
 ///
+/// The empty-workspace advisory for ONE round, or null when the workspace has
+/// source files and the protocol does not apply.
+///
+/// When the cwd has no source files the model is told so in imperative,
+/// high-prominence language. The previous passive note ("workspace_state=empty
+/// / ... do NOT run GitStatus") was ignored by kimi-k2.6 -- screenshots
+/// 2026-05-16 13:53 and 2026-05-17 21:20 both show the model running ListDir /
+/// GitStatus / Bash ls on an empty workspace, then returning empty content
+/// when it realizes there is nothing there. A SYSTEM-REMINDER block with
+/// prohibition language changes that behaviour.
+///
+/// PRD #533: the per-prompt "DETECTED INTENT" routing was dropped (a
+/// zcode-only steering addition with no Claude Code equivalent). The
+/// prohibition is kept -- it stops the model burning a turn searching a
+/// workspace that has no source files.
+///
+/// bench-r22: this is a ROUND fact, not a session one. The condition flips the
+/// moment the model writes its first file, so the text must live in the
+/// volatile per-round block rather than in the system prefix, where its
+/// disappearance re-prefilled every byte after it. The caller
+/// (`agent_runtime`'s round loop) installs the result in its own volatile wire
+/// slot, `WIRE_EMPTY_WORKSPACE_TAG`, and installs `""` there once this
+/// function returns null -- neither appended to the history nor written into
+/// the rendered packet, because both of those outlive the condition: a round
+/// directive leaves a copy per round in `[HISTORY]`, and the packet's round-1
+/// rendering becomes wire message 0 and is never rewritten.
+///
+/// Caller owns the returned slice.
+pub fn emptyWorkspaceAdvisory(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    advertised_tool_schemas: []const types.ToolSchema,
+) !?[]u8 {
+    if (!workspaceIsEffectivelyEmpty(cwd)) return null;
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    try out.writer().writeAll(
+        "<system-reminder>\n" ++
+            "EMPTY-WORKSPACE PROTOCOL ACTIVE.\n" ++
+            "The current working directory has no source files (only scratch dirs like wiki/, notes/, .git/, .zcode/, or a README). There is NOTHING to discover with repository-search tools.\n" ++
+            "\n" ++
+            "FORBIDDEN on this turn (and every turn until source files exist):\n" ++
+            "  - GitStatus, GitDiff, GitLog\n" ++
+            // bench-r14: this bullet used to name `Grep` and `Glob`, two tools
+            // the documented default set withdraws on macOS, Linux and WSL --
+            // and this reminder goes out on every turn of an empty workspace,
+            // so it named a schema the request need not carry. The
+            // prohibition is about the ACT of searching, which covers both the
+            // tools and the shell equivalents in the bullet below, so it is
+            // worded that way instead.
+            "  - ListDir, Stat, Read, or any file-name or file-content search on workspace paths\n" ++
+            "  - Bash commands like `ls`, `find`, `cat`, `grep`, `tree`\n" ++
+            "These tools WILL return nothing on this workspace and waste tokens. Calling them is a hard failure of the protocol.\n" ++
+            "\n" ++
+            "REQUIRED on this turn -- pick exactly one:\n" ++
+            "  (a) BUILD: call Write to create the first project file (manifest + entry point).\n" ++
+            "  (b) RESEARCH: call WebFetch / WebSearch for any external API or library named in the user prompt.\n",
+    );
+    // bench-r16: the third arm exists only where something can answer it. This
+    // reminder goes out on EVERY round of an empty workspace, and in a `-p`
+    // run `AskUserQuestion`'s schema is not in the request at all
+    // (`tool_schemas.canFireInSession`), so offering it as one of three
+    // required choices steered the model at a tool it could not call. Asking
+    // the request rather than `is_headless` also covers the runs where a
+    // `--tools` list or a deny rule took it away.
+    if (askUserQuestionInRequest(advertised_tool_schemas)) {
+        try out.writer().writeAll(
+            "  (c) CLARIFY: call AskUserQuestion ONCE with concrete options if a required design choice is genuinely missing.\n",
+        );
+    } else {
+        try out.writer().writeAll(
+            "  (c) STATE THE BLOCKER: if a required design choice is genuinely missing, say which one and stop. Nothing in this session can answer a question mid-task.\n",
+        );
+    }
+    try out.writer().writeAll("</system-reminder>");
+
+    return try out.toOwnedSlice();
+}
+
 /// Conservative on errors: any access failure returns `false`, so we
 /// never claim "empty" when we cannot prove it.
 pub fn workspaceIsEffectivelyEmpty(cwd: []const u8) bool {
@@ -2550,6 +2594,81 @@ test "renderDynamicSystemPolicy injects review-mode contract only when mode is r
     try testing.expect(std.mem.indexOf(u8, review_rendered, "Use read-only tools only") != null);
     try testing.expect(std.mem.indexOf(u8, review_rendered, "Findings must come first") != null);
     try testing.expect(std.mem.indexOf(u8, review_rendered, "file:line") != null);
+}
+
+test "bench-r22: the empty-workspace protocol is per-round, not part of the system prefix" {
+    // It used to be written into the middle of the system prefix. Its own
+    // condition goes false the moment the model writes the first file, so the
+    // prefix changed mid-turn and the server's prefix cache -- which keeps a
+    // prompt only up to its first changed byte -- re-prefilled every byte
+    // after it. On `context-pressure-recall` that was 135 KB of unchanged
+    // prompt and 20.4s of time-to-first-token on the round the first file
+    // appeared.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(path);
+    try testing.expect(workspaceIsEffectivelyEmpty(path));
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+
+    const prefix = try renderDynamicSystemPolicy(
+        alloc,
+        &cfg,
+        &policy,
+        path,
+        "build me something",
+        "default",
+        "",
+        "",
+        .execution,
+        true,
+        &.{},
+    );
+    defer alloc.free(prefix);
+    try testing.expect(std.mem.indexOf(u8, prefix, "EMPTY-WORKSPACE PROTOCOL") == null);
+    // The lines either side of where it used to sit are still there, so this
+    // is a relocation and not a silent deletion of the surrounding policy.
+    try testing.expect(std.mem.indexOf(u8, prefix, "block_destructive_shell=") != null);
+    try testing.expect(std.mem.indexOf(u8, prefix, "output_style=default") != null);
+
+    // The advisory itself still exists, with the same text, for the round loop
+    // to install in its own volatile wire slot (`WIRE_EMPTY_WORKSPACE_TAG`).
+    const advisory = (try emptyWorkspaceAdvisory(alloc, path, &.{})).?;
+    defer alloc.free(advisory);
+    try testing.expect(std.mem.indexOf(u8, advisory, "EMPTY-WORKSPACE PROTOCOL ACTIVE.") != null);
+    try testing.expect(std.mem.indexOf(u8, advisory, "  - GitStatus, GitDiff, GitLog") != null);
+    try testing.expect(std.mem.indexOf(u8, advisory, "(a) BUILD: call Write") != null);
+    try testing.expect(std.mem.indexOf(u8, advisory, "(b) RESEARCH: call WebFetch") != null);
+    // bench-r16's arm: no AskUserQuestion in this request, so no CLARIFY.
+    try testing.expect(std.mem.indexOf(u8, advisory, "(c) STATE THE BLOCKER") != null);
+    try testing.expect(std.mem.indexOf(u8, advisory, "CLARIFY") == null);
+}
+
+test "bench-r22: the empty-workspace advisory keeps its AskUserQuestion arm and stops once a file exists" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(path);
+
+    const with_ask = [_]types.ToolSchema{
+        .{ .name = "Write", .description = "d", .json_schema = "{}" },
+        .{ .name = "AskUserQuestion", .description = "d", .json_schema = "{}" },
+    };
+    const clarify = (try emptyWorkspaceAdvisory(alloc, path, &with_ask)).?;
+    defer alloc.free(clarify);
+    try testing.expect(std.mem.indexOf(u8, clarify, "(c) CLARIFY: call AskUserQuestion") != null);
+    try testing.expect(std.mem.indexOf(u8, clarify, "STATE THE BLOCKER") == null);
+
+    // The protocol ends as soon as there is source to look at -- which is why
+    // it cannot live in the prefix.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "main.zig", .data = "// hi" });
+    try testing.expect((try emptyWorkspaceAdvisory(alloc, path, &with_ask)) == null);
 }
 
 test "workspaceIsEffectivelyEmpty treats a fresh dir as empty" {

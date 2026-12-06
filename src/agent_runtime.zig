@@ -980,6 +980,29 @@ const WIRE_ROUND_DIRECTIVE_TAG = "round-directive";
 /// it on the wire beside the mutation tools the round now advertises.
 const WIRE_MODE_INSTRUCTION_TAG = "mode-instruction";
 
+/// Name of the `wire_turn` volatile block carrying the empty-workspace
+/// protocol (`prompt_helpers.emptyWorkspaceAdvisory`).
+///
+/// bench-r22 moved that text out of the system prefix, where its mid-turn
+/// disappearance -- the condition goes false the moment the model writes its
+/// first file -- re-prefilled every byte of the prompt after it. Its first
+/// home after the move was `[WORKING_CONTEXT]`, which is re-rendered and
+/// replaced every round, and that was still wrong in one respect: round 1's
+/// rendered packet becomes message 0 of the wire conversation and is never
+/// rewritten, so a FROZEN copy of the prohibition ("FORBIDDEN on this turn
+/// (and every turn until source files exist): ... ListDir, Stat, Read ...
+/// Calling them is a hard failure of the protocol") sat in message 0 for the
+/// rest of the turn -- including every round after the first Write, which is
+/// exactly when a scaffolding task has to read back what it just wrote. That
+/// is the self-contradicting request `wire_round_directives` exists to
+/// prevent.
+///
+/// Its own volatile slot is the fix: installed every round with the live
+/// value, set to `""` -- which removes it -- the first round the workspace has
+/// source files in it. One copy while the condition holds, none after, and
+/// message 0 never carries it at all.
+const WIRE_EMPTY_WORKSPACE_TAG = "empty-workspace-protocol";
+
 /// Name of the `wire_turn` volatile block that restates this turn's task as
 /// the LAST text of a mid-turn request (`prompt_engine.renderActiveRequestBlock`).
 ///
@@ -4332,6 +4355,21 @@ pub const AgentRuntime = struct {
         var action_tools_only_next_round = false;
         const max_auto_continuations: u8 = 4;
         const read_only_stall_trigger_rounds: u8 = if (agent_history.isShortFollowUp(prompt)) 1 else 2;
+        // bench-r22 r2: the two steps of the read-only stall guard's ladder,
+        // counted in rounds the model spent entirely on REFUSED inspection
+        // calls (`read_only_stall_block_rounds`, reset the moment anything else
+        // runs).
+        //
+        // One such round escalates the guard from prose to withholding the
+        // inspection schemas -- the enforcement bench-r22 removed, kept as the
+        // backstop so the cheap stable-block round is still the common case.
+        // The give-up was 2 while the guard's teeth were structural from the
+        // first round and the dispatch refusal was rarely reached; now that a
+        // refused round is the expected first outcome, terminating at 2 would
+        // end the turn on the round before the restriction that works. The
+        // escalated round gets its chance, and three is still a hard stop.
+        const stall_guard_escalate_after_blocked_rounds: u8 = 1;
+        const stall_guard_give_up_blocked_rounds: u8 = 3;
         var preprocessor_result: ?preprocessor.PreprocessorResult = null;
         defer if (preprocessor_result) |*pr| pr.deinit(self.allocator);
 
@@ -4649,11 +4687,50 @@ pub const AgentRuntime = struct {
                 } else &.{};
 
                 if (action_tools_only_this_round) {
-                    emitProgress(reporter, "read-only stall guard active -- requiring action or final answer");
-                    const filtered = try agent_tools.filterNonInspectionSchemas(self.allocator, tool_schemas);
-                    if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                    owned_tool_schemas = filtered;
-                    tool_schemas = filtered;
+                    // bench-r22 (per-round latency): the guard's FIRST round is
+                    // enforced where the call is DISPATCHED -- every inspection
+                    // call is refused with a `blocked:` tool result (see
+                    // `isInspectionOnlyTool` below) -- plus the directive
+                    // appended here. It deliberately does not also drop the
+                    // inspection schemas from the request.
+                    //
+                    // The advertised tool block is the FIRST thing in every
+                    // prompt, and an inference server's prefix cache can only
+                    // reuse the prompt up to the first byte that changed. Take
+                    // `Read` out of the block for one round and every later
+                    // round re-prefills the whole conversation from the tool
+                    // block onwards. Measured against the local model
+                    // (glm-5.3-flash on vLLM, ~1.9k prefill tok/s): the guard
+                    // firing once on `context-pressure-recall` cost 22.6s and
+                    // then 20.4s of re-prefill on a 39k-token prompt -- 43s of
+                    // a 75s task -- while the two rounds either side of it,
+                    // whose prompts were pure appends, answered in 2.8s.
+                    //
+                    // bench-r22 r2: but prose alone is not the whole guard any
+                    // more either. Withholding the schemas is what made the
+                    // model act, and a model that ignores the prose now burns
+                    // the round on refused calls -- twice, and the turn ended
+                    // with `stall_msg` where the answer belonged. So the
+                    // expensive restriction survives as the backstop it is
+                    // described as: round one of the guard leaves the block
+                    // alone, and only a round already spent on refused
+                    // inspection calls escalates to withholding the schemas.
+                    // `read_only_stall_block_rounds` counts exactly those
+                    // rounds and is reset the moment anything else runs.
+                    const restriction: agent_tools.RoundRestriction =
+                        if (read_only_stall_block_rounds >= stall_guard_escalate_after_blocked_rounds)
+                            .action_tools_only_enforced
+                        else
+                            .action_tools_only;
+                    if (agent_tools.rewritesAdvertisedToolBlock(restriction)) {
+                        emitProgress(reporter, "read-only stall guard escalated -- withholding inspection schemas");
+                        const filtered = try agent_tools.filterNonInspectionSchemas(self.allocator, tool_schemas);
+                        if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
+                        owned_tool_schemas = filtered;
+                        tool_schemas = filtered;
+                    } else {
+                        emitProgress(reporter, "read-only stall guard active -- requiring action or final answer");
+                    }
                     try self.appendRoundDirective(
                         "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context. " ++
                             "For this response, do NOT call Read/Grep/Glob/ListDir/GitDiff/GitLog inspection tools again. " ++
@@ -5086,6 +5163,24 @@ pub const AgentRuntime = struct {
                         if (role == .assistant) try wire_conv.addText(.user, "Continue.");
                     }
                 }
+                // bench-r22 r2: the empty-workspace protocol, installed on BOTH
+                // branches and therefore outside them -- round 1 needs it as
+                // much as round 9, and a copy inside round 1's rendered packet
+                // would be frozen into message 0 for the whole turn. Set
+                // unconditionally, including to "": that is what removes it,
+                // and the round the workspace stops being empty is exactly the
+                // round that must not carry a prohibition on reading it. See
+                // `WIRE_EMPTY_WORKSPACE_TAG`.
+                const empty_workspace_block = try prompt_helpers.emptyWorkspaceAdvisory(
+                    self.allocator,
+                    self.cwd,
+                    tool_schemas,
+                );
+                defer if (empty_workspace_block) |block| self.allocator.free(block);
+                try wire_conv.setVolatileText(
+                    WIRE_EMPTY_WORKSPACE_TAG,
+                    empty_workspace_block orelse "",
+                );
                 // Record what the conversation now carries, whichever branch put
                 // it there -- a reset re-sends the whole packet, so the opening
                 // message's regions count as sent too.
@@ -6541,7 +6636,21 @@ pub const AgentRuntime = struct {
                     const effective_call_name = agent_tools.canonicalToolNameForArgs(call.name, call.args);
                     const is_action_tool = agent_tools.isConcreteActionTool(effective_call_name, call.args);
                     round_had_action_tool_attempt = round_had_action_tool_attempt or is_action_tool;
-                    if (action_tools_only_this_round and agent_tools.isInspectionOnlyTool(effective_call_name)) {
+                    // bench-r22: `and !isWebResearchTool`, matching the
+                    // directive this round carries ("to research an external
+                    // API, call WebFetch or WebSearch (still available)") and
+                    // the stall counter at `read_only_stall_round` below,
+                    // which already excludes the web tools from what counts as
+                    // a read-only round. `isInspectionOnlyTool` lists WebFetch
+                    // and WebSearch, so without the exemption the one round
+                    // that tells the model to go and research refused exactly
+                    // the two calls it named. This is now the guard's only
+                    // enforcement -- it no longer also rewrites the advertised
+                    // tool block -- so it has to say what the directive says.
+                    if (action_tools_only_this_round and
+                        agent_tools.isInspectionOnlyTool(effective_call_name) and
+                        !isWebResearchTool(effective_call_name))
+                    {
                         round_had_read_only_stall_block = true;
                         emitProgressFmt(reporter, "blocked inspection tool {s} after repeated read-only rounds", .{effective_call_name});
                         const blocked_msg = try std.fmt.allocPrint(
@@ -6785,7 +6894,14 @@ pub const AgentRuntime = struct {
                     if (round_had_read_only_stall_block) {
                         read_only_stall_block_rounds +|= 1;
                         action_tools_only_next_round = true;
-                        if (read_only_stall_block_rounds >= 2) {
+                        // The hard stop, and the last rung of the ladder: the
+                        // round after the first blocked one withholds the
+                        // inspection schemas (see the guard call site above and
+                        // `stall_guard_give_up_blocked_rounds`), so this is
+                        // reached only once that has also been ignored. Giving
+                        // up here puts advice where the model's answer belongs,
+                        // which is why the escalation goes first.
+                        if (read_only_stall_block_rounds >= stall_guard_give_up_blocked_rounds) {
                             const stall_msg = "Execution paused: kept inspecting without taking an action. The task likely needs a concrete first step. Try: name the exact file to create or edit, break it into a smaller step, or use /mode planning to outline the approach first. For external-API work with no local code to read, start by scaffolding the project files.";
                             try self.appendHistoryTurn(.assistant, stall_msg);
                             const next_final_text = try self.allocator.dupe(u8, stall_msg);
@@ -9313,6 +9429,13 @@ pub const AgentRuntime = struct {
             try writeIndentedContextBlock(writer, self.snapshot.handoff_summary, 1600);
         }
 
+        // bench-r22 r2: the empty-workspace protocol is deliberately NOT
+        // written here. This block is re-rendered every round, but round 1's
+        // rendering is also the bytes of wire message 0, which is never
+        // rewritten -- so a prohibition put here outlives its condition by the
+        // whole turn. It gets its own volatile wire slot instead; see
+        // `WIRE_EMPTY_WORKSPACE_TAG`.
+
         return out.toOwnedSlice();
     }
 
@@ -9384,12 +9507,16 @@ pub const AgentRuntime = struct {
     /// that; the filter chain is the thing to share.
     ///
     /// The chain is order-sensitive in one respect only -- every pass here is
-    /// a removal or a description rewrite, so they commute -- but the round
-    /// loop's two round-local passes do not belong in it:
-    /// `filterNonInspectionSchemas` (the read-only stall guard) and
-    /// `withEagerStructuredOutput`, which has to stay last so a
-    /// `--disallowedTools` entry cannot leave the run demanding a tool it
-    /// just removed. Both are applied by the caller, on top of this.
+    /// a removal or a description rewrite, so they commute -- but one
+    /// round-local pass does not belong in it: `withEagerStructuredOutput`,
+    /// which has to stay last so a `--disallowedTools` entry cannot leave the
+    /// run demanding a tool it just removed. The caller applies it on top of
+    /// this.
+    ///
+    /// Everything here is a SESSION-level fact (the config, the flags, the
+    /// agent, whether the cwd is a git repo), so the block this produces is
+    /// byte-stable from one round to the next. That is deliberate, and
+    /// bench-r22 is why: see `agent_tools.rewritesAdvertisedToolBlock`.
     ///
     /// Caller owns both halves of the result.
     fn collectAdvertisedToolSet(self: *AgentRuntime, shape: AdvertiseShape) !AdvertisedToolSet {
@@ -18984,4 +19111,120 @@ test "bench-r20: a flattened single-prompt provider still gets the previous assi
     try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") != null);
     // Still no second copy of the task, on any provider.
     try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
+}
+
+test "bench-r22 r2: the empty-workspace protocol stays out of [WORKING_CONTEXT]" {
+    // It started in the middle of the system prefix, where the model's first
+    // Write deleted it mid-turn and re-prefilled every byte after it. bench-r22
+    // moved it into `[WORKING_CONTEXT]` because that block is re-rendered and
+    // replaced every round -- but round 1's rendering is also the bytes of wire
+    // message 0, and message 0 is never rewritten. So a hard prohibition on
+    // reading the workspace stayed in the request for the whole turn, including
+    // every round after the first file existed, which is exactly when a
+    // scaffolding task has to read back what it wrote. The live copy said the
+    // protocol was over and message 0 said calling Read was "a hard failure of
+    // the protocol": the self-contradicting request that
+    // `wire_round_directives` exists to prevent.
+    //
+    // So nothing about the protocol may be rendered into this block. It has its
+    // own volatile wire slot (`WIRE_EMPTY_WORKSPACE_TAG`), installed from the
+    // round loop and emptied the round the condition goes false; the
+    // end-to-end proof is in `hooks_runtime_wire_test`.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A cwd of its own, so the harness's `logs/` / `sessions/` / `mcp/` do not
+    // make the workspace look non-empty.
+    try tmp.dir.createDirPath(core_rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var h = try SkillGuardHarness.init(alloc, root, cwd);
+    defer h.deinit();
+
+    const state: WorkingContextState = .{
+        .round = 2,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = false,
+        .successful_action_seen = false,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "",
+    };
+
+    const wc = try h.runtime.buildWorkingContext("build me something", state);
+    defer alloc.free(wc);
+    try testing.expect(std.mem.indexOf(u8, wc, "EMPTY-WORKSPACE PROTOCOL") == null);
+    // The round-state lines are untouched -- the protocol was never part of
+    // this block's job.
+    try testing.expect(std.mem.indexOf(u8, wc, "round=2\n") != null);
+
+    // The advisory itself is intact, including bench-r16's third arm, which
+    // names AskUserQuestion only when the request advertises it.
+    const schemas = [_]types.ToolSchema{
+        .{ .name = "Write", .description = "d", .json_schema = "{}" },
+        .{ .name = "AskUserQuestion", .description = "d", .json_schema = "{}" },
+    };
+    const advisory = (try prompt_helpers.emptyWorkspaceAdvisory(alloc, cwd, &schemas)).?;
+    defer alloc.free(advisory);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, advisory, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
+    try testing.expect(std.mem.indexOf(u8, advisory, "(c) CLARIFY: call AskUserQuestion") != null);
+
+    // And once there is source to look at, there is no advisory to install --
+    // which is what empties the slot.
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "proj/main.zig", .data = "// hi" });
+    try testing.expect((try prompt_helpers.emptyWorkspaceAdvisory(alloc, cwd, &schemas)) == null);
+}
+
+test "bench-r22: the stall guard refuses exactly the tools its directive tells the model to stop calling" {
+    // Dropping the inspection schemas from the request cost a full re-prefill
+    // on the guard round and the round after it, so the guard's only
+    // enforcement is now the dispatch-side refusal. That makes this predicate
+    // the whole contract, and it has to match both the directive the round
+    // carries and the stall counter that decides when the guard fires.
+    const refused = struct {
+        fn f(name: []const u8) bool {
+            return agent_tools.isInspectionOnlyTool(name) and !isWebResearchTool(name);
+        }
+    }.f;
+
+    // The local inspection tools the directive names.
+    for ([_][]const u8{
+        "Read",   "read",    "file_read",  "Glob",
+        "glob",   "Grep",    "grep",       "GitDiff",
+        "GitLog", "ListDir", "TodoRead",   "git_status",
+        "Stat",   "TaskGet", "TaskOutput",
+    }) |name| {
+        try testing.expect(refused(name));
+    }
+
+    // The action tools it points at instead.
+    for ([_][]const u8{ "Write", "Edit", "MultiEdit", "Bash", "RunTests", "GitCommit" }) |name| {
+        try testing.expect(!refused(name));
+    }
+
+    // And the research tools it explicitly keeps available. These sit in
+    // `isInspectionOnlyTool`, so without the carve-out the one round that
+    // tells the model to go and research refused the two calls it named.
+    // `isWebResearchTool` is the same carve-out the read-only-stall counter
+    // uses, so a research round neither trips the guard nor is refused by it.
+    for ([_][]const u8{
+        "WebFetch", "web_fetch", "WebSearch", "web_search", "HttpRequest", "http_request",
+    }) |name| {
+        try testing.expect(agent_tools.isInspectionOnlyTool(name));
+        try testing.expect(isWebResearchTool(name));
+        try testing.expect(!refused(name));
+    }
 }
