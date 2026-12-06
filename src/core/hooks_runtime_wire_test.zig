@@ -1792,6 +1792,20 @@ test "bench-r15 r2: a per-round nudge is replaced each round, not stacked" {
         @as(usize, 1),
         std.mem.count(u8, wire, agent_runtime.AgentRuntime.WIRE_DIRECTIVE_HEADER),
     );
+
+    // bench-r22: `proj/` is an empty workspace, so this request also carries
+    // the empty-workspace protocol -- which this round moved OUT of the system
+    // prefix, where its mid-turn disappearance re-prefilled the whole prompt.
+    // It went into `[WORKING_CONTEXT]` rather than into a round directive for
+    // the reason this very test exists: a directive is written to the history,
+    // and a condition that holds for ten rounds would leave ten copies of
+    // itself in the rendered `[HISTORY]`. `[WORKING_CONTEXT]` is regenerated
+    // and replaced instead, so the count does not grow with the rounds: two,
+    // whether the turn took three retries or thirty -- the frozen copy in the
+    // opening packet's context snapshot, which never changes and so stays
+    // cached, plus the one live copy in this round's block.
+    try testing.expect(mock_provider.requestCountForTest() > 2);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
 }
 
 test "bench-r15 r2: a reasoning-only round is retried once the nudge can reach the wire" {

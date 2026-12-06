@@ -1083,6 +1083,20 @@ const WorkingContextState = struct {
     /// `wire_turn.Conversation.hasToolResultContent` for why that is the safe
     /// direction.
     wire: ?*const wire_turn.Conversation = null,
+    /// The tool set this round's request advertises, or null for a caller that
+    /// is not building one.
+    ///
+    /// bench-r22: `[WORKING_CONTEXT]` is where the empty-workspace protocol
+    /// now lives, and its third arm depends on whether this request carries
+    /// `AskUserQuestion` (bench-r16). It moved here out of the system prefix:
+    /// the condition goes false the moment the model writes its first file,
+    /// and a block that vanishes from the middle of the prefix costs a
+    /// re-prefill of every byte after it -- 20.4s of time-to-first-token on a
+    /// 39k-token prompt, measured on `context-pressure-recall`. This block is
+    /// regenerated and replaced every round anyway, and unlike a round
+    /// directive it is never written into the history, so a condition that
+    /// holds for ten rounds does not leave ten copies behind.
+    advertised_tool_schemas: ?[]const types.ToolSchema = null,
 };
 
 const McpInstructionDelta = struct {
@@ -4649,10 +4663,32 @@ pub const AgentRuntime = struct {
 
                 if (action_tools_only_this_round) {
                     emitProgress(reporter, "read-only stall guard active -- requiring action or final answer");
-                    const filtered = try agent_tools.filterNonInspectionSchemas(self.allocator, tool_schemas);
-                    if (owned_tool_schemas) |schemas| tool_registry.freeSchemas(self.allocator, schemas);
-                    owned_tool_schemas = filtered;
-                    tool_schemas = filtered;
+                    // bench-r22 (per-round latency): the guard is enforced
+                    // where the call is DISPATCHED -- every inspection call
+                    // this round is refused with a `blocked:` tool result (see
+                    // `isInspectionOnlyTool` below) -- plus the directive
+                    // appended here. It deliberately does NOT also drop the
+                    // inspection schemas from the request, even though that
+                    // would be harmless on its own terms.
+                    //
+                    // The advertised tool block is the FIRST thing in every
+                    // prompt, and an inference server's prefix cache can only
+                    // reuse the prompt up to the first byte that changed. Take
+                    // `Read` out of the block for one round and every later
+                    // round re-prefills the whole conversation from the tool
+                    // block onwards. Measured against the local model
+                    // (glm-5.3-flash on vLLM, ~1.9k prefill tok/s): the guard
+                    // firing once on `context-pressure-recall` cost 22.6s and
+                    // then 20.4s of re-prefill on a 39k-token prompt -- 43s of
+                    // a 75s task -- while the two rounds either side of it,
+                    // whose prompts were pure appends, answered in 2.8s.
+                    //
+                    // So the rule this call site keeps: a per-round
+                    // restriction already enforced at dispatch must leave the
+                    // advertised block alone. `agent_tools
+                    // .rewritesAdvertisedToolBlock` names the policy and is
+                    // the thing a regression test pins.
+                    std.debug.assert(!agent_tools.rewritesAdvertisedToolBlock(.action_tools_only));
                     try self.appendRoundDirective(
                         "READ-ONLY STALL GUARD: You have already spent multiple execution rounds only inspecting context. " ++
                             "For this response, do NOT call Read/Grep/Glob/ListDir/GitDiff/GitLog inspection tools again. " ++
@@ -4838,6 +4874,10 @@ pub const AgentRuntime = struct {
                     // the one place the reset is consumed, which is the only
                     // reason the flag has to be consulted twice.
                     .wire = wireForWorkingContext(&wire_conv, wire_restart_pending),
+                    // bench-r22: for the empty-workspace protocol's third arm,
+                    // which names AskUserQuestion only when this request
+                    // carries it.
+                    .advertised_tool_schemas = tool_schemas,
                 });
                 defer self.allocator.free(working_context);
                 // skills-04: refresh the sticky conditional-skill activation set from
@@ -6540,7 +6580,21 @@ pub const AgentRuntime = struct {
                     const effective_call_name = agent_tools.canonicalToolNameForArgs(call.name, call.args);
                     const is_action_tool = agent_tools.isConcreteActionTool(effective_call_name, call.args);
                     round_had_action_tool_attempt = round_had_action_tool_attempt or is_action_tool;
-                    if (action_tools_only_this_round and agent_tools.isInspectionOnlyTool(effective_call_name)) {
+                    // bench-r22: `and !isWebResearchTool`, matching the
+                    // directive this round carries ("to research an external
+                    // API, call WebFetch or WebSearch (still available)") and
+                    // the stall counter at `read_only_stall_round` below,
+                    // which already excludes the web tools from what counts as
+                    // a read-only round. `isInspectionOnlyTool` lists WebFetch
+                    // and WebSearch, so without the exemption the one round
+                    // that tells the model to go and research refused exactly
+                    // the two calls it named. This is now the guard's only
+                    // enforcement -- it no longer also rewrites the advertised
+                    // tool block -- so it has to say what the directive says.
+                    if (action_tools_only_this_round and
+                        agent_tools.isInspectionOnlyTool(effective_call_name) and
+                        !isWebResearchTool(effective_call_name))
+                    {
                         round_had_read_only_stall_block = true;
                         emitProgressFmt(reporter, "blocked inspection tool {s} after repeated read-only rounds", .{effective_call_name});
                         const blocked_msg = try std.fmt.allocPrint(
@@ -9312,6 +9366,16 @@ pub const AgentRuntime = struct {
             try writeIndentedContextBlock(writer, self.snapshot.handoff_summary, 1600);
         }
 
+        // bench-r22: last in the block, because it is the most imperative
+        // thing in it. See `advertised_tool_schemas` for why it is here and
+        // not in the system prefix.
+        if (state.advertised_tool_schemas) |schemas| {
+            if (try prompt_helpers.emptyWorkspaceAdvisory(self.allocator, self.cwd, schemas)) |advisory| {
+                defer self.allocator.free(advisory);
+                try writer.print("\n{s}\n", .{advisory});
+            }
+        }
+
         return out.toOwnedSlice();
     }
 
@@ -9383,12 +9447,16 @@ pub const AgentRuntime = struct {
     /// that; the filter chain is the thing to share.
     ///
     /// The chain is order-sensitive in one respect only -- every pass here is
-    /// a removal or a description rewrite, so they commute -- but the round
-    /// loop's two round-local passes do not belong in it:
-    /// `filterNonInspectionSchemas` (the read-only stall guard) and
-    /// `withEagerStructuredOutput`, which has to stay last so a
-    /// `--disallowedTools` entry cannot leave the run demanding a tool it
-    /// just removed. Both are applied by the caller, on top of this.
+    /// a removal or a description rewrite, so they commute -- but one
+    /// round-local pass does not belong in it: `withEagerStructuredOutput`,
+    /// which has to stay last so a `--disallowedTools` entry cannot leave the
+    /// run demanding a tool it just removed. The caller applies it on top of
+    /// this.
+    ///
+    /// Everything here is a SESSION-level fact (the config, the flags, the
+    /// agent, whether the cwd is a git repo), so the block this produces is
+    /// byte-stable from one round to the next. That is deliberate, and
+    /// bench-r22 is why: see `agent_tools.rewritesAdvertisedToolBlock`.
     ///
     /// Caller owns both halves of the result.
     fn collectAdvertisedToolSet(self: *AgentRuntime, shape: AdvertiseShape) !AdvertisedToolSet {
@@ -18876,4 +18944,120 @@ test "bench-r20: a flattened single-prompt provider still gets the previous assi
     try testing.expect(std.mem.indexOf(u8, wc, "QQ-SENTINEL-ASSISTANT") != null);
     // Still no second copy of the task, on any provider.
     try testing.expect(std.mem.indexOf(u8, wc, R20_TASK) == null);
+}
+
+test "bench-r22: [WORKING_CONTEXT] carries the empty-workspace protocol, once, with its AskUserQuestion arm" {
+    // It used to be written into the middle of the system prefix. The
+    // condition goes false the moment the model writes its first file, so the
+    // prefix changed mid-turn -- and a server's prefix cache keeps a prompt
+    // only up to its first changed byte, so the round where the file appeared
+    // re-prefilled 135 KB of otherwise unchanged prompt for 20.4s of
+    // time-to-first-token.
+    //
+    // `[WORKING_CONTEXT]` is the right home because it is regenerated and
+    // REPLACED every round and is never written to the history: a condition
+    // that holds for ten rounds leaves one copy, not ten.
+    const test_helpers = @import("core/test_helpers.zig");
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // A cwd of its own, so the harness's `logs/` / `sessions/` / `mcp/` do not
+    // make the workspace look non-empty.
+    try tmp.dir.createDirPath(core_rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    var h = try SkillGuardHarness.init(alloc, root, cwd);
+    defer h.deinit();
+
+    const schemas = [_]types.ToolSchema{
+        .{ .name = "Write", .description = "d", .json_schema = "{}" },
+        .{ .name = "AskUserQuestion", .description = "d", .json_schema = "{}" },
+    };
+    const state: WorkingContextState = .{
+        .round = 2,
+        .mode = .execution,
+        .allow_tools = true,
+        .read_only_tools = false,
+        .tools_disabled_this_round = false,
+        .action_tools_only_this_round = false,
+        .action_contract_pending = false,
+        .successful_action_seen = false,
+        .verification_pending = false,
+        .previous_round_had_tools = true,
+        .consecutive_read_only_stall_rounds = 0,
+        .read_only_stall_block_rounds = 0,
+        .action_reprompt_attempts = 0,
+        .latest_assistant_text = "",
+        .advertised_tool_schemas = &schemas,
+    };
+
+    const wc = try h.runtime.buildWorkingContext("build me something", state);
+    defer alloc.free(wc);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wc, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
+    // bench-r16's arm survives the move: this request carries AskUserQuestion.
+    try testing.expect(std.mem.indexOf(u8, wc, "(c) CLARIFY: call AskUserQuestion") != null);
+
+    // The round-state lines are still there -- this is an addition to the
+    // block, not a replacement of it.
+    try testing.expect(std.mem.indexOf(u8, wc, "round=2\n") != null);
+
+    // A caller that is not building a request (the one-shot summary path,
+    // tests) passes no tool set and gets no advisory.
+    var no_tools = state;
+    no_tools.advertised_tool_schemas = null;
+    const bare = try h.runtime.buildWorkingContext("build me something", no_tools);
+    defer alloc.free(bare);
+    try testing.expect(std.mem.indexOf(u8, bare, "EMPTY-WORKSPACE PROTOCOL") == null);
+
+    // And once there is source to look at, the protocol is over.
+    try tmp.dir.writeFile(core_rt.io, .{ .sub_path = "proj/main.zig", .data = "// hi" });
+    const after_write = try h.runtime.buildWorkingContext("build me something", state);
+    defer alloc.free(after_write);
+    try testing.expect(std.mem.indexOf(u8, after_write, "EMPTY-WORKSPACE PROTOCOL") == null);
+}
+
+test "bench-r22: the stall guard refuses exactly the tools its directive tells the model to stop calling" {
+    // Dropping the inspection schemas from the request cost a full re-prefill
+    // on the guard round and the round after it, so the guard's only
+    // enforcement is now the dispatch-side refusal. That makes this predicate
+    // the whole contract, and it has to match both the directive the round
+    // carries and the stall counter that decides when the guard fires.
+    const refused = struct {
+        fn f(name: []const u8) bool {
+            return agent_tools.isInspectionOnlyTool(name) and !isWebResearchTool(name);
+        }
+    }.f;
+
+    // The local inspection tools the directive names.
+    for ([_][]const u8{
+        "Read",   "read",    "file_read",  "Glob",
+        "glob",   "Grep",    "grep",       "GitDiff",
+        "GitLog", "ListDir", "TodoRead",   "git_status",
+        "Stat",   "TaskGet", "TaskOutput",
+    }) |name| {
+        try testing.expect(refused(name));
+    }
+
+    // The action tools it points at instead.
+    for ([_][]const u8{ "Write", "Edit", "MultiEdit", "Bash", "RunTests", "GitCommit" }) |name| {
+        try testing.expect(!refused(name));
+    }
+
+    // And the research tools it explicitly keeps available. These sit in
+    // `isInspectionOnlyTool`, so without the carve-out the one round that
+    // tells the model to go and research refused the two calls it named.
+    // `isWebResearchTool` is the same carve-out the read-only-stall counter
+    // uses, so a research round neither trips the guard nor is refused by it.
+    for ([_][]const u8{
+        "WebFetch", "web_fetch", "WebSearch", "web_search", "HttpRequest", "http_request",
+    }) |name| {
+        try testing.expect(agent_tools.isInspectionOnlyTool(name));
+        try testing.expect(isWebResearchTool(name));
+        try testing.expect(!refused(name));
+    }
 }
