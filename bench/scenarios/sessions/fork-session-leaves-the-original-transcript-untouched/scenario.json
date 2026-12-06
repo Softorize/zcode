@@ -1,0 +1,67 @@
+{
+  "id": "fork-session-leaves-the-original-transcript-untouched",
+  "category": "sessions",
+  "title": "--fork-session writes the new conversation elsewhere and leaves the resumed transcript byte-identical",
+  "doc_url": "https://code.claude.com/docs/en/sessions#branch-a-session",
+  "notes": "sessions.md, 'Branch a session': 'Branching creates a copy of the conversation so far and switches you into it, leaving the original intact', 'The original is unchanged on disk and remains in the session picker', and 'If you resume the same session in two terminals or two claude -p runs at the same time, both write to one transcript ... To keep both conversations, add --fork-session to each claude command.' fork-session-on-a-resumed-transcript-gets-a-new-session-id pins the new id; the id is only half the contract, because a fork that reported a fresh id and still appended to the file it forked from would corrupt the very transcript the flag exists to protect -- and that is the case the docs describe two parallel -p runs hitting. The oracle is the fixture's own bytes, so nothing about either CLI's transcript layout is assumed.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92.jsonl": "{\"type\": \"user\", \"uuid\": \"31111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-FORKINTACT-6C38. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"31111111-2222-4333-8444-555555555552\", \"parentUuid\": \"31111111-2222-4333-8444-555555555551\", \"sessionId\": \"5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_prior\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?",
+    "args": [
+      "--resume",
+      "{WORKDIR}/5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92.jsonl",
+      "--fork-session"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "It is in the history.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-FORKINTACT-6C38",
+      "where": "messages"
+    },
+    {
+      "type": "json_path",
+      "path": "$.session_id",
+      "not_equals": "5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92"
+    },
+    {
+      "type": "file_unchanged",
+      "path": "5a7e2c11-9b43-4d60-8f21-6e0a4c3b7d92.jsonl"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

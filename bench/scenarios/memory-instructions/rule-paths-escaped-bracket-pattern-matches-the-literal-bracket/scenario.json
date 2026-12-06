@@ -1,0 +1,105 @@
+{
+  "id": "rule-paths-escaped-bracket-pattern-matches-the-literal-bracket",
+  "category": "memory-instructions",
+  "title": "A rule paths pattern that escapes [ inside single quotes matches the directory whose name contains it",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "memory.md, 'Path-specific rules': 'To match a literal [ in a file name, escape it inside single quotes, as in 'photos \\[2024/**'.' This is the documented repair for the invalid-pattern case its sibling rule-paths-invalid-bracket-pattern-keeps-the-other-patterns-working pins, and the two differ by exactly the backslash: without it the pattern matches nothing, with it the rule has to scope to that directory. A matcher that strips the quoting but not the escape, or the escape but not the quoting, fails one of the two scenarios -- so the pair pins the whole escape rule rather than the error branch alone.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-ESCBRACKET-ALWAYS-5E90.\n",
+      ".claude/rules/scoped.md": "---\npaths:\n  - 'photos \\[2024/**'\n---\n\n# Photo rules\n\nScoped rule codename: MI-ESCBRACKET-SCOPED-5E90.\n",
+      "photos [2024/shot.txt": "a photo note\n",
+      "plain.txt": "a plain note\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read plain.txt, then read the photo note."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_escbracket_plain",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/plain.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_escbracket_photo",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/photos [2024/shot.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both read.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-ESCBRACKET-ALWAYS-5E90",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-ESCBRACKET-SCOPED-5E90",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-ESCBRACKET-SCOPED-5E90",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-ESCBRACKET-SCOPED-5E90",
+      "where": "any",
+      "request_index": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

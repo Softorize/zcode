@@ -522,6 +522,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "cd-with-a-dev-null-redirect-stays-in-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "child-session-env-still-persists-a-print-run-transcript": {
       "category": "sessions",
       "status": "pass"
@@ -699,6 +703,10 @@
       "status": "pass"
     },
     "deny-rule-blocks-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-matches-past-a-bare-xargs-wrapper": {
       "category": "permissions",
       "status": "pass"
     },
@@ -1066,6 +1074,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "fork-session-leaves-the-original-transcript-untouched": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "fork-session-on-a-resumed-transcript-gets-a-new-session-id": {
       "category": "sessions",
       "status": "pass"
@@ -1263,6 +1275,10 @@
       "status": "pass"
     },
     "include-partial-messages-stream-events": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "init-event-capabilities-array-names-the-protocol-behaviours": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -1570,6 +1586,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-root-level-allof-schema-tool-stays-callable": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-root-level-anyof-schema-tool-stays-callable": {
       "category": "mcp",
       "status": "pass"
@@ -1607,6 +1627,10 @@
       "status": "pass"
     },
     "mcp-startup-wait-zero-does-not-wait-for-a-slow-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-streamable-http-type-is-an-alias-for-http": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1778,6 +1802,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "output-redirect-to-a-home-relative-target-needs-approval": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "output-style-frontmatter-name-replaces-the-file-name-as-the-style-name": {
       "category": "memory-instructions",
       "status": "pass"
@@ -1936,6 +1964,22 @@
     },
     "plugin-manifest-inline-command-content-runs": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-unknown-key-in-a-user-config-option-does-not-load-the-plugin": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "plugin-manifest-unrecognised-top-level-key-is-stripped-and-the-plugin-still-loads": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "plugin-path-variables-are-not-in-the-bash-tool-environment": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "plugin-shell-form-hook-referencing-a-user-config-value-does-not-run": {
+      "category": "hooks",
       "status": "pass"
     },
     "plugins-array-in-the-init-event-names-the-loaded-plugin": {
@@ -2138,11 +2182,23 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "read-allow-rule-does-not-cover-a-symlink-that-leaves-the-allowed-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "read-binary-extension-refused": {
       "category": "file-tools",
       "status": "pass"
     },
+    "read-deny-negation-cannot-reopen-a-file-inside-a-blocked-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "read-deny-negation-carves-out-a-named-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-negation-does-not-cancel-a-deny-from-another-settings-file": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2270,6 +2326,10 @@
       "category": "sessions",
       "status": "pass"
     },
+    "resume-by-session-id-two-other-projects-hold-is-refused": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "resume-missing-transcript-path-errors-cleanly": {
       "category": "sessions",
       "status": "pass"
@@ -2283,6 +2343,26 @@
       "status": "pass"
     },
     "rule-paths-as-a-comma-separated-string-scopes-the-rule": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-brace-expansion-scopes-the-rule": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-escaped-bracket-pattern-matches-the-literal-bracket": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-invalid-bracket-pattern-keeps-the-other-patterns-working": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-leading-slash-pattern-does-not-match-a-subfolder": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-scoped-rule-loads-after-a-bash-cat-of-a-matching-file": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -2746,6 +2826,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "tee-allow-rule-does-not-cover-a-target-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "telemetry-exporter-is-ignored-from-a-project-settings-env-block": {
       "category": "settings-config",
       "status": "pass"
@@ -2818,6 +2902,10 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "unquoted-glob-with-a-read-only-command-stays-in-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "unquoted-glob-with-a-write-capable-command-leaves-the-read-only-set": {
       "category": "permissions",
       "status": "pass"
@@ -2863,6 +2951,10 @@
       "status": "pass"
     },
     "webfetch-domain-deny-rule-matches-a-trailing-dot-hostname": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "webfetch-domain-deny-rule-matches-an-uppercase-hostname": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2956,6 +3048,10 @@
     },
     "write-unread-file-refused": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "xargs-with-a-flag-is-not-stripped-for-an-allow-rule": {
+      "category": "permissions",
       "status": "pass"
     }
   },

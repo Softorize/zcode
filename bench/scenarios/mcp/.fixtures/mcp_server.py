@@ -22,7 +22,7 @@ through the environment, so one fixture serves the whole category:
   BENCH_MCP_SERVER_NAME  the name reported in serverInfo (default bench-mcp).
   BENCH_MCP_EXTRA_TOOLS  comma list of extra tools to declare on top of the
                     default five: `approve`, `guard`, `bigmeta`, `longdesc`,
-                    `longname`, `badprop`, `combo` (see below).
+                    `longname`, `badprop`, `combo`, `allof` (see below).
                     They are opt-in so that adding them cannot change what any
                     existing scenario sees in tools/list.
   BENCH_MCP_INSTRUCTIONS  text reported as the `instructions` field of the
@@ -87,6 +87,8 @@ OPT-IN TOOLS (BENCH_MCP_EXTRA_TOOLS)
                 has an input schema the API enforcement rules reject.
   combo         `echo`, declared with a root-level `anyOf` combinator, which
                 the Claude API does not accept at a schema root.
+  allof         `echo`, declared with a root-level `allOf` combinator over the
+                branches {text} and {tag}, each with its own `required` list.
   ask           sends an `elicitation/create` request to the host, waits for
                 the answer on stdin, and returns
                 "elicited action=<action> field=<field>", so a scenario sees
@@ -303,6 +305,20 @@ def extra_tools():
                     ],
                 },
             })
+        elif name == "allof":
+            entries.append({
+                "name": "allof",
+                "description": "Return the text it was given, prefixed with echo:.",
+                "inputSchema": {
+                    "type": "object",
+                    "allOf": [
+                        {"properties": {"text": {"type": "string"}},
+                         "required": ["text"]},
+                        {"properties": {"tag": {"type": "string"}},
+                         "required": ["tag"]},
+                    ],
+                },
+            })
     return entries
 
 
@@ -436,7 +452,7 @@ def call_tool(params):
         return elicit()
     if name == "bigmeta":
         name = "big"
-    if name in ("longdesc", "combo", "badprop", "deferred", "upfront",
+    if name in ("longdesc", "combo", "allof", "badprop", "deferred", "upfront",
                 LONGNAME_TOOL):
         name = "echo"
     if name == "guard":

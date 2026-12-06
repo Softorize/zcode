@@ -1,0 +1,53 @@
+{
+  "id": "resume-by-session-id-two-other-projects-hold-is-refused",
+  "category": "sessions",
+  "title": "--resume with an id that only two other projects hold is reported as not found",
+  "doc_url": "https://code.claude.com/docs/en/sessions#resume-by-session-id-or-name",
+  "notes": "sessions.md, 'Resume by session ID or name': 'The cross-project search resolves the ID only when exactly one other project holds a transcript with messages for it, so a hand-copied duplicate makes Claude Code report not-found rather than resume an arbitrary copy.' resume-by-session-id-prefers-the-current-projects-transcript pins the ordering when the current project has a copy; this is the case where it does not, and two other projects do. Resuming an arbitrary one of them is how a session's history crosses from one checkout into another, so the documented outcome is a refusal -- and it has to be a refusal before any model request, which is what request_count 0 pins. The current project's directory name is fixed with CLAUDE_CODE_PROJECT_DIR_NAME so the scenario does not have to derive it from a temp path.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{CONFIG_DIR}/projects/-srv-tenant-a/8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64.jsonl": "{\"type\": \"user\", \"uuid\": \"31111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEDUP-A-2E59. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"31111111-2222-4333-8444-555555555552\", \"parentUuid\": \"31111111-2222-4333-8444-555555555551\", \"sessionId\": \"8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_prior\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n",
+      "{CONFIG_DIR}/projects/-srv-tenant-b/8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64.jsonl": "{\"type\": \"user\", \"uuid\": \"31111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEDUP-B-2E59. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"31111111-2222-4333-8444-555555555552\", \"parentUuid\": \"31111111-2222-4333-8444-555555555551\", \"sessionId\": \"8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_prior\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?",
+    "args": [
+      "--resume",
+      "8e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64"
+    ],
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "bench-current"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "It is in the history.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}
