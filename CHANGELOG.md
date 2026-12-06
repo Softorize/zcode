@@ -411,7 +411,15 @@ the file tools disagreed about the documented write set.
 - Tests: `core/detached_commands.zig`'s `spawnGroupForTest` fixture uses
   production's group mechanism rather than keeping a `set -m` stand-in of its
   own. It produced a non-leader under dash in CI, so the two tests built on it
-  failed on Linux for a reason unrelated to what they assert.
+  failed on Linux for a reason unrelated to what they assert. It probes
+  `setsid` by absolute path first, because production runs its launcher as a
+  login shell with a profile's PATH while this fixture gets whatever
+  environment a test child is handed, and a `command -v` lookup that comes back
+  empty silently selects the branch that does not work. The new
+  `startGroupForTest` asserts the group-leader property at the fixture and
+  prints the pid, the kernel's `getpgid` answer and which branch launched it, so
+  a fixture that regresses fails as itself instead of as five unrelated
+  assertions.
 
 #### Benchmark and release
 

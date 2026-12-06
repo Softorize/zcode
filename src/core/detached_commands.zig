@@ -1244,12 +1244,32 @@ fn groupAlive(pgid: i32) bool {
 /// Linux for a reason that had nothing to do with what they assert. See
 /// `tools/task.zig: spawnDetachedScript` for why the two spellings are
 /// exclusive rather than belt-and-braces.
+///
+/// `setsid` is probed by ABSOLUTE PATH rather than through `command -v`, which
+/// is the one difference from production that matters here: production runs its
+/// launcher as `/bin/sh -lc`, a login shell that reads a profile and so always
+/// has a PATH, while this fixture gets whatever environment the test runner
+/// hands a child -- and a `command -v` lookup that comes back empty silently
+/// selects the `set -m` branch that does not work on Linux. The probe list is
+/// where util-linux installs it on both distro families.
+const GROUP_BODY_FOR_TEST = "/bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1";
+/// A PATH lookup still runs as a LAST resort, after the absolute paths and
+/// before `set -m`. It is what lets the `setsid` branch be exercised on a
+/// machine that has no `/usr/bin/setsid` -- a macOS box with a stand-in earlier
+/// on PATH -- which is the only way this branch can be tested where the bug it
+/// fixes cannot be reproduced.
 const GROUP_LAUNCH_FOR_TEST =
+    "for s in /usr/bin/setsid /bin/setsid; do [ -x \"$s\" ] || continue; " ++
+    "nohup \"$s\" " ++ GROUP_BODY_FOR_TEST ++ " & echo \"$! setsid-abs\"; exit 0; done; " ++
     "if command -v setsid >/dev/null 2>&1; then " ++
-    "nohup setsid /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!; " ++
-    "else set -m; nohup /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!; fi";
+    "nohup setsid " ++ GROUP_BODY_FOR_TEST ++ " & echo \"$! setsid-path\"; exit 0; fi; " ++
+    "set -m; nohup " ++ GROUP_BODY_FOR_TEST ++ " & echo \"$! set-m\"";
 
-fn spawnGroupForTest(allocator: std.mem.Allocator) !i64 {
+/// The pid (which must also be the pgid) plus which branch produced it, so a
+/// failure says WHY rather than only that the pgid did not match the pid.
+const GroupForTest = struct { pid: i64, how: [16]u8 = @splat(0), how_len: usize = 0 };
+
+fn spawnGroupForTest(allocator: std.mem.Allocator) !GroupForTest {
     const spawned = try std.process.run(allocator, @import("zcode_runtime").io, .{
         .argv = &.{ "/bin/sh", "-c", GROUP_LAUNCH_FOR_TEST },
         .stdout_limit = .limited(64),
@@ -1257,7 +1277,37 @@ fn spawnGroupForTest(allocator: std.mem.Allocator) !i64 {
     });
     defer allocator.free(spawned.stdout);
     defer allocator.free(spawned.stderr);
-    return std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+
+    const line = std.mem.trim(u8, spawned.stdout, " \t\r\n");
+    var it = std.mem.tokenizeAny(u8, line, " \t");
+    const pid_text = it.next() orelse return error.Unexpected;
+    var out: GroupForTest = .{ .pid = try std.fmt.parseInt(i64, pid_text, 10) };
+    const how = it.next() orelse "?";
+    out.how_len = @min(how.len, out.how.len);
+    @memcpy(out.how[0..out.how_len], how[0..out.how_len]);
+    return out;
+}
+
+/// `getpgid` on a pid, for the diagnostics only: `leadsOwnGroup` answers the
+/// question, this says what the kernel actually reported when the answer was no.
+fn reportGroupForTest(g: GroupForTest) void {
+    std.debug.print(
+        "spawnGroupForTest: pid={d} getpgid={d} launched-by={s}\n",
+        .{ g.pid, getpgid(@intCast(g.pid)), g.how[0..g.how_len] },
+    );
+}
+
+/// Spawn the stand-in AND assert the one property every test below is built
+/// on, so a fixture that silently produced a non-leader fails as itself with
+/// the kernel's own answer printed, instead of as five unrelated assertions.
+fn startGroupForTest() !i64 {
+    const g = try spawnGroupForTest(testing.allocator);
+    if (!leadsOwnGroup(@intCast(g.pid))) {
+        reportGroupForTest(g);
+        killGroupForTest(@intCast(g.pid));
+        return error.FixtureCommandIsNotAGroupLeader;
+    }
+    return g.pid;
 }
 
 /// Poll until the group is gone, or give up. A SIGKILL is not synchronous.
@@ -1279,7 +1329,7 @@ test "bench-r22: stopAdopted takes a background command's whole process group do
     resetForTest();
     defer resetForTest();
 
-    const pid = try spawnGroupForTest(testing.allocator);
+    const pid = try startGroupForTest();
     const pgid: i32 = @intCast(pid);
     errdefer killGroupForTest(pgid);
 
@@ -1306,7 +1356,7 @@ test "bench-r22: the exit wait stops an adopted command rather than leaving it b
     defer resetForTest();
     defer setMovedCountForTest(null);
 
-    const pid = try spawnGroupForTest(testing.allocator);
+    const pid = try startGroupForTest();
     const pgid: i32 = @intCast(pid);
     errdefer killGroupForTest(pgid);
     try testing.expect(adopt(pid));
@@ -1329,7 +1379,7 @@ test "bench-r22: the signal-handler sweep reaches a background command's group" 
     resetForTest();
     defer resetForTest();
 
-    const pid = try spawnGroupForTest(testing.allocator);
+    const pid = try startGroupForTest();
     const pgid: i32 = @intCast(pid);
     errdefer killGroupForTest(pgid);
     try testing.expect(adopt(pid));
@@ -1380,7 +1430,7 @@ test "bench-r22 fix-up: a slot whose command has exited is never signalled" {
     // the `atexit` backstop both go straight to `stopAdopted`, and the signal
     // handler to `killAdoptedGroups`. Both then aimed `kill(-pid, TERM)` and a
     // SIGKILL 500ms behind it at a pid number the kernel is free to reissue.
-    const pid = try spawnGroupForTest(testing.allocator);
+    const pid = try startGroupForTest();
     const pgid: i32 = @intCast(pid);
     try testing.expect(adopt(pid));
 
@@ -1447,7 +1497,7 @@ test "bench-r22 fix-up: the sweeps refuse a pid that does not lead its own proce
 test "bench-r22 fix-up: leadsOwnGroup separates a background command from a bare pid" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
 
-    const pid = try spawnGroupForTest(testing.allocator);
+    const pid = try startGroupForTest();
     const pgid: i32 = @intCast(pid);
     defer killGroupForTest(pgid);
 
