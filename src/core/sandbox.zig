@@ -635,6 +635,94 @@ pub fn pathReachesInto(
     return pathWithinAnyRoot(cwd, out_of_bounds_dirs, raw_path);
 }
 
+/// Does `raw_path` -- absolute, `~`-prefixed, or relative to `cwd` -- REALLY
+/// land inside `cwd` or one of `extra_dirs`, once symlinks and `..` are
+/// resolved?
+///
+/// The containment predicate for a caller that judges a path it found outside
+/// a tool's argument blob and has no `Bounds` to hand: the auto-attached file
+/// context (`core/context.zig`) and the Bash write-target floor
+/// (`core/bash_write_containment.zig`). Both used to decide the question with
+/// a string compare on the LEXICALLY joined path, which is the one answer a
+/// symlink defeats: `<cwd>/inside/link.txt -> /etc/passwd` starts with the
+/// workspace prefix and resolves nowhere near it.
+///
+/// Both halves have to agree, and they answer different attacks:
+///
+///   * the LEXICAL half (`std.fs.path.resolve`) collapses `..` before the
+///     comparison, so `<cwd>/../../etc/passwd` cannot ride in on a prefix
+///     match -- which is the hole `absolutePathWithinRoot`'s own fallback
+///     would leave for a path that nothing on disk resolves;
+///   * the PHYSICAL half (`absolutePathWithinRoot`, on the UNCOLLAPSED path)
+///     asks the kernel, so a symlink component is followed exactly as the
+///     open will follow it, including a `..` that applies to the LINK's
+///     target rather than to its parent directory (`link/../x` with
+///     `link -> /etc` is `/x`, not `<cwd>/x`). It also tolerates a root that
+///     is itself reached through a symlink (macOS `/tmp` -> `/private/tmp`).
+///
+/// Fails CLOSED: an empty path, a `~` whose home cannot be resolved, or a
+/// path that does not fit the buffers is not contained.
+pub fn resolvedPathWithinRoots(
+    cwd: []const u8,
+    extra_dirs: []const []const u8,
+    raw_path: []const u8,
+) bool {
+    const path = std.mem.trim(u8, raw_path, " \t\"'");
+    if (path.len == 0) return false;
+
+    var tilde_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expanded = switch (expandTildePrefix(&tilde_buf, path)) {
+        .not_tilde => path,
+        .expanded => |abs| abs,
+        .unresolvable => return false,
+    };
+
+    var join_buf: [std.fs.max_path_bytes * 4]u8 = undefined;
+    var join_fba = std.heap.FixedBufferAllocator.init(&join_buf);
+    const joined = if (std.fs.path.isAbsolute(expanded))
+        expanded
+    else
+        std.fs.path.join(join_fba.allocator(), &.{ cwd, expanded }) catch return false;
+
+    var norm_buf: [std.fs.max_path_bytes * 4]u8 = undefined;
+    var norm_fba = std.heap.FixedBufferAllocator.init(&norm_buf);
+    const canonical = std.fs.path.resolve(norm_fba.allocator(), &.{joined}) catch return false;
+
+    return withinAnyRootLexically(cwd, extra_dirs, canonical) and
+        withinAnyRootPhysically(cwd, extra_dirs, joined);
+}
+
+fn withinAnyRootLexically(cwd: []const u8, extra_dirs: []const []const u8, canonical: []const u8) bool {
+    if (absolutePathWithin(cwd, canonical)) return true;
+    for (extra_dirs) |root| {
+        if (absolutePathWithin(root, canonical)) return true;
+    }
+    // A root reached through a symlink (macOS `/tmp` -> `/private/tmp`) makes
+    // the lexical comparison disagree with the canonical path for a reason
+    // that has nothing to do with containment, so compare against the
+    // resolved roots too before answering no.
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_fba = std.heap.FixedBufferAllocator.init(&root_buf);
+    if (realPathAlloc(root_fba.allocator(), cwd)) |resolved| {
+        if (absolutePathWithin(resolved, canonical)) return true;
+    } else |_| {}
+    for (extra_dirs) |root| {
+        root_fba.reset();
+        if (realPathAlloc(root_fba.allocator(), root)) |resolved| {
+            if (absolutePathWithin(resolved, canonical)) return true;
+        } else |_| {}
+    }
+    return false;
+}
+
+fn withinAnyRootPhysically(cwd: []const u8, extra_dirs: []const []const u8, joined: []const u8) bool {
+    if (absolutePathWithinRoot(cwd, joined)) return true;
+    for (extra_dirs) |root| {
+        if (absolutePathWithinRoot(root, joined)) return true;
+    }
+    return false;
+}
+
 fn pathWithinAnyRoot(cwd: []const u8, roots: []const []const u8, raw_path: []const u8) bool {
     if (roots.len == 0) return false;
     const path = std.mem.trim(u8, raw_path, " \t\"'");
@@ -1281,6 +1369,48 @@ test "without the extra dir the sibling path is blocked" {
         false,
     );
     try testing.expect(!d.allowed);
+}
+
+test "resolvedPathWithinRoots decides containment on the resolved path" {
+    if (builtin.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "workspace/inside");
+    try tmp.dir.createDirPath(rt.io, "outside");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "outside/secret.txt", .data = "x" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "workspace/inside/plain.txt", .data = "x" });
+    try tmp.dir.symLink(rt.io, "../../outside/secret.txt", "workspace/inside/link.txt", .{});
+    try tmp.dir.symLink(rt.io, "../outside", "workspace/escape", .{ .is_directory = true });
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "workspace");
+    defer testing.allocator.free(cwd);
+    const outside = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "outside");
+    defer testing.allocator.free(outside);
+
+    // Contained, relative and absolute, existing and not yet existing.
+    try testing.expect(resolvedPathWithinRoots(cwd, &.{}, "inside/plain.txt"));
+    try testing.expect(resolvedPathWithinRoots(cwd, &.{}, "inside/not-yet.txt"));
+    {
+        const abs = try std.fs.path.join(testing.allocator, &.{ cwd, "inside/plain.txt" });
+        defer testing.allocator.free(abs);
+        try testing.expect(resolvedPathWithinRoots(cwd, &.{}, abs));
+    }
+
+    // A symlink inside the workspace whose TARGET is outside it. This is the
+    // answer a lexical prefix test gets wrong.
+    try testing.expect(!resolvedPathWithinRoots(cwd, &.{}, "inside/link.txt"));
+    // ... and a symlinked DIRECTORY used as a parent, for a file that does
+    // not exist yet.
+    try testing.expect(!resolvedPathWithinRoots(cwd, &.{}, "escape/new.txt"));
+    // `..` cannot ride in on a prefix match either.
+    try testing.expect(!resolvedPathWithinRoots(cwd, &.{}, "../outside/secret.txt"));
+    // An extra working directory covers what it contains, and only that.
+    try testing.expect(resolvedPathWithinRoots(cwd, &.{outside}, "inside/link.txt"));
+    try testing.expect(!resolvedPathWithinRoots(cwd, &.{outside}, "/etc/passwd"));
+    // Fails closed on an empty path.
+    try testing.expect(!resolvedPathWithinRoots(cwd, &.{}, ""));
 }
 
 test "path outside both cwd and extra dirs is blocked" {

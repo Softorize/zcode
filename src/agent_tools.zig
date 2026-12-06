@@ -32,6 +32,7 @@ const command_prefix = @import("core/command_prefix.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
 const critical_paths = @import("core/critical_paths.zig");
+const bash_write_containment = @import("core/bash_write_containment.zig");
 const task_tool_models = @import("core/task_tool_models.zig");
 const arg_parse = @import("tools/arg_parse.zig");
 const tool_registry = @import("tools/registry.zig");
@@ -2947,6 +2948,102 @@ fn worktreeCommandGate(ctx: *ToolExecContext, name: []const u8, args: []const u8
     return trace;
 }
 
+/// The working-directory floor on where a Bash command's WRITE may land.
+///
+/// Docs (permissions, "Redirections"): "Claude Code also checks the files a
+/// `tee` command writes ... The check covers your `Edit` allow and deny
+/// rules, protected paths, and the working directories. An allow rule such as
+/// `Bash(tee *)` doesn't cover a destination outside the working directories."
+///
+/// That sentence is about a floor, not a rule, which is why this is a gate
+/// and not another branch of the rule tier:
+/// `bash_segment_permission.evaluateFileAccess` consults the rule store and
+/// nothing else, so with `allow: ["Bash(tee:*)"]` and no `Edit` rule in the
+/// settings there was no containment test on the destination ANYWHERE --
+/// `echo x | tee ../outside.log` simply ran. The only thing that used to
+/// contain a Bash write target was the Seatbelt `workspace-write` profile,
+/// and that profile now wraps a shell only when shell isolation is actually
+/// requested, so a default session had nothing left.
+///
+/// Placed beside `criticalPathRemovalGate` and `worktreeCommandGate` and read
+/// exactly like them: ABOVE every approval short-circuit (hook `allow`, rule
+/// `.allow`, acceptEdits, session grant, the yolo / `bypassPermissions`
+/// bypass), because a tier is advice a bypass skips and a floor is not. It
+/// is a PROMPT wherever somebody can be asked -- "doesn't cover" means the
+/// allow rule did not answer the question, not that the answer is no -- and a
+/// refusal in a run with no approver, which is the row the benchmark
+/// scenario and every `-p` run exercise.
+///
+/// `core/bash_write_containment.zig` decides what the command writes and
+/// whether it lands outside; this function only turns its verdict into the
+/// approval flow.
+fn bashWriteContainmentGate(ctx: *ToolExecContext, name: []const u8, args: []const u8, start: i64) !?ToolTrace {
+    // The same tool set the two gates beside it use: `Monitor` runs a
+    // model-supplied command string through the same shell, so its writes land
+    // in the same places.
+    if (!matchesToolName(name, &.{ "shell", "Bash", "bash", "Monitor", "monitor" })) return null;
+    const command = arg_parse.getArg(args, "command") orelse return null;
+
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const finding = (try bash_write_containment.judgeCommand(
+        ctx.allocator,
+        ctx.cwd,
+        ctx.additional_directories,
+        command,
+        &scratch,
+    )) orelse return null;
+
+    var stdin_prompt_token: u8 = 0;
+    const approver = effectiveApproval(ctx.*, &stdin_prompt_token);
+    if (approver.prompt == null or approver.ctx == null) {
+        const output = try std.fmt.allocPrint(
+            ctx.allocator,
+            "{s} denied by the working-directory check: {s} '{s}' resolves outside the working directories, and no allow rule covers a destination outside them. " ++
+                "Write inside {s} instead, or ask the user to start the session with --add-dir for that location.",
+            .{ name, finding.origin.describe(), finding.target, ctx.cwd },
+        );
+        notePermissionDenial(ctx.*, name, args, output, .mode_verdict);
+        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, .blocked, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+
+    const shown = command[0..@min(command.len, 240)];
+    const message = try std.fmt.allocPrint(
+        ctx.allocator,
+        "{s} '{s}' is outside the working directories.\n  command: {s}\nAllow this write?",
+        .{ finding.origin.describe(), finding.target, shown },
+    );
+    defer ctx.allocator.free(message);
+
+    const approval = try approval_mod.evaluate(
+        "manual",
+        .HIGH,
+        true,
+        effectiveInteractive(ctx.*),
+        false,
+        false, // yolo_mode deliberately false: this floor is bypass-immune
+        approver.ctx,
+        approver.prompt,
+        message,
+    );
+    if (!approval.approved) {
+        const output = try std.fmt.allocPrint(
+            ctx.allocator,
+            "{s} denied by the working-directory check: {s} '{s}' resolves outside the working directories and the user did not approve it.",
+            .{ name, finding.origin.describe(), finding.target },
+        );
+        notePermissionDenial(ctx.*, name, args, output, denialOrigin(approval));
+        const trace = try buildToolTrace(ctx.allocator, name, args, .BLOCKED, approval.state, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+    // Approved for THIS call only, deliberately not recorded in
+    // `session_approved_tools`: a blanket grant on the tool name is what the
+    // floor exists to sit above.
+    return null;
+}
+
 /// Bypass-immune floor for a Bash `rm`/`rmdir` whose target is a critical
 /// path.
 ///
@@ -3953,6 +4050,15 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
     // yolo bypass because isolation is enforcement a session carries, not a
     // permission it can be granted past.
     if (try worktreeCommandGate(&ctx, effective_name, args, start)) |trace| {
+        return trace;
+    }
+
+    // Bypass-immune working-directory floor on a Bash command's WRITE
+    // targets, beside the three gates above and for the same reason: an allow
+    // rule covering the COMMAND does not cover a destination outside the
+    // working directories, so the question cannot be left to the rule tier
+    // that a `Bash(tee:*)` allow rule satisfies.
+    if (try bashWriteContainmentGate(&ctx, effective_name, args, start)) |trace| {
         return trace;
     }
 

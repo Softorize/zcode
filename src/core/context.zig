@@ -9,6 +9,7 @@ const workspace_dirs = @import("workspace_dirs.zig");
 const git_fs = @import("git_fs.zig");
 const permission_rules = @import("permission_rules.zig");
 const git_instructions = @import("git_instructions.zig");
+const sandbox = @import("sandbox.zig");
 
 /// Cross-turn cache for the three subprocess-heavy git captures
 /// (`git status`, `git diff --stat`, and the directory walk that
@@ -695,10 +696,26 @@ fn addPromptReferencedFiles(
     }
 }
 
-/// Resolve a user-supplied path token into an absolute path, but only if it
-/// is safely contained inside `cwd`. Rejects absolute paths, `..` traversal,
-/// and anything that canonicalizes outside the workspace. Returns an allocated
-/// absolute path on success, or an error if the reference should be skipped.
+/// Resolve a user-supplied path token into an absolute path, but only if the
+/// bytes it would inject really come from inside `cwd`. Rejects absolute
+/// paths, `~`, `..` traversal, and anything that RESOLVES outside the
+/// workspace. Returns an allocated absolute path on success, or an error if
+/// the reference should be skipped.
+///
+/// This is the only gate in front of an injection surface with no tool call
+/// behind it: both callers read the file themselves and put its first
+/// kilobytes into every request of the run, so nothing downstream can refuse
+/// what this function lets through. The lexical checks below are therefore
+/// not the containment test, only its cheap first pass -- the test is
+/// `sandbox.resolvedPathWithinRoots`, which canonicalizes.
+///
+/// It used to be a `dupe` of the lexically joined path compared against the
+/// `cwd` string, under a comment claiming "best-effort symlink resolution":
+/// realpath was never called at all. A symlink planted anywhere inside an
+/// approved directory (`inside/link.txt -> /etc/passwd`, which a
+/// `SessionStart` hook or any earlier write can create) was contained on
+/// paper and exfiltrated its target on every turn. The resolver is now the
+/// thing that answers, and it fails closed.
 fn resolveReferencedFile(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
     if (path.len == 0) return error.InvalidReference;
     if (std.fs.path.isAbsolute(path)) return error.InvalidReference;
@@ -709,30 +726,13 @@ fn resolveReferencedFile(allocator: std.mem.Allocator, cwd: []const u8, path: []
         if (std.mem.eql(u8, seg, "..")) return error.InvalidReference;
     }
 
-    const joined = try std.fs.path.join(allocator, &.{ cwd, path });
-    // Best-effort symlink resolution to catch a link that would escape cwd.
-    // If the file does not exist (realpath errors), we fall back to the
-    // joined path; any later open will simply fail with FileNotFound and
-    // is still contained by the earlier absolute/`..` checks.
-    if (allocator.dupe(u8, joined)) |resolved| {
-        allocator.free(joined);
-        errdefer allocator.free(resolved);
-        const cwd_resolved = allocator.dupe(u8, cwd) catch {
-            return resolved;
-        };
-        defer allocator.free(cwd_resolved);
-        if (!std.mem.startsWith(u8, resolved, cwd_resolved)) {
-            allocator.free(resolved);
-            return error.InvalidReference;
-        }
-        if (resolved.len > cwd_resolved.len and resolved[cwd_resolved.len] != std.fs.path.sep) {
-            allocator.free(resolved);
-            return error.InvalidReference;
-        }
-        return resolved;
-    } else |_| {
-        return joined;
-    }
+    // `extra_dirs` is deliberately empty: a bare relative token in a prompt or
+    // a tool outcome is workspace-relative, and resolving it against an
+    // unrelated `--add-dir` root would let that root rescue a link that
+    // escapes the working directory.
+    if (!sandbox.resolvedPathWithinRoots(cwd, &.{}, path)) return error.InvalidReference;
+
+    return std.fs.path.join(allocator, &.{ cwd, path });
 }
 
 fn addSessionMemory(
@@ -1024,6 +1024,94 @@ test "path detector" {
     try testing.expect(looksLikePath("src/main.zig"));
     try testing.expect(looksLikePath("main.rs"));
     try testing.expect(!looksLikePath("hello"));
+}
+
+/// Scaffolding for the two leak tests below: a workspace holding a plain file
+/// and a symlink that points at a file OUTSIDE it, plus the workspace's real
+/// absolute path.
+fn symlinkLeakFixture(tmp: *std.testing.TmpDir) ![]u8 {
+    try tmp.dir.createDirPath(rt.io, "workspace/inside");
+    try tmp.dir.createDirPath(rt.io, "outside");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "outside/secret.txt", .data = "OUTSIDE-CTX-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "workspace/inside/plain.txt", .data = "INSIDE-CTX-MARKER\n" });
+    try tmp.dir.symLink(rt.io, "../../outside/secret.txt", "workspace/inside/link.txt", .{});
+    return @import("test_helpers.zig").tmpDirPath(testing.allocator, tmp, "workspace");
+}
+
+fn expectNoOutsideLeak(blocks: []const types.ContextBlock) !void {
+    var saw_inside = false;
+    for (blocks) |block| {
+        try testing.expect(std.mem.indexOf(u8, block.content, "OUTSIDE-CTX-MARKER") == null);
+        if (std.mem.indexOf(u8, block.content, "INSIDE-CTX-MARKER") != null) saw_inside = true;
+    }
+    // The contained file still gets injected: the fix is containment, not a
+    // retreat from auto-attaching prompt-referenced files.
+    try testing.expect(saw_inside);
+}
+
+test "bench-r24: a prompt-referenced symlink that resolves outside the workspace injects nothing" {
+    if (@import("builtin").target.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try symlinkLeakFixture(&tmp);
+    defer testing.allocator.free(cwd);
+
+    var blocks = std.array_list.Managed(types.ContextBlock).init(testing.allocator);
+    defer {
+        for (blocks.items) |block| {
+            testing.allocator.free(block.id);
+            testing.allocator.free(block.content);
+        }
+        blocks.deinit();
+    }
+
+    try addPromptReferencedFiles(
+        testing.allocator,
+        &blocks,
+        cwd,
+        // No trailing punctuation on either token: the tokenizer splits on
+        // `,` and `:` but not on `.`, so `inside/plain.txt.` would be a path
+        // that does not exist and the test would be asserting nothing.
+        "Read inside/link.txt and then inside/plain.txt please",
+        0,
+        null,
+    );
+    try expectNoOutsideLeak(blocks.items);
+}
+
+test "bench-r24: a tool outcome naming an escaping symlink injects nothing" {
+    if (@import("builtin").target.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try symlinkLeakFixture(&tmp);
+    defer testing.allocator.free(cwd);
+
+    const outcomes = [_][]const u8{
+        "tool=Read\nargs=path=inside/link.txt\noutput=sandbox blocks paths outside workspace",
+        "tool=Read\nargs=path=inside/plain.txt\noutput=ok",
+    };
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = outcomes[0..],
+        .handoff_summary = "",
+    };
+
+    var blocks = std.array_list.Managed(types.ContextBlock).init(testing.allocator);
+    defer {
+        for (blocks.items) |block| {
+            testing.allocator.free(block.id);
+            testing.allocator.free(block.content);
+        }
+        blocks.deinit();
+    }
+
+    try addToolReferencedFiles(testing.allocator, &blocks, cwd, &snapshot, 0, null);
+    try expectNoOutsideLeak(blocks.items);
 }
 
 test "repo context stays enabled for code prompts" {
