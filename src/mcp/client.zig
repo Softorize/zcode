@@ -35,6 +35,81 @@ const DEFAULT_MCP_CONNECTION_TIMEOUT_MS: u32 = 30_000;
 // default. Effectively "no timeout" unless the operator sets one.
 const DEFAULT_MCP_TOOL_TIMEOUT_MS: u32 = 100_000_000;
 
+// ── Idle window on a tool call ───────────────────────────────────────────
+//
+// The budget above is a single WALL-CLOCK deadline, and its default is ~27.8
+// hours, so "the server has said nothing for ten minutes" was indistinguishable
+// from "the server is still working" and nothing could end the call. Documented
+// (mcp, "Time limits on MCP tool calls"): "A tool call to an MCP server that
+// sends no response and no progress notification for the idle window aborts
+// with an error instead of waiting for the wall-clock limit. The idle timeout
+// applies to every server type except IDE servers and SDK in-process servers.
+// The idle window defaults to five minutes for HTTP, SSE, WebSocket, and
+// claude.ai connector servers, and to 30 minutes for stdio servers. Set the
+// CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT environment variable in milliseconds to
+// change the idle window, or set it to `0` to disable the check."
+//
+// And from the env-vars reference: "Values below 1000 are raised to one second,
+// and the value is capped at the effective `MCP_TOOL_TIMEOUT`. A per-server
+// `timeout` in `.mcp.json` of at least 1000 raises that server's idle window to
+// at least the `timeout` value."
+pub const MCP_TOOL_IDLE_TIMEOUT_ENV = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+const DEFAULT_MCP_TOOL_IDLE_TIMEOUT_STDIO_MS: u32 = 1_800_000;
+const DEFAULT_MCP_TOOL_IDLE_TIMEOUT_NETWORK_MS: u32 = 300_000;
+/// Floor the documented "values below 1000 are raised to one second" imposes.
+const MIN_MCP_TOOL_IDLE_TIMEOUT_MS: u32 = 1_000;
+
+/// Which of the two documented idle defaults a server gets.
+pub const IdleTransportKind = enum {
+    /// A server zcode speaks to over a spawned child's stdin/stdout.
+    stdio,
+    /// HTTP, SSE, WebSocket or a claude.ai connector.
+    network,
+
+    fn defaultIdleMs(self: IdleTransportKind) u32 {
+        return switch (self) {
+            .stdio => DEFAULT_MCP_TOOL_IDLE_TIMEOUT_STDIO_MS,
+            .network => DEFAULT_MCP_TOOL_IDLE_TIMEOUT_NETWORK_MS,
+        };
+    }
+};
+
+/// The idle window for one `tools/call`, in ms, or null when the idle check is
+/// off for this call.
+///
+/// `wall_timeout_ms` is the effective `MCP_TOOL_TIMEOUT` for this server (the
+/// per-server `timeout` when it set one), and `server_limit_ms` is that
+/// per-server field, already null for a value below 1000 -- the same pair
+/// `rpcTimeoutMsForMethodWithServerLimit` works from. Pure, so the precedence
+/// is directly testable.
+fn toolIdleTimeoutMs(kind: IdleTransportKind, server_limit_ms: ?u32, wall_timeout_ms: u32) ?u32 {
+    // The documented defaults cannot go through `parseTimeoutMs`: that reader
+    // folds `0` into the default, and here `0` is the documented way to turn
+    // the check off, so it has to survive to the caller.
+    var ms: u32 = blk: {
+        const raw = env.getenv(MCP_TOOL_IDLE_TIMEOUT_ENV) orelse break :blk kind.defaultIdleMs();
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) break :blk kind.defaultIdleMs();
+        const parsed = std.fmt.parseInt(u64, trimmed, 10) catch break :blk kind.defaultIdleMs();
+        // "Set to `0` to disable the idle check."
+        if (parsed == 0) return null;
+        break :blk std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+    };
+    // "Values below 1000 are raised to one second."
+    if (ms < MIN_MCP_TOOL_IDLE_TIMEOUT_MS) ms = MIN_MCP_TOOL_IDLE_TIMEOUT_MS;
+    // "the value is capped at the effective MCP_TOOL_TIMEOUT" -- an idle
+    // window past the wall deadline can never fire, and claiming otherwise
+    // would only make the two deadlines disagree about which error to report.
+    if (ms > wall_timeout_ms) ms = wall_timeout_ms;
+    // "A per-server `timeout` of at least 1000 raises that server's idle
+    // window to at least the `timeout` value", i.e. a server that declared its
+    // own hard limit is never aborted for idleness before that limit.
+    if (server_limit_ms) |limit| {
+        if (limit >= 1000 and ms < limit) ms = limit;
+    }
+    return ms;
+}
+
 // Consecutive terminal connection errors tolerated on one session before we
 // force-close it (drop the cached session so the next call reconnects fresh).
 // Reference: client.ts:1249-1365 MAX_ERRORS_BEFORE_RECONNECT = 3.
@@ -74,6 +149,11 @@ fn isTerminalError(err: anyerror) bool {
         error.NetworkUnreachable,
         error.ConnectionClosed,
         error.McpResponseTimeout,
+        // The idle window ran out with a request still outstanding, so the
+        // stream is desynced and the session cannot be reused. Whether the
+        // CALL may be retried is a separate question, answered where the error
+        // is caught: it may not.
+        error.McpToolIdleTimeout,
         => true,
         else => false,
     };
@@ -2434,6 +2514,28 @@ pub const Client = struct {
         return rpcTimeoutMsForMethodWithServerLimit(method, limit);
     }
 
+    /// The idle window for one RPC to `server_name`, or null when there is
+    /// none: every method other than `tools/call` (the idle timeout bounds a
+    /// tool call, not the handshake) and a `tools/call` the operator turned the
+    /// check off for with `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`.
+    ///
+    /// A server with no entry in the merged config is reached over the legacy
+    /// stdio transport string, so it gets the stdio default. `.sdk` is a
+    /// server zcode SPAWNS as a child and speaks stdio to -- zcode has no
+    /// in-process transport, so the documented SDK in-process exemption has
+    /// nothing here to exempt. IDE servers never reach this file; they have
+    /// their own client (`mcp/ide_client.zig`).
+    fn toolIdleTimeoutMsFor(self: *Client, server_name: []const u8, method: []const u8) ?u32 {
+        if (!std.mem.eql(u8, method, "tools/call")) return null;
+        const cfg = self.serverConfigFor(server_name);
+        const limit: ?u32 = if (cfg) |c| c.tool_timeout_ms else null;
+        const kind: IdleTransportKind = if (cfg) |c| switch (c.type) {
+            .stdio, .sdk => .stdio,
+            .http, .sse, .ws => .network,
+        } else .stdio;
+        return toolIdleTimeoutMs(kind, limit, rpcTimeoutMsForMethodWithServerLimit(method, limit));
+    }
+
     pub fn list(self: *Client) ![]Server {
         self.ensureScopedConfig();
         if (self.scoped_registry_invalid) return error.InvalidMcpRegistry;
@@ -2882,6 +2984,23 @@ pub const Client = struct {
             // whereas a successful string output would be fed back to
             // the model as if the MCP server had responded "cancelled".
             if (err == error.UserCancelled) return err;
+            // The idle window ran out. Documented: the call "aborts with an
+            // error instead of waiting for the wall-clock limit" -- an error
+            // RESULT for this one tool call, not an aborted turn, so the model
+            // is told the server went quiet and can say so or do something
+            // else. Reported here rather than left to the generic
+            // "MCP invoke failed: <errorName>" line below, because the name of
+            // the knob is the one thing an operator needs to see.
+            if (err == error.McpToolIdleTimeout) {
+                return .{
+                    .text = try std.fmt.allocPrint(
+                        self.allocator,
+                        "MCP tool call to server '{s}' was aborted: the server sent no response and no progress notification within the idle window. Raise or disable it with {s} (milliseconds; 0 disables the check).",
+                        .{ server_name, MCP_TOOL_IDLE_TIMEOUT_ENV },
+                    ),
+                    .is_error = true,
+                };
+            }
             // mcp-ide-03: a policy/approval refusal is a deliberate
             // configuration decision, not a transport hiccup. Report it
             // plainly and do NOT fall through to the legacy-HTTP retry below,
@@ -3804,7 +3923,15 @@ pub const Client = struct {
         defer self.allocator.free(request);
         try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-        const response = try readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method));
+        const response = try readRpcResponseById(
+            self,
+            server_name,
+            session.stdout,
+            session.stdin,
+            request_id,
+            self.rpcTimeoutMsFor(server_name, method),
+            self.toolIdleTimeoutMsFor(server_name, method),
+        );
         session.framing = response.mode;
         return response.payload;
     }
@@ -4341,7 +4468,26 @@ pub const Client = struct {
             defer self.allocator.free(request);
             try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-            const response = readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method)) catch |err| {
+            const response = readRpcResponseById(
+                self,
+                server_name,
+                session.stdout,
+                session.stdin,
+                request_id,
+                self.rpcTimeoutMsFor(server_name, method),
+                self.toolIdleTimeoutMsFor(server_name, method),
+            ) catch |err| {
+                // An idle abort is final for this call. The request is still
+                // outstanding on a stream we can no longer read in order, so
+                // the session has to go -- but the call must NOT be retried:
+                // a server that has already shown it answers nothing would
+                // only spend the idle window a second time, which is the hang
+                // this check exists to end.
+                if (err == error.McpToolIdleTimeout) {
+                    _ = self.noteStdioTerminalError(server_name);
+                    self.clearStdioSession(server_name);
+                    return err;
+                }
                 if (!isTerminalError(err)) return err;
                 // Bump the consecutive-error counter; at the threshold the
                 // session is force-closed (mcp-13). Either way the broken
@@ -5370,7 +5516,10 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
     defer self.allocator.free(init_req);
     try writeRpcFrame(writer, init_req, request_mode);
 
-    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms);
+    // No idle window on the handshake: the idle timeout is documented as a
+    // bound on a TOOL CALL, and the connect-phase RPCs are already held to the
+    // short `MCP_TIMEOUT` budget rather than the ~27.8h tool budget.
+    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms, null);
     errdefer self.allocator.free(init_resp.payload);
 
     const initialized = try encodeRpcNotificationRawParamsAlloc(self.allocator, "notifications/initialized", "{}");
@@ -5383,12 +5532,21 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
     };
 }
 
-fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32) !RpcFrame {
-    const deadline_ns = clock.nowNanos() + (@as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms);
+/// Read frames off `file` until the reply to `expected_id` arrives.
+///
+/// `idle_timeout_ms` is the idle window for this read, or null when the idle
+/// check is off (every connect-phase RPC, and a `tools/call` whose operator set
+/// `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`). The window is refreshed by ANY byte
+/// the server sends, which is what makes a `notifications/progress` frame count
+/// as progress: such a frame is read, handed to `recordNotification` and
+/// discarded here, and the bytes it was made of have already reset the window
+/// on their way in.
+fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32) !RpcFrame {
+    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms);
     var attempts: usize = 0;
     while (attempts < 16) : (attempts += 1) {
         try http_common.checkCancelled();
-        const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, deadline_ns);
+        const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, &budget);
         errdefer self.allocator.free(frame.payload);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
@@ -5540,18 +5698,61 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
     }
 }
 
-fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize, deadline_ns: i128) !RpcFrame {
+/// The deadlines one RPC read is bounded by: one wall-clock deadline for the
+/// whole RPC, and one sliding idle window that any byte from the server resets.
+///
+/// Two separate timers, because they answer two different questions and report
+/// two different errors. The wall deadline asks "has this call run too long",
+/// and its default is ~27.8 hours. The idle window asks "has this server gone
+/// quiet", and without it a silent stdio server held the whole run until
+/// something outside zcode killed it.
+const RpcReadBudget = struct {
+    /// Absolute deadline for the whole RPC.
+    wall_ns: i128,
+    /// The idle window, or null when the idle check is off for this read.
+    idle_window_ns: ?i128,
+    /// When the last byte arrived, or when the read started.
+    last_activity_ns: i128,
+
+    fn init(timeout_ms: u32, idle_timeout_ms: ?u32) RpcReadBudget {
+        const now = clock.nowNanos();
+        return .{
+            .wall_ns = now + (@as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms),
+            .idle_window_ns = if (idle_timeout_ms) |ms|
+                @as(i128, @intCast(ms)) * std.time.ns_per_ms
+            else
+                null,
+            .last_activity_ns = now,
+        };
+    }
+
+    /// Bytes arrived, so the server is not idle. Any byte counts, of any
+    /// frame: a progress notification is progress, and so is the first byte of
+    /// a reply that takes a while to finish arriving.
+    fn touch(self: *RpcReadBudget) void {
+        if (self.idle_window_ns != null) self.last_activity_ns = clock.nowNanos();
+    }
+
+    /// When the idle window runs out, or null when there is no idle check.
+    fn idleDeadlineNs(self: *const RpcReadBudget) ?i128 {
+        const window = self.idle_window_ns orelse return null;
+        return self.last_activity_ns + window;
+    }
+};
+
+fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize, budget: *RpcReadBudget) !RpcFrame {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     var one: [1]u8 = undefined;
 
     const first = blk: while (true) {
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         switch (one[0]) {
             ' ', '\t', '\r', '\n' => continue,
             else => break :blk one[0],
@@ -5564,12 +5765,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
         while (true) {
             if (buf.items().len > max_bytes) return error.BodyTooLarge;
             if (buf.items()[buf.items().len - 1] == '\n') break;
-            try waitReadableWithDeadline(file, deadline_ns);
+            try waitReadableWithBudget(file, budget);
             const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
             };
             if (n == 0) break;
+            budget.touch();
             try buf.append(one[0]);
         }
         return .{
@@ -5581,12 +5783,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     while (true) {
         if (buf.items().len >= 4 and std.mem.eql(u8, buf.items()[buf.items().len - 4 ..], "\r\n\r\n")) break;
         if (buf.items().len > 64 * 1024) return error.HeaderTooLarge;
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         try buf.append(one[0]);
     }
 
@@ -5608,12 +5811,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     errdefer allocator.free(body);
     var read_total: usize = 0;
     while (read_total < len) {
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{body[read_total..]}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         read_total += n;
     }
     return .{
@@ -5622,13 +5826,24 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     };
 }
 
-fn waitReadableWithDeadline(file: std.Io.File, deadline_ns: i128) !void {
+/// Wait for `file` to become readable, or for one of `budget`'s two deadlines
+/// to run out.
+///
+/// Which deadline expired decides the error, and the two are not
+/// interchangeable: `McpResponseTimeout` is "this call ran too long" and is a
+/// terminal transport error the caller may retry on a fresh session, while
+/// `McpToolIdleTimeout` is "this server went quiet" and ends the call for good.
+fn waitReadableWithBudget(file: std.Io.File, budget: *const RpcReadBudget) !void {
     // Poll in short slices so ESC during an MCP tool call becomes responsive
     // rather than blocking for up to 30 seconds on a single long poll.
     const slice_ms: i32 = 200;
     while (true) {
         try http_common.checkCancelled();
-        const remaining = remainingTimeoutMs(deadline_ns) orelse return error.McpResponseTimeout;
+        var remaining = remainingTimeoutMs(budget.wall_ns) orelse return error.McpResponseTimeout;
+        if (budget.idleDeadlineNs()) |idle_ns| {
+            const idle_remaining = remainingTimeoutMs(idle_ns) orelse return error.McpToolIdleTimeout;
+            if (idle_remaining < remaining) remaining = idle_remaining;
+        }
         const wait_ms: i32 = if (remaining < slice_ms) remaining else slice_ms;
         var poll_fds = [_]std.posix.pollfd{.{
             .fd = file.handle,
@@ -6533,6 +6748,154 @@ test "mcp: a server's own timeout field bounds tools/call and nothing else" {
     try testing.expectEqual(@as(u32, 7000), rpcTimeoutMsForMethodWithServerLimit("tools/list", 2000));
     // No per-server value -> MCP_TOOL_TIMEOUT, exactly as before.
     try testing.expectEqual(@as(u32, 123_456), rpcTimeoutMsForMethodWithServerLimit("tools/call", null));
+}
+
+test "mcp: the tool-call idle window defaults per transport and is 30 minutes on stdio" {
+    _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+
+    // "The idle window defaults to five minutes for HTTP, SSE, WebSocket, and
+    // claude.ai connector servers, and to 30 minutes for stdio servers."
+    try testing.expectEqual(@as(?u32, 1_800_000), toolIdleTimeoutMs(.stdio, null, wall));
+    try testing.expectEqual(@as(?u32, 300_000), toolIdleTimeoutMs(.network, null, wall));
+
+    // And it is a SECOND deadline, far inside the ~27.8h wall clock that was
+    // the only bound before: without it, "no bytes for half an hour" and
+    // "still working" were the same state.
+    try testing.expect(toolIdleTimeoutMs(.stdio, null, wall).? < wall);
+}
+
+test "mcp: CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT replaces the idle window, and 0 disables it" {
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "3000", 1);
+    defer _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, null, wall));
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.network, null, wall));
+
+    // "Set to 0 to disable the idle check." Distinct from unset, which is why
+    // this reader cannot go through `parseTimeoutMs` (that one folds 0 into
+    // the default).
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "0", 1);
+    try testing.expectEqual(@as(?u32, null), toolIdleTimeoutMs(.stdio, null, wall));
+
+    // "Values below 1000 are raised to one second."
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "40", 1);
+    try testing.expectEqual(@as(?u32, 1000), toolIdleTimeoutMs(.stdio, null, wall));
+
+    // "the value is capped at the effective MCP_TOOL_TIMEOUT".
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "90000", 1);
+    try testing.expectEqual(@as(?u32, 20_000), toolIdleTimeoutMs(.stdio, null, 20_000));
+
+    // Unparseable falls back to the documented default rather than off.
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "soon", 1);
+    try testing.expectEqual(@as(?u32, 1_800_000), toolIdleTimeoutMs(.stdio, null, wall));
+}
+
+test "mcp: a per-server timeout of at least 1000 floors that server's idle window" {
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "3000", 1);
+    defer _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+
+    // "A per-server `timeout` in `.mcp.json` of at least 1000 raises that
+    // server's idle window to at least the `timeout` value", so a server that
+    // declared a 10-minute hard limit is never aborted for idleness at 3s.
+    // The wall budget for such a server IS its own timeout.
+    try testing.expectEqual(@as(?u32, 600_000), toolIdleTimeoutMs(.stdio, 600_000, 600_000));
+    // A server that declared no timeout of its own gets no floor.
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, null, wall));
+    // Nor does one whose timeout is below the documented 1000 (such a value is
+    // already filtered to null at parse time, so this is belt and braces).
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, 500, wall));
+    // `0` still means "off" even for a server with its own timeout: the floor
+    // raises a window, it does not create one.
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "0", 1);
+    try testing.expectEqual(@as(?u32, null), toolIdleTimeoutMs(.stdio, 600_000, 600_000));
+}
+
+test "mcp: the read budget reports an idle abort separately from a wall-clock timeout" {
+    // 10s of wall clock, 1ms of idle window: the idle deadline is the one
+    // that has already passed, and it must NOT be reported as
+    // McpResponseTimeout -- that error is terminal-and-retryable, while an
+    // idle abort ends the call.
+    var idle = RpcReadBudget.init(10_000, 1);
+    idle.last_activity_ns = clock.nowNanos() - (5 * std.time.ns_per_s);
+    try testing.expect(idle.idleDeadlineNs().? < clock.nowNanos());
+    try testing.expect(idle.wall_ns > clock.nowNanos());
+
+    // Any byte from the server resets it -- which is what makes a progress
+    // notification count as progress, since its bytes come through this same
+    // reader before the frame is recorded and discarded.
+    var live = RpcReadBudget.init(10_000, 5_000);
+    const before = live.idleDeadlineNs().?;
+    live.last_activity_ns = clock.nowNanos();
+    live.touch();
+    try testing.expect(live.idleDeadlineNs().? >= before);
+
+    // With the check off there is no second deadline at all.
+    var off = RpcReadBudget.init(10_000, null);
+    try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
+    off.touch();
+    try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
+}
+
+test "mcp: a quiet pipe aborts on the idle window, and a byte on it buys more time" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    const read_file = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    var write_open = true;
+    defer if (write_open) {
+        _ = std.c.close(fds[1]);
+    };
+
+    // An hour of wall clock, 120ms of idle window. Nothing is ever written,
+    // so the read must end on the idle window -- in a fraction of a second,
+    // not in an hour -- and say so with its own error.
+    var idle_budget = RpcReadBudget.init(60 * 60 * 1000, 120);
+    const started_ns = clock.nowNanos();
+    try testing.expectError(
+        error.McpToolIdleTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &idle_budget),
+    );
+    try testing.expect(clock.nowNanos() - started_ns < 5 * std.time.ns_per_s);
+
+    // The same pipe with the check off is bounded by the wall clock alone, so
+    // a short wall deadline still reports the wall-clock error and the idle
+    // error can never be mistaken for it.
+    var wall_budget = RpcReadBudget.init(120, null);
+    try testing.expectError(
+        error.McpResponseTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &wall_budget),
+    );
+
+    // And a frame that does arrive inside the window is read normally, which
+    // is the same path a `notifications/progress` frame takes: its bytes land
+    // here, reset the window, and the frame is handed back to the caller to
+    // record and discard.
+    const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+    _ = std.c.write(fds[1], payload.ptr, payload.len);
+    _ = std.c.close(fds[1]);
+    write_open = false;
+    var live = RpcReadBudget.init(60 * 60 * 1000, 5_000);
+    const frame = try readRpcFrame(testing.allocator, read_file, 1024, &live);
+    defer testing.allocator.free(frame.payload);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, payload, "\n"), frame.payload);
+    // Reading it counted as activity, so the window now runs from the frame.
+    try testing.expect(live.last_activity_ns > started_ns);
+}
+
+test "mcp: an idle abort is a terminal connection error, so the session is dropped" {
+    // The stream still has an unanswered request on it, so the session cannot
+    // be reused. (That it must not be RETRIED is enforced at the catch site in
+    // `rpcStdioPersistentInner`, which handles this error before consulting
+    // this predicate.)
+    try testing.expect(isTerminalError(error.McpToolIdleTimeout));
+    // And it is not a configuration refusal, so it does not take the
+    // policy/approval wording.
+    try testing.expectEqual(@as(?[]const u8, null), refusalReason(error.McpToolIdleTimeout));
 }
 
 test "mcp: the stdio handshake probes jsonl first, then content-length, then jsonl in full" {

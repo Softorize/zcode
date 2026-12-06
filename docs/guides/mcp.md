@@ -93,6 +93,34 @@ stdio servers get it through the environment.
   straight away. See
   [Hooks](hooks.md#elicitation-answers-an-mcp-server-and-is-the-only-route-in--p).
 
+## Time limits on a tool call
+
+Two deadlines bound one `tools/call`, and they answer different questions.
+
+The **wall clock** asks "has this call run too long". It is the server entry's
+own `timeout` field in milliseconds when it set one (values under 1000 are
+ignored), otherwise `MCP_TOOL_TIMEOUT`, whose default of 100000000 ms is about
+28 hours and so is effectively no limit.
+
+The **idle window** asks "has this server gone quiet". A call that produces no
+response and no progress notification for the window aborts with an error
+result rather than sitting on the wall clock -- which is what stops a silent
+stdio server holding an unattended run open until something outside zcode kills
+it. Any byte the server sends resets the window, so a server that reports
+progress is never cut off for being slow. The window defaults to 30 minutes for
+a stdio server and 5 minutes for an HTTP, SSE, WebSocket or connector one;
+`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` replaces it in milliseconds, `0` turns the
+check off, a value under 1000 is raised to one second, and the window is capped
+at the effective wall-clock budget. A server entry whose `timeout` is at least
+1000 raises its own idle window to at least that `timeout`, so a server that
+declared a long hard limit is never aborted for idleness before it.
+
+The abort ends the one tool call, not the turn: the model gets a `tool_result`
+with `is_error: true` naming the variable, and the session to that server is
+dropped so the next call reconnects. zcode applies the idle window on the stdio
+transport, where it reads the server's bytes itself; an HTTP, SSE or connector
+call is bounded by the per-request connection budget instead.
+
 ## Sandbox interaction
 
 MCP calls are network calls. Under `--sandbox no-network`, `mcp_invoke` and
