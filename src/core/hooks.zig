@@ -216,6 +216,27 @@ fn exitBudgetRemainingMs(ctx: HookContext) ?u64 {
     return budget.remainingMs();
 }
 
+/// The timeout ONE hook of this dispatch actually gets: its declared `timeout`
+/// or its per-type default, bounded by what is left of the dispatch's shared
+/// exit budget.
+///
+/// One expression, because the first cut of the exit budget was three
+/// unrelated ones. `mcp_tool` and `command`/`script` clamped; `http`, `prompt`
+/// and `agent` each derived their timeout inside their own executor from `def`
+/// alone and never saw the budget, so a `SessionEnd` http hook kept the
+/// ten-minute `HTTP_TIMEOUT_MS` default and held the process open at exit for
+/// the exact ten minutes the budget exists to prevent. Every executor now
+/// takes its timeout as a required parameter and derives nothing, and this is
+/// the only function that produces one.
+///
+/// Called at the point of dispatch rather than once above the switch, because
+/// `remainingMs` ARMS the budget on first use: arming it earlier would charge
+/// the allowlist reads and the payload build to a 1.5-second budget, which is
+/// the same mistake `ExitBudget` documents at the `run` level.
+fn dispatchTimeoutMs(ctx: HookContext, def: hook_config.HookDef) u64 {
+    return clampToExitBudget(computeTimeoutMs(def.hook_type, def.timeout_s), exitBudgetRemainingMs(ctx));
+}
+
 /// The wall-clock budget this session's SessionEnd hooks share, in ms.
 ///
 /// See `SESSION_END_DEFAULT_BUDGET_MS` for the documented rule. The order here
@@ -233,6 +254,36 @@ pub fn sessionEndBudgetMs(allocator: std.mem.Allocator, cwd: []const u8) u64 {
     forEachConfiguredDefs(allocator, cwd, &probe) catch {};
     const raised = @min(probe.highest_settings_timeout_ms, SESSION_END_MAX_RAISED_BUDGET_MS);
     return @max(SESSION_END_DEFAULT_BUDGET_MS, raised);
+}
+
+/// The documented cap on consecutive Stop/SubagentStop blocks.
+pub const STOP_HOOK_BLOCK_CAP_ENV = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
+
+/// env-vars, `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`: "Maximum number of consecutive
+/// times a Stop or SubagentStop hook may block the turn from ending before
+/// Claude Code overrides it and ends the turn anyway (default: 8)."
+pub const STOP_HOOK_BLOCK_CAP_DEFAULT: u32 = 8;
+
+/// How many consecutive times a Stop hook's block may be honoured.
+///
+/// The cap is on BLOCKING, not on firing: at the cap the hook still runs --
+/// carrying `stop_hook_active`, true by then for any cap above 0, which is the
+/// whole point of that field -- and it is its `exit 2` that is overridden,
+/// because the documented behaviour is that zcode "overrides it and ends the
+/// turn anyway", not that the hook stops being called.
+///
+/// Only Stop is affected in practice. The documented sentence names
+/// SubagentStop too, but a subagent's turn is never resumed by a blocking hook
+/// here (`depth > 0` skips Stop outright and the SubagentStop dispatch on the
+/// parent is fire-and-forget), so there is no count to cap on that side.
+///
+/// `0` is honoured as itself: an operator who writes it is saying a Stop hook
+/// may never hold a turn open, so the hook fires once and its block is
+/// ignored. An unparseable value falls back to the default rather than being
+/// fatal -- a typo in an env var must not change whether a turn can end.
+pub fn stopHookBlockCap() u32 {
+    const raw = env_mod.getenv(STOP_HOOK_BLOCK_CAP_ENV) orelse return STOP_HOOK_BLOCK_CAP_DEFAULT;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch STOP_HOOK_BLOCK_CAP_DEFAULT;
 }
 
 pub const HookScope = enum {
@@ -419,6 +470,14 @@ pub const HookContext = struct {
     /// expressible that "the value is also the timeout for each hook that
     /// sets no timeout of its own" and that the budget caps a hook which
     /// asked for longer, in one rule rather than two.
+    ///
+    /// Every hook TYPE is bound by it -- `dispatchTimeoutMs` is the single
+    /// producer of a hook's timeout and every executor takes one rather than
+    /// deriving its own. One caveat worth stating rather than glossing: for a
+    /// `prompt`/`agent` hook the number becomes the model call's IDLE budget
+    /// on the provider transport (see `hook_exec_prompt.hookAdapterOverrides`),
+    /// so it bounds a provider that goes quiet -- the hang a hook at session
+    /// exit actually risks -- and not one that keeps dribbling bytes.
     ///
     /// Set by `run` for SessionEnd, where the user is waiting on the process
     /// to exit (see `SESSION_END_DEFAULT_BUDGET_MS`), and null everywhere
@@ -2761,10 +2820,16 @@ fn processDef(
         .command, .script => {},
         .prompt, .agent => {
             ran.* = true;
+            // The dispatch's budget binds the verifier's model call too: at
+            // session exit the user is waiting on the process, and a prompt
+            // hook's 30s (or an agent hook's 60s) is a hang there just as a
+            // command hook's ten minutes is. See `hookAdapterOverrides` for
+            // what the number bounds on the provider transport.
+            const verifier_timeout_ms = dispatchTimeoutMs(ctx, def);
             var outcome = (if (def.hook_type == .agent)
-                hook_exec_prompt.runAgentHook(allocator, def, payload)
+                hook_exec_prompt.runAgentHook(allocator, def, payload, verifier_timeout_ms)
             else
-                hook_exec_prompt.runPromptHook(allocator, def, payload)) catch
+                hook_exec_prompt.runPromptHook(allocator, def, payload, verifier_timeout_ms)) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
 
@@ -2850,7 +2915,7 @@ fn processDef(
             var field_table = hook_exec_mcp_tool.buildFields(allocator, ctx.tool_name, ctx.tool_args) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer field_table.deinit();
-            const mcp_timeout_ms = clampToExitBudget(computeTimeoutMs(def.hook_type, def.timeout_s), exitBudgetRemainingMs(ctx));
+            const mcp_timeout_ms = dispatchTimeoutMs(ctx, def);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
             var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
@@ -2900,7 +2965,13 @@ fn processDef(
             // `allowedEnvVars` and this setting both name it.
             const env_allowlist = hook_exec_http.readEnvAllowlist(allocator, ctx.cwd);
             defer hook_exec_http.freeEnvAllowlist(env_allowlist, allocator);
-            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist, env_allowlist) catch
+            // Computed AFTER the two allowlist reads, so the settings walk
+            // they do is not charged to a 1.5-second exit budget, and before
+            // the POST, which is the thing the budget has to bound. Without
+            // this a `SessionEnd` http hook ran under the 10-minute
+            // `HTTP_TIMEOUT_MS` default -- the hang the budget exists for.
+            const http_timeout_ms = dispatchTimeoutMs(ctx, def);
+            var outcome = hook_exec_http.runHttpHook(allocator, def, payload, allowlist, env_allowlist, http_timeout_ms) catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
 
@@ -9609,4 +9680,113 @@ test "bench-r23: the SessionEnd budget cuts off a hook that asked for longer" {
     // order of magnitude below the hook's own timeout, which is the thing
     // under test.
     try testing.expect(elapsed_ms < 10_000);
+}
+
+test "bench-r23 fix-up: the SessionEnd exit budget bounds every hook type, not just command and mcp_tool" {
+    // The first cut of the budget clamped in two places and left three hook
+    // types deriving their own timeout inside their own executor, so a
+    // SessionEnd `http` hook kept `HTTP_TIMEOUT_MS` (ten minutes), a `prompt`
+    // hook 30s and an `agent` hook 60s -- all of them longer than the whole
+    // session-exit budget they were supposed to be inside.
+    //
+    // `dispatchTimeoutMs` is now the single producer of a hook's timeout, and
+    // every executor takes one rather than deriving it, so this asserts the
+    // property for the whole HookType set instead of for the two that
+    // happened to be wired.
+    var budget: ExitBudget = .{ .total_ms = 1_500 };
+    const ctx: HookContext = .{ .event = .session_end, .cwd = ".", .exit_budget = &budget };
+
+    const types_under_test = [_]hook_config.HookType{ .command, .script, .prompt, .agent, .http, .mcp_tool };
+    // Every type the enum has is covered, so a new hook type cannot be added
+    // without this test being made to mention it.
+    try testing.expectEqual(@typeInfo(hook_config.HookType).@"enum".field_names.len, types_under_test.len);
+
+    for (types_under_test) |hook_type| {
+        // No declared `timeout`: the per-type default applies, and every one
+        // of them is longer than the budget.
+        const default_def: hook_config.HookDef = .{ .event = .session_end, .hook_type = hook_type };
+        try testing.expect(computeTimeoutMs(hook_type, null) > 1_500);
+        try testing.expect(dispatchTimeoutMs(ctx, default_def) <= 1_500);
+
+        // A declared timeout longer than the budget is cut off at the budget.
+        const greedy_def: hook_config.HookDef = .{ .event = .session_end, .hook_type = hook_type, .timeout_s = 600 };
+        try testing.expect(dispatchTimeoutMs(ctx, greedy_def) <= 1_500);
+
+        // ...and a shorter one keeps its own value: the budget is a ceiling,
+        // never a grant, for these types as much as for a command hook.
+        const modest_def: hook_config.HookDef = .{ .event = .session_end, .hook_type = hook_type, .timeout_s = 1 };
+        try testing.expectEqual(@as(u64, 1_000), dispatchTimeoutMs(ctx, modest_def));
+    }
+
+    // With no budget on the context -- every event other than SessionEnd --
+    // nothing is clamped and each type keeps its documented default.
+    const unbudgeted: HookContext = .{ .event = .pre_tool_use, .cwd = "." };
+    for (types_under_test) |hook_type| {
+        const def: hook_config.HookDef = .{ .event = .pre_tool_use, .hook_type = hook_type };
+        try testing.expectEqual(computeTimeoutMs(hook_type, null), dispatchTimeoutMs(unbudgeted, def));
+    }
+}
+
+test "bench-r23 fix-up: a SessionEnd http hook is cut off at the exit budget, not at its own timeout" {
+    // The defect end to end, in the one shape where it is cheap to observe.
+    //
+    // The peer is a loopback socket that LISTENS and never accepts: the
+    // kernel completes the handshake from the backlog, curl sends the POST and
+    // then waits for a response that never comes. So the only thing that can
+    // end the dispatch is a timeout, and which timeout it is, is measurable.
+    //
+    // The hook declares `timeout: 30` and the variable sets the budget to
+    // 1000ms. Before the fix the http executor derived 30s from `def` alone
+    // and the dispatch waited all of it; now it is handed min(30000,
+    // remaining) and comes back in about one. Thirty seconds is the same
+    // figure the command-hook budget test above uses, for the same reason --
+    // the real gap is the ten-minute `HTTP_TIMEOUT_MS` default a hook with no
+    // `timeout` gets, which is not a number a test can afford to wait out.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    @import("env.zig").clearOverrides();
+    defer @import("env.zig").clearOverrides();
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Port 0 asks the kernel for a free one; a fixed port would collide with
+    // whatever else is on the machine.
+    const loopback_any_port: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    var server = try loopback_any_port.listen(rt.io, .{ .reuse_address = true });
+    defer server.deinit(rt.io);
+    const port = server.socket.address.ip4.port;
+    if (port == 0) return error.EphemeralPortNotResolved;
+
+    const settings = try std.fmt.allocPrint(
+        alloc,
+        "{{\"hooks\":{{\"SessionEnd\":[{{\"hooks\":[{{\"type\":\"http\",\"url\":\"http://127.0.0.1:{d}/hook\",\"timeout\":30}}]}}]}}}}",
+        .{port},
+    );
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "1000");
+    var timer = try clock.Timer.start();
+    var result = try run(alloc, .{ .event = .session_end, .cwd = cwd, .reason = "exit" });
+    defer result.deinit(alloc);
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+
+    // It ran -- the hook was dispatched and the POST went out...
+    try testing.expect(result.ran);
+    // ...a timed-out hook is non-blocking, so the session still exits...
+    try testing.expect(!result.blocked);
+    // ...and the wait was the budget's, not the hook's own thirty seconds.
+    // curl's `--max-time` has one-second granularity, so a 1000ms budget is a
+    // one-second cap plus process spawn; the bound is generous against a
+    // loaded CI box while staying an order of magnitude below the hook's own
+    // timeout, which is the thing under test.
+    try testing.expect(elapsed_ms < 15_000);
 }

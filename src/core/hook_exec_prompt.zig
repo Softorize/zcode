@@ -228,21 +228,52 @@ pub fn resolveModel(allocator: std.mem.Allocator, def: hook_config.HookDef) ![]u
 /// pinned on `def` overrides the resolved default. The created adapter is freed
 /// here. On adapter-creation failure the hook is a non-blocking error (the agent
 /// continues), matching the reference's non_blocking_error outcome.
-pub fn runPromptHook(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8) !PromptOutcome {
-    return runResolved(allocator, def, json_input, false);
+///
+/// `timeout_ms` is the hook's resolved execution budget: its own `timeout`, or
+/// the per-type default, already bounded by whatever is left of the dispatch's
+/// shared exit budget (`hooks.dispatchTimeoutMs`). It is a required parameter
+/// rather than something this module derives from `def`, because the dispatch
+/// layer is the only place that knows about the budget -- a `SessionEnd`
+/// prompt/agent hook used to reach the provider with no number from here at
+/// all and so ran under the adapter's stock 60-second default while the
+/// session's whole exit budget was 1.5s. See `hookAdapterOverrides` for what
+/// the number binds on the wire.
+pub fn runPromptHook(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8, timeout_ms: u64) !PromptOutcome {
+    return runResolved(allocator, def, json_input, timeout_ms, false);
 }
 
-pub fn runAgentHook(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8) !PromptOutcome {
-    return runResolved(allocator, def, json_input, true);
+pub fn runAgentHook(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8, timeout_ms: u64) !PromptOutcome {
+    return runResolved(allocator, def, json_input, timeout_ms, true);
 }
 
-fn runResolved(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8, is_agent: bool) !PromptOutcome {
+/// The provider-adapter overrides a prompt/agent hook's single model call runs
+/// under, from the hook's resolved timeout.
+///
+/// Honest about what it does and does not bound. A provider adapter's
+/// completion call uses the `.generation` transfer profile, where this number
+/// is the IDLE budget -- "how long may the provider be silent" -- with a much
+/// more generous absolute ceiling, because a long but healthy generation is
+/// not a timeout. So the budget bounds a provider that goes QUIET, which is
+/// the hang a SessionEnd hook actually risks; a provider that keeps dribbling
+/// bytes is bounded by the transfer ceiling instead, and no number passed from
+/// here changes that. Bounding it harder would mean giving the hook path its
+/// own transport, not tightening this value.
+///
+/// Floored at 1ms for the same reason `hooks.clampToExitBudget` floors there:
+/// a spent budget must still produce a bounded request rather than fall back
+/// to the adapter's stock default, which is what "no override" would mean.
+pub fn hookAdapterOverrides(timeout_ms: u64) providers.AdapterOverrides {
+    const bounded: u64 = @max(1, @min(timeout_ms, @as(u64, std.math.maxInt(u32))));
+    return .{ .timeout_ms = @intCast(bounded) };
+}
+
+fn runResolved(allocator: std.mem.Allocator, def: hook_config.HookDef, json_input: []const u8, timeout_ms: u64, is_agent: bool) !PromptOutcome {
     const provider = try resolveProvider(allocator);
     defer allocator.free(provider);
     const model = try resolveModel(allocator, def);
     defer allocator.free(model);
 
-    var adapter = providers.createAdapterWithOverrides(allocator, provider, .{}) catch |err| {
+    var adapter = providers.createAdapterWithOverrides(allocator, provider, hookAdapterOverrides(timeout_ms)) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "hook provider unavailable: {s}", .{@errorName(err)});
         defer allocator.free(msg);
         return PromptOutcome.nonBlockingError(allocator, msg);
@@ -474,4 +505,32 @@ test "hook verifier system prompts never claim to be Claude Code" {
     try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "Claude Code") == null);
     try testing.expect(std.mem.indexOf(u8, PROMPT_SYSTEM, "in zcode") != null);
     try testing.expect(std.mem.indexOf(u8, AGENT_SYSTEM, "in zcode") != null);
+}
+
+test "bench-r23 fix-up: a prompt/agent hook's model call carries the dispatch's timeout, not the adapter default" {
+    // The defect: `runResolved` built its adapter with `.{}`, so the only
+    // number that ever bounded a prompt/agent hook's model call was the
+    // adapter's stock 60-second default -- including at session exit, inside a
+    // 1.5-second SessionEnd budget. The dispatch layer now resolves the
+    // timeout (`hooks.dispatchTimeoutMs`, which clamps the per-type default by
+    // what is left of that budget) and hands it down, and this is the mapping
+    // it lands in.
+    //
+    // A pure assertion rather than a spawned model call: there is no provider
+    // to drive in a unit test, and the thing that was wrong was which number
+    // reached `createAdapterWithOverrides` -- which is this function and
+    // nothing else, since `runPromptHook`/`runAgentHook` now require the
+    // parameter and derive nothing from `def`.
+    try testing.expectEqual(@as(?u32, 1_500), hookAdapterOverrides(1_500).timeout_ms);
+    try testing.expectEqual(@as(?u32, 30_000), hookAdapterOverrides(PROMPT_TIMEOUT_MS).timeout_ms);
+    try testing.expectEqual(@as(?u32, 60_000), hookAdapterOverrides(AGENT_TIMEOUT_MS).timeout_ms);
+
+    // An override is always produced, never `null`: `null` means "use the
+    // adapter default", which is the unbounded behaviour this replaced. So a
+    // spent budget floors at 1ms instead of falling back to 60 seconds.
+    try testing.expectEqual(@as(?u32, 1), hookAdapterOverrides(0).timeout_ms);
+
+    // And a value past u32 saturates instead of wrapping -- a `timeout`
+    // measured in days must not come out as a few milliseconds.
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), hookAdapterOverrides(std.math.maxInt(u64)).timeout_ms);
 }

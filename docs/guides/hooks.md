@@ -297,6 +297,13 @@ hook blocked and forced a continuation, so the documented loop guard works:
 [ "$(jq -r .stop_hook_active)" = true ] && exit 0
 ```
 
+`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` bounds how many consecutive times a `Stop`
+hook's `exit 2` may hold a turn open; the default is 8. The cap is on
+*blocking*, not on firing: at the cap the hook still runs, still with
+`stop_hook_active` `true`, and only its veto is overridden - so a hook that
+wants to behave differently on its last call can tell. `0` means a `Stop` hook
+may never hold a turn open.
+
 `SubagentStop` adds `agent_transcript_path` alongside `transcript_path`. They
 are different files: `transcript_path` is the main session's, and
 `agent_transcript_path` is the finished subagent's own, written in a nested
@@ -327,8 +334,13 @@ the first of them runs:
 Each hook is bounded by whichever is smaller, its own timeout or what the
 budget has left, so a slow first hook shortens the ones after it. A hook cut
 off by the budget is a timed-out hook: non-blocking, and the session still
-exits `success`. An `async` hook is not charged to the budget, because nothing
-waits on it.
+exits `success`. An `async` `command`/`script` hook is not charged to the
+budget, because nothing waits on it.
+
+Every hook type is bound by it - `command`, `script`, `http` and `mcp_tool`
+outright. For a `prompt` or `agent` hook the budget becomes the model call's
+*idle* timeout, so it bounds a provider that goes quiet (the hang that matters
+at exit) rather than one that keeps streaming past it.
 
 ### A blocking `TaskCreated` hook returns the tool's *error*
 

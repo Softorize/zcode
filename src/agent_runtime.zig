@@ -4593,8 +4593,17 @@ pub const AgentRuntime = struct {
         // continuation has rounds to work with; `stop_hook_continuations` bounds
         // those force-continues so a misbehaving Stop hook cannot loop forever.
         var round_budget: usize = max_rounds;
-        var stop_hook_continuations: u8 = 0;
-        const max_stop_hook_continuations: u8 = 1;
+        var stop_hook_continuations: u32 = 0;
+        // `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`, default 8 -- see
+        // `hooks.stopHookBlockCap`. This used to be a hard-coded 1, and the
+        // gate below used it to decide whether to FIRE the hook at all rather
+        // than whether to honour its block. Two things were wrong with that:
+        // the documented variable had no reader anywhere in the tree, and the
+        // one dispatch that would carry `stop_hook_active: true` -- the stop
+        // at the end of a forced continuation -- was the exact dispatch the
+        // gate skipped, so the documented loop guard could never be true in a
+        // real session.
+        const stop_hook_block_cap: u32 = hooks_mod.stopHookBlockCap();
         const stop_continuation_round_allowance: usize = 8;
         // Phase 22 (agent-loop-deep-12): death-spiral guard. When the inner model
         // loop broke because the model call errored (an API error surfaced into
@@ -7228,16 +7237,23 @@ pub const AgentRuntime = struct {
             // would end the turn). Fire the Stop hook. exit 2 / decision:block is
             // the force-continue signal: inject the hook's reason as a system
             // turn and re-enter the model loop with a small extra round budget.
-            // Bounded by max_stop_hook_continuations so a misbehaving Stop hook
+            // Bounded by `stop_hook_block_cap` so a misbehaving Stop hook
             // cannot loop forever; the plan-approval and max-rounds stops are not
             // overridden (a pending plan or a budget-exhausted turn is a real
             // stop the user must see). Sub-agents (depth > 0) do not fire Stop.
             // The death-spiral guard (api_error_break) skips the hook when the
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
+            //
+            // The cap is NOT part of this gate. It bounds how often a block is
+            // honoured, not how often the hook runs: "a Stop or SubagentStop
+            // hook may block the turn from ending before Claude Code overrides
+            // it and ends the turn anyway". A hook that always blocks therefore
+            // still runs one final time -- carrying `stop_hook_active`, which
+            // for any cap above 0 is true by then, so the hook can tell that
+            // this stop is the one it does not get to veto.
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and !hook_stop_requested and !deferred_requested and
-                stop_hook_continuations < max_stop_hook_continuations)
+                !api_error_break and !hook_stop_requested and !deferred_requested)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
                     .event = .stop,
@@ -7264,6 +7280,14 @@ pub const AgentRuntime = struct {
                     // then exit 0` still lets the hook do its work once.
                     .stop_hook_active = stop_hook_continuations > 0,
                 });
+                if (stop_outcome.blocked and stop_hook_continuations >= stop_hook_block_cap) {
+                    // The cap: the block is overridden and the turn ends
+                    // anyway. The hook DID run and saw `stop_hook_active`
+                    // true; what it does not get is another continuation.
+                    emitProgress(reporter, "Stop hook block cap reached; ending the turn");
+                    if (stop_outcome.reason) |r| self.allocator.free(r);
+                    break :stop_retry;
+                }
                 if (stop_outcome.blocked) {
                     stop_hook_continuations += 1;
                     round_budget = rounds + stop_continuation_round_allowance;
