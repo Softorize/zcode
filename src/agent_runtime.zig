@@ -63,6 +63,7 @@ const detached_commands = @import("core/detached_commands.zig");
 const coordinator_mode = @import("core/coordinator_mode.zig");
 const rng = @import("core/rng.zig");
 const custom_headers_mod = @import("core/custom_headers.zig");
+const gateway_hints = @import("core/gateway_hints.zig");
 const small_fast_model = @import("core/small_fast_model.zig");
 const side_question_mod = @import("core/side_question.zig");
 const fallback_model = @import("core/fallback_model.zig");
@@ -5408,6 +5409,14 @@ pub const AgentRuntime = struct {
                     .session_id = self.session_id,
                     .request_id = request_id,
                     .custom_headers = custom_header_lines,
+                    // The gateway hint header's class. This loop is the one
+                    // place that knows which of the two conversation classes a
+                    // turn is, and `depth` is the signal: the root runtime is
+                    // the main conversation and every deeper one is a
+                    // subagent. `ModelRequest`'s own default is `auxiliary`,
+                    // which is right for a one-shot side errand and wrong for
+                    // every request that passes through here.
+                    .request_class = gateway_hints.classForDepth(self.depth),
                 };
 
                 // Prevent system sleep during model call (macOS: caffeinate)

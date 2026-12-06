@@ -3,6 +3,7 @@ const std_io = @import("std_io.zig");
 const types = @import("types.zig");
 const memory = @import("memory.zig");
 const parse_helpers = @import("parse_helpers.zig");
+const gateway_hints = @import("gateway_hints.zig");
 const figures = @import("figures.zig");
 
 // Standard ANSI SGR sequences. Defined locally rather than importing the cli
@@ -233,6 +234,11 @@ pub fn llmCompact(
         .temperature = 0.0,
         .tool_schemas = tool_schemas,
         .tool_choice = if (tool_schemas.len > 0) "none" else null,
+        // "`compaction` for the summarization request that compacts a
+        // conversation" -- this call, and the reason the class is not left at
+        // the `auxiliary` default: a metering layer that cannot tell a
+        // compaction from a session title cannot bill or route either one.
+        .request_class = .compaction,
     };
 
     const response = adapter.send(allocator, request) catch return null;
@@ -1749,6 +1755,10 @@ const StubAdapter = struct {
     /// request is a conversation turn -- `tools` and `tool_choice`.
     seen_tool_schemas: []const types.ToolSchema = &.{},
     seen_tool_choice: ?[]const u8 = null,
+    /// And the class the request declares for the `x-claude-code-request-class`
+    /// gateway hint header, which is the same question asked of the headers
+    /// rather than the body.
+    seen_request_class: ?gateway_hints.RequestClass = null,
 
     /// `raw` and `text` are two SEPARATE allocations, as in every real
     /// adapter: `send` runs the body through
@@ -1763,6 +1773,7 @@ const StubAdapter = struct {
         self.seen_overrides = request.model_overrides;
         self.seen_tool_schemas = request.tool_schemas;
         self.seen_tool_choice = request.tool_choice;
+        self.seen_request_class = request.request_class;
         const raw = try allocator.dupe(u8, self.scripted);
         errdefer allocator.free(raw);
         const text = try allocator.dupe(u8, self.scripted);
@@ -1883,6 +1894,28 @@ test "the summarisation request is a conversation turn: tools present, tool_choi
     try testing.expect(bare_summary != null);
     try testing.expectEqual(@as(usize, 0), bare.seen_tool_schemas.len);
     try testing.expect(bare.seen_tool_choice == null);
+}
+
+test "the summarisation request declares the compaction request class" {
+    // "`compaction` for the summarization request that compacts a
+    // conversation". The class is the one fact about this call a gateway
+    // cannot recover from the body: a compaction and a session-title call are
+    // both short, tool-less side requests, and leaving this at the
+    // `ModelRequest` default would report the compaction as `auxiliary`.
+    const allocator = testing.allocator;
+    const history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "keep src/main.zig stable", .timestamp = 0 },
+        .{ .role = .assistant, .content = "noted", .timestamp = 0 },
+    };
+
+    var stub = StubAdapter{ .scripted = "<summary>Primary Request: keep main.zig stable</summary>" };
+    var adapter = stub.adapter();
+    const summary = llmCompact(allocator, &adapter, history[0..], "stub-model", "", &.{});
+    defer if (summary) |s| allocator.free(s);
+    try testing.expect(summary != null);
+
+    try testing.expect(stub.seen_request_class != null);
+    try testing.expectEqual(gateway_hints.RequestClass.compaction, stub.seen_request_class.?);
 }
 
 test "a compacted snapshot carries the summary, not the turns the summary replaced" {

@@ -267,6 +267,7 @@
     "fork-session-on-a-resumed-transcript-gets-a-new-session-id",
     "forward-subagent-text-env-tags-messages-with-parent-tool-use-id",
     "forward-subagent-text-tags-messages-with-parent-tool-use-id",
+    "gateway-hint-headers-env-adds-the-request-class-header",
     "git-status-snapshot-reaches-the-first-request",
     "glob-brace-alternation",
     "glob-ignores-gitignore",

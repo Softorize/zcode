@@ -250,6 +250,7 @@ comptime {
     _ = @import("core/retry_after.zig");
     _ = @import("core/max_tokens_overflow.zig");
     _ = @import("core/custom_headers.zig");
+    _ = @import("core/gateway_hints.zig");
     _ = @import("core/small_fast_model.zig");
     _ = @import("core/deprecation.zig");
     _ = @import("core/model_fallback_suggestion.zig");
