@@ -491,10 +491,14 @@ pub fn renderDynamicSystemPolicy(
     // where the first file appeared re-prefilled 135 KB of otherwise
     // unchanged prompt and cost 20.4s of time-to-first-token.
     //
-    // It now goes out as a round-scoped directive in the volatile trailing
-    // block, which is replaced every round anyway (see
-    // `emptyWorkspaceAdvisory` and its caller in `agent_runtime`). Same text,
-    // same rounds, no cache break.
+    // It now goes out in a volatile trailing block of its own, which the round
+    // loop replaces every round and empties the round the condition goes false
+    // (see `emptyWorkspaceAdvisory` and `agent_runtime`'s
+    // `WIRE_EMPTY_WORKSPACE_TAG`). Same text, same rounds, no cache break --
+    // and, unlike a round directive or the re-rendered packet, no copy left
+    // behind to contradict the live one. bench-r22 r2 fixed that part: the
+    // first home after this one was `[WORKING_CONTEXT]`, whose round-1
+    // rendering is frozen into wire message 0 for the rest of the turn.
     try out.writer().print("output_style={s}\n", .{resolved_style.name});
     if (resolved_style.prompt.len > 0) {
         try out.writer().print("output_style_prompt:\n{s}\n", .{resolved_style.prompt});
@@ -1054,7 +1058,12 @@ pub fn isResearchRequest(prompt: []const u8) bool {
 /// moment the model writes its first file, so the text must live in the
 /// volatile per-round block rather than in the system prefix, where its
 /// disappearance re-prefilled every byte after it. The caller
-/// (`agent_runtime`'s round loop) issues it with `appendRoundDirective`.
+/// (`agent_runtime`'s round loop) installs the result in its own volatile wire
+/// slot, `WIRE_EMPTY_WORKSPACE_TAG`, and installs `""` there once this
+/// function returns null -- neither appended to the history nor written into
+/// the rendered packet, because both of those outlive the condition: a round
+/// directive leaves a copy per round in `[HISTORY]`, and the packet's round-1
+/// rendering becomes wire message 0 and is never rewritten.
 ///
 /// Caller owns the returned slice.
 pub fn emptyWorkspaceAdvisory(
@@ -2587,7 +2596,7 @@ test "renderDynamicSystemPolicy injects review-mode contract only when mode is r
     try testing.expect(std.mem.indexOf(u8, review_rendered, "file:line") != null);
 }
 
-test "bench-r22: the empty-workspace protocol is a round directive, not part of the system prefix" {
+test "bench-r22: the empty-workspace protocol is per-round, not part of the system prefix" {
     // It used to be written into the middle of the system prefix. Its own
     // condition goes false the moment the model writes the first file, so the
     // prefix changed mid-turn and the server's prefix cache -- which keeps a
@@ -2627,8 +2636,8 @@ test "bench-r22: the empty-workspace protocol is a round directive, not part of 
     try testing.expect(std.mem.indexOf(u8, prefix, "block_destructive_shell=") != null);
     try testing.expect(std.mem.indexOf(u8, prefix, "output_style=default") != null);
 
-    // The advisory itself still exists, with the same text, for the round
-    // loop to issue as a round-scoped directive.
+    // The advisory itself still exists, with the same text, for the round loop
+    // to install in its own volatile wire slot (`WIRE_EMPTY_WORKSPACE_TAG`).
     const advisory = (try emptyWorkspaceAdvisory(alloc, path, &.{})).?;
     defer alloc.free(advisory);
     try testing.expect(std.mem.indexOf(u8, advisory, "EMPTY-WORKSPACE PROTOCOL ACTIVE.") != null);

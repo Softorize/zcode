@@ -34,6 +34,7 @@ const budget_control_mod = @import("budget_control.zig");
 const sdk_headless = @import("../sdk/headless.zig");
 const mock_provider = @import("../providers/mock.zig");
 const hook_notice = @import("hook_notice.zig");
+const prompt_helpers = @import("prompt_helpers.zig");
 
 const testing = std.testing;
 
@@ -1794,18 +1795,238 @@ test "bench-r15 r2: a per-round nudge is replaced each round, not stacked" {
     );
 
     // bench-r22: `proj/` is an empty workspace, so this request also carries
-    // the empty-workspace protocol -- which this round moved OUT of the system
+    // the empty-workspace protocol -- which that round moved OUT of the system
     // prefix, where its mid-turn disappearance re-prefilled the whole prompt.
-    // It went into `[WORKING_CONTEXT]` rather than into a round directive for
-    // the reason this very test exists: a directive is written to the history,
-    // and a condition that holds for ten rounds would leave ten copies of
-    // itself in the rendered `[HISTORY]`. `[WORKING_CONTEXT]` is regenerated
-    // and replaced instead, so the count does not grow with the rounds: two,
-    // whether the turn took three retries or thirty -- the frozen copy in the
-    // opening packet's context snapshot, which never changes and so stays
-    // cached, plus the one live copy in this round's block.
+    // It rides its own volatile slot rather than a round directive for the
+    // reason this very test exists: a directive is written to the history, and
+    // a condition that holds for ten rounds would leave ten copies of itself in
+    // the rendered `[HISTORY]`.
+    //
+    // bench-r22 r2: ONE, not two. Its first home after the move was
+    // `[WORKING_CONTEXT]`, which is replaced every round -- but round 1's
+    // rendering of that block is the bytes of message 0, which is never
+    // rewritten, so a second frozen copy rode along for the whole turn and
+    // outlived its own condition. A volatile slot of its own leaves exactly
+    // one copy per request, whether the turn took three retries or thirty.
     try testing.expect(mock_provider.requestCountForTest() > 2);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
+}
+
+test "bench-r22 r2: the empty-workspace prohibition leaves the request once a file exists" {
+    // The defect this pins. The prohibition is absolute -- "FORBIDDEN on this
+    // turn (and every turn until source files exist): ... ListDir, Stat, Read,
+    // or any file-name or file-content search on workspace paths ... Calling
+    // them is a hard failure of the protocol" -- and the condition behind it
+    // goes false the moment the model writes its first file. Rendered into the
+    // packet, round 1's copy becomes wire message 0 and is never rewritten, so
+    // every later round of a scaffolding task carried a ban on reading back
+    // what it had just written while the live block said the protocol was over.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Round 1 scaffolds; round 2 answers. So round 2's request is the first one
+    // built against a workspace that has source in it.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"scaffolding\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn main() void {}\\n\"}}]}","{\"assistant\":\"SCAFFOLD_DONE\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    // The Write has to actually run: a refused one leaves the workspace empty
+    // and the protocol legitimately still active.
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("set up a zig project here");
+    defer result.deinit(alloc);
+
+    // The Write really did land -- otherwise the workspace is still empty and
+    // the assertion below passes for the wrong reason.
+    try testing.expect(!prompt_helpers.workspaceIsEffectivelyEmpty(cwd));
+    try testing.expect(mock_provider.requestCountForTest() >= 2);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "SCAFFOLD_DONE") != null);
+
+    // Not one stale copy, anywhere in the request.
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL"));
+}
+
+/// Whether `sub_path` under `tmp` exists and contains `needle`.
+fn fileMentions(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    sub_path: []const u8,
+    needle: []const u8,
+) !bool {
+    const body = tmp.dir.readFileAlloc(rt.io, sub_path, allocator, .limited(64 * 1024)) catch return false;
+    defer allocator.free(body);
+    return std.mem.indexOf(u8, body, needle) != null;
+}
+
+/// Whether any turn of `runtime`'s history contains `needle`.
+fn historyMentions(runtime: *agent_runtime.AgentRuntime, needle: []const u8) bool {
+    var i: usize = 0;
+    while (i < runtime.history.len()) : (i += 1) {
+        if (std.mem.indexOf(u8, runtime.history.at(i).content, needle) != null) return true;
+    }
+    return false;
+}
+
+/// A workspace with one source file in it, for the stall-guard tests below:
+/// `Read` has something to succeed on (a failed Read is not an inspection
+/// round at all) and the empty-workspace protocol stays out of the way.
+fn stallGuardWorkspace(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/main.zig",
+        .data = "pub fn counter() u8 {\n    return 41;\n}\n",
+    });
+    return test_helpers.tmpDirPath(allocator, tmp, "proj");
+}
+
+test "bench-r22 r2: the read-only stall guard round advertises the same tool block" {
+    // The cache win bench-r22 measured, pinned. The guard used to drop every
+    // local inspection schema for its round, which moved the front of the
+    // advertised block (`Read` sits at index 1 of the default set) and cost a
+    // full re-prefill on the guard round and again on the round after it, when
+    // the tool came back. Nothing in the tree checked the advertised block, so
+    // the lane's own offline repro ("tool count 9 -> 8 -> 9") was unpinned.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    const cwd = try stallGuardWorkspace(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Two inspection-only rounds arm the guard; round 3 is the guard round and
+    // the model obeys it, which is the common case the stable block is for.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"still looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"fixing\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn counter() u8 {\\n    return 42;\\n}\\n\"}}]}",
+        \\ "{\"assistant\":\"GUARD_ROUND_ACTED\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    // The guard round's Write has to actually run: a refused one never gets
+    // past the stall branch, and the round after it would not be a guard round
+    // at all.
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("fix the off-by-one in the counter in main.zig");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "GUARD_ROUND_ACTED") != null);
+    try testing.expect(try fileMentions(alloc, &tmp, "proj/main.zig", "return 42;"));
+    // The guard really did fire -- otherwise every round is an ordinary one and
+    // the comparison below proves nothing. The directive is issued as a
+    // `.system` history turn before being drained onto the wire.
+    try testing.expect(historyMentions(&h.runtime, "READ-ONLY STALL GUARD"));
+
+    const rounds = mock_provider.requestCountForTest();
+    try testing.expect(rounds >= 4);
+    // Byte-identical tool block on every round of the turn, guard round
+    // included. This is the whole prefix-cache claim.
+    const first = mock_provider.advertisedToolsForTest(0);
+    try testing.expect(first.len > 0);
+    var i: usize = 1;
+    while (i < rounds) : (i += 1) {
+        try testing.expectEqualStrings(first, mock_provider.advertisedToolsForTest(i));
+    }
+    try testing.expect(mock_provider.advertisesToolForTest(2, "Read"));
+}
+
+test "bench-r22 r2: a guard round spent on refused Reads escalates instead of ending the turn" {
+    // The defect this pins. bench-r22 downgraded the guard from a structural
+    // restriction (inspection schemas withheld) to prose plus a dispatch
+    // refusal, but left the escalation tuned for the old world: two rounds in
+    // which the model called an inspection tool anyway TERMINATED the turn with
+    // "Execution paused: kept inspecting without taking an action." as
+    // final_text. Withholding the schemas is what used to make the model act,
+    // and the repo's own history says models ignore prose prohibitions
+    // (`prompt_helpers.emptyWorkspaceAdvisory`, the kimi-k2.6 screenshots), so
+    // the newly-primary path ended turns that previously produced an action.
+    //
+    // The ladder now escalates before it gives up: prose first (cheap, stable
+    // block), then the schema filter, and only then the hard stop.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    const cwd = try stallGuardWorkspace(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Rounds 1-2 arm the guard. Rounds 3-4 ignore it and are refused. Round 5
+    // is the one the old escalation never reached.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"still looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"one more look\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"one more look\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"fixing\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn counter() u8 {\\n    return 42;\\n}\\n\"}}]}",
+        \\ "{\"assistant\":\"ESCALATION_RECOVERED\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("fix the off-by-one in the counter in main.zig");
+    defer result.deinit(alloc);
+
+    // The turn reached its own answer, and the action it was being steered
+    // toward actually landed. Before this it stopped on round 4 with zcode's
+    // advice where the model's answer belongs and the file untouched.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "ESCALATION_RECOVERED") != null);
+    try testing.expect(try fileMentions(alloc, &tmp, "proj/main.zig", "return 42;"));
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "kept inspecting without taking an action") == null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(mock_provider.requestCountForTest() >= 6);
+
+    // And the ladder is a ladder: the first guard round keeps the cache-stable
+    // block, the round after a refused one withholds the inspection schemas.
+    try testing.expect(mock_provider.advertisesToolForTest(2, "Read"));
+    try testing.expectEqualStrings(
+        mock_provider.advertisedToolsForTest(0),
+        mock_provider.advertisedToolsForTest(2),
+    );
+    try testing.expect(!mock_provider.advertisesToolForTest(3, "Read"));
+    try testing.expect(!mock_provider.advertisesToolForTest(3, "Grep"));
+    // The action tools the same round's directive points the model at are of
+    // course still there -- the filter takes out local inspection, nothing else.
+    try testing.expect(mock_provider.advertisesToolForTest(3, "Write"));
+    try testing.expect(
+        mock_provider.advertisedToolCountForTest(3) < mock_provider.advertisedToolCountForTest(2),
+    );
 }
 
 test "bench-r15 r2: a reasoning-only round is retried once the nudge can reach the wire" {

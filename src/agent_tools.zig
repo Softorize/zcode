@@ -475,6 +475,24 @@ pub const RoundRestriction = enum {
     /// an action or a final answer. Enforced at dispatch: an inspection call
     /// comes back as a `blocked:` tool result.
     action_tools_only,
+    /// The same restriction after the model has already spent a whole round
+    /// ignoring it. The prose and the dispatch refusal stay; the inspection
+    /// schemas come out of the request as well.
+    ///
+    /// bench-r22 r2. Withholding the schemas IS what the guard used to do on
+    /// its first round, and it worked -- the model could not see `Read`, so it
+    /// acted. bench-r22 replaced it with prose plus a dispatch refusal for the
+    /// prefix-cache win below, which is real, but the repo's own history says
+    /// models ignore prose prohibitions on an empty workspace
+    /// (`prompt_helpers.emptyWorkspaceAdvisory`, the kimi-k2.6 screenshots),
+    /// and a refused round that merely repeats the prose ends the turn two
+    /// rounds later with a give-up string where the answer belongs.
+    ///
+    /// So the expensive restriction is kept, demoted to the backstop it was
+    /// always described as: the first guard round leaves the block alone (the
+    /// measured common case, where the model obeys), and only a round that was
+    /// spent on refused inspection calls escalates to this.
+    action_tools_only_enforced,
     /// The loop breaker: the model repeated itself, so this round gets no
     /// tools at all and must answer from the history it already has.
     tools_disabled,
@@ -492,16 +510,64 @@ pub const RoundRestriction = enum {
 /// surrounding pure-append rounds answered in 2.8s.
 ///
 /// So a restriction that is already enforced where the call is dispatched
-/// leaves the block alone: the model may still see `Read`, and calling it
-/// comes back as an error that says why. `tools_disabled` is the exception --
-/// an empty block IS its enforcement, there is no dispatch-side check behind
-/// it, and it fires at most once, on the round that forces a final answer, so
-/// no later round pays for the break.
+/// leaves the block alone on its FIRST round: the model may still see `Read`,
+/// and calling it comes back as an error that says why.
+///
+/// Two restrictions still rewrite it, and both are bounded:
+///
+///   * `tools_disabled` -- an empty block IS its enforcement, there is no
+///     dispatch-side check behind it, and it fires at most once, on the round
+///     that forces a final answer, so no later round pays for the break.
+///   * `action_tools_only_enforced` -- the escalation after a whole round was
+///     spent on refused inspection calls. One re-prefill on a turn that has
+///     already lost two rounds is a far better trade than ending the turn with
+///     an advisory string, which is what the prose-only guard does two rounds
+///     later. See that variant.
 pub fn rewritesAdvertisedToolBlock(restriction: RoundRestriction) bool {
     return switch (restriction) {
         .none, .action_tools_only => false,
-        .tools_disabled => true,
+        .action_tools_only_enforced, .tools_disabled => true,
     };
+}
+
+/// `schemas` minus the local inspection-only tools, for
+/// `RoundRestriction.action_tools_only_enforced`. Web research is kept: for a
+/// "research an external API" task WebFetch/WebSearch ARE the action, the
+/// round's own directive says so, and the stall counter already treats them as
+/// forward motion.
+///
+/// Caller owns the result and every string in it.
+pub fn filterNonInspectionSchemas(allocator: std.mem.Allocator, schemas: []const types.ToolSchema) ![]types.ToolSchema {
+    var filtered = std.array_list.Managed(types.ToolSchema).init(allocator);
+    errdefer {
+        for (filtered.items) |schema| {
+            allocator.free(schema.name);
+            allocator.free(schema.description);
+            allocator.free(schema.json_schema);
+            if (schema.usage_hint.len > 0) allocator.free(schema.usage_hint);
+        }
+        filtered.deinit();
+    }
+
+    for (schemas) |schema| {
+        if (isInspectionOnlyTool(schema.name) and !isWebResearchTool(schema.name)) continue;
+        try filtered.ensureUnusedCapacity(1);
+        const dup_name = try allocator.dupe(u8, schema.name);
+        errdefer allocator.free(dup_name);
+        const dup_description = try allocator.dupe(u8, schema.description);
+        errdefer allocator.free(dup_description);
+        const dup_schema = try allocator.dupe(u8, schema.json_schema);
+        errdefer allocator.free(dup_schema);
+        const dup_hint = try allocator.dupe(u8, schema.usage_hint);
+        filtered.appendAssumeCapacity(.{
+            .name = dup_name,
+            .description = dup_description,
+            .json_schema = dup_schema,
+            .usage_hint = dup_hint,
+        });
+    }
+
+    return filtered.toOwnedSlice();
 }
 
 pub fn isAskUserQuestionTool(name: []const u8) bool {
@@ -1261,11 +1327,12 @@ fn bashRemovedFromSession(
 /// predicate is what keeps them from disagreeing.
 ///
 /// Each branch repeats the condition the chain guards its own pass with, so a
-/// tool the chain keeps is never dropped here. The one pass left out is the
-/// one that is not name-only policy: the non-git-workspace filter, which
-/// cannot match an `mcp__*` name. (The read-only-stall guard is not a pass at
-/// all any more -- it refuses the call at dispatch and leaves the advertised
-/// block alone; see `rewritesAdvertisedToolBlock`.)
+/// tool the chain keeps is never dropped here. The two passes left out are the
+/// ones that are not name-only policy: the non-git-workspace filter and the
+/// read-only-stall guard's escalation (`filterNonInspectionSchemas`), neither
+/// of which can match an `mcp__*` name. The guard's FIRST round is not a pass
+/// at all -- it refuses the call at dispatch and leaves the advertised block
+/// alone; see `rewritesAdvertisedToolBlock`.
 pub const ToolVisibility = struct {
     cfg: *const @import("core/config.zig").Config,
     read_only_tools: bool,
@@ -9188,10 +9255,41 @@ test "bench-r22: the read-only stall guard leaves the advertised tool block alon
     try testing.expect(!rewritesAdvertisedToolBlock(.action_tools_only));
     try testing.expect(!rewritesAdvertisedToolBlock(.none));
 
-    // `tools_disabled` is the one restriction that still clears the block: an
-    // empty block is its whole enforcement, and it fires on the round that
-    // forces a final answer, so no later round pays for the break.
+    // `tools_disabled` clears the block: an empty block is its whole
+    // enforcement, and it fires on the round that forces a final answer, so no
+    // later round pays for the break.
     try testing.expect(rewritesAdvertisedToolBlock(.tools_disabled));
+
+    // bench-r22 r2: and so does the guard's ESCALATION, which is the only
+    // thing that still has the teeth the schema filter had. It is reached only
+    // after a whole round was spent on refused inspection calls, so the common
+    // case -- the model obeys the prose on the first guard round -- keeps the
+    // stable block the measurement above is about.
+    try testing.expect(rewritesAdvertisedToolBlock(.action_tools_only_enforced));
+}
+
+test "bench-r22 r2: the escalated stall guard withholds local inspection but keeps web research" {
+    const schemas = [_]types.ToolSchema{
+        .{ .name = "Read", .description = "d", .json_schema = "{}" },
+        .{ .name = "WebFetch", .description = "d", .json_schema = "{}" },
+        .{ .name = "Write", .description = "d", .json_schema = "{}" },
+        .{ .name = "Grep", .description = "d", .json_schema = "{}" },
+    };
+    const out = try filterNonInspectionSchemas(testing.allocator, &schemas);
+    defer {
+        for (out) |s| {
+            testing.allocator.free(s.name);
+            testing.allocator.free(s.description);
+            testing.allocator.free(s.json_schema);
+            if (s.usage_hint.len > 0) testing.allocator.free(s.usage_hint);
+        }
+        testing.allocator.free(out);
+    }
+    // Read and Grep dropped (local inspection); WebFetch kept (research, which
+    // the escalated round's directive still points the model at) + Write kept.
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try testing.expectEqualStrings("WebFetch", out[0].name);
+    try testing.expectEqualStrings("Write", out[1].name);
 }
 
 test "bench-r22: the dispatch-side predicate still names the tools the stall guard refuses" {
