@@ -400,6 +400,14 @@ the file tools disagreed about the documented write set.
   `mayBeSignalled`, and its group holds the grandchild -- rather than inferring
   it from a sweep that happened to work. The three sweep tests passed
   throughout on macOS, which is what hid the hole.
+- `scripts/ci/cli_smoke.sh`: the "no task-runs script survives" probe reads its
+  `pgrep` pattern from a file instead of carrying it in its own command line.
+  `pgrep -f` matches any process whose full command line contains the pattern
+  and excludes only itself, not its ancestors, so the inlined spelling made GNU
+  pgrep match the `bash -c` and `timeout` wrappers the probe runs under and
+  report a survivor on a clean run for ever. BSD pgrep does not match the
+  invoking shell, so it passed on macOS. Only the source of the pattern
+  changed: a real survivor still matches, checked both ways.
 
 #### Benchmark and release
 

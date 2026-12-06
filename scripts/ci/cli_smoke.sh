@@ -1653,8 +1653,26 @@ check "bench-r22: the run_in_background command really started" \
   test -s "$orph_ws/tick"
 
 # Probe 1: the process table, by the script path zcode wrote itself.
+#
+# The pattern is read from a FILE at probe time instead of being written into
+# the probe's own command line, and that indirection is load-bearing on Linux.
+# `pgrep -f` matches every process whose full command line contains the
+# pattern, and it excludes only itself -- not its ancestors. Spelled the
+# obvious way, `check` runs `timeout ... bash -c "! pgrep -f '<ws>/...'"`, so
+# the pattern sits in the argv of both the `bash -c` and the `timeout` above
+# it and GNU pgrep matches THEM. The probe then reports a survivor on a
+# perfectly clean run, for ever, which is exactly what it did on
+# ubuntu-latest while the heartbeat probe below and the runner's own orphan
+# sweep both agreed nothing was left. BSD pgrep (macOS) does not match the
+# invoking shell, so the bug was invisible on one leg.
+#
+# Only the SOURCE of the pattern changes: pgrep still receives the same string
+# and a real survivor -- `/bin/sh <ws>/.zcode/state/task-runs/N.sh` -- still
+# matches it.
+orph_pat="$tmp/orphan_pattern.txt"
+printf '%s\n' "$orph_ws/.zcode/state/task-runs" > "$orph_pat"
 check "bench-r22: no task-runs script survives the --print run" \
-  bash -c "! pgrep -f '$orph_ws/.zcode/state/task-runs' >/dev/null 2>&1"
+  bash -c "! pgrep -f \"\$(cat '$orph_pat')\" >/dev/null 2>&1"
 
 # Probe 2: the heartbeat. Nothing may tick after the run is over -- this is
 # what catches a surviving grandchild whose own command line looks nothing
