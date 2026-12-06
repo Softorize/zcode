@@ -2382,7 +2382,27 @@ fn spawnDetachedScript(allocator: std.mem.Allocator, cwd: []const u8, script_pat
 
     const pid_text = std.mem.trim(u8, result.stdout, " \t\r\n");
     if (pid_text.len == 0) return error.Unexpected;
-    return std.fmt.parseInt(i64, pid_text, 10) catch error.Unexpected;
+    const pid = std.fmt.parseInt(i64, pid_text, 10) catch return error.Unexpected;
+
+    // Do not hand back a pid whose process group has not settled yet. `setsid`
+    // groups the job in the CHILD, partway down the `nohup` -> `setsid` ->
+    // wrapper exec chain, so `$!` is reported first and `getpgid(pid) == pid`
+    // becomes true microseconds later -- a window `set -m` did not have,
+    // because the shell groups the job on both sides of the fork before the
+    // exec. Every sweep in `core/detached_commands.zig` fails CLOSED on that
+    // predicate, so a caller that registers the pid inside the window
+    // registers a command no sweep will ever signal, which is the orphan this
+    // round exists to prevent.
+    //
+    // Not an error when it runs out: the command is already spawned and
+    // running either way, and refusing to report a task zcode has started
+    // would be strictly worse than reporting one whose group cannot be
+    // confirmed. The sweeps' own fail-closed behaviour still applies.
+    _ = detached_commands.awaitGroupLeadership(
+        @intCast(pid),
+        detached_commands.group_leadership_tries,
+    );
+    return pid;
 }
 
 const testing = std.testing;

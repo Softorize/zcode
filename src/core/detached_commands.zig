@@ -116,6 +116,46 @@ pub fn leadsOwnGroup(pid: i32) bool {
     return pgid == pid_t;
 }
 
+/// Wait until the kernel agrees `pid` leads a process group of its own, up to
+/// a short bound. Returns whether it does.
+///
+/// There is a window between a detached command's pid being KNOWN and its group
+/// being established, and every sweep in this module is built on the predicate
+/// that closes it. `set -m` had no such window: the shell calls `setpgid` on
+/// both sides of the fork, before the exec, so `$!` and the pgid become true
+/// together. `setsid` -- which is what `spawnDetachedScript` uses, because
+/// `set -m` needs a controlling terminal and so does nothing under dash in a
+/// `--print` run -- establishes the group in the CHILD, partway down an
+/// exec chain of `nohup` then `setsid` then the wrapper. So `$!` is reported
+/// first and `getpgid(pid) == pid` becomes true microseconds later.
+///
+/// Microseconds are enough to matter, because the sweeps fail CLOSED: a pid
+/// registered before its group has settled is a pid `signalCommandGroup` will
+/// refuse, and the command then runs for ever. Observed as five tests failing
+/// on ubuntu-latest with `getpgid` still reporting the launcher's group.
+///
+/// Polls rather than blocking on anything, because there is nothing to block
+/// on: the command is not our child and its grouping is not an event we can
+/// wait for. One poll is the normal case, including every `set -m` platform
+/// where it is already true.
+pub fn awaitGroupLeadership(pid: i32, tries: usize) bool {
+    var n: usize = 0;
+    while (n < tries) : (n += 1) {
+        if (leadsOwnGroup(pid)) return true;
+        // A command that has already exited will never lead a group, and
+        // waiting out the bound for it would just slow every caller down.
+        if (!pidAlive(pid)) return false;
+        sleepNs(std.time.ns_per_ms);
+    }
+    return leadsOwnGroup(pid);
+}
+
+/// The bound every production caller uses. The exec chain is three `execve`s
+/// and no I/O, so this is orders of magnitude more than it needs; it is sized
+/// to survive a loaded two-core CI runner, which is where the window was first
+/// seen at all.
+pub const group_leadership_tries = 500;
+
 /// May this process aim `kill(-pid, sig)` at `pid`?
 ///
 /// The two questions that have to be answered yes before any sweep in this
@@ -1302,7 +1342,7 @@ fn reportGroupForTest(g: GroupForTest) void {
 /// the kernel's own answer printed, instead of as five unrelated assertions.
 fn startGroupForTest() !i64 {
     const g = try spawnGroupForTest(testing.allocator);
-    if (!leadsOwnGroup(@intCast(g.pid))) {
+    if (!awaitGroupLeadership(@intCast(g.pid), group_leadership_tries)) {
         reportGroupForTest(g);
         killGroupForTest(@intCast(g.pid));
         return error.FixtureCommandIsNotAGroupLeader;
