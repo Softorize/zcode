@@ -28,6 +28,15 @@ const hook_event = @import("hook_event.zig");
 pub const PendingAsyncHook = struct {
     id: u64,
     child: std.process.Child,
+    /// The child's pid, which `spawnAsyncCommand`'s `pgid = 0` also makes its
+    /// process-GROUP id. Kept here as well as in `child.id` because `child.id`
+    /// is nulled the moment the child is reaped -- `collect` calls
+    /// `child.wait` before it releases the entry -- and the signal-safe mirror
+    /// (`tracked_groups`) must be cleaned up with the pid it was filed under.
+    /// Reading it from `child.id` leaked a slot per drained hook, so a long
+    /// session filled the table with stale numbers the emergency sweep would
+    /// then signal, pid reuse and all.
+    group_pid: i32 = 0,
     event: hook_event.Event,
     /// async_rewake: this hook wakes the model on exit code 2.
     rewake: bool,
@@ -151,9 +160,17 @@ pub const Registry = struct {
 
         const id = self.next_id;
         self.next_id += 1;
+        // Mirror the pid where a signal handler can reach it, BEFORE the
+        // append can fail: on OOM the `errdefer` path below kills the child
+        // anyway, and an entry left in the mirror for a dead pid is harmless
+        // (the sweep's `kill` just fails), while a tracked hook missing from
+        // the mirror is the orphan.
+        const group_pid: i32 = if (child.id) |pid| @intCast(pid) else 0;
+        trackGroup(group_pid);
         try self.pending.append(allocator, .{
             .id = id,
             .child = child,
+            .group_pid = group_pid,
             .event = event,
             .rewake = rewake,
             .command = cmd_copy,
@@ -220,7 +237,7 @@ pub const Registry = struct {
                 f.close(rt.io);
                 p.child.stdout = null;
             }
-            if (p.child.id != null) p.child.kill(rt.io);
+            stopEntry(p);
             releaseEntry(allocator, p);
         }
         self.pending.clearAndFree(allocator);
@@ -230,7 +247,30 @@ pub const Registry = struct {
     /// buffer, and the two temp files it was wired to (unlinked, not just
     /// freed -- the stdin file is 0600 and carries the whole event payload, and
     /// the stderr file carries whatever the hook said about it).
+    /// Stop a hook and drop it from the signal-safe mirror.
+    ///
+    /// Three steps, in this order and for these reasons: untrack first (a
+    /// concurrent sweep must not aim at a pid we are about to reap), then
+    /// SIGTERM the GROUP so whatever the hook body forked goes with it -- the
+    /// grandchild `collect`'s timeout comment already names as a real shape --
+    /// then `child.kill`, which is what actually reaps the direct child.
+    /// CLAUDE.md: `kill` reaps internally, so no `wait()` follows.
+    fn stopEntry(p: *PendingAsyncHook) void {
+        untrackGroup(p.group_pid);
+        if (p.group_pid > 0) {
+            std.posix.kill(-@as(std.posix.pid_t, @intCast(p.group_pid)), std.posix.SIG.TERM) catch {};
+        }
+        if (p.child.id != null) p.child.kill(rt.io);
+    }
+
     fn releaseEntry(allocator: std.mem.Allocator, p: *PendingAsyncHook) void {
+        // Every path that stops tracking an entry comes through here, so this
+        // is the backstop that keeps the signal-safe mirror honest even when
+        // the entry was drained rather than killed. By `group_pid`, not
+        // `child.id`: `collect` reaps the child (which nulls `child.id`)
+        // before it releases the entry, so reading the pid from the child
+        // here untracked nothing at all.
+        untrackGroup(p.group_pid);
         allocator.free(p.command);
         p.prefetched.deinit(allocator);
         if (p.stdin_path) |path| {
@@ -369,7 +409,7 @@ pub const Registry = struct {
     /// The read end is closed WITHOUT another drain: a grandchild may still
     /// hold the write end open, and waiting on that is the hang being closed.
     fn forceStop(p: *PendingAsyncHook) void {
-        if (p.child.id != null) p.child.kill(rt.io);
+        stopEntry(p);
         if (p.child.stdout) |f| {
             f.close(rt.io);
             p.child.stdout = null;
@@ -691,6 +731,82 @@ fn firstJsonLine(bytes: []const u8) []const u8 {
 
 /// The single process-global registry instance.
 pub var instance: Registry = .{};
+
+// --- The signal-safe pid mirror (bench-r22 run-termination-and-orphans) ----
+//
+// `Registry.pending` is behind a mutex and its entries own allocations, so it
+// cannot be touched from a signal handler or from an `atexit` sweep. That left
+// an async hook that was still running when zcode went away with nothing to
+// end it: `clear` is called from one test and nowhere in production, and the
+// agent loop's `finalizeAll` only drains hooks that have FINISHED. A
+// `SessionEnd` hook that starts a watcher, or any async hook that simply
+// outlives the turn, survived the session.
+//
+// This mirror is the handle those paths can use: a fixed table of atomics,
+// written under the registry mutex and read with nothing but atomic loads plus
+// `kill`. It holds each hook's process-GROUP id, which is also its pid --
+// `spawnAsyncCommand` now spawns with `pgid = 0` so the hook leads its own
+// group and one send reaches whatever the hook body forked. Signalling the bare
+// pid would take `sh -c '<body>'` down and leave the body's own children, which
+// `collect`'s timeout path already names as a real shape ("it leaves a
+// grandchild holding the pipe").
+
+/// How many in-flight async hooks the mirror can hold. Past this the hook still
+/// runs and is still drained normally; only the emergency sweep cannot reach
+/// it. Async hooks are rare and short-lived, so the table is small.
+pub const max_tracked_groups = 32;
+
+var tracked_groups: [max_tracked_groups]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0));
+
+fn trackGroup(pid: i32) void {
+    if (pid <= 0) return;
+    for (&tracked_groups) |*slot| {
+        if (slot.cmpxchgStrong(0, pid, .acq_rel, .acquire) == null) return;
+    }
+}
+
+fn untrackGroup(pid: i32) void {
+    if (pid <= 0) return;
+    for (&tracked_groups) |*slot| {
+        if (slot.load(.acquire) == pid) {
+            slot.store(0, .release);
+            return;
+        }
+    }
+}
+
+/// SIGTERM every in-flight async hook's process group, without waiting and
+/// without allocating. Safe from a signal handler, and what `main.zig` calls on
+/// SIGINT / SIGTERM / SIGHUP / SIGQUIT and from its `atexit` sweep.
+pub fn killTrackedGroups() void {
+    for (&tracked_groups) |*slot| {
+        const pid = slot.swap(0, .acq_rel);
+        if (pid <= 0) continue;
+        const pid_t: std.posix.pid_t = @intCast(pid);
+        // Group first; the bare pid only as a fallback for a child that is not
+        // a group leader after all.
+        std.posix.kill(-pid_t, std.posix.SIG.TERM) catch {
+            std.posix.kill(pid_t, std.posix.SIG.TERM) catch {};
+        };
+    }
+}
+
+/// How many async hooks the emergency sweep can currently reach. Observability
+/// for the tests; the registry's own `count` is the authority on what is
+/// pending.
+pub fn trackedGroupCount() usize {
+    var n: usize = 0;
+    for (&tracked_groups) |*slot| {
+        if (slot.load(.acquire) > 0) n += 1;
+    }
+    return n;
+}
+
+/// Test-only: empty the mirror. It is process-global, so an entry left behind
+/// would change what the next test measures.
+pub fn resetTrackedGroupsForTest() void {
+    for (&tracked_groups) |*slot| slot.store(0, .release);
+}
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
@@ -1032,4 +1148,151 @@ test "a drained background hook's stderr capture file is unlinked" {
         error.FileNotFound,
         std.Io.Dir.cwd().access(rt.io, probe, .{}),
     );
+}
+
+test "bench-r22: the emergency sweep ends an async hook and everything it forked" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    resetTrackedGroupsForTest();
+    defer resetTrackedGroupsForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(dir);
+
+    var reg: Registry = .{};
+    defer reg.clear(alloc);
+
+    // A hook that never exits and whose real work is a SEPARATE process: the
+    // outer `sh` backgrounds an inner `sh` and then `wait`s, so both are alive
+    // and both are in the group. The inner one is the whole point. Before this
+    // lane nothing in production ended either of them -- the agent loop drains
+    // only hooks that have FINISHED and `Registry.clear` is called from a
+    // single test -- so an async hook still in flight at session end outlived
+    // the session, and a fix that reaped just the `sh -c` wrapper would have
+    // left the inner process exactly as orphaned as before.
+    //
+    // The inner process records its own pid, because that is the pid the
+    // assertion needs. This cannot be asserted by process GROUP: the outer
+    // `sh` is this test's direct child and the sweep deliberately does not
+    // reap (it has to be safe from a signal handler), so it becomes a zombie
+    // -- and a zombie is still a member of its process group, which would make
+    // a `kill(-pgid, 0)` probe answer "alive" forever. The inner process is a
+    // GRANDchild, so when it dies init reaps it and the probe is honest.
+    const body = try std.fmt.allocPrint(
+        alloc,
+        "sh -c 'echo $$ > {s}/inner.pid; while :; do sleep 0.2; done' & wait",
+        .{dir},
+    );
+    defer alloc.free(body);
+
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", body },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        // `spawnAsyncCommand` spawns with this, so the test has to as well:
+        // the sweep aims at a process GROUP, and a child that merely inherited
+        // the test runner's group would make `kill(-pid)` either a no-op or an
+        // attack on the test runner.
+        .pgid = 0,
+    });
+    const outer: std.posix.pid_t = child.id.?;
+    errdefer std.posix.kill(-outer, std.posix.SIG.KILL) catch {};
+
+    _ = try reg.register(alloc, child, .post_tool_use, false, "watcher", 0, null, null);
+    child = undefined; // ownership moved into the registry
+
+    // The mirror the signal handler reads is populated by `register` itself,
+    // not by a separate call a future caller could forget.
+    try testing.expectEqual(@as(usize, 1), trackedGroupCount());
+
+    const inner = try awaitInnerPid(alloc, &tmp);
+    try testing.expect(inner > 0);
+    try testing.expect(pidStillAlive(inner));
+
+    // Exactly what `main.zig`'s signal handler and its `atexit` sweep call:
+    // atomic loads plus `kill`, no mutex, no allocation, no waiting.
+    killTrackedGroups();
+
+    var n: usize = 0;
+    while (n < 250 and pidStillAlive(inner)) : (n += 1) {
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    if (pidStillAlive(inner)) {
+        std.debug.print("async hook grandchild {d} survived the sweep (group {d})\n", .{ inner, outer });
+        return error.AsyncHookOrphaned;
+    }
+    // And the mirror is empty again, so a second sweep cannot aim at a pid the
+    // OS may have reused.
+    try testing.expectEqual(@as(usize, 0), trackedGroupCount());
+}
+
+/// Poll for the pid the hook's inner process wrote, so the assertion is about
+/// a process that demonstrably existed rather than one that may never have
+/// started.
+fn awaitInnerPid(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) !std.posix.pid_t {
+    var n: usize = 0;
+    while (n < 300) : (n += 1) {
+        if (tmp.dir.readFileAlloc(rt.io, "inner.pid", allocator, .limited(32))) |bytes| {
+            defer allocator.free(bytes);
+            const text = std.mem.trim(u8, bytes, " \t\r\n");
+            if (text.len > 0) {
+                if (std.fmt.parseInt(i32, text, 10)) |pid| return @intCast(pid) else |_| {}
+            }
+        } else |_| {}
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return error.InnerProcessNeverStarted;
+}
+
+/// `kill(pid, 0)`: does this process still exist? EPERM counts as alive.
+fn pidStillAlive(pid: std.posix.pid_t) bool {
+    if (pid <= 0) return false;
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+test "bench-r22: draining a finished async hook also clears the sweep mirror" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    resetTrackedGroupsForTest();
+    defer resetTrackedGroupsForTest();
+
+    var reg: Registry = .{};
+    defer reg.clear(alloc);
+
+    var child = try std.process.spawn(rt.io, .{
+        .argv = &.{ "sh", "-c", "echo '{\"hookSpecificOutput\":{\"additionalContext\":\"DONE\"}}'; exit 0" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    _ = try reg.register(alloc, child, .post_tool_use, false, "echo", 0, null, null);
+    child = undefined;
+    try testing.expectEqual(@as(usize, 1), trackedGroupCount());
+
+    // A hook that finishes normally leaves the mirror on the ordinary drain
+    // path, not only on the kill path. Otherwise the mirror fills up with dead
+    // pids over a long session and the sweep ends up signalling whatever the
+    // OS reused those numbers for.
+    var responses: []AsyncResponse = &.{};
+    var attempt: usize = 0;
+    while (attempt < 300) : (attempt += 1) {
+        clock.sleepNanos(10 * std.time.ns_per_ms);
+        responses = try reg.checkResponses(alloc);
+        if (responses.len > 0) break;
+        alloc.free(responses);
+        responses = &.{};
+    }
+    defer freeResponses(alloc, responses);
+    try testing.expectEqual(@as(usize, 1), responses.len);
+    try testing.expectEqual(@as(usize, 0), reg.count());
+    try testing.expectEqual(@as(usize, 0), trackedGroupCount());
 }

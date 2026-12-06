@@ -7,6 +7,7 @@ const backoff = @import("../core/backoff.zig");
 const task_list_id = @import("../core/task_list_id.zig");
 const hooks = @import("../core/hooks.zig");
 const mini_regex = @import("../core/mini_regex.zig");
+const detached_commands = @import("../core/detached_commands.zig");
 const helpers = @import("helpers.zig");
 
 const TASKS_SUBPATH = helpers.TASKS_SUBPATH;
@@ -729,6 +730,9 @@ pub fn taskStop(allocator: std.mem.Allocator, cwd: []const u8, id: []const u8) !
                 .{ formatted, survivor_pid, survivor_pid },
             );
         }
+        // The tree is down, so the sweep registry must stop aiming at this
+        // pid: it is a number now, and the kernel may hand it to anyone.
+        detached_commands.forget(survivor_pid);
         rec.run_pid = 0;
     }
     rec.finished_ts = clock.nowSeconds();
@@ -1820,6 +1824,15 @@ fn refreshTaskRuntimeState(allocator: std.mem.Allocator, cwd: []const u8, task_p
         return true;
     };
 
+    // The command is over, so release the sweep registry's slot NOW.
+    //
+    // `core/detached_commands` SIGTERMs (and then SIGKILLs) every pid still in
+    // that table on the way out of the process, by process group. A slot that
+    // outlives its command is a pid number the kernel is free to reissue, and
+    // `adopt` was the only writer: nothing in production ever called `forget`,
+    // so slots were released only as a side effect of somebody calling
+    // `pending()` -- which neither sweep does.
+    detached_commands.forget(rec.run_pid);
     rec.finished_ts = clock.nowSeconds();
     rec.updated_ts = rec.finished_ts;
     rec.run_pid = 0;
@@ -1873,7 +1886,7 @@ fn readExitCodeAt(allocator: std.mem.Allocator, exit_abs: []const u8) ?i32 {
 /// EPERM as alive, which a shelled-out `kill -0` reports as dead.
 fn taskPidAlive(pid: i64) bool {
     if (pid <= 0 or pid > std.math.maxInt(i32)) return false;
-    return @import("../core/detached_commands.zig").pidAlive(@intCast(pid));
+    return detached_commands.pidAlive(@intCast(pid));
 }
 
 /// Resolve a `running` record whose process is gone and that recorded no exit
@@ -1884,6 +1897,9 @@ fn markTaskVanished(
     task_path: []const u8,
     rec: *TaskRecord,
 ) !void {
+    // Same reason as the exit-code path in `refreshTaskRuntimeState`: the
+    // process is gone, so the sweep registry must stop aiming at its pid.
+    detached_commands.forget(rec.run_pid);
     rec.finished_ts = clock.nowSeconds();
     rec.updated_ts = rec.finished_ts;
     rec.run_pid = 0;
@@ -3384,6 +3400,89 @@ test "taskStop kills the whole process tree, not just the wrapper shell" {
         );
         return error.ProcessTreeSurvivedStop;
     }
+}
+
+test "bench-r22 fix-up: a finished background task releases its slot in the sweep registry" {
+    // `adopt` was the only production writer of that registry: `forget` was
+    // called from a single test helper and from nowhere else, so a slot was
+    // released only as a side effect of somebody calling `pending()` -- which
+    // neither the interactive session-end sweep nor the signal handler does.
+    //
+    // That was harmless while the pid was used for `kill(pid, 0)` liveness
+    // probes and nothing else. It stopped being harmless when the sweeps began
+    // SIGTERMing (and then SIGKILLing) every pid in the table BY PROCESS GROUP:
+    // a slot that outlives its command holds a number the kernel is free to
+    // hand to somebody else.
+    if (@import("builtin").os.tag == .windows) return;
+
+    const allocator = testing.allocator;
+    const test_helpers = @import("../core/test_helpers.zig");
+
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    var home_ov = try TaskHomeOverride.install(allocator, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(allocator, &tmp, "proj");
+    defer allocator.free(cwd);
+
+    const run_result = try taskRun(
+        allocator,
+        cwd,
+        null,
+        "short runner",
+        "echo done",
+        "",
+        "",
+        "normal",
+        "",
+    );
+    defer allocator.free(run_result);
+
+    const task_id = extractFieldValue(run_result, "id") orelse return error.MissingTaskId;
+    const id_owned = try allocator.dupe(u8, task_id);
+    defer allocator.free(id_owned);
+    const pid_text = extractFieldValue(run_result, "pid") orelse return error.MissingPid;
+    const pid = try std.fmt.parseInt(i64, pid_text, 10);
+
+    // Exactly what `tool_dispatch.renderManagedBackgroundShellStart` does with
+    // the pid this report carries. A command this short may already be gone,
+    // in which case `adopt` correctly refuses it and there is nothing to
+    // release -- so only the tracked case is asserted.
+    const was_adopted = detached_commands.adopt(pid);
+
+    // Let the command finish and the wrapper write its exit file.
+    var attempts: usize = 0;
+    while (attempts < 200 and taskPidAlive(pid)) : (attempts += 1) {
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    try testing.expect(!taskPidAlive(pid));
+
+    if (was_adopted) {
+        // Still occupied: nothing has run that would release it yet. This is
+        // the state every exit route used to sweep.
+        try testing.expectEqual(@as(usize, 1), detached_commands.trackedSlotCount());
+    }
+
+    // `taskGet` is the ordinary poll -- `refreshTaskRuntimeState` is what moves
+    // the record out of `running`, and that is the moment the command is over.
+    const got = try taskGet(allocator, cwd, id_owned);
+    defer allocator.free(got);
+    const status = extractFieldValue(got, "status") orelse return error.MissingStatus;
+    try testing.expect(std.mem.eql(u8, status, "done") or std.mem.eql(u8, status, "failed"));
+
+    // `trackedSlotCount` and not `pending()`: `pending()` prunes as it counts,
+    // so it would report zero either way and prove nothing about who released
+    // the slot.
+    try testing.expectEqual(@as(usize, 0), detached_commands.trackedSlotCount());
 }
 
 test "taskStop escalates to SIGKILL for a grandchild that ignores SIGTERM" {

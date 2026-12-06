@@ -26,6 +26,8 @@ const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
 const tool_search_policy = @import("../core/tool_search_policy.zig");
+const stdio_servers = @import("../core/stdio_servers.zig");
+const detached_commands = @import("../core/detached_commands.zig");
 
 // Connection / handshake budget. Reference: client.ts:456-458
 // getConnectionTimeoutMs = MCP_TIMEOUT || 30000.
@@ -695,6 +697,23 @@ const StdioSession = struct {
 };
 
 fn terminateChild(child: *std.process.Child) void {
+    // Drop the sweep registry's slot FIRST: once this returns the pid is a
+    // number the kernel may hand to anyone, and `stdio_servers` signals what
+    // is in that table by process group.
+    stdio_servers.forget(child.id);
+    // A stdio server spawned with `pgid = 0` leads a group of its own, so take
+    // the group and not only the direct child. That is the difference between
+    // stopping `npx @scope/server` and stopping the node process it started:
+    // `child.kill` reaps the wrapper and leaves the server. Refused for a pid
+    // that does not lead its own group (a test child, a pid already reaped),
+    // in which case `child.kill` below is the whole stop, as before.
+    if (child.id) |raw| {
+        if (std.math.cast(i32, raw)) |pid| {
+            if (detached_commands.mayBeSignalled(pid)) {
+                std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.TERM) catch {};
+            }
+        }
+    }
     // In 0.16, child.kill internally waits and reaps; calling wait() after
     // would assert child.id != null and panic.
     child.kill(rt.io);
@@ -774,8 +793,23 @@ fn spawnStdioSession(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, for the same reason an async hook gets one:
+        // the only handle a signal handler or an `atexit` sweep can have on
+        // this server is its pid, and a bare-pid send stops a wrapper
+        // (`npx`, `uvx`, `docker run`) while the server it started keeps
+        // running. One `kill(-pid)` reaches the whole thing.
+        //
+        // It also takes the server out of zcode's own group, so a Ctrl+C in
+        // the terminal no longer kills it out from under the session before
+        // zcode has decided what to do -- zcode's handler sweeps it instead.
+        .pgid = 0,
     });
     errdefer terminateChild(&child);
+    // Register it for the sweeps that have no other handle. A clean `deinit`
+    // is still the shutdown path -- it closes stdin, which is what a
+    // well-behaved stdio server exits on -- and this is the backstop for the
+    // ~150 `std.process.exit` call sites and every signal that skips it.
+    stdio_servers.track(child.id);
 
     return .{
         .child = child,
@@ -6586,6 +6620,72 @@ fn readStdioSessionToEnd(allocator: std.mem.Allocator, session: *StdioSession) !
         try out.appendSlice(buf[0..n]);
     }
     return out.toOwnedSlice();
+}
+
+test "bench-r22 fix-up: a stdio MCP server leads its own group and the exit sweeps can reach it" {
+    // The lane that closed the background-command orphan named MCP stdio
+    // servers in its audit scope and left them exactly as they were: spawned
+    // with no `pgid`, in no signal-safe registry, and touched by none of the
+    // new sweeps. `main.zig`'s own comment said so -- "the MCP/LSP registries
+    // are NOT reachable from here (draining them allocates), so long-lived
+    // stdio servers are still re-parented to init on a hard signal" -- while
+    // the commit subject claimed nothing zcode starts outlives the session.
+    //
+    // What they relied on is stdin EOF, and the server here is the shape that
+    // does not honour it: a wrapper that ignores stdin and a grandchild doing
+    // the real work, i.e. every `npx` / `uvx` / `docker run` MCP server.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    stdio_servers.resetForTest();
+    defer stdio_servers.resetForTest();
+
+    var session = try spawnStdioSession(
+        allocator,
+        "/bin/sh",
+        &[_][]const u8{
+            "-c",
+            "sh -c 'while :; do sleep 0.2; done' & while :; do sleep 0.2; done",
+        },
+        &[_]mcp_config.EnvEntry{},
+        null,
+    );
+    const pgid: i32 = @intCast(session.child.id.?);
+    errdefer std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), std.posix.SIG.KILL) catch {};
+
+    // Its own process group, which is what makes one send reach the
+    // grandchild rather than only the wrapper.
+    try testing.expect(detached_commands.leadsOwnGroup(pgid));
+    // And registered, so the signal handler and the `atexit` backstop have a
+    // handle on it at all.
+    try testing.expectEqual(@as(usize, 1), stdio_servers.trackedCount());
+
+    // All the SIGINT/SIGTERM/SIGHUP/SIGQUIT handler can afford.
+    stdio_servers.killTrackedGroups();
+
+    // Reap the wrapper before measuring the group: it is this process's child,
+    // so until it is waited for it is a zombie, and a zombie is still a member
+    // of its process group -- `kill(-pgid, 0)` would answer "alive" for a
+    // server that was entirely dead. With it reaped, the group id stays valid
+    // only while the grandchild does, which is the claim being made.
+    session.deinit();
+
+    var n: usize = 0;
+    var group_alive = true;
+    while (n < 200) : (n += 1) {
+        std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), @fromBackingInt(@intCast(0))) catch {
+            group_alive = false;
+            break;
+        };
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    if (group_alive) {
+        std.debug.print("stdio MCP server group {d} survived the signal-handler sweep\n", .{pgid});
+        std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), std.posix.SIG.KILL) catch {};
+        return error.StdioServerOrphaned;
+    }
+
+    try testing.expectEqual(@as(usize, 0), stdio_servers.trackedCount());
 }
 
 test "spawnStdioSession inherits parent env and merges per-server env" {

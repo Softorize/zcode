@@ -1161,6 +1161,154 @@ test "bench-r17: a real stall reports the reason, not the model's own prose" {
     // The guard still stops the turn well short of the 30-round default, so
     // the extra tolerance it now carries has not turned it into a no-op.
     try testing.expect(obj.get("num_turns").?.integer < 30);
+
+    // And the diagnosis is actionable rather than a verdict on the model: it
+    // says zcode already reported the repeat to the model and gave it another
+    // round, and it accounts for what the turn had applied before stopping.
+    // Without those two facts a caller cannot tell a premature cut-off from a
+    // real stall, or know whether anything is half-written.
+    try testing.expect(std.mem.indexOf(u8, answer, "given the model a further round") != null);
+    try testing.expect(std.mem.indexOf(u8, answer, "nothing is half-applied") != null);
+}
+
+test "bench-r22: a stall the model recovers from is not reported as a failure" {
+    // The `nested-claude-md-rules` fault from the round-21 live sweep: a run
+    // that took 21 turns ending in 13 consecutive Bash calls, was stopped by
+    // the no-progress guard, and exited 1 with `error_during_execution` and a
+    // message blaming the model -- on a task whose artifact was already
+    // complete on disk. The hidden check passed; the CLI reported a failure.
+    //
+    // The guard fired correctly: three identical rounds with identical
+    // results. What was wrong was that the only party able to end the stall
+    // was never told it was in one. The model's view is N byte-identical tool
+    // results and nothing else -- no statement that they are identical, none
+    // that the next will be too, and none that "the work is done, just say so"
+    // is an option. So the guard now NAMES the repeat in the tool results and
+    // spends one more round before giving up.
+    //
+    // Three identical rounds here, then a final answer. Under the old guard
+    // round three ended the turn with `error_during_execution` and exit 1;
+    // under this one round three carries the notice and the fourth response is
+    // accepted as the answer it is.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    // Byte-identical rounds whose result cannot change: `NO_PROGRESS_REPEAT_LIMIT`
+    // is 2, so the third one is the round the guard reaches its limit on.
+    const repeated_round = "{\"assistant\":\"Checking the rules once more.\"," ++
+        "\"tool_calls\":[{\"name\":\"Bash\",\"args\":{\"command\":\"echo unchanged\"}}]," ++
+        "\"control\":{\"continue\":true}}";
+    const responses = [_][]const u8{
+        repeated_round,
+        repeated_round,
+        repeated_round,
+        "{\"assistant\":\"The nested rules are already applied; nothing further to do.\"," ++
+            "\"tool_calls\":[],\"control\":{\"continue\":false}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider",      "mock",
+        "--model",         "mock-agent",
+        // Legacy auto-approve: see `mock_scripted_approval_mode_note`.
+        "--approval-mode", "tiered-auto",
+        "--sandbox",       "danger-full-access",
+        "--print",         "--output-format",
+        "json",            "apply the nested CLAUDE.md rules",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    try expectExitZero(result);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // A run the model finished is a success, and the answer is the model's.
+    try testing.expectEqualStrings("success", try objectString(obj, "subtype"));
+    try testing.expect(!obj.get("is_error").?.bool);
+    try testing.expect(std.mem.indexOf(u8, try objectString(obj, "result"), "already applied") != null);
+    try testing.expect(obj.get("error") == null);
+    try testing.expect(obj.get("errors") == null);
+    // The guard did not swallow a round: three tool rounds plus the answer.
+    try testing.expectEqual(@as(i64, 4), obj.get("num_turns").?.integer);
+}
+
+test "bench-r22: a stall that outlives the warning names the work already applied" {
+    // The other half: being told once is the recovery, not a reprieve. A model
+    // that keeps repeating after the notice still ends the turn as
+    // `error_during_execution` with a non-zero exit -- the turn produced no
+    // written answer, and the documented result subtypes have nothing else to
+    // say about that.
+    //
+    // What the message must add is the part a caller cannot get anywhere else:
+    // what the turn had already DONE. The repeated call here is a `Write`, so
+    // the stop lands on a turn that really did change the workspace, and the
+    // diagnosis has to account for it rather than read as "nothing happened".
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io(), "workspace");
+    const home_dir = try realPathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home_dir);
+    const workspace_dir = try realPathAlloc(testing.allocator, tmp.dir, "workspace");
+    defer testing.allocator.free(workspace_dir);
+
+    // One round, scripted forever. Re-writing the same bytes to the same path
+    // returns the same result every time, so the signature repeats -- and the
+    // file is genuinely on disk when the guard gives up.
+    const responses = [_][]const u8{
+        "{\"assistant\":\"Writing the summary.\"," ++
+            "\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"path\":\"summary.txt\",\"content\":\"done\\n\"}}]," ++
+            "\"control\":{\"continue\":true}}",
+    };
+    const scripted = try scriptResponsesJson(testing.allocator, responses[0..]);
+    defer testing.allocator.free(scripted);
+
+    const result = try runZcodeWithEnvAtPath(testing.allocator, &.{
+        "--provider",      "mock",
+        "--model",         "mock-agent",
+        "--approval-mode", "tiered-auto",
+        "--sandbox",       "danger-full-access",
+        "--print",         "--output-format",
+        "json",            "write the summary",
+    }, &.{
+        .{ .key = "HOME", .value = home_dir },
+        .{ .key = "ZCODE_MOCK_RESPONSES", .value = scripted },
+    }, workspace_dir);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+
+    var parsed = try parseJsonOutput(testing.allocator, result.stdout);
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    // Still a failure, and still typed as one: the turn ended with no answer.
+    try testing.expect(result.exit_code != 0);
+    try testing.expect(obj.get("is_error").?.bool);
+    try testing.expectEqualStrings("error_during_execution", try objectString(obj, "subtype"));
+
+    const answer = try objectString(obj, "result");
+    // The repeat was reported to the model first -- so this is a stall that
+    // survived the recovery attempt, not a guard that cut the turn short.
+    try testing.expect(std.mem.indexOf(u8, answer, "given the model a further round") != null);
+    // And the work the turn applied is accounted for, by tool name.
+    try testing.expect(std.mem.indexOf(u8, answer, "Work already applied") != null);
+    try testing.expect(std.mem.indexOf(u8, answer, "Write") != null);
+    // The file really is there, which is what makes the accounting true rather
+    // than boilerplate.
+    try tmp.dir.access(rt.io(), "workspace/summary.txt", .{});
 }
 
 test "prompt inspect summary reports skipped preprocessor and omits packets" {

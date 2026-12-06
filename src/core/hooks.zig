@@ -3548,6 +3548,17 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         // The shell's own `2>` above redirects the hook; this covers `sh`
         // itself (e.g. a syntax error in the command string).
         .stderr = .ignore,
+        // Its own process group, the same reason `core/streaming_child.zig`
+        // gives its children one: one `kill(-pgid)` then reaches the hook AND
+        // whatever its body forked. An async hook is the one hook kind that
+        // can still be running when the session ends, and signalling only
+        // `sh -c '<body>'` left the body's own children behind -- the
+        // grandchild `async_hook_registry.collect` already names as the shape
+        // that holds a pipe open forever. The trade is that a Ctrl+C at the
+        // tty no longer reaches the hook directly, which is why
+        // `async_hook_registry.killTrackedGroups` is wired into `main.zig`'s
+        // signal handler and its `atexit` sweep.
+        .pgid = 0,
     });
 
     const timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);

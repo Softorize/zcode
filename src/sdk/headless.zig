@@ -1511,6 +1511,28 @@ fn buildRuntime(rc: RunContext) !AgentRuntime {
     // `StreamSession.ensureRuntime`) build exactly one runtime per session, so
     // this fires once per session on every live transport.
     try firePluginSessionStart(rc);
+    var runtime = try initRuntimeFor(rc);
+    errdefer runtime.deinit();
+    // bench-r22: the per-run COST ceiling, applied at the one seam both live
+    // transports build their runtime through, rather than at each of them.
+    //
+    // It belongs on the runtime because the TURN LOOP is the only place that
+    // can act on it: the result builders further down read the same cap, but
+    // all they can do is relabel the subtype of a run that already finished
+    // with `success`. While that was the only reader, `--max-budget-usd` did
+    // not do the one thing it is documented to do -- "Stop the run once
+    // estimated spend on API calls reaches this amount" -- and a
+    // `--max-budget-usd 0.01` run against a looping model was seen billing an
+    // estimated $10.50 over eight requests, ended by the no-progress guard,
+    // with no mention of the budget anywhere in its result (the relabel could
+    // not fire either, because the subtype was already an error).
+    if (rc.caps.max_budget_usd) |b| runtime.max_budget_usd_override = b;
+    return runtime;
+}
+
+/// `buildRuntime`'s two constructors, split out so the caps above are applied
+/// on one path instead of once per `return`.
+fn initRuntimeFor(rc: RunContext) !AgentRuntime {
     if (rc.resume_session_id) |sid| {
         var loaded = try rc.store.load(sid);
         defer loaded.deinit(rc.allocator);
@@ -6708,4 +6730,53 @@ test "LIVE headless-sdk-11: rewind_files with no checkpoint falls back to a real
         try testing.expect(std.mem.indexOf(u8, resp.get("response").?.object.get("message").?.string, "no checkpoint found") != null);
     }
     try testing.expect(found);
+}
+
+test "bench-r22: a --max-budget-usd cap reaches the agent loop, not only the result builder" {
+    const alloc = testing.allocator;
+    const env = @import("../core/env.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    defer env.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    // The defect, stated as plumbing: `--max-budget-usd` was parsed into the
+    // run's caps and read by the result builders ONLY, where it relabels the
+    // subtype of a run that already finished with `success`. Nothing handed it
+    // to the turn loop, which is the one place that can stop a run mid-flight
+    // -- so the flag did not do the thing it is documented to do, "Stop the
+    // run once estimated spend on API calls reaches this amount". Observed as
+    // a `--max-budget-usd 0.01` run that billed an estimated $10.50 over
+    // eight requests against a looping model and never mentioned the budget
+    // in its result, because the no-progress guard ended the turn first and
+    // the relabel only fires on a success.
+    //
+    // A plumbing assertion rather than a full run, because a full run cannot
+    // state it on this harness: the mock provider's model has no entry in the
+    // price table, so every estimate is $0 and no cap can ever trip. The
+    // end-to-end arm is the `max-budget-usd-stops-the-run` bench scenario,
+    // which drives a priced model through the scripted mock API.
+    {
+        var rc = h.runContext();
+        rc.caps.max_budget_usd = 0.25;
+        var runtime = try buildRuntime(rc);
+        defer runtime.deinit();
+        try testing.expect(runtime.max_budget_usd_override != null);
+        try testing.expectApproxEqAbs(@as(f64, 0.25), runtime.max_budget_usd_override.?, 1e-9);
+    }
+
+    // And no cap means no override, so a run without the flag keeps whatever
+    // the settings file says instead of inheriting a zero that would read as
+    // "capped at nothing".
+    {
+        const rc = h.runContext();
+        try testing.expect(rc.caps.max_budget_usd == null);
+        var runtime = try buildRuntime(rc);
+        defer runtime.deinit();
+        try testing.expect(runtime.max_budget_usd_override == null);
+    }
 }

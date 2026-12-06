@@ -241,3 +241,174 @@ test "the end-of-run wait covers both ways a command gets backgrounded" {
     try testing.expect(fileExists(&tmp, "late.txt"));
     try testing.expect(fileExists(&moved_tmp, "late.txt"));
 }
+
+// --- bench-r22: nothing zcode starts may outlive the session --------------
+//
+// The two tests above prove a background command is still ALIVE when the call
+// that started it returns, which is the documented behaviour. These two prove
+// the other half of the contract, which had no test at all: when the session
+// ends, the command and everything it forked are GONE.
+//
+// What was observed on macOS before the fix: an orphaned
+// `/bin/sh <workspace>/.zcode/state/task-runs/2.sh` and its
+// `until [ -f build.out ]; do sleep 2; done` child, reparented to pid 1, still
+// spinning 18h40m after their zcode had exited -- in a sandbox directory that
+// no longer existed. Reproduced on this branch three ways before the fix: a
+// `--print` run whose exit wait ran out, a SIGTERM to zcode, and a SIGHUP.
+//
+// These go through the real `Bash(run_in_background: true)` path -- the real
+// sandbox argv, the real `set -m; nohup` launcher, the real registry -- and
+// assert by PROCESS GROUP. That is deliberate: `spawnDetachedScript` makes the
+// launched job its own group leader so the reported pid is also the pgid, and
+// the orphan was the GRANDCHILD. A test that only checked the wrapper's pid
+// would have passed throughout.
+
+/// `kill(-pgid, 0)`: is anything at all left in this process group?
+fn taskGroupAlive(pid: i64) bool {
+    if (pid <= 0) return false;
+    const pgid: std.posix.pid_t = @intCast(pid);
+    std.posix.kill(-pgid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+fn awaitTaskGroupGone(pid: i64, tries: usize) bool {
+    var n: usize = 0;
+    while (n < tries) : (n += 1) {
+        if (!taskGroupAlive(pid)) return true;
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    return !taskGroupAlive(pid);
+}
+
+/// A command with a grandchild that never exits on its own: the wrapper shell
+/// runs an inner `sh` that spins. Stopping only the wrapper leaves the spinner,
+/// which is exactly the orphan's shape.
+fn neverEndingCommand(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "sh -c 'echo started > {s}/started.txt; sh -c \"while :; do sleep 0.2; done\"'",
+        .{dir},
+    );
+}
+
+/// Start a real `run_in_background` command the way `tool_dispatch.handleShell`
+/// does, and register it the way `renderManagedBackgroundShellStart` does.
+/// Returns the pid, which is also its process-group id.
+fn startNeverEndingBackgroundTask(tmp: *std.testing.TmpDir, dir: []const u8) !i64 {
+    const command = try neverEndingCommand(testing.allocator, dir);
+    defer testing.allocator.free(command);
+
+    const sandboxed = try shell.buildBackgroundCommandString(testing.allocator, dir, command, profile);
+    defer testing.allocator.free(sandboxed);
+    const report = try task.taskRun(
+        testing.allocator,
+        dir,
+        null,
+        "orphan probe",
+        sandboxed,
+        "background shell command",
+        "shell",
+        "normal",
+        "",
+    );
+    defer testing.allocator.free(report);
+
+    const pid = try reportedPid(report);
+    if (!detached_commands.adopt(pid)) return error.BackgroundCommandDiedImmediately;
+
+    // Wait until the command has really started, so "gone afterwards" is a
+    // statement about a process that existed rather than one that never did.
+    var n: usize = 0;
+    while (n < 300 and !fileExists(tmp, "started.txt")) : (n += 1) {
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    if (!fileExists(tmp, "started.txt")) return error.BackgroundCommandNeverStarted;
+    return pid;
+}
+
+test "bench-r22: the end-of-run exit path leaves no background command behind" {
+    if (!sandbox_mod.hasShellSandboxBackend(profile)) return error.SkipZigTest;
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const pid = try startNeverEndingBackgroundTask(&tmp, dir);
+    errdefer std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.KILL) catch {};
+    try testing.expect(taskGroupAlive(pid));
+    try testing.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+
+    // The documented background time limit, compressed so the test can spend
+    // it. The command cannot finish, so the bound is certain to run out --
+    // which is the case that used to leave the whole group running forever.
+    detached_commands.awaitBeforeExitWithBounds(.{
+        .moved_ns = 50 * std.time.ns_per_ms,
+        .adopted_ns = 200 * std.time.ns_per_ms,
+    });
+
+    if (!awaitTaskGroupGone(pid, 200)) {
+        std.debug.print("pid/pgid {d} survived the end-of-run exit path\n", .{pid});
+        return error.BackgroundCommandOrphaned;
+    }
+    try testing.expectEqual(@as(u32, 0), detached_commands.pending().adopted);
+}
+
+test "bench-r22: the session-end sweep leaves no background command behind" {
+    if (!sandbox_mod.hasShellSandboxBackend(profile)) return error.SkipZigTest;
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const pid = try startNeverEndingBackgroundTask(&tmp, dir);
+    errdefer std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.KILL) catch {};
+    try testing.expect(taskGroupAlive(pid));
+
+    // `stopAllBackgroundWork` is what an interactive session's `defer` runs and
+    // what the `atexit` sweep in `main.zig` runs -- i.e. every exit route that
+    // is not a signal. One call has to cover both kinds of backgrounded
+    // command, because a caller that had to remember two is how one of them
+    // came to be forgotten.
+    try testing.expectEqual(@as(u32, 1), detached_commands.stopAllBackgroundWork());
+
+    if (!awaitTaskGroupGone(pid, 200)) {
+        std.debug.print("pid/pgid {d} survived the session-end sweep\n", .{pid});
+        return error.BackgroundCommandOrphaned;
+    }
+}
+
+test "bench-r22: the signal-handler sweep leaves no background command behind" {
+    if (!sandbox_mod.hasShellSandboxBackend(profile)) return error.SkipZigTest;
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const pid = try startNeverEndingBackgroundTask(&tmp, dir);
+    errdefer std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.KILL) catch {};
+    try testing.expect(taskGroupAlive(pid));
+
+    // Exactly what `main.zig`'s SIGINT / SIGTERM / SIGHUP / SIGQUIT handler
+    // calls, and all it can call: atomic loads plus `kill`, no allocation and
+    // no waiting. A `run_in_background` command is not our child and not in our
+    // process group, so this registry is the only handle the handler has -- and
+    // without it a SIGTERM to zcode left the whole group running.
+    detached_commands.killAdoptedGroups();
+
+    if (!awaitTaskGroupGone(pid, 200)) {
+        std.debug.print("pid/pgid {d} survived the signal-handler sweep\n", .{pid});
+        return error.BackgroundCommandOrphaned;
+    }
+}
