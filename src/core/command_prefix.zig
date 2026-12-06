@@ -57,13 +57,26 @@ const DANGEROUS_SHELL_PREFIXES = [_][]const u8{
 /// env-assignments) before resolving the real command word. Mirrors the
 /// reference's WRAPPER_COMMANDS / commandWordAfterWrappers concept; kept
 /// local so this module stays pure (no import of bash_security).
-const WRAPPER_COMMANDS = [_][]const u8{
-    "sudo",
-    "time",
-    "nice",
-    "env",
-    "nohup",
-    "stdbuf",
+const DenyWrapper = struct {
+    word: []const u8,
+    /// Stripped only when the very next word is already the wrapped command.
+    /// Documented for `xargs` (permissions, "Wrappers"): "Stripping applies
+    /// only when `xargs` has no flags: an invocation like
+    /// `xargs -n1 grep pattern` is matched as an `xargs` command, so rules
+    /// written for the inner command do not cover it." A flagged invocation
+    /// therefore keeps the wrapper word AS the command word -- which is what
+    /// "matched as an `xargs` command" means, and which leaves a deny rule
+    /// written for `xargs` itself still matching.
+    bare_only: bool = false,
+};
+const WRAPPER_COMMANDS = [_]DenyWrapper{
+    .{ .word = "sudo" },
+    .{ .word = "time" },
+    .{ .word = "nice" },
+    .{ .word = "env" },
+    .{ .word = "nohup" },
+    .{ .word = "stdbuf" },
+    .{ .word = "xargs", .bare_only = true },
 };
 
 /// How much of a wrapper's own argument list may be stepped over before the
@@ -82,6 +95,15 @@ const AllowWrapperArgs = enum {
     /// `stdbuf -oL COMMAND [ARG]...`: the `-i`/`-o`/`-e` buffering flags and
     /// their values, attached or separate.
     stdbuf_buffering,
+    /// `xargs COMMAND [ARG]...` and nothing else. Documented (permissions,
+    /// "Wrappers"): "Bare `xargs` is also stripped, so `Bash(grep *)` matches
+    /// `xargs grep pattern`. Stripping applies only when `xargs` has no
+    /// flags: an invocation like `xargs -n1 grep pattern` is matched as an
+    /// `xargs` command, so rules written for the inner command do not cover
+    /// it." So the flagged form is not stripped at all: the wrapper word
+    /// stays the command word, which is the narrowest reading and the one
+    /// that keeps `xargs -I{} sh -c ...` out of an inner command's rule.
+    bare,
 };
 
 const AllowWrapper = struct { word: []const u8, args: AllowWrapperArgs };
@@ -101,6 +123,13 @@ const AllowWrapper = struct { word: []const u8, args: AllowWrapperArgs };
 /// decides which program the allow-listed word even resolves to), neither of
 /// which an allow rule may be matched past. `nocorrect` is likewise absent:
 /// the docs name it as a form that is NOT stripped.
+///
+/// `xargs` is on BOTH lists, and on both with the same `bare` semantics,
+/// because the documented sentence that puts it there is itself about both
+/// directions: "Bare `xargs` is also stripped, so `Bash(grep *)` matches
+/// `xargs grep pattern`" is an allow-side example, and stripping happens
+/// "before matching Bash rules", so a deny written for the inner command
+/// reaches past the wrapper too.
 const ALLOW_WRAPPER_COMMANDS = [_]AllowWrapper{
     .{ .word = "timeout", .args = .timeout_duration },
     .{ .word = "time", .args = .none },
@@ -110,6 +139,7 @@ const ALLOW_WRAPPER_COMMANDS = [_]AllowWrapper{
     .{ .word = "command", .args = .none },
     .{ .word = "builtin", .args = .none },
     .{ .word = "noglob", .args = .none },
+    .{ .word = "xargs", .args = .bare },
 };
 
 /// Environment variables whose leading assignment an **allow** rule may be
@@ -233,11 +263,24 @@ fn isDangerousShellPrefix(word: []const u8) bool {
     return false;
 }
 
-fn isWrapper(word: []const u8) bool {
+fn wrapperNamed(word: []const u8) ?DenyWrapper {
     for (WRAPPER_COMMANDS) |w| {
-        if (std.mem.eql(u8, word, w)) return true;
+        if (std.mem.eql(u8, word, w.word)) return w;
     }
-    return false;
+    return null;
+}
+
+/// Is the word at `from` the command a `bare`-semantics wrapper wraps, rather
+/// than one of the wrapper's own options?
+///
+/// A leading `-` is the whole test, and deliberately so: the token after an
+/// option may be the option's VALUE (`xargs -I {} touch f`) rather than the
+/// command, and a stripper that cannot tell the two apart must not step over
+/// either. No next word at all is not a wrapped command either.
+fn wrapsABareCommand(command: []const u8, from: usize) bool {
+    const tok = nextWord(command, from) orelse return false;
+    const word = normalize(tok.raw);
+    return word.len != 0 and word[0] != '-';
 }
 
 fn isEnvAssignment(word: []const u8) bool {
@@ -364,7 +407,13 @@ fn resolveCommand(command: []const u8) ?Resolved {
         const word = normalize(tok.raw);
         if (word.len == 0) continue;
         if (isEnvAssignment(word)) continue;
-        if (!isWrapper(word)) {
+        const wrapper = wrapperNamed(word) orelse
+            return .{ .command = word, .rest_index = cursor };
+        // A `bare_only` wrapper carrying its own options is NOT stripped: the
+        // wrapper word stays the command word, so `deny: ["Bash(xargs:*)"]`
+        // still matches `xargs -n1 grep p` while `deny: ["Bash(grep:*)"]`
+        // does not, exactly as the docs describe.
+        if (wrapper.bare_only and !wrapsABareCommand(command, cursor)) {
             return .{ .command = word, .rest_index = cursor };
         }
         // `env` may be followed by more env-assignments before the real
@@ -462,6 +511,14 @@ pub fn stripAllowWrappers(command: []const u8) ?StrippedCommand {
             continue;
         }
         if (allowWrapper(word)) |wrapper| {
+            // A `bare` wrapper carrying its own options is "matched as an
+            // `xargs` command": the wrapper word itself is the command word,
+            // so an allow rule written for the inner program does not reach
+            // it. Returning here rather than failing closed is not a
+            // widening -- it is the same view the raw command already gives.
+            if (wrapper.args == .bare and !wrapsABareCommand(trimmed, tok.next)) {
+                return .{ .command = word, .rest = trimmed[tok.next..] };
+            }
             cursor = skipAllowWrapperArgs(trimmed, tok.next, wrapper.args) orelse return null;
             continue;
         }
@@ -477,7 +534,9 @@ pub fn stripAllowWrappers(command: []const u8) ?StrippedCommand {
 /// stripper understands.
 fn skipAllowWrapperArgs(command: []const u8, from: usize, args: AllowWrapperArgs) ?usize {
     switch (args) {
-        .none => return from,
+        // `.bare` never reaches here with an option word in front of the
+        // command: `stripAllowWrappers` has already returned for that case.
+        .none, .bare => return from,
         .timeout_duration => {
             var at = from;
             while (nextWord(command, at)) |tok| {
@@ -1032,6 +1091,56 @@ test "isNormalizedCdCommand: bare cd and wrapped cd" {
     try testing.expect(!isNormalizedCdCommand("cdh foo"));
     try testing.expect(!isNormalizedCdCommand("git status"));
     try testing.expect(!isNormalizedCdCommand(""));
+}
+
+test "bench-r24: a bare xargs is stripped, a flagged one is an xargs command" {
+    // Documented (permissions, "Wrappers"): "Bare `xargs` is also stripped,
+    // so `Bash(grep *)` matches `xargs grep pattern`. Stripping applies only
+    // when `xargs` has no flags: an invocation like `xargs -n1 grep pattern`
+    // is matched as an `xargs` command, so rules written for the inner
+    // command do not cover it."
+    //
+    // Both strippers, because stripping happens "before matching Bash rules"
+    // and so governs the deny direction as much as the allow one -- and the
+    // deny direction is the one with a consequence: without it,
+    // `allow: ["Bash(xargs:*)"]` plus `deny: ["Bash(touch:*)"]` ran
+    // `xargs touch created.txt`, because the command word stayed `xargs` and
+    // the deny was never consulted.
+    const bare_deny = stripLeadingWrappers("xargs touch created.txt").?;
+    try testing.expectEqualStrings("touch", bare_deny.command);
+    try testing.expectEqualStrings("created.txt", std.mem.trim(u8, bare_deny.rest, " "));
+
+    const bare_allow = stripAllowWrappers("xargs grep pattern").?;
+    try testing.expectEqualStrings("grep", bare_allow.command);
+    try testing.expectEqualStrings("pattern", std.mem.trim(u8, bare_allow.rest, " "));
+
+    // An option word in front of the wrapped command: the wrapper word stays
+    // the command word in BOTH views, which is what "matched as an `xargs`
+    // command" means. The token after an option may be the option's value
+    // (`xargs -I {} touch f`), so stepping over it would name the wrong
+    // program.
+    for ([_][]const u8{
+        "xargs -n1 grep pattern",
+        "xargs -I{} sh -c 'rm -rf /'",
+        "xargs -I {} touch {}",
+        "xargs --max-args=1 touch f",
+        "xargs -0 touch f",
+    }) |command| {
+        const deny = stripLeadingWrappers(command).?;
+        testing.expectEqualStrings("xargs", deny.command) catch |err| {
+            std.debug.print("deny view of: {s}\n", .{command});
+            return err;
+        };
+        const allow = stripAllowWrappers(command).?;
+        testing.expectEqualStrings("xargs", allow.command) catch |err| {
+            std.debug.print("allow view of: {s}\n", .{command});
+            return err;
+        };
+    }
+
+    // A bare `xargs` with nothing after it wraps nothing.
+    try testing.expectEqualStrings("xargs", stripLeadingWrappers("xargs").?.command);
+    try testing.expectEqualStrings("xargs", stripAllowWrappers("xargs").?.command);
 }
 
 test "isNormalizedGitCommand: bare git and wrapped git" {

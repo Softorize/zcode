@@ -162,18 +162,96 @@ fn isExplorationShellCommand(command: []const u8) bool {
 fn namesAnExistingPath(req: ToolExecutionRequest) bool {
     const raw = arg_parse.primaryPathArg(req.args) orelse return false;
     const path = std.mem.trim(u8, raw, " \t\"'");
+    return pathExistsIn(req.cwd, path);
+}
+
+/// Does `path` -- absolute, or relative to `cwd` -- exist?
+fn pathExistsIn(cwd: []const u8, path: []const u8) bool {
     if (path.len == 0) return false;
     if (std.fs.path.isAbsolute(path)) {
         std.Io.Dir.accessAbsolute(rt.io, path, .{}) catch return false;
         return true;
     }
-    var dir = (if (std.fs.path.isAbsolute(req.cwd))
-        std.Io.Dir.openDirAbsolute(rt.io, req.cwd, .{})
+    var dir = (if (std.fs.path.isAbsolute(cwd))
+        std.Io.Dir.openDirAbsolute(rt.io, cwd, .{})
     else
-        std.Io.Dir.cwd().openDir(rt.io, req.cwd, .{})) catch return false;
+        std.Io.Dir.cwd().openDir(rt.io, cwd, .{})) catch return false;
     defer dir.close(rt.io);
     dir.access(rt.io, path, .{}) catch return false;
     return true;
+}
+
+/// Does this exploration SHELL command name a path that exists?
+///
+/// The shell half of `namesAnExistingPath`, drawing the same line on the same
+/// grounds. `workspaceIsEffectivelyEmpty` counts a `notes/` tree as scratch,
+/// so a workspace whose only content is the directory the model was asked to
+/// list reads as empty -- and `ls notes/*.md`, which the permission docs name
+/// as a command that runs without a prompt ("Commands such as `ls *.ts` and
+/// `head src/*.py` run without a prompt despite the unquoted glob"), came back
+/// as steering text telling the model to write a source file instead. A
+/// zcode-only round-saving heuristic must not stand in front of documented
+/// behaviour, and the commonest command a model writes is the worst possible
+/// place for it to be wrong.
+///
+/// Naming the workspace ROOT (`.`, `..`, `/`) or no path at all is still
+/// whole-workspace discovery, which is exactly what the guard is for, so those
+/// keep the block. An operand carrying a glob is resolved down to its longest
+/// glob-free leading directory (`notes/*.md` -> `notes`): the shell expands
+/// the glob inside a directory that is either there or not, and that is the
+/// question being asked.
+fn shellCommandNamesExistingPath(cwd: []const u8, command: []const u8) bool {
+    const operand = pathOperand(command) orelse return false;
+    if (namesTheWorkspaceRoot(operand)) return false;
+    const probe = globFreeLeadingPath(operand) orelse return false;
+    if (namesTheWorkspaceRoot(probe)) return false;
+    return pathExistsIn(cwd, probe);
+}
+
+/// The word of `command` that holds its first path operand, or null when the
+/// command names no path this scan is sure about.
+///
+/// Quote-naive by design: a surrounding quote pair is trimmed, and anything
+/// stranger resolves to a path that is not there, which keeps the block.
+/// A shell operator or an expansion ends the scan rather than being read as a
+/// path, because what follows one is not this command's operand.
+fn pathOperand(command: []const u8) ?[]const u8 {
+    var it = std.mem.tokenizeAny(u8, command, " \t\r\n");
+    const command_word = it.next() orelse return null;
+    // `grep`/`rg` take the PATTERN first and the paths after it; the other
+    // commands in the exploration set take the path first.
+    var skip: usize = if (std.mem.eql(u8, command_word, "grep") or
+        std.mem.eql(u8, command_word, "rg")) 1 else 0;
+    while (it.next()) |word| {
+        if (word.len == 0) continue;
+        if (word[0] == '-') continue;
+        if (std.mem.indexOfAny(u8, word, "|&;<>$`()") != null) return null;
+        const trimmed = std.mem.trim(u8, word, "\"'");
+        if (trimmed.len == 0) continue;
+        if (skip > 0) {
+            skip -= 1;
+            continue;
+        }
+        return trimmed;
+    }
+    return null;
+}
+
+/// Is `path` a spelling of the workspace root (or of everything above it)?
+fn namesTheWorkspaceRoot(path: []const u8) bool {
+    const names = [_][]const u8{ ".", "./", "..", "../", "/" };
+    for (names) |n| if (std.mem.eql(u8, path, n)) return true;
+    return false;
+}
+
+/// `notes/*.md` -> `notes`, `notes/one.md` -> `notes/one.md`, `*.md` -> null,
+/// `~/x` -> null: the longest leading path with no glob or expansion
+/// metacharacter in it, or null when there is none to resolve against.
+fn globFreeLeadingPath(operand: []const u8) ?[]const u8 {
+    const meta = std.mem.indexOfAny(u8, operand, "*?[]{}~") orelse return operand;
+    const slash = std.mem.lastIndexOfScalar(u8, operand[0..meta], '/') orelse return null;
+    if (slash == 0) return null;
+    return operand[0..slash];
 }
 
 fn shouldBlockOnEmptyWorkspace(req: ToolExecutionRequest) bool {
@@ -182,7 +260,8 @@ fn shouldBlockOnEmptyWorkspace(req: ToolExecutionRequest) bool {
     if (isExplorationToolName(req.name)) return !namesAnExistingPath(req);
     if (isShellToolName(req.name)) {
         const command = arg_parse.getArg(req.args, "command") orelse req.args;
-        return isExplorationShellCommand(command);
+        if (!isExplorationShellCommand(command)) return false;
+        return !shellCommandNamesExistingPath(req.cwd, command);
     }
     return false;
 }
@@ -309,6 +388,76 @@ test "bench-r20: an exploration call that names an existing path is not blocked"
         .args = "",
         .cwd = cwd,
     }));
+}
+
+test "bench-r24: a shell command that names an existing path is not blocked" {
+    // `ls notes/*.md` is a command the permission docs name as running
+    // WITHOUT a prompt ("Commands such as `ls *.ts` and `head src/*.py` run
+    // without a prompt despite the unquoted glob") -- and it came back as
+    // zcode's own empty-workspace steering text, because
+    // `workspaceIsEffectivelyEmpty` counts a `notes/` tree as scratch and the
+    // shell branch of the guard had no carve-out for a command that names a
+    // real path. The tool-name branch has had one since bench-r20; this is
+    // the same line, drawn on the shell side.
+    const test_helpers = @import("../core/test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "notes");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes/one.md", .data = "ONE\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes/two.md", .data = "TWO\n" });
+
+    const prompt_helpers = @import("../core/prompt_helpers.zig");
+    try testing.expect(prompt_helpers.workspaceIsEffectivelyEmpty(cwd));
+
+    // Named, and there: the listing runs.
+    for ([_][]const u8{
+        "command=ls notes/*.md",
+        "command=ls notes",
+        "command=ls -la notes/one.md",
+        "command=find notes -name '*.md'",
+        "command=du -sh notes",
+        "command=grep -r ONE notes",
+        "command=tree notes",
+    }) |args| {
+        testing.expect(!shouldBlockOnEmptyWorkspace(.{
+            .name = "Bash",
+            .args = args,
+            .cwd = cwd,
+        })) catch |err| {
+            std.debug.print("expected NOT blocked: {s}\n", .{args});
+            return err;
+        };
+    }
+
+    // Whole-workspace discovery, or a path that is not there: the guard still
+    // holds. Naming the root is the shape it exists for.
+    for ([_][]const u8{
+        "command=ls",
+        "command=ls -la",
+        "command=ls .",
+        "command=ls ./",
+        "command=find . -name '*.zig'",
+        "command=tree",
+        "command=ls src",
+        "command=ls src/*.zig",
+        "command=ls *.md",
+        "command=grep -r ONE .",
+        "command=grep -r ONE",
+        "command=ls ~/notes",
+        "command=ls $DIR",
+    }) |args| {
+        testing.expect(shouldBlockOnEmptyWorkspace(.{
+            .name = "Bash",
+            .args = args,
+            .cwd = cwd,
+        })) catch |err| {
+            std.debug.print("expected blocked: {s}\n", .{args});
+            return err;
+        };
+    }
 }
 
 test "renderEmptyWorkspaceBlock surfaces the tool name and three next steps" {

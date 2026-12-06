@@ -7312,6 +7312,54 @@ test "bench-r11: the deny-side strip keeps its wider list" {
     }
 }
 
+test "bench-r24: a deny rule reaches past a bare xargs; a flagged one it does not" {
+    // Documented (permissions, "Wrappers"): "Bare `xargs` is also stripped,
+    // so `Bash(grep *)` matches `xargs grep pattern`. Stripping applies only
+    // when `xargs` has no flags: an invocation like `xargs -n1 grep pattern`
+    // is matched as an `xargs` command, so rules written for the inner
+    // command do not cover it."
+    //
+    // The deny direction is the one with a consequence: `allow:
+    // ["Bash(xargs:*)"]` makes the call reachable at all, so the only thing
+    // that can refuse it is a deny reaching past the wrapper. Without the
+    // strip, `xargs touch created.txt` matched the allow rule written for
+    // `xargs` and ran whatever the wrapper launched.
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.allow, .global, "Bash(xargs:*)", "settings.json", "user");
+    try store.addSettingsFileRuleString(.deny, .global, "Bash(touch:*)", "settings.json", "project");
+
+    try testing.expectEqual(
+        Action.deny,
+        store.decideRawCommand("/repo", "Bash", "xargs touch created.txt").?.action,
+    );
+    // The flagged form is "matched as an `xargs` command": the deny written
+    // for the inner program does not cover it, and the allow for `xargs`
+    // itself still does.
+    try testing.expectEqual(
+        Action.allow,
+        store.decideRawCommand("/repo", "Bash", "xargs -n1 touch created.txt").?.action,
+    );
+}
+
+test "bench-r24: an allow rule for the inner command matches past a bare xargs" {
+    // The documented example is itself an allow-side glob: "`Bash(grep *)`
+    // matches `xargs grep pattern`".
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addSettingsFileRuleString(.allow, .global, "Bash(grep *)", "settings.json", "user");
+
+    try testing.expectEqual(
+        Action.allow,
+        store.decide("/repo", "Bash", "command=xargs grep pattern").?.action,
+    );
+    // "rules written for the inner command do not cover it": the flagged form
+    // gets no allow from a `grep` rule, so it falls through to the ordinary
+    // approval path rather than being pre-approved.
+    try testing.expect(store.decide("/repo", "Bash", "command=xargs -n1 grep pattern") == null);
+    try testing.expect(store.decide("/repo", "Bash", "command=xargs -I{} grep pattern") == null);
+}
+
 test "bench-r13: --disallowedTools is the one route for an MCP parameter rule" {
     // Documented (permissions, "Tool-specific permission rules"): "To match a
     // parameter on an MCP tool, pass a deny rule with `--disallowedTools`.
