@@ -130,6 +130,19 @@ pub fn cmdSessionList(allocator: std.mem.Allocator, store: *session_store.Store,
     }
 }
 
+/// Does `session_id` resolve to a transcript that is actually on disk?
+///
+/// `store.sessionPath` answers "where this session's transcript is, or would
+/// be", so a non-existent result means the store has nothing under that id --
+/// either it was never written, or (sessions-storage-04) the id is not unique
+/// outside the current project and the cross-project scan refused to pick a
+/// copy. Both are "there is nothing here to resume".
+fn storedTranscriptExists(allocator: std.mem.Allocator, store: *session_store.Store, session_id: []const u8) bool {
+    const path = store.sessionPath(session_id) catch return false;
+    defer allocator.free(path);
+    return if (std.Io.Dir.cwd().access(rt.io, path, .{})) |_| true else |_| false;
+}
+
 /// Resolve `arg` (an exact session id, a `.jsonl` transcript path, or a fuzzy
 /// id/label term) against `store` -- same-project by default, every project's
 /// bucket under `all_projects` -- exactly the way `cmdSessionResume` always
@@ -148,11 +161,7 @@ pub fn resolveResumeSubject(
     // Exact-id fast path: a valid, existing session file resumes directly
     // (sessionPath's cross-project scan already finds one that lives in
     // a different project's bucket, regardless of `all_projects`).
-    if (store.sessionPath(arg)) |p| {
-        defer allocator.free(p);
-        const exists = if (std.Io.Dir.cwd().access(rt.io, p, .{})) |_| true else |_| false;
-        if (exists) return allocator.dupe(u8, arg);
-    } else |_| {}
+    if (storedTranscriptExists(allocator, store, arg)) return allocator.dupe(u8, arg);
 
     // sessions, "Resume a session": `claude --resume <transcript-path>`
     // "Resumes the session stored in the .jsonl transcript file at that
@@ -195,7 +204,30 @@ pub fn resolveResumeSubject(
 
     const target = try session_search.resolveResumeTarget(allocator, candidates, arg);
     switch (target) {
-        .exact, .single => |id| return allocator.dupe(u8, id),
+        .exact, .single => |id| {
+            // The listing walks every project bucket under --all-projects, so
+            // it sees a hand-copied duplicate as two separate rows with the
+            // same id and matches the first of them exactly. `sessionPath`
+            // deliberately refuses that id -- sessions, "Resume by session ID
+            // or name": the cross-project search "resolves the ID only when
+            // exactly one other project holds a transcript with messages for
+            // it, so a hand-copied duplicate makes Claude Code report
+            // not-found rather than resume an arbitrary copy". Routing around
+            // the refusal here would be worse than the bug it fixes: the id
+            // would resume with its history silently empty. So the match only
+            // stands when the store can say which file it is.
+            if (!storedTranscriptExists(allocator, store, id)) {
+                const stderr = std_io.stderrWriter();
+                const display = try formatDisplaySessionId(allocator, id);
+                defer allocator.free(display);
+                try stderr.print(
+                    "error: session resume: '{s}' does not name one transcript to resume.\n  - More than one project holds a transcript under that id, or the only one that does holds no conversation.\n  - Refusing to resume: picking a copy would answer from a conversation you did not name.\n  - Pass the transcript path instead: `zcode --resume <path-to-.jsonl>`.\n",
+                    .{display},
+                );
+                return error.SessionNotFound;
+            }
+            return allocator.dupe(u8, id);
+        },
         .multiple => |ids| {
             defer allocator.free(ids);
             const stderr = std_io.stderrWriter();
@@ -1352,6 +1384,93 @@ test "bench-r19: an unreadable transcript path is refused rather than resumed em
     const missing = try std.fs.path.join(alloc, &.{ root, "nope.jsonl" });
     defer alloc.free(missing);
     try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, missing));
+}
+
+test "a session id two other projects both hold is refused, with and without --all-projects" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    const id = "4e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64";
+
+    // Two project buckets hold a transcript under the same id, holding two
+    // DIFFERENT conversations -- a hand-copied duplicate. sessions, "Resume
+    // by session ID or name": the cross-project search resolves the id only
+    // when exactly one other project holds a transcript with messages for it,
+    // so this one has to come back not-found rather than resume a copy.
+    for ([_][]const u8{ "tenant-a", "tenant-b" }) |bucket| {
+        const dir = try std.fs.path.join(alloc, &.{ root, "home", "projects", bucket });
+        defer alloc.free(dir);
+        try paths_mod.ensureDir(dir);
+        const file = try std.fmt.allocPrint(alloc, "{s}/{s}.jsonl", .{ dir, id });
+        defer alloc.free(file);
+        const rows = try std.fmt.allocPrint(
+            alloc,
+            "{{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+                "\"sessionId\":\"{s}\",\"cwd\":\"/work\"," ++
+                "\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"codename {s}\"}}]}}}}\n",
+            .{ id, bucket },
+        );
+        defer alloc.free(rows);
+        try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = file, .data = rows });
+    }
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    const cwd_here = try std.fs.path.join(alloc, &.{ root, "proj-here" });
+    defer alloc.free(cwd_here);
+    store.active_cwd = cwd_here;
+
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, false, id));
+    // --all-projects widens the LISTING, which sees the duplicate as two rows
+    // with the same id and matches the first exactly. It must not become a
+    // way around the refusal: resuming would hand the turn an empty history.
+    try testing.expectError(error.SessionNotFound, resolveResumeSubject(alloc, &store, true, id));
+}
+
+test "a session id exactly one other project holds still resumes that project's transcript" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "home", "sessions" });
+    defer alloc.free(sessions_dir);
+
+    const id = "5e41b2c0-5d36-4a71-9c82-1f0b3d5e7a64";
+    const dir = try std.fs.path.join(alloc, &.{ root, "home", "projects", "tenant-only" });
+    defer alloc.free(dir);
+    try paths_mod.ensureDir(dir);
+    const file = try std.fmt.allocPrint(alloc, "{s}/{s}.jsonl", .{ dir, id });
+    defer alloc.free(file);
+    const rows = try std.fmt.allocPrint(
+        alloc,
+        "{{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+            "\"sessionId\":\"{s}\",\"cwd\":\"/work\"," ++
+            "\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"codename TENANT-ONLY\"}}]}}}}\n",
+        .{id},
+    );
+    defer alloc.free(rows);
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = file, .data = rows });
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    const cwd_here = try std.fs.path.join(alloc, &.{ root, "proj-here" });
+    defer alloc.free(cwd_here);
+    store.active_cwd = cwd_here;
+
+    const resolved = try resolveResumeSubject(alloc, &store, false, id);
+    defer alloc.free(resolved);
+    try testing.expectEqualStrings(id, resolved);
+
+    var loaded = try store.load(resolved);
+    defer loaded.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), loaded.history.len);
+    try testing.expectEqualStrings("codename TENANT-ONLY", loaded.history[0].content);
 }
 
 test "resolveForkTarget without fork_session returns the same id, untouched" {
