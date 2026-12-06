@@ -38,13 +38,24 @@ pub var test_disable_bundled_skills: ?bool = null;
 /// `disableBundledSkills` / `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`: whether this
 /// session ships the bundled skills at all.
 ///
-/// settings-reference: "Turn off the skills and workflows included with Claude
-/// Code. Claude Code removes bundled skills and workflows entirely, while
-/// built-in commands such as `/init` stay typable but are hidden from the
-/// model", scope "Any file", and "Per-session overrides:
+/// settings-reference#disablebundledskills
+/// (https://code.claude.com/docs/en/settings-reference#disablebundledskills):
+/// "Turn off the skills and workflows included with Claude Code. Claude Code
+/// removes bundled skills and workflows entirely, while built-in commands such
+/// as `/init` stay typable but are hidden from the model", scope "Any file",
+/// type `true`: "Claude Code removes bundled skills and workflows and hides
+/// built-in commands such as `/init` from the model", and "Per-session
+/// overrides:
 /// `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` set to `1` turns bundled skills off
 /// for one session; **whichever of the two turns them off, the other can't
 /// turn them back on**".
+///
+/// env-vars (https://code.claude.com/docs/en/env-vars) carries the same three
+/// clauses for the variable: "bundled skills and workflows are removed
+/// entirely, while built-in commands like `/init` stay typable but are hidden
+/// from the model. `/doctor` stays typable like the built-in commands; hide it
+/// with `DISABLE_DOCTOR_COMMAND` instead. Skills from plugins,
+/// `.claude/skills/`, and `.claude/commands/` are unaffected."
 ///
 /// That last clause is why the env arm is an OR and not a precedence tier: a
 /// truthy variable disables on its own, and no settings file -- including a

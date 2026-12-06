@@ -425,13 +425,32 @@ pub fn renderDynamicSystemPolicy(
     // turn the command has already become prose. Listing 53 commands nobody
     // can invoke is pure prefill.
     //
-    // bench-r23: and not under a bundled-skills lockdown. `disableBundledSkills`
-    // is documented as "Claude Code removes bundled skills and workflows
-    // entirely, while built-in commands such as `/init` stay typable but are
-    // HIDDEN FROM THE MODEL" -- this section is the only place zcode tells the
-    // model what the built-in commands are, so it is the only place that second
-    // clause can be honoured. The commands stay dispatchable; the model simply
-    // stops being handed the catalogue.
+    // bench-r23: and not under a bundled-skills lockdown.
+    // settings-reference, `disableBundledSkills`
+    // (https://code.claude.com/docs/en/settings-reference#disablebundledskills):
+    // "Claude Code removes bundled skills and workflows entirely, while
+    // built-in commands such as `/init` stay typable but are hidden from the
+    // model", restated under **Type** -- `true`: "Claude Code removes bundled
+    // skills and workflows and hides built-in commands such as `/init` from
+    // the model".
+    //
+    // env-vars states it again for the per-session arm, and in one sentence
+    // settles how "typable" and "hidden" sit together:
+    // `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS` -- "bundled skills and workflows
+    // are removed entirely, while built-in commands like `/init` stay typable
+    // but are hidden from the model. `/doctor` stays typable like the built-in
+    // commands". So "typable like the built-in commands" is a statement about
+    // DISPATCH, and the built-ins it compares against are the very things the
+    // same sentence hides from the model. The two clauses are complements.
+    //
+    // This section is the only place zcode tells the model what the built-in
+    // commands are, so it is the only place the "hidden from the model" clause
+    // can be honoured. The commands stay dispatchable: `command_inventory`
+    // keeps `init` in the published `slash_commands` under the same switch.
+    //
+    // Held by "bench-r23: disableBundledSkills hides the built-in command
+    // catalogue from the model" below -- the bench scenarios for this key are
+    // all `-p`, where the catalogue is already dropped above.
     if (!is_headless and !@import("skill_settings.zig").bundledSkillsDisabled(allocator, cwd)) {
         const repl_help = @import("../cli/repl_help.zig");
         const commands_section = repl_help.buildAvailableCommandsSection(allocator) catch |err| blk: {
@@ -3025,6 +3044,102 @@ test "bench-r10: a headless turn drops the prefill a headless turn cannot act on
     // The autonomy paragraph is the headless-only ADDITION, so the two arms
     // differ in both directions and neither is a subset by accident.
     try testing.expect(std.mem.indexOf(u8, headless, "operating autonomously") != null);
+}
+
+test "bench-r23: disableBundledSkills hides the built-in command catalogue from the model" {
+    // settings-reference, `disableBundledSkills`
+    // (https://code.claude.com/docs/en/settings-reference#disablebundledskills):
+    // "Claude Code removes bundled skills and workflows entirely, while
+    // built-in commands such as `/init` stay typable but are hidden from the
+    // model", and under **Type**, `true`: "Claude Code removes bundled skills
+    // and workflows and hides built-in commands such as `/init` from the
+    // model".
+    //
+    // The "hidden from the model" half has exactly one home in zcode: the
+    // `**Available commands (N in this build):**` section, which is the only
+    // place a request tells the model what the built-in commands are. The
+    // "stay typable" half is pinned on the other side, in
+    // `command_inventory`'s "disableBundledSkills drops the bundled skills,
+    // keeps the project skill and /doctor" test, which asserts `init` is
+    // still in the published `slash_commands` under the same switch.
+    //
+    // The three bench scenarios for this key all run `-p`, where the
+    // catalogue is already dropped for an unrelated reason (bench-r10), so
+    // this test is the only thing that holds the gate itself -- and it has to
+    // be. The benchmark cannot pin a "hidden from the model" clause at all:
+    // `bench/asserts.py` says so in its own header ("It has no way to assert
+    // on model-facing prose, which is how the benchmark stays black-box: no
+    // system-prompt text ... ever becomes an expectation"), and
+    // `request_body_field` explicitly refuses `system`. A scenario asserting
+    // on the absence of this section's header would be asserting on zcode's
+    // own prompt wording, which is exactly what that rule forbids.
+    const allocator = testing.allocator;
+    const skill_settings = @import("skill_settings.zig");
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+    var policy = try policy_mod.Policy.init(allocator);
+    defer policy.deinit();
+
+    const render = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            c: *config_mod.Config,
+            p: *policy_mod.Policy,
+        ) ![]u8 {
+            return renderDynamicSystemPolicy(
+                alloc,
+                c,
+                p,
+                "/tmp/zcode-test",
+                "hello",
+                "default",
+                "",
+                "",
+                .execution,
+                false, // interactive: the only arm that ever sends the catalogue
+                &.{},
+            );
+        }
+    }.call;
+
+    // Unset (the documented default, "bundled skills load"): the catalogue is
+    // sent. This arm is what keeps the assertion below from being vacuous --
+    // without it a prompt that never built the section would "pass".
+    {
+        skill_settings.test_disable_bundled_skills = null;
+        const rendered = try render(allocator, &cfg, &policy);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "**Available commands (") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "/init") != null);
+    }
+
+    // `disableBundledSkills: true`: the catalogue is gone, and with it the
+    // built-in command names the model would have routed on.
+    {
+        skill_settings.test_disable_bundled_skills = true;
+        defer skill_settings.test_disable_bundled_skills = null;
+        const rendered = try render(allocator, &cfg, &policy);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "**Available commands (") == null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "/init") == null);
+        // Nothing else went with it: the switch is scoped to the catalogue,
+        // not to the rest of the dynamic policy.
+        try testing.expect(std.mem.indexOf(u8, rendered, "# Environment") != null);
+    }
+
+    // The env arm reaches the same gate, because `bundledSkillsDisabled`
+    // checks it before the settings seam ("whichever of the two turns them
+    // off, the other can't turn them back on").
+    {
+        defer env_mod.clearOverrides();
+        env_mod.clearOverrides();
+        skill_settings.test_disable_bundled_skills = false;
+        defer skill_settings.test_disable_bundled_skills = null;
+        try env_mod.setOverride(skill_settings.DISABLE_BUNDLED_SKILLS_ENV, "1");
+        const rendered = try render(allocator, &cfg, &policy);
+        defer allocator.free(rendered);
+        try testing.expect(std.mem.indexOf(u8, rendered, "**Available commands (") == null);
+    }
 }
 
 test "DISABLE_PROMPT_CACHING empties the cache hints, which is how every provider loses its breakpoints" {
