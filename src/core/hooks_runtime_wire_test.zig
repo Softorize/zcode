@@ -768,6 +768,193 @@ test "runtime loop: a non-blocking Stop hook ends the turn with no extra round" 
     try testing.expect(!h.historyContains("STOP_HOOK_NOOP"));
 }
 
+test "bench-r23 fix-up: the stop after a forced continuation carries stop_hook_active true" {
+    // The regression. `stop_hook_active` was added as the documented loop
+    // guard, and the only test for its `true` branch called `hooks.run`
+    // directly with the field already set -- which proves the payload
+    // serialiser, not the runtime. Through `AgentRuntime` the value could
+    // never be `true`: the Stop fire site was gated on
+    // `stop_hook_continuations < max_stop_hook_continuations` with the cap
+    // hard-coded to 1, so the stop at the end of the forced continuation --
+    // the one dispatch that would carry `true` -- was the one the gate
+    // skipped. A hook could not tell its re-run from a first stop no matter
+    // what it did.
+    //
+    // So this drives a real turn and reads BOTH payloads off disk: the first
+    // stop must say `false`, and the stop after the block must say `true`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One payload file per invocation, numbered by a counter file, so the two
+    // dispatches can be compared instead of the second overwriting the first.
+    //
+    // The whole hook is a BRACE GROUP, and that is load-bearing:
+    // `runCommandWithStdin` appends `< <payload temp file>` to the command
+    // string, and in sh that redirect binds to the last simple command alone.
+    // Written as a bare list the `cat` would read the inherited (empty) stdin
+    // and every payload file would come out empty; the group makes the
+    // redirect the group's, so the `cat` inside it sees the payload.
+    const counter = try std.fmt.allocPrint(alloc, "{s}/.stop_n", .{cwd});
+    defer alloc.free(counter);
+    const payload_prefix = try std.fmt.allocPrint(alloc, "{s}/stop-payload", .{cwd});
+    defer alloc.free(payload_prefix);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Stop":[{{"matcher":"*","hooks":[{{"type":"command","command":"{{ n=$(cat '{s}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{s}'; cat > '{s}'.$n; if [ \"$n\" = \"1\" ]; then echo GUARD_CONTINUE; exit 2; fi; }}"}}]}}]}}}}
+    , .{ counter, counter, payload_prefix });
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"GUARD_ANSWER_ONE\",\"tool_calls\":[]}","{\"assistant\":\"GUARD_ANSWER_TWO\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
+
+    // The block was honoured, so a second round ran -- without that there is
+    // no second stop to inspect.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "GUARD_ANSWER_TWO") != null);
+
+    const first_path = try std.fmt.allocPrint(alloc, "{s}.1", .{payload_prefix});
+    defer alloc.free(first_path);
+    const second_path = try std.fmt.allocPrint(alloc, "{s}.2", .{payload_prefix});
+    defer alloc.free(second_path);
+
+    const first = try std.Io.Dir.cwd().readFileAlloc(rt.io, first_path, alloc, .limited(64 * 1024));
+    defer alloc.free(first);
+    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, first, .{});
+    defer first_parsed.deinit();
+    try testing.expectEqual(false, first_parsed.value.object.get("stop_hook_active").?.bool);
+
+    // The payload the field exists for, and the one no test could reach
+    // before: this stop is happening only because the hook blocked.
+    const second = std.Io.Dir.cwd().readFileAlloc(rt.io, second_path, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print("the Stop hook never fired a second time: {s} ({any})\n", .{ second_path, err });
+        return error.StopHookDidNotReFire;
+    };
+    defer alloc.free(second);
+    var second_parsed = try std.json.parseFromSlice(std.json.Value, alloc, second, .{});
+    defer second_parsed.deinit();
+    try testing.expectEqual(true, second_parsed.value.object.get("stop_hook_active").?.bool);
+}
+
+test "bench-r23 fix-up: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP bounds the blocks and the overridden stop still fires" {
+    // The other half: the documented variable had no reader anywhere in the
+    // tree (`grep -rn STOP_HOOK_BLOCK_CAP src/` was empty) and the hard-coded
+    // 1 it replaces was applied as "may this hook fire?" rather than "may this
+    // block stand?".
+    //
+    // The hook here ALWAYS blocks, so with the cap at 2 the only way the turn
+    // can end is the override. What that must leave behind: three dispatches
+    // (two whose block was honoured, one whose block was overridden), not two,
+    // because "Claude Code overrides it and ends the turn anyway" is about the
+    // veto and not about whether the hook runs.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const counter = try std.fmt.allocPrint(alloc, "{s}/.cap_n", .{cwd});
+    defer alloc.free(counter);
+    const payload_prefix = try std.fmt.allocPrint(alloc, "{s}/cap-payload", .{cwd});
+    defer alloc.free(payload_prefix);
+    // Brace-grouped for the same reason as the test above: the appended
+    // `< <payload file>` must be the group's redirect, not just `exit 2`'s.
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Stop":[{{"matcher":"*","hooks":[{{"type":"command","command":"{{ n=$(cat '{s}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{s}'; cat > '{s}'.$n; echo CAP_CONTINUE; exit 2; }}"}}]}}]}}}}
+    , .{ counter, counter, payload_prefix });
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"CAP_ANSWER_ONE\",\"tool_calls\":[]}","{\"assistant\":\"CAP_ANSWER_TWO\",\"tool_calls\":[]}","{\"assistant\":\"CAP_ANSWER_THREE\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "2");
+    defer env.clearOverrides();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    // It TERMINATES -- with no cap an always-blocking hook never lets the turn
+    // end, which is the unbounded bill the variable exists to stop.
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
+
+    const counted = try std.Io.Dir.cwd().readFileAlloc(rt.io, counter, alloc, .limited(1024));
+    defer alloc.free(counted);
+    try testing.expectEqualStrings("3", std.mem.trim(u8, counted, " \t\r\n"));
+
+    // Two continuations were granted, so the turn got as far as the third
+    // scripted answer and no further.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "CAP_ANSWER_THREE") != null);
+
+    // The overridden dispatch is a real dispatch with the guard set, so a hook
+    // that wants to behave differently on its last call can see that it is.
+    const third_path = try std.fmt.allocPrint(alloc, "{s}.3", .{payload_prefix});
+    defer alloc.free(third_path);
+    const third = try std.Io.Dir.cwd().readFileAlloc(rt.io, third_path, alloc, .limited(64 * 1024));
+    defer alloc.free(third);
+    var third_parsed = try std.json.parseFromSlice(std.json.Value, alloc, third, .{});
+    defer third_parsed.deinit();
+    try testing.expectEqual(true, third_parsed.value.object.get("stop_hook_active").?.bool);
+}
+
+test "bench-r23 fix-up: the Stop block cap reader honours 0 and falls back on a typo" {
+    defer env.clearOverrides();
+
+    // Unset: the documented default.
+    env.clearOverrides();
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
+    try testing.expectEqual(@as(u32, 8), hooks.STOP_HOOK_BLOCK_CAP_DEFAULT);
+
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "3");
+    try testing.expectEqual(@as(u32, 3), hooks.stopHookBlockCap());
+
+    // `0` is honoured as itself: a Stop hook may never hold a turn open. It is
+    // NOT "unset", which would restore the default of 8 and mean the opposite
+    // of what the operator wrote.
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "0");
+    try testing.expectEqual(@as(u32, 0), hooks.stopHookBlockCap());
+
+    // A typo must not decide whether a turn can end.
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "lots");
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "-1");
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
+}
+
 // --- Phase 22 (agent-loop-deep-11): typed terminal limits --------------------
 // These exercise the real turn loop in handlePromptDetailedWithModeAndReporter
 // and assert on TurnResult.terminal_reason, the machine-readable discriminator

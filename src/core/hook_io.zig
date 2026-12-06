@@ -350,6 +350,24 @@ pub const LifecycleFields = struct {
     @"error": ?[]const u8 = null,
     error_details: ?[]const u8 = null,
     last_assistant_message: ?[]const u8 = null,
+    /// Stop / SubagentStop: "`stop_hook_active` is `true` when Claude Code is
+    /// already continuing as a result of a Stop hook. Use it to prevent Claude
+    /// Code from running indefinitely." It is a JSON boolean, not a string,
+    /// for the same reason `final` is (see `message_final`): the documented
+    /// guard is `if .stop_hook_active`, and a hook testing the string
+    /// `"false"` for truthiness would refuse to run on every first stop.
+    ///
+    /// Optional-typed so only the two events that document it emit the key;
+    /// their payload builder arms set it unconditionally (`false` included),
+    /// because a hook has to be able to tell "this is the first stop" from
+    /// "this CLI does not send the field".
+    stop_hook_active: ?bool = null,
+    /// SubagentStop: "`agent_transcript_path` is the subagent's own
+    /// transcript stored in a nested `subagents/` folder", as opposed to
+    /// `transcript_path`, which on this event is the MAIN session's. Only
+    /// SubagentStop has two transcripts to name, so only SubagentStop emits
+    /// it.
+    agent_transcript_path: ?[]const u8 = null,
     /// MessageDisplay's three batch fields. Documented as:
     ///
     ///   * `index` -- "Zero-based index of this batch within the message";
@@ -471,6 +489,10 @@ pub fn buildLifecycleEventPayload(
     if (fields.@"error") |v| try w.print(",\"error\":{f}", .{std.json.fmt(v, .{})});
     if (fields.error_details) |v| try w.print(",\"error_details\":{f}", .{std.json.fmt(v, .{})});
     if (fields.last_assistant_message) |v| try w.print(",\"last_assistant_message\":{f}", .{std.json.fmt(v, .{})});
+    // Stop / SubagentStop. `stop_hook_active` is a JSON boolean -- see
+    // `LifecycleFields`.
+    if (fields.stop_hook_active) |v| try w.print(",\"stop_hook_active\":{s}", .{if (v) "true" else "false"});
+    if (fields.agent_transcript_path) |v| try w.print(",\"agent_transcript_path\":{f}", .{std.json.fmt(v, .{})});
     // MessageDisplay. `index`/`final` are emitted as JSON number/boolean, not
     // as strings -- see `LifecycleFields`'s doc comment.
     if (fields.message_id) |v| try w.print(",\"message_id\":{f}", .{std.json.fmt(v, .{})});
@@ -1638,4 +1660,39 @@ test "isJsonObject distinguishes a JSON object from plain text" {
     var scalar = parseOutput(testing.allocator, "42");
     defer scalar.deinit();
     try testing.expect(!scalar.isJsonObject());
+}
+
+test "bench-r23: stop_hook_active is a JSON boolean and both transcripts coexist" {
+    const alloc = testing.allocator;
+
+    // SubagentStop's full field set: the loop guard as a literal `false`, the
+    // subagent's reply, and its own transcript alongside the session's.
+    const payload = try buildLifecycleEventPayload(alloc, "SubagentStop", "/repo", .{
+        .stop_hook_active = false,
+        .last_assistant_message = "done",
+        .agent_transcript_path = "/b/subagents/child.jsonl",
+    }, .{ .transcript_path = "/b/main.jsonl" });
+    defer alloc.free(payload);
+    // The literal matters as much as the parsed value: a hook written as
+    // `jq -e .stop_hook_active` must see `false`, not the truthy string
+    // `"false"`.
+    try testing.expect(std.mem.indexOf(u8, payload, "\"stop_hook_active\":false") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(false, parsed.value.object.get("stop_hook_active").?.bool);
+    try testing.expectEqualStrings("done", parsed.value.object.get("last_assistant_message").?.string);
+    try testing.expectEqualStrings("/b/subagents/child.jsonl", parsed.value.object.get("agent_transcript_path").?.string);
+    try testing.expectEqualStrings("/b/main.jsonl", parsed.value.object.get("transcript_path").?.string);
+
+    // A `true` guard round-trips as the literal too.
+    const resumed = try buildLifecycleEventPayload(alloc, "Stop", "/repo", .{ .stop_hook_active = true }, .{});
+    defer alloc.free(resumed);
+    try testing.expect(std.mem.indexOf(u8, resumed, "\"stop_hook_active\":true") != null);
+
+    // And an event that never sets them emits neither key, so no other
+    // payload grows a stray guard or a second transcript.
+    const other = try buildLifecycleEventPayload(alloc, "SessionEnd", "/repo", .{ .reason = "exit" }, .{});
+    defer alloc.free(other);
+    try testing.expect(std.mem.indexOf(u8, other, "stop_hook_active") == null);
+    try testing.expect(std.mem.indexOf(u8, other, "agent_transcript_path") == null);
 }

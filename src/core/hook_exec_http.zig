@@ -295,12 +295,24 @@ fn freeHeaders(headers: [][]u8, allocator: std.mem.Allocator) void {
 /// hook. The docs scope it to what a variable reference may carry ("References
 /// to unlisted variables are replaced with empty strings"), so a withheld
 /// variable still leaves a POST to make, with an empty header value.
+///
+/// `timeout_ms` is the wall-clock bound on the POST, and it is a PARAMETER
+/// rather than something this module derives from `def.timeout_s`. It used to
+/// be derived here, which meant the only number that could ever reach curl was
+/// the hook's own -- so a `SessionEnd` http hook kept the ten-minute
+/// `HTTP_TIMEOUT_MS` default and held the process open at exit for exactly as
+/// long as the shared exit budget exists to prevent. The dispatch layer
+/// (`hooks.dispatchTimeoutMs`) is the only place that knows both the per-type
+/// default and what is left of that budget, so it computes the smaller of the
+/// two and hands it down. Required, with no default, so a caller cannot
+/// silently reintroduce the unbounded path.
 pub fn runHttpHook(
     allocator: std.mem.Allocator,
     def: hook_config.HookDef,
     json_input: []const u8,
     allowlist: UrlAllowlist,
     env_allowlist: EnvAllowlist,
+    timeout_ms: u64,
 ) !HttpOutcome {
     const url = def.body;
     if (url.len == 0) {
@@ -330,17 +342,19 @@ pub fn runHttpHook(
     // 4. POST the payload. callHttpWithPolicy enforces the central egress policy
     //    again (plaintext-to-non-local refusal, allow/deny lists) and maps a
     //    non-2xx status to an error, which we treat as non-blocking.
-    //    Task 8 (hooks-08): `def.timeout_s` (the parsed `timeout`, in seconds)
-    //    overrides the 10-minute http default; curl's own --max-time enforces it.
-    const effective_ms: u64 = if (def.timeout_s) |s| @as(u64, s) * 1000 else HTTP_TIMEOUT_MS;
-    const timeout_ms: u32 = @intCast(@min(effective_ms, @as(u64, std.math.maxInt(u32))));
+    //    Task 8 (hooks-08): the effective timeout -- `def.timeout_s` or the
+    //    10-minute http default, whichever the dispatch layer resolved, bounded
+    //    by any shared exit budget -- arrives as `timeout_ms`. curl's own
+    //    --max-time enforces it (the `.bounded` transfer profile, so the
+    //    number really is a wall-clock cap and not an idle budget).
+    const curl_timeout_ms: u32 = @intCast(@min(timeout_ms, @as(u64, std.math.maxInt(u32))));
     const body = providers_common.callHttpWithPolicy(
         allocator,
         .POST,
         url,
         header_views.items,
         json_input,
-        timeout_ms,
+        curl_timeout_ms,
         .{},
     ) catch |err| {
         const msg = std.fmt.allocPrint(allocator, "http hook request failed: {s}", .{@errorName(err)}) catch
@@ -589,7 +603,7 @@ test "runHttpHook: empty allowlist blocks before any network" {
         .hook_type = .http,
         .body = "https://api.example.com/h",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .empty, .none);
+    var outcome = try runHttpHook(alloc, def, "{}", .empty, .none, HTTP_TIMEOUT_MS);
     defer outcome.deinit(alloc);
     try testing.expect(outcome.ran);
     try testing.expect(!outcome.blocked);
@@ -604,7 +618,7 @@ test "runHttpHook: allowlist miss is a non-blocking error" {
         .hook_type = .http,
         .body = "https://other.test/h",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .{ .patterns = &pats }, .none);
+    var outcome = try runHttpHook(alloc, def, "{}", .{ .patterns = &pats }, .none, HTTP_TIMEOUT_MS);
     defer outcome.deinit(alloc);
     try testing.expect(!outcome.blocked);
     try testing.expect(outcome.error_message != null);
@@ -619,7 +633,7 @@ test "runHttpHook: SSRF metadata host is refused before any POST" {
         // is .none so the only gate that can stop it is the SSRF check.
         .body = "http://169.254.169.254/latest/meta-data/",
     };
-    var outcome = try runHttpHook(alloc, def, "{}", .none, .none);
+    var outcome = try runHttpHook(alloc, def, "{}", .none, .none, HTTP_TIMEOUT_MS);
     defer outcome.deinit(alloc);
     try testing.expect(!outcome.blocked);
     try testing.expect(outcome.error_message != null);

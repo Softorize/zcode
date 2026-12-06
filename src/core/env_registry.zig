@@ -203,6 +203,8 @@ pub const entries = [_]EnvEntry{
     .{ .name = "ANTHROPIC_CUSTOM_HEADERS", .category = .provider_endpoint, .description = "Alias for ZCODE_CUSTOM_HEADERS, so a gateway runbook written for the Anthropic env names works verbatim", .sensitive = false },
     .{ .name = "ZCODE_ANTHROPIC_BETA", .category = .provider_endpoint, .description = "Comma-separated anthropic-beta tokens appended to the header zcode builds, for opting into an API beta it has no native switch for", .sensitive = false },
     .{ .name = "ANTHROPIC_BETAS", .category = .provider_endpoint, .description = "Alias for ZCODE_ANTHROPIC_BETA (the documented spelling); both are read, and a token listed twice is sent once", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", .category = .zcode_config, .description = "Time budget in ms the whole SessionEnd hook set shares at session exit, and the timeout for each of those hooks that sets none of its own. Default 1500, raised to the highest per-hook timeout declared in settings files up to 60000; a plugin's timeout never raises it. Setting this outranks a per-hook timeout rather than acting as a floor under it", .sensitive = false },
+    .{ .name = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", .category = .zcode_config, .description = "Maximum number of consecutive times a Stop hook may block the turn from ending before zcode overrides it and ends the turn anyway (default 8). The cap bounds blocking, not firing: at the cap the hook still runs (carrying stop_hook_active) and only its exit-2 veto is ignored. 0 means a Stop hook may never hold a turn open; an unparseable value falls back to the default", .sensitive = false },
     .{ .name = "REDUCE_MOTION", .category = .system, .description = "Any non-empty value disables animations (same effect as ZCODE_REDUCE_MOTION)", .sensitive = false },
     .{ .name = "PATH", .category = .system, .description = "Searched when launching subprocesses (shell tool, MCP servers)", .sensitive = false },
     .{ .name = "PATHEXT", .category = .system, .description = "Windows-only: executable-extension search list used by zcode's PATH-lookup helper", .sensitive = false },
@@ -397,6 +399,8 @@ test "registry documents every ZCODE_* / NO_* / proxy env var the code reads" {
         "CLAUDE_CODE_TMPDIR",
         "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
         "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",
+        "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
+        "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP",
     };
 
     for (expected) |name| {

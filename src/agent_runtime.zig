@@ -4593,8 +4593,17 @@ pub const AgentRuntime = struct {
         // continuation has rounds to work with; `stop_hook_continuations` bounds
         // those force-continues so a misbehaving Stop hook cannot loop forever.
         var round_budget: usize = max_rounds;
-        var stop_hook_continuations: u8 = 0;
-        const max_stop_hook_continuations: u8 = 1;
+        var stop_hook_continuations: u32 = 0;
+        // `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`, default 8 -- see
+        // `hooks.stopHookBlockCap`. This used to be a hard-coded 1, and the
+        // gate below used it to decide whether to FIRE the hook at all rather
+        // than whether to honour its block. Two things were wrong with that:
+        // the documented variable had no reader anywhere in the tree, and the
+        // one dispatch that would carry `stop_hook_active: true` -- the stop
+        // at the end of a forced continuation -- was the exact dispatch the
+        // gate skipped, so the documented loop guard could never be true in a
+        // real session.
+        const stop_hook_block_cap: u32 = hooks_mod.stopHookBlockCap();
         const stop_continuation_round_allowance: usize = 8;
         // Phase 22 (agent-loop-deep-12): death-spiral guard. When the inner model
         // loop broke because the model call errored (an API error surfaced into
@@ -7228,21 +7237,57 @@ pub const AgentRuntime = struct {
             // would end the turn). Fire the Stop hook. exit 2 / decision:block is
             // the force-continue signal: inject the hook's reason as a system
             // turn and re-enter the model loop with a small extra round budget.
-            // Bounded by max_stop_hook_continuations so a misbehaving Stop hook
+            // Bounded by `stop_hook_block_cap` so a misbehaving Stop hook
             // cannot loop forever; the plan-approval and max-rounds stops are not
             // overridden (a pending plan or a budget-exhausted turn is a real
             // stop the user must see). Sub-agents (depth > 0) do not fire Stop.
             // The death-spiral guard (api_error_break) skips the hook when the
             // turn ended on a model/API error: forcing a continuation would only
             // re-hit the same error (reference query.ts:1267-1306).
+            //
+            // The cap is NOT part of this gate. It bounds how often a block is
+            // honoured, not how often the hook runs: "a Stop or SubagentStop
+            // hook may block the turn from ending before Claude Code overrides
+            // it and ends the turn anyway". A hook that always blocks therefore
+            // still runs one final time -- carrying `stop_hook_active`, which
+            // for any cap above 0 is true by then, so the hook can tell that
+            // this stop is the one it does not get to veto.
             if (self.depth == 0 and self.pending_plan_markdown == null and
-                !api_error_break and !hook_stop_requested and !deferred_requested and
-                stop_hook_continuations < max_stop_hook_continuations)
+                !api_error_break and !hook_stop_requested and !deferred_requested)
             {
                 const stop_outcome = self.fireLifecycleHook(.{
                     .event = .stop,
                     .cwd = self.cwd,
+                    // "Hooks that need the final assistant text of the
+                    // current turn should use `last_assistant_message` on
+                    // Stop and SubagentStop instead of reading the
+                    // transcript", because "the transcript file is written
+                    // asynchronously and may lag the in-memory
+                    // conversation". `final_text` IS that in-memory text --
+                    // the turn's answer, as this loop just settled it (plan
+                    // markdown, stall notice, cap message and all) -- which
+                    // is why it is read here rather than re-derived from the
+                    // history or, worse, from the file the docs warn against.
+                    .last_assistant_message = final_text,
+                    // The documented loop guard: "`stop_hook_active` is
+                    // `true` when Claude Code is already continuing as a
+                    // result of a Stop hook." That is exactly what a non-zero
+                    // continuation count means here -- the hook blocked, the
+                    // turn was resumed with the extra round allowance, and
+                    // this is the stop at the end of that resumption. On the
+                    // first stop of a turn it is 0, so the payload says
+                    // `false` and a guard written as `if .stop_hook_active
+                    // then exit 0` still lets the hook do its work once.
+                    .stop_hook_active = stop_hook_continuations > 0,
                 });
+                if (stop_outcome.blocked and stop_hook_continuations >= stop_hook_block_cap) {
+                    // The cap: the block is overridden and the turn ends
+                    // anyway. The hook DID run and saw `stop_hook_active`
+                    // true; what it does not get is another continuation.
+                    emitProgress(reporter, "Stop hook block cap reached; ending the turn");
+                    if (stop_outcome.reason) |r| self.allocator.free(r);
+                    break :stop_retry;
+                }
                 if (stop_outcome.blocked) {
                     stop_hook_continuations += 1;
                     round_budget = rounds + stop_continuation_round_allowance;
@@ -8853,6 +8898,28 @@ pub const AgentRuntime = struct {
         return self.allocator.dupe(u8, spec.isolation) catch null;
     }
 
+    /// Move a freshly-spawned child's transcript into the nested `subagents/`
+    /// folder, and re-point `child.transcript_path` at it.
+    ///
+    /// Two steps because the id and the path are minted at different times:
+    /// `AgentRuntime.init` derives `transcript_path` from the id it just
+    /// created, which is necessarily before anybody knows the runtime is a
+    /// subagent, so the mark has to be applied to the shared store and the
+    /// path then re-resolved. Both are best-effort: a child whose transcript
+    /// could not be relocated keeps the flat path, which is exactly where
+    /// every subagent transcript lived before this existed, and a delegated
+    /// run is not worth failing over the location of its log.
+    ///
+    /// Called ahead of the child's first turn, because `store.appendTurn`
+    /// resolves the path per write -- a late mark would split one
+    /// conversation across two files.
+    fn markChildTranscriptAsSubagent(child: *AgentRuntime) void {
+        child.store.markSubagentSession(child.session_id) catch return;
+        const nested = child.store.sessionPath(child.session_id) catch return;
+        child.allocator.free(child.transcript_path);
+        child.transcript_path = nested;
+    }
+
     /// Resolve where a spawned agent should run based on its isolation/cwd
     /// config. Inherit -> dup of self.cwd; worktree -> create one and point at
     /// it; cwd override -> validate it exists and use it.
@@ -9276,6 +9343,22 @@ pub const AgentRuntime = struct {
             const aid = std.fmt.bufPrint(&child.agent_id_buf, "agent_{x}", .{clock.nowNanos()}) catch "";
             child.agent_id_len = aid.len;
         }
+        // The child's transcript is a SIDECHAIN, not a session of its own, and
+        // the hooks contract says where it lives: "`agent_transcript_path` is
+        // the subagent's own transcript stored in a nested `subagents/`
+        // folder". Marking the id in the shared store is what moves it there
+        // (`store.markSubagentSession`), and it has to happen before the
+        // child writes its first turn -- which is why it sits here, ahead of
+        // SubagentStart and of `handlePromptDetailed`, rather than next to the
+        // SubagentStop fire site that reports the path.
+        //
+        // `transcript_path` was computed from the id at `init`, i.e. before
+        // the mark existed, so it is recomputed; a failure to do either leaves
+        // the child on the flat path it already had, which is where every
+        // subagent transcript used to go. Best-effort by design: a delegated
+        // run must not fail to start because its transcript could not be
+        // relocated.
+        markChildTranscriptAsSubagent(&child);
 
         // Phase 5 (hooks-01): SubagentStart fires before the child agent runs,
         // SubagentStop after it completes (reference: subagent lifecycle hooks).
@@ -9375,6 +9458,28 @@ pub const AgentRuntime = struct {
                 .prompt_id = self.promptId(),
                 .agent_id = child.agentId(),
                 .agent_type = child_agent_type,
+                // "The `last_assistant_message` field contains the text
+                // content of the subagent's final response." That is the
+                // child's own answer, not the parent's -- `detailed.final_text`
+                // is what the child's loop settled on and what the parent is
+                // about to fold into its handoff, so an audit hook records
+                // what the delegated run concluded without racing the
+                // transcript writer.
+                .last_assistant_message = detailed.final_text,
+                // "The `transcript_path` is the main session's transcript,
+                // while `agent_transcript_path` is the subagent's own
+                // transcript stored in a nested `subagents/` folder." The
+                // first comes from `withSessionFields` (this fires on the
+                // PARENT); the second is the child's, which is nested
+                // precisely because `store.markSubagentSession` was called
+                // for it before the child wrote a turn.
+                .agent_transcript_path = child.transcript_path,
+                // A subagent's turn is never resumed by a blocking Stop hook
+                // -- `depth > 0` skips Stop outright -- so this dispatch is
+                // never a re-run after a block. It is emitted as `false`
+                // rather than omitted because the field is documented on
+                // SubagentStop input and a hook has to be able to test it.
+                .stop_hook_active = false,
                 .mcp_ctx = @ptrCast(self.mcp),
             });
             if (sub_stop.reason) |r| self.allocator.free(r);
