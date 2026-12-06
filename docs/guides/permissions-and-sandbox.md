@@ -457,15 +457,24 @@ on both backends: Seatbelt grants the same subpaths that bwrap binds writable,
 and a `sandbox.filesystem` `denyWrite` is applied **after** all of them, so an
 operator deny still covers a directory `--add-dir` opened.
 
-Three details are worth knowing:
+Five details are worth knowing:
 
 - An added directory is granted at the path the kernel **resolves** it to. On
   macOS `--add-dir /tmp/scratch` is granted as `/private/tmp/scratch`, because
   that is the path both backends match.
+- A trailing separator makes no difference. `--add-dir /data/shared/` and
+  `--add-dir /data/shared` are granted the same directory, and so is
+  `"additionalDirectories": ["/data/shared/"]` — the same spelling the file
+  tools already accept.
 - An added directory that does not exist is granted nothing, and does not stop
   the sandbox starting.
 - `--sandbox read-only` grants no writes at all, an added directory included.
   Reads are unaffected.
+- The list is the one **the session that ran the command** added. A background
+  agent (`run_in_background`, a background `Task`) is its own session with its
+  own working directory and its own additional directories, so its commands
+  are confined by its own write set and neither session's `--add-dir` widens
+  the other's jail.
 
 With the sandbox **off** — the default — none of this applies to Bash: a shell
 command is gated by the permission layer and by nothing else, which is why

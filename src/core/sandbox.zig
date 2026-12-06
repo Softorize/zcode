@@ -234,64 +234,51 @@ pub fn authorizeToolBounds(
     return .{ .allowed = false, .reason = "unknown sandbox profile" };
 }
 
-/// The session's additional working directories, for the OS shell sandbox.
-///
-/// `Bounds.extra_dirs` carries the same list to the in-process authorizer,
-/// which judges a file tool's path ARGUMENTS and therefore always has a
-/// `ToolExecContext` in reach. The OS sandbox has no such reach: the two
-/// profile builders live deep inside `tools/shell.zig`, behind `run` /
-/// `runBackground` signatures that every call site in the tree spells out,
-/// and `runBackground` has no session context at all. So the list is
-/// installed for the process here, exactly as `sandbox_settings.install`
-/// does for the `sandbox.*` family and for the same stated reason.
-///
-/// Why the sandbox needs it: the docs' write table for a sandboxed command is
-/// "The working directory, a per-user temp directory, and directories you've
-/// added", and the filesystem-isolation section spells the last one out as
-/// "any directories you've added with `--add-dir`, `/add-dir`, or
-/// `permissions.additionalDirectories`". Without this seam the file tools
-/// honoured an added directory and a Bash command did not, so the SAME
-/// documented write set had two answers depending on which tool asked.
-///
-/// BORROWED, never owned. `AgentRuntime` owns the backing slices and
-/// reinstalls on every change (startup, `/add-dir`, a worktree move), so the
-/// global never outlives the list it points at.
-var installed_extra_dirs: []const []const u8 = &.{};
-
-/// Install this session's additional working directories. Idempotent; the
-/// caller re-installs rather than mutating, because the runtime frees the
-/// previous list.
-pub fn installAdditionalDirectories(dirs: []const []const u8) void {
-    installed_extra_dirs = dirs;
-}
-
-/// The installed additional working directories. Empty until installed,
-/// which is the fail-closed default: an un-installed session grants the
-/// sandbox nothing beyond the workspace.
-pub fn additionalDirectories() []const []const u8 {
-    return installed_extra_dirs;
-}
-
-/// Drop the installed list. Called on runtime teardown so nothing can read a
-/// slice the runtime has freed, and by tests.
-pub fn clearAdditionalDirectories() void {
-    installed_extra_dirs = &.{};
-}
-
 /// The path an added directory should be granted under, or null when it must
 /// not be granted at all.
 ///
-/// Three rejections, every one of them a MISSING grant rather than a hole in
-/// the jail:
+/// Why the sandbox needs this at all: the docs' write table for a sandboxed
+/// command is "The working directory, a per-user temp directory, and
+/// directories you've added", and the filesystem-isolation section spells the
+/// last one out as "any directories you've added with `--add-dir`,
+/// `/add-dir`, or `permissions.additionalDirectories`". The in-process
+/// authorizer already honoured that list (`Bounds.extra_dirs`), so without
+/// the jail honouring it too the SAME documented write set had two answers
+/// depending on which tool asked.
+///
+/// The list itself travels with the CALL -- `ToolExecutionRequest.extra_dirs`
+/// down to the two profile builders in `tools/shell.zig` -- and is
+/// deliberately not installed process-wide. zcode runs a second, full
+/// `AgentRuntime` on its own thread for every background agent
+/// (`agent_runtime.BackgroundCtx.run`), with its own `cwd` and its own
+/// additional-directory list, so a module-level `var` both runtimes wrote
+/// would decide one agent's documented write set from the other agent's
+/// settings, and the child's teardown would clear the parent's grants
+/// mid-call. This function stays a pure path transform with no state of its
+/// own.
+///
+/// Two rejections, both of them a MISSING grant rather than a hole in the
+/// jail:
 ///
 ///   * empty, or not absolute. Seatbelt's `(subpath "...")` filter takes an
 ///     absolute path and `sandbox-exec` refuses the whole profile otherwise,
 ///     which would take every Bash call in the session down with it; a
 ///     relative `--bind` would resolve against bwrap's own cwd rather than
-///     the session's. A trailing separator is rejected for the same reason --
-///     `(subpath "/a/")` is not a path SBPL accepts.
+///     the session's.
 ///   * `realpath` fails. The directory does not exist, or is not reachable,
 ///     so there is nothing to grant.
+///
+/// A trailing separator is NOT one of them: `/add-dir /data/shared/` and
+/// `"additionalDirectories": ["/data/shared/"]` are ordinary operator
+/// spellings, nothing upstream normalises them away (`workspace_dirs.load`
+/// trims only blanks, `addSessionWorkingDirectory` dupes an absolute entry
+/// verbatim), and the authorizer accepts that root for a `Write`
+/// (`absolutePathWithin`). Refusing it here would hand the byte-identical
+/// `Bash` redirect no grant at all -- the same one-write-set-two-answers
+/// split this function exists to close, reachable by one stray slash. So the
+/// input is trimmed instead, which costs nothing: `realpath` strips a
+/// trailing separator regardless, and the RESOLVED path is trimmed two lines
+/// later for the same reason.
 ///
 /// The RESOLVED path is what comes back, and that is the point. Both backends
 /// judge the path the kernel resolved: Seatbelt matches the canonical vnode
@@ -302,10 +289,15 @@ pub fn clearAdditionalDirectories() void {
 /// came to disagree about the same added directory: the in-process authorizer
 /// resolves before it compares (`resolvedOrJoinedPathWithin`) and the jail
 /// did not.
-pub fn sandboxGrantPath(path: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
-    if (path.len == 0) return null;
-    if (!std.fs.path.isAbsolute(path)) return null;
-    if (path.len > 1 and path[path.len - 1] == std.fs.path.sep) return null;
+pub fn sandboxGrantPath(raw: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (raw.len == 0) return null;
+    if (!std.fs.path.isAbsolute(raw)) return null;
+    // Trim trailing separators, but never the lone root: `trimEnd` on "/"
+    // would leave an empty string, and "/" is a legitimate (if extravagant)
+    // added directory that both backends accept.
+    const sep_set = [_]u8{std.fs.path.sep};
+    const trimmed = std.mem.trimEnd(u8, raw, &sep_set);
+    const path = if (trimmed.len == 0) raw[0..1] else trimmed;
     const n = std.Io.Dir.realPathFileAbsolute(rt.io, path, buf) catch return null;
     if (n == 0) return null;
     const resolved = buf[0..n];
@@ -1400,23 +1392,7 @@ test "in-workspace file_path is still allowed" {
     try testing.expect(absolute.allowed);
 }
 
-test "the additional-directory seam starts empty and clears" {
-    // Fail-closed default: a session that never installed a list grants the
-    // OS sandbox nothing beyond the workspace.
-    clearAdditionalDirectories();
-    try testing.expectEqual(@as(usize, 0), additionalDirectories().len);
-
-    const dirs = [_][]const u8{"/added/one"};
-    installAdditionalDirectories(&dirs);
-    try testing.expectEqual(@as(usize, 1), additionalDirectories().len);
-    try testing.expectEqualStrings("/added/one", additionalDirectories()[0]);
-
-    clearAdditionalDirectories();
-    try testing.expectEqual(@as(usize, 0), additionalDirectories().len);
-}
-
 test "sandboxGrantPath refuses what a backend cannot express" {
-    defer clearAdditionalDirectories();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
 
     // Every one of these is a MISSING grant, never a hole: an unexpressable
@@ -1453,10 +1429,75 @@ test "sandboxGrantPath grants the path the kernel resolves, not the symlink" {
     // came to disagree about the same added directory.
     try testing.expectEqualStrings(target, granted);
 
-    // A trailing separator is not a path SBPL accepts.
+    // A trailing separator is an ordinary operator spelling (`/add-dir
+    // /data/shared/`, `"additionalDirectories": ["/data/shared/"]`) that
+    // nothing upstream normalises away, and the in-process authorizer accepts
+    // that root for a `Write`. So it has to be granted at the SAME resolved
+    // path as the clean spelling, or the byte-identical `Bash` redirect gets
+    // no grant and the one documented write set has two answers again.
     const trailing = try std.fmt.allocPrint(testing.allocator, "{s}/", .{target});
     defer testing.allocator.free(trailing);
-    try testing.expect(sandboxGrantPath(trailing, &buf) == null);
+    var trailing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const trailing_granted = sandboxGrantPath(trailing, &trailing_buf) orelse
+        return error.TrailingSeparatorNotGranted;
+    try testing.expectEqualStrings(granted, trailing_granted);
+
+    // Several separators, and the symlinked spelling with one, land in the
+    // same place: `realpath` resolves what is left after the trim.
+    const many = try std.fmt.allocPrint(testing.allocator, "{s}///", .{link});
+    defer testing.allocator.free(many);
+    const many_granted = sandboxGrantPath(many, &trailing_buf) orelse
+        return error.TrailingSeparatorNotGranted;
+    try testing.expectEqualStrings(granted, many_granted);
+
+    // The lone root is all separator and must survive the trim: `/` is a
+    // legitimate (if extravagant) added directory, and trimming it to the
+    // empty string would turn it into a refusal.
+    try testing.expect(sandboxGrantPath("/", &trailing_buf) != null);
+}
+
+test "an added directory with a trailing separator is one write set, not two" {
+    // The in-process authorizer accepts a trailing-slash additional directory
+    // for a `Write` (`absolutePathWithin` short-circuits on a cwd that ends in
+    // a separator), and nothing upstream normalises the spelling away:
+    // `workspace_dirs.load` trims only " \t\r", and
+    // `addSessionWorkingDirectory` dupes an absolute entry verbatim. So if the
+    // jail refused that spelling, a `Write` into the directory would succeed
+    // while the byte-identical `Bash` redirect was refused -- one documented
+    // write set with two answers, decided by which tool asked, reachable by a
+    // single stray slash.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const real = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(real);
+    try tmp.dir.createDirPath(rt.io, "shared");
+    const shared = try std.fs.path.join(testing.allocator, &.{ real, "shared" });
+    defer testing.allocator.free(shared);
+    const with_slash = try std.fmt.allocPrint(testing.allocator, "{s}/", .{shared});
+    defer testing.allocator.free(with_slash);
+
+    // The authorizer's answer for the file tools.
+    const extra = [_][]const u8{with_slash};
+    const args = try std.fmt.allocPrint(testing.allocator, "file_path={s}/note.txt", .{shared});
+    defer testing.allocator.free(args);
+    const decision = authorizeToolBounds(
+        "workspace-write",
+        "/some/other/workspace",
+        .{ .extra_dirs = &extra },
+        "Write",
+        args,
+        false,
+    );
+    try testing.expect(decision.allowed);
+
+    // The jail's answer for Bash has to agree, and at the path the kernel
+    // resolves so both backends actually match it.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const granted = sandboxGrantPath(with_slash, &buf) orelse
+        return error.TrailingSeparatorNotGranted;
+    var clean_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const clean = sandboxGrantPath(shared, &clean_buf) orelse return error.NoGrant;
+    try testing.expectEqualStrings(clean, granted);
 }
 
 test "path_arg_keys covers every synonym containment relies on" {
