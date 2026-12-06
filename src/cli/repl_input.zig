@@ -9,6 +9,7 @@ const terminal_caps = @import("../core/terminal_caps.zig");
 const term_restore = @import("../core/term_restore.zig");
 const termios_safe = @import("../core/termios_safe.zig");
 const repl_help = @import("repl_help.zig");
+const clock = @import("../core/clock.zig");
 
 pub const TerminalRawMode = struct {
     enabled: bool = false,
@@ -826,6 +827,113 @@ pub fn clearPushBack() void {
     pushback_pos = 0;
 }
 
+/// Hand already-consumed bytes back so the NEXT `readOneByte` calls return
+/// them, in order and *ahead* of anything still queued. `pushBackBytes`
+/// appends, which is right for type-ahead captured off the tty but wrong here:
+/// bytes that were read before the rest of the queue have to go back in front
+/// of it, or the keystrokes come out reordered.
+fn unreadBytes(bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    if (bytes.len > pushback_buf.len) return;
+    // Snapshot first. A caller may well hand back a run it read partly off this
+    // very queue, so `bytes` can alias `pushback_buf` and the shuffle below
+    // would clobber it mid-copy.
+    var head: [pushback_buf.len]u8 = undefined;
+    @memcpy(head[0..bytes.len], bytes);
+    // Compact: the consumed prefix is free space.
+    const remaining = pushback_len - pushback_pos;
+    if (pushback_pos > 0) {
+        std.mem.copyForwards(u8, pushback_buf[0..remaining], pushback_buf[pushback_pos..pushback_len]);
+    }
+    // If the two together overflow, the queue's tail (the newest type-ahead) is
+    // what gets dropped, matching `pushBackBytes`' own bound.
+    const keep = @min(remaining, pushback_buf.len - bytes.len);
+    if (keep > 0) {
+        std.mem.copyBackwards(u8, pushback_buf[bytes.len .. bytes.len + keep], pushback_buf[0..keep]);
+    }
+    @memcpy(pushback_buf[0..bytes.len], head[0..bytes.len]);
+    pushback_len = bytes.len + keep;
+    pushback_pos = 0;
+}
+
+fn unreadByte(byte: u8) void {
+    unreadBytes(&[_]u8{byte});
+}
+
+/// How long the escape decoder waits for the rest of a sequence when the ESC
+/// arrived with nothing at all behind it -- the same knob as tmux's
+/// `escape-time` and vim's `ttimeoutlen`, and for the same reason.
+///
+/// A terminal emulator does write a whole escape sequence in one `write()`, but
+/// that write is not what this process reads. Over ssh/mosh/tmux/screen, or a
+/// slow or serial link, the bytes cross a socket and can be segmented anywhere
+/// -- including between the ESC and the `[`. With no grace period at all, an
+/// Up arrow whose ESC happens to end a packet decodes as a bare Escape (which
+/// at an idle empty composer arms the Esc-Esc rewind picker) and the `[A`
+/// behind it is then typed into the draft as literal text.
+///
+/// Override with `ZCODE_ESCAPE_TIME_MS`. `0` disables the wait entirely, as
+/// `set -s escape-time 0` does in tmux: right for a local terminal, wrong for a
+/// remote one. Capped so a typo cannot wedge the prompt.
+pub const DEFAULT_ESCAPE_TIME_MS: i32 = 50;
+const MAX_ESCAPE_TIME_MS: i32 = 2000;
+
+var escape_time_ms_cache: ?i32 = null;
+
+fn escapeTimeMs() i32 {
+    if (escape_time_ms_cache) |ms| return ms;
+    const resolved = resolve: {
+        const raw = @import("../core/env.zig").getenv("ZCODE_ESCAPE_TIME_MS") orelse break :resolve DEFAULT_ESCAPE_TIME_MS;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) break :resolve DEFAULT_ESCAPE_TIME_MS;
+        const parsed = std.fmt.parseInt(i32, trimmed, 10) catch break :resolve DEFAULT_ESCAPE_TIME_MS;
+        if (parsed < 0) break :resolve DEFAULT_ESCAPE_TIME_MS;
+        break :resolve @min(parsed, MAX_ESCAPE_TIME_MS);
+    };
+    escape_time_ms_cache = resolved;
+    return resolved;
+}
+
+/// Pin the escape time for a test, so it neither depends on the host's
+/// environment nor pays the real grace period. `null` restores the env-derived
+/// value.
+fn setEscapeTimeMsForTest(ms: ?i32) void {
+    escape_time_ms_cache = ms;
+}
+
+/// Is a byte readable within `timeout_ms` -- either pushed-back type-ahead or a
+/// byte on the fd? A `0` timeout asks only whether one is buffered *right now*.
+fn byteReadable(fd: std.posix.fd_t, timeout_ms: i32) bool {
+    if (pushback_pos < pushback_len) return true;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&poll_fds, timeout_ms) catch 0) != 0;
+}
+
+/// Is there a byte ready to be read *right now* -- either pushed-back type-ahead
+/// or a byte the tty has already buffered?
+fn byteAlreadyBuffered(fd: std.posix.fd_t) bool {
+    return byteReadable(fd, 0);
+}
+
+/// Is the rest of an escape sequence coming?
+///
+/// The same-burst test first: when a byte is already buffered it arrived in the
+/// same read burst as the ESC, which is a property of the keyboard and costs
+/// nothing to check. Only an ESC with *nothing* behind it pays the escape-time
+/// grace period, which is what keeps a segmented sequence on a remote link
+/// decodable. The two together are strictly better than either alone: the
+/// buffered case never waits, and the empty case never guesses.
+fn escapeSequenceContinues(fd: std.posix.fd_t) bool {
+    if (byteAlreadyBuffered(fd)) return true;
+    const grace = escapeTimeMs();
+    if (grace <= 0) return false;
+    return byteReadable(fd, grace);
+}
+
 pub fn readOneByte(fd: std.posix.fd_t) !u8 {
     if (pushback_pos < pushback_len) {
         const byte = pushback_buf[pushback_pos];
@@ -1049,31 +1157,63 @@ pub fn parseEscapeSequenceCursorWithBindings(
 /// its BEL (`\x07`) or ST (`ESC \`) terminator and route it through the
 /// terminal-response parser. `framing` is the byte after ESC (`'P'` or `']'`).
 /// XTVERSION replies update `terminal_caps`; everything else is recorded for
-/// `takeLastTerminalResponse`. Always returns `.none` -- responses are never
-/// user input. Over-long or unterminated payloads are dropped cleanly so a
-/// malformed reply cannot leak into the prompt.
-fn readDcsOscResponse(fd: std.posix.fd_t, framing: u8) !InputEvent {
+/// `takeLastTerminalResponse`. Returns `.none` when a response was consumed --
+/// a response is never user input, and never leaks into the prompt. Over-long
+/// payloads are dropped rather than replayed: 160 bytes without a terminator
+/// is a malformed reply, not a keystroke run, and the prompt is the one place
+/// those bytes must not end up.
+///
+/// Returns `null` when the run was *not* a response: nothing terminated it
+/// within the escape-time grace period, so the `ESC P` / `ESC ]` was a
+/// keystroke pair -- vim NORMAL mode's `P` is "paste before", and `]` starts
+/// its own motions. Every byte taken is handed back through the pushback queue,
+/// framing byte first, so the caller reports the bare Escape and the input loop
+/// decodes the rest on its own.
+///
+/// The decision has to be made on a bounded *wait*, never on a zero-timeout
+/// poll of the framing byte: the XTVERSION probe is explicitly asynchronous
+/// (see `TerminalRawMode.enable`) and over ssh its 2-byte `ESC P` header can be
+/// flushed separately from its payload. Concluding "no payload buffered, so
+/// that `P` was typed" fails *open* -- it pushes the framing byte back and the
+/// reply's body gets typed into the user's draft, the exact leak
+/// `TerminalRawMode.disable` had to fix once already. Waiting, then handing the
+/// bytes back only if no terminator ever shows up, fails closed in both
+/// directions: a typed `P` costs one grace period, a real reply is never typed.
+fn readDcsOscResponse(fd: std.posix.fd_t, framing: u8) !?InputEvent {
     var seq: [160]u8 = undefined;
     seq[0] = 0x1b;
     seq[1] = framing;
     var len: usize = 2;
-    while (len < seq.len) {
+    var terminated = false;
+    var overflowed = false;
+    while (true) {
+        if (len == seq.len) {
+            overflowed = true;
+            break;
+        }
+        // A real reply's bytes are contiguous, so this is a zero-cost check
+        // mid-payload; it only waits where a segment boundary fell.
+        if (!escapeSequenceContinues(fd)) break;
         const ch = readOneByte(fd) catch break;
-        // BEL terminates the string immediately.
-        if (ch == 0x07) {
-            seq[len] = ch;
-            len += 1;
-            break;
-        }
-        // ST is the two-byte sequence ESC \. Capture the trailing backslash
-        // when the previous byte was ESC.
-        if (ch == '\\' and seq[len - 1] == 0x1b) {
-            seq[len] = ch;
-            len += 1;
-            break;
-        }
         seq[len] = ch;
         len += 1;
+        // BEL terminates the string immediately.
+        if (ch == 0x07) {
+            terminated = true;
+            break;
+        }
+        // ST is the two-byte sequence ESC \. The trailing backslash terminates
+        // when the byte before it was ESC.
+        if (ch == '\\' and seq[len - 2] == 0x1b) {
+            terminated = true;
+            break;
+        }
+    }
+
+    if (!terminated) {
+        if (overflowed) return .none;
+        unreadBytes(seq[1..len]);
+        return null;
     }
 
     if (terminal_response.parse(seq[0..len])) |resp| {
@@ -1093,20 +1233,31 @@ fn parseEscapeSequenceCursorInternal(
     prompt_context: ?keybindings.BindingContext,
     attachment_active: bool,
 ) !InputEvent {
-    // Bare Escape at the input prompt is a no-op.
+    // Bare Escape at the input prompt is a no-op (it resolves through the
+    // keybindings first, so a user binding still wins).
     // Escape cancels ongoing agent work via the spinner thread (see repl_spinner.zig).
     // Arrow keys send ESC [ A/B/C/D as fast byte sequences.
-    {
-        var poll_fds = [1]std.posix.pollfd{.{
-            .fd = fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&poll_fds, 50) catch 0;
-        if (ready == 0) {
-            // Bare Escape -- no-op at the input prompt
-            return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
-        }
+    //
+    // The first question is whether a byte was ALREADY BUFFERED when the ESC
+    // was consumed: a byte in the same read burst is the rest of a sequence,
+    // and that is a property of the keyboard rather than of the scheduler. Only
+    // an ESC with nothing at all behind it falls through to the escape-time
+    // grace period -- see `escapeSequenceContinues`, which explains why neither
+    // half can be dropped.
+    //
+    // What a timing window must NOT decide is who owns the bytes once the pair
+    // turns out to be unclaimed. It used to decide exactly that: under load the
+    // read that delivers the ESC can be delayed past the moment the *next*
+    // keystroke lands in the tty buffer, and a keypress seconds later was then
+    // decoded as an Alt chord that nothing bound, which returned `.none` and
+    // dropped BOTH bytes with no trace. Every Esc-prefixed behaviour (vim
+    // mode's Esc, the documented Esc-Esc pair, every Alt chord) was
+    // load-sensitive because of it. The arms below never discard a pair now:
+    // whatever the timing, an unclaimed second byte is handed back and the ESC
+    // is reported as the Escape it was.
+    if (!escapeSequenceContinues(fd)) {
+        // Bare Escape -- no-op at the input prompt
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
     }
 
     const second = readOneByte(fd) catch return .none;
@@ -1114,6 +1265,17 @@ fn parseEscapeSequenceCursorInternal(
     if (second == '\r' or second == '\n') return resolvePromptBinding(bindings, prompt_context, attachment_active, "shift+enter", .insert_newline);
     // ESC + Backspace is commonly used by terminals for Alt/Meta-Backspace.
     if (second == 0x7f or second == 0x08) return resolvePromptBinding(bindings, prompt_context, attachment_active, "alt+backspace", .delete_prev_word);
+    // `ESC O` (SS3) is a *framing*: it promises exactly one more byte and the
+    // read below blocks for it. `O` is also vim NORMAL mode's "open line
+    // above", so an `O` that nothing follows was a keystroke -- decompose it
+    // like any other unclaimed pair rather than blocking on a final byte that
+    // is never coming. The grace period comes first: over ssh the final byte
+    // can be in the next segment, and losing arrow keys on a remote session is
+    // not a better bug than the one this avoids.
+    if (second == 'O' and !escapeSequenceContinues(fd)) {
+        unreadByte(second);
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
+    }
     if (second == 'O') {
         const ch = readOneByte(fd) catch return .none;
         return resolvePromptBinding(bindings, prompt_context, attachment_active, csiChord(ch, null) orelse "", mapCsiFinal(ch, false));
@@ -1121,16 +1283,38 @@ fn parseEscapeSequenceCursorInternal(
     // DCS (ESC P) and OSC (ESC ]) framing: these carry terminal *responses*
     // (XTVERSION via DCS, OSC color/code replies) terminated by BEL or ST
     // rather than a single byte in 0x40..0x7E, so they need their own
-    // assembler. Consume the reply and route it; never leak into the prompt.
+    // assembler. It is non-destructive: a run that no terminator ever closes is
+    // handed back whole and reported as Escape plus raw bytes, so a typed `P`
+    // or `]` is not swallowed while an asynchronous reply -- whose header can
+    // arrive in its own segment over ssh -- is still never typed into the draft.
     if (second == 'P' or second == ']') {
-        return readDcsOscResponse(fd, second);
+        if (try readDcsOscResponse(fd, second)) |ev| return ev;
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
     }
     if (second != '[') {
+        // `readFullScreenInputEventCursor` clears `last_bound_command` at the
+        // top of every keystroke, so a non-null value here was set by this
+        // chord. Same shape as the printable-chord arm further down.
+        const had_pending = pendingPromptChord() != null;
         var alt_buf: [24]u8 = undefined;
         if (altPrintableChord(second, &alt_buf)) |chord| {
-            return resolvePromptBinding(bindings, prompt_context, attachment_active, chord, fallbackEventForChord(chord));
+            const ev = resolvePromptBinding(bindings, prompt_context, attachment_active, chord, fallbackEventForChord(chord));
+            // `.none` from a chord that the user *did* bind still belongs to
+            // that chord: a started or cancelled multi-key chord, or a bound
+            // command. Only a chord nothing claimed falls through.
+            if (ev != .none or last_bound_command != null or pendingPromptChord() != null or had_pending) return ev;
         }
-        return .none;
+        // Nothing claimed the pair: either the second byte cannot name a chord
+        // at all (another ESC, a control byte) or the Alt chord it names has no
+        // binding and no default. Returning `.none` here is what let the old
+        // timing race pass unnoticed -- it dropped BOTH bytes with no trace, so
+        // an Esc read in the same burst as the following keystroke lost the
+        // Escape *and* the key. Read the ESC as what it was, a bare Escape, and
+        // hand the second byte back for the input loop to decode on its own.
+        // That also makes a fast Esc-Esc deliver two Escapes instead of
+        // nothing, and never leaves an unrecognised chord silently eating keys.
+        unreadByte(second);
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
     }
 
     const first = readOneByte(fd) catch return .none;
@@ -2147,6 +2331,364 @@ test "recordTerminalResponse stores scalar DECRPM reply" {
     try std.testing.expectEqual(@as(u32, 2026), taken.decrpm.mode);
 }
 
+/// Writes `bytes` to `fd` `delay_ms` after it starts, from another thread: a
+/// second segment, the way ssh/mosh/tmux/screen deliver the tail of a sequence
+/// whose ESC happened to end a packet.
+const SegmentWriter = struct {
+    fd: std.posix.fd_t,
+    bytes: []const u8,
+    delay_ms: u64,
+
+    fn run(self: *SegmentWriter) void {
+        clock.sleepNanos(self.delay_ms * std.time.ns_per_ms);
+        if (self.bytes.len > 0) _ = std.c.write(self.fd, self.bytes.ptr, self.bytes.len);
+    }
+};
+
+/// Drive the escape decoder over a real pipe. The leading ESC has already been
+/// consumed by the time the decoder is called, so the bytes here are only what
+/// follows it. `queued` is written before the call -- by definition "already
+/// buffered when the ESC was read", the same-burst case. `delayed` arrives
+/// `delay_ms` later, from another thread, which is the segmented case: nothing
+/// at all is readable when the decoder starts.
+///
+/// `escape_time_ms` pins the grace period so no test inherits the host's
+/// `ZCODE_ESCAPE_TIME_MS` or pays the production 50 ms.
+fn escapeDecoderOverPipeSegmented(
+    queued: []const u8,
+    delayed: []const u8,
+    delay_ms: u64,
+    escape_time_ms: i32,
+    out_buf: *std_io.StringBuilder,
+    cursor: *usize,
+) !InputEvent {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    defer _ = std.c.close(fds[0]);
+    // The write end stays open for the whole call: closing it would make poll
+    // report POLLHUP and fake a readable byte that was never typed.
+    defer _ = std.c.close(fds[1]);
+    if (queued.len > 0) _ = std.c.write(fds[1], queued.ptr, queued.len);
+
+    setEscapeTimeMsForTest(escape_time_ms);
+    defer setEscapeTimeMsForTest(null);
+
+    var writer = SegmentWriter{ .fd = fds[1], .bytes = delayed, .delay_ms = delay_ms };
+    var thread: ?std.Thread = null;
+    if (delayed.len > 0) thread = try std.Thread.spawn(.{}, SegmentWriter.run, .{&writer});
+    // Declared last, so it runs first: the thread is joined before either end
+    // of the pipe is closed under it.
+    defer if (thread) |t| t.join();
+
+    return parseEscapeSequenceCursorInternal(fds[0], out_buf, cursor, null, null, false);
+}
+
+/// The same-burst case with a deliberately tiny grace period: these tests are
+/// about what the decoder does with the bytes, not about how long it waits.
+fn escapeDecoderOverPipe(queued: []const u8, out_buf: *std_io.StringBuilder, cursor: *usize) !InputEvent {
+    return escapeDecoderOverPipeSegmented(queued, "", 0, 5, out_buf, cursor);
+}
+
+test "a bare Esc is an Escape once the grace period finds nothing behind it" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // Nothing is buffered and nothing arrives, so the ESC stands alone.
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an arrow key segmented after its Esc still decodes as an arrow key" {
+    // The remote-session regression: a terminal emulator does write a whole
+    // sequence in one `write()`, but that write is not what this process reads.
+    // Over ssh/mosh/tmux/screen the bytes cross a socket and can be segmented
+    // between the ESC and the `[`. Deciding on a zero-timeout poll alone
+    // reported a bare Escape here -- which at an idle empty composer arms the
+    // Esc-Esc rewind picker -- and then typed `[A` into the draft as text.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(
+        InputEvent.history_prev,
+        try escapeDecoderOverPipeSegmented("", "[A", 10, 1000, &buf, &cursor),
+    );
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an SS3 arrow segmented after its Esc still decodes as an arrow key" {
+    // `ESC O B` is the application-keypad framing of Down. `O` is also vim
+    // NORMAL mode's "open line above", so it is guarded -- but the guard has to
+    // be a bounded wait, not a zero-timeout poll, or the same segment boundary
+    // turns a remote Down arrow into Escape plus a literal `OB`.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(
+        InputEvent.history_next,
+        try escapeDecoderOverPipeSegmented("O", "B", 10, 1000, &buf, &cursor),
+    );
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "escape time 0 opts out of the wait, as tmux escape-time 0 does" {
+    // The knob has to actually be a knob: with the grace period disabled the
+    // decoder answers from the burst alone and never blocks, which is the right
+    // trade on a local terminal and the wrong one over ssh.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(
+        InputEvent.escape,
+        try escapeDecoderOverPipeSegmented("", "[A", 10, 0, &buf, &cursor),
+    );
+}
+
+test "the escape-time default is a real grace period, not zero" {
+    // Belt and braces on the knob's default: a build that shipped 0 here would
+    // pass every segmented test above (they pin the value) and still lose arrow
+    // keys over ssh.
+    try testing.expect(DEFAULT_ESCAPE_TIME_MS > 0);
+    try testing.expect(DEFAULT_ESCAPE_TIME_MS <= MAX_ESCAPE_TIME_MS);
+}
+
+test "Esc read in the same burst as the next keystroke keeps both" {
+    // The load-sensitive bug this guards: when the process is descheduled long
+    // enough, the ESC and the keystroke that follows it seconds later are both
+    // sitting in the tty buffer by the time the decoder runs. It used to read
+    // the second byte as an Alt chord -- `ESC I` became the unbound `alt+i` --
+    // and return `.none`, consuming two keystrokes and producing no event. In
+    // vim mode that lost the switch to NORMAL mode AND the `I` command, so the
+    // next characters typed were appended to the draft instead of inserted at
+    // the start of the line.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("I", &buf, &cursor));
+    // The Escape is reported, and the `I` is handed back for the input loop to
+    // decode as its own keystroke rather than swallowed.
+    try testing.expectEqualStrings("I", pendingPushBack());
+    try testing.expectEqualStrings("", buf.items());
+    // Case is preserved: the Alt-chord spelling lowercases the letter, and vim
+    // mode's `I` and `i` are different commands.
+    try testing.expectEqual(@as(u8, 'I'), try readOneByte(std.Io.File.stdin().handle));
+}
+
+test "a fast Esc Esc delivers two Escapes instead of nothing" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("\x1b", &buf, &cursor));
+    try testing.expectEqualStrings("\x1b", pendingPushBack());
+}
+
+test "an unbound Alt chord no longer swallows the key it was built from" {
+    // `alt+j` has no default and no binding here, so the pair must decompose
+    // into Escape plus the raw byte rather than vanishing.
+    clearPushBack();
+    defer clearPushBack();
+    try testing.expectEqual(InputEvent.none, fallbackEventForChord("alt+j"));
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("j", &buf, &cursor));
+    try testing.expectEqualStrings("j", pendingPushBack());
+}
+
+test "an Alt chord with a default still resolves as a chord" {
+    // The decomposition must not cost the Alt chords that mean something:
+    // `alt+p` is the documented model picker.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.model_picker, try escapeDecoderOverPipe("p", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an XTVERSION reply segmented after its DCS header is never typed into the draft" {
+    // The fail-open path this guards. The XTVERSION probe is fired at startup
+    // and answered asynchronously (see `TerminalRawMode.enable`), explicitly so
+    // terminal detection works over SSH -- which is also the transport that can
+    // flush the 2-byte `ESC P` header separately from the payload. Deciding the
+    // framing on a zero-timeout poll pushed the `P` back and reported a bare
+    // Escape, and the reply's body was then typed into the prompt as literal
+    // text like `ghostty 1.3.1` -- the very leak `TerminalRawMode.disable` had
+    // to fix once already.
+    clearPushBack();
+    defer clearPushBack();
+    terminal_caps.resetXtversionNameForTest();
+    defer terminal_caps.resetXtversionNameForTest();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(
+        InputEvent.none,
+        try escapeDecoderOverPipeSegmented("P", ">|xterm.js(5.5.0)\x1b\\", 10, 1000, &buf, &cursor),
+    );
+    try testing.expect(terminal_caps.isXtermJs());
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an OSC reply segmented after its framing byte is still consumed" {
+    clearPushBack();
+    defer clearPushBack();
+    last_response = null;
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(
+        InputEvent.none,
+        try escapeDecoderOverPipeSegmented("", "]11;rgb:0000/0000/0000\x07", 10, 1000, &buf, &cursor),
+    );
+    const taken = takeLastTerminalResponse() orelse return error.TestUnexpectedResult;
+    try testing.expect(taken == .osc);
+    try testing.expectEqual(@as(u32, 11), taken.osc.code);
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an unterminated DCS run is handed back whole, not swallowed" {
+    // The other half of the contract: the assembler may wait, but it must not
+    // keep what it took. A run that no BEL or ST ever closes was keystrokes, so
+    // every byte -- framing byte first -- goes back through the pushback queue
+    // and the ESC is reported as the Escape it was.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("]11;rgb", &buf, &cursor));
+    try testing.expectEqualStrings("]11;rgb", pendingPushBack());
+    try testing.expectEqualStrings("", buf.items());
+}
+
+test "a lone framing byte after Esc is a keystroke, not a framing" {
+    // vim NORMAL mode's `O` (open line above) and `P` (paste before) collide
+    // with the SS3 and DCS framings. With nothing behind them there is no
+    // sequence to assemble, and the OSC assembler in particular would block
+    // reading up to 160 bytes of the line hunting for a terminator.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    for ([_]u8{ 'O', 'P', ']' }) |framing| {
+        clearPushBack();
+        const queued = [_]u8{framing};
+        try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe(&queued, &buf, &cursor));
+        try testing.expectEqual(@as(usize, 1), pendingPushBack().len);
+        try testing.expectEqual(framing, pendingPushBack()[0]);
+    }
+    try testing.expectEqualStrings("", buf.items());
+}
+
+test "an SS3 arrow still decodes when its final byte is in the burst" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.history_next, try escapeDecoderOverPipe("OB", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an arrow key buffered behind the Esc still decodes as a sequence" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.history_prev, try escapeDecoderOverPipe("[A", &buf, &cursor));
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "repl-slash-04: pushed-back type-ahead drives the escape decoder too" {
+    // The `!cmd` probe hands whole sequences back through `pushBackBytes`. The
+    // old decoder polled the tty and never looked at that queue, so an arrow
+    // key typed while a `!cmd` ran was reported as a bare Escape and its `[D`
+    // was then typed into the prompt as literal text.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    pushBackBytes("[D");
+    try testing.expectEqual(InputEvent.cursor_left, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "unreadBytes keeps a whole run ahead of queued type-ahead, in order" {
+    clearPushBack();
+    defer clearPushBack();
+
+    pushBackBytes("YZ");
+    unreadBytes("]11");
+    try testing.expectEqualStrings("]11YZ", pendingPushBack());
+}
+
+test "unreadBytes survives a run that aliases the queue it goes back into" {
+    // The DCS/OSC assembler hands back exactly what it read, and some of those
+    // bytes may have come off this queue rather than off the fd -- so `bytes`
+    // can point into `pushback_buf` while it is being shuffled.
+    clearPushBack();
+    defer clearPushBack();
+
+    pushBackBytes("abcd");
+    const fd = std.Io.File.stdin().handle;
+    try testing.expectEqual(@as(u8, 'a'), try readOneByte(fd));
+    try testing.expectEqual(@as(u8, 'b'), try readOneByte(fd));
+    unreadBytes(pushback_buf[0..2]);
+    try testing.expectEqualStrings("abcd", pendingPushBack());
+}
+
+test "unreadByte puts the byte back in front of queued type-ahead" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // `ESC X Y` all arrive together: ESC is already consumed, `X` names no
+    // chord, and `Y` is still queued behind it. The replayed `X` has to come
+    // out before `Y`, not after it.
+    pushBackBytes("XY");
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("XY", pendingPushBack());
+}
+
 test "readDcsOscResponse consumes an XTVERSION reply and records the terminal name" {
     // Drive readDcsOscResponse over a real pipe: the parser has already
     // consumed the leading ESC and the 'P' framing byte by the time it is
@@ -2161,7 +2703,7 @@ test "readDcsOscResponse consumes an XTVERSION reply and records the terminal na
     _ = std.c.write(fds[1], body.ptr, body.len);
     _ = std.c.close(fds[1]);
 
-    const ev = try readDcsOscResponse(fds[0], 'P');
+    const ev = (try readDcsOscResponse(fds[0], 'P')) orelse return error.TestUnexpectedResult;
     // A response is never user input.
     try std.testing.expectEqual(InputEvent.none, ev);
     try std.testing.expect(terminal_caps.isXtermJs());
@@ -2176,7 +2718,7 @@ test "readDcsOscResponse consumes an OSC reply without leaking and records it" {
     _ = std.c.write(fds[1], body.ptr, body.len);
     _ = std.c.close(fds[1]);
 
-    const ev = try readDcsOscResponse(fds[0], ']');
+    const ev = (try readDcsOscResponse(fds[0], ']')) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(InputEvent.none, ev);
     const taken = takeLastTerminalResponse() orelse return error.TestUnexpectedResult;
     try std.testing.expect(taken == .osc);

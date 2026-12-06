@@ -56,6 +56,24 @@ rm -f ~/.local/bin/zcode && cp zig-out/bin/zcode ~/.local/bin/zcode
 `cp` is the tell. Running `zig-out/bin/zcode` directly confirms the build
 itself is fine.
 
+## Arrow keys type `[A` into the prompt (ssh, mosh, tmux, screen, serial)
+
+An arrow key is `ESC [ A`. The terminal emulator writes all three bytes in one
+`write()`, but over a remote link they cross a socket and can be segmented
+anywhere -- including between the `ESC` and the `[`. zcode waits
+`ZCODE_ESCAPE_TIME_MS` (default 50) for the rest of a sequence when an `ESC`
+arrives with nothing behind it; the same knob as tmux's `escape-time` and vim's
+`ttimeoutlen`. Raise it on a slow or badly jittery link:
+
+```bash
+ZCODE_ESCAPE_TIME_MS=150 zcode
+```
+
+Set it to `0` to opt out of the wait entirely, which makes a bare `Esc` land
+with no latency at all. That is right on a local terminal and wrong on a remote
+one: with no grace period a segmented arrow key is read as a bare `Esc`
+followed by a literal `[A`. Values are capped at 2000 ms.
+
 ## Shell tools are refused
 
 ```
