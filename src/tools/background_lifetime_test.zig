@@ -257,11 +257,17 @@ test "the end-of-run wait covers both ways a command gets backgrounded" {
 // `--print` run whose exit wait ran out, a SIGTERM to zcode, and a SIGHUP.
 //
 // These go through the real `Bash(run_in_background: true)` path -- the real
-// sandbox argv, the real `set -m; nohup` launcher, the real registry -- and
+// sandbox argv, the real `setsid`/`set -m` launcher, the real registry -- and
 // assert by PROCESS GROUP. That is deliberate: `spawnDetachedScript` makes the
 // launched job its own group leader so the reported pid is also the pgid, and
 // the orphan was the GRANDCHILD. A test that only checked the wrapper's pid
 // would have passed throughout.
+//
+// The group leadership itself gets a test of its own below, because all three
+// sweeps are built on it and it is the half that was platform-dependent: when
+// `set -m` was the only mechanism, `leadsOwnGroup` was true on macOS and false
+// under dash with no controlling terminal, so every sweep here passed on one
+// CI leg and left the whole tree running on the other.
 
 /// `kill(-pgid, 0)`: is anything at all left in this process group?
 fn taskGroupAlive(pid: i64) bool {
@@ -327,6 +333,39 @@ fn startNeverEndingBackgroundTask(tmp: *std.testing.TmpDir, dir: []const u8) !i6
     }
     if (!fileExists(tmp, "started.txt")) return error.BackgroundCommandNeverStarted;
     return pid;
+}
+
+test "bench-r22: a run_in_background command leads a process group of its own" {
+    if (!sandbox_mod.hasShellSandboxBackend(profile)) return error.SkipZigTest;
+    detached_commands.resetForTest();
+    defer detached_commands.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try test_helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const pid = try startNeverEndingBackgroundTask(&tmp, dir);
+    defer std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.KILL) catch {};
+
+    // THE invariant every sweep in `core/detached_commands.zig` is built on,
+    // asserted directly rather than inferred from a sweep that worked. All
+    // three sweeps refuse to signal a pid that fails this -- correctly, since a
+    // non-leader pid is a pid that may have been reused -- so when it is false
+    // the orphan sweep is a silent no-op and the command runs forever.
+    //
+    // It was false on Linux. `set -m` only groups a background job in a shell
+    // that could take a controlling terminal, so under dash in a `--print` run
+    // or a CI job the wrapper stayed in the launcher's group; bash on macOS
+    // grouped it anyway. `spawnDetachedScript` now reaches the wrapper through
+    // `setsid` where there is one, which groups it with no terminal and
+    // without changing the pid that `$!` reported.
+    try testing.expect(detached_commands.leadsOwnGroup(@intCast(pid)));
+    try testing.expect(detached_commands.mayBeSignalled(@intCast(pid)));
+
+    // And the group really is the whole tree, not just the wrapper: the
+    // grandchild spinner is what the sweeps have to reach.
+    try testing.expect(taskGroupAlive(pid));
 }
 
 test "bench-r22: the end-of-run exit path leaves no background command behind" {

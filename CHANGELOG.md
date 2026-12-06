@@ -378,6 +378,28 @@ the file tools disagreed about the documented write set.
   call `stdio_servers.killTrackedGroups()`; the stale comment claiming MCP/LSP
   stdio servers are unreachable from a signal handler is replaced by what now
   happens and why.
+- fix(bash): a `run_in_background` command is put in a process group of its own
+  on every platform, which is what all three sweeps above are built on.
+  `set -m` was the whole mechanism and it is conditional: POSIX only requires a
+  job-control shell to group a background job, and a shell takes job control
+  when it can take a controlling terminal — so dash, which is `/bin/sh` on
+  Debian and Ubuntu, did nothing for it in a `--print` run or a CI job, while
+  bash on macOS grouped the job anyway. The wrapper therefore stayed in the
+  launcher's group on Linux, `leadsOwnGroup` could not prove zcode owned the
+  pid and correctly refused to signal, and the sweep was a silent no-op: the
+  run reported stopping the command at the background time limit and left the
+  whole tree running under pid 1. `spawnDetachedScript` now reaches the wrapper
+  through `setsid`, which groups it with no terminal and, because it is reached
+  by `exec`, without changing the pid `$!` reported; `set -m` stays as the
+  fallback where there is no `setsid`, and the two are exclusive because GNU
+  `setsid` fails with EPERM on a process that already leads a group. Caught by
+  the lane's own new `cli_smoke.sh` probes on ubuntu-latest, where the runner
+  also reported terminating the orphaned `sh` and `sleep` processes itself.
+- Tests: `tools/background_lifetime_test.zig` asserts the invariant directly --
+  a real `run_in_background` command satisfies `leadsOwnGroup` and
+  `mayBeSignalled`, and its group holds the grandchild -- rather than inferring
+  it from a sweep that happened to work. The three sweep tests passed
+  throughout on macOS, which is what hid the hole.
 
 #### Benchmark and release
 

@@ -91,8 +91,10 @@ extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 ///
 /// This is the question that makes a group send safe, and the registry is the
 /// reason it has to be asked. Every pid that legitimately reaches a slot was
-/// spawned by `task.spawnDetachedScript` under `set -m`, so it is its own
-/// process-group leader by construction; a slot holding a pid that is NOT a
+/// spawned by `task.spawnDetachedScript` through `setsid` (or `set -m` where
+/// there is no `setsid`), so it is its own process-group leader by
+/// construction -- see that function for why the two mechanisms are not
+/// interchangeable; a slot holding a pid that is NOT a
 /// group leader is holding a pid that is no longer the command it was
 /// registered for. The ordinary way that happens is pid reuse: the command
 /// exits, nothing clears the slot, and the kernel hands the number to an
@@ -175,9 +177,10 @@ fn sleepNs(ns: u64) void {
 
 /// SIGTERM (or SIGKILL) a background command's whole process group.
 ///
-/// `spawnDetachedScript` launches every `run_in_background` command under
-/// `set -m`, so the pid it reports back is ALSO that command's process-group
-/// id: the group holds the wrapper `/bin/sh .zcode/state/task-runs/N.sh`, the
+/// `spawnDetachedScript` launches every `run_in_background` command as its own
+/// process-group leader, so the pid it reports back is ALSO that command's
+/// process-group id: the group holds the wrapper `/bin/sh
+/// .zcode/state/task-runs/N.sh`, the
 /// shell-snapshot shim it sources, and whatever the command itself forked.
 /// `kill(-pid)` is therefore the only send that reaches the actual work --
 /// signalling the bare pid takes the wrapper down and leaves the

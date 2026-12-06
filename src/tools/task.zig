@@ -1655,8 +1655,10 @@ fn isProcessRunning(allocator: std.mem.Allocator, cwd: []const u8, pid: i64) boo
 /// Signals the explicit DESCENDANT SET, enumerated before anything is
 /// signalled. The previous version addressed only the process GROUP
 /// (`kill -TERM -<pid>`), which assumed `spawnDetachedScript`'s launcher shell
-/// had put the wrapper in a group of its own via `set -m`. On Linux it does
-/// not reliably do so, and the failure is silent and total: the group signal
+/// had put the wrapper in a group of its own via `set -m`. On Linux it did
+/// not reliably do so -- `spawnDetachedScript` reaches the wrapper through
+/// `setsid` for exactly that reason now -- and the failure was silent and
+/// total: the group signal
 /// is a no-op ESRCH, only the bare wrapper pid is TERMed, the wrapper exits,
 /// the real command is reparented to pid 1 and keeps running, and the wait
 /// loop -- which only ever asked about the group and the wrapper -- sees the
@@ -2326,22 +2328,43 @@ fn spawnDetachedScript(allocator: std.mem.Allocator, cwd: []const u8, script_pat
     defer allocator.free(script_q);
     const output_q = try helpers.shellQuoteAlloc(allocator, output_path);
     defer allocator.free(output_q);
-    // `set -m` (monitor mode) is what makes the task killable. POSIX
-    // requires a shell with job control enabled to place each background
-    // job in its OWN process group, so the recorded `$!` is both the
-    // wrapper shell's pid AND its pgid, and `kill -<pid>` reaches the
-    // command and every grandchild it started.
+    // The recorded `$!` must be both the wrapper shell's pid AND its pgid,
+    // because `kill -<pid>` on that group is the only send that reaches the
+    // command and every grandchild it started. Without a group of its own the
+    // backgrounded wrapper inherits the launcher's -- ultimately zcode's --
+    // and stopping a task could only TERM the wrapper:
+    // `Bash(command="npm run dev", run_in_background=true)` left the dev
+    // server and its children alive, reparented to pid 1, while TaskStop
+    // reported `status=stopped`. Signalling the inherited group was never an
+    // option: that group is zcode's, and `kill(-pgid)` on it kills zcode.
     //
-    // Without it the backgrounded wrapper inherited the launcher's process
-    // group (ultimately zcode's own), so stopping a task could only TERM
-    // the wrapper: `Bash(command="npm run dev", run_in_background=true)`
-    // left the dev server and its children alive, reparented to pid 1,
-    // while TaskStop reported `status=stopped`. Signalling the inherited
-    // group was never an option -- that group is zcode's.
+    // `set -m` (monitor mode) was the whole mechanism, and it is NOT reliable:
+    // POSIX only requires a job-control shell to group background jobs, and a
+    // shell enables job control when it can take a controlling terminal. dash
+    // -- `/bin/sh` on Debian and Ubuntu -- therefore does nothing for `set -m`
+    // in a run with no tty, which is every `--print` run and every CI job.
+    // bash (`/bin/sh` on macOS) groups the job anyway, so the hole was
+    // invisible on one platform and total on the other: the group send was a
+    // no-op ESRCH, the sweep could not prove it owned the pid and refused to
+    // signal at all, and a `--print` run left the whole tree running under pid
+    // 1. Observed on ubuntu-latest; `core/detached_commands.zig`'s
+    // `leadsOwnGroup` is the check that (correctly) refused.
+    //
+    // `setsid` does it unconditionally and with no terminal: it puts the
+    // process in a new session, hence a new process group it leads, and
+    // because it is reached through `exec` the pid never changes -- so `$!` is
+    // still the wrapper, and now provably `getpgid($!) == $!`. It is not
+    // present on macOS, where `set -m` is kept as the fallback that works
+    // there. The two are deliberately exclusive: GNU `setsid` without
+    // `--fork` fails with EPERM when the process is ALREADY a group leader,
+    // so running it under a shell that had grouped the job would kill the
+    // command instead of detaching it.
     const launch = try std.fmt.allocPrint(
         allocator,
-        "set -m; nohup /bin/sh {s} > {s} 2>&1 & echo $!",
-        .{ script_q, output_q },
+        "if command -v setsid >/dev/null 2>&1; then " ++
+            "nohup setsid /bin/sh {s} > {s} 2>&1 & echo $!; " ++
+            "else set -m; nohup /bin/sh {s} > {s} 2>&1 & echo $!; fi",
+        .{ script_q, output_q, script_q, output_q },
     );
     defer allocator.free(launch);
 
