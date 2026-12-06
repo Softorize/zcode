@@ -85,6 +85,8 @@ const hook_events_mod = @import("../core/hook_events.zig");
 const permission_events = @import("../core/permission_events.zig");
 const hook_notice = @import("../core/hook_notice.zig");
 const repl_mod = @import("../cli/repl.zig");
+const repl_help = @import("../cli/repl_help.zig");
+const command_inventory = @import("../core/command_inventory.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
 /// The SDK transport selection resolved from CliOptions. Built by `resolve`
@@ -404,33 +406,22 @@ fn buildToolEventsFrom(
     return out;
 }
 
-/// True for the model-facing names the subagent-launcher tool is dispatched
-/// under (tools-01: "Agent" is reference-exact; "AgentRun"/"agent_run" are
-/// zcode's legacy dispatch-only synonyms -- see agent_tools.isAgentRunTool).
-/// headless-sdk-16: the current, sorted, allocator-owned list of skill/
-/// command names visible at `cwd` (read-only use of `core/skills.list` --
-/// the actual discovery logic is that module's, not duplicated here).
-/// Caller frees with `freeOwnedStrings`.
-fn snapshotSortedSkillNames(allocator: std.mem.Allocator, cwd: []const u8) ![][]u8 {
-    const specs = try skills_mod.list(allocator, cwd);
-    defer skills_mod.freeList(allocator, specs);
-
-    const names = try allocator.alloc([]u8, specs.len);
-    var filled: usize = 0;
-    errdefer {
-        for (names[0..filled]) |n| allocator.free(n);
-        allocator.free(names);
-    }
-    for (specs) |s| {
-        names[filled] = try allocator.dupe(u8, s.name);
-        filled += 1;
-    }
-    std.mem.sort([]u8, names, {}, struct {
-        fn lessThan(_: void, a: []u8, b: []u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
-    return names;
+/// headless-sdk-16 / bench-r23: the `slash_commands` array `system:init`
+/// published, re-gathered now -- the sorted list `commands_changed` compares
+/// against and resends in full. Caller frees with `freeOwnedStrings`.
+fn snapshotPublishedCommandNames(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    disable_slash_commands: bool,
+) ![][]u8 {
+    var inv = try command_inventory.collect(allocator, cwd, repl_help.builtin_slash_names, .{
+        .disable_slash_commands = disable_slash_commands,
+    });
+    // Hand the `slash_commands` half to the caller and drop the other.
+    const out = inv.slash_commands;
+    inv.slash_commands = &.{};
+    inv.deinit(allocator);
+    return out;
 }
 
 /// Exact-equality check for two sorted name lists (same length, same names in
@@ -444,6 +435,9 @@ fn skillNameListsEqual(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
+/// True for the model-facing names the subagent-launcher tool is dispatched
+/// under (tools-01: "Agent" is reference-exact; "AgentRun"/"agent_run" are
+/// zcode's legacy dispatch-only synonyms -- see agent_tools.isAgentRunTool).
 fn isAgentToolName(name: []const u8) bool {
     return std.mem.eql(u8, name, "Agent") or std.mem.eql(u8, name, "AgentRun") or std.mem.eql(u8, name, "agent_run");
 }
@@ -2123,6 +2117,11 @@ const InitBuf = struct {
     /// The owned strings `plugin_errors` borrows from.
     plugin_load_errors: []plugins_mod.LoadError = &.{},
     uuid: []u8 = &.{},
+    /// The published `skills` / `slash_commands` arrays. Owned by
+    /// `command_inventory`; the `[]const u8` views below borrow from it.
+    inventory: command_inventory.Inventory = .{},
+    skills_view: [][]const u8 = &.{},
+    slash_commands_view: [][]const u8 = &.{},
 
     fn deinit(self: *InitBuf, allocator: std.mem.Allocator) void {
         self.tools.deinit(allocator);
@@ -2135,6 +2134,9 @@ const InitBuf = struct {
         if (self.plugin_specs.len > 0) allocator.free(self.plugin_specs);
         if (self.plugin_load_errors.len > 0) plugins_mod.freeLoadErrors(allocator, self.plugin_load_errors);
         if (self.uuid.len > 0) allocator.free(self.uuid);
+        if (self.skills_view.len > 0) allocator.free(self.skills_view);
+        if (self.slash_commands_view.len > 0) allocator.free(self.slash_commands_view);
+        self.inventory.deinit(allocator);
     }
 };
 
@@ -2377,6 +2379,25 @@ pub fn buildInitInfo(
 
     buf.uuid = try uuid_mod.allocV4(allocator);
 
+    // bench-r23: the `skills` / `slash_commands` halves of the documented init
+    // contract. Both were left at `InitInputs`'s `&.{}` default, so every
+    // stream-json run published two empty arrays -- and an empty array passes
+    // "is an array", which is all any assertion over these fields had asked.
+    // `core/command_inventory.zig` owns what goes in them and which documented
+    // switch takes an entry away; the built-in command registry is passed in
+    // from `cli/repl_help.zig`, the comptime list `/help` and the "/" menu
+    // already render. A discovery failure here must not fail the init event,
+    // same as a failed MCP or plugin listing above.
+    if (command_inventory.collect(allocator, rc.cwd, repl_help.builtin_slash_names, .{
+        .disable_slash_commands = rc.cfg.disable_slash_commands,
+    })) |inv| {
+        buf.inventory = inv;
+        buf.skills_view = try allocator.alloc([]const u8, inv.skills.len);
+        for (inv.skills, 0..) |n, i| buf.skills_view[i] = n;
+        buf.slash_commands_view = try allocator.alloc([]const u8, inv.slash_commands.len);
+        for (inv.slash_commands, 0..) |n, i| buf.slash_commands_view[i] = n;
+    } else |_| {}
+
     return messages.buildInit(.{
         .session_id = session_id,
         .model = model,
@@ -2386,6 +2407,8 @@ pub fn buildInitInfo(
         .tools = buf.tools.items,
         .mcp_servers = buf.mcp_servers.items,
         .mcp_server_errors = buf.mcp_server_errors.items,
+        .slash_commands = buf.slash_commands_view,
+        .skills = buf.skills_view,
         .plugins = buf.plugins.items,
         .plugin_errors = buf.plugin_errors.items,
         .api_key_source = apiKeySource(),
@@ -3530,8 +3553,9 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         }
 
         /// headless-sdk-16: a real, working "mid-session change" detector.
-        /// Snapshots the skill/command names visible at `cwd` right now and
-        /// compares them against the previous turn's snapshot; on an actual
+        /// Snapshots the published slash-command inventory at `cwd` right now
+        /// -- the same list `system:init` carried, skills, custom commands and
+        /// built-ins alike -- and compares it against the previous turn's; on an actual
         /// difference, emits `commands_changed` with the full new list
         /// (never a diff -- matches the reference's "clients should REPLACE
         /// their cached command list" contract) and writes it via `self.
@@ -3541,7 +3565,12 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
         /// otherwise-successful turn.
         fn maybeEmitCommandsChanged(self: *Self, cwd: []const u8, session_id: []const u8) void {
             const allocator = self.rc.allocator;
-            const fresh = snapshotSortedSkillNames(allocator, cwd) catch return;
+            // bench-r23: the SAME list `system:init` published, not the
+            // skill-only snapshot this used to take. The documented contract
+            // is "clients should REPLACE their cached command list", so a
+            // delta that named only the skills would have a host throw away
+            // every built-in and custom command it was handed at init.
+            const fresh = snapshotPublishedCommandNames(allocator, cwd, self.rc.cfg.disable_slash_commands) catch return;
 
             if (self.has_command_baseline and !skillNameListsEqual(self.known_command_names, fresh)) {
                 emit: {
@@ -5933,6 +5962,61 @@ test "LIVE: --output-format stream-json emits system:init first then result" {
     var last = try std.json.parseFromSlice(std.json.Value, alloc, lines.items[lines.items.len - 1], .{});
     defer last.deinit();
     try testing.expectEqualStrings("result", last.value.object.get("type").?.string);
+}
+
+test "LIVE bench-r23: the init event publishes a real skill and slash-command inventory" {
+    // SDKSystemMessage documents `slash_commands: string[]` and
+    // `skills: string[]` on the init message. `buildInitInfo` gathered neither,
+    // so both kept `InitInputs`'s `&.{}` default and every stream-json run
+    // published two empty arrays -- which satisfies "is an array", the only
+    // thing any assertion over these fields had ever checked. This test is the
+    // one that cannot pass vacuously: it names entries that must be there.
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    _ = try runOutput(h.runContext(), .stream_json, "hello", Sink{ .sb = &buf });
+
+    const nl = std.mem.indexOfScalar(u8, buf.items(), '\n') orelse return error.NoInitLine;
+    var first = try std.json.parseFromSlice(std.json.Value, alloc, buf.items()[0..nl], .{});
+    defer first.deinit();
+    try testing.expectEqualStrings("init", first.value.object.get("subtype").?.string);
+
+    const skills = first.value.object.get("skills").?.array.items;
+    const slash = first.value.object.get("slash_commands").?.array.items;
+    try testing.expect(skills.len > 0);
+    try testing.expect(slash.len > 0);
+
+    const Has = struct {
+        fn in(items: []const std.json.Value, want: []const u8) bool {
+            for (items) |v| {
+                if (v == .string and std.mem.eql(u8, v.string, want)) return true;
+            }
+            return false;
+        }
+    };
+    // A bundled skill, and the setup checkup the two documented switches
+    // treat differently (see core/command_inventory.zig).
+    try testing.expect(Has.in(skills, "claude-api"));
+    try testing.expect(Has.in(skills, "doctor"));
+    try testing.expect(Has.in(slash, "claude-api"));
+    try testing.expect(Has.in(slash, "doctor"));
+    // A built-in command that is not a skill.
+    try testing.expect(Has.in(slash, "clear"));
 }
 
 test "LIVE headless-sdk-missed-185: --enable-auth-status emits a real auth_status message after init" {

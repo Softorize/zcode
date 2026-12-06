@@ -424,7 +424,15 @@ pub fn renderDynamicSystemPolicy(
     // before the first request is built, so by the time the model sees the
     // turn the command has already become prose. Listing 53 commands nobody
     // can invoke is pure prefill.
-    if (!is_headless) {
+    //
+    // bench-r23: and not under a bundled-skills lockdown. `disableBundledSkills`
+    // is documented as "Claude Code removes bundled skills and workflows
+    // entirely, while built-in commands such as `/init` stay typable but are
+    // HIDDEN FROM THE MODEL" -- this section is the only place zcode tells the
+    // model what the built-in commands are, so it is the only place that second
+    // clause can be honoured. The commands stay dispatchable; the model simply
+    // stops being handed the catalogue.
+    if (!is_headless and !@import("skill_settings.zig").bundledSkillsDisabled(allocator, cwd)) {
         const repl_help = @import("../cli/repl_help.zig");
         const commands_section = repl_help.buildAvailableCommandsSection(allocator) catch |err| blk: {
             std.log.debug("prompt: available-commands section build failed: {s}", .{@errorName(err)});
