@@ -43,13 +43,23 @@ Each plugin directory must contain a `plugin.json` manifest.
   relative to the plugin root) or `content` (the body inline, so a plugin can
   ship a command with no file at all). An entry may also carry `description`,
   `argumentHint`, `model` and `allowedTools`, which win over the `source`
-  file's frontmatter. Declaring the key REPLACES the default `commands/` scan:
-  to keep the folder and add more, list it (`["./commands/", "./extras/"]`).
+  file's frontmatter. Declaring a command this way REPLACES the default
+  `commands/` scan: to keep the folder and add more, list it
+  (`["./commands/", "./extras/"]`). A refusal is part of that replacement --
+  a declared path that is rejected drops its command and does NOT fall back to
+  `commands/`, or the rejection would load the very file it refused.
   Every declared path must resolve inside the plugin root and must exist; one
   that escapes as written, escapes through a symlink, or -- on macOS and Linux
   -- contains a backslash anywhere in it is refused, and the plugin loads
-  without that command. The legacy `[{ "name", "description" }]` metadata
-  array below still parses, and contributes listing metadata only.
+  without that command.
+
+  What replaces the scan is a value that declares a command: a path string, an
+  array holding at least one path string, or an object map. A value that
+  declares none does not, so `commands/` keeps working under it: the legacy
+  `[{ "name", "description" }]` metadata array shown in the example above
+  (which still parses, and contributes listing metadata only), an empty array,
+  `null`, and a malformed scalar. An array object that carries a `source` or
+  `content` of its own is a real declaration and does replace the scan.
 - `lspServers`: optional array of language-server configs (see below).
 
 ## LSP servers (`lspServers`)

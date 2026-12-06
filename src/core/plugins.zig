@@ -1326,6 +1326,9 @@ fn parseEventArray(allocator: std.mem.Allocator, value: ?std.json.Value) ![]Plug
 /// Owned by the caller, which moves the three fields straight onto the
 /// `PluginSpec` (so a partial result is freed only by `PluginSpec.deinit`).
 const ParsedCommands = struct {
+    /// Whether the value DECLARED a command, which is what retires the
+    /// `commands/` convention -- not whether the key was present. See
+    /// `parseCommands`.
     declared: bool,
     paths: []const []const u8,
     entries: []PluginCommand,
@@ -1342,10 +1345,26 @@ const ParsedCommands = struct {
 /// An array may mix path strings with the legacy `{name, description}`
 /// metadata objects zcode accepted before, so neither shape has to be guessed
 /// from the other. A malformed value yields nothing rather than failing the
-/// whole manifest -- same contract as `parseHookMatchers` -- but note that
-/// `declared` is still true for it: the key's presence is what retires the
-/// `commands/` convention, so a manifest that declares garbage gets no
-/// commands rather than the directory's.
+/// whole manifest -- same contract as `parseHookMatchers`.
+///
+/// `declared` answers a narrower question than "was the key present": did the
+/// value declare something that can YIELD a command? Only then does the key
+/// replace the default `commands/` scan, and only then is a refusal
+/// authoritative -- a rejection that still leaves the walk running is not a
+/// rejection, so a declared path that is refused contributes nothing rather
+/// than falling back to the very file the refusal was about. The string form,
+/// an array holding at least one path string or at least one named entry with
+/// a body, and the object map all declare. These do NOT:
+///
+///   - the legacy metadata array alone, which "contributes listing metadata
+///     only" and is this repo's own documented example: a plugin that follows
+///     `docs/PLUGIN_API.md` AND ships `commands/` must keep its commands,
+///   - an empty array and an empty object: nothing declared, nothing refused,
+///   - a JSON `null` and any non-string/array/object scalar.
+///
+/// Fail *open* for those: refusing them would delete working commands over a
+/// key that asked for nothing, which is a strictly worse failure than loading
+/// a folder whose owner never said to stop loading it.
 fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) !ParsedCommands {
     const v = value orelse return .{ .declared = false, .paths = &.{}, .entries = &.{} };
 
@@ -1360,17 +1379,35 @@ fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) !ParsedCo
         entries.deinit();
     }
 
+    var declared = false;
     switch (v) {
-        .string => |s| try path_list.append(try allocator.dupe(u8, s)),
+        .string => |s| {
+            declared = true;
+            try path_list.append(try allocator.dupe(u8, s));
+        },
         .array => |items| for (items.items) |item| switch (item) {
-            .string => |s| try path_list.append(try allocator.dupe(u8, s)),
+            .string => |s| {
+                declared = true;
+                try path_list.append(try allocator.dupe(u8, s));
+            },
             .object => |obj| {
                 const name = getString(obj, "name") orelse continue;
+                // A named array object that points at a body declares a real
+                // command; the legacy `{name, description}` metadata shape
+                // names no body, so it declares nothing. An entry that sets
+                // BOTH still declares -- it fails validation, and that
+                // refusal has to stick.
+                if (getString(obj, "source") != null or getString(obj, "content") != null) {
+                    declared = true;
+                }
                 try entries.append(try parseCommandEntry(allocator, name, obj));
             },
             else => continue,
         },
+        // The object map is the one shape whose keys ARE command names, so
+        // any key declares a command even when its value fails validation.
         .object => |map| {
+            declared = map.count() > 0;
             var it = map.iterator();
             while (it.next()) |kv| {
                 if (kv.value_ptr.* != .object) continue;
@@ -1387,7 +1424,7 @@ fn parseCommands(allocator: std.mem.Allocator, value: ?std.json.Value) !ParsedCo
     const owned_paths = try path_list.toOwnedSlice();
     errdefer freeStringList(allocator, owned_paths);
     return .{
-        .declared = true,
+        .declared = declared,
         .paths = owned_paths,
         .entries = try entries.toOwnedSlice(),
     };
@@ -1675,19 +1712,32 @@ test "parseCommands reads every documented shape of the commands key" {
         json: []const u8,
         paths: usize,
         entries: usize,
+        /// Whether this shape retires the `commands/` convention -- true only
+        /// when the value declares something that could yield a command.
+        declared: bool,
     };
     const cases = [_]Case{
         // A single path.
-        .{ .json = "\"./commands/\"", .paths = 1, .entries = 0 },
+        .{ .json = "\"./commands/\"", .paths = 1, .entries = 0, .declared = true },
         // An array of paths, the documented way to keep the default folder.
-        .{ .json = "[\"./commands/\", \"./extras/audit.md\"]", .paths = 2, .entries = 0 },
+        .{ .json = "[\"./commands/\", \"./extras/audit.md\"]", .paths = 2, .entries = 0, .declared = true },
         // An object map.
-        .{ .json = "{\"about\":{\"content\":\"hi\"},\"brief\":{\"source\":\"./b.md\"}}", .paths = 0, .entries = 2 },
+        .{ .json = "{\"about\":{\"content\":\"hi\"},\"brief\":{\"source\":\"./b.md\"}}", .paths = 0, .entries = 2, .declared = true },
         // The legacy metadata array zcode accepted before still parses, and
         // mixes with path strings without either shape guessing the other.
-        .{ .json = "[\"./commands/\", {\"name\":\"demo.review\"}]", .paths = 1, .entries = 1 },
-        // A shape with no meaning yields nothing -- but it is still declared.
-        .{ .json = "42", .paths = 0, .entries = 0 },
+        // The path string is a declaration, so this value is one.
+        .{ .json = "[\"./commands/\", {\"name\":\"demo.review\"}]", .paths = 1, .entries = 1, .declared = true },
+        // An array object that carries a body declares a real command too.
+        .{ .json = "[{\"name\":\"about\",\"content\":\"hi\"}]", .paths = 0, .entries = 1, .declared = true },
+        // The legacy array ALONE declares no body: it "contributes listing
+        // metadata only", so it cannot replace the folder it says nothing
+        // about.
+        .{ .json = "[{\"name\":\"demo.review\",\"description\":\"d\"}]", .paths = 0, .entries = 1, .declared = false },
+        // Neither does an empty array, a JSON null, or a scalar.
+        .{ .json = "[]", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "null", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "42", .paths = 0, .entries = 0, .declared = false },
+        .{ .json = "{}", .paths = 0, .entries = 0, .declared = false },
     };
 
     for (cases) |case| {
@@ -1700,7 +1750,7 @@ test "parseCommands reads every documented shape of the commands key" {
             for (got.entries) |*e| e.deinit(allocator);
             allocator.free(got.entries);
         }
-        try testing.expect(got.declared);
+        try testing.expectEqual(case.declared, got.declared);
         try testing.expectEqual(case.paths, got.paths.len);
         try testing.expectEqual(case.entries, got.entries.len);
     }

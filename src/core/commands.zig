@@ -235,9 +235,11 @@ pub fn list(allocator: std.mem.Allocator, cwd: []const u8) ![]CommandSpec {
 /// object map of command name to `source` or `content`" and says it "Replaces
 /// the default `commands/` scan": "If a plugin has a default folder such as
 /// `commands/` and also sets the manifest key that replaces it, Claude Code
-/// loads the manifest paths and not the folder." So a manifest that declares
-/// `commands` is authoritative here and the walk below does not run for it --
-/// see `appendDeclaredPluginCommands`.
+/// loads the manifest paths and not the folder." So a manifest that declares a
+/// command is authoritative here and the walk below does not run for it -- see
+/// `appendDeclaredPluginCommands`. A `commands` key that declares no command
+/// replaces nothing (`plugins.zig`'s `parseCommands` decides which values
+/// those are), so the walk still runs under it.
 ///
 /// A disabled plugin contributes nothing. Per-plugin failures are swallowed so
 /// one unreadable plugin root cannot empty the whole command listing.
@@ -257,11 +259,15 @@ fn appendPluginCommands(
             .workspace => .workspace,
         };
 
-        // The declaration replaces the convention. Note that this branch is
-        // taken on the KEY's presence, not on whether it yielded anything: a
-        // manifest whose only declared path was refused contributes no
-        // commands, rather than falling back to `commands/` and loading the
-        // very file the refusal was about.
+        // The declaration replaces the convention. This branch is taken on
+        // whether the key DECLARED a command, not on whether that declaration
+        // then yielded one: a manifest whose only declared path was refused
+        // contributes no commands, rather than falling back to `commands/`
+        // and loading the very file the refusal was about. A value that
+        // declares nothing at all -- the legacy metadata array, `[]`, `null`,
+        // a scalar -- is not a declaration and leaves this plugin's
+        // `commands/` folder exactly where it was; `parseCommands` draws that
+        // line.
         if (plugin.commands_declared) {
             appendDeclaredPluginCommands(allocator, out, &plugin, scope) catch continue;
             continue;
@@ -1825,6 +1831,101 @@ test "bench-r23: a manifest commands key replaces the default commands directory
     defer freeList(allocator, listed);
     try testing.expect(findInList(listed, "benchreplace:declared") != null);
     try testing.expect(findInList(listed, "benchreplace:conventional") == null);
+}
+
+test "bench-r23 fix-up: a legacy commands metadata array leaves the commands/ folder alone" {
+    // The metadata array is this repo's OWN documented example
+    // (`docs/PLUGIN_API.md`) and, by that document's words, "contributes
+    // listing metadata only" -- it names no body, so it cannot replace
+    // anything. Only a shape that can actually yield a command takes over
+    // from the `commands/` convention; otherwise every plugin written against
+    // the old example silently loses the slash commands it shipped.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try writeUserPluginManifest(&tmp, "plug",
+        \\{
+        \\  "name": "benchlegacy",
+        \\  "version": "0.0.1",
+        \\  "commands": [
+        \\    { "name": "benchlegacy.quick", "description": "Fast review template" }
+        \\  ]
+        \\}
+    );
+    try writePluginFile(&tmp, "plug", "commands/conventional.md", "Conventional body.\n");
+
+    var fx = try ManifestFixture.init(&tmp);
+    defer fx.deinit();
+
+    const listed = try list(allocator, fx.cwd);
+    defer freeList(allocator, listed);
+    try testing.expect(findInList(listed, "benchlegacy:conventional") != null);
+}
+
+test "bench-r23 fix-up: a commands key that declares nothing leaves the commands/ folder alone" {
+    // An empty array, a JSON `null` and a malformed scalar all declare no
+    // command and refuse none, so there is nothing for them to be
+    // authoritative about. Fail *open* here specifically: the alternative is
+    // deleting working commands over a key that says nothing.
+    const allocator = testing.allocator;
+    const inert = [_][]const u8{ "[]", "null", "42", "{}" };
+    for (inert) |value| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const env_mod = @import("env.zig");
+        defer env_mod.clearOverrides();
+
+        const manifest = try std.fmt.allocPrint(allocator,
+            \\{{
+            \\  "name": "benchinert",
+            \\  "version": "0.0.1",
+            \\  "commands": {s}
+            \\}}
+        , .{value});
+        defer allocator.free(manifest);
+        try writeUserPluginManifest(&tmp, "plug", manifest);
+        try writePluginFile(&tmp, "plug", "commands/conventional.md", "Conventional body.\n");
+
+        var fx = try ManifestFixture.init(&tmp);
+        defer fx.deinit();
+
+        const listed = try list(allocator, fx.cwd);
+        defer freeList(allocator, listed);
+        try testing.expect(findInList(listed, "benchinert:conventional") != null);
+    }
+}
+
+test "bench-r23 fix-up: an array entry that carries a body is still authoritative" {
+    // The flip side: an array object that sets `source` or `content` declares
+    // a real command, so it keeps the lane's rule -- the declaration replaces
+    // the folder, and a refused declaration does not fall back to it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+
+    try writeUserPluginManifest(&tmp, "plug",
+        \\{
+        \\  "name": "benchmixed",
+        \\  "version": "0.0.1",
+        \\  "commands": [
+        \\    { "name": "about", "content": "Inline body." }
+        \\  ]
+        \\}
+    );
+    try writePluginFile(&tmp, "plug", "commands/conventional.md", "Conventional body.\n");
+
+    var fx = try ManifestFixture.init(&tmp);
+    defer fx.deinit();
+
+    const listed = try list(allocator, fx.cwd);
+    defer freeList(allocator, listed);
+    try testing.expect(findInList(listed, "benchmixed:about") != null);
+    try testing.expect(findInList(listed, "benchmixed:conventional") == null);
 }
 
 test "bench-r23: a manifest commands path array keeps the default folder when it lists it" {
