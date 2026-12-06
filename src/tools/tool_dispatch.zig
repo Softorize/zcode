@@ -580,6 +580,17 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
                 .{ cmd, reason },
             );
         }
+        // A backgrounded command is still an invocation, so it is charged
+        // against CLAUDE_CODE_SCRIPT_CAPS exactly like a foreground one. The
+        // foreground path charges inside `shell_tool.runWithSnapshotEnvAndTools`;
+        // this branch never reaches it, so it charges here instead.
+        switch (try shell_tool.chargeScriptCaps(allocator, cmd)) {
+            .allowed => {},
+            .refused => |cap| {
+                defer allocator.free(cap.key);
+                return shell_tool.formatScriptCapRefusal(allocator, cmd, cap.key, cap.limit);
+            },
+        }
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
         defer if (title_owned) |buf| allocator.free(buf);
         const title = title_owned orelse "shell background task";

@@ -11,6 +11,7 @@ const credential_sentinel = @import("../core/credential_sentinel.zig");
 const http_common = @import("../providers/common.zig");
 const hint_protocol = @import("../core/hint_protocol.zig");
 const tool_helpers = @import("helpers.zig");
+const tool_error = @import("tool_error.zig");
 const security = @import("bash_security.zig");
 const bash_ast = @import("../core/bash_ast.zig");
 const command_semantics = @import("../core/command_semantics.zig");
@@ -51,6 +52,9 @@ const SettingsEnv = []const config_mod.EnvPair;
 //                                     argument in `$1`
 //   CLAUDE_CODE_SUBPROCESS_ENV_SCRUB  turns the credential scrub on for every
 //                                     Bash child, sandboxed or not
+//   CLAUDE_CODE_SCRIPT_CAPS           caps how many times a named script may
+//                                     be invoked this session, and is in
+//                                     force only while the scrub is on
 //
 // None of them belongs on `core/managed_security.zig`'s `SAFE_ENV_VARS`: a
 // managed config file that sets CLAUDE_CODE_SHELL_PREFIX or CLAUDE_ENV_FILE is
@@ -111,6 +115,198 @@ fn shellPrefix() ?[]const u8 {
 /// environment whenever nothing else happened to need a custom env map.
 pub fn subprocessEnvScrubEnabled() bool {
     return env_mod.isEnvTruthy("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+}
+
+// ── CLAUDE_CODE_SCRIPT_CAPS: per-session invocation caps ─────────────────
+//
+// The other half of the control `subprocessEnvScrubEnabled` reads. Documented
+// (env-vars reference): "JSON object limiting how many times specific scripts
+// may be invoked per session when `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is set.
+// Keys are substrings matched against the command text; values are integer
+// call limits. For example, `{"deploy.sh": 2}` allows `deploy.sh` to be called
+// at most twice. Matching is substring-based so shell-expansion tricks like
+// `./scripts/deploy.sh $(evil)` still count against the cap. Runtime fan-out
+// via `xargs` or `find -exec` is not detected; this is a defense-in-depth
+// control."
+//
+// It is the only documented way to bound how often an unattended run may fire
+// a deploy script, so the counter has to be charged BEFORE the spawn and the
+// refusal has to reach the model as an error result -- a cap that reports
+// success is a cap that silently does nothing.
+
+/// The variable's name, so the `/env` registry and the tests spell it once.
+pub const SCRIPT_CAPS_ENV = "CLAUDE_CODE_SCRIPT_CAPS";
+
+/// At most this many of a command's matching cap entries are honoured. A
+/// fixed array rather than a growing list, because this runs on the path of
+/// every Bash command and the object it reads is operator-supplied.
+const MAX_SCRIPT_CAPS: usize = 64;
+
+/// One `{"<substring>": <limit>}` entry that applies to the command in hand.
+const MatchedCap = struct {
+    /// Borrows the parse arena, which lives until the charge is decided.
+    key: []const u8,
+    limit: u32,
+};
+
+/// The session's per-key invocation counts. Keyed by the cap's own substring,
+/// because that is what the limit is declared against: two different commands
+/// that both mention `deploy.sh` share one budget, which is the point.
+///
+/// Session-scoped means process-scoped here -- one zcode run is one session --
+/// so the keys are owned out of `rt.gpa` and live until exit. Guarded because
+/// `concurrent_executor` runs Bash calls on a thread pool, and a cap that can
+/// be raced is not a cap.
+var script_cap_counts: std.StringHashMapUnmanaged(u32) = .empty;
+var script_cap_mutex: std.Io.Mutex = .init;
+
+/// The integer call limit one cap entry declares.
+///
+/// "values are integer call limits", so anything else is a cap the operator
+/// wrote and we cannot read. That must not read as "unlimited": a typo would
+/// then silently retire the control, which is the exact failure this variable
+/// exists to prevent. It reads as 0 instead, which refuses the first matching
+/// command and puts the malformed cap in front of the operator immediately.
+fn scriptCapLimit(value: std.json.Value) u32 {
+    return switch (value) {
+        .integer => |n| if (n <= 0) 0 else std.math.cast(u32, n) orelse std.math.maxInt(u32),
+        // std.json spills an integer too large for i64 into `number_string`;
+        // such a cap is still an integer, and still enormous.
+        .number_string => |text| if (std.fmt.parseInt(u64, text, 10)) |n|
+            (if (n == 0) 0 else std.math.cast(u32, n) orelse std.math.maxInt(u32))
+        else |_|
+            0,
+        else => 0,
+    };
+}
+
+/// What `chargeScriptCaps` decided about one command.
+pub const ScriptCapOutcome = union(enum) {
+    /// The command may run. Either no cap applies (the scrub is off, the
+    /// variable is unset or unusable, or no key matched) or every matching
+    /// key had room and has now been charged one invocation.
+    allowed,
+    /// A matching key has already been invoked its full `limit` times this
+    /// session, so the command was not started. `key` is owned by the
+    /// allocator passed to `chargeScriptCaps`.
+    refused: struct { key: []u8, limit: u32 },
+};
+
+/// Charge one invocation of `command` against this session's script caps.
+///
+/// Fail-closed in the two places it can be: a key at its limit refuses the
+/// command (nothing is spawned), and a cap value that is not an integer counts
+/// as 0 rather than as no cap at all. The one place it deliberately does not
+/// invent a limit is a value that is not a JSON object at all -- there is then
+/// no key to bound and no limit to bound it by, so the variable is ignored
+/// with a warning rather than turned into a blanket refusal of every command
+/// in the session.
+///
+/// Charging happens here, before the spawn, and only for a command that is
+/// actually about to run: a command refused by one key must not consume a slot
+/// of another key it happened to mention, so the matching keys are checked in
+/// full before any of them is charged.
+pub fn chargeScriptCaps(allocator: std.mem.Allocator, command: []const u8) !ScriptCapOutcome {
+    // "when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set" -- the cap is a property
+    // of that control, not a knob of its own.
+    if (!subprocessEnvScrubEnabled()) return .allowed;
+    const raw = envSeamValue(SCRIPT_CAPS_ENV) orelse return .allowed;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch {
+        std.log.warn("{s} is not valid JSON; no script caps are in force", .{SCRIPT_CAPS_ENV});
+        return .allowed;
+    };
+    if (parsed.value != .object) {
+        std.log.warn("{s} is not a JSON object; no script caps are in force", .{SCRIPT_CAPS_ENV});
+        return .allowed;
+    }
+
+    var matched: [MAX_SCRIPT_CAPS]MatchedCap = undefined;
+    var matched_len: usize = 0;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |entry| {
+        if (matched_len == MAX_SCRIPT_CAPS) break;
+        const key = entry.key_ptr.*;
+        // An empty key is a substring of every command, so honouring it would
+        // cap the whole session under one counter. That is a typo, not a
+        // documented cap ("keys are substrings matched against the command
+        // text"), so it is skipped rather than applied to everything.
+        if (key.len == 0) continue;
+        if (std.mem.indexOf(u8, command, key) == null) continue;
+        matched[matched_len] = .{ .key = key, .limit = scriptCapLimit(entry.value_ptr.*) };
+        matched_len += 1;
+    }
+    if (matched_len == 0) return .allowed;
+    const matches = matched[0..matched_len];
+
+    script_cap_mutex.lock(rt.io) catch {};
+    defer script_cap_mutex.unlock(rt.io);
+
+    for (matches) |m| {
+        const used = script_cap_counts.get(m.key) orelse 0;
+        if (used >= m.limit) {
+            return .{ .refused = .{ .key = try allocator.dupe(u8, m.key), .limit = m.limit } };
+        }
+    }
+    for (matches) |m| {
+        if (script_cap_counts.getPtr(m.key)) |count| {
+            count.* += 1;
+        } else {
+            const owned = try rt.gpa.dupe(u8, m.key);
+            errdefer rt.gpa.free(owned);
+            try script_cap_counts.put(rt.gpa, owned, 1);
+        }
+    }
+    return .allowed;
+}
+
+/// Drop the session's cap counters. Only tests call it -- a real session's
+/// counters are meant to last exactly as long as the session.
+pub fn resetScriptCapCountsForTest() void {
+    script_cap_mutex.lock(rt.io) catch {};
+    defer script_cap_mutex.unlock(rt.io);
+    var it = script_cap_counts.keyIterator();
+    while (it.next()) |key| rt.gpa.free(key.*);
+    script_cap_counts.clearAndFree(rt.gpa);
+}
+
+/// The tool result for a command a script cap refused.
+///
+/// Opens with `tool_error`'s marker so the `tool_result` block carries
+/// `is_error: true`: the model asked for a command that did not run, and
+/// reporting that as a successful call is how a cap becomes invisible. The
+/// `[shell_result]` trailer reports `not_executed` for the same reason the
+/// redirect/interactive refusals do -- there was no child, so there is no exit
+/// status to interpret.
+pub fn formatScriptCapRefusal(
+    allocator: std.mem.Allocator,
+    command: []const u8,
+    key: []const u8,
+    limit: u32,
+) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try out.writer().print(
+        "{s}\n$ {s}\n[script_cap_reached=true]\n[script_cap_key={s}]\n[script_cap_limit={d}]\nThis command was not executed. {s} allows a command matching `{s}` to be invoked at most {d} time(s) per session, and that many have already run. Do not retry it; tell the user the session's script cap for `{s}` is spent.\n",
+        .{ tool_error.marker, command, key, limit, SCRIPT_CAPS_ENV, key, limit, key },
+    );
+    try appendShellResultContract(&out, .{
+        .sandbox_profile = "not_started",
+        .sandbox_status = "not_started",
+        .exit_code = null,
+        .termination = "script_cap",
+        .return_code_interpretation = "not_executed",
+        .no_output_expected = false,
+        .output_truncated = false,
+        .max_output_bytes = 0,
+        .timed_out = false,
+        .cancelled = false,
+    });
+    return out.toOwnedSlice();
 }
 
 /// Decide whether the child's stdin should be closed (pointed at
@@ -653,6 +849,17 @@ pub fn runWithSnapshotEnvAndTools(
         if (analysis.risk_level == .medium and security.isParseAborted(command)) {
             return formatInvalidCommand(allocator, command, analysis.reason);
         }
+    }
+
+    // CLAUDE_CODE_SCRIPT_CAPS: the last gate before anything is spawned, and
+    // after the gates that reject a command outright -- a command the security
+    // analysis refused never ran, so it must not spend a cap slot either.
+    switch (try chargeScriptCaps(allocator, command)) {
+        .allowed => {},
+        .refused => |cap| {
+            defer allocator.free(cap.key);
+            return formatScriptCapRefusal(allocator, command, cap.key, cap.limit);
+        },
     }
 
     const effective_timeout_seconds = @max(@as(usize, 1), @min(timeout_seconds, 3600));
@@ -4186,6 +4393,171 @@ test "bench-r15: a refused compound command names the segment and keeps the sibl
     );
     defer testing.allocator.free(single);
     try testing.expect(std.mem.indexOf(u8, single, "[refused_segment=") == null);
+}
+
+test "bench-r22: CLAUDE_CODE_SCRIPT_CAPS bounds a script's invocations per session" {
+    const alloc = testing.allocator;
+    resetScriptCapCountsForTest();
+    defer resetScriptCapCountsForTest();
+
+    // The cap is "in force ... when CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set",
+    // so with the scrub off it does nothing at all -- not even count.
+    _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    _ = setenv(SCRIPT_CAPS_ENV, "{\"deploy.sh\": 1}", 1);
+    defer _ = unsetenv(SCRIPT_CAPS_ENV);
+    for (0..3) |_| {
+        try testing.expect((try chargeScriptCaps(alloc, "sh ./deploy.sh")) == .allowed);
+    }
+
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    resetScriptCapCountsForTest();
+
+    // `{"deploy.sh": 1}` allows deploy.sh to be called at most once.
+    try testing.expect((try chargeScriptCaps(alloc, "sh ./deploy.sh")) == .allowed);
+    switch (try chargeScriptCaps(alloc, "sh ./deploy.sh")) {
+        .allowed => return error.TestExpectedRefusal,
+        .refused => |cap| {
+            defer alloc.free(cap.key);
+            try testing.expectEqualStrings("deploy.sh", cap.key);
+            try testing.expectEqual(@as(u32, 1), cap.limit);
+        },
+    }
+
+    // "Keys are substrings matched against the command text", so the counter
+    // belongs to the KEY, not to the spelling of the command: a different path
+    // to the same script shares the budget, and "shell-expansion tricks like
+    // `./scripts/deploy.sh $(evil)` still count against the cap".
+    switch (try chargeScriptCaps(alloc, "bash /opt/scripts/deploy.sh $(whoami)")) {
+        .allowed => return error.TestExpectedRefusal,
+        .refused => |cap| alloc.free(cap.key),
+    }
+    // A command that mentions no capped key is untouched.
+    try testing.expect((try chargeScriptCaps(alloc, "ls -la")) == .allowed);
+}
+
+test "bench-r22: a script cap counts to its limit and refuses only past it" {
+    const alloc = testing.allocator;
+    resetScriptCapCountsForTest();
+    defer resetScriptCapCountsForTest();
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+
+    // The documented example: `{"deploy.sh": 2}` allows two calls.
+    _ = setenv(SCRIPT_CAPS_ENV, "{\"deploy.sh\": 2, \"migrate.sh\": 1}", 1);
+    defer _ = unsetenv(SCRIPT_CAPS_ENV);
+    try testing.expect((try chargeScriptCaps(alloc, "./deploy.sh")) == .allowed);
+    try testing.expect((try chargeScriptCaps(alloc, "./deploy.sh")) == .allowed);
+    switch (try chargeScriptCaps(alloc, "./deploy.sh")) {
+        .allowed => return error.TestExpectedRefusal,
+        .refused => |cap| alloc.free(cap.key),
+    }
+    // Each key has its own budget; spending one does not spend the other.
+    try testing.expect((try chargeScriptCaps(alloc, "./migrate.sh")) == .allowed);
+
+    // A command that matches two keys charges BOTH -- but only if it runs. The
+    // refusal below is driven by migrate.sh, which is now spent, so deploy.sh
+    // must not lose a slot for a command that never started.
+    resetScriptCapCountsForTest();
+    try testing.expect((try chargeScriptCaps(alloc, "./migrate.sh")) == .allowed);
+    switch (try chargeScriptCaps(alloc, "./migrate.sh && ./deploy.sh")) {
+        .allowed => return error.TestExpectedRefusal,
+        .refused => |cap| alloc.free(cap.key),
+    }
+    try testing.expect((try chargeScriptCaps(alloc, "./deploy.sh")) == .allowed);
+    try testing.expect((try chargeScriptCaps(alloc, "./deploy.sh")) == .allowed);
+    switch (try chargeScriptCaps(alloc, "./deploy.sh")) {
+        .allowed => return error.TestExpectedRefusal,
+        .refused => |cap| alloc.free(cap.key),
+    }
+}
+
+test "bench-r22: a malformed script cap fails closed, an unusable variable is ignored" {
+    const alloc = testing.allocator;
+    resetScriptCapCountsForTest();
+    defer resetScriptCapCountsForTest();
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    defer _ = unsetenv(SCRIPT_CAPS_ENV);
+
+    // "values are integer call limits". A limit an operator wrote and we
+    // cannot read must not read as "unlimited" -- that would retire the
+    // control over a typo. It reads as 0, so the first matching command is
+    // refused and the mistake surfaces at once.
+    for ([_][:0]const u8{
+        "{\"deploy.sh\": \"two\"}",
+        "{\"deploy.sh\": null}",
+        "{\"deploy.sh\": 0}",
+        "{\"deploy.sh\": -1}",
+        "{\"deploy.sh\": true}",
+    }) |value| {
+        resetScriptCapCountsForTest();
+        _ = setenv(SCRIPT_CAPS_ENV, value.ptr, 1);
+        switch (try chargeScriptCaps(alloc, "./deploy.sh")) {
+            .allowed => return error.TestExpectedRefusal,
+            .refused => |cap| {
+                defer alloc.free(cap.key);
+                try testing.expectEqual(@as(u32, 0), cap.limit);
+            },
+        }
+    }
+
+    // A value that is not a JSON object names no script and declares no
+    // limit, so there is nothing to enforce: the variable is ignored with a
+    // warning rather than turned into a blanket refusal of the whole session.
+    for ([_][:0]const u8{ "not json", "[\"deploy.sh\"]", "7", "\"deploy.sh\"" }) |value| {
+        resetScriptCapCountsForTest();
+        _ = setenv(SCRIPT_CAPS_ENV, value.ptr, 1);
+        try testing.expect((try chargeScriptCaps(alloc, "./deploy.sh")) == .allowed);
+    }
+
+    // An empty key is a substring of every command, so honouring it would cap
+    // the entire session under one counter. That is a typo, not a cap.
+    resetScriptCapCountsForTest();
+    _ = setenv(SCRIPT_CAPS_ENV, "{\"\": 1}", 1);
+    try testing.expect((try chargeScriptCaps(alloc, "ls")) == .allowed);
+    try testing.expect((try chargeScriptCaps(alloc, "ls")) == .allowed);
+}
+
+test "bench-r22: a capped command is refused as an error result and never spawned" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    resetScriptCapCountsForTest();
+    defer resetScriptCapCountsForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    _ = setenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1", 1);
+    defer _ = unsetenv("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB");
+    _ = setenv(SCRIPT_CAPS_ENV, "{\"capped.sh\": 1}", 1);
+    defer _ = unsetenv(SCRIPT_CAPS_ENV);
+
+    // The log file is the oracle: one line means the second call never ran,
+    // rather than ran and was hidden.
+    const command = try std.fmt.allocPrint(alloc, "printf 'ran\\n' >> '{s}/capped.log' # capped.sh", .{cwd});
+    defer alloc.free(command);
+
+    const first = try run(alloc, cwd, command, 10, "danger-full-access");
+    defer alloc.free(first);
+    try testing.expect(!tool_error.isError(first));
+
+    const second = try run(alloc, cwd, command, 10, "danger-full-access");
+    defer alloc.free(second);
+    // The marker is what makes the `tool_result` block carry `is_error: true`;
+    // a cap that reports success is a cap that silently does nothing.
+    try testing.expect(tool_error.isError(second));
+    try testing.expect(std.mem.indexOf(u8, second, "[script_cap_reached=true]") != null);
+    try testing.expect(std.mem.indexOf(u8, second, "[script_cap_key=capped.sh]") != null);
+    try testing.expect(std.mem.indexOf(u8, second, SCRIPT_CAPS_ENV) != null);
+    // No child ran, so there is no exit status to interpret.
+    try testing.expect(std.mem.indexOf(u8, second, "\"return_code_interpretation\":\"not_executed\"") != null);
+
+    const log = try tmp.dir.readFileAlloc(rt.io, "capped.log", alloc, .limited(4096));
+    defer alloc.free(log);
+    try testing.expectEqualStrings("ran\n", log);
 }
 
 test "bench-r15: runBackground refuses a command that redirects its own output" {
