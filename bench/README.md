@@ -115,15 +115,20 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 715 / 715 = 100%** (zcode 0.12.101, reference `claude` 2.1.333).
-Round 22 closed all 10 ids left open by the twenty-first completeness pass.
-Two of its seven lanes were security-relevant: a `Bash` permission rule did not
-reach the `Monitor` tool, which runs a model-supplied command string through
-the same shell, so `deny: ["Bash(rm:*)"]` watched `rm -rf <dir>` run and
-reported success; and the bypass-immune critical-path `rm` floor read its four
-switches through an in-process override map that a user settings `env` block
-could write, disarming every `bypassPermissions` session on the machine. See
-the 0.12.101 section of
+**Current score: 739 / 739 = 100%** (zcode 0.12.102, reference `claude` 2.1.333).
+Round 23 closed all 13 ids left open by the twenty-second completeness pass, and
+the ratchet went from 726 to 739 with nothing removed. Its six lanes were about
+what a hook is handed and how long a session waits for one (`Stop` and
+`SubagentStop` had no payload arm at all, so the one event whose documented
+input exists to spare a hook from reading a lagging transcript sent neither the
+final assistant text nor the loop guard; `SessionEnd`, which runs while the user
+waits for the process to go away, ran under the ten-minute `command` default),
+the two empty inventory arrays in the stream-json `system:init` event, an
+`outputStyle` that resolved to nothing making the session unstartable instead of
+defaulting, a plugin manifest's `commands` key being read in none of its three
+documented shapes, the first gateway hint header, and a bare Esc at the prompt
+being decided by a 50 ms clock rather than by the input burst. See the 0.12.102
+section of
 `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores **61 / 61 = 100%**
 of its scored scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then

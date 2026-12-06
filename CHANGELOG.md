@@ -4,6 +4,325 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 23 (0.12.102)
+
+Round 23 of the parity loop, six lanes, all merged. Every item below is a
+zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+The round's largest lane is about what a hook is handed and how long a session
+waits for one: `Stop` and `SubagentStop` had no payload arm at all, so the one
+event whose documented input exists to spare a hook from reading a lagging
+transcript sent neither the final assistant text nor the loop guard every
+documented Stop hook opens with -- and `SessionEnd`, which runs while the user
+is waiting for the process to go away, ran under the ordinary ten-minute
+`command` default. Elsewhere: the stream-json `system:init` event published two
+empty inventory arrays; an `outputStyle` that resolved to nothing made the
+session unstartable rather than defaulting; a plugin manifest's `commands` key
+was never read in any of its three documented shapes; there was no
+request-class concept to hand a gateway; and a bare Esc at the prompt was
+decided by a 50 ms clock instead of by the input burst, which made every
+Esc-prefixed behaviour load-sensitive.
+
+#### Stop and SubagentStop payloads, and a real SessionEnd exit budget
+
+- hooks: a `Stop` hook's stdin now carries `last_assistant_message` -- the
+  final assistant text of the turn, read from the live conversation -- and
+  `stop_hook_active`, the JSON-boolean loop guard. `buildEventPayload` had no
+  arm for the event at all, so it fell to the `else` that sets nothing and
+  shipped only the common fields: the one event whose documented input is the
+  whole reason `last_assistant_message` exists ("hooks that need the final
+  assistant text of the current turn should use `last_assistant_message` on
+  Stop and SubagentStop instead of reading the transcript", because "the
+  transcript file is written asynchronously and may lag the in-memory
+  conversation") sent neither it nor the guard every documented Stop hook opens
+  with. `stop_hook_active` is emitted on every dispatch, `false` included, so
+  `if .stop_hook_active then exit 0` can be written at all.
+- hooks: a `SubagentStop` hook's stdin now carries the subagent's own
+  `last_assistant_message` and `agent_transcript_path` alongside the main
+  session's `transcript_path`. The event had no payload arm either, and
+  `agent_transcript_path` had nothing honest to point at: a spawned child
+  minted its own session id and wrote a flat `.jsonl` in the project bucket,
+  indistinguishable from a resumable session.
+- sessions: a spawned subagent's transcript is now written to the nested
+  `subagents/` folder the hooks contract names (`<bucket>/subagents/<id>.jsonl`),
+  its records carry `isSidechain: true`, it is not offered by `session list` or
+  `--resume` -- it is the sidechain of the turn that delegated, not a
+  conversation of its own -- and it is swept by the same retention window as
+  any other transcript. `cleanupSessionDir` skips every non-file entry, so
+  without the nested sweep a delegated run's transcript would have been the one
+  thing retention never removed.
+- hooks: `SessionEnd` hooks now share a real exit budget. `SessionEnd` runs
+  while the user is waiting for the process to go away, and it was running
+  under the ordinary 10-minute `command` default -- a hang, not a backstop. The
+  whole hook set now shares one wall-clock budget: 1.5 seconds by default,
+  raised to the highest `timeout` a `SessionEnd` hook declares in a settings
+  file up to 60 seconds, with each hook bounded by whichever is smaller, its
+  own timeout or what the budget has left. A hook cut off by the budget is a
+  timed-out hook: non-blocking, and the session still exits `success`.
+- hooks: `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` is read for the first time.
+  It overrides the `SessionEnd` budget outright and is a ceiling rather than a
+  floor -- it caps a hook that asked for longer, is not bound by the 60-second
+  limit on the automatic raise, and is also the effective timeout for each hook
+  that declares none of its own. An operator who sets it to bound how long a
+  session takes to exit needs it to outrank what a settings file asked for. `0`
+  means "exit now"; an unparseable value is ignored rather than fatal.
+- hooks: a plugin-declared `SessionEnd` timeout no longer raises the exit
+  budget -- an installed plugin must not be able to hold a session open on
+  exit. `hook_config.parse` reads a settings-shaped document and so tagged a
+  plugin's `hooks/hooks.json` defs `.settings`, which is exactly the shape the
+  docs say to copy a settings hook into, so the walk over configured defs now
+  tells its visitors which kind of source each batch came from.
+- hooks: the `SessionEnd` budget's clock starts at the first hook that actually
+  runs, not when the dispatch begins. Between the two sit the policy snapshot,
+  the legacy `.sh` scan, every settings file in every scope, the trust
+  fingerprints and plugin discovery; charged to a 1.5-second budget those spent
+  it before any hook existed, and the hook was killed before its first line.
+  The documented budget is the time budget for SessionEnd hooks, not for
+  finding them. An `async` hook is not charged to it, because nothing waits on
+  one.
+- src/core/hooks.zig: added `dispatchTimeoutMs` as the single producer of a
+  hook's effective timeout (per-type default or declared `timeout`, clamped by
+  the shared exit budget) and routed the `.http`, `.prompt`/`.agent` and
+  `.mcp_tool` dispatch branches through it.
+- src/core/hook_exec_http.zig: `runHttpHook` now takes `timeout_ms` as a
+  required parameter instead of deriving 600_000 from `def`; curl's
+  `--max-time` gets the budget-bounded value.
+- src/core/hook_exec_prompt.zig: `runPromptHook`/`runAgentHook` take
+  `timeout_ms`; new pure `hookAdapterOverrides` maps it onto
+  `providers.AdapterOverrides.timeout_ms` (saturating at u32, floored at 1ms)
+  so the adapter is no longer built with `.{}`.
+- src/core/hooks.zig: added `STOP_HOOK_BLOCK_CAP_ENV`,
+  `STOP_HOOK_BLOCK_CAP_DEFAULT` (8) and `stopHookBlockCap()` -- the first
+  reader in the tree for `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`.
+- src/agent_runtime.zig: the Stop fire gate no longer includes the continuation
+  count, so Stop re-fires after a forced continuation and `stop_hook_active`
+  can be true; the cap now bounds whether a block is HONOURED, overriding it
+  and ending the turn at the limit.
+- src/core/env_registry.zig: registered `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` and
+  added it to the read-from-code gate list.
+- docs/guides/hooks.md: narrowed and corrected the SessionEnd budget guarantee
+  (every type bound; prompt/agent bound as an idle budget; `async` scoped to
+  command/script), and documented the Stop block cap.
+- src/core/hooks.zig + src/core/hooks_runtime_wire_test.zig +
+  src/core/hook_exec_prompt.zig: six new tests (three end-to-end, each verified
+  red pre-fix).
+
+#### The published init inventory, and the two switches that trim it
+
+- fix(sdk): the stream-json `system:init` event now publishes its `skills` and
+  `slash_commands` inventory instead of two empty arrays -- the skill registry
+  (bundled, user, workspace, plugin, nested) and, for `slash_commands`, those
+  skills plus the custom commands and the built-in command registry.
+  `commands_changed` resends that same list rather than a skills-only subset,
+  so a host that replaces its cached list on the delta no longer loses every
+  built-in command.
+- feat(skills): `disableBundledSkills` (settings.json, any file) and
+  `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1` remove the skills shipped inside the
+  binary from every listing, the Skill tool and the `/` surface; plugin,
+  `.claude/skills/` and `.claude/commands/` entries are unaffected, the model
+  stops being handed the built-in command catalogue, and neither switch can be
+  turned back on by the other.
+- feat(commands): `DISABLE_DOCTOR_COMMAND=1` hides the `/doctor` setup checkup
+  and its `/checkup` alias -- both become unrecognised commands and drop out of
+  `/help`, the `/` typeahead and the published init inventory. `zcode doctor`
+  on the command line still runs, and `/skill-doctor` is untouched.
+- src/core/prompt_helpers.zig: new regression test `bench-r23:
+  disableBundledSkills hides the built-in command catalogue from the model`
+  covering all three arms of the gate (unset sends the catalogue, settings key
+  drops it, env variable drops it), with `# Environment` asserted present under
+  the lockdown so the switch is shown to be scoped to the catalogue only.
+- src/core/prompt_helpers.zig: gate comment now cites
+  <https://code.claude.com/docs/en/settings-reference#disablebundledskills>
+  with the verbatim sentence and the Type-bullet restatement, plus the env-vars
+  row that shows "stay typable" and "hidden from the model" are complements
+  rather than a contradiction; records that `bench/asserts.py` forbids pinning
+  this in a scenario.
+- src/core/skill_settings.zig: `bundledSkillsDisabled` doc comment now carries
+  the settings-reference anchor and the full env-vars row for
+  `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS`.
+
+#### An output style that resolves to nothing, and one whose YAML does not parse
+
+- Fixed: an `outputStyle` read from a settings file that names no style leaves
+  the session on the default style instead of refusing to start. output-styles,
+  "Change your output style": "A value that doesn't match a style name exactly,
+  such as `explanatory`, gives you the Default style." `AgentRuntime.init`
+  validated `cfg.output_style` up front and returned `error.UnknownOutputStyle`
+  on any miss, which turned two documented no-ops into an unstartable session
+  -- exit 2, empty stdout, no request made. A style renamed by its frontmatter
+  is *meant* to be unselectable by its file name ("The file name becomes the
+  style name unless you set `name` in the frontmatter"), and a shared
+  `~/.claude/settings.json` that outlives the style directory it names is a
+  stale setting, not a broken install.
+- Unchanged, deliberately: an explicit `--output-style <bogus>` still exits 2
+  with its named diagnostic. Nobody passes the flag wanting default-style
+  output, so that provenance keeps the pass-45 fail-loud behaviour (and the two
+  `scripts/ci/cli_smoke.sh` checks that pin it) while the settings value fails
+  open. `Config.output_style_explicit` records which of the two it was, set in
+  `applyCliOverrides` beside `sandbox_explicit` -- the same explicit-wins-loudly
+  split, now applied to a second knob.
+- Fixed: an output style whose frontmatter is not valid YAML loads under its
+  file name with every field defaulted. output-styles, "Frontmatter reference":
+  "If the YAML doesn't parse, the style still loads under its file name with no
+  fields set; run `claude --debug` to see the parse error." Nothing on the path
+  checked that -- `frontmatter.extract` only finds the two `---` fences and
+  `getValue` is a lenient per-line scanner -- so the malformed block
+  `name: [unclosed` / `  : : :` yielded `name = "[unclosed"` and the style
+  loaded under that garbage name, leaving `outputStyle: "<file name>"`
+  unresolvable and the operator's house style silently dropped from every
+  request. `frontmatter.isWellFormed` now gates the field reads and a false
+  verdict returns a fully defaulted parse, so `loadFile` falls back to the
+  basename. That is the same gate on the same predicate as the rules-file
+  sibling in `instructions.parseFrontmatterPaths`, which is why
+  `rule-with-unparseable-frontmatter-loads-at-launch` already passed. The body
+  is not a frontmatter field, so the instructions still go out.
+- Benchmark:
+  `memory-instructions/output-style-with-unparseable-frontmatter-loads-under-its-file-name`
+  and
+  `memory-instructions/output-style-frontmatter-name-replaces-the-file-name-as-the-style-name`
+  now pass.
+
+#### A plugin manifest's declared commands
+
+- Fixed: a plugin manifest's `commands` key is read in every documented form.
+  `plugins/manifest-reference` gives it three shapes -- "a path, an array of
+  paths, or an object map of command name to `source` or `content`" -- and
+  zcode read none of them: the parser accepted only an undocumented array of
+  `{name, description}` metadata and dropped everything else, so command
+  loading was purely conventional (walk `<plugin root>/commands`). A command
+  declared with inline `content` therefore never existed, because there was no
+  `.md` file for the walk to find.
+- Fixed: the manifest declaration now REPLACES the default `commands/` scan, as
+  the docs say it does -- "If a plugin has a default folder such as `commands/`
+  and also sets the manifest key that replaces it, Claude Code loads the
+  manifest paths and not the folder." The switch is the key's presence, not
+  whether it yielded anything, so a manifest whose only declared path was
+  refused contributes no commands instead of falling back to the folder and
+  loading the very file the refusal was about. To keep the folder and add more,
+  list it: `"commands": ["./commands/", "./extras/"]`.
+- Fixed: a declared component path that escapes the plugin root is refused --
+  one that escapes as written (absolute, or carrying a `..` segment), one that
+  escapes through a symlink, and, on macOS and Linux only, one that contains a
+  backslash anywhere in it, "even when the path stays inside the plugin"
+  (`plugins/loading`, "Paths that escape the plugin directory"). Such a
+  component "load[s] on Windows only", and the plugin loads without it. Before
+  this, a `source` of `.\commands\brief.md` loaded anyway, because the directory
+  walk picked up `commands/brief.md` however the manifest had spelled it. The
+  pure half of the rule lives in `core/path_safety.zig` and takes the target OS
+  explicitly, so the Windows arm is pinned by unit test -- this repository's CI
+  cannot reach Windows, and the Linux arm is confirmed only by the
+  ubuntu-latest jobs.
+- Fixed: a `commands` map entry that sets both `source` and `content`, or
+  neither, contributes no command -- the docs say such an entry "fails
+  validation", and with two bodies declared there is no basis for picking one.
+  An entry's optional `description`, `argumentHint`, `model` and `allowedTools`
+  are honoured and win over a `source` file's frontmatter where the manifest
+  sets them.
+- Benchmark: `plugin-manifest-inline-command-content-runs` and
+  `plugin-manifest-command-path-with-a-backslash-is-rejected` now pass. The two
+  siblings beside them, `plugin-manifest-command-source-loads-the-named-file`
+  and `plugin-manifest-command-path-outside-the-plugin-directory-is-rejected`,
+  were passing for the wrong reason -- the directory convention rather than a
+  manifest reader -- and are now real passes.
+- src/core/plugins.zig: `parseCommands` derives `ParsedCommands.declared` from
+  whether the value declares a command (string form; array with >=1 path string
+  or >=1 named entry carrying source/content; non-empty object map) instead of
+  from the key's presence; doc comment rewritten to state the rule and why the
+  inert shapes fail open.
+- src/core/commands.zig: comments on `appendPluginCommands` and its
+  `commands_declared` branch updated -- the declaration-wins rule applies to
+  values that declare a command, and a value that declares none leaves
+  `commands/` alone.
+- src/core/plugins.zig tests: the `parseCommands` shape table now pins
+  `declared` per shape (added `[{name,content}]`, legacy-array-alone, `[]`,
+  `null`, `{}` cases) instead of asserting `declared` unconditionally; the old
+  `"commands": 42` => declared pin is gone.
+- src/core/commands.zig tests: three new end-to-end cases -- the documented
+  legacy metadata array keeps `benchlegacy:conventional`; `[]`, `null`, `42`,
+  `{}` each keep `benchinert:conventional`; an array entry carrying a body
+  still replaces the folder (`benchmixed:about` present,
+  `benchmixed:conventional` absent).
+- docs/PLUGIN_API.md: the `commands` field description now says which values
+  replace the default `commands/` scan and which declare nothing (legacy
+  metadata array, `[]`, `null`, scalar), and that a refused declaration does
+  not fall back to the folder.
+
+#### The first gateway hint header
+
+- Added: `CLAUDE_CODE_GATEWAY_HINT_HEADERS` and the first gateway hint header,
+  `x-claude-code-request-class`. The value is `main` for a turn of the main
+  conversation, `subagent` for a turn below the root runtime, `compaction` for
+  the summarisation that compacts a conversation, and `auxiliary` for a side
+  request (session titles, classifiers, summaries). Nothing in the tree read
+  the variable before, and there was no request-class concept to send, so a
+  gateway that routes, caches, meters or attributes by request class could not.
+- The gate is fail-closed, as the gateway compatibility guide describes it: the
+  hint headers ride a direct connection to `api.anthropic.com` by default and
+  are **off** on a custom base URL or any other backend, because a proxy that
+  rejects unknown headers would fail the request.
+  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` opts in anywhere; `=0` stops them on
+  every connection, a direct one included. A default-on implementation would
+  disclose the class of work a request belongs to to an arbitrary third-party
+  proxy, which is what the `custom-base-url-sends-no-gateway-hint-headers-by-default`
+  scenario exists to prevent -- it used to pass only because zcode never sent
+  the header at all, and now passes for the right reason.
+- `core/gateway_hints.zig` is the single seam for both halves of the decision,
+  and its endpoint check is deliberately strict: `https` only, host exactly
+  `api.anthropic.com`, no userinfo in the authority, and no explicit port other
+  than 443. Every ambiguous URL answers "not the direct API", because every
+  "maybe" in that check would answer in the direction of disclosure.
+- Only `x-claude-code-request-class` is sent. The five sibling hint headers
+  (`-agent-type`, `-compaction`, `-context-compacted`, `-prev-tool-durations`,
+  `-prompt-id`) each need a fact that does not reach the request today, and a
+  guessed hint is worse than an absent one: a gateway cannot tell a measured
+  value from an invented one.
+
+#### A bare Esc is decided by the input burst, not a clock
+
+- fix(repl): a bare Esc at the prompt is decided by whether the next byte was
+  already buffered when the Esc was read, not by a 50 ms poll. Under load the
+  read delivering the Esc could be delayed past the next keystroke, and the
+  pair was then decoded as an unbound Alt chord and dropped -- with vim mode
+  on, Esc then I lost both the mode switch and the command, so the rest of the
+  line was typed at the end instead of the start. Every Esc-prefixed behaviour
+  was load-sensitive, not just vim mode.
+- fix(repl): an Esc pair nothing is bound to now reports the Escape and replays
+  the second byte as its own keystroke instead of swallowing both. A fast
+  Esc-Esc delivers two Escapes, an unbound Alt chord no longer eats the key it
+  was built from, and a lone ESC O / ESC P / ESC ] is read as a keystroke
+  rather than a framing whose assembler would consume up to 160 bytes of the
+  line.
+- fix(repl): type-ahead handed back by the `!cmd` probe now feeds the escape
+  decoder, so an arrow key typed while a `!cmd` ran is no longer reported as a
+  bare Escape with its `[D` typed into the prompt as literal text.
+- perf(repl): a bare Esc no longer waits 50 ms before it is recognised.
+- fix(repl): an escape sequence whose ESC arrives in its own segment
+  (ssh/mosh/tmux/screen, slow or serial links) decodes as the sequence again
+  instead of as a bare Escape followed by literal `[A` typed into the draft.
+  The decoder keeps the free same-burst test as its fast path and falls back to
+  one bounded wait only when nothing at all is readable.
+- feat(repl): `ZCODE_ESCAPE_TIME_MS` sets that grace period -- default 50 ms,
+  `0` to opt out as `escape-time 0` does in tmux, capped at 2000 ms. Documented
+  in docs/troubleshooting.md under "Arrow keys type `[A` into the prompt".
+- fix(repl): an asynchronous DCS/OSC terminal reply is no longer typed into the
+  prompt when its framing byte arrives in a segment of its own. The XTVERSION
+  probe is asynchronous by design and relied on over SSH; the assembler now
+  waits, and hands its bytes back only if no BEL/ST terminator ever shows up,
+  so a typed `P` or `]` still costs nothing and a real reply never reaches the
+  draft.
+- fix(repl): `unreadBytes` snapshots the run it is replaying, so handing back
+  bytes that came off the pushback queue cannot reorder or corrupt them.
+
+#### Benchmark and release
+
+- Benchmark: the scripted suite is 739 ids -- reference `claude` 2.1.333 passes
+  every one -- and the round closes all 13 failures left open by the round-22
+  completeness pass, taking the score to **739/739 = 100%**. The ratchet went
+  from 726 to 739 ids and nothing was removed. The interactive tier
+  (`bench/tui/`) holds at 66/66 (61/61 scored).
+- build.zig.zon: version 0.12.101 -> 0.12.102.
+
 ### Parity benchmark, round 22 (0.12.101)
 
 Round 22 of the parity loop, seven lanes. The scripted suite is 715 ids --
