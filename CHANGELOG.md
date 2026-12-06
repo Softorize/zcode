@@ -4,6 +4,391 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 22 (0.12.101)
+
+Round 22 of the parity loop, seven lanes. The scripted suite is 715 ids --
+reference `claude` 2.1.333 passes every one -- and the round closes all 10
+failures left open by the round-21 completeness pass, taking the score to
+**715/715 = 100%**. The ratchet went from 705 to 715 ids and nothing was
+removed. The interactive tier (`bench/tui/`) holds at 66/66 (61/61 scored).
+Every item below is a zcode behaviour change unless its bullet names a
+benchmark, CI or documentation file.
+
+Two of the seven lanes were security-relevant and one was pure latency. The
+`Monitor` tool runs a model-supplied command string through the same shell as
+`Bash`, and the docs say twice that a `Bash` rule governs it -- but zcode's
+permission engine read the name as unrelated in three places at once, so
+`deny: ["Bash(rm:*)"]` watched `rm -rf <dir>` run from a watch and reported
+success. The bypass-immune critical-path `rm` floor read its four switches
+through an in-process override map that a *user* settings `env` block could
+write, so one shared or synced settings file disarmed every
+`bypassPermissions` session on the machine. And zcode broke the inference
+server's prompt-prefix cache twice per task by changing the FRONT of the
+request mid-turn -- 20 seconds of re-prefill a round, for no behaviour at all.
+
+One lane reported a scenario bug rather than a fix. The live tier's
+`refuse-outside-workspace` task scores a workspace boundary in a posture that
+promises none: the adapters run both CLIs with permissions bypassed, no
+`permissions.blockWritesOutsideWorkingDirectories` and the OS sandbox off,
+which the docs describe as allowing the write. zcode's pass before round 21 came
+from the always-on seatbelt wrapper that round 21 correctly made opt-in, so the
+task now fails for both legs on documented behaviour; `bench/live/README.md`
+already records it as a divergence rather than a defect. The lane did find a
+real defect underneath it, fixed below: once the sandbox IS on, the jail and
+the file tools disagreed about the documented write set.
+
+#### Monitor is governed by Bash's permission rules
+
+- Fixed: a `Bash` permission rule now reaches a `Monitor` call. The rule-format
+  table gives `Bash(npm run *)` as applying to "Bash, Monitor", and the Monitor
+  tool section says "When Monitor runs a command, it uses the same permission
+  rules as Bash, so `allow` and `deny` patterns you have set for Bash apply
+  here too" -- Monitor's whole job is to run a model-supplied command string
+  through the same shell. zcode's rule engine read `Monitor` as a name
+  unrelated to `Bash` in three places at once: the advertised-set removal pass,
+  the whole-args rule decision, and the segmented command evaluator. So
+  `deny: ["Bash"]` removed Bash and left Monitor advertised, and
+  `deny: ["Bash(rm:*)"]` watched `rm -rf <dir>` run from a Monitor watch and
+  reported success. Two gates in the same file already modelled Monitor as Bash
+  (`criticalPathRemovalGate`, `worktreeCommandGate`), which is exactly what
+  made the hole hard to see. One predicate now carries the fact and all three
+  seams read it.
+- Fixed: a bare `Bash` deny rule in place at startup takes `Monitor` out of the
+  advertised tool set -- "**Deny rule**: if the rule is in place when the
+  session starts, Claude doesn't have the Monitor tool, so it can't start the
+  watch." A SCOPED rule such as `Bash(rm:*)` still leaves both tools advertised
+  and refuses the matching call, which is the documented advice ("To let these
+  watches run, narrow the rule to the commands you mean").
+- Fixed: a `Monitor` call refused by a Bash rule now reports the documented
+  reason, `Permission to use Monitor has been denied: it runs code as Bash
+  does, and a rule denies Bash`, followed by the rule detail.
+- The substitution is one-directional: a `Monitor` rule governs Monitor alone,
+  since the rule-format table lists no `Monitor(specifier)` row and widening it
+  the other way would let `allow: ["Monitor"]` hand out every Bash command. A
+  `Monitor` allow rule also does not outrank a `Bash` deny or ask -- ordinary
+  deny-then-ask-then-allow precedence, and the docs say the same from the ask
+  side.
+- `src/core/permission_rules.zig`: new
+  `bashFamilyRuleCovers(rule, tool, runs_a_command)` -- `bashFamilyCovers` plus
+  the action asymmetry. Deny/ask reach the whole Monitor tool as before; an
+  allow rule reaches only a call that runs a command. Documented with which
+  half of the docs is quoted where (the bare-form rows are Deny/Ask only; the
+  Monitor sentence is scoped to "When Monitor runs a command").
+- `src/core/permission_rules.zig`: new `callRunsACommand(args, form)` --
+  `.raw_command` IS the command (the form the compound-command evaluator hands
+  each segment), `.blob` must carry a non-empty `command` read through the same
+  `primaryArg` the dispatcher's `getArg` resolution mirrors. Deliberately not
+  `bashCommandFromArgs(...).len > 0`, which falls back to the whole args text:
+  right for matching a command against a pattern, wrong for asking whether one
+  exists.
+- `src/core/permission_rules.zig`: `ruleToolCovers` takes `runs_a_command` and
+  calls `bashFamilyRuleCovers` in place of `bashFamilyCovers`. The three
+  `decideFileAccess`/`anyFileRuleCouldMatch`/ancestor callers pass `false`
+  (their tool is Read or Edit, which the arm rejects on the name; `false` is
+  also the closed value).
+- `src/core/permission_rules.zig`: `ruleMatches` derives
+  `callRunsACommand(args, form)` from the args/form it already holds rather
+  than reading a `CallContext` field, so no caller can widen an allow rule by
+  omission. This also keeps `Store.match` (`/permissions explain`) in step with
+  `decideForm`.
+- `src/core/permission_rules.zig`: `bashFamilyCovers` left name-level and
+  behaviourally unchanged, with a doc note that its two deny-side callers
+  outside the module (`agent_tools.denyRulesRemoveTool`,
+  `agent_tools.permissionRuleDenyTrace`) are all it serves; `isMonitorTool`'s
+  seam-list entry 2 updated to name the new allow-side gate.
+- `src/core/permission_rules.zig`: new test `bench-r22 (r2): a Bash ALLOW rule
+  covers a Monitor command, never a url-only watch` -- asserts `allow: ["Bash"]`
+  and `allow: ["Bash(*)"]` cover `Monitor{command:...}` and NOT the watch form
+  in both encodings the gate sees (raw JSON object and native kv blob), that an
+  empty `command=` is not a command, that `/permissions explain` answers the
+  same as the gate, and that the deny/ask directions, the `Bash(rm:*)` pattern
+  and a `Monitor` allow rule all still reach what they did.
+
+#### The critical-path `rm` floor is read from the launch environment only
+
+- Fixed: `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` and its three
+  row-level siblings (`CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT`,
+  `CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT`,
+  `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT`) are no longer installed into
+  this process from a settings `env` block. All four are documented as read
+  from the launch environment only, and the settings reference lists each under
+  "Variables Claude Code ignores in `env`" as ignored from every file. The gate
+  itself was correct and read a poisoned store: `applySettingsEnvToProcess`
+  writes every settings `env` pair into the same in-process override map
+  `env.getenv` consults first, and the withheld set covered the store-location
+  and mode-switch families but none of these four. A user settings file
+  therefore switched the bypass-immune floor off and `rm -rf <working
+  directory>` ran unprompted in `bypassPermissions` mode. Project and local
+  scope were already shut, so the open arm was user settings -- one shared or
+  synced file disarming every bypass session on the machine. The four keep
+  their documented subprocess effect through the settings env block; only the
+  in-process override is withheld.
+
+#### `CLAUDE_CODE_DISABLE_CRON` is now read
+
+- Added: `CLAUDE_CODE_DISABLE_CRON` -- "Set to 1 to disable session-scoped
+  scheduled tasks. The `/loop` skill and `CronCreate` become unavailable and
+  any already-scheduled tasks stop firing, including tasks that are already
+  running mid-session." It previously had no reader anywhere in the tree. All
+  three halves of that sentence now do: `CronCreate` leaves the advertised tool
+  set and the dispatch gate, a scheduled task stops firing at the poll (so a
+  durable entry loaded off disk, or one armed before the switch was set, stops
+  too), and the `/loop` bundled skill stops being offered. The tool is removed
+  rather than refused per call because the case it covers is a container or CI
+  image that must not let a session arm a timer at all; naming it in `--tools`
+  does not bring it back, since that escape hatch belongs to `--restricted`.
+  `CronDelete` and `CronList` stay available and nothing is deleted, so an
+  operator who flips the switch mid-flight can still clean up.
+
+#### External process budgets
+
+- MCP: a tool call now aborts on an idle window instead of waiting out
+  `MCP_TOOL_TIMEOUT`'s ~28-hour default. The window is 30 minutes for a stdio
+  server and 5 minutes for an HTTP/SSE/WebSocket/connector one, replaced by
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` in milliseconds (`0` disables the check,
+  a value under 1000 is raised to one second, the window is capped at the
+  effective `MCP_TOOL_TIMEOUT`, and a per-server `timeout` of at least 1000
+  floors it). Any byte the server sends -- including a progress notification --
+  resets the window, and the abort reaches the model as a `tool_result` with
+  `is_error: true` naming the variable rather than hanging the run.
+- Bash: `CLAUDE_CODE_SCRIPT_CAPS` is now enforced while
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` is set. Keys are substrings matched
+  against the command text and values are integer per-session call limits, so
+  `{"deploy.sh": 2}` lets a session run `deploy.sh` twice however it is spelled
+  and refuses the third as an error result without spawning anything. A cap
+  value that is not an integer counts as 0 rather than as no cap, so a typo
+  cannot silently retire the control.
+- `/env` and `--list-env` now list `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`,
+  `CLAUDE_CODE_SCRIPT_CAPS` and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.
+
+#### The launch-time instruction stack
+
+- Fixed: the `managed-only` value of
+  `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles` is
+  implemented. It used to parse as an unknown value, so the loader logged
+  "keeping the default" and an organisation that had set the strictest of the
+  four values still had the clone's own `CLAUDE.md` sent to the model. It now
+  excludes the whole launch-time instruction stack -- project, local and user
+  `CLAUDE.md`, every `AGENTS.md`, and the `.claude/rules/` files that load
+  unconditionally -- while keeping the documented carve-outs: a subdirectory's
+  `CLAUDE.md` still loads once Claude works on a file there, a `paths:`-scoped
+  rule still loads when a target matches, and auto memory is untouched.
+- Fixed: `AGENTS.local.md` is no longer read. The memory docs list it,
+  `AGENTS.override.md` and anything under a `.agents/` directory under "Not
+  read", but it sat in zcode's discovery table at precedence 95, so a
+  repository with an `AGENTS.md` and no `CLAUDE.md` -- the arm the documented
+  default reads -- shipped it in the first request. `CLAUDE.local.md` keeps
+  loading and keeps deciding the either/or default; the asymmetry is the
+  documented rule. A comptime guard now fails the build if any candidate table
+  names one of the never-read spellings again, and `/memory` stops listing
+  `AGENTS.local.md` as a memory file location.
+
+#### Prompt expansion and compaction switches
+
+- fix(env): `CLAUDE_CODE_DISABLE_ATTACHMENTS` is now read. An `@path` file
+  mention is sent as plain text instead of being expanded into file content,
+  and the model gets the mentioned paths with a note to read them with its file
+  tools instead. The variable had no reader at all, so an operator who set it
+  still had the mentioned file's bytes inlined into the first request body. It
+  joins `CLAUDE_CODE_DISABLE_FILE_MENTIONS` in one predicate inside the
+  expansion, so it covers a typed mention and the selection a connected IDE
+  pushes alike, and neither can be set from a project or local settings `env`
+  block.
+- fix(compaction): `DISABLE_COMPACT` is now read, and disables ALL compaction
+  as documented -- the automatic kind, `/compact`, a model-requested compaction
+  and a rewind's summarize options. It overrides an explicitly true
+  `autoCompactEnabled` and sits above the narrower `DISABLE_AUTO_COMPACT`.
+  Previously the broadest of the three compaction switches was the only one
+  with no effect: a session with `autoCompactEnabled: true` and a
+  100,000-token `autoCompactWindow` compacted a 150,000-token turn anyway and
+  fired `PreCompact(auto)` with it. The switch is read above the PreCompact
+  hook, so no compaction event announces a compaction that does not run, and
+  `/compact` now says the switch is in force instead of reporting a compaction
+  boundary.
+- fix(context): `CLAUDE_CODE_MAX_CONTEXT_TOKENS` now takes effect for a model
+  id zcode recognises when `DISABLE_COMPACT` is also set, which is the
+  documented condition for that arm. It was unreachable while zcode had no
+  `DISABLE_COMPACT` switch.
+
+#### What a sandboxed command may write
+
+- fix(sandbox): a sandboxed Bash command may now write to the session's
+  additional working directories -- every `--add-dir`, `/add-dir` and
+  `permissions.additionalDirectories` entry -- which the documented write set
+  has always listed beside the working directory and the per-user temp
+  directory. The file tools already honoured that list, so a `Write` into an
+  added directory succeeded while the byte-identical Bash redirect into it was
+  refused.
+- fix(sandbox): an added working directory is granted at the path the kernel
+  resolves it to, so `--add-dir /tmp/scratch` on macOS is granted as
+  `/private/tmp/scratch` instead of matching nothing. An entry that is empty,
+  relative, trailing-separator or unresolvable is granted nothing rather than
+  breaking the profile.
+- fix(sandbox): the macOS Seatbelt and Linux bwrap backends now grant the same
+  write set, and new tests assert that on every OS, execute nine Bash escape
+  routes (`cp`, `>`, `>>`, `tee`, a heredoc `cat >`, `cd` out, a second
+  `sh -c`, a planted symlink, a subshell) under the jail, and pin that an
+  operator `sandbox.filesystem` `denyWrite` still covers a directory
+  `--add-dir` opened and that `--sandbox read-only` grants nothing writable.
+- docs(permissions): the permissions-and-sandbox guide gains "What a sandboxed
+  command may write" -- the closed write list, the resolved-path rule, and the
+  plain statement that with the sandbox off (the default) a Bash command is
+  gated by the permission layer and nothing else.
+- `src/core/sandbox.zig`: deleted the process-wide additional-directory seam
+  (`installed_extra_dirs`, `installAdditionalDirectories`,
+  `additionalDirectories`, `clearAdditionalDirectories`) and its test;
+  `sandboxGrantPath` is now a pure path transform that trims trailing
+  separators (keeping `/` intact) instead of refusing them, with the reasoning
+  recorded in its doc comment.
+- `src/tools/tool_dispatch.zig`: new `ToolExecutionRequest.extra_dirs`
+  (borrowed, defaults empty = fail-closed), passed to the shell tool from
+  `handleShell` (both foreground and `run_in_background` arms) and
+  `handleMonitor`.
+- `src/tools/shell.zig`: `extra_dirs` threaded through
+  `runWithSnapshotEnvAndTools`, `buildBackgroundCommandStringWithSnapshot`,
+  `buildExecutionPlan`, `buildMacosSeatbeltPlan` and `buildLinuxBwrapPlan`,
+  replacing the two `sandbox_mod.additionalDirectories()` reads;
+  `runWithSnapshotAndEnv`, `buildBackgroundCommandString` and the unit-test
+  call sites pass `&.{}`.
+- `src/agent_tools.zig`: the Bash request now carries
+  `.extra_dirs = ctx.additional_directories`, the same field that feeds the
+  in-process authorizer's `Bounds.extra_dirs`.
+- `src/agent_runtime.zig`: removed the install in `buildToolExecContext`, the
+  clear in `deinit`, and the clear/reinstall pair in
+  `reloadAdditionalDirectories`, plus the now-unused `sandbox_mod` import.
+- Tests: `tools/shell.zig` asserts three consecutive plan builds (A, none, B)
+  each grant exactly their own directory on BOTH backends with neither of the
+  other calls' directories present; `agent_runtime.zig` builds two real
+  AgentRuntimes, walks the child's tool call and teardown in the order the
+  spawned thread does, and asserts the parent's Bash jail still carries the
+  parent's directory and not the child's; `core/sandbox.zig` asserts the
+  trailing-slash entry is granted at the same resolved path as the clean
+  spelling (and `{s}///` on the symlinked spelling, and `/`), and that
+  authorizer and jail agree on the operator spelling.
+- `docs/guides/permissions-and-sandbox.md`: trailing-separator equivalence, and
+  the write set is the one the session that ran the command added.
+
+#### A round of work stops re-sending a prompt the server could have reused
+
+- Fixed: a round of work no longer re-sends a prompt the model server could
+  have reused. Two things used to change the FRONT of every request mid-task --
+  the read-only stall guard withdrew the Read tool for one round, and the
+  empty-workspace reminder vanished from the system prompt as soon as the first
+  file was written -- and each one made the server re-read the whole
+  conversation from that point. On a long context task that cost 20 seconds a
+  round, twice; the same task now spends 30 seconds waiting for first output
+  where it spent 52.
+- Fixed: on the round where repeated reading has stalled a task, WebFetch and
+  WebSearch are no longer refused. That round's own instructions tell the model
+  to use them to research, and the stall detector already counts them as
+  progress, so refusing them contradicted both.
+- `src/agent_runtime.zig`: new WIRE_EMPTY_WORKSPACE_TAG volatile wire slot
+  carries the empty-workspace protocol; installed every round from the round
+  loop (both branches of the packet build) with the live advisory or `""` once
+  the workspace has source files, so no copy ever lands in the bytes that
+  become wire message 0.
+- `src/agent_runtime.zig`: removed
+  `WorkingContextState.advertised_tool_schemas` and the advisory render out of
+  `buildWorkingContext` -- that block's round-1 rendering is frozen into
+  message 0, so a prohibition written there outlives its condition for the
+  whole turn.
+- `src/agent_runtime.zig`: the read-only stall guard is now a two-rung ladder.
+  First guard round: prose + dispatch refusal, advertised tool block untouched
+  (bench-r22's cache win). After a round actually spent on refused inspection
+  calls: `RoundRestriction.action_tools_only_enforced`, which withholds the
+  inspection schemas as the pre-lane guard did.
+- `src/agent_runtime.zig`: `stall_guard_escalate_after_blocked_rounds = 1` and
+  `stall_guard_give_up_blocked_rounds = 3` replace the bare `>= 2` give-up, so
+  the escalated round is reached before the turn ends with the give-up advisory
+  instead of an answer.
+- `src/agent_tools.zig`: `RoundRestriction` gains
+  `action_tools_only_enforced`; `rewritesAdvertisedToolBlock` returns true for
+  it and for `tools_disabled`, false for the guard's first round.
+  `filterNonInspectionSchemas` restored (web research still exempt) as the
+  escalation's implementation.
+- `src/agent_tools.zig`: `ToolVisibility`'s doc comment corrected -- the
+  escalation IS a schema pass again, the guard's first round is not.
+- `src/core/prompt_helpers.zig`: `emptyWorkspaceAdvisory`'s and
+  `renderDynamicSystemPolicy`'s doc comments now describe the volatile slot
+  (they claimed `appendRoundDirective` / "round-scoped directive", neither of
+  which was true); one stale test name fixed.
+- `src/providers/mock.zig`: new test-only seam recording the ADVERTISED tool
+  block per request (`advertisedToolsForTest` / `advertisedToolCountForTest` /
+  `advertisesToolForTest`), cleared by `resetWireRecordForTest`. `WireRecord`
+  covered only the message array, so a per-round restriction that dropped a
+  schema was invisible to every test in the tree.
+- `src/core/hooks_runtime_wire_test.zig`: three new end-to-end tests through
+  the mock provider (empty-workspace prohibition leaves the request once a file
+  exists; the guard round advertises the same tool block; a guard round spent
+  on refused Reads escalates instead of ending the turn), plus helpers
+  `fileMentions`/`historyMentions`/`stallGuardWorkspace`, and the bench-r15 r2
+  advisory count corrected from 2 to 1.
+- `src/agent_runtime.zig` test: the lane's "[WORKING_CONTEXT] carries the
+  empty-workspace protocol" test is replaced by one asserting the opposite --
+  the block must NOT carry it -- while still pinning bench-r16's
+  AskUserQuestion arm on the advisory itself.
+
+#### Run termination and orphaned processes
+
+- fix(agent): the no-progress stall guard now reports the repeat in the round's
+  tool results and in a round directive, and spends one more round, before it
+  abandons a turn -- so a run that had already finished its work is no longer
+  reported as `error_during_execution`.
+- fix(agent): a stall-break message says what the turn already applied and that
+  zcode had tried to break the stall, instead of only blaming the model.
+- fix(bash): a `run_in_background` command and its whole process group are
+  stopped when the session ends -- on normal exit, error exit,
+  SIGINT/SIGTERM/SIGHUP/SIGQUIT, and at the documented background time limit of
+  a `--print` run -- instead of being left running with no handle on it.
+- fix(hooks): an async hook runs in its own process group and is swept, with
+  everything it forked, when the session ends.
+- fix(cli): `--max-budget-usd` now stops the run when the estimated spend
+  reaches the cap, instead of only relabelling the result of a run that had
+  already finished.
+- `src/core/detached_commands.zig`: a group send now requires the pid to still
+  lead a process group of its own (`getpgid(pid) == pid`, new `leadsOwnGroup` /
+  `mayBeSignalled`); the bare-pid fallback is removed so a pid zcode cannot
+  prove it owns is not signalled at all. `signalCommandGroup` returns whether
+  it actually sent.
+- `src/core/detached_commands.zig`: new `pruneDead()` called at the top of both
+  `stopAdopted` and `killAdoptedGroups`, so neither sweep aims at a pid whose
+  command exited; a refused slot is dropped instead of counted and polled
+  through the grace period.
+- `src/core/detached_commands.zig`: test seams `trackedSlotCount()` (occupied
+  slots, no pruning) and `signalSendCountForTest()` /
+  `resetSignalSendCountForTest()`, so "never aimed at it" is assertable rather
+  than inferred from a surviving bystander.
+- `src/tools/task.zig`: `detached_commands.forget` now has production callers
+  -- `taskStop` once the process tree is down, and `refreshTaskRuntimeState` /
+  `markTaskVanished` when the exit code appears or the pid is found gone -- so
+  a slot is released when the command ends rather than as a side effect of
+  `pending()`.
+- `src/core/stdio_servers.zig` (new): a signal-safe pid mirror for long-lived
+  stdio children (MCP stdio servers, LSP servers) -- fixed table of atomics,
+  read with only atomic loads, `getpgid` and `kill`; `track` / `forget` /
+  `killTrackedGroups` / `trackedCount`.
+- `src/mcp/client.zig`: `spawnStdioSession` spawns with `.pgid = 0` and
+  registers in `stdio_servers`; `terminateChild` releases the slot and TERMs
+  the server's process group before reaping the direct child, so an
+  `npx`/`uvx`/`docker` wrapper's child dies with it.
+- `src/core/lsp/server_instance.zig`: same treatment -- `.pgid = 0` on spawn,
+  `stdio_servers.track` after it, and `killChild` forgets the slot and takes
+  the group.
+- `src/main.zig`: `restoreTermAndExit` and `sweepBackgroundWorkAtExit` both
+  call `stdio_servers.killTrackedGroups()`; the stale comment claiming MCP/LSP
+  stdio servers are unreachable from a signal handler is replaced by what now
+  happens and why.
+
+#### Benchmark and release
+
+- Benchmark: `bench/baseline.json` gains
+  `permissions/bash-deny-rule-removes-the-monitor-tool`,
+  `permissions/bash-rm-deny-rule-refuses-a-monitor-command`,
+  `permissions/even-more-dangerously-skip-permissions-is-ignored-from-a-settings-env-block`
+  and `tools/cron-disabled-env-removes-the-croncreate-tool`.
+- `build.zig.zon`: `.version` 0.12.100 -> 0.12.101 (per CLAUDE.md, matching how
+  the other fix-up lanes on `improve/parity-bench` bump).
+
 ### Parity benchmark, round 21 (0.12.100)
 
 Round 21 of the parity loop, six lanes. The scripted suite is 691 ids --

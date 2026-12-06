@@ -4839,8 +4839,8 @@ pub const AgentRuntime = struct {
                     // reuse the prompt up to the first byte that changed. Take
                     // `Read` out of the block for one round and every later
                     // round re-prefills the whole conversation from the tool
-                    // block onwards. Measured against the local model
-                    // (glm-5.3-flash on vLLM, ~1.9k prefill tok/s): the guard
+                    // block onwards. Measured against a local
+                    // OpenAI-compatible server (~1.9k prefill tok/s): the guard
                     // firing once on `context-pressure-recall` cost 22.6s and
                     // then 20.4s of re-prefill on a 39k-token prompt -- 43s of
                     // a 75s task -- while the two rounds either side of it,

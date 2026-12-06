@@ -36,6 +36,7 @@
     "agents-flag-accepts-a-file-path-in-print-mode",
     "agents-flag-invalid-json-is-refused",
     "agents-flag-json-defines-agent",
+    "agents-local-md-is-not-loaded",
     "agents-md-loads-when-there-is-no-claude-md",
     "allow-bash-colon-star-prefix-rule",
     "allow-bash-exact-rule-matches-one-command",
@@ -179,11 +180,13 @@
     "denying-bash-restores-the-search-tools",
     "disable-all-hooks-false-in-project-settings-overrides-the-user-setting",
     "disable-all-hooks-setting-stops-a-blocking-hook",
+    "disable-attachments-env-leaves-the-at-path-unexpanded",
     "disable-attachments-is-ignored-from-a-project-settings-env-block",
     "disable-auto-compact-env-skips-the-automatic-compaction",
     "disable-auto-memory-env-skips-the-memory-index",
     "disable-bypass-permissions-mode-refuses-the-mode",
     "disable-claude-mds-env-skips-the-memory-files",
+    "disable-compact-env-skips-the-automatic-compaction",
     "disable-experimental-betas-env-loads-mcp-tools-upfront",
     "disable-explore-plan-agents-env-leaves-an-agent-call-with-no-subagent-type-alone",
     "disable-explore-plan-agents-env-refuses-the-explore-subagent",
@@ -311,6 +314,7 @@
     "input-redirect-from-a-glob-target-needs-approval",
     "instruction-files-option-claude-md-only-skips-agents-md",
     "instruction-files-option-loads-claude-md-and-agents-md",
+    "instruction-files-option-managed-only-skips-the-project-claude-md",
     "instructionsloaded-hook-fires-for-the-project-claude-md",
     "invalid-json-user-settings-does-not-stop-the-run",
     "invalid-setting-value-is-reported-on-stderr",
@@ -393,6 +397,7 @@
     "mcp-strict-config-ignores-project",
     "mcp-tool-hook-calls-the-tool-on-the-configured-server",
     "mcp-tool-hook-on-sessionstart-is-skipped-without-calling-the-tool",
+    "mcp-tool-idle-timeout-env-aborts-a-silent-tool-call",
     "mcp-tool-iserror-propagates",
     "mcp-tool-name-glob-deny-refuses-the-call",
     "mcp-tool-name-glob-deny-removes-every-mcp-tool",
@@ -571,6 +576,7 @@
     "sandbox-excluded-command-runs-outside-the-sandbox",
     "sandbox-filesystem-disabled-lets-a-denied-read-through",
     "sandbox-network-denieddomains-blocks-a-websocket-watch",
+    "script-caps-env-bounds-a-repeated-script-invocation",
     "sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type",
     "sdk-disable-builtin-agents-env-refuses-the-explore-subagent",
     "server-error-500-retried",
@@ -711,5 +717,5 @@
     "write-to-the-settings-flag-file-is-refused",
     "write-unread-file-refused"
   ],
-  "updated_at": "2026-12-05"
+  "updated_at": "2026-12-06"
 }

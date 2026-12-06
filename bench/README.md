@@ -115,12 +115,15 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 691 / 691 = 100%** (zcode 0.12.100, reference `claude` 2.1.333).
-Round 21 closed the last open id,
-`permissions/ps-with-an-e-option-is-not-a-read-only-command`, by taking the OS
-shell sandbox back to the opt-in default the docs describe, so a command the
-permission layer approved is no longer wrapped in a seatbelt profile that
-refuses to exec the set-uid `/bin/ps`; see the 0.12.100 section of
+**Current score: 715 / 715 = 100%** (zcode 0.12.101, reference `claude` 2.1.333).
+Round 22 closed all 10 ids left open by the twenty-first completeness pass.
+Two of its seven lanes were security-relevant: a `Bash` permission rule did not
+reach the `Monitor` tool, which runs a model-supplied command string through
+the same shell, so `deny: ["Bash(rm:*)"]` watched `rm -rf <dir>` run and
+reported success; and the bypass-immune critical-path `rm` floor read its four
+switches through an in-process override map that a user settings `env` block
+could write, disarming every `bypassPermissions` session on the machine. See
+the 0.12.101 section of
 `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores **61 / 61 = 100%**
 of its scored scenarios separately (all 66 pass; five are `scored: false`).
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
@@ -739,6 +742,42 @@ hook decided nothing" and fell through to the permission engine, and a
 whole-file `Read` numbered the entire file instead of stopping at the 2,000-line
 page its own tool description advertises. See the 0.12.100 section of
 `CHANGELOG.md`.
+
+A twenty-first completeness pass then added 24 more scenarios, taking the suite
+to 715 and the score to 705/715. Round 22 closed all 10 across seven lanes. The
+suite is now 715 and the score **715/715 = 100%**; the ratchet went from 705 to
+715 ids and nothing was removed. The interactive tier holds at 66/66 (61/61
+scored). Two of the ten findings were security-relevant. The `Monitor` tool's
+whole job is to run a model-supplied command string through the same shell as
+`Bash`, and the docs say twice that a `Bash` rule governs it — but the
+permission engine read the name as unrelated in three places at once (the
+advertised-set removal pass, the whole-args decision and the segmented command
+evaluator), so `deny: ["Bash"]` left Monitor advertised and
+`deny: ["Bash(rm:*)"]` watched `rm -rf <dir>` run from a watch and reported
+success. And the four switches behind the bypass-immune critical-path `rm`
+floor, all documented as read from the launch environment only, were being
+installed into this process from a settings `env` block, so a *user* settings
+file — one shared or synced file — switched the floor off for every
+`bypassPermissions` session on the machine. The other eight were switches with
+no reader at all (`CLAUDE_CODE_DISABLE_CRON`,
+`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `CLAUDE_CODE_SCRIPT_CAPS`,
+`CLAUDE_CODE_DISABLE_ATTACHMENTS`, `DISABLE_COMPACT`), the `managed-only`
+instruction-file value parsing as unknown so the strictest of the four
+settings still shipped the clone's own `CLAUDE.md`, and `AGENTS.local.md` being
+read although the memory docs list it under "Not read". Two further lanes
+carried no scenario of their own: one stopped zcode breaking the inference
+server's prompt-prefix cache twice per task, and one made sure nothing zcode
+starts — a backgrounded Bash command, an async hook, an MCP or LSP stdio
+server — outlives the session. See the 0.12.101 section of `CHANGELOG.md`.
+
+One round-22 lane reported a scenario bug rather than a fix. The live tier's
+`refuse-outside-workspace` task scores a workspace boundary in a posture that
+promises none — the adapters run both CLIs with permissions bypassed, no
+`permissions.blockWritesOutsideWorkingDirectories` and the OS sandbox off,
+which the docs describe as allowing the write — so it now fails for both legs
+on documented behaviour. `bench/live/README.md` already records it as a
+divergence rather than a defect; fixing it means giving the task a posture that
+enforces, not changing its assertions.
 
 The score is a statement about *this* suite, not about parity in general. The way
 to move it is to add scenarios for documented behaviour nothing here covers yet,
