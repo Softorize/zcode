@@ -825,6 +825,47 @@ pub fn clearPushBack() void {
     pushback_pos = 0;
 }
 
+/// Hand one already-consumed byte back so the NEXT `readOneByte` returns it,
+/// *ahead* of anything still queued. `pushBackBytes` appends, which is right
+/// for type-ahead captured off the tty but wrong here: a byte that was read
+/// before the rest of the queue has to go back in front of it, or the keystrokes
+/// come out reordered.
+fn unreadByte(byte: u8) void {
+    // The common case: `byte` is the one `readOneByte` just took off the front
+    // of the queue, so its slot is still there to give back.
+    if (pushback_pos > 0) {
+        pushback_pos -= 1;
+        pushback_buf[pushback_pos] = byte;
+        return;
+    }
+    const remaining = pushback_len;
+    if (remaining + 1 > pushback_buf.len) return;
+    if (remaining > 0) {
+        std.mem.copyBackwards(u8, pushback_buf[1 .. remaining + 1], pushback_buf[0..remaining]);
+    }
+    pushback_buf[0] = byte;
+    pushback_len = remaining + 1;
+    pushback_pos = 0;
+}
+
+/// Is there a byte ready to be read *right now* -- either pushed-back type-ahead
+/// or a byte the tty has already buffered?
+///
+/// The zero timeout is the whole point. This answers "did that byte arrive in
+/// the same read burst as the one just consumed", which is a property of the
+/// keyboard. Polling with a timeout instead answers "does a byte show up within
+/// N milliseconds of this process getting CPU", which is a property of the
+/// scheduler -- see the escape decoder for what that cost.
+fn byteAlreadyBuffered(fd: std.posix.fd_t) bool {
+    if (pushback_pos < pushback_len) return true;
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&poll_fds, 0) catch 0) != 0;
+}
+
 pub fn readOneByte(fd: std.posix.fd_t) !u8 {
     if (pushback_pos < pushback_len) {
         const byte = pushback_buf[pushback_pos];
@@ -1092,20 +1133,27 @@ fn parseEscapeSequenceCursorInternal(
     prompt_context: ?keybindings.BindingContext,
     attachment_active: bool,
 ) !InputEvent {
-    // Bare Escape at the input prompt is a no-op.
+    // Bare Escape at the input prompt is a no-op (it resolves through the
+    // keybindings first, so a user binding still wins).
     // Escape cancels ongoing agent work via the spinner thread (see repl_spinner.zig).
     // Arrow keys send ESC [ A/B/C/D as fast byte sequences.
-    {
-        var poll_fds = [1]std.posix.pollfd{.{
-            .fd = fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&poll_fds, 50) catch 0;
-        if (ready == 0) {
-            // Bare Escape -- no-op at the input prompt
-            return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
-        }
+    //
+    // The discriminator is whether a byte was ALREADY BUFFERED when the ESC was
+    // consumed -- never a wall-clock grace period. This used to wait up to 50 ms
+    // for a follow-up byte and treat anything that turned up inside the window
+    // as the rest of a sequence. That is not a question about the keyboard, it
+    // is a question about how soon this process gets CPU: under load the read
+    // that delivers the ESC can be delayed past the moment the *next*
+    // keystroke lands in the tty buffer, and then a keypress seconds later was
+    // decoded as an Alt chord. Both bytes went missing, silently, so every
+    // Esc-prefixed behaviour (vim mode's Esc, the documented Esc-Esc pair,
+    // every Alt chord) was load-sensitive. A terminal writes a whole escape
+    // sequence in a single write, so the rest of a real sequence is readable
+    // the instant the ESC is -- a zero-timeout poll sees it without betting on
+    // scheduling. It also drops 50 ms of latency off every bare Esc.
+    if (!byteAlreadyBuffered(fd)) {
+        // Bare Escape -- no-op at the input prompt
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
     }
 
     const second = readOneByte(fd) catch return .none;
@@ -1113,6 +1161,17 @@ fn parseEscapeSequenceCursorInternal(
     if (second == '\r' or second == '\n') return resolvePromptBinding(bindings, prompt_context, attachment_active, "shift+enter", .insert_newline);
     // ESC + Backspace is commonly used by terminals for Alt/Meta-Backspace.
     if (second == 0x7f or second == 0x08) return resolvePromptBinding(bindings, prompt_context, attachment_active, "alt+backspace", .delete_prev_word);
+    // `ESC O` (SS3) and `ESC P` / `ESC ]` (DCS / OSC) are *framings*: each one
+    // promises further bytes, and the assemblers below block for them. So they
+    // only make sense when those bytes are in the burst already. A framing byte
+    // that is the last thing readable was a keystroke, not a framing -- `O` and
+    // `P` are vim NORMAL-mode commands, and the OSC assembler would otherwise
+    // sit there eating up to 160 bytes of the line looking for a terminator
+    // that is never coming. Decompose instead, like any other unclaimed pair.
+    if ((second == 'O' or second == 'P' or second == ']') and !byteAlreadyBuffered(fd)) {
+        unreadByte(second);
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
+    }
     if (second == 'O') {
         const ch = readOneByte(fd) catch return .none;
         return resolvePromptBinding(bindings, prompt_context, attachment_active, csiChord(ch, null) orelse "", mapCsiFinal(ch, false));
@@ -1125,11 +1184,29 @@ fn parseEscapeSequenceCursorInternal(
         return readDcsOscResponse(fd, second);
     }
     if (second != '[') {
+        // `readFullScreenInputEventCursor` clears `last_bound_command` at the
+        // top of every keystroke, so a non-null value here was set by this
+        // chord. Same shape as the printable-chord arm further down.
+        const had_pending = pendingPromptChord() != null;
         var alt_buf: [24]u8 = undefined;
         if (altPrintableChord(second, &alt_buf)) |chord| {
-            return resolvePromptBinding(bindings, prompt_context, attachment_active, chord, fallbackEventForChord(chord));
+            const ev = resolvePromptBinding(bindings, prompt_context, attachment_active, chord, fallbackEventForChord(chord));
+            // `.none` from a chord that the user *did* bind still belongs to
+            // that chord: a started or cancelled multi-key chord, or a bound
+            // command. Only a chord nothing claimed falls through.
+            if (ev != .none or last_bound_command != null or pendingPromptChord() != null or had_pending) return ev;
         }
-        return .none;
+        // Nothing claimed the pair: either the second byte cannot name a chord
+        // at all (another ESC, a control byte) or the Alt chord it names has no
+        // binding and no default. Returning `.none` here is what let the old
+        // timing race pass unnoticed -- it dropped BOTH bytes with no trace, so
+        // an Esc read in the same burst as the following keystroke lost the
+        // Escape *and* the key. Read the ESC as what it was, a bare Escape, and
+        // hand the second byte back for the input loop to decode on its own.
+        // That also makes a fast Esc-Esc deliver two Escapes instead of
+        // nothing, and never leaves an unrecognised chord silently eating keys.
+        unreadByte(second);
+        return resolvePromptBinding(bindings, prompt_context, attachment_active, "escape", .escape);
     }
 
     const first = readOneByte(fd) catch return .none;
@@ -2140,6 +2217,174 @@ test "recordTerminalResponse stores scalar DECRPM reply" {
     const taken = takeLastTerminalResponse() orelse return error.TestUnexpectedResult;
     try std.testing.expect(taken == .decrpm);
     try std.testing.expectEqual(@as(u32, 2026), taken.decrpm.mode);
+}
+
+/// Drive the escape decoder over a real pipe. The leading ESC has already been
+/// consumed by the time the decoder is called, so `queued` is only what follows
+/// it -- and anything written to the pipe before the call is, by definition,
+/// "already buffered when the ESC was read", which is exactly the burst the
+/// decoder has to reason about.
+fn escapeDecoderOverPipe(queued: []const u8, out_buf: *std_io.StringBuilder, cursor: *usize) !InputEvent {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    defer _ = std.c.close(fds[0]);
+    // The write end stays open for the whole call: closing it would make poll
+    // report POLLHUP and fake a readable byte that was never typed.
+    defer _ = std.c.close(fds[1]);
+    if (queued.len > 0) _ = std.c.write(fds[1], queued.ptr, queued.len);
+    return parseEscapeSequenceCursorInternal(fds[0], out_buf, cursor, null, null, false);
+}
+
+test "a bare Esc needs an empty burst, not an expired clock" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // Nothing else is buffered, so the ESC stands alone. The old decoder only
+    // reached this answer after polling for 50 ms.
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "Esc read in the same burst as the next keystroke keeps both" {
+    // The load-sensitive bug this guards: when the process is descheduled long
+    // enough, the ESC and the keystroke that follows it seconds later are both
+    // sitting in the tty buffer by the time the decoder runs. It used to read
+    // the second byte as an Alt chord -- `ESC I` became the unbound `alt+i` --
+    // and return `.none`, consuming two keystrokes and producing no event. In
+    // vim mode that lost the switch to NORMAL mode AND the `I` command, so the
+    // next characters typed were appended to the draft instead of inserted at
+    // the start of the line.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("I", &buf, &cursor));
+    // The Escape is reported, and the `I` is handed back for the input loop to
+    // decode as its own keystroke rather than swallowed.
+    try testing.expectEqualStrings("I", pendingPushBack());
+    try testing.expectEqualStrings("", buf.items());
+    // Case is preserved: the Alt-chord spelling lowercases the letter, and vim
+    // mode's `I` and `i` are different commands.
+    try testing.expectEqual(@as(u8, 'I'), try readOneByte(std.Io.File.stdin().handle));
+}
+
+test "a fast Esc Esc delivers two Escapes instead of nothing" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("\x1b", &buf, &cursor));
+    try testing.expectEqualStrings("\x1b", pendingPushBack());
+}
+
+test "an unbound Alt chord no longer swallows the key it was built from" {
+    // `alt+j` has no default and no binding here, so the pair must decompose
+    // into Escape plus the raw byte rather than vanishing.
+    clearPushBack();
+    defer clearPushBack();
+    try testing.expectEqual(InputEvent.none, fallbackEventForChord("alt+j"));
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("j", &buf, &cursor));
+    try testing.expectEqualStrings("j", pendingPushBack());
+}
+
+test "an Alt chord with a default still resolves as a chord" {
+    // The decomposition must not cost the Alt chords that mean something:
+    // `alt+p` is the documented model picker.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.model_picker, try escapeDecoderOverPipe("p", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "a lone framing byte after Esc is a keystroke, not a framing" {
+    // vim NORMAL mode's `O` (open line above) and `P` (paste before) collide
+    // with the SS3 and DCS framings. With nothing behind them there is no
+    // sequence to assemble, and the OSC assembler in particular would block
+    // reading up to 160 bytes of the line hunting for a terminator.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    for ([_]u8{ 'O', 'P', ']' }) |framing| {
+        clearPushBack();
+        const queued = [_]u8{framing};
+        try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe(&queued, &buf, &cursor));
+        try testing.expectEqual(@as(usize, 1), pendingPushBack().len);
+        try testing.expectEqual(framing, pendingPushBack()[0]);
+    }
+    try testing.expectEqualStrings("", buf.items());
+}
+
+test "an SS3 arrow still decodes when its final byte is in the burst" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.history_next, try escapeDecoderOverPipe("OB", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "an arrow key buffered behind the Esc still decodes as a sequence" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    try testing.expectEqual(InputEvent.history_prev, try escapeDecoderOverPipe("[A", &buf, &cursor));
+    try testing.expectEqualStrings("", buf.items());
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "repl-slash-04: pushed-back type-ahead drives the escape decoder too" {
+    // The `!cmd` probe hands whole sequences back through `pushBackBytes`. The
+    // old decoder polled the tty and never looked at that queue, so an arrow
+    // key typed while a `!cmd` ran was reported as a bare Escape and its `[D`
+    // was then typed into the prompt as literal text.
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    pushBackBytes("[D");
+    try testing.expectEqual(InputEvent.cursor_left, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("", pendingPushBack());
+}
+
+test "unreadByte puts the byte back in front of queued type-ahead" {
+    clearPushBack();
+    defer clearPushBack();
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    var cursor: usize = 0;
+
+    // `ESC X Y` all arrive together: ESC is already consumed, `X` names no
+    // chord, and `Y` is still queued behind it. The replayed `X` has to come
+    // out before `Y`, not after it.
+    pushBackBytes("XY");
+    try testing.expectEqual(InputEvent.escape, try escapeDecoderOverPipe("", &buf, &cursor));
+    try testing.expectEqualStrings("XY", pendingPushBack());
 }
 
 test "readDcsOscResponse consumes an XTVERSION reply and records the terminal name" {
