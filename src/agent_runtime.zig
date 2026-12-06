@@ -29,6 +29,7 @@ const tokenizer = @import("core/tokenizer.zig");
 const policy_mod = @import("policy/policy.zig");
 const tool_registry = @import("tools/registry.zig");
 const bash_security = @import("tools/bash_security.zig");
+const sandbox_mod = @import("core/sandbox.zig");
 
 const session_store = @import("session/store.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
@@ -2803,6 +2804,9 @@ pub const AgentRuntime = struct {
         }
         self.permission_rules.deinit();
         self.allocator.free(self.permission_rules_path);
+        // The sandbox seam BORROWS this list, so it has to stop pointing at
+        // it before the backing memory goes away.
+        sandbox_mod.clearAdditionalDirectories();
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
         for (self.retired_directory_lists.items) |old| self.allocator.free(old);
         self.retired_directory_lists.deinit();
@@ -10534,6 +10538,16 @@ pub const AgentRuntime = struct {
     }
 
     fn buildToolExecContext(self: *AgentRuntime) agent_tools.ToolExecContext {
+        // Hand the OS shell sandbox the SAME additional-directory list this
+        // context gives the in-process authorizer. Installed here, once per
+        // tool call, rather than at the three places the list changes
+        // (startup, `/add-dir`, a worktree move) because this is the one
+        // funnel every call goes through -- so the two halves of the
+        // documented write set cannot drift apart, and a `Bash` call and a
+        // `Write` call in the same session can never disagree about where
+        // they may write. See `core/sandbox.zig installAdditionalDirectories`
+        // for why the sandbox needs a process-wide seam at all.
+        sandbox_mod.installAdditionalDirectories(self.additional_directories);
         return .{
             .allocator = self.allocator,
             .wire_call_id = self.active_wire_call_id,
@@ -10625,8 +10639,14 @@ pub const AgentRuntime = struct {
     pub fn reloadAdditionalDirectories(self: *AgentRuntime) void {
         const empty: [][]u8 = &.{};
         const next = workspace_dirs_mod.load(self.allocator) catch empty;
+        // Unlike `addDirectory`, this one FREES the list it replaces instead
+        // of retiring it, so the sandbox seam must let go first and be
+        // re-pointed after -- otherwise a Bash call between this reload and
+        // the next `buildToolExecContext` would read freed memory.
+        sandbox_mod.clearAdditionalDirectories();
         workspace_dirs_mod.freeList(self.allocator, self.additional_directories);
         self.additional_directories = next;
+        sandbox_mod.installAdditionalDirectories(self.additional_directories);
     }
 
     /// Apply the operator configuration that is scoped to "requests outside

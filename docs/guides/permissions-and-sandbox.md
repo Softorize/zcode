@@ -441,6 +441,40 @@ This applies wherever the rule comes from, including zcode's own surfaces: a
 `~/.zcode/permissions/rules.tsv` row and `/permissions add deny Write docs/**`
 are inert in the same way, and warn in the same way.
 
+### What a sandboxed command may write
+
+While the OS sandbox is on, a Bash command's writes reach a closed list and
+nothing else:
+
+- the **workspace** (the session's working directory) and everything under it;
+- the per-command **scratch directory** zcode creates and points `TMPDIR` at;
+- every **additional working directory** — each `--add-dir <dir>`, each
+  `/add-dir`, and each `permissions.additionalDirectories` entry;
+- the device files under [Device access](#device-access-is-the-same-on-both-platforms).
+
+Everything else on the host is readable and not writable. The list is the same
+on both backends: Seatbelt grants the same subpaths that bwrap binds writable,
+and a `sandbox.filesystem` `denyWrite` is applied **after** all of them, so an
+operator deny still covers a directory `--add-dir` opened.
+
+Three details are worth knowing:
+
+- An added directory is granted at the path the kernel **resolves** it to. On
+  macOS `--add-dir /tmp/scratch` is granted as `/private/tmp/scratch`, because
+  that is the path both backends match.
+- An added directory that does not exist is granted nothing, and does not stop
+  the sandbox starting.
+- `--sandbox read-only` grants no writes at all, an added directory included.
+  Reads are unaffected.
+
+With the sandbox **off** — the default — none of this applies to Bash: a shell
+command is gated by the permission layer and by nothing else, which is why
+`permissions.blockWritesOutsideWorkingDirectories` says in its own entry that
+it "doesn't limit shell commands" and points at sandboxing for that. zcode's
+file tools (`Write`, `Edit`, `NotebookEdit`, `Read`, `Grep`, `Glob`, …) are a
+separate boundary that is enforced in process, needs no OS sandbox, and
+honours the same additional-directory list.
+
 ### Shell isolation fails closed
 
 Once the OS sandbox is on, `read-only`, `workspace-write` and `no-network`
