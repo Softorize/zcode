@@ -408,6 +408,10 @@ the file tools disagreed about the documented write set.
   report a survivor on a clean run for ever. BSD pgrep does not match the
   invoking shell, so it passed on macOS. Only the source of the pattern
   changed: a real survivor still matches, checked both ways.
+- Tests: `core/detached_commands.zig`'s `spawnGroupForTest` fixture uses
+  production's group mechanism rather than keeping a `set -m` stand-in of its
+  own. It produced a non-leader under dash in CI, so the two tests built on it
+  failed on Linux for a reason unrelated to what they assert.
 
 #### Benchmark and release
 

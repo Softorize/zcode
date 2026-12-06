@@ -1212,12 +1212,12 @@ test "the adopted registry is capped, and says so instead of losing the command"
 // three ways: a plain `--print` run whose exit wait ran out, and a SIGTERM or
 // SIGHUP delivered to zcode while the wait was in progress.
 //
-// Each test spawns a REAL double-forked group under `set -m` (so the reported
-// pid is also the process-group id, exactly as `spawnDetachedScript` produces)
-// with a grandchild inside it, and then asserts by PGID that nothing in the
-// group survived. The grandchild is the load-bearing part: signalling the bare
-// pid takes the wrapper down and leaves the grandchild, which is the shape the
-// orphan actually had.
+// Each test spawns a REAL double-forked group the same way
+// `spawnDetachedScript` does (so the reported pid is also the process-group id,
+// exactly as production produces) with a grandchild inside it, and then asserts
+// by PGID that nothing in the group survived. The grandchild is the
+// load-bearing part: signalling the bare pid takes the wrapper down and leaves
+// the grandchild, which is the shape the orphan actually had.
 
 /// `kill(-pgid, 0)`: does ANY process remain in this group? This is the
 /// assertion the orphan needs -- "the wrapper exited" is not the same claim as
@@ -1232,18 +1232,26 @@ fn groupAlive(pgid: i32) bool {
     return true;
 }
 
-/// Start a background command group the way `spawnDetachedScript` does:
-/// `set -m` so the job becomes its own process-group leader, `nohup`, output
-/// redirected away (an inherited pipe would make `std.process.run` wait for
-/// EOF), and a grandchild inside the group. Returns the pid, which is also the
-/// pgid.
+/// Start a background command group the way `spawnDetachedScript` does: the job
+/// becomes its own process-group leader, `nohup`, output redirected away (an
+/// inherited pipe would make `std.process.run` wait for EOF), and a grandchild
+/// inside the group. Returns the pid, which is also the pgid.
+///
+/// The group mechanism has to be production's, not a convenient stand-in, and
+/// that is why `setsid` is here: `set -m` only groups a background job in a
+/// shell that could take a controlling terminal, so on its own this fixture
+/// produced a NON-leader under dash in CI and both tests below then failed on
+/// Linux for a reason that had nothing to do with what they assert. See
+/// `tools/task.zig: spawnDetachedScript` for why the two spellings are
+/// exclusive rather than belt-and-braces.
+const GROUP_LAUNCH_FOR_TEST =
+    "if command -v setsid >/dev/null 2>&1; then " ++
+    "nohup setsid /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!; " ++
+    "else set -m; nohup /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!; fi";
+
 fn spawnGroupForTest(allocator: std.mem.Allocator) !i64 {
     const spawned = try std.process.run(allocator, @import("zcode_runtime").io, .{
-        .argv = &.{
-            "/bin/sh",
-            "-c",
-            "set -m; nohup /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!",
-        },
+        .argv = &.{ "/bin/sh", "-c", GROUP_LAUNCH_FOR_TEST },
         .stdout_limit = .limited(64),
         .stderr_limit = .limited(64),
     });
@@ -1399,8 +1407,8 @@ test "bench-r22 fix-up: the sweeps refuse a pid that does not lead its own proce
     resetForTest();
     defer resetForTest();
 
-    // Every pid that legitimately reaches a slot was spawned under `set -m`,
-    // so it leads a process group of its own. A live pid that does NOT is a
+    // Every pid that legitimately reaches a slot was spawned as its own
+    // process-group leader. A live pid that does NOT is a
     // pid the slot no longer owns -- which is what pid reuse hands you -- and
     // standing in for it here is a plain child of this process, which shares
     // THIS process's group.
@@ -1443,7 +1451,7 @@ test "bench-r22 fix-up: leadsOwnGroup separates a background command from a bare
     const pgid: i32 = @intCast(pid);
     defer killGroupForTest(pgid);
 
-    // A `set -m` background command is its own group leader, which is what
+    // A detached background command is its own group leader, which is what
     // makes `kill(-pid)` the send that reaches the grandchild.
     try testing.expect(leadsOwnGroup(pgid));
 
