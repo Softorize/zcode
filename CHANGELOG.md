@@ -395,6 +395,17 @@ the file tools disagreed about the documented write set.
   `setsid` fails with EPERM on a process that already leads a group. Caught by
   the lane's own new `cli_smoke.sh` probes on ubuntu-latest, where the runner
   also reported terminating the orphaned `sh` and `sleep` processes itself.
+- Fixed: a `run_in_background` command's pid is not reported until its process
+  group has settled. `setsid` establishes the group in the CHILD, partway down
+  the `nohup` -> `setsid` -> wrapper exec chain, so the pid is known first and
+  `getpgid(pid) == pid` becomes true microseconds later -- a window `set -m`
+  did not have, because a shell groups a background job on both sides of the
+  fork before the exec. Since every sweep fails CLOSED on that predicate, a pid
+  registered inside the window is a command no sweep would ever signal: the
+  same orphan by a different route. `spawnDetachedScript` now waits for the
+  kernel to agree, through the new `detached_commands.awaitGroupLeadership`;
+  the wait is bounded, one poll in the normal case, and a command that outlasts
+  it is still reported and still runs.
 - Tests: `tools/background_lifetime_test.zig` asserts the invariant directly --
   a real `run_in_background` command satisfies `leadsOwnGroup` and
   `mayBeSignalled`, and its group holds the grandchild -- rather than inferring
