@@ -8,6 +8,7 @@ const term_restore = @import("core/term_restore.zig");
 const streaming_child = @import("core/streaming_child.zig");
 const detached_commands = @import("core/detached_commands.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
+const stdio_servers = @import("core/stdio_servers.zig");
 const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
@@ -465,9 +466,7 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     term_restore.restore();
     // A Ctrl+C that lands during a tool call leaves the tracked child (the
     // shell/curl this process spawned) running once we exit; SIGTERM it on
-    // the way out. `kill` is async-signal-safe. The MCP/LSP registries are
-    // NOT reachable from here (draining them allocates), so long-lived
-    // stdio servers are still re-parented to init on a hard signal.
+    // the way out. `kill` is async-signal-safe.
     http_common.killActiveChild();
     // Same for a shell tool / `!cmd` child: it runs in its own process group
     // (so a cancel can take its whole tree down), which also means the tty's
@@ -490,6 +489,17 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // `Registry.clear` is called from one test, so an async hook that outlived
     // its turn outlived the session too.
     async_hook_registry.killTrackedGroups();
+    // And the long-lived stdio children that are not commands: MCP stdio
+    // servers and LSP servers. This used to be the documented gap right here
+    // ("The MCP/LSP registries are NOT reachable from here (draining them
+    // allocates), so long-lived stdio servers are still re-parented to init on
+    // a hard signal") -- true of the registries, which hold allocations behind
+    // a mutex, so `core/stdio_servers.zig` keeps a signal-safe pid mirror of
+    // exactly those spawns and both are now spawned with `pgid = 0`. Closing
+    // stdin on the way out is what a well-behaved stdio server exits on, but
+    // that is a convention, and a wrapper (`npx`, `uvx`, `docker run`) that
+    // honours it while its own child does not is the shape that survived.
+    stdio_servers.killTrackedGroups();
     // Exit via the default signal action would be cleaner (preserves
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
@@ -658,12 +668,19 @@ fn c_atexit(f: *const fn () callconv(.c) void) c_int {
 /// drained that set (`awaitBeforeExit`, or the interactive `defer`), so the
 /// wait should never be entered -- and "should never be entered" is the
 /// reasoning that produced the orphan this sweep exists for, so the wait is
-/// simply not called. `killDetachedGroups`, `stopAdopted` and
-/// `killTrackedGroups` are atomic loads, `kill` and `nanosleep` only.
+/// simply not called. `killDetachedGroups`, `stopAdopted` and the two
+/// `killTrackedGroups` are atomic loads, `getpgid`, `kill` and `nanosleep`
+/// only.
+///
+/// `stdio_servers` is here for the same reason as the rest: `main` reaches
+/// `std.process.exit` from roughly 150 places, every one of them skips the
+/// `deinit` that would close an MCP or LSP server's stdin and reap it, and a
+/// server behind a wrapper does not die of EOF.
 fn sweepBackgroundWorkAtExit() callconv(.c) void {
     streaming_child.killDetachedGroups();
     _ = detached_commands.stopAdopted();
     async_hook_registry.killTrackedGroups();
+    stdio_servers.killTrackedGroups();
 }
 
 fn installInterruptHandlers() void {

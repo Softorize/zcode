@@ -80,6 +80,87 @@ fn c_getpgrp() std.c.pid_t {
     return getpgrp();
 }
 
+/// `getpgid(2)`. Not re-exported by `std.c` either. A bare syscall with no
+/// internal state, which is what makes it usable from the signal handler --
+/// POSIX's async-signal-safe list names `getpgrp` and not `getpgid`, but the
+/// difference is the argument, not the mechanism.
+extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
+
+/// Does `pid` still lead a process group of its own -- i.e. is `getpgid(pid)`
+/// equal to `pid`?
+///
+/// This is the question that makes a group send safe, and the registry is the
+/// reason it has to be asked. Every pid that legitimately reaches a slot was
+/// spawned by `task.spawnDetachedScript` under `set -m`, so it is its own
+/// process-group leader by construction; a slot holding a pid that is NOT a
+/// group leader is holding a pid that is no longer the command it was
+/// registered for. The ordinary way that happens is pid reuse: the command
+/// exits, nothing clears the slot, and the kernel hands the number to an
+/// unrelated process -- after which `kill(-pid, TERM)` and the SIGKILL 500ms
+/// behind it land on a stranger's process group.
+///
+/// Fail CLOSED: a pid whose group cannot be confirmed is not signalled at all,
+/// not even on the bare pid. The bare-pid fallback used to be here for "a
+/// command adopted through some other route", but no such route exists -- and
+/// a fallback that cannot tell a non-leader command from a reused pid is a
+/// fallback that signals strangers. A background command zcode cannot prove it
+/// still owns is a command zcode does not stop.
+pub fn leadsOwnGroup(pid: i32) bool {
+    if (pid <= 0) return false;
+    if (builtin.target.os.tag == .windows) return false;
+    const pid_t: std.c.pid_t = @intCast(pid);
+    const pgid = getpgid(pid_t);
+    if (pgid < 0) return false; // ESRCH (gone) or EPERM (not in our session)
+    return pgid == pid_t;
+}
+
+/// May this process aim `kill(-pid, sig)` at `pid`?
+///
+/// The two questions that have to be answered yes before any sweep in this
+/// process signals a process group, exported so the other registries that
+/// sweep by group -- `core/stdio_servers.zig` -- ask them in exactly the same
+/// words rather than growing their own almost-right copy.
+pub fn mayBeSignalled(pid: i32) bool {
+    return !isSelf(pid) and leadsOwnGroup(pid);
+}
+
+/// Drop every slot whose command has exited.
+///
+/// Called at the top of BOTH sweeps, and that is the point: a slot was only
+/// ever cleared as a side effect of `pending()`, which is called by the
+/// headless wait and by the agent loop -- and by neither of the two sweeps
+/// that signal. An interactive session whose model backgrounded a handful of
+/// commands over an hour, all of them long finished, reached its session-end
+/// `defer` with every one of those pids still in the table, and signalled each
+/// one by number.
+///
+/// Async-signal-safe: `kill(pid, 0)` plus a compare-and-swap. The swap rather
+/// than a blind store is because `adopt` may have reused the slot between the
+/// load and here.
+fn pruneDead() void {
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        if (pidAlive(pid)) continue;
+        _ = slot.cmpxchgStrong(pid, 0, .acq_rel, .acquire);
+    }
+}
+
+/// How many signals the sweeps have actually aimed at a process group, for the
+/// tests. "Did not kill the bystander" is only half the assertion that matters
+/// here; "never aimed at it in the first place" is the other half, and a live
+/// bystander cannot distinguish a refused send from one that was sent and
+/// ignored.
+var sends_for_test: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+pub fn signalSendCountForTest() u32 {
+    return sends_for_test.load(.acquire);
+}
+
+pub fn resetSignalSendCountForTest() void {
+    sends_for_test.store(0, .release);
+}
+
 /// `nanosleep(2)`. Used instead of the `clock` shim where `rt.io` may already
 /// be gone -- see `stopAdopted`.
 extern "c" fn nanosleep(rqtp: *const std.c.timespec, rmtp: ?*std.c.timespec) c_int;
@@ -103,29 +184,38 @@ fn sleepNs(ns: u64) void {
 /// `until [ -f build.out ]; do sleep 2; done` grandchild spinning, reparented
 /// to init, which is exactly the 18-hour orphan this exists to prevent.
 ///
-/// The bare-pid fallback stays for a pid that is not a group leader (a command
-/// adopted through some other route), so a stop is never a no-op just because
-/// the group send was refused. Async-signal-safe: an atomic load plus `kill`.
-fn signalCommandGroup(pid: i32, sig: std.posix.SIG) void {
-    if (isSelf(pid)) return;
+/// There is no bare-pid fallback, deliberately -- see `leadsOwnGroup`. A pid
+/// that does not lead its own group is not the command the slot was registered
+/// for, and the one thing worse than failing to stop a background command is
+/// stopping something else. Returns whether a signal was actually sent, so a
+/// caller can tell "stopped it" from "would not aim at it".
+/// Async-signal-safe: atomic loads, `getpgid` and `kill`.
+fn signalCommandGroup(pid: i32, sig: std.posix.SIG) bool {
+    if (isSelf(pid)) return false;
+    if (!leadsOwnGroup(pid)) return false;
     const pid_t: std.posix.pid_t = @intCast(pid);
-    std.posix.kill(-pid_t, sig) catch {
-        std.posix.kill(pid_t, sig) catch {};
-    };
+    _ = sends_for_test.fetchAdd(1, .release);
+    std.posix.kill(-pid_t, sig) catch return false;
+    return true;
 }
 
 /// SIGTERM every `run_in_background` command still tracked, without waiting.
 ///
-/// Async-signal-safe (atomic loads plus `kill`), so this is what the
+/// Async-signal-safe (atomic loads plus `getpgid`/`kill`), so this is what the
 /// SIGINT/SIGTERM/SIGHUP/SIGQUIT handler in `main.zig` calls. Deliberately
-/// does NOT clear the slots: a signal handler exits the process straight
-/// afterwards, and a non-handler caller wants `stopAdopted`, which escalates
-/// and then clears.
+/// does NOT clear the slots of the commands it signals: a signal handler exits
+/// the process straight afterwards, and a non-handler caller wants
+/// `stopAdopted`, which escalates and then clears.
+///
+/// It DOES prune the dead ones first. Nothing else on this path ever did, and
+/// a slot holding a pid that exited an hour ago is a pid the kernel may have
+/// reissued to somebody else.
 pub fn killAdoptedGroups() void {
+    pruneDead();
     for (&adopted) |*slot| {
         const pid = slot.load(.acquire);
         if (pid == 0) continue;
-        signalCommandGroup(pid, std.posix.SIG.TERM);
+        _ = signalCommandGroup(pid, std.posix.SIG.TERM);
     }
 }
 
@@ -137,19 +227,25 @@ pub fn killAdoptedGroups() void {
 /// backgrounded command. Returns how many commands were still alive when it
 /// started, so a caller can report what it took down.
 pub fn stopAdopted() u32 {
+    // Prune BEFORE signalling, not as a side effect of somebody else calling
+    // `pending()`. See `pruneDead`: the interactive session-end `defer` and the
+    // `atexit` backstop both reach here, and neither of them had ever asked
+    // whether the pids in the table were still the commands they were
+    // registered for.
+    pruneDead();
     var stopped: u32 = 0;
     for (&adopted) |*slot| {
         const pid = slot.load(.acquire);
         if (pid == 0) continue;
-        // A slot `isSelf` refuses is not a command this can stop, and counting
-        // it would spend the whole grace period polling a process that is
-        // alive by definition. Drop it instead.
-        if (isSelf(pid)) {
-            slot.store(0, .release);
+        // A slot this will not aim at -- this process, its own group, or a pid
+        // that no longer leads a group of its own -- is not a command this can
+        // stop, and counting it would spend the whole grace period polling a
+        // process that is alive by definition. Drop it instead.
+        if (!signalCommandGroup(pid, std.posix.SIG.TERM)) {
+            _ = slot.cmpxchgStrong(pid, 0, .acq_rel, .acquire);
             continue;
         }
-        if (pidAlive(pid)) stopped += 1;
-        signalCommandGroup(pid, std.posix.SIG.TERM);
+        stopped += 1;
     }
     if (stopped == 0) {
         for (&adopted) |*slot| slot.store(0, .release);
@@ -180,7 +276,7 @@ pub fn stopAdopted() u32 {
         const pid = slot.swap(0, .acq_rel);
         if (pid == 0) continue;
         if (!pidAlive(pid)) continue;
-        signalCommandGroup(pid, std.posix.SIG.KILL);
+        _ = signalCommandGroup(pid, std.posix.SIG.KILL);
     }
     return stopped;
 }
@@ -244,6 +340,14 @@ pub fn adopt(pid: i64) bool {
 }
 
 /// Stop tracking `pid` (it was stopped deliberately, or it is gone).
+///
+/// Called from every place `tools/task.zig` moves a shell-backed task out of
+/// `running` -- `taskStop` once the process tree is down, and
+/// `refreshTaskRuntimeState` / `markTaskVanished` when the wrapper's exit code
+/// shows up or the pid is found gone. That matters because the sweeps SIGNAL
+/// these pids: a slot released when the command actually ends can never be a
+/// pid the kernel has since reissued to somebody else. `pruneDead` is the
+/// backstop for the commands no poll ever looked at again, not the plan.
 pub fn forget(pid: i64) void {
     if (pid <= 0 or pid > std.math.maxInt(i32)) return;
     const narrow: i32 = @intCast(pid);
@@ -709,6 +813,22 @@ fn reportUntracked(counts: Pending) void {
 pub fn resetForTest() void {
     for (&adopted) |*slot| slot.store(0, .release);
     untracked.store(0, .release);
+    sends_for_test.store(0, .release);
+}
+
+/// How many slots are OCCUPIED, with no liveness probe and no pruning.
+///
+/// `pending()` cannot answer this: it prunes as it counts, so it reports zero
+/// for a table full of dead pids and makes "the slot was released when the
+/// command ended" indistinguishable from "the slot was released by the act of
+/// asking". The sweeps aim at whatever is in these slots, so what is in them
+/// is the thing worth asserting.
+pub fn trackedSlotCount() usize {
+    var n: usize = 0;
+    for (&adopted) |*slot| {
+        if (slot.load(.acquire) != 0) n += 1;
+    }
+    return n;
 }
 
 const testing = std.testing;
@@ -1236,4 +1356,98 @@ test "bench-r22: the sweep never signals this process or its own group" {
     try testing.expect(isSelf(@intCast(me)));
     try testing.expect(isSelf(0));
     try testing.expect(isSelf(-1));
+}
+
+test "bench-r22 fix-up: a slot whose command has exited is never signalled" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    // The reachable shape the sweeps had no answer for: a session whose model
+    // backgrounded a command that has long since finished, and where nothing
+    // called `pending()` afterwards -- the interactive session-end `defer` and
+    // the `atexit` backstop both go straight to `stopAdopted`, and the signal
+    // handler to `killAdoptedGroups`. Both then aimed `kill(-pid, TERM)` and a
+    // SIGKILL 500ms behind it at a pid number the kernel is free to reissue.
+    const pid = try spawnGroupForTest(testing.allocator);
+    const pgid: i32 = @intCast(pid);
+    try testing.expect(adopt(pid));
+
+    // End the command the way the real thing ends: on its own, with the
+    // registry none the wiser.
+    killGroupForTest(pgid);
+    try testing.expect(awaitGroupGone(pgid, 150));
+
+    resetSignalSendCountForTest();
+    // The slot is still occupied -- that is the whole premise. `pending()`
+    // would prune it, and `pending()` is exactly what neither sweep calls.
+    try testing.expectEqual(@as(usize, 1), trackedSlotCount());
+
+    try testing.expectEqual(@as(u32, 0), stopAdopted());
+    killAdoptedGroups();
+
+    // Nothing was aimed at that pid at all, and the table is clean again.
+    try testing.expectEqual(@as(u32, 0), signalSendCountForTest());
+    try testing.expectEqual(@as(usize, 0), trackedSlotCount());
+}
+
+test "bench-r22 fix-up: the sweeps refuse a pid that does not lead its own process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    // Every pid that legitimately reaches a slot was spawned under `set -m`,
+    // so it leads a process group of its own. A live pid that does NOT is a
+    // pid the slot no longer owns -- which is what pid reuse hands you -- and
+    // standing in for it here is a plain child of this process, which shares
+    // THIS process's group.
+    //
+    // This is also where the bare-pid fallback used to do its damage: the
+    // group send fails for a non-leader, and `kill(pid, TERM)` then lands on
+    // whatever that pid now is.
+    var bystander = try std.process.spawn(@import("zcode_runtime").io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer bystander.kill(@import("zcode_runtime").io);
+    const bystander_pid: i32 = @intCast(bystander.id.?);
+
+    // Staging: alive, not us, and not a group leader.
+    try testing.expect(pidAlive(bystander_pid));
+    try testing.expect(!isSelf(bystander_pid));
+    try testing.expect(!leadsOwnGroup(bystander_pid));
+
+    try testing.expect(adopt(bystander_pid));
+    resetSignalSendCountForTest();
+
+    try testing.expectEqual(@as(u32, 0), stopAdopted());
+    killAdoptedGroups();
+
+    try testing.expectEqual(@as(u32, 0), signalSendCountForTest());
+    // Still there: a command zcode cannot prove it owns is a command zcode
+    // does not stop. Failing closed loses an orphan at worst; failing open
+    // takes down a stranger's process group.
+    try testing.expect(pidAlive(bystander_pid));
+    try testing.expectEqual(@as(usize, 0), trackedSlotCount());
+}
+
+test "bench-r22 fix-up: leadsOwnGroup separates a background command from a bare pid" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pid = try spawnGroupForTest(testing.allocator);
+    const pgid: i32 = @intCast(pid);
+    defer killGroupForTest(pgid);
+
+    // A `set -m` background command is its own group leader, which is what
+    // makes `kill(-pid)` the send that reaches the grandchild.
+    try testing.expect(leadsOwnGroup(pgid));
+
+    // And nothing else qualifies: this process leads its session's group only
+    // by accident of how it was started, a pid that cannot exist has no group,
+    // and 0 / negatives are not pids.
+    try testing.expect(!leadsOwnGroup(0x7fff_fff0));
+    try testing.expect(!leadsOwnGroup(0));
+    try testing.expect(!leadsOwnGroup(-1));
 }
