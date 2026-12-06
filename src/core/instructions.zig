@@ -164,6 +164,35 @@ pub const InstructionFileSelection = enum {
     claude_md,
     /// "loads your CLAUDE.md and AGENTS.md files together".
     claude_md_and_agents_md,
+    /// "Only the managed `CLAUDE.md` and auto memory at launch. Your project,
+    /// local, and user `CLAUDE.md` files, your `.claude/rules/` files, and
+    /// every `AGENTS.md` are excluded. A subdirectory's `CLAUDE.md` and
+    /// `.claude/rules/` files, and path-scoped rules, still load on demand."
+    ///
+    /// The strictest of the four values: the one an organisation sets when
+    /// only its own instructions may reach the model. It is the only value
+    /// that is a question about SCOPE rather than about filename family --
+    /// `claude_md` suppresses a family, this suppresses the whole launch-time
+    /// instruction stack -- which is why `admits` takes the scan phase.
+    ///
+    /// Two carve-outs it deliberately does NOT touch:
+    ///
+    ///   - Auto memory. "the managed CLAUDE.md and auto memory at launch" --
+    ///     `core/memory_gate.zig`'s `isAutoMemoryEnabled` is the switch for
+    ///     that half and this value is not one of its inputs.
+    ///   - On-demand loads. A subdirectory's CLAUDE.md still arrives once
+    ///     Claude works on a file there (`scanTouchedSubdirectories`), and a
+    ///     path-scoped `.claude/rules/` file still arrives when a target
+    ///     matches its `paths:` globs (`admitsUnscopedRules`). "every
+    ///     AGENTS.md" has no such carve-out: the foreign family is excluded in
+    ///     both phases.
+    ///
+    /// zcode has no managed-policy CLAUDE.md location yet (the "Managed
+    /// policy" row of "Choose where to put CLAUDE.md files" is unimplemented
+    /// in every selection, not just this one), so today the first half of the
+    /// sentence contributes nothing and the whole observable effect is the
+    /// exclusion.
+    managed_only,
 
     /// Parse a documented option value. Null for anything else, which every
     /// caller reads as "leave the default in place" -- a typo must not
@@ -173,21 +202,64 @@ pub const InstructionFileSelection = enum {
         if (std.ascii.eqlIgnoreCase(trimmed, "claude-md-or-agents-md")) return .claude_md_or_agents_md;
         if (std.ascii.eqlIgnoreCase(trimmed, "claude-md")) return .claude_md;
         if (std.ascii.eqlIgnoreCase(trimmed, "claude-md-and-agents-md")) return .claude_md_and_agents_md;
+        if (std.ascii.eqlIgnoreCase(trimmed, "managed-only")) return .managed_only;
         return null;
     }
 
-    /// Whether this selection admits a candidate of `family`. Only meaningful
-    /// on a decided value; the either/or default is resolved by
-    /// `resolveInstructionFileSelection` before any file is opened, and is
-    /// treated as the "no CLAUDE.md found" arm if it ever reaches here.
-    pub fn admits(self: InstructionFileSelection, family: InstructionFamily) bool {
+    /// Whether this selection admits a candidate of `family` opened by a scan
+    /// running in `phase`. Only meaningful on a decided value; the either/or
+    /// default is resolved by `resolveInstructionFileSelection` before any
+    /// file is opened, and is treated as the "no CLAUDE.md found" arm if it
+    /// ever reaches here.
+    ///
+    /// `phase` exists for `managed_only` alone: the other three values answer
+    /// the same way at launch and on demand, because they are statements
+    /// about which FILENAMES load, while `managed_only` is a statement about
+    /// which SCOPES do.
+    pub fn admits(
+        self: InstructionFileSelection,
+        family: InstructionFamily,
+        phase: InstructionScanPhase,
+    ) bool {
+        if (self == .managed_only) {
+            // "Your project, local, and user CLAUDE.md files ... and every
+            // AGENTS.md are excluded. A subdirectory's CLAUDE.md ... still
+            // load[s] on demand."
+            return family == .claude_md and phase == .on_demand;
+        }
         if (family == .claude_md) return true;
         return switch (self) {
             .claude_md => false,
             .claude_md_and_agents_md, .claude_md_or_agents_md => true,
+            // Answered by the early return above. Spelled out rather than
+            // left `unreachable` so that if that return is ever moved, the
+            // strictest value fails closed instead of running on UB.
+            .managed_only => false,
         };
     }
+
+    /// Whether a `.claude/rules/` file that carries no `paths:`/`globs:` --
+    /// i.e. one that loads unconditionally at launch -- may load.
+    ///
+    /// `managed_only` excludes "your `.claude/rules/` files" while
+    /// "path-scoped rules[] still load on demand", and in zcode a rules file
+    /// is path-scoped exactly when `parseFrontmatterPaths` yields a non-empty
+    /// glob list: that list is what `ruleMatchesTargets` gates it on, so such
+    /// a rule only ever arrives because a target matched. Splitting the rules
+    /// scan on that same list is therefore the documented split, not a second
+    /// notion of "on demand".
+    pub fn admitsUnscopedRules(self: InstructionFileSelection) bool {
+        return self != .managed_only;
+    }
 };
+
+/// Which half of discovery is asking: the launch-time walk (cwd -> repository
+/// root, `$HOME`, an opted-in `--add-dir` root) or the on-demand load of a
+/// subdirectory Claude has just read, written or edited a file in.
+///
+/// Only `InstructionFileSelection.managed_only` distinguishes the two; see
+/// `InstructionFileSelection.admits`.
+pub const InstructionScanPhase = enum { at_launch, on_demand };
 
 /// The settings object the documented option lives under: "under
 /// `cc-plugin-agents-md@builtin`, the ID of the built-in plugin that reads
@@ -450,12 +522,51 @@ const dot_claude_candidates = [_]Candidate{
 };
 
 /// Local-only variants (.local.md) - highest precedence, not checked into VCS.
+///
+/// There is deliberately no `AGENTS.local.md` here: see `never_read_names`.
+/// The asymmetry with `CLAUDE.local.md` (which IS read, and which even decides
+/// the either/or default) is the documented rule, not an oversight.
 const local_candidates = [_]Candidate{
     .{ .name = "ZCODE.local.md", .precedence = 105 },
-    .{ .name = "AGENTS.local.md", .precedence = 95, .family = .foreign },
     .{ .name = "CLAUDE.local.md", .precedence = 85 },
     .{ .name = "GEMINI.local.md", .precedence = 75, .family = .foreign },
 };
+
+/// Instruction-file spellings that are never read, whatever the selection.
+///
+/// "Not read: `AGENTS.local.md`, `AGENTS.override.md`, or anything under a
+/// `.agents/` directory" (code.claude.com/docs/en/memory, "When Claude Code
+/// reads AGENTS.md"). The sentence is a list, so it is implemented as a list:
+/// the comptime check below fails the build if any candidate table ever names
+/// one of them again -- which is exactly how `AGENTS.local.md` got in, by
+/// generalising the `CLAUDE.local.md` row that the very next note in the docs
+/// calls out as the asymmetric one.
+///
+/// The `.agents/` half needs no entry: the only dot-directory any scan opens
+/// is the literal `.claude` in `scanDirectoryCandidates`, and the rules walk
+/// skips dot-directories outright (`collectRuleFiles`). The guard asserts that
+/// no table smuggles one in through a relative path.
+const never_read_names = [_][]const u8{
+    "AGENTS.local.md",
+    "AGENTS.override.md",
+};
+
+comptime {
+    for (&[_][]const Candidate{ &candidates, &dot_claude_candidates, &local_candidates }) |table| {
+        for (table) |candidate| {
+            for (never_read_names) |banned| {
+                if (std.mem.eql(u8, candidate.name, banned)) {
+                    @compileError("instruction candidate '" ++ candidate.name ++
+                        "' is documented as never read; see never_read_names");
+                }
+            }
+            if (std.mem.startsWith(u8, candidate.name, ".agents")) {
+                @compileError("instruction candidate '" ++ candidate.name ++
+                    "' reaches into a .agents/ directory, which is never read");
+            }
+        }
+    }
+}
 
 /// Every instruction-file name this table knows, root-level spellings first
 /// and the `.local.md` variants after, for a caller that needs to NAME the
@@ -868,7 +979,12 @@ fn scanTouchedSubdirectories(
                 // CLAUDE.md was found at or above cwd. Rules files and
                 // `@import` targets never come through a candidate table, so
                 // an explicit `@AGENTS.md` import still loads.
-                if (!opts.instruction_files.admits(candidate.family)) continue;
+                //
+                // `.on_demand`: this scan IS the documented on-demand load,
+                // the one `managed-only` keeps ("A subdirectory's CLAUDE.md
+                // ... still load[s] on demand") while excluding the whole
+                // launch-time stack.
+                if (!opts.instruction_files.admits(candidate.family, .on_demand)) continue;
                 const file_path = try std.fs.path.join(allocator, &.{ sub, candidate.name });
                 defer allocator.free(file_path);
 
@@ -925,7 +1041,7 @@ fn scanDirectoryCandidates(
         // above cwd. The three candidate tables are the only place these
         // filenames are named, so this is the whole gate -- a rules file or an
         // `@import` target never comes through here.
-        if (!opts.instruction_files.admits(candidate.family)) continue;
+        if (!opts.instruction_files.admits(candidate.family, .at_launch)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dir_path, candidate.name });
         defer allocator.free(file_path);
 
@@ -960,7 +1076,7 @@ fn scanDirectoryCandidates(
         // above cwd. The three candidate tables are the only place these
         // filenames are named, so this is the whole gate -- a rules file or an
         // `@import` target never comes through here.
-        if (!opts.instruction_files.admits(candidate.family)) continue;
+        if (!opts.instruction_files.admits(candidate.family, .at_launch)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dot_claude_dir, candidate.name });
         defer allocator.free(file_path);
 
@@ -1008,7 +1124,7 @@ fn scanDirectoryCandidates(
         // above cwd. The three candidate tables are the only place these
         // filenames are named, so this is the whole gate -- a rules file or an
         // `@import` target never comes through here.
-        if (!opts.instruction_files.admits(candidate.family)) continue;
+        if (!opts.instruction_files.admits(candidate.family, .at_launch)) continue;
         const file_path = try std.fs.path.join(allocator, &.{ dir_path, candidate.name });
         defer allocator.free(file_path);
 
@@ -1168,6 +1284,13 @@ fn scanRulesDirectory(
                 // stays true so the defer frees the parsed list.
                 continue;
             }
+        } else if (!opts.instruction_files.admitsUnscopedRules()) {
+            // `managed-only` excludes "your `.claude/rules/` files" at launch
+            // while "path-scoped rules[] still load on demand". An empty glob
+            // list is exactly the rule that loads unconditionally, so it is
+            // the one the selection drops; the gated branch above is the
+            // on-demand half and keeps working.
+            continue;
         }
 
         // Rules files get precedence 60 (below main candidates but still loaded).
@@ -4191,8 +4314,233 @@ test "bench-r8: InstructionFileSelection.fromString accepts only the documented 
         InstructionFileSelection.claude_md_and_agents_md,
         InstructionFileSelection.fromString("CLAUDE-MD-AND-AGENTS-MD").?,
     );
+    try testing.expectEqual(
+        InstructionFileSelection.managed_only,
+        InstructionFileSelection.fromString(" Managed-Only \t").?,
+    );
     try testing.expectEqual(@as(?InstructionFileSelection, null), InstructionFileSelection.fromString(""));
     try testing.expectEqual(@as(?InstructionFileSelection, null), InstructionFileSelection.fromString("agents-md"));
+    try testing.expectEqual(@as(?InstructionFileSelection, null), InstructionFileSelection.fromString("managed"));
+}
+
+test "bench-r22: managed-only drops the launch stack and keeps the on-demand loads" {
+    // "Only the managed CLAUDE.md and auto memory at launch. Your project,
+    // local, and user CLAUDE.md files, your .claude/rules/ files, and every
+    // AGENTS.md are excluded. A subdirectory's CLAUDE.md and .claude/rules/
+    // files, and path-scoped rules, still load on demand."
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+
+    const helpers_mod = @import("test_helpers.zig");
+    const home_root = try helpers_mod.tmpDirCwd(testing.allocator, &home);
+    defer testing.allocator.free(home_root);
+    const cwd = try helpers_mod.tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+
+    try env.setOverride("HOME", home_root);
+    gitInitForTest(cwd) catch return;
+
+    try home.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "MANAGED-USER-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "MANAGED-PROJECT-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.local.md", .data = "MANAGED-LOCAL-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "MANAGED-AGENTS-MARKER\n" });
+    try proj.dir.createDirPath(rt.io, ".claude/rules");
+    try proj.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/plain.md",
+        .data = "MANAGED-PLAINRULE-MARKER\n",
+    });
+    try proj.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/scoped.md",
+        .data = "---\npaths: src/api/**\n---\nMANAGED-SCOPEDRULE-MARKER\n",
+    });
+    try proj.dir.createDirPath(rt.io, "src/api");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "src/api/CLAUDE.md", .data = "MANAGED-SUBDIR-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "src/api/AGENTS.md", .data = "MANAGED-SUBAGENTS-MARKER\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src/api/handler.zig" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const base: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .target_paths = &targets,
+    };
+
+    // Control, under the documented default: every CLAUDE.md-family file and
+    // both rules arrive, and the AGENTS.md files lose to the CLAUDE.md the
+    // either/or found at cwd.
+    {
+        const entries = try discover(testing.allocator, cwd, base);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "MANAGED-USER-MARKER"));
+        try testing.expect(entriesContainContent(entries, "MANAGED-PROJECT-MARKER"));
+        try testing.expect(entriesContainContent(entries, "MANAGED-LOCAL-MARKER"));
+        try testing.expect(entriesContainContent(entries, "MANAGED-PLAINRULE-MARKER"));
+        try testing.expect(entriesContainContent(entries, "MANAGED-SCOPEDRULE-MARKER"));
+        try testing.expect(entriesContainContent(entries, "MANAGED-SUBDIR-MARKER"));
+        try testing.expect(!entriesContainContent(entries, "MANAGED-AGENTS-MARKER"));
+    }
+
+    var managed = base;
+    managed.instruction_files = .managed_only;
+    const entries = try discover(testing.allocator, cwd, managed);
+    defer freeEntries(testing.allocator, entries);
+
+    // Excluded: project, local and user CLAUDE.md, the unscoped rules file,
+    // and every AGENTS.md -- including the one a touched subdirectory holds,
+    // since the AGENTS.md half of the sentence has no on-demand carve-out.
+    try testing.expect(!entriesContainContent(entries, "MANAGED-USER-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "MANAGED-PROJECT-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "MANAGED-LOCAL-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "MANAGED-PLAINRULE-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "MANAGED-AGENTS-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "MANAGED-SUBAGENTS-MARKER"));
+
+    // Kept: the subdirectory CLAUDE.md a touched file pulls in, and the
+    // path-scoped rule that same target matches.
+    try testing.expect(entriesContainContent(entries, "MANAGED-SUBDIR-MARKER"));
+    try testing.expect(entriesContainContent(entries, "MANAGED-SCOPEDRULE-MARKER"));
+}
+
+test "bench-r22: managed-only is part of the discovery cache key" {
+    // Same reason the other selections are: a mid-session settings reload
+    // that tightens the option must bust the cached entry set rather than
+    // keep serving the stack the previous turn gathered.
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "MANAGED-CACHE-MARKER\n" });
+
+    var cache = DiscoveryCache.init(testing.allocator);
+    defer cache.deinit();
+
+    var opts: DiscoverOptions = .{
+        .per_file_cap = 10_000,
+        .total_cap = 100_000,
+        .cache = &cache,
+    };
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "MANAGED-CACHE-MARKER"));
+    }
+    // No file moved, so the stat fingerprint matches; only the decision hash
+    // can tell the two answers apart.
+    opts.instruction_files = .managed_only;
+    const entries = try discover(testing.allocator, cwd, opts);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(!entriesContainContent(entries, "MANAGED-CACHE-MARKER"));
+}
+
+test "bench-r22: loadInstructionFileSelection accepts managed-only from the user's own settings" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home/.claude");
+    const home = try std.fs.path.join(allocator, &.{ root, "home" });
+    defer allocator.free(home);
+    try env.setOverride("HOME", home);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+    const missing = try std.fs.path.join(allocator, &.{ root, "no-managed.json" });
+    defer allocator.free(missing);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", missing);
+
+    try tmp.dir.createDirPath(rt.io, "ws");
+    const ws = try std.fs.path.join(allocator, &.{ root, "ws" });
+    defer allocator.free(ws);
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "home/.claude/settings.json",
+        .data =
+        \\{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"managed-only"}}}}
+        ,
+    });
+    try testing.expectEqual(
+        InstructionFileSelection.managed_only,
+        loadInstructionFileSelection(allocator, ws),
+    );
+}
+
+test "bench-r22: AGENTS.local.md is never read while CLAUDE.local.md is" {
+    // "Not read: AGENTS.local.md, AGENTS.override.md, or anything under a
+    // .agents/ directory." The asymmetry with CLAUDE.local.md -- which loads,
+    // and which even decides the either/or default -- is the documented rule.
+    defer env.clearOverrides();
+    env.clearOverrides();
+
+    var proj = testing.tmpDir(.{});
+    defer proj.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &proj);
+    defer testing.allocator.free(cwd);
+    try env.setOverride("HOME", cwd);
+    gitInitForTest(cwd) catch return;
+
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.md", .data = "LOCALSYM-AGENTS-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.local.md", .data = "LOCALSYM-AGENTSLOCAL-MARKER\n" });
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "AGENTS.override.md", .data = "LOCALSYM-AGENTSOVERRIDE-MARKER\n" });
+    try proj.dir.createDirPath(rt.io, ".agents");
+    try proj.dir.writeFile(rt.io, .{ .sub_path = ".agents/CLAUDE.md", .data = "LOCALSYM-DOTAGENTS-MARKER\n" });
+
+    const opts: DiscoverOptions = .{ .per_file_cap = 10_000, .total_cap = 100_000 };
+
+    // No CLAUDE.md anywhere at or above cwd, so the default reads AGENTS.md
+    // -- the arm under which a reader that had generalised the
+    // `CLAUDE.local.md` row would ship AGENTS.local.md too.
+    {
+        const entries = try discover(testing.allocator, cwd, opts);
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(entriesContainContent(entries, "LOCALSYM-AGENTS-MARKER"));
+        try testing.expect(!entriesContainContent(entries, "LOCALSYM-AGENTSLOCAL-MARKER"));
+        try testing.expect(!entriesContainContent(entries, "LOCALSYM-AGENTSOVERRIDE-MARKER"));
+        try testing.expect(!entriesContainContent(entries, "LOCALSYM-DOTAGENTS-MARKER"));
+    }
+
+    // And with the sibling the docs DO read: it loads, and it takes the
+    // either/or with it, while AGENTS.local.md stays unread.
+    try proj.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.local.md", .data = "LOCALSYM-CLAUDELOCAL-MARKER\n" });
+    const entries = try discover(testing.allocator, cwd, opts);
+    defer freeEntries(testing.allocator, entries);
+    try testing.expect(entriesContainContent(entries, "LOCALSYM-CLAUDELOCAL-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "LOCALSYM-AGENTSLOCAL-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "LOCALSYM-AGENTS-MARKER"));
+}
+
+test "bench-r22: /memory never names a file the docs say is not read" {
+    // `memoryFileNames` is what `/memory` lists as "your CLAUDE.md,
+    // CLAUDE.local.md, and other memory file locations", and it is derived
+    // from the discovery tables -- so a never-read spelling in the listing
+    // would mean one in the walk.
+    for (memoryFileNames()) |name| {
+        for (never_read_names) |banned| {
+            try testing.expect(!std.mem.eql(u8, name, banned));
+        }
+    }
+    // The sibling that IS read stays listed, so this is a check on the
+    // exclusion and not on an empty list.
+    var saw_claude_local = false;
+    for (memoryFileNames()) |name| {
+        if (std.mem.eql(u8, name, "CLAUDE.local.md")) saw_claude_local = true;
+    }
+    try testing.expect(saw_claude_local);
 }
 
 test "canonicalizePath resolves symlinks" {
