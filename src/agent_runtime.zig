@@ -621,6 +621,113 @@ fn buildRoundSignature(
     return sig.toOwnedSlice();
 }
 
+/// What the no-progress guard appends to a repeated round's `tool_result`
+/// blocks, so the stall is stated where the model is actually reading.
+///
+/// Three things the model cannot know from the results alone, in the order it
+/// needs them:
+///
+///   1. That the result is a REPEAT, and of how many. One opaque answer looks
+///      the same as the third copy of it.
+///   2. That re-issuing the call cannot change it. This is the premise the
+///      guard acts on, and asserting it is what makes "retry" visibly not a
+///      strategy. It covers the case the guard is most often wrong about from
+///      the model's side: a result that is a refusal, an empty output, or an
+///      ambiguous "nothing to do" -- a result zcode itself produced, repeated
+///      verbatim, which drives exactly this loop and reads like a transient
+///      failure worth another go.
+///   3. The two ways out, named, with "answer now" FIRST. A turn that has
+///      already done the work only needs permission to stop calling tools,
+///      and a turn that has not needs to change the call rather than repeat
+///      it. Nothing else here is actionable, so nothing else is said.
+///
+/// The notice also says who is speaking. It is appended to a tool's own
+/// output, and a model that cannot tell the difference will try to reconcile
+/// zcode's instruction with the command's output as though one program had
+/// printed both.
+pub const STALL_TOOL_RESULT_NOTICE_PREFIX = "[zcode] ";
+
+pub fn stallNoticeFor(allocator: std.mem.Allocator, repeats: usize) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        STALL_TOOL_RESULT_NOTICE_PREFIX ++
+            "No progress: you have now issued this tool call with these exact arguments {d} times in a row, " ++
+            "and every one of them returned exactly this result. Issuing it again will return this again -- " ++
+            "including if this result is a refusal, is empty, or says there is nothing to do; those are final answers, not transient failures. " ++
+            "Do one of two things now. (1) If the task is already finished, stop calling tools and write your final answer in this round, " ++
+            "stating what you did. (2) If it is not finished, change something real: a different command or arguments, a different tool, " ++
+            "or a file you have not read yet -- and if this result is blocking you, say what you need instead of retrying. " ++
+            "One more identical round ends the turn with no answer.",
+        .{repeats},
+    );
+}
+
+test "stallNoticeFor names the repeat count and both ways out" {
+    const a = std.testing.allocator;
+    const notice = try stallNoticeFor(a, 3);
+    defer a.free(notice);
+    try std.testing.expect(std.mem.startsWith(u8, notice, "[zcode] "));
+    // The count, so "a repeat" is a fact and not a hint.
+    try std.testing.expect(std.mem.indexOf(u8, notice, "3 times in a row") != null);
+    // The premise the guard acts on, stated to the model.
+    try std.testing.expect(std.mem.indexOf(u8, notice, "will return this again") != null);
+    // The case where zcode's OWN result drives the loop.
+    try std.testing.expect(std.mem.indexOf(u8, notice, "refusal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "is empty") != null);
+    // Both exits, with "answer now" available.
+    try std.testing.expect(std.mem.indexOf(u8, notice, "already finished") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "change something real") != null);
+    // And the consequence of ignoring it.
+    try std.testing.expect(std.mem.indexOf(u8, notice, "ends the turn") != null);
+}
+
+/// One line naming what the turn had ALREADY done when a guard ended it:
+/// "3 tool call(s) in this turn changed the workspace (Write, Edit)", or that
+/// none did.
+///
+/// A give-up message that describes only the give-up is what let a run which
+/// had finished its task be reported as a bare failure: zcode exited 1 with
+/// `error_during_execution` and a message blaming the model, while the file
+/// the task asked for sat complete on disk. The caller's next question is
+/// always "is anything half-applied?", and this is the only part of the answer
+/// zcode actually knows.
+///
+/// Deliberately a COUNT of mutating calls and their tool names, not a file
+/// list: the traces carry arguments, and an argument blob pasted into a result
+/// envelope is how a path, a URL or a secret in a command line ends up
+/// somewhere nobody expected it.
+fn appendCompletedWorkSummary(
+    out: *std.array_list.Managed(u8),
+    traces: []const ToolTrace,
+) !void {
+    var mutating: usize = 0;
+    var names: [6][]const u8 = undefined;
+    var name_count: usize = 0;
+    for (traces) |trace| {
+        if (!trace.executed or trace.tool_error) continue;
+        if (!agent_tools.toolLikelyMutatedWorkspace(trace.name, trace.args)) continue;
+        mutating += 1;
+        var seen = false;
+        for (names[0..name_count]) |n| {
+            if (std.mem.eql(u8, n, trace.name)) seen = true;
+        }
+        if (!seen and name_count < names.len) {
+            names[name_count] = trace.name;
+            name_count += 1;
+        }
+    }
+    if (mutating == 0) {
+        try out.appendSlice(" No tool call in this turn changed the workspace, so nothing is half-applied.");
+        return;
+    }
+    try out.print(" Work already applied before the stop: {d} tool call(s) in this turn changed the workspace (", .{mutating});
+    for (names[0..name_count], 0..) |n, idx| {
+        if (idx != 0) try out.appendSlice(", ");
+        try out.appendSlice(n);
+    }
+    try out.appendSlice("); check those changes before re-running, and if they are what you asked for the work is done even though this turn produced no written answer.");
+}
+
 test "buildRoundSignature is stable and distinguishes text and tool calls" {
     const a = std.testing.allocator;
     // Identical text + identical tool call -> identical signature (a repeat).
@@ -1851,6 +1958,20 @@ pub const AgentRuntime = struct {
     /// getLanguageSection.
     preferred_language: []u8,
     max_tool_rounds_override: ?usize,
+    /// Per-run USD ceiling from `--max-budget-usd`, when the driver passed one.
+    ///
+    /// Its own override rather than a read of `cfg.max_budget_usd`, for the
+    /// same reason `max_tool_rounds_override` is one: `cfg` is `*const` and
+    /// the cap arrives on the run's caps, not in the settings file. Without
+    /// this the flag reached only the headless result builders, which relabel
+    /// a FINISHED run's subtype -- so `--max-budget-usd` did not do the one
+    /// thing it is documented to do, "Stop the run once estimated spend on
+    /// API calls reaches this amount". A `--max-budget-usd 0.01` run against
+    /// a looping model billed an estimated $10.50 over eight requests and was
+    /// ended by the no-progress guard instead, which also meant the relabel
+    /// never ran (it only fires on `subtype == .success`) and the result
+    /// never mentioned the budget at all.
+    max_budget_usd_override: ?f64 = null,
     active_agent: ?agents_mod.AgentSpec,
     /// Generation tag of the active agent's registered `hooks:` frontmatter,
     /// so activating another agent (or clearing the agent) removes exactly
@@ -4294,6 +4415,25 @@ pub const AgentRuntime = struct {
         // Consecutive repeats of the round signature seen so far. Reset by any
         // round that differs; compared against `NO_PROGRESS_REPEAT_LIMIT`.
         var identical_round_streak: usize = 0;
+        // Has the no-progress guard already SAID so, once, in this turn?
+        //
+        // The guard used to abandon the turn the instant the streak reached
+        // its limit, which meant the only party that could end the stall was
+        // never told it was in one: the model saw N byte-identical tool
+        // results and nothing else, and zcode's own diagnosis went to the
+        // caller, in the result envelope, after the turn was already over.
+        // The first time the limit is reached the turn therefore CONTINUES
+        // with the stall named in the tool results themselves
+        // (`stallNoticeFor`), and only a streak that survives that is a
+        // genuine stall. One warning per turn, not per streak: a model that
+        // needs telling twice is not recovering.
+        var no_progress_warned: bool = false;
+        // Set by the guard, read by the tool-result funnel further down the
+        // same iteration: this round's `tool_result` blocks carry the stall
+        // notice appended. Only the WIRE copy is annotated -- the signature
+        // and the transcript keep the tool's own bytes, so the notice can
+        // never itself look like a change in what the tools returned.
+        var repeat_notice_pending: bool = false;
         var truncation_continuations: u8 = 0;
         // Phase 22 (agent-loop-deep-04): single-shot max-output-tokens cap
         // escalation. When a response is cut off by the request's
@@ -5274,7 +5414,8 @@ pub const AgentRuntime = struct {
                 // per-round, so a long turn actually trips the cap) and stop the turn
                 // if it has reached the configured dollar ceiling. A zero/absent cap
                 // proceeds. Mirrors QueryEngine.ts:981-1001 error_max_budget_usd.
-                if (self.cfg.max_budget_usd > 0) {
+                const budget_cap_usd = self.max_budget_usd_override orelse self.cfg.max_budget_usd;
+                if (budget_cap_usd > 0) {
                     const cumulative_usd = cost_mod.estimateCostWithCache(
                         self.active_provider,
                         self.active_model,
@@ -5283,12 +5424,12 @@ pub const AgentRuntime = struct {
                         self.token_status.total_cache_read_tokens,
                         self.token_status.total_cache_creation_tokens,
                     );
-                    if (budget_control_mod.decideUsd(cumulative_usd, self.cfg.max_budget_usd) == .stop) {
+                    if (budget_control_mod.decideUsd(cumulative_usd, budget_cap_usd) == .stop) {
                         terminal_reason = .max_budget_usd;
                         const budget_msg = try std.fmt.allocPrint(
                             self.allocator,
                             "Stopped after reaching the configured budget cap of ${d:.4} (estimated spend ${d:.4}). Raise max_budget_usd or simplify the request, then retry.",
-                            .{ self.cfg.max_budget_usd, cumulative_usd },
+                            .{ budget_cap_usd, cumulative_usd },
                         );
                         {
                             errdefer self.allocator.free(budget_msg);
@@ -5872,21 +6013,85 @@ pub const AgentRuntime = struct {
                     self.allocator.free(last_round_sig);
                     last_round_sig = round_sig;
                     if (identical_round_streak >= NO_PROGRESS_REPEAT_LIMIT) {
-                        emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
-                        // `.no_progress`, NOT `.completed`: the loop is
-                        // abandoning the turn, so a headless caller must not
-                        // be told it succeeded. See that reason's doc comment.
-                        terminal_reason = .no_progress;
-                        const stall_msg = try std.fmt.allocPrint(
-                            self.allocator,
-                            "Stopped: the model repeated the same response and the same tool call arguments for {d} rounds running, and those calls returned the same results each time, so the turn was making no progress and no answer was produced. Retry, simplify the request, or switch to a different model.",
-                            .{identical_round_streak + 1},
-                        );
-                        errdefer self.allocator.free(stall_msg);
-                        try self.appendHistoryTurn(.assistant, stall_msg);
-                        self.allocator.free(final_text);
-                        final_text = stall_msg;
-                        break;
+                        if (!no_progress_warned) {
+                            // ── Say it, once, where the model will read it ──
+                            //
+                            // Ending the turn here is a verdict passed on the
+                            // only participant that was never informed. The
+                            // model's view of a stall is N byte-identical tool
+                            // results in a row and nothing else: no statement
+                            // that they ARE identical, no statement that the
+                            // next one will be too, and -- when the result is a
+                            // refusal, an empty output or an ambiguous
+                            // "nothing to do" -- no statement that retrying is
+                            // not the recovery. A model handed the same opaque
+                            // answer three times and no new information is not
+                            // obviously malfunctioning; it is doing the only
+                            // thing the conversation suggests.
+                            //
+                            // So the first time the limit is reached the turn
+                            // keeps going, with this round's tool results
+                            // carrying the notice (`stallNoticeFor`) that says
+                            // what is happening and what the two ways out are:
+                            // answer now if the work is already done, or change
+                            // the call. The streak resets so the measurement
+                            // starts again from the informed round, and the
+                            // signature history is dropped so the notice round
+                            // is compared against nothing stale.
+                            //
+                            // This is what keeps a FINISHED job from being
+                            // reported as an error. The stall that cost
+                            // bench-r21's `nested-claude-md-rules` run an
+                            // `error_during_execution` exit had already
+                            // written the artifact the task asked for: the only
+                            // thing missing was a round in which the model was
+                            // told to stop calling tools and say so.
+                            no_progress_warned = true;
+                            repeat_notice_pending = true;
+                            // One more round, not a fresh tolerance. The
+                            // notice tells the model "one more identical round
+                            // ends the turn", so the streak is left one short
+                            // of the limit rather than reset to zero -- a
+                            // recovery that quietly cost two extra rounds
+                            // would make the notice a lie and would spend two
+                            // more requests of whatever budget the run has.
+                            // `last_round_sig` is deliberately LEFT as this
+                            // round's signature, so the comparison continues
+                            // from here: the next round's request is not the
+                            // same request (it carries the notice and the
+                            // directive), so a response that is byte-identical
+                            // to this one anyway is a stall that has survived
+                            // being told about, which is the thing worth
+                            // ending the turn for.
+                            identical_round_streak = NO_PROGRESS_REPEAT_LIMIT - 1;
+                            // The same notice as a round-scoped directive, so
+                            // it also reaches a provider whose requests do not
+                            // carry native `tool_result` blocks at all: for
+                            // those the tool output arrives as re-rendered
+                            // `recent_tool_outcomes` context, and an
+                            // annotation on the wire copy would never be read.
+                            // A round directive lands in the NEXT request on
+                            // every provider, which is the one round that
+                            // matters here.
+                            {
+                                const directive = try stallNoticeFor(self.allocator, NO_PROGRESS_REPEAT_LIMIT + 1);
+                                defer self.allocator.free(directive);
+                                try self.appendRoundDirective(directive);
+                            }
+                            emitProgress(reporter, "model repeated the same tool call with no progress; telling it so in the tool results and giving it one more round");
+                        } else {
+                            emitProgress(reporter, "model repeated the same tool call with no progress; ending turn");
+                            // `.no_progress`, NOT `.completed`: the loop is
+                            // abandoning the turn, so a headless caller must not
+                            // be told it succeeded. See that reason's doc comment.
+                            terminal_reason = .no_progress;
+                            const stall_msg = try self.stallGiveUpMessage(traces.items);
+                            errdefer self.allocator.free(stall_msg);
+                            try self.appendHistoryTurn(.assistant, stall_msg);
+                            self.allocator.free(final_text);
+                            final_text = stall_msg;
+                            break;
+                        }
                     }
                 }
 
@@ -6700,11 +6905,33 @@ pub const AgentRuntime = struct {
                 // error result. Calls with no id came from the text-protocol
                 // fallback or from local synthesis: there is no wire call to
                 // answer, and inventing an id would answer nothing.
+                //
+                // When the no-progress guard fired this round it asked for the
+                // stall to be stated HERE rather than only in the result
+                // envelope the caller sees after the turn is over: this is the
+                // one place every tool's answer passes through on its way to
+                // the model, so one append covers Bash, Read, an MCP tool and
+                // a refusal alike. Only the wire copy is annotated -- the
+                // transcript and the no-progress signature keep the tool's own
+                // bytes, so the notice cannot itself read as the results
+                // having changed and silently reset the guard.
+                const stall_notice: ?[]u8 = if (repeat_notice_pending)
+                    try stallNoticeFor(self.allocator, NO_PROGRESS_REPEAT_LIMIT + 1)
+                else
+                    null;
+                defer if (stall_notice) |n| self.allocator.free(n);
+                repeat_notice_pending = false;
                 for (parsed.tool_calls, 0..) |call, result_idx| {
                     if (call.id.len == 0) continue;
                     if (wire_conv.hasToolResult(call.id)) continue;
                     if (round_results[result_idx]) |r| {
-                        try wire_conv.addToolResult(call.id, r.content, r.is_error);
+                        if (stall_notice) |notice| {
+                            const annotated = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ r.content, notice });
+                            defer self.allocator.free(annotated);
+                            try wire_conv.addToolResult(call.id, annotated, r.is_error);
+                        } else {
+                            try wire_conv.addToolResult(call.id, r.content, r.is_error);
+                        }
                     } else {
                         try wire_conv.addToolResult(call.id, UNEXECUTED_TOOL_RESULT, true);
                     }
@@ -10967,6 +11194,55 @@ pub const AgentRuntime = struct {
             "Stopped after {d} attempt(s) to produce schema-valid structured output. The model could not satisfy the required schema.",
             .{attempts},
         );
+    }
+
+    /// The answer text for a turn the no-progress guard abandoned, AFTER the
+    /// guard had already told the model it was repeating itself and given it a
+    /// further round (see the guard in `runTurn`). Owned by the caller.
+    ///
+    /// Three things the old wording got wrong, all of them about the reader
+    /// being a script:
+    ///
+    ///   * It blamed the model and nothing else ("Retry, simplify the request,
+    ///     or switch to a different model"), when the loop can equally be
+    ///     driven by zcode's own tool results coming back identical -- a
+    ///     refusal, an empty output. So it now says what was repeated and that
+    ///     the results did not move, which is the fact that distinguishes the
+    ///     two, and points at the transcript rather than at the model.
+    ///   * It said nothing about what the turn had already DONE. A run that
+    ///     wrote the file the task asked for and then stalled on a verification
+    ///     command was reported as a bare `error_during_execution` with no hint
+    ///     that the work existed. `appendCompletedWorkSummary` supplies that.
+    ///   * It did not mention that zcode had already tried to break the stall,
+    ///     so the one piece of evidence that this is not a premature cut-off
+    ///     was missing.
+    ///
+    /// What it does NOT do is call the turn a success. The turn ended with no
+    /// assistant answer, and `error_during_execution` with a non-zero exit is
+    /// the honest report of that -- the documented result subtypes are
+    /// `success`, `error_max_turns` and `error_during_execution`, and there is
+    /// no third thing to say. The fix for "a finished run reported as an
+    /// error" is upstream, in giving the model the round in which it can say
+    /// it is finished; laundering a turn that produced nothing into
+    /// `subtype: "success"` would only move the lie.
+    fn stallGiveUpMessage(self: *AgentRuntime, traces: []const ToolTrace) ![]u8 {
+        var out = std.array_list.Managed(u8).init(self.allocator);
+        errdefer out.deinit();
+        // No round count: the honest number is awkward to state (the streak
+        // before the notice, plus the notice round, plus the repeat after it)
+        // and none of its parts is what a caller needs. What it needs is that
+        // the repeat was reported to the model and happened again anyway.
+        try out.appendSlice(
+            "Stopped: the model repeated the same response and the same tool call arguments, and those calls returned " ++
+                "the same results each time, so the turn was making no progress and produced no written answer. " ++
+                "zcode had already reported the repeat in the tool results and given the model a further round before stopping.",
+        );
+        try appendCompletedWorkSummary(&out, traces);
+        try out.appendSlice(
+            " If the repeated tool result was itself a refusal or an empty output, that is what to fix; " ++
+                "otherwise retry with a narrower prompt, or switch models.",
+        );
+        return out.toOwnedSlice();
     }
 
     fn appendHistoryTurn(self: *AgentRuntime, role: types.HistoryRole, content: []const u8) !void {

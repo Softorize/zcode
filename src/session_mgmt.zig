@@ -27,7 +27,6 @@ const cost_mod = @import("core/cost.zig");
 const metrics_mod = @import("core/metrics.zig");
 const session_registry = @import("core/session_registry.zig");
 const tmux_socket = @import("core/tmux_socket.zig");
-const streaming_child = @import("core/streaming_child.zig");
 const detached_commands = @import("core/detached_commands.zig");
 
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -347,11 +346,20 @@ pub fn runInteractive(
     // shutdown). `defer` runs it even if `repl.run` returns an error.
     defer team_tool.cleanupRegisteredTeams(allocator, cwd);
 
-    // An interactive session owns whatever the Bash tool moved to the
-    // background at a timeout: there is no task id for it and nobody else to
-    // wait on it, so the session takes it down on the way out instead of
-    // leaving a process the user has no handle on.
-    defer streaming_child.terminateDetached();
+    // An interactive session owns every process it put in the background --
+    // both what the Bash tool moved there at a timeout and what the model
+    // started with `run_in_background` -- so the session takes them down on
+    // the way out instead of leaving processes the user has no handle on.
+    //
+    // "A local session you work in from a terminal ... has no time limit on
+    // background commands" is about how long one may RUN while the session is
+    // alive; it is not a licence to outlive the session. Once this process is
+    // gone there is no `/tasks` list to stop them from, no task record anyone
+    // will look at again, and no later moment at which anything could end
+    // them: a `run_in_background` dev server would simply run until the
+    // machine was rebooted. The `run_in_background` half is what was missing
+    // here -- only the moved kind was swept.
+    defer _ = detached_commands.stopAllBackgroundWork();
 
     try repl.run(allocator, stdin, stdout, handler, options);
 }
@@ -630,6 +638,11 @@ pub fn runHeadlessResult(
     // runtime overrides (the same fields the SDK live-control subtypes and
     // the /format json REPL command write).
     if (caps.max_turns) |mt| runtime.max_tool_rounds_override = mt;
+    // bench-r22: and the COST ceiling, which the loop is the only place that
+    // can act on. The result builders below relabel a finished run's subtype
+    // from the same cap, which is a backstop, not a stop: without this line
+    // `--max-budget-usd` never ended a run at all.
+    if (caps.max_budget_usd) |b| runtime.max_budget_usd_override = b;
     if (caps.max_thinking_tokens) |tk| runtime.setReasoningTokens(@intCast(tk));
     if (caps.json_schema) |schema| {
         runtime.pending_response_schema = try allocator.dupe(u8, schema);
@@ -1005,7 +1018,9 @@ pub fn resumeSessionInteractive(
         .get = replStatusIdentityProvider,
     };
 
-    defer streaming_child.terminateDetached();
+    // Both kinds, same reason as the other interactive entry point above: a
+    // process this session started may not outlive it.
+    defer _ = detached_commands.stopAllBackgroundWork();
 
     try repl.run(allocator, stdin, writer, handler, options);
 }
@@ -1424,10 +1439,16 @@ test "bench-r20: a pending run_in_background command starts another turn, and th
     try testing_alloc.expect(one_shot.prior_bodies[0].len > 0);
     try testing_alloc.expect(one_shot.body.len > 0);
 
-    // An adopted command that outlives the hold is LEFT RUNNING, not killed:
-    // the turn it bought is over and the exit wait is over, but the command is
-    // still the model's to collect from its log file.
-    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+    // bench-r22: and the exit wait, having spent its bound, STOPPED it. "The
+    // run waits until the command exits or reaches its time limit", and
+    // reaching the limit means "Claude Code stops it" -- this run's limit is
+    // the 100ms `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS` above, so by the time
+    // `runOneShot` returns there is nothing left pending. It used to be left
+    // running and merely named, which is how a `.zcode/state/task-runs/N.sh`
+    // and its children came to be found still spinning 18h40m after the zcode
+    // that started them had exited: there is no later moment at which this
+    // process could have collected or ended it.
+    try testing_alloc.expectEqual(@as(u32, 0), detached_commands.pending().adopted);
 
     // Both turns are in the transcript -- the follow-up ran on the SAME
     // session, so the model answered with the first turn behind it.
@@ -1492,7 +1513,13 @@ test "bench-r20: a command the model left running on purpose does not add a turn
     // exit would be the failure.
     try testing_alloc.expectEqual(@as(usize, 0), one_shot.prior_bodies.len);
     try testing_alloc.expect(elapsed < @as(i128, 20 * std.time.ns_per_s));
-    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+    // bench-r22: the command the model deliberately left running is still not
+    // waited for -- that is what the elapsed bound above pins -- but it does
+    // not outlive this process either. The 50ms bound IS this run's background
+    // time limit, and the documented consequence of reaching one is that
+    // Claude Code stops the command. A dev server nobody can ever stop again
+    // is not "left running on purpose", it is an orphan.
+    try testing_alloc.expectEqual(@as(u32, 0), detached_commands.pending().adopted);
 }
 
 /// A real double-forked child registered as ADOPTED (`run_in_background`),
@@ -1598,9 +1625,15 @@ test "bench-r20 fix-up: a first turn that ran out of rounds buys no follow-up tu
         try testing_alloc.expect(std.mem.indexOf(u8, entry.content, "the last one this run will take for it") == null);
     }
 
-    // The command is still the exit wait's to collect -- refusing the turn
-    // does not kill it.
-    try testing_alloc.expectEqual(@as(u32, 1), detached_commands.pending().adopted);
+    // bench-r22: the command was the exit wait's to collect -- refusing the
+    // follow-up turn does not end it, which is what the assertions above pin
+    // (no second result, neither follow-up prompt in the transcript). What
+    // ends it is the exit wait reaching its bound, 100ms here, which is this
+    // run's background time limit and whose documented consequence is that
+    // Claude Code stops the command. So nothing is still pending by the time
+    // `runOneShot` returns, and in particular nothing is left behind for a
+    // process that no longer exists to collect.
+    try testing_alloc.expectEqual(@as(u32, 0), detached_commands.pending().adopted);
 }
 
 test "bench-r20 fix-up: zcode commands run prints every turn's result and owns every byte of them" {

@@ -1613,6 +1613,63 @@ check "--restricted on its own still completes a turn and exits 0" \
     ZCODE_MOCK_RESPONSE='ok' '$BIN' --restricted --provider mock --model mock-agent \
     --print --output-format json 'hi' 2>/dev/null | grep -q '\"is_error\":false'"
 
+
+# --- bench-r22: no process zcode starts may outlive the run ----------------
+#
+# A `--print` run that backgrounds a command with `run_in_background: true`
+# must leave nothing behind when it exits. It used to: an orphaned
+# `<workspace>/.zcode/state/task-runs/N.sh` and everything it forked kept
+# running, reparented to pid 1, with no handle anyone could stop it by -- in
+# one observed case for 18h40m, in a sandbox directory that had been deleted.
+#
+# This is the end-to-end arm of the Zig tests in
+# `src/core/detached_commands.zig` and `src/tools/background_lifetime_test.zig`:
+# a real binary, a real `--print` run, a real double-forked background command,
+# and two independent survivor probes afterwards -- the process table by the
+# script path zcode itself wrote, and the command's own heartbeat file. The
+# heartbeat is the one that cannot be fooled: a process that is still ticking
+# is still running, whatever `ps` output a given platform formats.
+orph_ws="$tmp/orphan_ws"
+orph_home="$tmp/orphan_home"
+mkdir -p "$orph_ws" "$orph_home"
+# The command never exits on its own and has a GRANDCHILD: the inner `sh` is
+# what the orphan actually was, so a fix that only reaped the wrapper has to
+# fail here.
+orph_cmd="sh -c 'while :; do date +%s > $orph_ws/tick; sleep 1; done'"
+orph_resp="[\"{\\\"assistant\\\":\\\"Starting the watcher.\\\",\\\"tool_calls\\\":[{\\\"name\\\":\\\"Bash\\\",\\\"args\\\":{\\\"command\\\":\\\"$orph_cmd\\\",\\\"run_in_background\\\":true,\\\"description\\\":\\\"watch\\\"}}]}\",\"{\\\"assistant\\\":\\\"Started.\\\",\\\"tool_calls\\\":[]}\"]"
+
+orph_stderr="$tmp/orphan_stderr.txt"
+( cd "$orph_ws" && run_timeout "$smoke_timeout" env HOME="$orph_home" \
+    XDG_CONFIG_HOME="$orph_home/.config" \
+    ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=2000 \
+    ZCODE_MOCK_RESPONSES="$orph_resp" \
+    "$BIN" --provider mock --model mock-agent --dangerously-skip-permissions \
+    --print --output-format json "start the watcher" \
+    >/dev/null 2>"$orph_stderr" ) || true
+
+# Staging check first: an assertion that nothing survived is worthless if the
+# command never ran. The heartbeat file is the proof that it did.
+check "bench-r22: the run_in_background command really started" \
+  test -s "$orph_ws/tick"
+
+# Probe 1: the process table, by the script path zcode wrote itself.
+check "bench-r22: no task-runs script survives the --print run" \
+  bash -c "! pgrep -f '$orph_ws/.zcode/state/task-runs' >/dev/null 2>&1"
+
+# Probe 2: the heartbeat. Nothing may tick after the run is over -- this is
+# what catches a surviving grandchild whose own command line looks nothing
+# like zcode's.
+orph_tick_before="$(cat "$orph_ws/tick" 2>/dev/null || echo none)"
+sleep 3
+check "bench-r22: the backgrounded command stopped ticking once the run exited" \
+  bash -c "[ \"\$(cat '$orph_ws/tick' 2>/dev/null || echo none)\" = '$orph_tick_before' ]"
+
+# And the run SAID so, with the documented reason. A sweep that happens in
+# silence is indistinguishable from a command that finished on its own, which
+# is the difference the model and the operator both need.
+check "bench-r22: the run reports stopping it at the background time limit" \
+  has_text "$orph_stderr" "reached the background time limit"
+
 # --- summary ---------------------------------------------------------
 printf '\n==> %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = "0" ]

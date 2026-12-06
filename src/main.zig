@@ -6,6 +6,8 @@ const build_options = @import("build_options");
 const log_runtime = @import("core/log_runtime.zig");
 const term_restore = @import("core/term_restore.zig");
 const streaming_child = @import("core/streaming_child.zig");
+const detached_commands = @import("core/detached_commands.zig");
+const async_hook_registry = @import("core/async_hook_registry.zig");
 const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
@@ -471,6 +473,23 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // (so a cancel can take its whole tree down), which also means the tty's
     // Ctrl+C never reaches it. Take the group with us.
     streaming_child.killActiveGroup();
+    // And the `run_in_background` kind, which `killActiveGroup` cannot reach:
+    // those commands were double-forked away through `nohup`, so they are not
+    // our children, they are not in our process group, and the only handle
+    // this process has on one is the pid in the registry. Without this a
+    // SIGTERM or SIGHUP to zcode left every background task running forever --
+    // reproduced on macOS as an orphaned `.zcode/state/task-runs/1.sh` plus
+    // its grandchildren, reparented to pid 1 with their sandbox cwd deleted.
+    // Atomic loads plus `kill`, so it is safe here.
+    detached_commands.killAdoptedGroups();
+    // And an async (`async` / `asyncRewake`) hook that is still in flight. The
+    // registry itself is behind a mutex and owns allocations, so it is not
+    // reachable from here -- `async_hook_registry` keeps a signal-safe mirror
+    // of the pids for exactly this call. Nothing in production used to end
+    // these at all: the agent loop drains hooks that have FINISHED, and
+    // `Registry.clear` is called from one test, so an async hook that outlived
+    // its turn outlived the session too.
+    async_hook_registry.killTrackedGroups();
     // Exit via the default signal action would be cleaner (preserves
     // WIFSIGNALED for parent shells), but that requires un-installing
     // the handler and re-raising - enough complexity that a direct
@@ -600,6 +619,52 @@ fn restoreTermAndPanic(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 pub const panic = std.debug.FullPanic(restoreTermAndPanic);
+
+/// The `atexit` orphan sweep: stop every command this process put in the
+/// background, whatever route the process is leaving by.
+///
+/// A panic also skips it (so does `_exit`), which is why the ordinary exit
+/// paths still do their own bounded wait-then-stop in
+/// `detached_commands.awaitBeforeExit` and the interactive `defer`s. This is
+/// the backstop for the paths that have no `defer` at all: `main` reaches
+/// `std.process.exit` from roughly 150 places, every one of them skips every
+/// `defer` above it, and a `run_in_background` command is NOT our child -- it
+/// was double-forked away through `nohup`, so nothing in the kernel ends it
+/// when this process goes. "zcode exited and `npm run dev` is still running
+/// 18 hours later" is the shape that produced, and it does not need an exotic
+/// exit path: a plain `--print` run was enough.
+///
+/// Registered from `main` rather than at module scope so a unit-test binary
+/// (which shares this file) never installs a sweep over a registry its own
+/// tests are stocking by hand.
+fn installBackgroundWorkSweep() void {
+    if (@import("builtin").os.tag == .windows) return;
+    _ = c_atexit(sweepBackgroundWorkAtExit);
+}
+
+/// `atexit(3)`. Not re-exported by `std.c`.
+extern "c" fn atexit(f: *const fn () callconv(.c) void) c_int;
+fn c_atexit(f: *const fn () callconv(.c) void) c_int {
+    return atexit(f);
+}
+
+/// Deliberately assembled from the io-FREE halves of each sweep rather than
+/// from `detached_commands.stopAllBackgroundWork`.
+///
+/// This runs after `main` has returned, so the `std.Io` that Juicy Main handed
+/// us is on its way out and nothing here may touch `rt.io`.
+/// `streaming_child.terminateDetached` would: its early return is io-free, but
+/// past that it waits on `clock.nowNanos`. Every reachable path has already
+/// drained that set (`awaitBeforeExit`, or the interactive `defer`), so the
+/// wait should never be entered -- and "should never be entered" is the
+/// reasoning that produced the orphan this sweep exists for, so the wait is
+/// simply not called. `killDetachedGroups`, `stopAdopted` and
+/// `killTrackedGroups` are atomic loads, `kill` and `nanosleep` only.
+fn sweepBackgroundWorkAtExit() callconv(.c) void {
+    streaming_child.killDetachedGroups();
+    _ = detached_commands.stopAdopted();
+    async_hook_registry.killTrackedGroups();
+}
 
 fn installInterruptHandlers() void {
     if (@import("builtin").os.tag == .windows) return;
@@ -1389,6 +1454,7 @@ pub fn main(init: std.process.Init) !void {
 
     ignoreSigPipe();
     installInterruptHandlers();
+    installBackgroundWorkSweep();
     // Cap fork-bomb / FD-flood / core-dump exposure across the whole
     // process tree (parent zcode + every spawned tool). Best-effort:
     // failures are swallowed inside applyParentLimits since hosts

@@ -52,6 +52,162 @@ var adopted: [max_adopted]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).i
 /// the diagnostics so "the run did not wait for it" has a visible reason.
 var untracked: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
+/// This process's own pid, and its own process group, as a signal target that
+/// must never be hit.
+///
+/// `stopAdopted` / `killAdoptedGroups` send `kill(-pid)` and then `kill(pid)`,
+/// and a registry entry is only ever as trustworthy as the pid that was handed
+/// to `adopt`. A slot holding this process's pid -- a bug, or a unit test that
+/// stands this process in for a live command because it is conveniently
+/// known-alive -- would make the orphan sweep SIGTERM zcode itself, turning a
+/// cleanup into a self-kill. Checked on every send rather than only at `adopt`
+/// time, because that is the one place where being wrong is unrecoverable.
+fn isSelf(pid: i32) bool {
+    if (pid <= 0) return true;
+    if (builtin.target.os.tag == .windows) return false;
+    const me: i32 = switch (builtin.target.os.tag) {
+        .linux => @intCast(std.os.linux.getpid()),
+        else => @intCast(std.c.getpid()),
+    };
+    if (pid == me) return true;
+    // Our own process group, too: `kill(-pgid)` on it reaches this process.
+    return pid == @as(i32, @intCast(c_getpgrp()));
+}
+
+/// `getpgrp(2)`. Not re-exported by `std.c`, and `std.posix` has no wrapper.
+extern "c" fn getpgrp() std.c.pid_t;
+fn c_getpgrp() std.c.pid_t {
+    return getpgrp();
+}
+
+/// `nanosleep(2)`. Used instead of the `clock` shim where `rt.io` may already
+/// be gone -- see `stopAdopted`.
+extern "c" fn nanosleep(rqtp: *const std.c.timespec, rmtp: ?*std.c.timespec) c_int;
+fn sleepNs(ns: u64) void {
+    var req: std.c.timespec = .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    _ = nanosleep(&req, null);
+    req = undefined;
+}
+
+/// SIGTERM (or SIGKILL) a background command's whole process group.
+///
+/// `spawnDetachedScript` launches every `run_in_background` command under
+/// `set -m`, so the pid it reports back is ALSO that command's process-group
+/// id: the group holds the wrapper `/bin/sh .zcode/state/task-runs/N.sh`, the
+/// shell-snapshot shim it sources, and whatever the command itself forked.
+/// `kill(-pid)` is therefore the only send that reaches the actual work --
+/// signalling the bare pid takes the wrapper down and leaves the
+/// `until [ -f build.out ]; do sleep 2; done` grandchild spinning, reparented
+/// to init, which is exactly the 18-hour orphan this exists to prevent.
+///
+/// The bare-pid fallback stays for a pid that is not a group leader (a command
+/// adopted through some other route), so a stop is never a no-op just because
+/// the group send was refused. Async-signal-safe: an atomic load plus `kill`.
+fn signalCommandGroup(pid: i32, sig: std.posix.SIG) void {
+    if (isSelf(pid)) return;
+    const pid_t: std.posix.pid_t = @intCast(pid);
+    std.posix.kill(-pid_t, sig) catch {
+        std.posix.kill(pid_t, sig) catch {};
+    };
+}
+
+/// SIGTERM every `run_in_background` command still tracked, without waiting.
+///
+/// Async-signal-safe (atomic loads plus `kill`), so this is what the
+/// SIGINT/SIGTERM/SIGHUP/SIGQUIT handler in `main.zig` calls. Deliberately
+/// does NOT clear the slots: a signal handler exits the process straight
+/// afterwards, and a non-handler caller wants `stopAdopted`, which escalates
+/// and then clears.
+pub fn killAdoptedGroups() void {
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        signalCommandGroup(pid, std.posix.SIG.TERM);
+    }
+}
+
+/// Stop every `run_in_background` command still tracked: SIGTERM the group,
+/// a grace period, SIGKILL whatever is left, then drop the slots.
+///
+/// This is the non-signal-handler counterpart of `killAdoptedGroups` and the
+/// mirror of `streaming_child.terminateDetached` for the other kind of
+/// backgrounded command. Returns how many commands were still alive when it
+/// started, so a caller can report what it took down.
+pub fn stopAdopted() u32 {
+    var stopped: u32 = 0;
+    for (&adopted) |*slot| {
+        const pid = slot.load(.acquire);
+        if (pid == 0) continue;
+        // A slot `isSelf` refuses is not a command this can stop, and counting
+        // it would spend the whole grace period polling a process that is
+        // alive by definition. Drop it instead.
+        if (isSelf(pid)) {
+            slot.store(0, .release);
+            continue;
+        }
+        if (pidAlive(pid)) stopped += 1;
+        signalCommandGroup(pid, std.posix.SIG.TERM);
+    }
+    if (stopped == 0) {
+        for (&adopted) |*slot| slot.store(0, .release);
+        return 0;
+    }
+
+    // Grace, then escalate. A command that installed a SIGTERM handler and
+    // uses it to finish writing a file gets the same courtesy
+    // `streaming_child` gives a foreground child; one that ignores SIGTERM
+    // does not get to outlive the session because of it.
+    //
+    // A fixed number of short `nanosleep`s rather than `clock`: this also
+    // runs from the `atexit` sweep registered in `main.zig`, i.e. after main
+    // has returned, and nothing there may depend on `rt.io` still being a
+    // working `std.Io` -- a cleanup that hangs is worse than the orphan it
+    // was cleaning up.
+    var waited: usize = 0;
+    while (waited < grace_polls) : (waited += 1) {
+        var any_alive = false;
+        for (&adopted) |*slot| {
+            const pid = slot.load(.acquire);
+            if (pid != 0 and pidAlive(pid)) any_alive = true;
+        }
+        if (!any_alive) break;
+        sleepNs(grace_poll_ns);
+    }
+    for (&adopted) |*slot| {
+        const pid = slot.swap(0, .acq_rel);
+        if (pid == 0) continue;
+        if (!pidAlive(pid)) continue;
+        signalCommandGroup(pid, std.posix.SIG.KILL);
+    }
+    return stopped;
+}
+
+/// Time between SIGTERM and SIGKILL in `stopAdopted`. Matches
+/// `streaming_child`'s own grace for the other kind of backgrounded command.
+pub const kill_grace_ns: u64 = 500 * std.time.ns_per_ms;
+
+/// `kill_grace_ns` as a poll count and a poll interval, so the grace loop
+/// needs no clock. See `stopAdopted` for why it may not have one.
+const grace_poll_ns: u64 = 20 * std.time.ns_per_ms;
+const grace_polls: usize = kill_grace_ns / grace_poll_ns;
+
+/// Stop everything this process put in the background, both kinds, and say
+/// how many `run_in_background` commands that took.
+///
+/// This is what "the session is over" means for background work. An
+/// interactive session reaches it from its `defer`; a headless run reaches it
+/// from `awaitBeforeExit` once the documented background time limit is spent.
+/// The two kinds are stopped TOGETHER on purpose: the defect this closes was
+/// one kind being swept and the other left behind, and a caller that has to
+/// remember to call two functions is how that happened.
+pub fn stopAllBackgroundWork() u32 {
+    streaming_child.terminateDetached();
+    return stopAdopted();
+}
+
 /// PID liveness via `kill(pid, 0)`: signal 0 posts nothing but probes
 /// existence. Success -> alive. EPERM -> alive (it exists, it is just not ours
 /// to signal). ESRCH / anything else -> gone.
@@ -244,6 +400,16 @@ pub fn formatAdoptedPids(buf: []u8) []const u8 {
 /// most often, a `-p` run whose prompt came in as text. The wait is not a hang
 /// -- `awaitBeforeExit` says on stderr that it is waiting and what for, and the
 /// commands it waits for are ones the model deliberately backgrounded.
+///
+/// This bound IS the documented background time limit, and that identity is
+/// what `awaitBeforeExit` acts on: "In a session that runs unattended, such as
+/// a run with the `-p` flag, an Agent SDK application, a CI job, or a cloud
+/// session, background Bash and PowerShell commands have a time limit ... When
+/// a background command reaches its time limit, Claude Code stops it and tells
+/// Claude why" (tools reference, "Time limit for background commands"). Every
+/// caller of `awaitBeforeExit` is one of those unattended shapes, so reaching
+/// this bound is reaching the limit, and reaching the limit means the command
+/// is STOPPED -- not left behind.
 pub const wait_default_ns: u64 = 10 * std.time.ns_per_min;
 
 /// How long the exit path waits for a command that was MOVED to the
@@ -252,14 +418,19 @@ pub const wait_default_ns: u64 = 10 * std.time.ns_per_min;
 ///
 /// The two kinds end differently, and that is the whole reason they get
 /// different bounds. An adopted (`run_in_background`) command was `nohup`ed on
-/// purpose, has its own log file and its own task id, and is LEFT RUNNING when
-/// the bound runs out: waiting the documented command time limit for it costs
-/// nothing but patience and may collect the result. A moved command is still
-/// this process's child, nothing else holds a handle on it, and it is KILLED
-/// when the bound runs out -- so every second of that bound is spent waiting
-/// for a command that is about to be stopped regardless. `awaitAdopted`'s own
-/// comment names what a moved command usually is: "a foreground command that
-/// merely reached its timeout is most often a server that will never exit".
+/// purpose, has its own log file and its own task id, so waiting the documented
+/// command time limit for it costs nothing but patience and may collect the
+/// result. A moved command is still this process's child and nothing else
+/// holds a handle on it, so every second of its bound is spent waiting for a
+/// command that is about to be stopped regardless. `awaitAdopted`'s own comment
+/// names what a moved command usually is: "a foreground command that merely
+/// reached its timeout is most often a server that will never exit".
+///
+/// Both kinds are STOPPED when their bound runs out. The adopted kind used to
+/// be left running and merely named, and that is the 18-hour orphan this lane
+/// closes: the process that reported the pid was gone, so nothing was ever
+/// going to enforce the documented time limit on it, and the command outlived
+/// its own sandbox scratch directory by most of a day.
 ///
 /// Waiting for both kinds on the adopted kind's ten-minute bound is what this
 /// fixes: a run that never used `run_in_background` at all -- just one
@@ -470,19 +641,44 @@ pub fn awaitBeforeExitWithBounds(bounds: ExitBounds) void {
     }
 
     // Then the adopted kind, on the documented background-command time limit.
-    // These are left running rather than killed, so spending the whole bound
-    // on them can only collect a result that would otherwise be missed.
+    // Spending the whole bound on them can only collect a result that would
+    // otherwise be missed, because they are not killed until it is spent.
+    //
+    // And when it IS spent they are stopped, with their whole process group.
+    // That is the documented consequence of the limit -- "When a background
+    // command reaches its time limit, Claude Code stops it and tells Claude
+    // why" -- and the only reading under which the limit means anything at
+    // all once this process is about to disappear: there is no later moment,
+    // and no other handle. Leaving them is what produced an orphaned
+    // `.zcode/state/task-runs/N.sh` plus its `until [ -f build.out ]; do
+    // sleep 2; done` child still spinning 18h40m after its zcode exited, in a
+    // sandbox directory that no longer existed.
+    //
+    // An operator who wants the old "leave it behind" behaviour has
+    // `ZCODE_BACKGROUND_WAIT_TIMEOUT_MS=0`, which makes the bound unbounded:
+    // the run then waits for the command instead of outliving it, which is
+    // the same promise kept the other way round.
     if (pending().adopted != 0) {
         const done = if (remainingNs(bounds.adopted_ns, began_ns)) |rem| awaitAdopted(rem) else false;
         if (!done and pending().adopted != 0) {
             var buf: [512]u8 = undefined;
+            const named = formatAdoptedPids(&buf);
+            const count = pending().adopted;
             std_io.stderrWriter().print(
-                "[zcode] {d} run_in_background command(s) are still running after {d}s and are left running: {s}\n",
-                .{ pending().adopted, bounds.adopted_ns / std.time.ns_per_s, formatAdoptedPids(&buf) },
+                "[zcode] {d} run_in_background command(s) reached the background time limit after {d}s and were stopped before exit: {s}\n",
+                .{ count, bounds.adopted_ns / std.time.ns_per_s, named },
             ) catch {};
+            _ = stopAdopted();
         }
     }
     reportUntracked(pending());
+
+    // Belt and braces, and the actual contract: nothing this process put in
+    // the background may outlive it. Anything still tracked here either
+    // finished (so this is a no-op) or ignored the stop above, and either way
+    // the slots are cleared on the way out so a later `pending()` cannot
+    // report a command that is gone.
+    _ = stopAdopted();
 }
 
 /// How much of `bound_ns` is left since `began_ns`, as an `awaitAll`-shaped
@@ -881,4 +1077,163 @@ test "the adopted registry is capped, and says so instead of losing the command"
     // it.
     try testing.expect(!adopt(me));
     try testing.expectEqual(@as(u32, 1), pending().untracked);
+}
+
+// --- The orphan sweep (bench-r22 run-termination-and-orphans) --------------
+//
+// The defect these cover, observed on macOS: an orphaned
+// `/bin/sh .../.zcode/state/task-runs/2.sh` and its
+// `until [ -f build.out ]; do sleep 2; done` child, reparented to pid 1, still
+// spinning 18h40m after the zcode that started them had exited, with their
+// sandbox cwd long deleted. Reproduced on this branch's binary before the fix,
+// three ways: a plain `--print` run whose exit wait ran out, and a SIGTERM or
+// SIGHUP delivered to zcode while the wait was in progress.
+//
+// Each test spawns a REAL double-forked group under `set -m` (so the reported
+// pid is also the process-group id, exactly as `spawnDetachedScript` produces)
+// with a grandchild inside it, and then asserts by PGID that nothing in the
+// group survived. The grandchild is the load-bearing part: signalling the bare
+// pid takes the wrapper down and leaves the grandchild, which is the shape the
+// orphan actually had.
+
+/// `kill(-pgid, 0)`: does ANY process remain in this group? This is the
+/// assertion the orphan needs -- "the wrapper exited" is not the same claim as
+/// "nothing it forked is left".
+fn groupAlive(pgid: i32) bool {
+    if (pgid <= 0) return false;
+    const pid_t: std.posix.pid_t = @intCast(pgid);
+    std.posix.kill(-pid_t, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+/// Start a background command group the way `spawnDetachedScript` does:
+/// `set -m` so the job becomes its own process-group leader, `nohup`, output
+/// redirected away (an inherited pipe would make `std.process.run` wait for
+/// EOF), and a grandchild inside the group. Returns the pid, which is also the
+/// pgid.
+fn spawnGroupForTest(allocator: std.mem.Allocator) !i64 {
+    const spawned = try std.process.run(allocator, @import("zcode_runtime").io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "set -m; nohup /bin/sh -c 'sh -c \"while :; do sleep 0.2; done\"' >/dev/null 2>&1 & echo $!",
+        },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(64),
+    });
+    defer allocator.free(spawned.stdout);
+    defer allocator.free(spawned.stderr);
+    return std.fmt.parseInt(i64, std.mem.trim(u8, spawned.stdout, " \t\r\n"), 10);
+}
+
+/// Poll until the group is gone, or give up. A SIGKILL is not synchronous.
+fn awaitGroupGone(pgid: i32, tries: usize) bool {
+    var n: usize = 0;
+    while (n < tries) : (n += 1) {
+        if (!groupAlive(pgid)) return true;
+        sleepNs(20 * std.time.ns_per_ms);
+    }
+    return !groupAlive(pgid);
+}
+
+fn killGroupForTest(pgid: i32) void {
+    std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), std.posix.SIG.KILL) catch {};
+}
+
+test "bench-r22: stopAdopted takes a background command's whole process group down" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    const pid = try spawnGroupForTest(testing.allocator);
+    const pgid: i32 = @intCast(pid);
+    errdefer killGroupForTest(pgid);
+
+    // Staging check: the group really exists, and it is not ours.
+    try testing.expect(groupAlive(pgid));
+    try testing.expect(!isSelf(pgid));
+    try testing.expect(adopt(pid));
+    try testing.expectEqual(@as(u32, 1), pending().adopted);
+
+    try testing.expectEqual(@as(u32, 1), stopAdopted());
+
+    // By PGID, not by pid: the wrapper exiting proves nothing about the
+    // `while :; do sleep 0.2; done` grandchild, and the grandchild was the
+    // orphan.
+    try testing.expect(awaitGroupGone(pgid, 150));
+    // And the slot is released, so a later `pending()` cannot report a
+    // command that is gone.
+    try testing.expectEqual(@as(u32, 0), pending().adopted);
+}
+
+test "bench-r22: the exit wait stops an adopted command rather than leaving it behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+    defer setMovedCountForTest(null);
+
+    const pid = try spawnGroupForTest(testing.allocator);
+    const pgid: i32 = @intCast(pid);
+    errdefer killGroupForTest(pgid);
+    try testing.expect(adopt(pid));
+
+    // The documented background time limit, compressed to something a test can
+    // spend. The command never exits on its own, so the bound is certain to run
+    // out -- which used to mean "named on stderr and left running", i.e. the
+    // orphan.
+    awaitBeforeExitWithBounds(.{
+        .moved_ns = 50 * std.time.ns_per_ms,
+        .adopted_ns = 150 * std.time.ns_per_ms,
+    });
+
+    try testing.expect(awaitGroupGone(pgid, 150));
+    try testing.expectEqual(@as(u32, 0), pending().adopted);
+}
+
+test "bench-r22: the signal-handler sweep reaches a background command's group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    const pid = try spawnGroupForTest(testing.allocator);
+    const pgid: i32 = @intCast(pid);
+    errdefer killGroupForTest(pgid);
+    try testing.expect(adopt(pid));
+
+    // `killAdoptedGroups` is what `main.zig`'s SIGINT/SIGTERM/SIGHUP/SIGQUIT
+    // handler calls, so it must be a plain SIGTERM to the group with no
+    // allocation, no clock and no waiting. The sweep is what the handler can
+    // afford; the escalation belongs to `stopAdopted`.
+    killAdoptedGroups();
+    try testing.expect(awaitGroupGone(pgid, 150));
+}
+
+test "bench-r22: the sweep never signals this process or its own group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    // A registry entry is only as trustworthy as the pid handed to `adopt`,
+    // and this file's own cap test deliberately adopts THIS process because it
+    // is conveniently known-alive. A sweep that honoured such an entry would
+    // SIGTERM the test runner -- so the whole assertion here is that the next
+    // line still executes.
+    const me: i64 = switch (builtin.target.os.tag) {
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+    try testing.expect(adopt(me));
+    killAdoptedGroups();
+    _ = stopAdopted();
+    try testing.expect(pidAlive(@intCast(me)));
+
+    // Our own process group is refused for the same reason: `kill(-pgid)` on
+    // it reaches this process.
+    try testing.expect(isSelf(@intCast(c_getpgrp())));
+    try testing.expect(isSelf(@intCast(me)));
+    try testing.expect(isSelf(0));
+    try testing.expect(isSelf(-1));
 }
