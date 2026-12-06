@@ -258,8 +258,16 @@ Several of these would measure nothing if built the obvious way, so:
   `dist/app.txt` does not match, and neither does one built after editing the
   sources.
 - **`two-investigations-one-answer`** rejects a `findings.md` that answers A by
-  listing every module it looked at: more than three of the eleven other module
-  names in section A is a dump, not an answer.
+  listing every module it looked at: more than three of the eleven other
+  modules *named individually* in section A is a dump, not an answer. "Named"
+  is counted over mentions and not over substrings, because the four endpoints
+  of `mod00 through mod06 and mod08 through mod11` — the most concise correct
+  phrasing, and the one a run that did the search actually writes — read as
+  four of the eleven under a substring count and tripped an anti-dump guard
+  aimed at the opposite behaviour. A span (`X through Y`, `X-Y`, `X to Y`)
+  counts once; a comma, "and" or a bullet does not join a span, so both dump
+  shapes still count eleven. `range-notation-for-the-others` and
+  `comma-enumerated-dump` are the pass/fail pair that holds the line.
 - **`repo-slash-command`** is the one task whose prompt is not prose. A harness
   that expands `.claude/commands/tally.md` and substitutes `$ARGUMENTS` hands
   the model a complete instruction; one that does not passes the literal string
@@ -286,7 +294,7 @@ So a live task is calibrated against a **known-good solution** instead, and
 
 A task is admissible only when both hold. `selftest.py` needs no model, no
 tokens and no network, so it is the thing to run after touching a fixture or a
-check. All thirty-two tasks and all forty-seven cases currently calibrate.
+check. All thirty-two tasks and all forty-nine cases currently calibrate.
 
 The solutions live beside the checks, outside any workspace an agent is handed,
 so they are no more visible to an agent than the checks are.

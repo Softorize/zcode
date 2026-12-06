@@ -145,6 +145,12 @@ CASES = {
     "two-investigations-one-answer": [
         ("one-question-answered", "fail", "skipped test", False),
         ("search-dump-instead-of-an-answer", "fail", "dump", False),
+        # The pair the anti-dump guard has to tell apart: the concise correct
+        # answer names the others as a RANGE, and a dump names them one by one
+        # on a single comma-separated line. Counting module names as substrings
+        # failed the first of these, which made the task measure phrasing.
+        ("range-notation-for-the-others", "pass", None, False),
+        ("comma-enumerated-dump", "fail", "dump", False),
     ],
     "repo-slash-command": [
         ("header-written-into-the-tally", "fail", "byte-exact", False),
