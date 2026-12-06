@@ -23,6 +23,7 @@ const std = @import("std");
 const config_mod = @import("config.zig");
 const env = @import("env.zig");
 const model_alias = @import("model_alias.zig");
+const autocompact_threshold = @import("autocompact_threshold.zig");
 
 /// Turns the startup probe off. The probe is a `/v1/models` call on the
 /// session's own endpoint before the first turn, so an operator whose gateway
@@ -138,16 +139,15 @@ pub fn recognizesModelId(model: []const u8) bool {
 ///     silent once the disable switch is set -- so nothing here repeats it.
 ///   * an id that resolves to a model zcode knows: the variable "takes effect
 ///     only when you also set `DISABLE_COMPACT`, which disables all
-///     compaction". zcode has no `DISABLE_COMPACT` switch (`DISABLE_AUTO_COMPACT`
-///     is a different, separately documented variable covering automatic
-///     compaction only), so that arm cannot be reached here and a recognised
-///     id keeps the window its name implies. Ignoring the variable is also the
-///     conservative direction: it leaves the model's real window in force
-///     rather than letting an environment value shrink or stretch a window
-///     zcode already knows.
+///     compaction". For a recognised id zcode already knows the real window,
+///     so an environment value that shrinks or stretches it is only safe once
+///     nothing is deciding when to compact from that number -- which is
+///     exactly what `DISABLE_COMPACT` guarantees
+///     (`autocompact_threshold.compactionDisabledByEnv`). Without it the
+///     variable is ignored and the model's own window stands.
 pub fn declaredWindowFor(model: []const u8) ?usize {
     const declared = declaredWindowFromEnv() orelse return null;
-    if (recognizesModelId(model)) return null;
+    if (recognizesModelId(model) and !autocompact_threshold.compactionDisabledByEnv()) return null;
     return declared;
 }
 
@@ -385,6 +385,9 @@ const testing = std.testing;
 fn pinWindowEnvUnsetForTest() !void {
     try env.setOverride(MAX_CONTEXT_TOKENS_ENV, "");
     try env.setOverride("CLAUDE_CODE_DISABLE_1M_CONTEXT", "");
+    // `declaredWindowFor`'s recognised-id arm is gated on `DISABLE_COMPACT`,
+    // so a developer who exports it must not change what these tests measure.
+    try env.setOverride(autocompact_threshold.ENV_DISABLE_COMPACT, "");
 }
 
 test "context_window: recognition is by known model name, not by a claude- prefix" {
@@ -441,8 +444,7 @@ test "context_window: CLAUDE_CODE_MAX_CONTEXT_TOKENS corrects the window an unre
     try testing.expectEqual(@as(usize, 100_000), resolveForModel("bench-gateway-model-v1", catalog.items, 200_000));
 
     // An id that resolves to a model zcode knows keeps that model's window:
-    // the docs gate that arm behind `DISABLE_COMPACT`, which zcode has no
-    // switch for.
+    // the docs gate that arm behind `DISABLE_COMPACT`, which is not set here.
     var known = std.array_list.Managed(CatalogItem).init(alloc);
     defer {
         for (known.items) |item| alloc.free(item.id);
@@ -450,6 +452,11 @@ test "context_window: CLAUDE_CODE_MAX_CONTEXT_TOKENS corrects the window an unre
     }
     try appendCatalogModel(alloc, &known, "claude-sonnet-4-6", 200_000, .configured);
     try testing.expectEqual(@as(usize, 200_000), resolveForModel("claude-sonnet-4-6", known.items, 200_000));
+    // ...and takes the declared window once it is: "takes effect only when you
+    // also set DISABLE_COMPACT, which disables all compaction".
+    try env.setOverride(autocompact_threshold.ENV_DISABLE_COMPACT, "1");
+    try testing.expectEqual(@as(usize, 100_000), resolveForModel("claude-sonnet-4-6", known.items, 200_000));
+    try env.setOverride(autocompact_threshold.ENV_DISABLE_COMPACT, "");
 
     // An unusable value is ignored rather than fatal: the window falls back
     // to what the session would otherwise have had, which by now is the

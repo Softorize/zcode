@@ -1340,6 +1340,18 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // below). The no-arg form yields an empty instruction string, which
         // behaves exactly as before. We trim leading/trailing whitespace so a
         // bare "/compact " (trailing space, no text) is identical to "/compact".
+
+        // `DISABLE_COMPACT` ("disable all compaction, including /compact") is
+        // enforced inside `forceCompactionWithInstructions`, which is the choke
+        // point every compaction passes. Checked again here only to SAY so:
+        // otherwise the command would return the styled compaction boundary
+        // below and claim a compaction that did not happen.
+        if (autocompact_threshold_mod.compactionDisabledByEnv()) {
+            return @as(?[]u8, try allocator.dupe(
+                u8,
+                "compaction is disabled for this session (DISABLE_COMPACT); nothing was compacted",
+            ));
+        }
         const instructions = parseCompactInstructions(command);
         try runtime.forceCompactionWithInstructions("manual", instructions);
         // ui-render-05: surface the styled compaction boundary instead of the

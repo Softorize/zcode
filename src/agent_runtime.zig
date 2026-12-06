@@ -4134,7 +4134,8 @@ pub const AgentRuntime = struct {
         // processed prompts from the parent and shouldn't re-expand.
         //
         // The two gates in front of the expansion -- the
-        // `CLAUDE_CODE_DISABLE_FILE_MENTIONS` kill switch and the `Read`
+        // `CLAUDE_CODE_DISABLE_FILE_MENTIONS` /
+        // `CLAUDE_CODE_DISABLE_ATTACHMENTS` kill switches and the `Read`
         // deny rules -- live inside `at_file_refs.expand`, not here, because
         // `core/ide_at_mention.zig` reaches the same function for an
         // IDE-pushed selection. All this call site owes is the rule store.
@@ -12084,6 +12085,22 @@ pub const AgentRuntime = struct {
         // caller can tell a real compaction from a vetoed one. See the field's
         // doc comment.
         self.last_forced_compaction_applied = false;
+
+        // `DISABLE_COMPACT`: "Set to 1 to disable all compaction, including
+        // /compact and the rewind menu's summarize options."
+        //
+        // This is the choke point for every compaction a user or the model asks
+        // for by name -- `/compact`, a model-emitted `control.compact`, the
+        // in-turn auto trigger -- so the broadest switch is read once here
+        // rather than at each of them. It sits above PreCompact deliberately: a
+        // compaction that must not happen must not fire the hooks that announce
+        // one either, or a PreCompact script would log (and a PostCompact script
+        // would react to) a compaction that never ran. The narrower
+        // `DISABLE_AUTO_COMPACT` is NOT consulted here, because it is
+        // documented to leave `/compact` and the model-requested compaction
+        // working; it stops the automatic trigger upstream, through
+        // `autocompact_threshold.sessionAutoCompactEnabled`.
+        if (autocompact_threshold.compactionDisabledByEnv()) return;
 
         // Phase 5 (hooks-01) + Phase 8 (compaction-05): PreCompact fires before
         // compaction runs, on both the settings.json hook path and the plugin
