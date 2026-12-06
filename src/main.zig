@@ -2043,7 +2043,11 @@ pub fn main(init: std.process.Init) !void {
     // `autoCompactEnabled` setting -- "Set to 1 to disable automatic
     // compaction ... Overrides the autoCompactEnabled setting" -- so it has to
     // beat a settings file that turns the key explicitly on, not merely agree
-    // with one that turns it off. Folded back into the Config once, here,
+    // with one that turns it off. `DISABLE_COMPACT` ("disable all compaction")
+    // is folded in by the same resolver, because the automatic kind is part of
+    // "all"; the explicit kinds it also covers (`/compact`, a model-requested
+    // compaction) are stopped at `forceCompactionWithInstructions`, which this
+    // field does not gate. Folded back into the Config once, here,
     // rather than re-checked by each of the half-dozen readers of that field
     // (the per-turn compaction path, the reported-usage trigger, the REPL's
     // "Context low" footer, /context, the /config bridge): one decision means

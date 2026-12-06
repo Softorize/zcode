@@ -36,12 +36,45 @@ pub const MAX_REFS_PER_MESSAGE: usize = 25;
 /// what "Ignored in project and local settings" asks for.
 pub const DISABLE_FILE_MENTIONS_ENV = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
 
-/// True when `CLAUDE_CODE_DISABLE_FILE_MENTIONS` turns `@path` expansion
-/// off for this session. Read on every `expand` rather than cached, so the
-/// SDK's `update_environment_variables` message (`core/env.zig` overrides)
-/// can flip it mid-session like every other env-gated behaviour.
+/// The second documented switch over this same path, one scope wider.
+/// env-vars: "`CLAUDE_CODE_DISABLE_ATTACHMENTS` | Set to `1` to disable
+/// attachment processing. File mentions with `@` syntax are sent as plain
+/// text instead of being expanded into file content."
+///
+/// It differs from `CLAUDE_CODE_DISABLE_FILE_MENTIONS` in SCOPE, not in
+/// effect on a mention: one names the `@` feature, the other names
+/// attachment processing as a whole and spells out the `@` consequence in
+/// the same sentence. So an operator who sets either one and still gets the
+/// mentioned file's bytes in the request body has had file content sent that
+/// they explicitly asked to withhold -- which is why both names resolve to
+/// the one predicate below rather than to two gates that can disagree.
+///
+/// Like its sibling it is "Ignored in project and local settings": the name
+/// is in the `CLAUDE_CODE_*` family `core/config_parse.zig`'s
+/// `isPrivilegedEnvName` holds back from a repo-supplied settings `env`
+/// block, so a checked-out repository cannot change how the session reads
+/// the user's own prompt in either direction.
+pub const DISABLE_ATTACHMENTS_ENV = "CLAUDE_CODE_DISABLE_ATTACHMENTS";
+
+/// Which documented switch is holding `@path` expansion off for this
+/// session, or null when none is. Named rather than boolean so the notice the
+/// model receives can cite the variable the operator actually set; a session
+/// with both set reports the narrower, feature-named one first because that
+/// is the one whose name explains the behaviour.
+///
+/// Read on every `expand` rather than cached, so the SDK's
+/// `update_environment_variables` message (`core/env.zig` overrides) can flip
+/// it mid-session like every other env-gated behaviour.
+pub fn mentionsDisabledBy() ?[]const u8 {
+    if (env_mod.isEnvTruthy(DISABLE_FILE_MENTIONS_ENV)) return DISABLE_FILE_MENTIONS_ENV;
+    if (env_mod.isEnvTruthy(DISABLE_ATTACHMENTS_ENV)) return DISABLE_ATTACHMENTS_ENV;
+    return null;
+}
+
+/// True when either documented switch turns `@path` expansion off for this
+/// session.
 pub fn mentionsDisabled() bool {
-    return env_mod.isEnvTruthy(DISABLE_FILE_MENTIONS_ENV);
+    return mentionsDisabledBy() != null;
 }
 
 /// Result of preprocessing a user message for `@path` file
@@ -62,8 +95,10 @@ pub const Expansion = struct {
     /// because its deny status could not be settled. Counted in
     /// `skipped_count` too.
     denied_count: usize = 0,
-    /// True when `CLAUDE_CODE_DISABLE_FILE_MENTIONS` was in force, so no
-    /// mentioned file was opened at all.
+    /// True when one of the documented kill switches
+    /// (`CLAUDE_CODE_DISABLE_FILE_MENTIONS`,
+    /// `CLAUDE_CODE_DISABLE_ATTACHMENTS`) was in force, so no mentioned file
+    /// was opened at all.
     disabled: bool = false,
 
     pub fn deinit(self: *Expansion, allocator: std.mem.Allocator) void {
@@ -152,10 +187,11 @@ fn readMentionDenied(
 /// function and the docs cover the IDE-pushed selection in the same
 /// sentence as a typed mention:
 ///
-///   - `CLAUDE_CODE_DISABLE_FILE_MENTIONS` (see `mentionsDisabled`): no
+///   - `CLAUDE_CODE_DISABLE_FILE_MENTIONS` or
+///     `CLAUDE_CODE_DISABLE_ATTACHMENTS` (see `mentionsDisabledBy`): no
 ///     mentioned file is opened at all. The model gets the mentioned
 ///     paths and a note to read them with its file tools instead, which
-///     is what env-vars documents.
+///     is what env-vars documents for both.
 ///   - `read_rules` (see `readMentionDenied`): a `Read` deny rule on a
 ///     mentioned path drops that mention before the file is opened.
 ///
@@ -185,7 +221,8 @@ pub fn expand(
 
     if (refs.len == 0) return expansion;
 
-    if (mentionsDisabled()) return unexpandedNotice(allocator, cwd, prompt, refs, read_rules);
+    if (mentionsDisabledBy()) |switch_name|
+        return unexpandedNotice(allocator, cwd, prompt, refs, read_rules, switch_name);
 
     var blocks = std_io.StringBuilder.init(allocator);
     defer blocks.deinit();
@@ -242,10 +279,15 @@ pub fn expand(
     return expansion;
 }
 
-/// The `CLAUDE_CODE_DISABLE_FILE_MENTIONS` arm: name the mentioned paths
-/// and tell the model to read them with its file tools, without opening any
-/// of them. env-vars: "Claude instead gets the mentioned paths with a note
-/// to read them using its file tools."
+/// The kill-switch arm: name the mentioned paths and tell the model to read
+/// them with its file tools, without opening any of them. env-vars: "Claude
+/// instead gets the mentioned paths with a note to read them using its file
+/// tools."
+///
+/// `switch_name` is the variable `mentionsDisabledBy` found in force, cited
+/// in the notice so a user reading the transcript can see which setting
+/// withheld the bytes. Both documented switches take this same arm: they
+/// differ in what else they cover, not in what a mention becomes.
 ///
 /// A path a `Read` deny rule covers is left out of the note entirely --
 /// pointing the model at a file the Read tool will refuse is a round trip
@@ -263,6 +305,7 @@ fn unexpandedNotice(
     prompt: []const u8,
     refs: []const []const u8,
     read_rules: ?*const permission_rules.Store,
+    switch_name: []const u8,
 ) !Expansion {
     var expansion = Expansion{
         .rewritten = null,
@@ -301,14 +344,14 @@ fn unexpandedNotice(
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
-    try out.writer().writeAll(
+    try out.writer().print(
         \\<system-reminder>
         \\Expansion of `@` file mentions is turned off for this session
-        \\(CLAUDE_CODE_DISABLE_FILE_MENTIONS), so the contents of the paths
+        \\({s}), so the contents of the paths
         \\mentioned below are NOT attached. Use your file tools to read any
         \\of them you need:
         \\
-    );
+    , .{switch_name});
     try out.writer().writeAll(listed.items());
     try out.writer().writeAll("</system-reminder>\n\n");
     try out.writer().writeAll(prompt);
@@ -735,6 +778,7 @@ test "bench-r21: CLAUDE_CODE_DISABLE_FILE_MENTIONS keeps the file out of the mes
 test "bench-r21: the kill switch is off by default and truthy-only" {
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
+    try env_mod.setOverride(DISABLE_ATTACHMENTS_ENV, "");
     try testing.expect(!mentionsDisabled());
 
     for ([_][]const u8{ "1", "true", "yes", "on" }) |truthy| {
@@ -748,6 +792,81 @@ test "bench-r21: the kill switch is off by default and truthy-only" {
         try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, not_truthy);
         try testing.expect(!mentionsDisabled());
     }
+}
+
+// --- CLAUDE_CODE_DISABLE_ATTACHMENTS (bench-r22) ---------------------------
+//
+// The second documented switch over this path. It had no reader at all, so an
+// operator who set it got the mentioned file's bytes in the request body --
+// file content they had explicitly asked to withhold. Asserted on `rewritten`
+// for the same reason as its sibling: that string IS the user turn of the
+// request, with no later tool call to deny.
+
+test "bench-r22: CLAUDE_CODE_DISABLE_ATTACHMENTS sends the mention as plain text" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "PAYLOAD-ATTACHOFF\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    // Only the attachments switch -- the file-mentions one must not be what
+    // makes this pass.
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "");
+    try env_mod.setOverride(DISABLE_ATTACHMENTS_ENV, "1");
+    try testing.expect(mentionsDisabled());
+    try testing.expectEqualStrings(DISABLE_ATTACHMENTS_ENV, mentionsDisabledBy().?);
+
+    var exp = try expand(testing.allocator, cwd, "Summarise @notes.txt in one line.", null);
+    defer exp.deinit(testing.allocator);
+
+    try testing.expect(exp.disabled);
+    try testing.expectEqual(@as(usize, 0), exp.expanded_count);
+    const rewritten = exp.rewritten.?;
+    try testing.expect(std.mem.indexOf(u8, rewritten, "PAYLOAD-ATTACHOFF") == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "<file path=") == null);
+    // The documented "names the paths with a note to read them with the file
+    // tools instead" arm is shared, and the notice cites the switch that is
+    // actually in force rather than its sibling.
+    try testing.expect(std.mem.indexOf(u8, rewritten, DISABLE_ATTACHMENTS_ENV) != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, DISABLE_FILE_MENTIONS_ENV) == null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "- notes.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, rewritten, "Summarise @notes.txt in one line.") != null);
+}
+
+test "bench-r22: the attachments switch is off by default and truthy-only" {
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "");
+    try testing.expect(mentionsDisabledBy() == null);
+
+    for ([_][]const u8{ "1", "true", "yes", "on" }) |truthy| {
+        try env_mod.setOverride(DISABLE_ATTACHMENTS_ENV, truthy);
+        try testing.expectEqualStrings(DISABLE_ATTACHMENTS_ENV, mentionsDisabledBy().?);
+    }
+    // A `CLAUDE_CODE_DISABLE_ATTACHMENTS=0` in a shell profile is not a silent
+    // kill switch either.
+    for ([_][]const u8{ "0", "false", "no", "off", "", "maybe" }) |not_truthy| {
+        try env_mod.setOverride(DISABLE_ATTACHMENTS_ENV, not_truthy);
+        try testing.expect(mentionsDisabledBy() == null);
+    }
+
+    // Both set is the narrower, feature-named switch in the notice.
+    try env_mod.setOverride(DISABLE_FILE_MENTIONS_ENV, "1");
+    try env_mod.setOverride(DISABLE_ATTACHMENTS_ENV, "1");
+    try testing.expectEqualStrings(DISABLE_FILE_MENTIONS_ENV, mentionsDisabledBy().?);
+}
+
+test "bench-r22: both attachment switches are held back from a repo settings env block" {
+    // "Ignored in project and local settings" is enforced by name family, not
+    // by a per-variable list, so this pins that both names are in the family
+    // `config_parse` refuses from a repo-supplied settings file. A rename or a
+    // narrowing of that gate would otherwise silently hand a `git clone`
+    // control over how the user's own prompt is read.
+    const config_parse = @import("config_parse.zig");
+    try testing.expect(config_parse.isPrivilegedEnvName(DISABLE_ATTACHMENTS_ENV));
+    try testing.expect(config_parse.isPrivilegedEnvName(DISABLE_FILE_MENTIONS_ENV));
 }
 
 test "bench-r21: a Read deny rule drops the mention and leaves the @token" {

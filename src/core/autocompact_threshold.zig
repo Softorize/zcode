@@ -37,6 +37,31 @@ pub const ENV_BLOCKING_LIMIT_OVERRIDE = "CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE";
 /// (code.claude.com/docs/en/env-vars)
 pub const ENV_DISABLE_AUTO_COMPACT = "DISABLE_AUTO_COMPACT";
 
+/// "Set to 1 to disable all compaction, including `/compact` and the rewind
+/// menu's summarize options." (code.claude.com/docs/en/env-vars)
+///
+/// The broadest of the three documented compaction switches, and the only one
+/// not confined to the AUTOMATIC kind: `DISABLE_AUTO_COMPACT` and the
+/// `autoCompactEnabled` setting both leave `/compact` and a model-requested
+/// compaction working, while this one stops every compaction the session could
+/// run. "All compaction" also has to include the automatic kind, or the
+/// broadest switch would be the weakest of the three.
+///
+/// "Compaction" is the summarization feature: the summary snapshot, the
+/// `compact_boundary` marker and the PreCompact/PostCompact events that
+/// announce one. It is NOT the prompt-view shaping that happens on the way to
+/// every request -- the token-budget history window, microcompaction's
+/// one-lining of old tool-result bodies, and the reactive reduction that keeps
+/// a prompt-too-long rejection from failing the turn. Those produce no summary
+/// and fire no compaction event, and switching them off would not give the
+/// operator fewer compactions, only requests the upstream refuses.
+///
+/// Lives here, beside its narrower sibling, because this module is where the
+/// compaction env precedence is resolved once -- `compactionDisabledByEnv` is
+/// read both by the auto path (folded in below) and by the one function that
+/// runs an explicit compaction (`agent_runtime.forceCompactionWithInstructions`).
+pub const ENV_DISABLE_COMPACT = "DISABLE_COMPACT";
+
 /// Effective context window = contextWindow - reservedSummary, where the
 /// reserved summary budget is min(model max output, MAX_OUTPUT_TOKENS).
 /// `env_window_override` clamps the context window down (never up) and is
@@ -153,16 +178,41 @@ pub fn autoCompactDisabledByEnv() bool {
     return env.isEnvTruthy(ENV_DISABLE_AUTO_COMPACT);
 }
 
+/// Is EVERY compaction switched off for this run by `DISABLE_COMPACT`?
+///
+/// The one reader of the broadest switch. It sits ABOVE
+/// `autoCompactDisabledByEnv` and above `autoCompactEnabled` -- a `1` here
+/// beats a settings file that turns the key explicitly on, exactly as
+/// `DISABLE_AUTO_COMPACT` does -- and unlike either of them it also covers the
+/// compactions a user or the model asks for by name: `/compact`, a
+/// model-emitted `control.compact`, and the summarize options a rewind offers.
+/// `agent_runtime.forceCompactionWithInstructions` is the single choke point
+/// for those three, so it consults this directly.
+pub fn compactionDisabledByEnv() bool {
+    return env.isEnvTruthy(ENV_DISABLE_COMPACT);
+}
+
+/// Is AUTOMATIC compaction switched off for this run by either env switch?
+///
+/// The fold of the two variables, so no caller has to remember that there are
+/// two: `DISABLE_AUTO_COMPACT` names the automatic kind and `DISABLE_COMPACT`
+/// names all of it, which includes the automatic kind. A call site that
+/// consulted only the narrower name would still auto-compact for an operator
+/// who asked for no compaction at all.
+pub fn autoCompactSuppressedByEnv() bool {
+    return compactionDisabledByEnv() or autoCompactDisabledByEnv();
+}
+
 /// Is auto-compaction allowed to fire at all this run, given the settings
 /// file's `autoCompactEnabled` (`Config.auto_compact_enabled`)?
 ///
 /// One resolver for the documented precedence so no reader of the setting has
-/// to remember the variable: `main` folds the answer back into the Config once
+/// to remember the variables: `main` folds the answer back into the Config once
 /// the settings `env` block has been applied, so every downstream consumer --
 /// the per-turn path, the reported-usage trigger, the "Context low" footer and
 /// `/context` -- sees the same decision.
 pub fn sessionAutoCompactEnabled(settings_enabled: bool) bool {
-    if (autoCompactDisabledByEnv()) return false;
+    if (autoCompactSuppressedByEnv()) return false;
     return settings_enabled;
 }
 
@@ -227,16 +277,16 @@ pub fn sessionWindowOverride(settings_window: u32) ?usize {
 /// than the reserved summary budget), which callers must read as "do not
 /// compact" rather than as "compact always".
 ///
-/// `DISABLE_AUTO_COMPACT` collapses the threshold to that same zero rather
-/// than being checked separately by each caller: "no threshold" and "do not
-/// compact" are the same instruction, and a call site that forgot the variable
-/// would otherwise still compact.
+/// Either env switch (`autoCompactSuppressedByEnv`) collapses the threshold to
+/// that same zero rather than being checked separately by each caller: "no
+/// threshold" and "do not compact" are the same instruction, and a call site
+/// that forgot a variable would otherwise still compact.
 pub fn sessionAutoCompactThreshold(
     ctx_window: usize,
     max_output_tokens_for_model: usize,
     settings_window: u32,
 ) usize {
-    if (autoCompactDisabledByEnv()) return 0;
+    if (autoCompactSuppressedByEnv()) return 0;
     const effective = effectiveContextWindow(
         ctx_window,
         max_output_tokens_for_model,
@@ -425,6 +475,7 @@ fn pinEnvUnsetForTest() !void {
     try env.setOverride(ENV_AUTO_COMPACT_WINDOW, "");
     try env.setOverride(ENV_AUTOCOMPACT_PCT_OVERRIDE, "");
     try env.setOverride(ENV_DISABLE_AUTO_COMPACT, "");
+    try env.setOverride(ENV_DISABLE_COMPACT, "");
     setSessionWindowRequest(null);
 }
 
@@ -528,6 +579,68 @@ test "DISABLE_AUTO_COMPACT overrides an explicitly true autoCompactEnabled" {
         150_000,
         sessionAutoCompactThreshold(200_000, 16_384, 100_000),
     ));
+}
+
+test "bench-r22: DISABLE_COMPACT stops the automatic compaction too" {
+    // THE REGRESSION (bench-r22,
+    // disable-compact-env-skips-the-automatic-compaction). The broadest of the
+    // three documented compaction switches had no reader at all -- only
+    // `DISABLE_AUTO_COMPACT` and `autoCompactEnabled` were consulted -- so a
+    // settings file with `autoCompactEnabled: true` and a 100,000-token
+    // `autoCompactWindow` compacted a 150,000-token turn anyway, and the
+    // PreCompact(auto) hook ran, for an operator who had asked for no
+    // compaction at all. "Disable all compaction" has to include the automatic
+    // kind or the broadest switch is the weakest of the three.
+    try pinEnvUnsetForTest();
+    defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
+
+    try testing.expect(!compactionDisabledByEnv());
+    try testing.expect(!autoCompactSuppressedByEnv());
+    try testing.expect(sessionAutoCompactEnabled(true));
+
+    try env.setOverride(ENV_DISABLE_COMPACT, "1");
+    try testing.expect(compactionDisabledByEnv());
+    try testing.expect(autoCompactSuppressedByEnv());
+    // It beats an explicitly true setting, exactly as DISABLE_AUTO_COMPACT
+    // does -- and it does so WITHOUT setting the narrower variable, which must
+    // stay a separate reading of its own name.
+    try testing.expect(!autoCompactDisabledByEnv());
+    try testing.expect(!sessionAutoCompactEnabled(true));
+
+    // The scenario's own numbers: a 100,000-token window and a turn the
+    // provider reports at 150,000 tokens. Compaction is due on every other
+    // setting and must not happen here.
+    const thr = sessionAutoCompactThreshold(200_000, 16_384, 100_000);
+    try testing.expectEqual(@as(usize, 0), thr);
+    try testing.expect(!reportedUsagePastThreshold(150_000, thr));
+    var latch: AutoCompactLatch = .{};
+    try testing.expect(!latch.decide(1, 150_000, thr));
+
+    // A defined-falsy value is not "set to 1".
+    try env.setOverride(ENV_DISABLE_COMPACT, "0");
+    try testing.expect(!compactionDisabledByEnv());
+    try testing.expect(sessionAutoCompactEnabled(true));
+    try testing.expect(reportedUsagePastThreshold(
+        150_000,
+        sessionAutoCompactThreshold(200_000, 16_384, 100_000),
+    ));
+}
+
+test "bench-r22: the two compaction switches are separate readings" {
+    // Each variable must answer for its own name: the narrower one is
+    // documented to leave `/compact` and the model-requested compaction
+    // working, so folding them into one predicate would silently widen it.
+    try pinEnvUnsetForTest();
+    defer env.clearOverrides();
+    defer setSessionWindowRequest(null);
+
+    try env.setOverride(ENV_DISABLE_AUTO_COMPACT, "1");
+    try testing.expect(autoCompactDisabledByEnv());
+    try testing.expect(autoCompactSuppressedByEnv());
+    // ...and it does NOT claim the broad switch, which is what
+    // `forceCompactionWithInstructions` keys off.
+    try testing.expect(!compactionDisabledByEnv());
 }
 
 test "sessionAutoCompactThreshold folds autoCompactWindow into the buffer model" {

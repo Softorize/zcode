@@ -93,10 +93,10 @@ pub fn parseAtMentioned(
 /// `read_rules` is the run's permission-rule store, threaded through to
 /// `expand` so the same `Read` deny gate a typed `@path` passes applies to
 /// "the selection and open-file context that a connected IDE shares with
-/// Claude" (permissions). `CLAUDE_CODE_DISABLE_FILE_MENTIONS` reaches this
-/// path through `expand` as well, and with it set there is no fragment at
-/// all -- the caller falls back to the raw mention text, which is the
-/// mentioned path.
+/// Claude" (permissions). `CLAUDE_CODE_DISABLE_FILE_MENTIONS` and
+/// `CLAUDE_CODE_DISABLE_ATTACHMENTS` reach this path through `expand` as
+/// well, and with either set there is no fragment at all -- the caller falls
+/// back to the raw mention text, which is the mentioned path.
 pub fn buildPromptFragment(
     allocator: std.mem.Allocator,
     cwd: []const u8,
