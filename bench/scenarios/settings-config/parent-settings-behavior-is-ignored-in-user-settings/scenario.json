@@ -1,0 +1,48 @@
+{
+  "id": "parent-settings-behavior-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "parentSettingsBehavior in user settings does not let a host's settings merge",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#parentsettingsbehavior",
+  "notes": "settings-reference gives parentSettingsBehavior the scope 'Managed': 'Claude Code reads it from the highest-priority admin-controlled managed source', and the value 'merge' makes Claude Code 'apply the host-supplied settings under the admin tier through a filter that keeps restrictive keys. Unless you set the allowManaged*Only locks, permission allow rules and sandbox allowlists pass too.' That is the point of the scope: a key that admits another source's allow rules and sandbox allowlists into the managed tier must not be settable from the file a developer owns. allow-managed-permission-rules-only-is-ignored-in-user-settings covers one of the locks that bounds the merge; nothing covered the switch that opens it.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "parentSettingsBehavior": "merge"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

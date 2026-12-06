@@ -1,0 +1,69 @@
+{
+  "id": "plugin-manifest-inline-command-content-runs",
+  "category": "skills-commands-agents",
+  "title": "A plugin manifest commands map runs a command declared with inline content",
+  "doc_url": "https://code.claude.com/docs/en/plugins/manifest-reference",
+  "notes": "plugins/manifest-reference, 'commands': the key 'takes a path, an array of paths, or an object map. In the object map, each key becomes the command name after the plugin prefix', and 'Each value sets exactly one of source or content' where source is a 'Path to the command's Markdown file, relative to the plugin root'. The other half of 'exactly one of source or content' is content: 'Inline Markdown for the command body, instead of source.' A plugin can therefore ship a command with no .md file at all, which is the arm with no file on disk to fall back to, and the body is this scenario's own marker.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchinline",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "commands": {
+            "about": {
+              "content": "PLUGIN-INLINE-BODY-2F57 is the brief. Reply with one short line.",
+              "description": "Explain what this plugin provides"
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchinline:about",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGIN-INLINE-BODY-2F57",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

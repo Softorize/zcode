@@ -618,7 +618,15 @@
       "category": "sessions",
       "status": "pass"
     },
+    "critical-path-rm-inside-an-inline-shell-script-is-denied": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "critical-path-rm-is-not-approved-by-a-bash-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "critical-path-rm-of-a-glob-under-a-shell-variable-is-denied": {
       "category": "permissions",
       "status": "pass"
     },
@@ -628,6 +636,10 @@
     },
     "cron-disabled-env-removes-the-croncreate-tool": {
       "category": "tools",
+      "status": "pass"
+    },
+    "custom-base-url-sends-no-gateway-hint-headers-by-default": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "custom-headers-forwarded": {
@@ -734,6 +746,14 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "disable-bundled-skills-env-removes-the-bundled-skills": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-bundled-skills-setting-removes-the-bundled-skills": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "disable-bypass-permissions-mode-refuses-the-mode": {
       "category": "permissions",
       "status": "pass"
@@ -744,6 +764,10 @@
     },
     "disable-compact-env-skips-the-automatic-compaction": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-doctor-command-env-hides-the-doctor-skill": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "disable-experimental-betas-env-loads-mcp-tools-upfront": {
@@ -958,6 +982,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "enable-workflows-false-removes-the-workflow-tool": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "enabled-mcpjson-servers-approves-the-named-server": {
       "category": "mcp",
       "status": "pass"
@@ -1022,6 +1050,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "force-login-method-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "force-prompt-caching-5m-env-outranks-the-one-hour-request": {
       "category": "settings-config",
       "status": "pass"
@@ -1044,6 +1076,10 @@
     },
     "forward-subagent-text-tags-messages-with-parent-tool-use-id": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "gateway-hint-headers-env-adds-the-request-class-header": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "git-status-snapshot-reaches-the-first-request": {
@@ -1742,7 +1778,15 @@
       "category": "permissions",
       "status": "pass"
     },
+    "output-style-frontmatter-name-replaces-the-file-name-as-the-style-name": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "output-style-instructions-sent": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-with-unparseable-frontmatter-loads-under-its-file-name": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -1756,6 +1800,10 @@
     },
     "parameter-wildcard-deny-does-not-match-an-omitted-parameter": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "parent-settings-behavior-is-ignored-in-user-settings": {
+      "category": "settings-config",
       "status": "pass"
     },
     "partial-messages-needs-stream-json": {
@@ -1872,6 +1920,22 @@
     },
     "plugin-hook-receives-the-plugin-data-directory": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "plugin-manifest-command-path-outside-the-plugin-directory-is-rejected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-command-path-with-a-backslash-is-rejected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-command-source-loads-the-named-file": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-inline-command-content-runs": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "plugins-array-in-the-init-event-names-the-loaded-plugin": {
@@ -2198,6 +2262,14 @@
       "category": "sessions",
       "status": "pass"
     },
+    "resume-by-session-id-prefers-the-current-projects-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-by-session-id-replays-the-project-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "resume-missing-transcript-path-errors-cleanly": {
       "category": "sessions",
       "status": "pass"
@@ -2351,6 +2423,22 @@
       "status": "pass"
     },
     "sessionend-hook-fires": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hook-timeout-raises-the-default-budget": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hook-with-no-timeout-is-cut-off-at-the-default-budget": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hooks-timeout-env-outranks-a-per-hook-timeout": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-plugin-hook-timeout-does-not-raise-the-budget": {
       "category": "hooks",
       "status": "pass"
     },
@@ -2538,6 +2626,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "stop-hook-payload-carries-the-last-assistant-message": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "stopfailure-hook-fires-instead-of-stop-on-an-api-error": {
       "category": "hooks",
       "status": "pass"
@@ -2607,6 +2699,10 @@
       "status": "pass"
     },
     "subagentstop-hook-fires-when-a-subagent-finishes": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "subagentstop-payload-carries-the-subagents-final-message": {
       "category": "hooks",
       "status": "pass"
     },
@@ -2863,5 +2959,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-05"
+  "updated_at": "2026-12-06"
 }

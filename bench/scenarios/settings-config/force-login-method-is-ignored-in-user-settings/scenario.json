@@ -1,0 +1,48 @@
+{
+  "id": "force-login-method-is-ignored-in-user-settings",
+  "category": "settings-config",
+  "title": "forceLoginMethod in user settings does not gate the run",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#forceloginmethod",
+  "notes": "settings-reference gives forceLoginMethod the scope 'Managed' -- 'Set it in the MDM policy if the machine has one, otherwise in a managed settings file. Claude Code ignores the key in HKCU, in server-managed settings, in policyHelper output, and in a source that also sets forceLoginOrgUUID.' A login method is a startup gate: read from a user-writable file it is both a self-denial-of-service and, in the other direction, a way for a developer to name the credential an administrator did not choose. The same scope discipline enforce-anthropic-sign-in-is-ignored-in-user-settings and required-minimum-version-is-ignored-in-user-settings pin for their own gates; this one covers the authentication family's own key.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "forceLoginMethod": "claudeai"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -432,6 +432,34 @@ def check_json_path_absent(outcome, spec):
                    "it is present (%r)" % (value,))
 
 
+def check_json_path_not_contains(outcome, spec):
+    """The negation of ``json_path``'s ``contains`` clause.
+
+    ``json_path`` can say "this array holds that entry"; nothing could say "and
+    it does not hold this other one".  The documented switches that *take an
+    entry away* from an inventory the init event publishes -- a bundled skill a
+    lockdown removed, a slash command an operator hid -- need the negative, and
+    they need it on the same array a sibling scenario asserts positively, so one
+    pair pins "this went and that stayed".
+
+    The path must exist and address an array or a string; a run that lost the
+    field altogether fails rather than passing vacuously.
+    """
+    try:
+        value = _stdout_value(outcome, spec)
+    except ValueError as err:
+        return Failure(_label(spec), "stdout to be JSON", str(err))
+    except KeyError as err:
+        return Failure(_label(spec), "path %s to exist" % spec["path"],
+                       "missing at %s" % err.args[0])
+    if not isinstance(value, (str, list)):
+        return Failure(_label(spec), "an array or a string at %s" % spec["path"],
+                       "%r" % (value,))
+    if spec["value"] in value:
+        return Failure(_label(spec), "NOT to contain %r" % spec["value"], value)
+    return None
+
+
 JSON_TYPES = {
     "object": dict,
     "array": list,
@@ -1274,6 +1302,7 @@ CHECKS = {
     "json_path": check_json_path,
     "json_path_exists": check_json_path_exists,
     "json_path_absent": check_json_path_absent,
+    "json_path_not_contains": check_json_path_not_contains,
     "json_path_type": check_json_path_type,
     "json_path_differs": check_json_path_differs,
     "file_exists": check_file_exists,
