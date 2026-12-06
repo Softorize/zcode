@@ -29,6 +29,10 @@ const tokenizer = @import("core/tokenizer.zig");
 const policy_mod = @import("policy/policy.zig");
 const tool_registry = @import("tools/registry.zig");
 const bash_security = @import("tools/bash_security.zig");
+// Read-only here: the file-focus gate asks it which single file a command
+// views. Parsing the command a second time in this file would be a second
+// answer to the same question.
+const bash_file_access = @import("core/bash_file_access.zig");
 
 const session_store = @import("session/store.zig");
 const auto_checkpoint = @import("session/auto_checkpoint.zig");
@@ -7766,6 +7770,13 @@ pub const AgentRuntime = struct {
     /// `sub/widget.txt`. It also feeds the sticky conditional-skill activation
     /// set, which had the same gap.
     ///
+    /// A `Bash` call is the OTHER half of the same sentence -- a rule "also
+    /// loads when Claude views a matching file with a Bash command that counts
+    /// as a read, such as `cat` or `head` on a single file" -- and it is the
+    /// half a CLI gets wrong by watching only file-tool call sites, because
+    /// `cat`ting the file is what a model does whenever the file is small. It
+    /// is routed to `recordFileFocusFromBash` below.
+    ///
     /// Best-effort throughout: a malformed args blob or an allocation failure
     /// must never fail a tool call that already succeeded.
     fn recordFileFocusFromToolCall(
@@ -7775,6 +7786,10 @@ pub const AgentRuntime = struct {
         executed: bool,
     ) void {
         if (!executed) return;
+        if (std.ascii.eqlIgnoreCase(name, "Bash")) {
+            self.recordFileFocusFromBash(args);
+            return;
+        }
         var is_file_tool = false;
         for (FILE_FOCUS_TOOLS) |candidate| {
             if (std.ascii.eqlIgnoreCase(name, candidate)) is_file_tool = true;
@@ -7795,6 +7810,34 @@ pub const AgentRuntime = struct {
             self.allocator.dupe(u8, raw) catch return
         else
             std.fs.path.join(self.allocator, &.{ self.cwd, raw }) catch return;
+        defer self.allocator.free(abs);
+
+        self.touchFileFocus(abs) catch {};
+    }
+
+    /// Record the file a just-executed `Bash` command VIEWED, so a
+    /// path-scoped rule and a subdirectory `CLAUDE.md` load after `cat
+    /// src/app.ts` exactly as they do after a `Read` of it.
+    ///
+    /// Which commands count, and with which flags, is not re-decided here:
+    /// `bash_file_access.viewedFile` is the one place in the tree that knows
+    /// the documented read-only set (`cat`, `head`, `tail`, `sed -n`, `grep`,
+    /// `rg`, ...) and which of their flags summarise a file instead of showing
+    /// it. It is called read-only, and it answers only for ONE file viewed
+    /// with no pipes or redirects -- which is also what keeps the gate narrow:
+    /// a `grep -r . src` names no single file, so it widens nothing.
+    fn recordFileFocusFromBash(self: *AgentRuntime, args: []const u8) void {
+        const command = @import("tools/arg_parse.zig").getArg(args, "command") orelse return;
+        if (command.len == 0) return;
+        const viewed = (bash_file_access.viewedFile(self.allocator, command) catch return) orelse return;
+        defer self.allocator.free(viewed);
+
+        // Absolute, for the same reason the file-tool path above is: the
+        // command spells the operand relative to the session's cwd.
+        const abs = if (std.fs.path.isAbsolute(viewed))
+            self.allocator.dupe(u8, viewed) catch return
+        else
+            std.fs.path.join(self.allocator, &.{ self.cwd, viewed }) catch return;
         defer self.allocator.free(abs);
 
         self.touchFileFocus(abs) catch {};
