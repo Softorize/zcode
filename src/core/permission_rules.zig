@@ -2068,6 +2068,56 @@ const EDIT_FAMILY_CALLS = [_][]const u8{ "Edit", "Write", "MultiEdit", "Notebook
 /// `Grep`**: use `Read(docs/**)` in place of `Grep(docs/**)`".
 const READ_FAMILY_CALLS = [_][]const u8{ "Read", "NotebookRead", "Grep", "Glob" };
 
+/// Is `tool` the `Monitor` tool -- the one built-in besides Bash whose
+/// primary content is a model-supplied command string handed to the same
+/// shell?
+///
+/// **The single place the "Monitor is governed by Bash's rules" fact lives.**
+/// Documented in two halves. The rule-format table (tools-reference,
+/// "Configure tools with permission rules and hooks") gives
+/// `Bash(npm run *)` as applying to "Bash, Monitor"; the Monitor tool section
+/// says "When Monitor runs a command, it uses the same permission rules as
+/// Bash, so `allow` and `deny` patterns you have set for Bash apply here
+/// too." And the bare form is covered too -- "A rule on every Bash command
+/// also covers these WebSocket watches", with a deny that "is in place when
+/// the session starts" leaving Claude without the Monitor tool at all.
+///
+/// Three seams read this one predicate, because each of them was wrong on its
+/// own and a fourth would drift the same way:
+///
+///   1. `isBashTool` -- so a `Bash(rm:*)` rule's CONTENT is matched against a
+///      Monitor call's `command` with the command matcher, not with the
+///      free-text fallback;
+///   2. `bashFamilyCovers`, via `ruleToolCovers` -- so a `Bash` rule's TOOL
+///      position reaches a Monitor call at all, in `decideCall` and in
+///      `decideRawCommand` (the compound-command evaluator);
+///   3. `agent_tools.denyRulesRemoveTool` -- so a bare `Bash` deny in place
+///      at startup takes Monitor out of the ADVERTISED set.
+///
+/// `agent_tools.criticalPathRemovalGate` and `worktreeCommandGate` already
+/// modelled Monitor as Bash before the rule engine did; this closes the gap
+/// between them.
+///
+/// Case-insensitive, matching the `monitor` dispatch alias
+/// (`tool_name_map`) and every other tool-name compare in this module.
+pub fn isMonitorTool(tool: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tool, "Monitor");
+}
+
+/// Does a rule whose TOOL position reads `pattern` reach a call to `tool`
+/// through the documented Bash family -- that is, is this a `Bash` rule
+/// judging a `Monitor` call?
+///
+/// Unlike the `Edit`/`Read` families this is NOT gated on the rule carrying
+/// content: the bare spelling covers Monitor too (see `isMonitorTool`). It is
+/// also one-directional -- the rule-format table lists no `Monitor(specifier)`
+/// row, so a `Monitor` rule governs Monitor alone and never Bash. Widening it
+/// the other way would let `allow: ["Monitor"]` hand out every Bash command.
+pub fn bashFamilyCovers(pattern: []const u8, tool: []const u8) bool {
+    if (!isMonitorTool(tool)) return false;
+    return std.mem.eql(u8, tool_name_map.canonicalCallName(pattern), "Bash");
+}
+
 /// The tools a `Read` DENY rule additionally reaches. Documented: "A `Read`
 /// deny rule also blocks the Edit and Write tools on the same path, including
 /// creating a new file there. NotebookEdit isn't covered, so add an `Edit`
@@ -2248,6 +2298,11 @@ fn ruleToolCovers(rule: *const Rule, tool: []const u8, call: CallContext) bool {
     // against their OWN tool, which is the whole content of the warning.
     if (pathScopedRuleIsInert(rule)) return false;
     if (toolMatchesCall(rule.action, rule.tool, tool, call)) return true;
+    // The Bash family, ABOVE the content gate the file families sit behind:
+    // a BARE `Bash` rule covers Monitor as well, which is the one place the
+    // two family shapes differ. See `isMonitorTool` for both documented
+    // halves.
+    if (bashFamilyCovers(rule.tool, tool)) return true;
     if (rule.args_contains.len == 0) return false;
     if (std.mem.eql(u8, rule.tool, "Edit")) return inList(&EDIT_FAMILY_CALLS, tool);
     if (std.mem.eql(u8, rule.tool, "Read")) {
@@ -2527,11 +2582,20 @@ fn argsMatch(pattern: []const u8, args: []const u8) bool {
 /// Tool names the bash gate canonicalizes to (`agent_tools.matchesToolName`).
 const BASH_TOOL_NAMES = [_][]const u8{ "Bash", "bash", "shell" };
 
+/// Is `tool` a call whose CONTENT a `Bash(...)` rule reads as a shell
+/// command -- the bash gate's own aliases, plus `Monitor`, whose `command`
+/// input is a command string run through the same shell (`isMonitorTool`).
+///
+/// Without the Monitor arm, `Bash(rm:*)` fell through to `argsMatch`'s
+/// free-text compare for a Monitor call, so a command-prefix rule that
+/// refuses `rm` did not refuse `rm -rf <dir>` run from a watch. It also makes
+/// `command` Monitor's primary content field, so `Monitor(command:rm *)` is
+/// refused as a parameter rule for the same reason `Bash(command:rm *)` is.
 fn isBashTool(tool: []const u8) bool {
     for (BASH_TOOL_NAMES) |name| {
         if (std.mem.eql(u8, name, tool)) return true;
     }
-    return false;
+    return isMonitorTool(tool);
 }
 
 /// Tool names the agent-run gate answers to. `decideForm` folds the CALL name
@@ -7655,4 +7719,89 @@ test "bench-r21: blockReadsOutsideWorkingDirectories is read from any scope, lik
     defer alloc.free(flag);
     try testing.expect(blockReadsOutsideWorkingDirectories(alloc, cwd, flag));
     try testing.expect(!blockReadsOutsideWorkingDirectories(alloc, cwd, null));
+}
+
+test "bench-r22: a Bash rule governs a Monitor call, in both rule forms" {
+    // tools-reference, "Configure tools with permission rules and hooks": the
+    // rule format `Bash(npm run *)` applies to "Bash, Monitor". Monitor tool:
+    // "When Monitor runs a command, it uses the same permission rules as
+    // Bash, so `allow` and `deny` patterns you have set for Bash apply here
+    // too." And "Bash rules that deny or prompt for WebSocket watches": "A
+    // rule on every Bash command also covers these WebSocket watches."
+    //
+    // Monitor's whole job is to run a model-supplied command string through
+    // the same shell, so a rule engine that read `Monitor` as a name
+    // unrelated to `Bash` made it a second, unpoliced route to every command
+    // a Bash rule refuses.
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    // The narrow pattern form, which is the shape an operator actually
+    // writes. It has to reach the command through the args BLOB a Monitor
+    // call arrives as...
+    try store.addRuleString(.deny, .global, "Bash(rm:*)", "settings.json", "project");
+    const blob = "command=rm -rf /repo/doomed;timeout_ms=5000";
+    try testing.expectEqual(Action.deny, store.decideCall("/repo", "Monitor", blob, .{}).?.action);
+    // ...and through the RAW command form the compound-command evaluator
+    // hands each segment.
+    try testing.expectEqual(
+        Action.deny,
+        store.decideRawCommand("/repo", "Monitor", "rm -rf /repo/doomed").?.action,
+    );
+    // The dispatch alias answers the same, so the tool cannot be reached by a
+    // spelling the rule never saw.
+    try testing.expectEqual(Action.deny, store.decideCall("/repo", "monitor", blob, .{}).?.action);
+    // A command the rule does not name stays uncovered: this is a rule about
+    // one call shape, not about the tool.
+    try testing.expect(store.decideCall("/repo", "Monitor", "command=tail -f log", .{}) == null);
+
+    // The BARE form too -- unlike the Edit/Read families, which only expand
+    // for a rule that carries content.
+    store.clear();
+    try store.addRuleString(.deny, .global, "Bash", "settings.json", "project");
+    try testing.expectEqual(Action.deny, store.decideCall("/repo", "Monitor", blob, .{}).?.action);
+    try testing.expectEqual(Action.deny, store.decideCall("/repo", "Bash", blob, .{}).?.action);
+
+    // An ask rule on every Bash command covers the watch as well.
+    store.clear();
+    try store.addRuleString(.ask, .global, "Bash", "settings.json", "user");
+    try testing.expectEqual(Action.ask, store.decideCall("/repo", "Monitor", blob, .{}).?.action);
+}
+
+test "bench-r22: a Monitor allow rule does not outrank a Bash deny, and never reaches Bash" {
+    // The scenario's own shape: a user-settings `allow: ["Monitor"]` beside a
+    // project `deny: ["Bash(rm:*)"]`. Behaviour-class precedence is
+    // deny-then-ask-then-allow, so the deny wins -- "Do the same if it
+    // prompts for that call despite your `Monitor` allow rule" says the same
+    // thing from the ask side.
+    var store = Store.init(testing.allocator);
+    defer store.deinit();
+
+    try store.addRuleString(.allow, .global, "Monitor", "settings.json", "user");
+    try store.addRuleString(.deny, .global, "Bash(rm:*)", "settings.json", "project");
+    const blob = "command=rm -rf /repo/doomed;timeout_ms=5000";
+    try testing.expectEqual(Action.deny, store.decideCall("/repo", "Monitor", blob, .{}).?.action);
+    // A command the deny does not name is still allowed by the Monitor rule,
+    // so the family substitution did not cost the allow its meaning.
+    try testing.expectEqual(
+        Action.allow,
+        store.decideCall("/repo", "Monitor", "command=tail -f log", .{}).?.action,
+    );
+
+    // One-directional, which is the whole safety argument: the rule-format
+    // table lists no `Monitor(specifier)` row, so a `Monitor` rule governs
+    // Monitor alone. Were it symmetric, `allow: ["Monitor"]` would hand out
+    // every Bash command -- a widening, in the one direction a permission
+    // gate may never drift.
+    store.clear();
+    try store.addRuleString(.allow, .global, "Monitor", "settings.json", "user");
+    try testing.expect(store.decideCall("/repo", "Bash", blob, .{}) == null);
+    try testing.expect(!bashFamilyCovers("Monitor", "Bash"));
+    try testing.expect(bashFamilyCovers("Bash", "Monitor"));
+    // Every spelling of the Bash rule's own tool position reaches it.
+    try testing.expect(bashFamilyCovers("shell", "monitor"));
+    try testing.expect(bashFamilyCovers("bash", "Monitor"));
+    // And no unrelated tool is dragged in.
+    try testing.expect(!bashFamilyCovers("Bash", "Read"));
+    try testing.expect(!bashFamilyCovers("Read", "Monitor"));
 }

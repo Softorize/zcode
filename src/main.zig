@@ -1013,9 +1013,9 @@ fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
     }
 }
 
-/// False for the store-location family and the mode-switch family: the names
-/// whose in-process effect a settings file must not have. See
-/// `applySettingsEnvToProcess`.
+/// False for the store-location family, the mode-switch family and the
+/// critical-path escape hatches: the names whose in-process effect a settings
+/// file must not have. See `applySettingsEnvToProcess`.
 ///
 /// **Store location.** `HOME` / `USERPROFILE` and the `XDG_*` family are what
 /// `core/xdg.zig` resolves every config, state and cache directory from;
@@ -1050,7 +1050,23 @@ fn applySettingsEnvToProcess(cfg: *const config_mod.Config) void {
 /// reading of a falsy value) off. They keep their documented *subprocess*
 /// effect through `cfg.settings_env`, which is the direction a spawned tool
 /// legitimately inherits; only the in-process override is withheld.
+///
+/// **Critical-path escape hatches.** The four switches over the
+/// bypass-immune `rm`/`rmdir` floor (`agent_tools.EVEN_MORE_DANGEROUS_ENV`
+/// and the three row-level siblings) are documented as read from the launch
+/// environment only, and the settings reference lists each of them under
+/// "Variables Claude Code ignores in `env`" as "ignored from every file" --
+/// not merely held back from project and local settings. That stricter scope
+/// is the whole point: `config_parse.isPrivilegedEnvName` already keeps
+/// `CLAUDE_CODE_*` out of a checked-out repository's settings, so without
+/// this arm the hole was USER settings, where a single shared or synced file
+/// could switch off the last guard on `rm -rf <working directory>` for every
+/// `bypassPermissions` session on the machine. A settings file may do exactly
+/// nothing to that floor, which is the fail-closed direction, and
+/// `agent_tools.criticalPathRemovalGate`'s doc comment claims precisely this
+/// -- it was the claim that was false, not the gate.
 fn appliesLateSafely(name: []const u8) bool {
+    const agent_tools = @import("agent_tools.zig");
     const too_late = [_][]const u8{
         "HOME",
         "USERPROFILE",
@@ -1066,6 +1082,10 @@ fn appliesLateSafely(name: []const u8) bool {
         "CLAUDE_CODE_RESTRICTED",
         "ZCODE_PROJECT_DIR_NAME",
         "CLAUDE_CODE_PROJECT_DIR_NAME",
+        agent_tools.EVEN_MORE_DANGEROUS_ENV,
+        agent_tools.DISABLE_SUBSTITUTION_RM_ENV,
+        agent_tools.DISABLE_INLINE_SHELL_RM_ENV,
+        agent_tools.DISABLE_MOUNTED_DRIVE_RM_ENV,
     };
     for (too_late) |candidate| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return false;
@@ -4556,6 +4576,53 @@ test "a settings env block cannot switch this process into restricted mode or mo
         // The documented subprocess effect is untouched: the gate withholds
         // only the in-process override.
         try testing.expect(cfg.getSettingsEnv(name) != null);
+    }
+}
+
+test "bench-r22: a settings env block cannot turn off the critical-path removal floor" {
+    // env-vars, CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS: "Set it in
+    // the environment that launches Claude Code, because Claude Code ignores
+    // it in a settings `env` block." The settings reference lists it, and the
+    // three row-level siblings, under "Variables Claude Code ignores in
+    // `env`" as ignored from EVERY file -- user settings included, which is
+    // the arm that was open: `config_parse.isPrivilegedEnvName` already keeps
+    // `CLAUDE_CODE_*` out of a checked-out repository's settings, so the hole
+    // was a shared or synced user settings file switching off the last guard
+    // on `rm -rf <working directory>` for every bypassPermissions session on
+    // the machine.
+    //
+    // The only thing a settings file may do to that floor is nothing, which
+    // is the fail-closed direction. Asserted through the gate's own
+    // constants, so adding a fifth switch there without adding it here fails
+    // this test rather than reopening the hole.
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const agent_tools = @import("agent_tools.zig");
+    defer env_mod.clearOverrides();
+    env_mod.clearOverrides();
+
+    var cfg = try config_mod.Config.init(allocator);
+    defer cfg.deinit(allocator);
+
+    const names = [_][]const u8{
+        agent_tools.EVEN_MORE_DANGEROUS_ENV,
+        agent_tools.DISABLE_SUBSTITUTION_RM_ENV,
+        agent_tools.DISABLE_INLINE_SHELL_RM_ENV,
+        agent_tools.DISABLE_MOUNTED_DRIVE_RM_ENV,
+    };
+    for (names) |name| try cfg.upsertSettingsEnv(allocator, name, "1");
+
+    applySettingsEnvToProcess(&cfg);
+
+    for (names) |name| {
+        try testing.expect(!appliesLateSafely(name));
+        // What `criticalPathRemovalGate` reads: still unset, so the floor
+        // stands.
+        try testing.expect(env_mod.getenv(name) == null);
+        try testing.expect(!env_mod.isEnvTruthy(name));
+        // The documented subprocess effect is untouched: the gate withholds
+        // only the in-process override.
+        try testing.expectEqualStrings("1", cfg.getSettingsEnv(name).?);
     }
 }
 

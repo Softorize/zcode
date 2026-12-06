@@ -691,10 +691,52 @@ pub fn isToolBlockedByCliFlags(cfg: *const @import("core/config.zig").Config, to
 /// remove the tool, not merely refuse each fetch.
 pub const DISABLE_WEB_FETCH_ENV = "CLAUDE_CODE_DISABLE_WEB_FETCH";
 
+/// Env switch: "Set to 1 to disable session-scoped scheduled tasks. The
+/// `/loop` skill and `CronCreate` become unavailable and any already-scheduled
+/// tasks stop firing, including tasks that are already running mid-session"
+/// (env-vars reference).
+///
+/// A FLEET-level switch like `DISABLE_WEB_FETCH_ENV`, and for a sharper
+/// reason: the case it covers is a container or CI image that must not let a
+/// session arm a timer at all. So it REMOVES the tool rather than refusing
+/// each call, and it is not overridable by `--tools` -- the documented
+/// `--tools` escape hatch belongs to `--restricted` alone
+/// (`ToolRemoval.namedInToolsFlag`).
+///
+/// The sentence has three halves and each has its own reader: the tool goes
+/// through `ToolRemoval` here, the `/loop` skill through
+/// `core/bundled_skills.zig`'s per-skill `enabled` gate, and the already
+/// scheduled tasks through `core/cron.zig`'s poll. The name itself lives in
+/// that leaf module, so the three readers cannot drift apart.
+pub const DISABLE_CRON_ENV = @import("core/cron.zig").DISABLE_CRON_ENV;
+
+/// Is `tool_name` the `CronCreate` tool, under either name dispatch answers
+/// to (`tool_dispatch.zig`'s `{ "CronCreate", "cron_create" }` entry)?
+///
+/// `CronDelete`/`CronList` are deliberately NOT here. The documented sentence
+/// names `CronCreate` and the `/loop` skill, and nothing else; cancelling and
+/// listing what a previous session left behind takes no timer and is the only
+/// way an operator who flips the switch mid-flight can clean up.
+fn isCronCreateToolName(tool_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tool_name, "CronCreate") or
+        std.ascii.eqlIgnoreCase(tool_name, "cron_create");
+}
+
 /// The four documented env switches over the critical-path removal check
 /// (permission-modes, "Critical paths"). All four are read from the LAUNCH
 /// environment only -- "Claude Code ignores the variable in a settings file's
-/// `env` block" -- which is what `env_mod.getenv` gives.
+/// `env` block", and the settings reference lists each of them as "ignored
+/// from every file", user settings included.
+///
+/// `env_mod.getenv` is NOT what gives that on its own: it reads
+/// `core/env.zig`'s in-process override map first, and `main.applySettingsEnvToProcess`
+/// installs every settings `env` pair into that map. So the names are
+/// withheld there, by `main.appliesLateSafely` -- which is the one place that
+/// decides what a settings file may and may not install in this process, and
+/// which keeps their documented SUBPROCESS effect through `cfg.settings_env`.
+/// Until that arm existed, a `user settings` `env` block switched the floor
+/// off and `rm -rf <working directory>` ran unprompted in
+/// `bypassPermissions`; adding a fifth variable here means adding it there.
 ///
 /// The first turns the whole floor off, and only in `bypassPermissions` mode;
 /// the other three turn off one ROW of the table each, so they are passed
@@ -873,6 +915,15 @@ pub fn denyRulesRemoveTool(
         // path uses, so one spelling of a tool name does not mean two
         // different things in two rule sources.
         if (permission_rules_mod.toolMatches(.deny, rule.tool, tool_name)) return true;
+        // The Bash family: "Deny rule: if the rule is in place when the
+        // session starts, Claude doesn't have the Monitor tool, so it can't
+        // start the watch" (tools-reference, "Bash rules that deny or prompt
+        // for WebSocket watches"). `toolMatches` is tool-name equality and
+        // cannot know that, so the one predicate the CALL gate reads
+        // (`permission_rules.isMonitorTool`, via `bashFamilyCovers`) answers
+        // here as well -- otherwise `deny: ["Bash"]` removed Bash and left
+        // Monitor advertised as a second, unpoliced way to run a command.
+        if (permission_rules_mod.bashFamilyCovers(rule.tool, tool_name)) return true;
     }
     return false;
 }
@@ -880,11 +931,14 @@ pub fn denyRulesRemoveTool(
 /// The documented switches that REMOVE a tool from the request's tool set,
 /// rather than letting the call through to be refused at dispatch:
 ///
-///   1. a BARE `permissions.deny` entry (tool position may be a glob),
+///   1. a BARE `permissions.deny` entry (tool position may be a glob) --
+///      which, for a `Bash` deny, takes `Monitor` with it
+///      (`permission_rules.bashFamilyCovers`),
 ///   2. `CLAUDE_CODE_DISABLE_WEB_FETCH`,
-///   3. `--restricted`,
-///   4. `--bare` (bare mode discovers no skills, so `Skill` goes with them),
-///   5. `--disallowedTools` (already handled by `isToolBlockedByCliFlags`;
+///   3. `CLAUDE_CODE_DISABLE_CRON` (`CronCreate`),
+///   4. `--restricted`,
+///   5. `--bare` (bare mode discovers no skills, so `Skill` goes with them),
+///   6. `--disallowedTools` (already handled by `isToolBlockedByCliFlags`;
 ///      its rules land in the same store, so (1) covers it a second time).
 ///
 /// Resolved once per turn so the env read and the "is there anything to do at
@@ -897,6 +951,8 @@ pub const ToolRemoval = struct {
     cwd: []const u8 = "",
     /// `CLAUDE_CODE_DISABLE_WEB_FETCH` truthy, read once.
     disable_web_fetch: bool = false,
+    /// `CLAUDE_CODE_DISABLE_CRON` truthy, read once.
+    disable_cron: bool = false,
     /// Is there at least one bare `deny` rule in `rules`? Scanned once so
     /// `any()` is O(rules) per turn rather than O(rules x schemas).
     has_bare_deny_rule: bool = false,
@@ -920,6 +976,7 @@ pub const ToolRemoval = struct {
             .rules = rules,
             .cwd = cwd,
             .disable_web_fetch = env_mod.isEnvTruthy(DISABLE_WEB_FETCH_ENV),
+            .disable_cron = env_mod.isEnvTruthy(DISABLE_CRON_ENV),
             .has_bare_deny_rule = bare_deny,
         };
     }
@@ -927,8 +984,8 @@ pub const ToolRemoval = struct {
     /// Can this removal pass drop anything at all? Lets a caller skip the
     /// filter (and its allocation) entirely in the common case.
     pub fn any(self: ToolRemoval) bool {
-        return self.disable_web_fetch or self.cfg.restricted or self.cfg.bare or
-            self.has_bare_deny_rule;
+        return self.disable_web_fetch or self.disable_cron or self.cfg.restricted or
+            self.cfg.bare or self.has_bare_deny_rule;
     }
 
     /// Is `tool_name` removed from the ADVERTISED set? Name-only, because a
@@ -965,6 +1022,7 @@ pub const ToolRemoval = struct {
         args: []const u8,
     ) bool {
         if (self.disable_web_fetch and isWebFetchToolName(tool_name)) return true;
+        if (self.disable_cron and isCronCreateToolName(tool_name)) return true;
         if (self.cfg.restricted) {
             const restricted = if (judge_args)
                 isRestrictedModeRemovedCall(tool_name, args)
@@ -985,10 +1043,10 @@ pub const ToolRemoval = struct {
 
     /// `--restricted`'s documented escape hatch: "To keep a removed tool,
     /// name it individually in `--tools`." Scoped to `--restricted` on
-    /// purpose -- a `permissions.deny` entry and
-    /// `CLAUDE_CODE_DISABLE_WEB_FETCH` are not overridable this way, and both
-    /// parity scenarios that pin them pass a `--tools` list naming the tool
-    /// they expect to be gone.
+    /// purpose -- a `permissions.deny` entry,
+    /// `CLAUDE_CODE_DISABLE_WEB_FETCH` and `CLAUDE_CODE_DISABLE_CRON` are not
+    /// overridable this way, and every parity scenario that pins one of them
+    /// passes a `--tools` list naming the tool it expects to be gone.
     fn namedInToolsFlag(self: ToolRemoval, tool_name: []const u8) bool {
         if (!self.cfg.tools_flag_set) return false;
         return toolNameListContains(self.cfg.tools_allowlist, tool_name);
@@ -3487,7 +3545,15 @@ fn segmentedBashPermission(
     hook_authorized: bool,
 ) !?ToolTrace {
     const rules = ctx.permission_rules orelse return null;
-    if (!matchesToolName(name, &.{ "shell", "Bash", "bash" })) return null;
+    // `Monitor` is here for the same reason it is in `criticalPathRemovalGate`
+    // and `worktreeCommandGate`: it runs a model-supplied command string
+    // through the same shell, and "allow and deny patterns you have set for
+    // Bash apply here too". Leaving it out meant a compound Monitor command
+    // was never split, so a `deny: ["Bash(rm:*)"]` segment -- and the
+    // `Read`/`Edit` check on the files the command names -- never saw it.
+    // Which RULES then cover the call is `permission_rules.bashFamilyCovers`'s
+    // answer, not this list's.
+    if (!matchesToolName(name, &.{ "shell", "Bash", "bash", "Monitor", "monitor" })) return null;
     const command = arg_parse.getArg(args, "command") orelse return null;
 
     var verdict = (try bash_segment_permission.verdictFor(ctx.allocator, rules, ctx.cwd, name, command)) orelse return null;
@@ -4445,7 +4511,20 @@ fn permissionRuleDenyTrace(
     start: i64,
     matched_rule: permission_rules_mod.Match,
 ) !ToolTrace {
-    const output = try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
+    const output = if (permission_rules_mod.bashFamilyCovers(matched_rule.rule.tool, effective_name))
+        // The documented wording for the one refusal whose cause is not
+        // visible in the rule text: "The refusal reads `Permission to use
+        // Monitor has been denied: it runs code as Bash does, and a rule
+        // denies Bash.`" (tools-reference, "Bash rules that deny or prompt
+        // for WebSocket watches"). The structured rule detail still follows,
+        // so the operator can see WHICH Bash rule it was.
+        try formatPermissionRuleReason(
+            ctx.allocator,
+            "Permission to use Monitor has been denied: it runs code as Bash does, and a rule denies Bash",
+            matched_rule,
+        )
+    else
+        try formatPermissionRuleReason(ctx.allocator, "denied by permission rule", matched_rule);
     notePermissionDenial(ctx, effective_name, args, output, .excluded_by_docs);
     const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
     logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
@@ -14055,6 +14134,95 @@ test "bench-r16: an mcp__<server> deny rule removes the tools it refuses" {
             permission_rules_mod.toolMatches(.deny, "mcp__reports", tool),
         );
     }
+}
+
+test "bench-r22: a bare Bash deny rule removes Monitor with it" {
+    // tools-reference, "Bash rules that deny or prompt for WebSocket
+    // watches": "**Deny rule**: if the rule is in place when the session
+    // starts, Claude doesn't have the Monitor tool, so it can't start the
+    // watch." Monitor runs a command string through the same shell, so a
+    // Bash deny that left Monitor advertised would be a hole in the one rule
+    // an operator writes to stop command execution.
+    var rules = permission_rules_mod.Store.init(testing.allocator);
+    defer rules.deinit();
+
+    try rules.addRuleString(.deny, .global, "Bash", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "Bash"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "Monitor"));
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "monitor"));
+    // Nothing else goes with them.
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Read"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "WebFetch"));
+
+    // "To let these watches run, narrow the rule to the commands you mean,
+    // such as `Bash(rm *)`." A scoped rule is a rule about one call shape and
+    // must leave BOTH tools advertised so the model can still make the calls
+    // it does not cover -- the same asymmetry the WebFetch pair has.
+    rules.clear();
+    try rules.addRuleString(.deny, .global, "Bash(rm:*)", "settings.json", "project");
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Monitor"));
+
+    // One-directional: a `Monitor` deny does not take Bash out.
+    rules.clear();
+    try rules.addRuleString(.deny, .global, "Monitor", "settings.json", "project");
+    try testing.expect(denyRulesRemoveTool(&rules, "/repo", "Monitor"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+
+    // An allow or ask rule never removes, however bare -- "**Ask rule**:
+    // you're asked to approve the watch", which needs the tool present.
+    rules.clear();
+    try rules.addRuleString(.ask, .global, "Bash", "settings.json", "user");
+    try rules.addRuleString(.allow, .global, "Bash", "settings.json", "user");
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Monitor"));
+    try testing.expect(!denyRulesRemoveTool(&rules, "/repo", "Bash"));
+}
+
+test "bench-r22: CLAUDE_CODE_DISABLE_CRON removes CronCreate only" {
+    // env-vars, CLAUDE_CODE_DISABLE_CRON: "Set to 1 to disable session-scoped
+    // scheduled tasks. The `/loop` skill and `CronCreate` become unavailable
+    // and any already-scheduled tasks stop firing". A container or CI image
+    // that must not let a session arm a timer is the case it covers, so the
+    // tool is REMOVED rather than refused per call.
+    const config_mod = @import("core/config.zig");
+    var cfg = try config_mod.Config.init(testing.allocator);
+    defer cfg.deinit(testing.allocator);
+
+    try testing.expect(!ToolRemoval.resolve(&cfg, null, "").any());
+
+    try env_mod.setOverride(DISABLE_CRON_ENV, "1");
+    defer env_mod.clearOverrides();
+
+    const removal = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(removal.any());
+    try testing.expect(removal.removes("CronCreate"));
+    // The dispatch alias too, so the tool cannot be reached by a name the
+    // request never advertised.
+    try testing.expect(removal.removes("cron_create"));
+    // The sentence names `CronCreate` and the `/loop` skill, and nothing
+    // else: cancelling and listing what is already scheduled takes no timer
+    // and is how an operator cleans up after flipping the switch.
+    try testing.expect(!removal.removes("CronDelete"));
+    try testing.expect(!removal.removes("CronList"));
+    try testing.expect(!removal.removes("Bash"));
+    try testing.expect(!removal.removes("Read"));
+
+    // Naming it in `--tools` does NOT bring it back: that escape hatch is
+    // `--restricted`'s alone, which is exactly what the parity scenario's
+    // `--tools CronCreate,Read,Bash` pins.
+    cfg.tools_flag_set = true;
+    testing.allocator.free(cfg.tools_allowlist);
+    cfg.tools_allowlist = try testing.allocator.dupe(u8, "CronCreate,Read,Bash");
+    const named = ToolRemoval.resolve(&cfg, null, "");
+    try testing.expect(named.removes("CronCreate"));
+    // The CALL is refused for the same reason the schema is withheld.
+    try testing.expect(named.removesCall("CronCreate", "cron=* * * * *;prompt=hi"));
+
+    // And the `/loop` skill the sentence names in the same breath stops being
+    // offered -- one gate, read by both the model-facing listing and the
+    // registry `/loop` resolves through.
+    const bundled = @import("core/bundled_skills.zig");
+    try testing.expect(!bundled.findByName("loop").?.enabled());
 }
 
 test "bench-r3 tool-set-visibility: a workspace-scoped deny rule removes only inside its root" {
