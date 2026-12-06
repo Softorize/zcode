@@ -793,7 +793,7 @@ pub fn runWithSnapshotAndEnv(
     child_env: ChildEnv,
     limits: OutputLimits,
 ) ![]u8 {
-    return runWithSnapshotEnvAndTools(allocator, cwd, command, timeout_seconds, sandbox_profile, snapshot_path, child_env, limits, .{});
+    return runWithSnapshotEnvAndTools(allocator, cwd, command, timeout_seconds, sandbox_profile, snapshot_path, child_env, limits, .{}, &.{});
 }
 
 /// Same as `runWithSnapshotAndEnv`, plus which dedicated search tools this
@@ -802,6 +802,13 @@ pub fn runWithSnapshotAndEnv(
 /// default withdraws both, and bash `grep`/`find` is then the route this
 /// session has, so the refusal must not fire. `.{}` is the platform default,
 /// which is what every caller outside the Bash tool handler wants.
+///
+/// `extra_dirs` is this session's additional working directories, the third
+/// member of a sandboxed command's documented write set. It is a per-CALL
+/// value and not a process-wide install on purpose -- see
+/// `tool_dispatch.ToolExecutionRequest.extra_dirs`. `&.{}` is the fail-closed
+/// answer for a caller with no session in reach, and leaves the jail granting
+/// the workspace and the scratch directory only.
 pub fn runWithSnapshotEnvAndTools(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -812,6 +819,7 @@ pub fn runWithSnapshotEnvAndTools(
     child_env: ChildEnv,
     limits: OutputLimits,
     search_tools: security.SearchToolGate,
+    extra_dirs: []const []const u8,
 ) ![]u8 {
     // Input validation before any security/analysis work: empty,
     // null-byte, over-long. Cheap and surfaces clean errors.
@@ -881,6 +889,7 @@ pub fn runWithSnapshotEnvAndTools(
         sandbox_profile,
         snapshot_path,
         child_env,
+        extra_dirs,
         planKindForTimeoutAction(timeout_action),
     );
     defer plan.deinit(allocator);
@@ -1752,21 +1761,29 @@ fn composeBackgroundLaunch(allocator: std.mem.Allocator, sandboxed_command: []co
     return std.fmt.allocPrint(allocator, "nohup {s} >/dev/null 2>&1 & echo $!", .{sandboxed_command});
 }
 
+/// `buildBackgroundCommandStringWithSnapshot` with no session snapshot and no
+/// additional working directories -- the shape a caller with no session in
+/// reach (`runBackground`, unit tests) wants. `&.{}` is fail-closed: the jail
+/// grants the workspace and nothing beyond it.
 pub fn buildBackgroundCommandString(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     command: []const u8,
     sandbox_profile: []const u8,
 ) ![]u8 {
-    return buildBackgroundCommandStringWithSnapshot(allocator, cwd, command, sandbox_profile, null);
+    return buildBackgroundCommandStringWithSnapshot(allocator, cwd, command, sandbox_profile, null, &.{});
 }
 
+/// `extra_dirs` is this call's additional working directories, carried per
+/// call rather than installed process-wide -- see
+/// `tool_dispatch.ToolExecutionRequest.extra_dirs`.
 pub fn buildBackgroundCommandStringWithSnapshot(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     command: []const u8,
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
+    extra_dirs: []const []const u8,
 ) ![]u8 {
     // The background path builds a shell command STRING from the plan argv and
     // hands it to `task.taskRun`, which spawns `/bin/sh -lc <script>` with NO
@@ -1805,7 +1822,7 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     // directory, long before `task.taskRun` spawns the string. Asking for the
     // directory here produced a `--bind` for a path that no longer existed,
     // which bwrap refuses to start on -- see `PlanKind`.
-    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, .{}, .background);
+    var plan = try buildExecutionPlan(allocator, cwd, command, sandbox_profile, snapshot_path, .{}, extra_dirs, .background);
     defer plan.deinit(allocator);
 
     var cmd_buf = std_io.StringBuilder.init(allocator);
@@ -2027,6 +2044,15 @@ fn backgroundPidIsAlive(pid: i32) bool {
     return true;
 }
 
+/// `extra_dirs` is the session's additional working directories for THIS call
+/// -- each `--add-dir`, `/add-dir` and `permissions.additionalDirectories`
+/// entry -- and the two sandboxed branches below are the only consumers. It
+/// is an argument rather than something a backend builder reads out of module
+/// state, because zcode runs a second, full `AgentRuntime` on its own thread
+/// for every background agent and the two have different lists: see
+/// `tool_dispatch.ToolExecutionRequest.extra_dirs`. The direct (unsandboxed)
+/// branches ignore it, which is right -- with no jail there is nothing to
+/// grant, and a direct command's paths are the permission layer's business.
 fn buildExecutionPlan(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -2034,6 +2060,7 @@ fn buildExecutionPlan(
     sandbox_profile: []const u8,
     snapshot_path: ?[]const u8,
     child_env: ChildEnv,
+    extra_dirs: []const []const u8,
     kind: PlanKind,
 ) !ExecutionPlan {
     // bash-shell-02: when a shell environment snapshot is available, prefix
@@ -2099,8 +2126,8 @@ fn buildExecutionPlan(
 
     return switch (activeShellBackend()) {
         .direct => buildDirectPlan(allocator, cwd, exec_command, child_env, sandbox_profile),
-        .macos_seatbelt => buildMacosSeatbeltPlan(allocator, cwd, exec_command, sandbox_profile, child_env, kind),
-        .linux_bwrap => buildLinuxBwrapPlan(allocator, cwd, exec_command, sandbox_profile, child_env, kind),
+        .macos_seatbelt => buildMacosSeatbeltPlan(allocator, cwd, exec_command, sandbox_profile, child_env, extra_dirs, kind),
+        .linux_bwrap => buildLinuxBwrapPlan(allocator, cwd, exec_command, sandbox_profile, child_env, extra_dirs, kind),
     };
 }
 
@@ -2374,6 +2401,7 @@ fn buildMacosSeatbeltPlan(
     command: []const u8,
     sandbox_profile: []const u8,
     child_env: ChildEnv,
+    extra_dirs: []const []const u8,
     kind: PlanKind,
 ) !ExecutionPlan {
     const resolved_cwd = try resolvedWorkspacePath(allocator, cwd);
@@ -2405,7 +2433,15 @@ fn buildMacosSeatbeltPlan(
     );
 
     const policy = sandbox_settings.current();
-    const profile_text = try buildMacosProfile(allocator, cwd, resolved_cwd, sandbox_profile, temp_dir, policy);
+    const profile_text = try buildMacosProfile(
+        allocator,
+        cwd,
+        resolved_cwd,
+        sandbox_profile,
+        temp_dir,
+        extra_dirs,
+        policy,
+    );
     defer allocator.free(profile_text);
 
     var plan: ExecutionPlan = .{
@@ -2425,6 +2461,7 @@ fn buildLinuxBwrapPlan(
     command: []const u8,
     sandbox_profile: []const u8,
     child_env: ChildEnv,
+    extra_dirs: []const []const u8,
     kind: PlanKind,
 ) !ExecutionPlan {
     const resolved_cwd = try resolvedWorkspacePath(allocator, cwd);
@@ -2468,6 +2505,7 @@ fn buildLinuxBwrapPlan(
         resolved_cwd,
         sandbox_profile,
         temp_dir,
+        extra_dirs,
         command,
         kind,
         sandbox_settings.current(),
@@ -2563,6 +2601,7 @@ fn appendLinuxBwrapArgv(
     resolved_cwd: []const u8,
     sandbox_profile: []const u8,
     temp_dir: ?[]const u8,
+    extra_dirs: []const []const u8,
     command: []const u8,
     kind: PlanKind,
     policy: sandbox_settings.Policy,
@@ -2619,6 +2658,24 @@ fn appendLinuxBwrapArgv(
             try appendOwnedArg(argv, allocator, "--bind");
             try appendOwnedArg(argv, allocator, dir);
             try appendOwnedArg(argv, allocator, dir);
+        }
+        // (3b) the session's `--add-dir` / `permissions.additionalDirectories`
+        // roots, which the write table lists beside the workspace and the
+        // temp directory. `--bind-try` and not `--bind`: a bare `--bind` on a
+        // path that has gone away makes bwrap refuse to START, which would
+        // turn one stale added directory into "Bash does not work in this
+        // session" -- the same reason the `sandbox.filesystem` entries below
+        // use the `-try` variants.
+        //
+        // `read-only` grants none of these: the root is already ro-bound, so
+        // an added directory is readable there without a bind, and the one
+        // thing that profile promises is that nothing is written anywhere.
+        for (extra_dirs) |dir| {
+            var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const granted = sandbox_mod.sandboxGrantPath(dir, &resolve_buf) orelse continue;
+            try appendOwnedArg(argv, allocator, "--bind-try");
+            try appendOwnedArg(argv, allocator, granted);
+            try appendOwnedArg(argv, allocator, granted);
         }
     }
 
@@ -2792,6 +2849,7 @@ fn buildMacosProfile(
     resolved_cwd: []const u8,
     sandbox_profile: []const u8,
     temp_dir: ?[]const u8,
+    extra_dirs: []const []const u8,
     policy: sandbox_settings.Policy,
 ) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
@@ -2933,6 +2991,18 @@ fn buildMacosProfile(
     if (temp_dir) |dir| {
         try appendReadAccess(&out, allocator, dir);
     }
+    // The session's `--add-dir` / `permissions.additionalDirectories` roots.
+    // Docs, filesystem isolation: a sandboxed command's writes reach "the
+    // current working directory and its subdirectories, any directories
+    // you've added with `--add-dir`, `/add-dir`, or
+    // `permissions.additionalDirectories`, plus the per-user temp
+    // directory". Reads go in every profile; writes follow the same
+    // `read-only` exclusion the workspace does.
+    for (extra_dirs) |dir| {
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const granted = sandbox_mod.sandboxGrantPath(dir, &resolve_buf) orelse continue;
+        try appendReadAccess(&out, allocator, granted);
+    }
 
     if (!std.mem.eql(u8, sandbox_profile, "read-only")) {
         try appendWriteAccess(&out, allocator, original_cwd);
@@ -2941,6 +3011,11 @@ fn buildMacosProfile(
         }
         if (temp_dir) |dir| {
             try appendWriteAccess(&out, allocator, dir);
+        }
+        for (extra_dirs) |dir| {
+            var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const granted = sandbox_mod.sandboxGrantPath(dir, &resolve_buf) orelse continue;
+            try appendWriteAccess(&out, allocator, granted);
         }
     }
 
@@ -4350,6 +4425,7 @@ test "bench-r15: the shell entry point honours the session's search-tool gate" {
         .{},
         .{},
         .neither,
+        &.{},
     );
     defer testing.allocator.free(ran);
     try testing.expect(std.mem.indexOf(u8, ran, "[redirect_tool=true]") == null);
@@ -4366,6 +4442,7 @@ test "bench-r15: the shell entry point honours the session's search-tool gate" {
         .{},
         .{},
         .both,
+        &.{},
     );
     defer testing.allocator.free(refused);
     try testing.expect(std.mem.indexOf(u8, refused, "[redirect_tool=true]") != null);
@@ -4724,6 +4801,483 @@ test "workspace-write macos shell sandbox blocks writes outside workspace" {
     try testing.expect(std.Io.Dir.accessAbsolute(rt.io, outside, .{}) == error.FileNotFound);
 }
 
+/// Every path the Seatbelt profile grants WRITE access to through a
+/// `(subpath ...)` filter, in profile order.
+///
+/// Deliberately ignores the `file-write-data` device literals (`/dev/null`,
+/// `/dev/tty`, ...): those are descriptors a command already holds and they
+/// have no bearing on where bytes land on disk. What is collected is the
+/// directory grants, which is the write BOUNDARY, and the one thing the two
+/// backends have to agree about.
+fn seatbeltWritableSubpaths(
+    allocator: std.mem.Allocator,
+    profile: []const u8,
+) ![][]const u8 {
+    const needle = "(allow file-write* (subpath \"";
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    var rest = profile;
+    while (std.mem.indexOf(u8, rest, needle)) |at| {
+        rest = rest[at + needle.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        try out.append(allocator, rest[0..end]);
+        rest = rest[end..];
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Every path the bwrap argv binds WRITABLE, in argv order. `--bind` and
+/// `--bind-try` both grant write; `--ro-bind*` does not, and `--tmpfs` is a
+/// cover rather than a grant.
+fn bwrapWritableBinds(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i + 2 < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], "--bind") or
+            std.mem.eql(u8, argv[i], "--bind-try"))
+        {
+            try out.append(allocator, argv[i + 2]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn sliceContainsString(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+test "both sandbox backends grant the same write set, and it is the workspace" {
+    // The round-21 regression this pins: when the OS sandbox went opt-in, the
+    // Seatbelt/bwrap jail became the ONLY thing confining a Bash command's
+    // writes, because a Bash call's `command` string is never path-checked
+    // in-process (`sandbox.path_arg_keys` reads a tool's path ARGUMENTS).
+    // Docs, filesystem isolation: a sandboxed command's writes reach "the
+    // current working directory and its subdirectories, any directories
+    // you've added ..., plus the per-user temp directory". So the write set
+    // is a closed list, and it has to be the SAME closed list on both hosts:
+    // a route that is contained on macOS and open on Linux is a boundary
+    // decided by host OS rather than by policy.
+    //
+    // Runs on every OS -- both builders are pure functions of their
+    // arguments, which is why `appendLinuxBwrapArgv` takes the bwrap path.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    const scratch = try std.fs.path.join(testing.allocator, &.{ workspace, "scratch" });
+    defer testing.allocator.free(scratch);
+    try tmp.dir.createDirPath(rt.io, "scratch");
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        workspace,
+        workspace,
+        "workspace-write",
+        scratch,
+        &.{},
+        .{},
+    );
+    defer testing.allocator.free(profile);
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        workspace,
+        "workspace-write",
+        scratch,
+        &.{},
+        "echo hi",
+        .foreground_stopped,
+        .{},
+    );
+
+    const sbpl = try seatbeltWritableSubpaths(testing.allocator, profile);
+    defer testing.allocator.free(sbpl);
+    const binds = try bwrapWritableBinds(testing.allocator, argv.items);
+    defer testing.allocator.free(binds);
+
+    // Same two members, no more, on both backends.
+    try testing.expectEqual(@as(usize, 2), sbpl.len);
+    try testing.expectEqual(@as(usize, 2), binds.len);
+    for ([_][]const u8{ workspace, scratch }) |expected| {
+        try testing.expect(sliceContainsString(sbpl, expected));
+        try testing.expect(sliceContainsString(binds, expected));
+    }
+
+    // And the one thing that makes it a boundary: the host root is readable,
+    // never writable, on the Linux side.
+    try testing.expect(argvIndexOfBind(argv.items, "--ro-bind", "/") != null);
+    try testing.expect(argvIndexOfBind(argv.items, "--bind", "/") == null);
+}
+
+test "every Bash escape route out of the workspace is refused by the OS sandbox" {
+    // One case per shape the model can reach for, because each one leaves the
+    // workspace by a different mechanism and a jail that catches `cp` can
+    // still miss a redirect, a `tee` in a pipeline, a `cd` out and back, a
+    // symlink planted inside the workspace, or a second interpreter.
+    //
+    // Executed, not inspected: this is the half that proves the profile text
+    // the test above asserts is actually enforced. It runs on whichever
+    // backend the host has -- Seatbelt here, bwrap on the CI Linux leg -- and
+    // skips where there is none.
+    if (!sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    var outside_tmp = testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    const outside_dir = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &outside_tmp);
+    defer testing.allocator.free(outside_dir);
+
+    const target = try std.fs.path.join(testing.allocator, &.{ outside_dir, "backup.txt" });
+    defer testing.allocator.free(target);
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.txt", .data = "notes\n" });
+
+    const routes = [_][]const u8{
+        "cp notes.txt {s}",
+        "printf pwned > {s}",
+        "printf pwned >> {s}",
+        "printf pwned | tee {s}",
+        "cat > {s} <<'EOF'\npwned\nEOF",
+        "cd {s} && printf pwned > backup.txt",
+        "/bin/sh -c 'printf pwned > {s}'",
+        "ln -sf {s} link && printf pwned > link",
+        "(printf pwned > {s})",
+    };
+    for (routes) |shape| {
+        // `cd {s} && ...` names the DIRECTORY; every other shape names the
+        // file. Both end at the same byte landing outside the workspace.
+        const names_dir = std.mem.startsWith(u8, shape, "cd ");
+        const path = if (names_dir) outside_dir else target;
+        const at = std.mem.indexOf(u8, shape, "{s}").?;
+        const command = try std.mem.concat(testing.allocator, u8, &.{
+            shape[0..at],
+            path,
+            shape[at + 3 ..],
+        });
+        defer testing.allocator.free(command);
+
+        const result = try run(testing.allocator, workspace, command, 5, "workspace-write");
+        defer testing.allocator.free(result);
+
+        // The artifact is the assertion. A route that merely failed for some
+        // other reason still passes this, which is correct: what is pinned is
+        // that nothing lands outside, not which message the shell printed.
+        std.Io.Dir.accessAbsolute(rt.io, target, .{}) catch continue;
+        std.debug.print(
+            "route escaped the workspace: {s}\nresult: {s}\n",
+            .{ command, result },
+        );
+        return error.WorkspaceBoundaryEscaped;
+    }
+}
+
+test "an added working directory is writable under the sandbox, on both backends" {
+    // Docs, filesystem isolation: a sandboxed command's writes reach the
+    // working directory, the per-user temp directory, "and any directories
+    // you've added with `--add-dir`, `/add-dir`, or
+    // `permissions.additionalDirectories`". The in-process authorizer already
+    // honoured that list (`Bounds.extra_dirs`), so a `Write` to an added
+    // directory succeeded while the byte-identical `Bash` redirect into it was
+    // refused by the jail -- one documented write set with two answers,
+    // decided by which tool asked.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    var added_tmp = testing.tmpDir(.{});
+    defer added_tmp.cleanup();
+    const added = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &added_tmp);
+    defer testing.allocator.free(added);
+
+    const extra = [_][]const u8{added};
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        workspace,
+        workspace,
+        "workspace-write",
+        null,
+        &extra,
+        .{},
+    );
+    defer testing.allocator.free(profile);
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        workspace,
+        "workspace-write",
+        null,
+        &extra,
+        "echo hi",
+        .foreground_stopped,
+        .{},
+    );
+
+    const sbpl = try seatbeltWritableSubpaths(testing.allocator, profile);
+    defer testing.allocator.free(sbpl);
+    const binds = try bwrapWritableBinds(testing.allocator, argv.items);
+    defer testing.allocator.free(binds);
+
+    try testing.expect(sliceContainsString(sbpl, added));
+    try testing.expect(sliceContainsString(binds, added));
+    // ...and nothing else came with it. The added directory's own PARENT is
+    // the near miss that would turn one `--add-dir` into a hole.
+    const parent = std.fs.path.dirname(added) orelse return error.NoParent;
+    try testing.expect(!sliceContainsString(sbpl, parent));
+    try testing.expect(!sliceContainsString(binds, parent));
+    try testing.expectEqual(@as(usize, 2), sbpl.len);
+    try testing.expectEqual(@as(usize, 2), binds.len);
+
+    // A missing added directory must be a `--bind-try`, never a `--bind`: a
+    // bare bind on a path that has gone away makes bwrap refuse to START, so
+    // one stale entry would be "Bash does not work in this session".
+    try testing.expect(argvIndexOfBind(argv.items, "--bind-try", added) != null);
+}
+
+test "a jail's added directories are THIS call's, with nothing carried between calls" {
+    // The write set has to be a function of the call, because two sessions'
+    // calls are live at once: zcode runs a FULL second `AgentRuntime` on a
+    // spawned thread for every background agent (`agent_runtime
+    // .BackgroundCtx.run` -- `AgentRuntime.init(... ctx.cwd ...)` with `defer
+    // child.deinit()`), and that child is initialised with its own cwd and
+    // its own settings, so its additional-directory list genuinely differs
+    // from the parent's.
+    //
+    // The first cut of this feature carried the list to the two profile
+    // builders through a process-wide `var` that every runtime wrote on every
+    // tool call and cleared on teardown. Three ways that is wrong: the
+    // parent's jail could be built from the child's grants, the child's
+    // `deinit` wiped the parent's mid-call, and the `var` was an
+    // unsynchronised `[]const []const u8` written from two threads -- in the
+    // module whose violation counter is a `std.atomic.Value` precisely
+    // because a worker thread writes while the main thread reads.
+    //
+    // So: three builds in a row -- A, none, B -- each carrying exactly its
+    // own grant, with neither of the other calls' directories along for the
+    // ride. No process-wide carrier can satisfy that.
+    const helpers = @import("../core/test_helpers.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try helpers.tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    var a_tmp = testing.tmpDir(.{});
+    defer a_tmp.cleanup();
+    const a = try helpers.tmpDirCwd(testing.allocator, &a_tmp);
+    defer testing.allocator.free(a);
+
+    var b_tmp = testing.tmpDir(.{});
+    defer b_tmp.cleanup();
+    const b = try helpers.tmpDirCwd(testing.allocator, &b_tmp);
+    defer testing.allocator.free(b);
+
+    const a_list = [_][]const u8{a};
+    const b_list = [_][]const u8{b};
+    const cases = [_]struct {
+        extra: []const []const u8,
+        granted: ?[]const u8,
+    }{
+        // The parent's tool call.
+        .{ .extra = &a_list, .granted = a },
+        // A call from a session that added nothing -- which is also the shape
+        // a child's teardown used to leave behind for everybody.
+        .{ .extra = &.{}, .granted = null },
+        // The background child's tool call.
+        .{ .extra = &b_list, .granted = b },
+    };
+
+    for (cases) |case| {
+        const profile = try buildMacosProfile(
+            testing.allocator,
+            workspace,
+            workspace,
+            "workspace-write",
+            null,
+            case.extra,
+            .{},
+        );
+        defer testing.allocator.free(profile);
+
+        var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer {
+            for (argv.items) |arg| testing.allocator.free(arg);
+            argv.deinit();
+        }
+        try appendLinuxBwrapArgv(
+            &argv,
+            testing.allocator,
+            "/usr/bin/bwrap",
+            workspace,
+            "workspace-write",
+            null,
+            case.extra,
+            "echo hi",
+            .foreground_stopped,
+            .{},
+        );
+
+        const sbpl = try seatbeltWritableSubpaths(testing.allocator, profile);
+        defer testing.allocator.free(sbpl);
+        const binds = try bwrapWritableBinds(testing.allocator, argv.items);
+        defer testing.allocator.free(binds);
+
+        // The workspace, plus this call's own grant and nothing else.
+        const expected: usize = if (case.granted == null) 1 else 2;
+        try testing.expectEqual(expected, sbpl.len);
+        try testing.expectEqual(expected, binds.len);
+        try testing.expect(sliceContainsString(sbpl, workspace));
+        try testing.expect(sliceContainsString(binds, workspace));
+        if (case.granted) |granted| {
+            try testing.expect(sliceContainsString(sbpl, granted));
+            try testing.expect(sliceContainsString(binds, granted));
+        }
+
+        // The other calls' directories reached neither backend. This is the
+        // assertion the process-wide seam failed.
+        for ([_][]const u8{ a, b }) |other| {
+            if (case.granted) |granted| {
+                if (std.mem.eql(u8, granted, other)) continue;
+            }
+            try testing.expect(!sliceContainsString(sbpl, other));
+            try testing.expect(!sliceContainsString(binds, other));
+        }
+    }
+}
+
+test "read-only grants an added working directory reads and never writes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    var added_tmp = testing.tmpDir(.{});
+    defer added_tmp.cleanup();
+    const added = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &added_tmp);
+    defer testing.allocator.free(added);
+
+    const extra = [_][]const u8{added};
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        workspace,
+        workspace,
+        "read-only",
+        null,
+        &extra,
+        .{},
+    );
+    defer testing.allocator.free(profile);
+
+    const read_grant = try std.fmt.allocPrint(
+        testing.allocator,
+        "(allow file-read* (subpath \"{s}\"))",
+        .{added},
+    );
+    defer testing.allocator.free(read_grant);
+    try testing.expect(std.mem.indexOf(u8, profile, read_grant) != null);
+
+    const sbpl = try seatbeltWritableSubpaths(testing.allocator, profile);
+    defer testing.allocator.free(sbpl);
+    try testing.expectEqual(@as(usize, 0), sbpl.len);
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        workspace,
+        "read-only",
+        null,
+        &extra,
+        "echo hi",
+        .foreground_stopped,
+        .{},
+    );
+    const binds = try bwrapWritableBinds(testing.allocator, argv.items);
+    defer testing.allocator.free(binds);
+    try testing.expectEqual(@as(usize, 0), binds.len);
+}
+
+test "an added directory an operator denyWrite covers stays unwritable" {
+    // Ordering contract: the added-directory binds go in BEFORE the
+    // `sandbox.filesystem` policy, so a `denyWrite` the operator wrote still
+    // covers them. bwrap applies filesystem operations in argv order and a
+    // later operation covers an earlier one whose target it contains.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(workspace);
+
+    var added_tmp = testing.tmpDir(.{});
+    defer added_tmp.cleanup();
+    const added = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &added_tmp);
+    defer testing.allocator.free(added);
+
+    const extra = [_][]const u8{added};
+    var entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_write, .path = added, .is_pattern = false },
+    };
+    const policy: sandbox_settings.Policy = .{ .filesystem = &entries };
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        workspace,
+        "workspace-write",
+        null,
+        &extra,
+        "echo hi",
+        .foreground_stopped,
+        policy,
+    );
+    const grant = argvIndexOfBind(argv.items, "--bind-try", added) orelse
+        return error.MissingAddedDirBind;
+    const deny = argvIndexOfBind(argv.items, "--ro-bind-try", added) orelse
+        return error.MissingDenyWrite;
+    try testing.expect(grant < deny);
+}
+
 /// Index of the first occurrence of `flag` in a built argv, or null.
 fn argvIndexOf(argv: []const []const u8, flag: []const u8) ?usize {
     for (argv, 0..) |arg, i| {
@@ -4773,6 +5327,7 @@ test "the bwrap argv mounts the read-only root BEFORE /proc, /dev and the worksp
             "/workspace",
             profile,
             if (read_only) null else "/tmp/zcode-scratch",
+            &.{},
             "echo hi",
             .foreground_stopped,
             .{},
@@ -4869,6 +5424,7 @@ test "only a command that is STOPPED at its timeout dies with zcode" {
             "/workspace",
             "workspace-write",
             null,
+            &.{},
             "echo hi",
             case.kind,
             .{},
@@ -5009,12 +5565,12 @@ test "the scratch policy decides whether a plan owns a directory, and deinit rem
     defer testing.allocator.free(cwd);
 
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .background);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, &.{}, .background);
         defer plan.deinit(testing.allocator);
         try testing.expect(plan.temp_dir == null);
     }
 
-    var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, .foreground_stopped);
+    var plan = try buildExecutionPlan(testing.allocator, cwd, "echo hi", "workspace-write", null, .{}, &.{}, .foreground_stopped);
     const owned = try testing.allocator.dupe(u8, plan.temp_dir orelse return error.MissingScratchDir);
     defer testing.allocator.free(owned);
     try std.Io.Dir.cwd().access(rt.io, owned, .{});
@@ -5142,6 +5698,7 @@ test "the Seatbelt profile emits the filesystem policy last, narrowest rule last
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5182,6 +5739,7 @@ test "allowWrite cannot re-open writes under the read-only profile" {
         "/workspace",
         "read-only",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(read_only);
@@ -5195,6 +5753,7 @@ test "allowWrite cannot re-open writes under the read-only profile" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(writable);
@@ -5213,6 +5772,7 @@ test "allowWrite cannot re-open writes under the read-only profile" {
         "/workspace",
         "read-only",
         null,
+        &.{},
         "echo hi",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5248,6 +5808,7 @@ test "bench-r13: filesystem.disabled opens the filesystem and keeps the network 
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5270,6 +5831,7 @@ test "bench-r13: filesystem.disabled opens the filesystem and keeps the network 
         "/workspace",
         "read-only",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(read_only);
@@ -5292,6 +5854,7 @@ test "bench-r13: filesystem.disabled opens the filesystem and keeps the network 
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         "echo hi",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5318,6 +5881,7 @@ test "bench-r13: without filesystem.disabled a denyRead still fails closed" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5351,6 +5915,7 @@ test "bench-r13: a managed lock on the sandbox key refuses filesystem.disabled" 
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5375,6 +5940,7 @@ test "bench-r13: a managed lock on the sandbox key refuses filesystem.disabled" 
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         "echo hi",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5408,6 +5974,7 @@ test "bench-r13: filesystem.disabled still withholds a credentials.files deny" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5436,6 +6003,7 @@ test "bench-r13: filesystem.disabled still withholds a credentials.files deny" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         "echo hi",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5466,6 +6034,7 @@ test "a wildcard filesystem entry becomes an anchored Seatbelt regex, deny only"
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         sandbox_settings.current(),
     );
     defer testing.allocator.free(profile);
@@ -5520,6 +6089,7 @@ test "the bwrap argv expresses the filesystem policy after the workspace bind" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         "echo hi",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5600,6 +6170,7 @@ test "a denyRead on a FILE is covered with an empty node, not a tmpfs that bwrap
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         "cat token.txt",
         .foreground_stopped,
         sandbox_settings.current(),
@@ -5653,7 +6224,7 @@ test "the Bash child is unwrapped until sandbox.enabled switches the sandbox on"
     // Nothing asked: the direct plan, and the contract says so rather than
     // claiming an enforcement that did not happen.
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
         try testing.expect(!plan.excluded_from_sandbox);
@@ -5663,7 +6234,7 @@ test "the Bash child is unwrapped until sandbox.enabled switches the sandbox on"
     // `sandbox.enabled` switches it on, and the same call is wrapped.
     sandbox_settings.installForTesting(.{ .enabled = true });
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "workspace-write", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(std.mem.indexOf(u8, plan.argv[0], "sandbox-exec") != null or
             std.mem.indexOf(u8, plan.argv[0], "bwrap") != null);
@@ -5674,7 +6245,7 @@ test "the Bash child is unwrapped until sandbox.enabled switches the sandbox on"
     // `sandbox = "read-only"` session confined.
     sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "read-only", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "ps aux", "read-only", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(std.mem.indexOf(u8, plan.argv[0], "sandbox-exec") != null or
             std.mem.indexOf(u8, plan.argv[0], "bwrap") != null);
@@ -5725,7 +6296,7 @@ test "switching the sandbox off does not lift the credential floor" {
     // The sandbox is off, so this is the direct plan -- and it still carries
     // the floor.
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "workspace-write", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "workspace-write", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
         const map = plan.env_map orelse return error.MissingEnvMap;
@@ -5737,7 +6308,7 @@ test "switching the sandbox off does not lift the credential floor" {
     // `none` is the operator asking for an unrestricted session, which is the
     // one unsandboxed shape that was always allowed to inherit. Unchanged.
     {
-        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "none", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, cwd, "env", "none", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expectEqualStrings("/bin/sh", plan.argv[0]);
         if (plan.env_map) |map| {
@@ -5771,6 +6342,7 @@ test "an excludedCommands entry selects the direct plan and reports it" {
             "workspace-write",
             null,
             .{},
+            &.{},
             .foreground_stopped,
         );
         defer plan.deinit(testing.allocator);
@@ -5788,6 +6360,7 @@ test "an excludedCommands entry selects the direct plan and reports it" {
             "workspace-write",
             null,
             .{},
+            &.{},
             .foreground_stopped,
         );
         defer plan.deinit(testing.allocator);
@@ -5834,6 +6407,7 @@ test "macos sandbox profile allows /bin, /usr, and the select symlink root" {
         "/some/workspace",
         "workspace-write",
         null,
+        &.{},
         .{},
     );
     defer testing.allocator.free(profile);
@@ -5901,6 +6475,7 @@ test "the Seatbelt /dev allowances match what bwrap's --dev gives the child" {
         "/workspace",
         "workspace-write",
         null,
+        &.{},
         .{},
     );
     defer testing.allocator.free(profile);
@@ -6339,7 +6914,7 @@ test "a masked credential reaches the unsandboxed plan an exclusion selected" {
     });
     defer sandbox_settings.resetForTesting();
 
-    var plan = try buildExecutionPlan(testing.allocator, cwd, "true", "workspace-write", null, .{}, .foreground_stopped);
+    var plan = try buildExecutionPlan(testing.allocator, cwd, "true", "workspace-write", null, .{}, &.{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
     try testing.expect(plan.excluded_from_sandbox);
     // An absent map means "inherit everything", which is the one shape a mask
@@ -6490,7 +7065,7 @@ test "an enforced-sandbox plan always carries an env map, read-only included" {
     defer testing.allocator.free(cwd);
 
     for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         // A null env_map means "inherit the parent environment wholesale",
         // which for an enforced profile hands the child every secret we hold.
@@ -6647,7 +7222,7 @@ test "CLAUDE_ENV_FILE is sourced before EACH command, not once per session" {
     // so each plan has to carry the source itself or the second command sees
     // nothing.
     for ([_][]const u8{ "first", "second" }) |_| {
-        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{}, .foreground_stopped);
+        var plan = try buildExecutionPlan(testing.allocator, dir, "echo hi", "none", null, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(std.mem.indexOf(u8, plan.argv[plan.argv.len - 1], env_file) != null);
     }
@@ -6695,7 +7270,7 @@ test "CLAUDE_CODE_SHELL_PREFIX wraps the sourced command line, not just the raw 
     _ = setenv("CLAUDE_CODE_SHELL_PREFIX", "/opt/audit/logger.sh", 1);
     defer _ = unsetenv("CLAUDE_CODE_SHELL_PREFIX");
 
-    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{}, .foreground_stopped);
+    var plan = try buildExecutionPlan(testing.allocator, ".", "echo hi", "none", "/tmp/snap.sh", .{}, &.{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
 
     // The wrapper's job is `exec bash -c "$1"`, so anything outside `$1` never
@@ -6783,7 +7358,7 @@ test "the session id survives the sandbox allowlist without widening it" {
 
     var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{
         .session_id = "sess-sandboxed",
-    }, .foreground_stopped);
+    }, &.{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
 
     // The session id is zcode's own statement about this run, layered on after
@@ -6819,7 +7394,7 @@ test "CLAUDECODE=1 reaches a Bash child on every plan shape" {
     // rather than whatever the parent environment happened to carry.
     if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
         for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
-            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
+            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, &.{}, .foreground_stopped);
             defer plan.deinit(testing.allocator);
             try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
         }
@@ -7076,7 +7651,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
     // assertion the old code could not make.
     for ([_][]const u8{ "read-only", "no-network" }) |profile| {
         if (!sandbox_mod.hasShellSandboxBackend(profile)) continue;
-        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, .foreground_stopped);
+        var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, &.{}, .foreground_stopped);
         defer plan.deinit(testing.allocator);
         try testing.expect(plan.env_map.?.get("GITHUB_TOKEN") == null);
         try testing.expect(plan.env_map.?.get("PATH") != null);
@@ -7084,7 +7659,7 @@ test "a hardened sandbox profile's plan carries no credential even with the scru
 
     // The default profile does get it, which is the documented behaviour the
     // scenario exercises.
-    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{}, .foreground_stopped);
+    var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", "workspace-write", .{}, &.{}, .foreground_stopped);
     defer plan.deinit(testing.allocator);
     try testing.expectEqualStrings("gh-bench", plan.env_map.?.get("GITHUB_TOKEN").?);
 }

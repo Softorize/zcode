@@ -162,6 +162,28 @@ pub const ToolExecutionRequest = struct {
     /// still returns the schema, it just promotes nothing. Borrowed -- the
     /// runtime owns it. See `tool_schemas.DisclosedToolSet`.
     disclosed_tools: ?*tool_schemas.DisclosedToolSet = null,
+    /// The session's additional working directories -- each `--add-dir
+    /// <dir>`, each `/add-dir`, each `permissions.additionalDirectories`
+    /// entry. The docs' write table for a sandboxed command is "The working
+    /// directory, a per-user temp directory, and directories you've added",
+    /// so this is the third member of the OS shell jail's write set, and it
+    /// is the SAME list `ToolExecContext.additional_directories` hands the
+    /// in-process authorizer for a file tool's path arguments. One list, both
+    /// halves of the boundary, so a `Bash` redirect and a `Write` into an
+    /// added directory cannot disagree.
+    ///
+    /// Carried per CALL and never installed process-wide, because zcode runs
+    /// a second, full `AgentRuntime` on its own thread for every background
+    /// agent (`agent_runtime.BackgroundCtx.run`), with its own `cwd` and its
+    /// own list: a module-level `var` both runtimes wrote would decide one
+    /// agent's documented write set from the other agent's settings, and the
+    /// child's teardown would clear the parent's grants mid-call.
+    ///
+    /// Borrowed -- the runtime owns it. Defaults EMPTY, which is the
+    /// fail-closed answer for a caller with no session in reach (the API
+    /// server, the parallel read-only batch, tests): the jail then grants the
+    /// workspace and the scratch directory and nothing else.
+    extra_dirs: []const []const u8 = &.{},
     /// bench-r15: which of `Glob`/`Grep` this session ADVERTISES, which is
     /// what decides whether the Bash tool may refuse a `grep`/`find` and
     /// steer at them. The default is the documented platform default, so a
@@ -594,7 +616,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
         defer if (title_owned) |buf| allocator.free(buf);
         const title = title_owned orelse "shell background task";
-        const sandboxed_command = try shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, cmd, req.sandbox_profile, req.shell_snapshot_path);
+        const sandboxed_command = try shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, cmd, req.sandbox_profile, req.shell_snapshot_path, req.extra_dirs);
         defer allocator.free(sandboxed_command);
         const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, "background shell command", "shell", "normal", "");
         defer allocator.free(raw);
@@ -612,7 +634,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         .max_chars = if (req.config_ctx) |c| c.bash_output_max_chars else 0,
     };
     const child_env: shell_tool.ChildEnv = .{ .settings_env = settings_env, .session_id = req.session_id };
-    const output = try shell_tool.runWithSnapshotEnvAndTools(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits, req.search_tools);
+    const output = try shell_tool.runWithSnapshotEnvAndTools(allocator, req.cwd, cmd, timeout, req.sandbox_profile, req.shell_snapshot_path, child_env, limits, req.search_tools, req.extra_dirs);
     errdefer allocator.free(output);
     try creditBashFileView(allocator, req.cwd, cmd, output);
     return output;
@@ -2832,7 +2854,7 @@ fn handleMonitor(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Tool
     const title_owned = backgroundShellTitle(allocator, command) catch null;
     defer if (title_owned) |buf| allocator.free(buf);
     const title = title_owned orelse "monitor";
-    const sandboxed_command = try shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, command, req.sandbox_profile, req.shell_snapshot_path);
+    const sandboxed_command = try shell_tool.buildBackgroundCommandStringWithSnapshot(allocator, req.cwd, command, req.sandbox_profile, req.shell_snapshot_path, req.extra_dirs);
     defer allocator.free(sandboxed_command);
     const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, description, "monitor", "normal", "");
     defer allocator.free(raw);

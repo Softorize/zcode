@@ -5674,6 +5674,14 @@ fn runApprovedToolTrace(
         // search tools a `grep`/`find` refusal may steer at.
         .disclosed_tools = ctx.disclosed_tools,
         .search_tools = ctx.search_tools,
+        // The OS shell jail's write set, handed over on the SAME call that
+        // gives the in-process authorizer `Bounds.extra_dirs` below, from the
+        // same field. One list, both halves of the documented boundary, so a
+        // `Bash` redirect into an added directory and a `Write` into it
+        // cannot disagree -- and carried on the request rather than installed
+        // process-wide, because a background agent's runtime runs
+        // concurrently on its own thread with its own list.
+        .extra_dirs = ctx.additional_directories,
         // Whether the start envelope for a `run_in_background` command may
         // promise the model one more turn with the outcome.
         .collects_background_outcome = ctx.collects_background_outcome,

@@ -15663,6 +15663,97 @@ test "updatedPermissions: addDirectories refuses what it cannot or must not gran
     try testing.expectEqual(@as(usize, 0), h.runtime.additional_directories.len);
 }
 
+test "a background agent's runtime cannot decide the parent's Bash write set" {
+    // zcode runs a FULL second `AgentRuntime` for every background agent, on
+    // its own thread: `BackgroundCtx.run` does `var child = AgentRuntime.init(
+    // ctx.allocator, ctx.cwd, ...)` with `defer child.deinit()`, so a parent
+    // and a child with two different additional-directory lists are live at
+    // the same time. The jail a Bash call is handed must be the one ITS OWN
+    // session asked for -- the write set zcode documents is the session's, not
+    // whichever runtime most recently ran a tool call or most recently tore
+    // down.
+    //
+    // The first cut of the added-directory grant reached `tools/shell.zig`
+    // through a process-wide `var` written on every `buildToolExecContext`
+    // and cleared in every `deinit`. This test walks the child's half of that
+    // sequence -- the child builds its context and then tears down -- and
+    // then asks the parent for its jail. With the `var`, the parent's grant
+    // was gone and the child's had been there in its place.
+    const test_helpers = @import("core/test_helpers.zig");
+    const shell_tool = @import("tools/shell.zig");
+    const sandbox_settings = @import("core/sandbox_settings.zig");
+    const sandbox = @import("core/sandbox.zig");
+    const alloc = testing.allocator;
+
+    if (!sandbox.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+    // The jail only exists once somebody asked for the isolation; the grant
+    // under test is a line in its profile.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const zcode_home = try std.fs.path.join(alloc, &.{ root, ".zcode" });
+    defer alloc.free(zcode_home);
+    skills10PinHome(alloc, root, zcode_home);
+
+    for ([_][]const u8{ "parent", "child", "parent-added", "child-added" }) |name| {
+        try tmp.dir.createDirPath(core_rt.io, name);
+    }
+    const parent_cwd = try test_helpers.tmpDirPath(alloc, &tmp, "parent");
+    defer alloc.free(parent_cwd);
+    const child_cwd = try test_helpers.tmpDirPath(alloc, &tmp, "child");
+    defer alloc.free(child_cwd);
+    const parent_added = try test_helpers.tmpDirPath(alloc, &tmp, "parent-added");
+    defer alloc.free(parent_added);
+    const child_added = try test_helpers.tmpDirPath(alloc, &tmp, "child-added");
+    defer alloc.free(child_added);
+
+    var parent = try SkillGuardHarness.init(alloc, root, parent_cwd);
+    defer parent.deinit();
+    try testing.expect(try parent.runtime.addSessionWorkingDirectory(parent_added));
+
+    // The background child: its own runtime, its own cwd, its own list. It
+    // runs a tool call (which is what built the context) and then tears down,
+    // exactly as `defer child.deinit()` does on the spawned thread.
+    {
+        var child = try SkillGuardHarness.init(alloc, root, child_cwd);
+        defer child.deinit();
+        try testing.expect(try child.runtime.addSessionWorkingDirectory(child_added));
+
+        const child_ctx = child.runtime.buildToolExecContext();
+        const child_jail = try shell_tool.buildBackgroundCommandStringWithSnapshot(
+            alloc,
+            child_ctx.cwd,
+            "echo hi",
+            "workspace-write",
+            null,
+            child_ctx.additional_directories,
+        );
+        defer alloc.free(child_jail);
+        // The child's own call is granted the child's own directory, and not
+        // the parent's.
+        try testing.expect(std.mem.indexOf(u8, child_jail, child_added) != null);
+        try testing.expect(std.mem.indexOf(u8, child_jail, parent_added) == null);
+    }
+
+    // The parent's next Bash call, after the child has come and gone.
+    const parent_ctx = parent.runtime.buildToolExecContext();
+    const parent_jail = try shell_tool.buildBackgroundCommandStringWithSnapshot(
+        alloc,
+        parent_ctx.cwd,
+        "echo hi",
+        "workspace-write",
+        null,
+        parent_ctx.additional_directories,
+    );
+    defer alloc.free(parent_jail);
+    try testing.expect(std.mem.indexOf(u8, parent_jail, parent_added) != null);
+    try testing.expect(std.mem.indexOf(u8, parent_jail, child_added) == null);
+}
+
 test "updatedPermissions: setMode may not reach bypassPermissions in restricted mode" {
     // "The update is ... a no-op ... when the session starts in restricted
     // mode." `setApprovalMode`'s bypass gate is the one the control channel
