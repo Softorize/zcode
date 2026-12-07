@@ -420,7 +420,7 @@ picker's chosen session has to carry the earlier session's own planted prompt
 into the next request. For the other five, each scenario's `notes` records
 which discriminator was looked for and why it does not exist.
 
-**Current: 83 / 85 = 97.6%** (zcode 0.12.104, reference `claude` 2.1.337), with
+**Current: 83 / 85 = 98%** (zcode 0.12.104, reference `claude` 2.1.337), with
 five more scenarios passing outside the denominator because they are
 `scored: false`. The reference passes all 90; zcode passes 88, and the baseline
 holds at 88 ids.
@@ -565,8 +565,11 @@ in every one of the three runs, with no id changing verdict between them. The
 22 are what this round added to the baseline; the 2 are in the open-failures
 table above. The reference leg ran 37 of its 72 before being stopped for time,
 with **zero** failures, on top of each of the 24 having passed the reference
-individually during calibration. The Linux leg has not been measured locally
-and only CI on a PR can measure it.
+individually during calibration.
+
+`--check-baseline` over all 90 then held at the 88 ratcheted ids, with the two
+open failures the only ones in the run. The Linux leg has not been measured
+locally and only CI on a PR can measure it.
 
 ---
 

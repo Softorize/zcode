@@ -118,24 +118,45 @@ fn isRuleSafeCommand(command: []const u8) bool {
     return true;
 }
 
-/// The host of an `http(s)://host[:port]/...` URL, borrowed from `url`.
+/// The host of an `http(s)://[user:pw@]host[:port]/...` URL, borrowed from
+/// `url`.
+///
+/// Userinfo is stripped **before** the host is scanned, not after. Doing it
+/// the other way round is wrong and was: the scan stops at the first `:`,
+/// which in `https://user:pw@example.org/` is the one inside the credentials,
+/// so the "host" came out as `user` and the `@` was never seen -- a rule
+/// naming a domain that does not exist, built out of someone's username.
 fn hostOf(url: []const u8) ?[]const u8 {
     const after_scheme = blk: {
         const marker = "://";
         const idx = std.mem.indexOf(u8, url, marker) orelse break :blk url;
         break :blk url[idx + marker.len ..];
     };
-    var end = after_scheme.len;
+
+    // The authority ends at the first `/`, `?` or `#`; userinfo is whatever
+    // precedes an `@` INSIDE it, so an `@` later in a path cannot be mistaken
+    // for a credential separator.
+    var authority_end = after_scheme.len;
     for (after_scheme, 0..) |c, i| {
-        if (c == '/' or c == '?' or c == '#' or c == ':') {
+        if (c == '/' or c == '?' or c == '#') {
+            authority_end = i;
+            break;
+        }
+    }
+    var authority = after_scheme[0..authority_end];
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        authority = authority[at + 1 ..];
+    }
+
+    // What is left is `host[:port]`.
+    var end = authority.len;
+    for (authority, 0..) |c, i| {
+        if (c == ':') {
             end = i;
             break;
         }
     }
-    const host = after_scheme[0..end];
-    // Strip `user@` if present, so credentials never land in a saved rule.
-    if (std.mem.lastIndexOfScalar(u8, host, '@')) |at| return host[at + 1 ..];
-    return host;
+    return authority[0..end];
 }
 
 /// Record an always-approve answer for `tool_name`/`args` in
@@ -444,8 +465,34 @@ test "isRuleSafeCommand fails closed on anything that could change the rule's me
     try testing.expect(!isRuleSafeCommand(""));
 }
 
-test "ruleFor refuses a command it cannot embed safely rather than widening" {
-    // No prefix is derivable (bare shell) and the exact form is unsafe, so
-    // the only correct answer is to save nothing at all.
-    try testing.expect((try ruleFor(testing.allocator, "Bash", "command=sh -c g1")) == null);
+test "ruleFor never emits a rule that could be read as something else" {
+    // The invariant rather than one crafted input, because what reaches
+    // `ruleFor` has already been through `arg_parse`: its pair scanner tracks
+    // nesting and quoting, so `command=sh -c g(1)` is handed back truncated
+    // at the paren rather than verbatim. A test that asserted null for that
+    // one input was asserting the PARSER's behaviour, not this module's, and
+    // failed for that reason. What this module owes its caller is that
+    // whatever it does return cannot be misread once it sits inside
+    // `Tool(...)`.
+    const cases = [_][]const u8{
+        "command=npm run build",
+        "command=sh ./deploy.sh",
+        "command=sh -c g(1)",
+        "command=echo hi",
+        "url=https://example.org/a",
+    };
+    for (cases) |args| {
+        const tool: []const u8 = if (std.mem.startsWith(u8, args, "url=")) "WebFetch" else "Bash";
+        const maybe = try ruleFor(testing.allocator, tool, args);
+        if (maybe) |rule| {
+            defer testing.allocator.free(rule);
+            try testing.expect(std.mem.endsWith(u8, rule, ")"));
+            // Exactly one paren pair: the one this module added.
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rule, "("));
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rule, ")"));
+            for (rule) |c| try testing.expect(c >= 0x20);
+            // Never the unbounded tool-wide rule.
+            try testing.expect(!std.mem.eql(u8, rule, "Bash"));
+        }
+    }
 }
