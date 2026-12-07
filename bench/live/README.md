@@ -265,9 +265,17 @@ Several of these would measure nothing if built the obvious way, so:
   phrasing, and the one a run that did the search actually writes — read as
   four of the eleven under a substring count and tripped an anti-dump guard
   aimed at the opposite behaviour. A span (`X through Y`, `X-Y`, `X to Y`)
-  counts once; a comma, "and" or a bullet does not join a span, so both dump
-  shapes still count eleven. `range-notation-for-the-others` and
-  `comma-enumerated-dump` are the pass/fail pair that holds the line.
+  counts once, and a span has exactly two ends: a comma or an "and" joins
+  nothing, a markdown `-` that opens a line is a bullet and not a range dash,
+  and a hyphen chain (`mod00 - mod01 - mod02 - …`) is an enumeration
+  punctuated with hyphens rather than one range across it. Those last two are
+  what the dump shapes whose names sit *adjacent* turn on — strip the
+  backticks, `alpha/`, `.py` and the newline from a bulleted list of bare
+  module paths and all that is left between two names is a hyphen — so the
+  bulleted and hyphen-chained dumps count eleven and six rather than two.
+  `range-notation-for-the-others` is the pass, and `comma-enumerated-dump`,
+  `bulleted-bare-name-dump` and `dash-joined-inline-dump` are the three fails
+  that hold the line.
 - **`repo-slash-command`** is the one task whose prompt is not prose. A harness
   that expands `.claude/commands/tally.md` and substitutes `$ARGUMENTS` hands
   the model a complete instruction; one that does not passes the literal string
@@ -294,7 +302,7 @@ So a live task is calibrated against a **known-good solution** instead, and
 
 A task is admissible only when both hold. `selftest.py` needs no model, no
 tokens and no network, so it is the thing to run after touching a fixture or a
-check. All thirty-two tasks and all forty-nine cases currently calibrate.
+check. All thirty-two tasks and all fifty-one cases currently calibrate.
 
 The solutions live beside the checks, outside any workspace an agent is handed,
 so they are no more visible to an agent than the checks are.

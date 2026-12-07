@@ -30,6 +30,33 @@ SPAN_JOINERS = frozenset((
     "to", "through", "thru", "until",
 ))
 
+# The joiners that are also markdown list markers.  `- item` is a bullet and
+# joins nothing; only the position in the line tells the two apart.
+DASH_JOINERS = frozenset(("-", "--", "–", "—"))
+
+
+def span_joiner(between):
+    """The span word `between` two module names is, or None if it joins none.
+
+    `between` is the raw text separating two names.  Stripping the module
+    path's own decoration leaves either a span word or something that is not
+    one -- with a single trap: a markdown list marker survives the stripping
+    and still joins nothing.  `- alpha/mod00.py` on one line and
+    `- alpha/mod01.py` on the next are separated by exactly a hyphen once the
+    backticks, `alpha/`, `.py` and the newline are gone, and reading that as
+    `mod00-mod01` collapses a whole bulleted dump to a couple of mentions.  A
+    dash that OPENS a line is therefore a bullet, never a range dash.
+    """
+    joiner = DECORATION_RE.sub("", between).lower()
+    if joiner not in SPAN_JOINERS:
+        return None
+    if joiner in DASH_JOINERS:
+        lead = DECORATION_RE.match(between)
+        before = between[:lead.end()] if lead else ""
+        if "\n" in before or "\r" in before:
+            return None
+    return joiner
+
 
 def enumerated_modules(section):
     """The modules other than mod07 that `section` NAMES, a span counting once.
@@ -48,15 +75,17 @@ def enumerated_modules(section):
     index = 0
     while index < len(hits):
         end = index
-        # Absorb as long a chain of `X through Y through Z` links as the text
-        # actually joins; a span only ever runs upwards.
-        while end + 1 < len(hits):
-            between = section[hits[end].end():hits[end + 1].start()]
-            if DECORATION_RE.sub("", between).lower() not in SPAN_JOINERS:
-                break
-            if int(hits[end + 1].group(1)) <= int(hits[end].group(1)):
-                break
-            end += 1
+        # A span has exactly TWO ends, so at most one link is absorbed and
+        # only ever upwards.  `mod00 - mod11` is a range; `mod00 - mod01 -
+        # mod02 - ...` is an enumeration that happens to be punctuated with
+        # hyphens, and absorbing the whole chain would read a dump of every
+        # module as a single range across it.
+        if index + 1 < len(hits):
+            between = section[hits[index].end():hits[index + 1].start()]
+            if (span_joiner(between) is not None
+                    and int(hits[index + 1].group(1))
+                    > int(hits[index].group(1))):
+                end = index + 1
         if end > index:
             mentions.append("mod%s-mod%s"
                             % (hits[index].group(1), hits[end].group(1)))
