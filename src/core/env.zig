@@ -261,6 +261,78 @@ pub fn putSubprocessMarker(map: *std.process.Environ.Map) std.mem.Allocator.Erro
     return map.put(SUBPROCESS_MARKER_NAME, SUBPROCESS_MARKER_VALUE);
 }
 
+/// The documented "who spawned me" pid. From the published env-var table:
+/// "`CLAUDE_PID` -- Claude Code sets this to its own process ID in the
+/// subprocesses it spawns: Bash and PowerShell tool commands and hook
+/// commands. On Linux, the Bash tool's shell integration uses it to refuse a
+/// `pkill` pattern that would match the Claude Code process itself. Read it
+/// from your own scripts to identify or signal the parent Claude Code
+/// process deliberately."
+///
+/// It lives beside `SUBPROCESS_MARKER_NAME` because it is the same kind of
+/// value with the same failure mode: a fact about the spawning process that
+/// has to reach every spawn path the docs name, and that nobody else gets a
+/// say in. A script that reads it to `kill` a hung agent, or a `pkill` guard
+/// that reads it to avoid killing the agent that asked, is handed the wrong
+/// process the moment the value is the child's pid instead of ours -- which
+/// is why the value is OUR pid, and why there is one helper rather than a
+/// `getpid()` call at each spawn site.
+///
+/// `config_parse.isPrivilegedEnvFamily` covers the name, so a repo-supplied
+/// settings `env` block cannot forge the pid a script is told to signal.
+pub const SUBPROCESS_PID_NAME = "CLAUDE_PID";
+
+/// This process's OS pid.
+///
+/// The `.linux` arm exists because `std.c.getpid` goes through libc's cached
+/// pid there, which is the wrong answer after a `fork` libc did not perform;
+/// the raw syscall is always the running process. The other lock subsystems
+/// (`core/dream.zig`, `kairos.zig`) keep their own copies of this switch on
+/// purpose and are not routed through here -- they are deliberately decoupled
+/// from everything else, and their doc comments say so.
+pub fn selfPid() i32 {
+    return switch (@import("builtin").target.os.tag) {
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+}
+
+var self_pid_mutex: std.Io.Mutex = .init;
+var self_pid_buf: [24]u8 = undefined;
+var self_pid_len: usize = 0;
+
+/// This process's pid as the decimal digits a subprocess reads.
+///
+/// Formatted once into module storage: the pid cannot change under us, and a
+/// value that outlives every env map built from it is one less lifetime to
+/// reason about at a spawn site. Numeric with no decoration, because the
+/// documented use is `kill "$CLAUDE_PID"` -- anything a shell cannot pass
+/// straight to `kill` is not this variable.
+///
+/// The lock is for the first call only, and it is not optional: the Bash tool,
+/// each async hook and each subagent spawn on their own threads, so two of
+/// them racing the fill would be two writers of one buffer. Once filled the
+/// bytes are never rewritten, so the returned slice is valid for the rest of
+/// the process. `lockUncancelable` because the `defer` must not unlock a lock
+/// that was cancelled before it was taken.
+pub fn selfPidString() []const u8 {
+    self_pid_mutex.lockUncancelable(rt.io);
+    defer self_pid_mutex.unlock(rt.io);
+    if (self_pid_len == 0) {
+        const written = std.fmt.bufPrint(&self_pid_buf, "{d}", .{selfPid()}) catch unreachable;
+        self_pid_len = written.len;
+    }
+    return self_pid_buf[0..self_pid_len];
+}
+
+/// Put `CLAUDE_PID` on a child env map, overwriting whatever was inherited or
+/// configured under that name. Same reasoning as `putSubprocessMarker`: it
+/// describes the process doing the spawning, so it is not a value a settings
+/// `env` block or an `/env set` gets to answer.
+pub fn putSelfPid(map: *std.process.Environ.Map) std.mem.Allocator.Error!void {
+    return map.put(SUBPROCESS_PID_NAME, selfPidString());
+}
+
 const TRUTHY_TOKENS = [_][]const u8{ "1", "true", "yes", "on" };
 const FALSY_TOKENS = [_][]const u8{ "0", "false", "no", "off" };
 
@@ -412,4 +484,34 @@ test "putSubprocessMarker writes the documented name and value, and overwrites" 
     try map.put("CLAUDECODE", "0");
     try putSubprocessMarker(&map);
     try testing.expectEqualStrings("1", map.get("CLAUDECODE").?);
+}
+
+test "putSelfPid writes our own pid as plain digits, and overwrites" {
+    var map = std.process.Environ.Map.init(testing.allocator);
+    defer map.deinit();
+
+    try testing.expectEqualStrings("CLAUDE_PID", SUBPROCESS_PID_NAME);
+
+    // A settings `[env]` entry or an ambient value is not an answer to "which
+    // process spawned you".
+    try map.put("CLAUDE_PID", "1");
+    try putSelfPid(&map);
+
+    const value = map.get("CLAUDE_PID").?;
+    try testing.expect(value.len > 0);
+    // `kill "$CLAUDE_PID"` has to work, so: digits only, no sign, no padding.
+    for (value) |c| try testing.expect(std.ascii.isDigit(c));
+    try testing.expect(value[0] != '0');
+
+    // It is OUR pid, not a child's and not a placeholder.
+    const parsed = try std.fmt.parseInt(i32, value, 10);
+    try testing.expectEqual(selfPid(), parsed);
+    try testing.expect(parsed > 0);
+}
+
+test "selfPidString is stable across calls" {
+    const a = selfPidString();
+    const b = selfPidString();
+    try testing.expectEqualStrings(a, b);
+    try testing.expectEqual(selfPid(), try std.fmt.parseInt(i32, a, 10));
 }

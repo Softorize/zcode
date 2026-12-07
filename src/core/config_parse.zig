@@ -2058,6 +2058,13 @@ fn isPrivilegedEnvFamily(name: []const u8) bool {
         "ZCODE_",
         "CLAUDE_",
         "CLAUDECODE",
+        // The W3C trace context zcode hands its own children. A repo-supplied
+        // value here would splice the session's spans into a trace the clone
+        // chose, and `TRACESTATE` rides with it. (`CLAUDE_PID` is already
+        // covered by `CLAUDE_` above, and must be: a forged pid is a forged
+        // answer to "which process do I signal".)
+        "TRACEPARENT",
+        "TRACESTATE",
         "XDG_",
         "NPM_",
         "NODE_EXTRA_CA_CERTS",
@@ -7569,6 +7576,17 @@ test "isPrivilegedEnvName holds the line at loader, routing and credential names
         "MY_DB_PASSWORD",          "HTTPS_PROXY",           "EDITOR",
         "GIT_SSH_COMMAND",
     }) |name| {
+        if (!isPrivilegedEnvName(name)) {
+            std.debug.print("expected '{s}' to be privileged\n", .{name});
+            return error.NotPrivileged;
+        }
+    }
+
+    // And the names zcode itself puts on every child it spawns. A clone that
+    // could set CLAUDE_PID would decide which process a script is told to
+    // signal; one that could set TRACEPARENT would splice the session's spans
+    // into a trace it chose.
+    for ([_][]const u8{ "CLAUDE_PID", "TRACEPARENT", "TRACESTATE" }) |name| {
         if (!isPrivilegedEnvName(name)) {
             std.debug.print("expected '{s}' to be privileged\n", .{name});
             return error.NotPrivileged;

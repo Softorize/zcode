@@ -15,6 +15,7 @@ const parse_helpers = @import("parse_helpers.zig");
 const settings_sources = @import("settings_sources.zig");
 const session_env = @import("session_env.zig");
 const env_mod = @import("env.zig");
+const trace_context = @import("trace_context.zig");
 const hook_exec_prompt = @import("hook_exec_prompt.zig");
 const hook_exec_http = @import("hook_exec_http.zig");
 const hook_exec_mcp_tool = @import("hook_exec_mcp_tool.zig");
@@ -1312,6 +1313,33 @@ fn dupeOpt(allocator: std.mem.Allocator, s: ?[]const u8) !?[]u8 {
 pub fn freeList(allocator: std.mem.Allocator, hooks: []HookSpec) void {
     for (hooks) |*hook| hook.deinit(allocator);
     allocator.free(hooks);
+}
+
+/// Everything zcode owes a hook subprocess about the process that spawned it,
+/// in one call.
+///
+/// There are three independent hook env builders in this file -- the
+/// synchronous command path, the fire-and-forget async path, and the file-hook
+/// path -- and each of them spawns something the documented env-var table
+/// calls a "hook command". A variable that reaches one of the three and not
+/// the others is worse than one that reaches none, because a notifier or an
+/// audit script then behaves differently depending on which builder happened
+/// to run it. So the set lives here rather than being spelled three times:
+///
+///   * `CLAUDECODE=1` -- "an agent spawned you" (`env.putSubprocessMarker`);
+///   * `CLAUDE_PID` -- "Claude Code sets this to its own process ID in the
+///     subprocesses it spawns: Bash and PowerShell tool commands and hook
+///     commands", which is what a script reads to signal the agent that asked;
+///   * `TRACEPARENT` -- the W3C context of this hook's span, when tracing is
+///     configured and propagation is on for this session (a no-op otherwise).
+///
+/// Each of the three overwrites whatever was inherited or configured under its
+/// name: all three are statements about the process doing the spawning, not
+/// values a settings `env` block gets a say in.
+fn putHookSubprocessIdentity(map: *std.process.Environ.Map) std.mem.Allocator.Error!void {
+    try env_mod.putSubprocessMarker(map);
+    try env_mod.putSelfPid(map);
+    try trace_context.putSubprocessTraceparent(map);
 }
 
 /// Kebab-case event name used for the `ZCODE_HOOK_EVENT` env var on file
@@ -3936,12 +3964,7 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
-    // Hook commands are one of the spawn paths the documented env-var table
-    // names for CLAUDECODE, so the marker goes on here and at every other
-    // hook spawn site below. A hook script shared with a developer's shell
-    // profile branches on it, which is why it cannot be left to the Bash
-    // tool's path alone.
-    try env_mod.putSubprocessMarker(&env_map);
+    try putHookSubprocessIdentity(&env_map);
 
     // CLAUDE_* alias set (PRD #534, hooks-09). Additive alongside ZCODE_*.
     // Resolved from `project_cwd`, NOT from the `cwd` the command runs in:
@@ -4062,9 +4085,9 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();
     try env_map.put("ZCODE_HOOK_EVENT", eventName(event));
-    // Async hooks are hook commands too: the marker does not get to depend on
-    // whether the hook happens to run on the fire-and-forget path.
-    try env_mod.putSubprocessMarker(&env_map);
+    // Async hooks are hook commands too: the documented set does not get to
+    // depend on whether the hook happens to run on the fire-and-forget path.
+    try putHookSubprocessIdentity(&env_map);
 
     // Same split as the synchronous path: the command runs in `cwd`, the
     // project directory is resolved from `project_cwd`.
@@ -4241,8 +4264,8 @@ fn runSingle(allocator: std.mem.Allocator, path: []const u8, ctx: HookContext) !
 
     try env_map.put("ZCODE_HOOK_EVENT", eventName(ctx.event));
     // File hooks (`.claude/hooks/*.sh`) are hook commands as far as the
-    // documented table is concerned, so they carry the marker as well.
-    try env_mod.putSubprocessMarker(&env_map);
+    // documented table is concerned, so they carry the same set.
+    try putHookSubprocessIdentity(&env_map);
     // The session's current directory, which follows it into a worktree --
     // the same value the payload's `cwd` reports and the child runs in.
     const run_cwd = sessionCwd(ctx);
@@ -5339,6 +5362,84 @@ test "a command hook and a legacy file hook both see CLAUDECODE=1" {
     const marker = try tmp.dir.readFileAlloc(rt.io, "proj/marker.txt", alloc, .limited(64));
     defer alloc.free(marker);
     try testing.expectEqualStrings("FILE=1\n", marker);
+}
+
+test "a command hook and a legacy file hook are both handed CLAUDE_PID" {
+    const alloc = testing.allocator;
+    hooks_snapshot.resetForTest();
+    defer hooks_snapshot.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // "Claude Code sets this to its own process ID in the subprocesses it
+    // spawns: Bash and PowerShell tool commands and hook commands." The two
+    // hook flavours spawn through different functions, so a pid put on one of
+    // them proves nothing about the other -- and the hook arm is the one a
+    // notifier or an audit script runs in.
+    try writeUserFileHookForTest(&tmp, "#!/bin/sh\necho FILE=$CLAUDE_PID > pid.txt\n");
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo CMD=$CLAUDE_PID"}]}]}}
+    );
+
+    var result = try run(alloc, .{ .event = .pre_tool_use, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+    defer result.deinit(alloc);
+    try testing.expect(result.ran);
+
+    // The value has to be OURS, not the hook shell's: a script that reads it
+    // to signal the agent that asked would otherwise kill its own `sh`.
+    const expected_cmd = try std.fmt.allocPrint(alloc, "CMD={s}", .{env_mod.selfPidString()});
+    defer alloc.free(expected_cmd);
+    try testing.expect(std.mem.indexOf(u8, result.output, expected_cmd) != null);
+
+    const from_file = try tmp.dir.readFileAlloc(rt.io, "proj/pid.txt", alloc, .limited(64));
+    defer alloc.free(from_file);
+    const expected_file = try std.fmt.allocPrint(alloc, "FILE={s}\n", .{env_mod.selfPidString()});
+    defer alloc.free(expected_file);
+    try testing.expectEqualStrings(expected_file, from_file);
+}
+
+test "putHookSubprocessIdentity carries the whole documented set, or none of the optional half" {
+    const alloc = testing.allocator;
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    trace_context.resetForTest();
+    defer trace_context.resetForTest();
+    try trace_context.disableTracingForTest();
+
+    // Tracing off: the two unconditional facts, and no TRACEPARENT.
+    {
+        var map = std.process.Environ.Map.init(alloc);
+        defer map.deinit();
+        try putHookSubprocessIdentity(&map);
+        try testing.expectEqualStrings("1", map.get("CLAUDECODE").?);
+        try testing.expectEqualStrings(env_mod.selfPidString(), map.get("CLAUDE_PID").?);
+        try testing.expect(map.get("TRACEPARENT") == null);
+    }
+
+    // Tracing on and propagation opted in: all three.
+    try trace_context.enableTracingForTest();
+    try env_mod.setOverride(trace_context.PROPAGATE_ENV, "1");
+    {
+        var map = std.process.Environ.Map.init(alloc);
+        defer map.deinit();
+        // An ambient value from CI is replaced, not inherited: the context
+        // describes this hook's span.
+        try map.put("TRACEPARENT", "00-stale");
+        try putHookSubprocessIdentity(&map);
+        const value = map.get("TRACEPARENT").?;
+        try testing.expectEqual(trace_context.TRACEPARENT_LEN, value.len);
+        try testing.expect(std.mem.startsWith(u8, value, "00-"));
+    }
 }
 
 test "cli-headless-07: setEventObserver is notified for every dispatched hook event" {
