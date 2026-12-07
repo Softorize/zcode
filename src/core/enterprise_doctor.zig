@@ -279,18 +279,38 @@ const BaseUrlSource = struct {
     source: []const u8,
 };
 
-/// The base URL a run would use, and where it came from: the provider's
-/// environment override wins over `provider_base_url` in config, which
-/// is the order `providers/mod.makeProviderConfig` applies.
+/// The base URL a run would use, and where it came from: `provider_base_url`
+/// in config wins over the provider's base-URL environment variable, which is
+/// the order `providers/mod.makeProviderConfig` applies -- it reads
+/// `AdapterOverrides.base_url` FIRST and the variable only as its fallback,
+/// and `agent_history.providerAdapterOverrides` fills that override from this
+/// very config key. The opposite order explained a URL no request would go to,
+/// and worse, ran the egress/SSRF/scheme verdict below against it: an
+/// allowlisted variable passed a run whose configured endpoint was
+/// cloud metadata.
+///
+/// `agent_history.providerBaseUrlOverride` resolves the same chain for the
+/// replayed-thinking probe's direct-API gate; the two have to agree, because
+/// they are both answering "where does this run's request actually go".
+///
+/// Still NOT covered, and deliberately left for its own change: for the
+/// `local` / `ollama` providers `providerAdapterOverrides` hands the adapter
+/// `cfg.local_base_url` ahead of everything here, so a run routed by that key
+/// reaches this check with no endpoint and gets no egress verdict at all.
+/// Folding it in is not a one-liner, because `local_base_url` DEFAULTS to
+/// `http://127.0.0.1:11434` -- every local run has one, so this check would
+/// start reporting a loopback URL where it now says "no override", and that
+/// output change wants calibrating on its own rather than riding along with a
+/// precedence fix.
 fn effectiveProviderBaseUrl(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !?BaseUrlSource {
+    if (std.mem.trim(u8, cfg.provider_base_url, " \t\r\n").len > 0) {
+        return .{ .url = try allocator.dupe(u8, cfg.provider_base_url), .source = "provider_base_url" };
+    }
     if (providers.baseUrlEnvName(cfg.default_provider)) |name| {
         if (env.getOwned(allocator, name)) |value| {
             if (std.mem.trim(u8, value, " \t\r\n").len > 0) return .{ .url = value, .source = name };
             allocator.free(value);
         } else |_| {}
-    }
-    if (std.mem.trim(u8, cfg.provider_base_url, " \t\r\n").len > 0) {
-        return .{ .url = try allocator.dupe(u8, cfg.provider_base_url), .source = "provider_base_url" };
     }
     return null;
 }
@@ -971,13 +991,14 @@ fn doctorOutputFor(
     base_url: []const u8,
     out: *std_io.StringBuilder,
 ) !bool {
-    // The provider's base-URL environment variable wins over config, by
-    // design (see `effectiveProviderBaseUrl`), and a developer with a
-    // local Ollama has OLLAMA_BASE_URL exported -- which made the "no
-    // base URL configured" case report that variable's loopback URL
-    // instead. Neutralise it so `base_url` is what these tests measure;
-    // an empty value reads as absent everywhere. The precedence itself
-    // is pinned by its own test below.
+    // `provider_base_url` wins over the provider's base-URL environment
+    // variable (see `effectiveProviderBaseUrl`), but the variable is still
+    // the endpoint when config names none -- and a developer with a local
+    // Ollama has OLLAMA_BASE_URL exported, which made the "no base URL
+    // configured" case report that variable's loopback URL instead.
+    // Neutralise it so `base_url` is what these tests measure; an empty value
+    // reads as absent everywhere. The precedence itself is pinned by its own
+    // tests below.
     env.clearOverrides();
     defer env.clearOverrides();
     if (providers.baseUrlEnvName(provider)) |env_name| try env.setOverride(env_name, "");
@@ -1052,10 +1073,13 @@ test "doctor passes an HTTPS base URL and the absence of one" {
     }
 }
 
-test "doctor reports the base URL a run would really use, env over config" {
-    // `providers.makeProviderConfig` lets the environment override
-    // `provider_base_url`, so a check that read config alone would
-    // explain a URL no request will ever go to.
+test "doctor reports the base URL a run would really use, config over env" {
+    // `providers.makeProviderConfig` applies `AdapterOverrides.base_url`
+    // FIRST and the provider's base-URL variable only as its fallback, and
+    // `agent_history.providerAdapterOverrides` fills that override from
+    // `provider_base_url`. So config is what a request follows, and a check
+    // that read the variable instead would explain a URL no request will ever
+    // go to -- which is the whole reason this check reports its source.
     const alloc = testing.allocator;
     env.clearOverrides();
     defer env.clearOverrides();
@@ -1064,7 +1088,37 @@ test "doctor reports the base URL a run would really use, env over config" {
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
     allocator_free_and_set(alloc, &cfg.default_provider, "openai-compatible");
-    allocator_free_and_set(alloc, &cfg.provider_base_url, "https://ignored.example.com/v1");
+    // Two literal private addresses, so nothing here depends on DNS and both
+    // would be permitted on their own: what the assertions separate is which
+    // one the check went to, not which verdict it reached.
+    allocator_free_and_set(alloc, &cfg.provider_base_url, "http://10.1.2.3:9000/v1");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try testing.expect(try runGeneral(alloc, cwd, &cfg, false, out.writer()));
+    try testing.expect(std.mem.indexOf(u8, out.items(), "10.1.2.3") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "192.168.1.50") == null);
+}
+
+test "doctor still reports the base-URL variable when config names none" {
+    // The other half of the chain: with no `provider_base_url` set, the
+    // variable IS the endpoint the adapter gets, so the check has to follow
+    // it there -- a developer with OLLAMA_BASE_URL exported and nothing in
+    // config is routed by that variable alone.
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride("OPENAI_COMPAT_BASE_URL", "http://192.168.1.50:8080/v1");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    allocator_free_and_set(alloc, &cfg.default_provider, "openai-compatible");
+    allocator_free_and_set(alloc, &cfg.provider_base_url, "");
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1076,7 +1130,34 @@ test "doctor reports the base URL a run would really use, env over config" {
     try testing.expect(try runGeneral(alloc, cwd, &cfg, false, out.writer()));
     try testing.expect(std.mem.indexOf(u8, out.items(), "OPENAI_COMPAT_BASE_URL") != null);
     try testing.expect(std.mem.indexOf(u8, out.items(), "192.168.1.50") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items(), "ignored.example.com") == null);
+}
+
+test "doctor refuses a config base URL the environment's own URL would have passed" {
+    // The egress check has to fail CLOSED on the endpoint a request follows.
+    // Reading the variable instead of the configured URL made it pass a run
+    // that would post the API key and the whole prompt body to cloud
+    // metadata, because the variable happened to name an address the
+    // openai-compatible LAN grant allows.
+    const alloc = testing.allocator;
+    env.clearOverrides();
+    defer env.clearOverrides();
+    try env.setOverride("OPENAI_COMPAT_BASE_URL", "http://192.168.1.50:8080/v1");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    allocator_free_and_set(alloc, &cfg.default_provider, "openai-compatible");
+    allocator_free_and_set(alloc, &cfg.provider_base_url, "http://169.254.169.254/v1");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var out = std_io.StringBuilder.init(alloc);
+    defer out.deinit();
+    try testing.expect(!try runGeneral(alloc, cwd, &cfg, false, out.writer()));
+    try testing.expect(std.mem.indexOf(u8, out.items(), "FAIL provider_base_url") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "reserved/cloud-metadata") != null);
 }
 
 test "doctor refuses a metadata base URL even on a provider with the LAN grant" {
