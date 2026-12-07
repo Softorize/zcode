@@ -804,6 +804,40 @@ pub const InitInfo = struct {
     /// still emitted for shape stability -- optional in the reference, so an
     /// empty array is a safe, honest default, never fabricated).
     betas: []const []const u8 = &.{},
+    /// The protocol behaviours this build implements, for hosts to feature-
+    /// detect against. Defaults to `protocol_capabilities`, which is the
+    /// answer for every real session; a test fixture may narrow it.
+    capabilities: []const []const u8 = &protocol_capabilities,
+};
+
+/// The `capabilities` array of `system:init`: "strings naming the protocol
+/// behaviors this Claude Code version implements [...] Check it to
+/// feature-detect instead of comparing version strings, and ignore values you
+/// don't recognize."
+///
+/// This list is a PROMISE, so an entry only goes in once the behaviour it
+/// names is actually implemented -- a host that feature-detects on a
+/// fabricated entry is worse off than one left comparing version strings,
+/// because it stops guarding the path at all. The documented vocabulary and
+/// where this build stands against each value:
+///
+///   - `interrupt_receipt_v1` -- IMPLEMENTED. An `interrupt` control_request
+///     is answered with an `SDKControlInterruptResponse` receipt rather than
+///     an empty success payload; see `control.encodeInterruptReceipt`.
+///   - `interrupt_cancel_queued_v1` -- not implemented. It promises the
+///     `interrupt` request honours `cancel_queued: true` and reports the
+///     messages it cancelled under `cancelled`. zcode's stream-json input
+///     loop runs each line's turn to completion before reading the next, so
+///     there is no queue to cancel and nothing to report; advertising it
+///     would be a claim about a code path that does not exist.
+///   - `ask_user_question_unanswered_v1` -- not implemented (no `unanswered`
+///     annotation is read off an `AskUserQuestion` answer).
+///   - `sdk_mcp_manifests` -- not implemented (`initialize` does not accept
+///     `sdkMcpServerManifests`).
+///   - `sdk_mcp_tools_list_changed` -- not implemented (no `tools/list_changed`
+///     re-listing for SDK MCP servers).
+pub const protocol_capabilities = [_][]const u8{
+    "interrupt_receipt_v1",
 };
 
 /// Serialize a `system:init` message to a single newline-terminated NDJSON
@@ -836,6 +870,7 @@ pub fn serializeInit(allocator: std.mem.Allocator, info: InitInfo) ![]u8 {
     try writePluginErrorArray(w, info.plugin_errors);
     try writeStringArray(w, "agents", info.agents);
     try writeStringArray(w, "betas", info.betas);
+    try writeStringArray(w, "capabilities", info.capabilities);
 
     if (info.session_id.len > 0) {
         try w.writeAll(",\"session_id\":");
@@ -2114,6 +2149,46 @@ test "serializeInit: apiKeySource, output_style, agents, betas, uuid are present
     try testing.expectEqualStrings("reviewer", obj.get("agents").?.array.items[0].string);
     try testing.expect(obj.get("betas").? == .array);
     try testing.expectEqualStrings("11111111-1111-4111-8111-111111111111", obj.get("uuid").?.string);
+}
+
+test "serializeInit: capabilities names the protocol behaviours, and only implemented ones" {
+    // headless, "Read session metadata": the init event "carries an optional
+    // `capabilities` array of strings naming the protocol behaviors this
+    // Claude Code version implements [...] Check it to feature-detect instead
+    // of comparing version strings".
+    const allocator = testing.allocator;
+    const line = try serializeInit(allocator, .{ .model = "mock-agent", .cwd = "/tmp", .claude_code_version = "v" });
+    defer allocator.free(line);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+    defer parsed.deinit();
+    const caps = parsed.value.object.get("capabilities").?;
+    try testing.expect(caps == .array);
+
+    var saw_receipt = false;
+    for (caps.array.items) |item| {
+        try testing.expect(item == .string);
+        if (std.mem.eql(u8, item.string, "interrupt_receipt_v1")) saw_receipt = true;
+        // The array is a promise about behaviour, so nothing may appear in it
+        // that `protocol_capabilities` has not vouched for.
+        var known = false;
+        for (protocol_capabilities) |cap| {
+            if (std.mem.eql(u8, cap, item.string)) known = true;
+        }
+        try testing.expect(known);
+    }
+    // `control.dispatchLiveControl` answers an `interrupt` with the
+    // `SDKControlInterruptResponse` receipt, so this one is earned.
+    try testing.expect(saw_receipt);
+
+    // The capabilities zcode does not implement must stay out of the list; a
+    // host that feature-detects on a fabricated entry drops its own guard.
+    for (protocol_capabilities) |cap| {
+        try testing.expect(!std.mem.eql(u8, cap, "interrupt_cancel_queued_v1"));
+        try testing.expect(!std.mem.eql(u8, cap, "ask_user_question_unanswered_v1"));
+        try testing.expect(!std.mem.eql(u8, cap, "sdk_mcp_manifests"));
+        try testing.expect(!std.mem.eql(u8, cap, "sdk_mcp_tools_list_changed"));
+    }
 }
 
 test "serializeInit: mcp_servers and plugins are object arrays, not bare strings (headless-sdk-10/18)" {
