@@ -338,6 +338,8 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "disableBundledSkills", .shapes = &shape_boolean },
     .{ .name = "disableSkillShellExecution", .shapes = &shape_boolean },
     .{ .name = "effortLevel", .shapes = &shape_string },
+    .{ .name = "emojiCompletionEnabled", .shapes = &shape_boolean },
+    .{ .name = "respondToBashCommands", .shapes = &shape_boolean },
     .{ .name = "enableAllProjectMcpServers", .shapes = &shape_boolean },
     .{ .name = "enabledMcpjsonServers", .shapes = &shape_array },
     .{ .name = "disabledMcpjsonServers", .shapes = &shape_array },

@@ -187,6 +187,12 @@ pub fn replOptionsFromConfig(cfg: *const config_mod.Config, yolo_mode: bool, cwd
         .legacy_footer = cfg.ui_legacy_footer,
         .ui_legacy_transcript = cfg.ui_legacy_transcript,
         .shortcuts_panel_enabled = cfg.ui_show_shortcuts_panel,
+        // Both default ON when the setting is absent, which is what their
+        // documented `false` arms imply: `emojiCompletionEnabled` is
+        // described only as an off-switch, and `respondToBashCommands`'s
+        // documented default is that Claude does answer a `!` command.
+        .emoji_completion_enabled = cfg.emoji_completion_enabled orelse true,
+        .respond_to_bash_commands = cfg.respond_to_bash_commands orelse true,
         .vim_mode_enabled = cfg.ui_vim_mode,
         .input_mode_label = if (cfg.ui_vim_mode) "VIM INSERT" else "",
         .auto_mode_opted_in = cfg.ui_auto_mode_opt_in_seen,

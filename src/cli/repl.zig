@@ -43,6 +43,7 @@ pub const repl_prompt_editor_mod = @import("repl_prompt_editor.zig");
 pub const repl_text_paste_mod = @import("repl_text_paste.zig");
 pub const repl_interactive_shell_mod = @import("repl_interactive_shell.zig");
 pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
+pub const emoji_shortcodes_mod = @import("../core/emoji_shortcodes.zig");
 pub const streaming_child_mod = @import("../core/streaming_child.zig");
 pub const repl_vim_mod = @import("repl_vim.zig");
 const repl_suspend_mod = @import("repl_suspend.zig");
@@ -256,6 +257,17 @@ pub const Options = struct {
     ui_legacy_transcript: bool = false,
     shortcuts_panel_enabled: bool = true,
     shortcuts_panel_visible: bool = false,
+    /// Inline `:shortcode:` -> emoji substitution in the prompt input.
+    /// Mirrors the documented `emojiCompletionEnabled` setting, which
+    /// "disables both the suggestion popup and the inline replacement",
+    /// so the default is on and only an explicit `false` turns it off.
+    emoji_completion_enabled: bool = true,
+    /// Whether a `!` shell-mode command's output is handed to the model as a
+    /// turn of its own. Mirrors the documented `respondToBashCommands`
+    /// setting, whose default is that Claude "responds to the command output
+    /// automatically ... without a second prompt"; `false` adds the output to
+    /// context and stops there.
+    respond_to_bash_commands: bool = true,
     vim_mode_enabled: bool = false,
     input_mode_label: []const u8 = "",
     prompt_placeholder: []const u8 = "",
@@ -2318,6 +2330,25 @@ pub const IdleEscapeDecision = struct {
     outcome: IdleEscapeOutcome,
     next_press_count: usize,
 };
+
+/// Is the composer in shell mode with nothing typed after the prefix?
+///
+/// zcode represents shell mode as the documented `!` prefix sitting in the
+/// input buffer rather than as a separate editor state, so the documented
+/// "empty prompt" that shell mode is exited from is a buffer holding only
+/// that prefix. Trailing whitespace counts as empty: `"! "` has had nothing
+/// typed into it either.
+///
+/// bench tui `escape-leaves-shell-mode-so-the-next-line-is-a-prompt`. The
+/// docs give three exit keys -- "Exit with `Escape`, `Backspace`, or
+/// `Ctrl+U` on an empty prompt" -- and two of them already worked by
+/// construction, because the prefix is a single character on an otherwise
+/// empty line and both Backspace and Ctrl+U remove it. Escape was the one
+/// with no effect, which left the `!` in place so the NEXT line the user
+/// typed ran as a shell command instead of going to the model.
+pub fn isShellModePrefixOnly(input: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trimEnd(u8, input, " \t"), "!");
+}
 
 /// `now_ms`/`last_escape_ms` reset the double-tap window after 3s of
 /// inactivity, mirroring the spinner's own mid-turn escape-press counter
@@ -7470,6 +7501,41 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             if (options.shortcuts_panel_visible and inserted.len > 0) {
                                 options.shortcuts_panel_visible = false;
                             }
+                            // bench tui `an-emoji-shortcode-is-replaced-by-the-emoji`:
+                            // "Type a complete shortcode such as `:heart:` and Claude
+                            // Code replaces it with the emoji as soon as you type the
+                            // closing `:`". The trigger is that one keystroke, so this
+                            // sits on the just-inserted-text path rather than running a
+                            // scan over the whole line every render; `core/emoji_shortcodes`
+                            // owns the token-boundary rule ("must start the input or
+                            // follow a space") and the name table, so a `:` inside a word
+                            // or a URL resolves to nothing here.
+                            //
+                            // The undo snapshot is taken before the splice so `Ctrl+_`
+                            // steps back to the literal shortcode, which is the only way
+                            // to get an unwanted substitution back.
+                            if (options.emoji_completion_enabled and
+                                std.mem.eql(u8, inserted, ":"))
+                            {
+                                if (emoji_shortcodes_mod.matchAtClosingColon(
+                                    input_buf.items(),
+                                    input_cursor,
+                                )) |hit| {
+                                    try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                                    try replaceInputRange(
+                                        &input_buf,
+                                        &input_cursor,
+                                        hit.start,
+                                        hit.end,
+                                        hit.emoji,
+                                    );
+                                    prompt_history.resetBrowse(allocator);
+                                    resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                                    resetReferenceSuggestionSelection(&reference_suggestion_selection, &reference_suggestion_selection_touched);
+                                    interrupt_count = 0;
+                                    continue;
+                                }
+                            }
                             if (shouldExternalizePastedText(inserted)) {
                                 const path = repl_text_paste_mod.storePastedTextToTempFile(allocator, inserted) catch |err| {
                                     var err_buf: [160]u8 = undefined;
@@ -7530,6 +7596,28 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             }
                             syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
                             setHint(&input_hint_buf, &input_hint_len, options.input_mode_label);
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            resetReferenceSuggestionSelection(&reference_suggestion_selection, &reference_suggestion_selection_touched);
+                            continue;
+                        }
+
+                        // Documented shell-mode exit: "Exit with Escape,
+                        // Backspace, or Ctrl+U on an empty prompt". Placed
+                        // after the vim branch on purpose -- in vim mode Esc
+                        // means NORMAL mode, which is its own documented
+                        // binding and outranks this one.
+                        if (isShellModePrefixOnly(input_buf.items())) {
+                            try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
+                            input_buf.clearRetainingCapacity();
+                            input_cursor = 0;
+                            syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
+                            prompt_history.resetBrowse(allocator);
+                            clearHint(&input_hint_len);
+                            // The double-tap counter is reset too: leaving
+                            // shell mode is a completed action, not the first
+                            // half of an "Esc again to clear".
+                            idle_escape_press_count = 0;
+                            idle_last_escape_ms = clock.nowMillis();
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                             resetReferenceSuggestionSelection(&reference_suggestion_selection, &reference_suggestion_selection_touched);
                             continue;
@@ -7910,9 +7998,27 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             // `owned_line` -> `line` pipeline every other submit
                             // path (queued prompts, bound commands, the
                             // non-fullscreen fallback) already uses.
-                        } else {
+                        } else if (input_buf.items().len == 0) {
+                            // Nothing typed and nothing to open: Enter has
+                            // nothing to do.
                             continue;
                         }
+                        // bench tui `tab-completes-a-command-name-at-the-prompt`:
+                        // reaching here with a non-empty buffer means the
+                        // composer resolved to `.PromptSuggestions` -- so
+                        // Enter arrived as `.prompt_open` -- while there was
+                        // in fact no suggestion left to accept. That is what
+                        // Tab leaves behind: it inserts the only match, so
+                        // the row still on screen now matches the buffer
+                        // exactly and both suggestion counts have gone to
+                        // zero. This arm used to `continue`, which swallowed
+                        // the keypress, and the visible effect was that
+                        // Tab-completing a command name and pressing Enter
+                        // did nothing at all -- no submit, no error, the
+                        // command sitting in the input. An Enter with nothing
+                        // to open is a submit, which is the same conclusion
+                        // the `changed == false` fall-through above reaches
+                        // for the same reason.
                         owned_line = try allocator.dupe(u8, input_buf.items());
                         input_buf.clearRetainingCapacity();
                         input_cursor = 0;
@@ -8783,6 +8889,27 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                             continue;
                         }
+                        // NOT the place for the documented "Press `Up` from
+                        // the first line of the input box to take back the
+                        // queued messages and commands"
+                        // (bench tui `up-takes-back-a-queued-message-so-it-is-never-sent`,
+                        // which zcode fails). Two reasons, both load-bearing,
+                        // recorded here so the next attempt does not start by
+                        // patching this branch as a first draft of this change
+                        // did:
+                        //
+                        //   * a message queued MID-TURN never reaches this
+                        //     loop. The composer is blocked inside
+                        //     `handler.call` for the whole turn and the only
+                        //     keyboard reader then is the spinner's poll, so
+                        //     the entry lives in `SpinnerState.prompt_queue`
+                        //     (repl_spinner.zig) and Up has to be answered
+                        //     there;
+                        //   * `queued_prompt`, the composer-side slot, is
+                        //     drained at the TOP of every iteration -- either
+                        //     restored to the editor or submitted -- so it is
+                        //     always null by the time a key is read here. A
+                        //     take-back keyed off it cannot fire.
                         if (prompt_history.entries.items.len > 0 and prompt_history.browse_index < prompt_history.entries.items.len) {
                             try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
                         }
@@ -9438,9 +9565,19 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         // with the sandbox disabled (full access, like the reference's
         // dangerouslyDisableSandbox), prints the captured output, and folds a
         // synthetic <bash-input>/<bash-stdout>/<bash-stderr> block into the
-        // transcript so the next model turn sees it as user-originated context.
-        // No model query is started for this input (shouldQuery:false). The
+        // transcript so the model sees it as user-originated context. The
         // `/!` slash form above is unaffected -- this is purely additive.
+        //
+        // bench tui `shell-mode-output-gets-a-reply-by-default`: whether a
+        // turn follows is now the documented `respondToBashCommands`
+        // decision, not a constant. The docs' default is that one does --
+        // "Claude responds to the command output automatically once it lands
+        // in the transcript, so you can run `! npm test` and get an
+        // explanation of the failures without a second prompt" -- and only
+        // `respondToBashCommands: false` means "add the output to context
+        // without a response instead". This path used to take the `false`
+        // branch unconditionally, so a `!` command was never answered at all
+        // and the setting's documented default was unreachable.
         if (line.len >= 2 and line[0] == '!' and line[1] != '!') {
             const bash_command = std.mem.trim(u8, line[1..], " \t");
             if (bash_command.len == 0) {
@@ -9470,7 +9607,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 capture.stdout,
                 capture.stderr,
             );
-            defer allocator.free(framing);
 
             if (use_fullscreen) {
                 try appendTranscriptSectionText(allocator, &transcript, "Bash Input", framing);
@@ -9481,7 +9617,23 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // -- re-printing the capture would show everything twice.
                 try writer.print("{s}\n", .{framing});
             }
-            continue;
+
+            if (!options.respond_to_bash_commands) {
+                allocator.free(framing);
+                continue;
+            }
+
+            // Hand the framing to the model as this turn's prompt by taking
+            // over `owned_line`, which the loop iteration already frees, and
+            // then falling through to the ordinary dispatch below instead of
+            // duplicating its spinner, approval-bridge and cancellation
+            // setup. Nothing between here and that dispatch matches a
+            // `<bash-input>` block: the slash and memory-capture branches key
+            // off a leading `/` or `#`, and the ultraplan rewrite requires an
+            // original user-typed line.
+            allocator.free(owned_line.?);
+            owned_line = framing;
+            line = framing;
         }
 
         // ui-render-03: leading `#` memory-capture mode. The remainder of the
@@ -11200,6 +11352,26 @@ test "buildTuiCommandMessage rejects an unknown argument with a usage line" {
     var buf: [256]u8 = undefined;
     const msg = buildTuiCommandMessage(&buf, "bogus", true);
     try testing.expect(std.mem.indexOf(u8, msg, "usage: /tui") != null);
+}
+
+test "isShellModePrefixOnly sees shell mode with nothing typed after the prefix" {
+    try testing.expect(isShellModePrefixOnly("!"));
+    // Trailing whitespace is still "nothing typed".
+    try testing.expect(isShellModePrefixOnly("! "));
+    try testing.expect(isShellModePrefixOnly("!\t"));
+}
+
+test "isShellModePrefixOnly leaves a shell command, a prompt and an empty line alone" {
+    // A command has been typed: Escape must not throw it away, because the
+    // documented exit is only "on an empty prompt".
+    try testing.expect(!isShellModePrefixOnly("!npm test"));
+    try testing.expect(!isShellModePrefixOnly("! npm test"));
+    // Not shell mode at all.
+    try testing.expect(!isShellModePrefixOnly(""));
+    try testing.expect(!isShellModePrefixOnly("hello"));
+    // `!!` is the history-expansion form the `!` fast-path deliberately
+    // excludes, so it is not a bare shell-mode prefix either.
+    try testing.expect(!isShellModePrefixOnly("!!"));
 }
 
 test "classifyIdleEscapePress shows the clear hint on the first press, then clears on the second" {

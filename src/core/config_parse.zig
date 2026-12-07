@@ -1169,6 +1169,30 @@ fn applySettingsJsonBridge(
             cfg.auto_memory_enabled = v;
         }
 
+        // bench tui `an-emoji-shortcode-is-replaced-by-the-emoji`:
+        // "emojiCompletionEnabled" is the documented off-switch for the
+        // prompt input's `:shortcode:` handling -- "This disables both the
+        // suggestion popup and the inline replacement." Assigned straight
+        // through, `false` included, for the same reason as the key above:
+        // the field is `?bool` and the whole point of the key is its
+        // `false` arm, so a defined `false` must not be left as null.
+        if (settings_sources.getBool(parsed.value, "emojiCompletionEnabled")) |v| {
+            cfg.emoji_completion_enabled = v;
+        }
+
+        // bench tui `respond-to-bash-commands-off-adds-output-without-a-reply`
+        // and `shell-mode-output-gets-a-reply-by-default`: the documented
+        // default is that a `!` shell-mode command's output is answered
+        // ("Claude responds to the command output automatically once it
+        // lands in the transcript ... The response costs the same as sending
+        // a normal prompt"), and "respondToBashCommands": false is the
+        // documented way to add the output to context WITHOUT a response.
+        // Until this existed the key had no reader and zcode had only the
+        // `false` behaviour, so a `!` command never got an answer at all.
+        if (settings_sources.getBool(parsed.value, "respondToBashCommands")) |v| {
+            cfg.respond_to_bash_commands = v;
+        }
+
         // bench tui `vim-mode-*`: "editorMode" is the documented settings key
         // that turns vim-style prompt editing on ("Editor mode for input.
         // Options: normal, vim"), and until this existed it had no reader at

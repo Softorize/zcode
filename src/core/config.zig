@@ -584,6 +584,19 @@ pub const Config = struct {
     /// the setting (see core/memory_gate.zig isAutoMemoryEnabled). Optional
     /// so the gate can tell "user said false" apart from "user said nothing".
     auto_memory_enabled: ?bool = null,
+    /// Tri-state gate for inline emoji-shortcode substitution in the prompt
+    /// input. null = unset (default ON), false = user opted out. Mirrors
+    /// settings.emojiCompletionEnabled, documented as turning off "both the
+    /// suggestion popup and the inline replacement". Optional for the same
+    /// reason `auto_memory_enabled` is: the key's whole meaning is its
+    /// `false` arm, so "absent" has to stay distinguishable from "false".
+    emoji_completion_enabled: ?bool = null,
+    /// Tri-state gate for whether a `!` shell-mode command's output is
+    /// answered by the model. null = unset (default ON, the documented
+    /// default: "Claude responds to the command output automatically once
+    /// it lands in the transcript"), false = add the output to context
+    /// without a response. Mirrors settings.respondToBashCommands.
+    respond_to_bash_commands: ?bool = null,
     /// Trusted-source override for the auto-memory directory (memory-10).
     /// Empty = compute the default ~/.zcode/memory. Supports ~/ expansion
     /// and is validated by memory_gate.validateMemoryPath before use.
@@ -1002,6 +1015,8 @@ pub const Config = struct {
             .preferred_language = try allocator.dupe(u8, ""),
             .privacy_redact_prompt_bodies = false,
             .auto_memory_enabled = null,
+            .emoji_completion_enabled = null,
+            .respond_to_bash_commands = null,
             .auto_memory_directory = try allocator.dupe(u8, ""),
             .auto_dream_enabled = null,
             .auto_dream_min_hours = 24,

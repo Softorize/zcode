@@ -29,6 +29,7 @@ const permission_updates_mod = @import("core/permission_updates.zig");
 const env_mod = @import("core/env.zig");
 const bash_segment_permission = @import("core/bash_segment_permission.zig");
 const command_prefix = @import("core/command_prefix.zig");
+const permission_grant_store = @import("core/permission_grant_store.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
 const critical_paths = @import("core/critical_paths.zig");
@@ -3852,6 +3853,7 @@ fn segmentedBashPermission(
                 const key = try ctx.allocator.dupe(u8, name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
+                permission_grant_store.record(ctx.allocator, ctx.cwd, name, args);
             }
             if (!approval.approved) {
                 const output = try std.fmt.allocPrint(ctx.allocator, "permission rule requires approval: {s}", .{verdict.reason});
@@ -4265,6 +4267,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
                 const key = try ctx.allocator.dupe(u8, effective_name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
+                permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
             }
             if (!approval.approved) {
                 const output = try ctx.allocator.dupe(u8, approval.reason);
@@ -4529,6 +4532,7 @@ pub fn executeToolCall(ctx_in: ToolExecContext, name: []const u8, args: []const 
         const key = try ctx.allocator.dupe(u8, effective_name);
         errdefer ctx.allocator.free(key);
         try ctx.session_approved_tools.put(key, {});
+        permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
     }
 
     if (!approval.approved) {
@@ -4820,6 +4824,7 @@ fn permissionRuleGate(
                 const key = try ctx.allocator.dupe(u8, effective_name);
                 errdefer ctx.allocator.free(key);
                 try ctx.session_approved_tools.put(key, {});
+                permission_grant_store.record(ctx.allocator, ctx.cwd, effective_name, args);
             }
             if (!approval.approved) {
                 const output = try formatPermissionRuleReason(ctx.allocator, "permission rule requires approval", matched_rule);

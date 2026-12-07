@@ -1709,14 +1709,87 @@ pub fn freeConfigWatchTargets(allocator: std.mem.Allocator, targets: []ConfigWat
     allocator.free(targets);
 }
 
+/// One settings-configured hook, as `/hooks` reports it.
+///
+/// `list` above only finds the legacy `.sh` FILES, which is a shrinking
+/// corner of how hooks are actually configured: everything the public hooks
+/// documentation describes lives in a settings.json `hooks` block, matched by
+/// event and `matcher` and running a `command`. `/hooks` is documented as
+/// "View hook configurations", and a listing that cannot show those is not
+/// showing the configuration -- it was reporting an empty list for a session
+/// whose settings.json hooks were firing on every tool call.
+pub const ConfiguredHook = struct {
+    event: HookEvent,
+    /// Which kind of source declared it, as `DefOrigin` names them. Not a
+    /// `HookScope`: the visitor is handed the origin (settings / plugin /
+    /// session), not the individual settings file, and reporting a guessed
+    /// scope would be worse than reporting the one that is known.
+    origin: DefOrigin,
+    matcher: []u8,
+    hook_type: hook_config.HookType,
+    /// The command, prompt text, url or script path, per `HookDef.body`.
+    body: []u8,
+
+    pub fn deinit(self: *ConfiguredHook, allocator: std.mem.Allocator) void {
+        allocator.free(self.matcher);
+        allocator.free(self.body);
+    }
+};
+
+const ConfiguredCollector = struct {
+    out: *std.array_list.Managed(ConfiguredHook),
+
+    fn visit(
+        self: *@This(),
+        allocator: std.mem.Allocator,
+        defs: []const hook_config.HookDef,
+        origin: DefOrigin,
+    ) !void {
+        for (defs) |def| {
+            const matcher = try allocator.dupe(u8, def.matcher);
+            errdefer allocator.free(matcher);
+            const body = try allocator.dupe(u8, def.body);
+            errdefer allocator.free(body);
+            try self.out.append(.{
+                .event = def.event,
+                .origin = origin,
+                .matcher = matcher,
+                .hook_type = def.hook_type,
+                .body = body,
+            });
+        }
+    }
+};
+
+/// Every settings-configured hook, across the sources `forEachConfiguredDefs`
+/// reads and subject to the same trust and `disableAllHooks` gates dispatch
+/// applies -- so a hook this never yields is a hook that would never fire.
+pub fn listConfigured(allocator: std.mem.Allocator, cwd: []const u8) ![]ConfiguredHook {
+    var out = std.array_list.Managed(ConfiguredHook).init(allocator);
+    errdefer {
+        for (out.items) |*hook| hook.deinit(allocator);
+        out.deinit();
+    }
+    var collector = ConfiguredCollector{ .out = &out };
+    try forEachConfiguredDefs(allocator, cwd, &collector);
+    return out.toOwnedSlice();
+}
+
+pub fn freeConfigured(allocator: std.mem.Allocator, hooks: []ConfiguredHook) void {
+    for (hooks) |*hook| hook.deinit(allocator);
+    allocator.free(hooks);
+}
+
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     const hooks = try list(allocator, cwd);
     defer freeList(allocator, hooks);
+    const configured = try listConfigured(allocator, cwd);
+    defer freeConfigured(allocator, configured);
 
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
-    if (hooks.len == 0) {
+    if (hooks.len == 0 and configured.len == 0) {
         try out.writer().writeAll("hooks: none\n");
         return out.toOwnedSlice();
     }
@@ -1729,6 +1802,22 @@ pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
         const safe_path = try display_safe.sanitize(allocator, hook.path);
         defer allocator.free(safe_path);
         try out.writer().print("- {s} ({s}) [{s}]\n", .{ eventName(hook.event), scopeName(hook.scope), safe_path });
+    }
+    for (configured) |hook| {
+        // Both fields come from a settings.json a project can supply, so both
+        // are sanitized before they reach a single-line row -- the same
+        // reasoning as the path above, for the same reason.
+        const safe_matcher = try display_safe.sanitize(allocator, hook.matcher);
+        defer allocator.free(safe_matcher);
+        const safe_body = try display_safe.sanitize(allocator, hook.body);
+        defer allocator.free(safe_body);
+        try out.writer().print("- {s} ({s}) {s}={s} [{s}]\n", .{
+            eventName(hook.event),
+            @tagName(hook.origin),
+            @tagName(hook.hook_type),
+            safe_matcher,
+            safe_body,
+        });
     }
     return out.toOwnedSlice();
 }
@@ -4485,6 +4574,70 @@ test "Task 4: project settings.json command hook runs when trusted" {
     try testing.expect(result.ran);
     try testing.expect(!result.blocked);
     try testing.expect(std.mem.indexOf(u8, result.output, "CLAUDEHOOK_PROJECT_RAN") != null);
+}
+
+test "renderList shows a settings-configured hook's matcher and command" {
+    // bench tui `slash-hooks-lists-a-configured-hook`. `/hooks` is documented
+    // as "View hook configurations", and `list` above only walks the legacy
+    // `.sh` files -- so for a project whose hooks live in settings.json, the
+    // documented form, the listing said "hooks: none" while those hooks fired
+    // on every tool call. The assertion is on the two fields that make a row
+    // useful: what selects the hook, and what it runs.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const settings =
+        \\{"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"zcodehooklisted77 --noop"}]}]}}
+    ;
+    const settings_path = try std.fs.path.join(alloc, &.{ cwd, ".claude", "settings.json" });
+    defer alloc.free(settings_path);
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json", settings);
+
+    const msg = try security.allowHook(alloc, cwd, settings_path);
+    alloc.free(msg);
+
+    const rendered = try renderList(alloc, cwd);
+    defer alloc.free(rendered);
+
+    try testing.expect(std.mem.indexOf(u8, rendered, "zcodehooklisted77") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "Write") != null);
+    // Not the "none" answer it used to give.
+    try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none") == null);
+}
+
+test "renderList still reports none when a settings.json has no hooks block" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj/.claude");
+    const cwd = try @import("test_helpers.zig").tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, "proj/.claude/settings.json",
+        \\{"permissions":{"allow":["Bash(git status)"]}}
+    );
+
+    const rendered = try renderList(alloc, cwd);
+    defer alloc.free(rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered, "hooks: none") != null);
 }
 
 test "Elicitation: a matcher naming another MCP server does not select the hook" {
