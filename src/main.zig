@@ -1834,7 +1834,21 @@ pub fn main(init: std.process.Init) !void {
         // the hook fails or produces no path, worktree creation fails with an
         // error", and carrying on would mean running the session in the MAIN
         // checkout while believing it isolated.
-        const wt = worktree_launch.createWorktree(allocator, base_cwd, opts.worktree_name) catch |err| {
+        //
+        // bench-r25 FIX-UP: `failure_detail` carries git's own stderr out of
+        // the `error.GitCommandFailed` arm. The default location moved into
+        // `.claude/worktrees/`, so a user with a worktree of that name at the
+        // old path has the branch checked out there and git refuses to do it
+        // twice -- a previously working resume. git's fatal names the stale
+        // worktree; the error name alone names nothing.
+        var worktree_failure: ?[]u8 = null;
+        // Only ever non-null on the arm below, which exits -- declared so the
+        // ownership is stated rather than implied.
+        defer if (worktree_failure) |d| allocator.free(d);
+        const wt = worktree_launch.createWorktreeFor(allocator, base_cwd, .{
+            .name = opts.worktree_name,
+            .failure_detail = &worktree_failure,
+        }) catch |err| {
             const stderr = std_io.stderrWriter();
             switch (err) {
                 error.HookFailed => try stderr.print(
@@ -1866,6 +1880,12 @@ pub fn main(init: std.process.Init) !void {
                 error.WorktreePathIsSymlink => try stderr.print(
                     "error: --worktree: refusing to create a worktree through a symbolic link.\n  - One of <repo>/.claude, <repo>/.claude/worktrees or the worktree directory itself is a symlink, and creating through it would place the session's working copy outside the repository.\n  - Remove the symlink and retry.\n",
                     .{},
+                ),
+                // git already said why, and when the cause is the relocated
+                // default location it also said what to remove.
+                error.GitCommandFailed => try stderr.print(
+                    "error: --worktree: could not create a git worktree in {s}.\n  - {s}\n",
+                    .{ base_cwd, worktree_failure orelse "`git worktree add` did not succeed." },
                 ),
                 else => try stderr.print(
                     "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository, or a WorktreeCreate hook.\n",

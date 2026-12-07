@@ -207,6 +207,20 @@ fn pathExists(path: []const u8) bool {
     return true;
 }
 
+/// Does something exist AT `path`, without following a link there?
+///
+/// bench-r25 FIX-UP: the worktree reuse decision has to be about the entry
+/// itself. `pathExists` is `accessAbsolute`, which follows links, so for a
+/// `.claude/worktrees/<name> -> /tmp/evil` it answers about `/tmp/evil` and
+/// the whole directory was treated as an existing worktree to reuse. This is
+/// also the right question for "is a worktree still sitting at the legacy
+/// location", where a dangling link is not a worktree but is still something
+/// the user has to clear out of the way.
+fn pathExistsNoFollow(path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(rt.io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
 /// Auto-generate a worktree name when `-w`/`--worktree` is given bare (no
 /// name). Time-based with a short random suffix so two bare `--worktree`
 /// launches in the same second never collide.
@@ -262,6 +276,18 @@ pub const CreateRequest = struct {
     /// `hook_io.writeBaseFields` treats as "omit the field", so their payload
     /// shape is unchanged.
     hook_ctx: hooks.HookContext = .{ .event = .worktree_create, .cwd = "" },
+    /// Optional slot for a human-readable explanation when creation fails
+    /// with `error.GitCommandFailed`. The caller passes a slot it owns and
+    /// has set to null; it is written only on failure, allocated with the
+    /// same allocator and freed by the caller. A caller that passes null (or
+    /// that fails any other way) sees exactly the previous behaviour.
+    ///
+    /// bench-r25 FIX-UP: git's stderr was captured and then freed unread, so
+    /// a `--worktree feature-x` whose branch is already checked out in
+    /// another worktree -- the state every pre-relocation user is in -- died
+    /// with an error name and nothing naming the worktree in the way. See
+    /// `recordGitFailure`.
+    failure_detail: ?*?[]u8 = null,
 };
 
 /// Create (or reuse) a git worktree for `cwd`'s repository, on branch
@@ -346,17 +372,24 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
         try std.fs.path.join(allocator, &.{ root, worktree_dir_components[0], worktree_dir_components[1], wt_name });
     errdefer allocator.free(path);
 
-    if (pathExists(path)) {
+    // bench-r25 FIX-UP: checked BEFORE the reuse test, not after it. The
+    // reuse test answers "does this resolve", so a committed `.claude ->
+    // /tmp/evil` whose target happens to exist was read as "an existing
+    // worktree" and handed back -- the session's working copy outside the
+    // repository, with no refusal, which is precisely the case the
+    // documented sentence is about ("if the repository already contained a
+    // committed symlink at one of those paths, worktree creation followed
+    // it"). Checking after the early return left the refusal firing only for
+    // a DANGLING link, i.e. only where nothing could have been placed
+    // anywhere. A reuse that now fails is a reuse of a working copy that is
+    // not where it claims to be, so failing closed is the answer.
+    try refuseSymlinkedWorktreePath(allocator, root, path, if (req.path != null) null else wt_name);
+
+    if (pathExistsNoFollow(path)) {
         // A second `--worktree <same-name>` launch (e.g. resuming a
         // session) reuses the existing worktree rather than erroring.
         return .{ .path = path, .created = false };
     }
-
-    // Checked only on the creation path, and only once the directory is known
-    // not to exist: an existing worktree is returned untouched above, and a
-    // `--worktree` that has worked for a user must not start failing because
-    // of a link somewhere they never asked us to look.
-    try refuseSymlinkedWorktreePath(allocator, root, path, req.path != null);
 
     var argv_buf: [8][]const u8 = undefined;
     const argv = worktreeAddArgv(
@@ -376,9 +409,75 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
     defer allocator.free(result.stderr);
 
     if (result.term != .exited or result.term.exited != 0) {
+        recordGitFailure(allocator, req, root, wt_name, result.stderr);
         return error.GitCommandFailed;
     }
     return .{ .path = path, .created = true };
+}
+
+/// Where zcode put worktrees before bench-r25 moved them to the documented
+/// `.claude/worktrees/`. Kept only to RECOGNISE a user's existing worktree
+/// when git refuses to check its branch out twice; nothing writes here.
+const legacy_worktree_dir = ".zcode-worktrees";
+
+/// How much of git's stderr a failure explanation carries. git's own fatals
+/// are one line; the bound is what keeps a pathological `GIT_TRACE`-style
+/// torrent out of a CLI error message.
+const git_stderr_detail_max = 2048;
+
+/// Record WHY `git worktree add` failed, for a caller with somewhere to put
+/// it (`CreateRequest.failure_detail`).
+///
+/// bench-r25 FIX-UP: `error.GitCommandFailed` with git's stderr freed unread
+/// is undiagnosable, and moving the default location is what made that
+/// matter. A user who already had `<repo>/.zcode-worktrees/feature-x` gets
+/// `git worktree add <new path> feature-x`, which git refuses with exit 128
+/// and `fatal: 'feature-x' is already checked out at
+/// .../.zcode-worktrees/feature-x`. That sentence names the one thing the
+/// user has to act on and it was already in hand; without it a previously
+/// working `--worktree feature-x` resume dies with nothing but an error
+/// name.
+///
+/// Two parts, because git's diagnostic alone does not explain itself to
+/// somebody who has never heard of the relocation: git's own stderr, and --
+/// when a worktree of this name is still sitting at the old location -- what
+/// to do about it.
+///
+/// Best-effort throughout: a failure to build the explanation must not
+/// change which error the caller sees, so every step here falls back to
+/// leaving the slot as it found it.
+fn recordGitFailure(
+    allocator: std.mem.Allocator,
+    req: CreateRequest,
+    root: []const u8,
+    wt_name: []const u8,
+    git_stderr: []const u8,
+) void {
+    const slot = req.failure_detail orelse return;
+
+    const trimmed = std.mem.trim(u8, git_stderr, " \t\r\n");
+    const clipped = trimmed[0..@min(trimmed.len, git_stderr_detail_max)];
+    const said: []const u8 = if (clipped.len == 0) "git printed no diagnostic" else clipped;
+
+    // The old location, and only when something is actually there -- an
+    // `EnterWorktree` with an explicit `path` or any other git failure must
+    // not be told to remove a directory that does not exist.
+    const legacy: ?[]u8 = if (req.path == null)
+        (std.fs.path.join(allocator, &.{ root, legacy_worktree_dir, wt_name }) catch null)
+    else
+        null;
+    defer if (legacy) |p| allocator.free(p);
+    const stale: ?[]const u8 = if (legacy) |p| (if (pathExistsNoFollow(p)) p else null) else null;
+
+    slot.* = if (stale) |p| std.fmt.allocPrint(
+        allocator,
+        "`git worktree add` failed: {s}\n  - A worktree named '{s}' is still at {s}, where zcode created worktrees before they moved to {s}/. Run `git worktree remove {s}` (or move it under {s}/) and retry.",
+        .{ said, wt_name, p, worktree_dir_display, p, worktree_dir_display },
+    ) catch null else std.fmt.allocPrint(
+        allocator,
+        "`git worktree add` failed: {s}",
+        .{said},
+    ) catch null;
 }
 
 /// The documented symlink refusal for the default location.
@@ -396,10 +495,13 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
 /// through it writes the session's working copy wherever the link points --
 /// outside the repository, outside anything the isolation checks protect.
 ///
-/// `explicit_path` suppresses the two parent checks: `EnterWorktree`'s
+/// A null `wt_name` suppresses the parent checks: `EnterWorktree`'s explicit
 /// `path` is not under `.claude/worktrees/` at all, so a link there is not
 /// what the documented sentence is about, and the path itself is still
-/// checked. Detection is `readLink` succeeding, the same idiom
+/// checked. Otherwise every directory between the repository root and the
+/// worktree is checked -- `.claude`, `.claude/worktrees`, and each component
+/// the name itself introduces, since a name is a ref and `--worktree
+/// feature/x` joins two. Detection is `readLink` succeeding, the same idiom
 /// `core/trust.zig` uses for its store; a platform or filesystem that cannot
 /// answer leaves the path to `verifySeparateCheckout`, which refuses a
 /// worktree whose git identity resolves into the main checkout.
@@ -407,15 +509,25 @@ fn refuseSymlinkedWorktreePath(
     allocator: std.mem.Allocator,
     root: []const u8,
     path: []const u8,
-    explicit_path: bool,
+    wt_name: ?[]const u8,
 ) !void {
     if (isSymlink(path)) return error.WorktreePathIsSymlink;
-    if (explicit_path) return;
+    const name = wt_name orelse return;
 
-    // `<root>/.claude`, then `<root>/.claude/worktrees`.
+    // `<root>/.claude`, `<root>/.claude/worktrees`, then the name's own
+    // components. The last of those is `path` again, which costs one
+    // redundant `readLink` and keeps the walk a single loop.
     var prefix = try allocator.dupe(u8, root);
     defer allocator.free(prefix);
     for (worktree_dir_components) |component| {
+        const next = try std.fs.path.join(allocator, &.{ prefix, component });
+        allocator.free(prefix);
+        prefix = next;
+        if (isSymlink(prefix)) return error.WorktreePathIsSymlink;
+    }
+    var it = std.mem.splitAny(u8, name, "/\\");
+    while (it.next()) |component| {
+        if (component.len == 0) continue;
         const next = try std.fs.path.join(allocator, &.{ prefix, component });
         allocator.free(prefix);
         prefix = next;
@@ -611,8 +723,10 @@ fn copyWorktreeIncludes(
         // A fresh checkout cannot already hold an untracked ignored file, so
         // anything at `dest` is something else -- a tracked file of the same
         // name under a different ignore rule, or a path the user placed. Not
-        // ours to overwrite.
-        if (pathExists(dest)) continue;
+        // ours to overwrite. Asked without following a link, because the copy
+        // below DOES follow one: a tracked symlink checked out at `dest`
+        // would otherwise be written through, outside the worktree.
+        if (pathExistsNoFollow(dest)) continue;
         copyFileInto(src, dest) catch continue;
     }
 }
@@ -1227,6 +1341,154 @@ test "bench-r25: a symlink at .claude refuses worktree creation" {
     const leaked = try std.fs.path.join(alloc, &.{ root, "elsewhere", "worktrees" });
     defer alloc.free(leaked);
     try testing.expect(!pathExists(leaked));
+}
+
+test "bench-r25 FIX-UP: a symlink at .claude is refused even when its target already holds the worktree" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    // The case the documented sentence is actually about: "if the repository
+    // already contained a committed symlink at one of those paths, worktree
+    // creation followed it and could create files outside the repository".
+    // The link's target EXISTS and already holds a directory of the worktree
+    // name, so the reuse test -- `accessAbsolute`, which follows links --
+    // answers "yes, an existing worktree" and the refusal was never reached.
+    // A refusal that fires only for a DANGLING link covers only the case
+    // that could not have placed anything anywhere.
+    try tmp.dir.createDirPath(rt.io, "elsewhere/worktrees/feature-x");
+    tmp.dir.symLink(rt.io, "elsewhere", ".claude", .{ .is_directory = true }) catch
+        return error.SkipZigTest;
+
+    // The precondition that made the bypass possible: the resolved worktree
+    // path RESOLVES, so the symlink-following reuse test said "yes".
+    const through_link = try std.fs.path.join(alloc, &.{ root, ".claude", "worktrees", "feature-x" });
+    defer alloc.free(through_link);
+    try testing.expect(pathExists(through_link));
+
+    try testing.expectError(
+        error.WorktreePathIsSymlink,
+        resolveWorktreePathFor(alloc, root, .{ .name = "feature-x" }),
+    );
+}
+
+test "bench-r25 FIX-UP: a symlinked worktree directory is refused even when its target exists" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    // "...or the worktree directory itself is a symlink". Same bypass one
+    // level down: `.claude/worktrees/feature-y -> outside`, with `outside`
+    // present, is a path that resolves and so was reused.
+    try tmp.dir.createDirPath(rt.io, ".claude/worktrees");
+    try tmp.dir.createDirPath(rt.io, "outside");
+    // Absolute target, so the link genuinely resolves from where it sits --
+    // a dangling one is the case that was already refused.
+    const target = try std.fs.path.join(alloc, &.{ root, "outside" });
+    defer alloc.free(target);
+    tmp.dir.symLink(rt.io, target, ".claude/worktrees/feature-y", .{ .is_directory = true }) catch
+        return error.SkipZigTest;
+
+    const through_link = try std.fs.path.join(alloc, &.{ root, ".claude", "worktrees", "feature-y" });
+    defer alloc.free(through_link);
+    try testing.expect(pathExists(through_link));
+
+    try testing.expectError(
+        error.WorktreePathIsSymlink,
+        resolveWorktreePathFor(alloc, root, .{ .name = "feature-y" }),
+    );
+}
+
+test "bench-r25 FIX-UP: a git worktree add failure reports git's stderr and the stale legacy worktree" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    // What an existing user has after the location moved: a worktree of this
+    // name at the OLD path, with branch `feature-x` checked out in it.
+    const legacy = try std.fs.path.join(alloc, &.{ root, legacy_worktree_dir, "feature-x" });
+    defer alloc.free(legacy);
+    const seed = std.process.run(alloc, rt.io, .{
+        .argv = &.{ "git", "-C", root, "worktree", "add", legacy, "-b", "feature-x" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    alloc.free(seed.stdout);
+    alloc.free(seed.stderr);
+    if (seed.term != .exited or seed.term.exited != 0) return error.SkipZigTest;
+
+    // `--worktree feature-x` now resolves to the new location, finds nothing
+    // there, sees the branch exists and runs `add <newpath> feature-x` --
+    // which git refuses with exit 128 and a `fatal: 'feature-x' is already
+    // checked out at <legacy>`. Discarding that stderr left the user with
+    // `GitCommandFailed` and nothing naming the worktree in the way.
+    var detail: ?[]u8 = null;
+    defer if (detail) |d| alloc.free(d);
+    try testing.expectError(error.GitCommandFailed, resolveWorktreePathFor(alloc, root, .{
+        .name = "feature-x",
+        .failure_detail = &detail,
+    }));
+
+    const message = detail orelse return error.TestUnexpectedResult;
+    // git's own diagnostic, which names the stale worktree...
+    try testing.expect(std.mem.indexOf(u8, message, "already checked out") != null);
+    // ...matched on the directory name rather than on the whole absolute
+    // path, so the assertion is about what is reported and not about whether
+    // git and `realPath` spell a tmpdir the same way.
+    try testing.expect(std.mem.indexOf(u8, message, legacy_worktree_dir) != null);
+    try testing.expect(std.mem.indexOf(u8, message, std.fs.path.basename(legacy)) != null);
+    // ...and the relocation hint, because a user who has never heard of the
+    // move cannot read "already checked out" as "zcode looks somewhere else
+    // now".
+    try testing.expect(std.mem.indexOf(u8, message, worktree_dir_display) != null);
+    try testing.expect(std.mem.indexOf(u8, message, "git worktree remove") != null);
+}
+
+test "bench-r25 FIX-UP: a git failure with no legacy worktree still carries git's stderr" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    // Same collision without the legacy directory: the branch is checked out
+    // in a worktree at a path of the user's own choosing. git's stderr is
+    // still the only thing that names it, so it is still reported -- the
+    // relocation hint is not, because there is nothing to migrate.
+    const other = try std.fs.path.join(alloc, &.{ root, "somewhere-else" });
+    defer alloc.free(other);
+    const seed = std.process.run(alloc, rt.io, .{
+        .argv = &.{ "git", "-C", root, "worktree", "add", other, "-b", "feature-z" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.SkipZigTest;
+    alloc.free(seed.stdout);
+    alloc.free(seed.stderr);
+    if (seed.term != .exited or seed.term.exited != 0) return error.SkipZigTest;
+
+    var detail: ?[]u8 = null;
+    defer if (detail) |d| alloc.free(d);
+    try testing.expectError(error.GitCommandFailed, resolveWorktreePathFor(alloc, root, .{
+        .name = "feature-z",
+        .failure_detail = &detail,
+    }));
+
+    const message = detail orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, message, "already checked out") != null);
+    try testing.expect(std.mem.indexOf(u8, message, std.fs.path.basename(other)) != null);
+    try testing.expect(std.mem.indexOf(u8, message, "git worktree remove") == null);
 }
 
 test "resolveWorktreePath creates a new branch and worktree directory" {

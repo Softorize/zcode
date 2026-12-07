@@ -9045,9 +9045,15 @@ pub const AgentRuntime = struct {
                 // subagent's worktree nor was allowed to fail the spawn, and a
                 // repository the hook exists to work around (no commit yet, or
                 // no repository at all) could not isolate a subagent.
+                // bench-r25 FIX-UP: git's own stderr for the one refusal that
+                // comes from git, so a spawn that cannot isolate says why
+                // rather than only naming the error.
+                var git_failure: ?[]u8 = null;
+                defer if (git_failure) |d| self.allocator.free(d);
                 const wt = worktree_launch.createWorktreeFor(self.allocator, self.cwd, .{
                     .name = wt_name,
                     .path = want_path,
+                    .failure_detail = &git_failure,
                     // No branch: this worktree lives for one Agent call and
                     // the teardown below is `git worktree remove --force`,
                     // which deletes the directory and NOT a ref. Checking out
@@ -9063,7 +9069,10 @@ pub const AgentRuntime = struct {
                 }) catch |err| {
                     return .{
                         .cwd = try self.allocator.dupe(u8, self.cwd),
-                        .err = try std.fmt.allocPrint(self.allocator, "worktree create failed: {s}", .{@errorName(err)}),
+                        .err = if (git_failure) |detail|
+                            try std.fmt.allocPrint(self.allocator, "worktree create failed: {s}", .{detail})
+                        else
+                            try std.fmt.allocPrint(self.allocator, "worktree create failed: {s}", .{@errorName(err)}),
                     };
                 };
                 // `main_checkout` is the launch route's own bookkeeping for a
