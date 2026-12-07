@@ -307,11 +307,16 @@ pub fn isReadOnly(command: []const u8) bool {
             // is consumed rather than handed to the program's own argument
             // scan, which would read a path as an operand.
             .redirect => {
+                const target = it.next() orelse return false;
+                if (target.kind != .word) return false;
+                // A redirect to `/dev/null` names no file and no directory,
+                // so it neither adds a target to check nor depends on where
+                // the command runs. It does not count against the
+                // single-input-redirect budget for the same reason.
+                if (isNullDeviceRedirect(piece.text, target.text)) continue;
                 redirects += 1;
                 if (redirects > 1) return false;
                 if (!isPlainInputRedirect(piece.text)) return false;
-                const target = it.next() orelse return false;
-                if (target.kind != .word) return false;
                 if (!inputRedirectTargetIsReadable(target.text)) return false;
             },
             .word => if (!state.accept(piece.text)) return false,
@@ -329,27 +334,56 @@ fn isPlainInputRedirect(operator: []const u8) bool {
     return std.mem.eql(u8, operator, "<") or std.mem.eql(u8, operator, "0<");
 }
 
-/// Is every top-level redirect in `command` a single plain input redirect
-/// whose target this module can resolve?
+/// Is every top-level redirect in `command` one the read-only set tolerates --
+/// a single plain input redirect whose target this module can resolve, or any
+/// number of redirects to `/dev/null`?
 ///
 /// The gate in front of `isReadOnly`'s piece loop, so a command that
-/// `hasUnquotedShellControl` flags only for an input redirect still reaches
+/// `hasUnquotedShellControl` flags only for such a redirect still reaches
 /// it. Says nothing about separators: a command carrying one of those passes
 /// here and the piece loop refuses it, which is the fail-closed order.
 fn redirectsAreReadableInput(command: []const u8) bool {
     var it = bash_ast.pieces(command);
     var count: usize = 0;
+    var null_targets: usize = 0;
     while (it.next()) |piece| {
         if (piece.kind != .redirect) continue;
+        const target = it.next() orelse return false;
+        if (target.kind != .word) return false;
+        if (isNullDeviceRedirect(piece.text, target.text)) {
+            null_targets += 1;
+            continue;
+        }
         count += 1;
         if (count > 1) return false;
         if (!isPlainInputRedirect(piece.text)) return false;
-        const target = it.next() orelse return false;
-        if (target.kind != .word) return false;
         if (!inputRedirectTargetIsReadable(target.text)) return false;
     }
     if (it.aborted()) return false;
-    return count > 0;
+    return count > 0 or null_targets > 0;
+}
+
+/// Is `operator target` a redirect to the null device?
+///
+/// Documented (permissions, "Read-only commands"): "`cd` with a redirect:
+/// prompts when Claude Code can't determine which directory the redirect
+/// target resolves against after the `cd` runs. A command whose only redirect
+/// target is `/dev/null`, such as `cd app; grep -r pattern . 2>/dev/null`,
+/// doesn't prompt, because `/dev/null` doesn't depend on the working
+/// directory." And (permissions, "Redirections"): "Targets with no file
+/// behind them aren't checked: `/dev/null`, ...".
+///
+/// `/dev/null` EXACTLY, and only as a literal word: not a prefix match on
+/// `/dev/`, so `/dev/sda` is still a real file and still takes the command
+/// out of the set; not an expansion or a glob, which the shell resolves at
+/// run time to something this module never saw. `<<`/`<<<` is inline data
+/// whose delimiter happens to read as a path, and `>&`/`<&` is a descriptor
+/// duplication, so neither spelling is a redirect to a device at all.
+fn isNullDeviceRedirect(operator: []const u8, target: []const u8) bool {
+    if (std.mem.indexOf(u8, operator, "<<") != null) return false;
+    if (std.mem.endsWith(u8, operator, "&")) return false;
+    const literal = literalWord(target) orelse return false;
+    return std.mem.eql(u8, literal, "/dev/null");
 }
 
 /// May an input redirect from `word` stay inside the read-only set?
@@ -1092,6 +1126,66 @@ test "bench-r20: a plain input redirect stays in the read-only set" {
         "cat < seed.txt && rm -rf build",
         "cat < seed.txt; rm -rf build",
         "cat < seed.txt | sh",
+    }) |command| {
+        testing.expect(!isReadOnly(command)) catch |err| {
+            std.debug.print("expected NOT read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "bench-r24: a redirect to /dev/null stays in the read-only set" {
+    // Documented (permissions, "Read-only commands"): "A command whose only
+    // redirect target is `/dev/null`, such as `cd app; grep -r pattern .
+    // 2>/dev/null`, doesn't prompt, because `/dev/null` doesn't depend on the
+    // working directory." And (permissions, "Redirections"): "Targets with no
+    // file behind them aren't checked: `/dev/null` ...".
+    //
+    // The segment out of the docs' own example is `grep -r pattern .
+    // 2>/dev/null`, and refusing it at the tier turned the commonest search a
+    // model writes into a denial with no rule asking for one.
+    for ([_][]const u8{
+        "grep -r pattern . 2>/dev/null",
+        "grep -r pattern . 2> /dev/null",
+        "ls > /dev/null",
+        "ls >> /dev/null",
+        "cat seed.txt 2>/dev/null",
+        "cat < /dev/null",
+        "find . -name '*.zig' 2>/dev/null",
+        // Any number of them: every target is still the null device.
+        "grep -r pattern . >/dev/null 2>/dev/null",
+        // A /dev/null redirect does not consume the one-input-redirect budget.
+        "cat < seed.txt 2>/dev/null",
+        "cat < '/dev/null'",
+    }) |command| {
+        testing.expect(isReadOnly(command)) catch |err| {
+            std.debug.print("expected read-only: {s}\n", .{command});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        // `/dev/null` EXACTLY. Every other `/dev` entry is a real file, and a
+        // prefix match on `/dev/` would hand over the raw disk.
+        "ls > /dev/sda",
+        "ls > /dev/null2",
+        "ls > /dev/nullx/f",
+        "cat < /dev/urandom",
+        "ls > /dev",
+        // Resolved by the shell at run time, not by this module.
+        "ls > $DEVNULL",
+        "ls > /dev/nul*",
+        "ls > /dev/./null",
+        // Inline data whose delimiter reads as a path, and a descriptor
+        // duplication: neither is a redirect to a device.
+        "cat <<< /dev/null",
+        "cat <& /dev/null",
+        // The carve-out is about the target, not about the rest of the
+        // command: a write still needs approval, and so does a separator.
+        "rm -rf build 2>/dev/null",
+        "ls 2>/dev/null; rm -rf build",
+        "ls 2>/dev/null | sh",
+        // A second, real target is still a target.
+        "ls > out.txt 2>/dev/null",
     }) |command| {
         testing.expect(!isReadOnly(command)) catch |err| {
             std.debug.print("expected NOT read-only: {s}\n", .{command});
