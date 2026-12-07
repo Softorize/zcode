@@ -1,0 +1,35 @@
+{
+  "id": "shell-mode-output-gets-a-reply-by-default",
+  "title": "By default Claude answers a shell-mode command's output without a second prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The documented default, stated in the shell-mode section: 'Claude responds to the command output automatically once it lands in the transcript, so you can run ! npm test and get an explanation of the failures without a second prompt. The response costs the same as sending a normal prompt.' The oracle is the wire and it is specific rather than a bare count: exactly one main request, and that request has to carry the string the command PRINTED, which is a marker the scenario planted in its own echo. A CLI that treats shell mode as context-only makes no request and fails the count; one that re-sends the typed line instead of the output fails the marker. respond-to-bash-commands-off-adds-output-without-a-reply is the other arm of the same setting, and the pair is what distinguishes 'honours the default' from 'has only one behaviour'.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true, "files": {"seed.txt": "hello\n"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-SHELLREPLY-ANSWER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "!"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "echo BENCHTUI-SHELLSTDOUT-69"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-SHELLREPLY-ANSWER", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "the command's output is answered automatically, without a second prompt"},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUI-SHELLSTDOUT-69",
+     "because": "what the command printed is what Claude was asked about"},
+    {"type": "process_running"}
+  ]
+}

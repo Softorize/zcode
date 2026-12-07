@@ -1,0 +1,38 @@
+{
+  "id": "slash-hooks-lists-a-configured-hook",
+  "title": "/hooks shows a hook the project configured",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented in the commands reference as '/hooks | View hook configurations'. Built on the same oracle as slash-permissions-lists-a-configured-rule, which is the shape that makes a dialog scenario scorable rather than unscored: the string asserted is the scenario's own planted hook command, a name nothing else in the run mentions, so finding it proves the dialog really reads the configured hooks instead of proving that one of the CLIs' own wording was matched. An unrecognised command could not produce it, which is exactly the discriminator the five unscored slash-command scenarios lack. The dialog must also be closable and must cost nothing on the wire.",
+
+  "timeout_sec": 200,
+
+  "setup": {
+    "git_init": true,
+    "hooks": {
+      "PreToolUse": [
+        {"matcher": "Write",
+         "hooks": [{"type": "command", "command": "benchtuihookmarker73 --noop"}]}
+      ]
+    }
+  },
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/hooks"},
+    {"op": "expect", "value": "benchtuihookmarker73", "timeout_sec": 45},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "ready", "timeout_sec": 45}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "benchtuihookmarker73",
+     "because": "the dialog lists the hook the project configured"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "hook configuration is read locally"},
+    {"type": "process_running"}
+  ]
+}

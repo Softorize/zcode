@@ -1,0 +1,62 @@
+{
+  "id": "permission-dont-ask-again-for-bash-saves-a-local-rule",
+  "title": "'Yes, and don't ask again' on a Bash prompt saves a rule to .claude/settings.local.json",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "Documented twice on the permissions page: the tool-type table gives a Bash command's \"Yes, and don't ask again\" behaviour as 'Permanently per repository and command', and the prose says 'When you choose \"Yes, and don't ask again\" and the approval saves permanently, such as for a Bash command or a WebFetch domain, Claude Code saves the rule to .claude/settings.local.json at the root of the git repository'. The oracle is that file plus an append log, and only strings the scenario planted are named: the documented path, and the script name its own mock asked to run.\n\nTwo earlier drafts were wrong and the reference said so both times, which is why the shape is what it is. The first used a bare `touch <file>`: for a command it reads as a file write the prompt's second option is 'always allow access to <dir> from this project', a DIRECTORY grant rather than a command rule, so no Bash rule is ever saved and the scenario measured the wrong documented behaviour. Routing through `sh` fixed that -- the rule was then saved and both file assertions passed -- but the second call still prompted, because the saved rule is scoped to the command as approved and the two calls differed in an argument. 'Per repository and command' is not a promise about a DIFFERENT command, so the two calls are now byte-identical and the run count is read off an append log instead: the script adds one line per run, so 'RAN' twice in that file means the second call was admitted by the saved rule with no prompt to answer, and once means it stalled waiting for one.",
+
+  "timeout_sec": 300,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "seed.txt": "hello\n",
+      "benchtui-grant.sh": {
+        "text": "#!/bin/sh\nprintf 'RAN\\n' >> benchtui-grant-log.txt\nexit 0\n",
+        "mode": "0755"
+      }
+    }
+  },
+
+  "cli": {"permission_mode": "default"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Running it.",
+       "tool_use": [{"id": "toolu_always_1", "name": "Bash",
+                     "input": {"command": "sh ./benchtui-grant.sh",
+                               "description": "run the grant script"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-ALWAYS-FIRST-DONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Running it again.",
+       "tool_use": [{"id": "toolu_always_2", "name": "Bash",
+                     "input": {"command": "sh ./benchtui-grant.sh",
+                               "description": "run the grant script again"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-ALWAYS-SECOND-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Run the grant script once."},
+    {"op": "expect", "value": "benchtui-grant.sh", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 60},
+    {"op": "permission_allow_always"},
+    {"op": "expect", "value": "BENCHTUI-ALWAYS-FIRST-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "submit", "text": "Run the grant script a second time."},
+    {"op": "expect", "value": "BENCHTUI-ALWAYS-SECOND-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": ".claude/settings.local.json",
+     "because": "a permanently-saved Bash approval is written to the repository's local settings"},
+    {"type": "file_contains", "path": ".claude/settings.local.json",
+     "value": "benchtui-grant.sh",
+     "because": "the saved rule names the command that was approved"},
+    {"type": "file_contains", "path": "benchtui-grant-log.txt", "value": "RAN\nRAN",
+     "because": "the saved rule is honoured, so the second identical command needed no prompt"},
+    {"type": "process_running"}
+  ]
+}

@@ -480,18 +480,39 @@ fn dialogTitleForTool(name: []const u8) []const u8 {
     return name;
 }
 
-/// The dynamic "don't ask again" row label. zcode's actual "always
-/// approve" grant is scoped per tool name for the rest of the session
-/// (`session_approved_tools`, agent_tools.zig) rather than the
-/// reference's finer command-prefix rule, so the label names that real
-/// scope instead of promising a specific prefix rule it cannot yet grant.
+/// The dynamic "don't ask again" row label.
+///
 /// repl-ux-03: when `rule` is non-empty (a concrete allow-rule derived by
 /// `agent_tools.buildApprovalDescription`, e.g. "Bash(npm run)" or
 /// "WebFetch(domain:example.com)"), name it directly -- "Yes, and don't
 /// ask again for: <rule>" -- mirroring the reference's Haiku-suggested
-/// prefix row. Falls back to the generic tool-scoped label (zcode's real
-/// grant scope, `session_approved_tools`) only when no concrete rule
-/// could be derived for this call.
+/// prefix row.
+///
+/// That row is not decoration. For Bash -- a tool whose approval
+/// persists (`permission_grant_store.persistsAcrossSessions`) -- the rule
+/// it names is the rule the keypress WRITES to
+/// `.claude/settings.local.json`, so it is the only place the user is told
+/// what they are granting and how widely. The derivation on the two sides
+/// is therefore shared, not parallel: `agent_tools.
+/// buildApprovalDescription` asks `permission_grant_store` for the rule
+/// content rather than re-running a prefix heuristic of its own, and
+/// `agent_tools`' own test pins the two together.
+///
+/// The generic fallback below covers two different cases, and only one of
+/// them is accurate today:
+///
+///   * a session-scoped grant (Edit, Write, an MCP tool --
+///     `session_approved_tools` in agent_tools.zig), or a Bash call that
+///     yielded no safe rule, where the grant really does last only for
+///     the session and "this session" is the truth;
+///   * WebFetch and WebSearch, whose approvals DO persist, but whose ask
+///     message carries no "Suggested allow-rules:" line for
+///     `parseApprovalMessage` to find (the WebFetch note is prose, and
+///     web search has no note at all), so the row understates the grant
+///     as session-scoped. Known gap, not a widening -- the rule written
+///     is still only `WebFetch(domain:<host>)` / `WebSearch` -- but the
+///     fix is to give those two a row naming `permission_grant_store.
+///     ruleFor`'s output, the way Bash has one.
 fn dontAskAgainLabel(out: []u8, tool_name: []const u8, rule: []const u8) []const u8 {
     if (rule.len > 0) {
         return std.fmt.bufPrint(out, "Yes, and don't ask again for: {s}", .{rule}) catch "Yes, and don't ask again for this tool this session";

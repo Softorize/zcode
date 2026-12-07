@@ -217,8 +217,9 @@ payload rather than the documented receipt; `--resume <id>` resumed an arbitrary
 copy when two other projects held that id; and a `SessionEnd` hook the user had
 just installed was killed inside the loader before its first line. See the
 0.12.103 section of `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores
-**61 / 61 = 100%** of its scored scenarios separately (all 66 pass; five are
-`scored: false`).
+**83 / 85 = 98%** of its scored scenarios separately, over 90 scenarios after
+round 25 grew it from 66 (five are `scored: false`); zcode passes 88 of the 90,
+and `bench/tui/README.md` names the three open failures and why each is left.
 
 The round before it scored **739 / 739 = 100%** (zcode 0.12.102).
 Round 23 closed all 13 ids left open by the twenty-second completeness pass, and

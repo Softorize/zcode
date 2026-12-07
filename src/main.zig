@@ -187,6 +187,8 @@ comptime {
     _ = @import("core/command_canonical.zig");
     _ = @import("core/bash_ast.zig");
     _ = @import("core/bash_input_framing.zig");
+    _ = @import("core/emoji_shortcodes.zig");
+    _ = @import("core/permission_grant_store.zig");
     _ = @import("core/command_prefix.zig");
     _ = @import("core/destructive_warning.zig");
     _ = @import("core/shell_snapshot.zig");

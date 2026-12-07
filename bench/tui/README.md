@@ -266,12 +266,14 @@ looked like a product gap.
 | `resize` | `TIOCSWINSZ` on the pty plus `SIGWINCH` to the group |
 | `signal` | send a named signal to the process group |
 | `permission_allow` / `permission_deny` | the adapter's answer to a permission prompt |
+| `permission_allow_always` | the adapter's "yes, and don't ask again" answer to a permission prompt |
 | `rewind_restore_code` | the adapter's "restore the code" answer to an open rewind menu |
+| `rewind_restore_conversation` | the adapter's "restore the conversation only" answer to an open rewind menu |
 | `directory_trust_allow` | the adapter's "yes, add it" answer to a directory-trust question |
 | `await_exit` | wait for the process to exit; **fails** if it does not |
 | `snapshot` | label the screen in the step log, for failure reports |
 
-The four adapter-answered ops all take their keystrokes from `clis.py`, never
+The six adapter-answered ops all take their keystrokes from `clis.py`, never
 from the scenario. An answer sequence is a list whose entries are either a key
 name from `ptysession.KEYS` or `type:<text>` for literal characters, which is
 what a numbered option list needs — the reference picks a rewind action with
@@ -418,12 +420,37 @@ picker's chosen session has to carry the earlier session's own planted prompt
 into the next request. For the other five, each scenario's `notes` records
 which discriminator was looked for and why it does not exist.
 
-**Current: 61 / 61 = 100%** (zcode 0.12.103, reference `claude` 2.1.333), with
+**Current: 83 / 85 = 98%** (zcode 0.12.104, reference `claude` 2.1.337), with
 five more scenarios passing outside the denominator because they are
-`scored: false`. The reference passes all 66; zcode passes all 66 too, and the
-baseline holds at 66 ids. This line was last stated at 60 / 61 for binary
-0.12.96 and had gone stale: the tier has been at 61 / 61 since round 18, which
-is the figure `bench/README.md` has been carrying.
+`scored: false`. The reference passes all 90; zcode passes 88, and the baseline
+holds at 88 ids.
+
+Round 25 took the tier from 66 to 90 scenarios, adding 24 across the documented
+surfaces that had none: multiline input (`Ctrl+J`, `Option+Enter`), reverse
+history search, history de-duplication, the external editor, prompt stashing,
+`Ctrl+_` undo, `Ctrl+D`'s editing arm, four more vim NORMAL-mode contracts
+(`dw`, `A`, `x`/`u`, `f`/`D`), emoji shortcodes, the `?` quick command, shell
+mode's exit key and both arms of `respondToBashCommands`, `Tab` command
+completion, queued-message take-back, a queued shell command's ordering, both
+durability arms of a permission prompt's "don't ask again", the rewind menu's
+conversation-only restore, and `/hooks`.
+
+Of the 24, zcode failed 7 on the binary the round opened with. Six were closed
+at the root and are in the baseline; the two still failing are below. The six
+causes were each a documented behaviour with no implementation rather than a
+wrong one: a `!` shell-mode command was never answered at all, so
+`respondToBashCommands`' documented default was unreachable and only its
+`false` arm existed; emoji shortcodes had no code anywhere in the tree;
+Escape was the one of shell mode's three documented exit keys with no effect,
+which left the `!` in place so the next line typed ran as a command;
+`/hooks` walked only the legacy `.sh` files and so answered "none" for a
+project whose hooks live in settings.json, the documented form; and a Bash
+"don't ask again" was session-scoped by bare tool name, where the docs make it
+"permanent per repository and command" in `.claude/settings.local.json` --
+which also meant the Write arm, correctly session-scoped, was indistinguishable
+from it. The sixth was the harness's own: zcode's approval overlay opens on
+"No" and binds a direct key per outcome, so the new `permission_allow_always`
+answer is `type:a` rather than a positional one.
 
 Round 17 reported 46 / 61 = 75% (51/66) for binary 0.12.94.
 Round 17 of the parity loop closed fourteen of the fifteen open failures at the
@@ -450,16 +477,40 @@ never reached the screen, recall never read the persisted per-workspace log and
 the command menu stole Up/Down after a recalled slash command, and `/memory`
 and `/permissions` answered a different question from the documented one.
 
-One failure is left, on purpose:
+Three failures are left, on purpose. All three are scenarios the reference
+passes, so each is a product finding and not a broken expectation, and none is
+in `baseline.json`:
 
 | scenario | observed on zcode | the reference |
 | --- | --- | --- |
 | `slash-compact-replaces-the-history-with-a-summary` | `/compact` now frees the context it summarised, but its summarisation request is not turn-shaped: it carries no system prompt and no tools and asks for text-only in prose where the API has `tool_choice: none`, so `mockapi.py` classifies it `side` and the scenario's own summary never arrives | summarises, and the next request carries the summary instead of the prompt |
+| `up-takes-back-a-queued-message-so-it-is-never-sent` | the queued message always goes out; there is no way to recall it | Up from the first row puts it back in the input box |
+| `tab-completes-a-command-name-at-the-prompt` | Tab **does** insert the only match -- the completed name is on the input line -- but the Enter after it submits nothing: no request, no error, the command left sitting in the input | the completed command runs |
 
-Making that request turn-shaped needs the session's advertised tool set at the
-manual `/compact` call site, which would also reclassify every *auto*-compaction
-request as `main` in the scripted tier, where several scenarios pin
-`main_loop.require_tools`. It wants its own change rather than a lane's corner.
+Making the `/compact` request turn-shaped needs the session's advertised tool
+set at the manual `/compact` call site, which would also reclassify every
+*auto*-compaction request as `main` in the scripted tier, where several
+scenarios pin `main_loop.require_tools`. It wants its own change rather than a
+lane's corner.
+
+The take-back needs the fix in `repl_spinner.zig`, not in the composer, and
+round 25 established that the hard way by writing it in the wrong place first.
+A message queued mid-turn never reaches the composer's key loop at all: the
+composer is blocked inside `handler.call` for the whole turn, the only keyboard
+reader then is the spinner's poll, and the entry lives in
+`SpinnerState.prompt_queue`. The composer-side `queued_prompt` slot cannot
+carry the fix either, because it is drained at the top of every loop iteration
+-- restored to the editor or submitted -- so it is always null by the time a key
+is read. `src/cli/repl.zig`'s `.history_prev` arm carries a comment saying so.
+
+The `Tab` one is narrower than it looks and was mis-diagnosed twice. It is not
+the completer: `applyCommandAutocomplete` inserts the match correctly. One real
+cause was found and fixed -- `.prompt_open` with nothing left to accept used to
+`continue`, swallowing the key -- and the scenario still fails, so a second
+Enter-swallowing path remains on the route a completed command takes. Worth
+noting for whoever picks it up: the partial name typed before Tab needs about
+2.5s to populate the menu, because the custom-command list is gathered on the
+footer refresh tick rather than per keystroke.
 
 Three divergences found while calibrating the first round have **no scenario**,
 because each one is either a design choice the public docs do not speak to, or
@@ -503,13 +554,22 @@ The second round added one more of the same kind:
 `baseline.json` lists the ids zcode passes today; `--check-baseline` fails if
 any of them now fails. CI runs it **non-blocking** (the `parity-bench-tui` job
 in `.github/workflows/ci.yml`), for two reasons: the tier is new, and it is
-timing-sensitive in a way the scripted tier is not. Three consecutive local
-runs of the full 66 on x86_64 macOS at `--jobs 3` were identical (65/66, the
-same single failure each time), which is the bar the tier is held to;
-`baseline.json` is the intersection of those three runs rather than the result
-of any single one, so a scenario that passes only sometimes never enters the
-ratchet. The Linux leg has not been measured locally and only CI on a PR can
-measure it.
+timing-sensitive in a way the scripted tier is not. The bar an id must clear to
+enter the ratchet is **three identical consecutive runs**, and `baseline.json`
+is the intersection of those runs rather than the result of any single one, so
+a scenario that passes only sometimes never enters it.
+
+Round 25 held its 24 new ids to that bar with `--repeat 3 --jobs 2` on x86_64
+macOS: the zcode leg was 66/72, i.e. the same 22 passing and the same 2 failing
+in every one of the three runs, with no id changing verdict between them. The
+22 are what this round added to the baseline; the 2 are in the open-failures
+table above. The reference leg ran 37 of its 72 before being stopped for time,
+with **zero** failures, on top of each of the 24 having passed the reference
+individually during calibration.
+
+`--check-baseline` over all 90 then held at the 88 ratcheted ids, with the two
+open failures the only ones in the run. The Linux leg has not been measured
+locally and only CI on a PR can measure it.
 
 ---
 
@@ -538,17 +598,28 @@ measure it.
   that a resize is *survivable*, never what it looks like afterwards.
 - **`/help` content is not asserted.** See "Ground rules" above.
 - **Documented behaviour still uncovered.** Named here so the next round does
-  not have to rediscover it: `Ctrl+R` reverse history search (the classic and
-  fullscreen renderers answer it with completely different UIs, so a neutral
-  oracle needs thought); every `Option`/`Alt` binding (`Alt+B`, `Alt+F`,
-  `Alt+D`, `Option+T` for extended thinking, `Option+P` for the model picker),
-  which the docs say require configuring Option as Meta and whose effect — a
-  request field rather than text — the assertion vocabulary cannot read yet;
-  the `Tab` completer in any form; `Ctrl+S` prompt stashing; the
-  "Yes, and don't ask again" arm of a permission prompt, which the docs say
-  persists a rule to `.claude/settings.local.json` at the repository root and
-  which needs one more adapter answer sequence; and image paste, which has no
-  oracle without an image round trip.
+  not have to rediscover it. Round 25 closed the previous list's `Ctrl+R`,
+  `Tab`, `Ctrl+S` and "Yes, and don't ask again" entries; what is left is:
+  every `Option`/`Alt` binding (`Alt+B`, `Alt+F`, `Alt+D`, `Alt+Y`,
+  `Option+T` for extended thinking, `Option+P` for the model picker,
+  `Option+O` for fast mode), which the docs say require configuring Option as
+  Meta and whose effect — a request field rather than text — the assertion
+  vocabulary cannot read yet; `Ctrl+X Ctrl+K` (stop background subagents) and
+  `Ctrl+T` (the task checklist), neither of which has a planted-string oracle;
+  image paste (`Ctrl+V`), which has no oracle without an image round trip; the
+  transcript viewer's own keys (`{`, `}`, `[`, `v`, `?`), which the docs gate
+  on fullscreen rendering; voice dictation; `/btw`, `/diff` and `/tasks`; and
+  the emoji **suggestion popup** (two characters plus `Tab`), as opposed to
+  the inline substitution `an-emoji-shortcode-is-replaced-by-the-emoji`
+  covers.
+
+  Two things are documented and were deliberately **not** turned into
+  scenarios. `#` at the start of a prompt is no longer in the public docs'
+  quick-commands table at all — `/memory`, or asking Claude to remember, is
+  the documented route — so a `#` scenario would have no provenance, even
+  though zcode still implements the old prefix. And `/vim` was removed in
+  reference v2.1.92 (`/config` → Editor mode is the documented switch), so the
+  vim scenarios keep driving `editorMode` in settings rather than a command.
 - **Timing, not events.** Several scenarios wait a fixed number of seconds
   because the thing they are waiting for has no observable event — "the turn
   is parked on a question" looks, from outside, exactly like "the turn is
