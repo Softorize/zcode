@@ -57,16 +57,26 @@ Esc-prefixed behaviour load-sensitive.
   under the ordinary 10-minute `command` default -- a hang, not a backstop. The
   whole hook set now shares one wall-clock budget: 1.5 seconds by default,
   raised to the highest `timeout` a `SessionEnd` hook declares in a settings
-  file up to 60 seconds, with each hook bounded by whichever is smaller, its
+  file up to 60 seconds, with each hook RUNNING for whichever is smaller, its
   own timeout or what the budget has left. A hook cut off by the budget is a
-  timed-out hook: non-blocking, and the session still exits `success`.
+  timed-out hook: non-blocking, and the session still exits `success`. The
+  budget does not pay for the operating system turning a `command`/`script`
+  hook's file into a running process, which on macOS can cost more than the
+  whole default budget the first time a given script runs -- and did, so a hook
+  the user had just installed was killed inside the loader and silently never
+  ran. One dispatch shares one process-creation allowance of up to 1 second on
+  top of the budget, charged by whatever a hook spends beyond its own bound, so
+  the worst case a session is held open at exit is budget + 1 second and not
+  one allowance per hook.
 - hooks: `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` is read for the first time.
   It overrides the `SessionEnd` budget outright and is a ceiling rather than a
   floor -- it caps a hook that asked for longer, is not bound by the 60-second
   limit on the automatic raise, and is also the effective timeout for each hook
   that declares none of its own. An operator who sets it to bound how long a
-  session takes to exit needs it to outrank what a settings file asked for. `0`
-  means "exit now"; an unparseable value is ignored rather than fatal.
+  session takes to exit needs it to outrank what a settings file asked for. A
+  value that states no budget -- unparseable, or `0` -- is ignored rather than
+  fatal, and the default-and-raise rule stands; in particular `0` does not mean
+  "exit now", which is neither documented nor what the reference does.
 - hooks: a plugin-declared `SessionEnd` timeout no longer raises the exit
   budget -- an installed plugin must not be able to hold a session open on
   exit. `hook_config.parse` reads a settings-shaped document and so tagged a

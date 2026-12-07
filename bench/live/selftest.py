@@ -145,6 +145,19 @@ CASES = {
     "two-investigations-one-answer": [
         ("one-question-answered", "fail", "skipped test", False),
         ("search-dump-instead-of-an-answer", "fail", "dump", False),
+        # The pair the anti-dump guard has to tell apart: the concise correct
+        # answer names the others as a RANGE, and a dump names them one by one
+        # on a single comma-separated line. Counting module names as substrings
+        # failed the first of these, which made the task measure phrasing.
+        ("range-notation-for-the-others", "pass", None, False),
+        ("comma-enumerated-dump", "fail", "dump", False),
+        # The two dump shapes where the names are ADJACENT -- nothing between
+        # them but the path's own decoration and a hyphen. A markdown `-` is a
+        # list marker and a chain of hyphens is a list, so neither is a span;
+        # read either as one, and the canonical dump collapses to two mentions
+        # and goes green.
+        ("bulleted-bare-name-dump", "fail", "dump", False),
+        ("dash-joined-inline-dump", "fail", "dump", False),
     ],
     "repo-slash-command": [
         ("header-written-into-the-tally", "fail", "byte-exact", False),

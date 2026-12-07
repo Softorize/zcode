@@ -623,6 +623,7 @@
     "sessionend-hook-timeout-raises-the-default-budget",
     "sessionend-hook-with-no-timeout-is-cut-off-at-the-default-budget",
     "sessionend-hooks-timeout-env-outranks-a-per-hook-timeout",
+    "sessionend-hooks-timeout-env-zero-is-ignored",
     "sessionend-plugin-hook-timeout-does-not-raise-the-budget",
     "sessionstart-additional-context",
     "sessionstart-hook-persists-an-environment-variable-for-later-bash-commands",

@@ -98,17 +98,35 @@ pub const SESSION_END_MAX_RAISED_BUDGET_MS: u64 = 60_000;
 /// The documented override/ceiling for the SessionEnd budget.
 pub const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
 
-/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a budget, or null when it is
-/// unset or unparseable.
+/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a budget, or null when it does
+/// not state one -- unset, unparseable, or `0`.
 ///
-/// `0` is honoured as itself ("run no SessionEnd hook to completion"), not
-/// treated as unset: an operator who writes `0` is asking for the session to
-/// exit immediately, and silently restoring the 1.5s default would be the
-/// opposite of what the variable is for. A non-numeric value is ignored rather
-/// than fatal -- a typo in an env var must not stop a session from exiting.
+/// A non-numeric value is ignored rather than fatal: a typo in an env var must
+/// not change whether or how fast a session exits.
+///
+/// `0` is ignored the same way, which round 23 had the other way round. It read
+/// `0` as the operator asking for the session to exit without running a hook at
+/// all, and that is not the documented behaviour -- the documentation describes
+/// the variable only as an override of "the time budget in milliseconds for
+/// SessionEnd hooks", with no special value -- nor is it the observed one.
+/// Observed black-box, with a `SessionEnd` hook that marks its start, sleeps six
+/// seconds and marks its finish, and the variable set to `0`:
+///
+///   * with `timeout: 30` on the hook in a settings file, the hook ran to
+///     completion and wrote its finish marker (whole run 9.3s), so the budget
+///     was at least six seconds -- which only the automatic raise explains;
+///   * with no per-hook timeout, the hook started and was cut off before the
+///     six seconds were up (whole run 2.3s), which is the 1.5s default.
+///
+/// Both arms are the ordinary default-and-raise rule, i.e. a `0` that was not
+/// honoured at all. The `hooks` scenario
+/// `sessionend-hooks-timeout-env-zero-is-ignored` pins the first arm, which is
+/// the one no budget the variable could have set explains: every such budget is
+/// at most zero, and a hook cut off at zero cannot have slept for six seconds.
 fn sessionEndBudgetEnvMs() ?u64 {
     const raw = env_mod.getenv(SESSION_END_BUDGET_ENV) orelse return null;
-    return std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
+    const ms = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+    return if (ms == 0) null else ms;
 }
 
 /// `forEachConfiguredDefs` visitor that answers "how high may the SessionEnd
@@ -144,6 +162,49 @@ const SessionEndBudgetProbe = struct {
     }
 };
 
+/// What a hook child may spend on BEING CREATED, over and above the budget its
+/// dispatch shares -- one allowance for the whole dispatch, not one per hook.
+///
+/// A budget bounds how long a hook RUNS. It cannot also bound how long the
+/// operating system takes to turn a file on disk into a running process,
+/// because that cost is not the hook's and is not even roughly bounded by the
+/// budget. Measured on macOS 15 (x86_64), with nothing else running:
+///
+///   * `sh -c '<a script executed for the first time>'` -- 1300-1600 ms before
+///     the script's first line runs. The parent's `posix_spawn` returns in
+///     ~15 ms; the rest is paid inside the child, after the spawn, by the
+///     system's first-execution check on a newly written executable.
+///   * the same script a second time -- ~37 ms.
+///   * `sh -c 'exit 0'` -- ~25 ms, so it is the fresh FILE and not the shell.
+///
+/// That check also SERIALIZES across processes: six of them each exec'ing a
+/// fresh script at the same moment saw their first instruction run 0.7, 1.1,
+/// 1.5, 1.9, 2.3 and 2.6 seconds after their own spawn. So the cost is not
+/// even bounded per process -- it grows with how many other processes are
+/// starting -- which is the other half of why no budget can be the right
+/// number to bound it with.
+///
+/// So the first execution of a freshly installed hook script costs about as
+/// much as the entire documented 1.5-second SessionEnd default. Charged to the
+/// budget, that is not "the hook was slow": the child is killed inside the
+/// loader, before its first line, and a hook the user configured silently does
+/// not run at all -- every time, on the run right after they install it, and
+/// then again on any machine under load. `ExitBudget` already keeps hook
+/// DISCOVERY out of the budget for exactly this reason, and keeps the payload
+/// temp file and the env map out of it at the spawn; process creation belongs
+/// on the same side of that line.
+///
+/// The parent cannot observe the instant the child's first instruction runs --
+/// there is nothing to wait on between `posix_spawn` returning and the hook's
+/// own first write -- so the allowance is a constant rather than a
+/// measurement. 1000 ms is chosen to be large enough that the 1.5-second
+/// default plus the allowance clears the measured first-exec cost with room to
+/// spare, and small enough to stay BELOW the smallest documented budget, so the
+/// budget is still the term that decides when a hook is cut off: a hook that
+/// gets going and then overruns is killed at its budget as before, and the
+/// worst case a session can be held open at exit is budget + allowance.
+pub const HOOK_SPAWN_ALLOWANCE_MS: u64 = 1_000;
+
 /// A wall-clock budget one dispatch's whole hook set shares.
 ///
 /// Mutable and passed by pointer (`HookContext.exit_budget`) because the
@@ -159,13 +220,19 @@ const SessionEndBudgetProbe = struct {
 ///
 /// Once armed it is absolute, so the hooks after the first get only what their
 /// predecessors left -- which is what makes it one budget for the set rather
-/// than a per-hook allowance repeated N times.
+/// than a per-hook allowance repeated N times. `startup_ms` is shared the same
+/// way, for the same reason.
 pub const ExitBudget = struct {
     /// What the whole set gets, from the moment the first hook runs.
     total_ms: u64,
     /// Absolute monotonic deadline, null until the first `remainingMs` call
     /// arms it.
     deadline_ns: ?u64 = null,
+    /// What is left of the dispatch's ONE process-creation allowance. See
+    /// `HOOK_SPAWN_ALLOWANCE_MS` for why it exists and why it is not part of
+    /// the budget. Shared across the set so a dispatch with four cold hooks
+    /// cannot add four allowances to the exit.
+    startup_ms: u64 = HOOK_SPAWN_ALLOWANCE_MS,
 
     /// Milliseconds left, arming the budget on first use.
     pub fn remainingMs(self: *ExitBudget) u64 {
@@ -175,6 +242,29 @@ pub const ExitBudget = struct {
             return self.total_ms;
         };
         return if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0;
+    }
+
+    /// The wall clock ONE hook of this dispatch gets between the spawn request
+    /// and the kill: its own timeout bounded by what is left of the budget,
+    /// plus what is left of the shared startup allowance.
+    ///
+    /// Takes the hook's ALREADY-clamped timeout rather than clamping again, so
+    /// `remainingMs` (which arms the budget) is called exactly once per hook
+    /// and the two numbers cannot disagree about how much was left.
+    pub fn waitMs(self: *const ExitBudget, clamped_timeout_ms: u64) u64 {
+        return clamped_timeout_ms +| self.startup_ms;
+    }
+
+    /// Charge the shared startup allowance for whatever this hook spent BEYOND
+    /// its clamped timeout -- the part of the wall clock that only process
+    /// creation can explain.
+    ///
+    /// A hook that got going promptly overruns nothing and leaves the allowance
+    /// untouched for its successors; a hook that spent a second in the loader
+    /// takes that second out of it, so the set as a whole can overrun the
+    /// budget by at most one allowance however many hooks it has.
+    pub fn chargeStartup(self: *ExitBudget, spent_ms: u64, clamped_timeout_ms: u64) void {
+        self.startup_ms -|= spent_ms -| clamped_timeout_ms;
     }
 };
 
@@ -199,9 +289,13 @@ pub const ExitBudget = struct {
 /// Floored at 1ms rather than 0: an exhausted budget means "stop now", and
 /// `std.process.run` is handed this as a duration, where 0 is the one value
 /// whose meaning ("no wait at all" vs "no limit") is not worth depending on.
-/// A 1ms hook is spawned and immediately reaped, which is the same
-/// observable outcome -- `timed_out`, a non-blocking error -- as not running
-/// it.
+/// A 1ms hook is reaped as soon as it is up, which is the same observable
+/// outcome -- `timed_out`, a non-blocking error -- as not running it.
+///
+/// What this produces is the hook's RUN time, which is not the whole wall clock
+/// `runCommandWithStdin` waits: `ExitBudget.waitMs` adds the dispatch's shared
+/// process-creation allowance on top, so an exhausted budget still cannot kill
+/// a hook inside the loader. See `HOOK_SPAWN_ALLOWANCE_MS`.
 ///
 /// `remaining_ms` rather than an `*ExitBudget`, so the precedence is pure and
 /// unit-testable without a clock or a spawn.
@@ -3794,13 +3888,26 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
         timeout_ms,
         if (exit_budget) |b| b.remainingMs() else null,
     );
+    // ... and the one thing the budget still cannot pay for is the OS turning
+    // this file into a running process, which on macOS costs about 1.5s the
+    // first time a given hook script is executed -- more than the whole
+    // documented SessionEnd default, so the child was killed inside the loader
+    // and a configured hook silently never ran. The dispatch's shared startup
+    // allowance covers that, is charged by whatever this hook overruns, and is
+    // never a grant to the hook's own body. See `HOOK_SPAWN_ALLOWANCE_MS`.
+    const wait_ms = if (exit_budget) |b| b.waitMs(effective_timeout_ms) else effective_timeout_ms;
+    const spawn_at_ns = clock.monotonicNanos();
+    defer if (exit_budget) |b| b.chargeStartup(
+        (clock.monotonicNanos() -| spawn_at_ns) / std.time.ns_per_ms,
+        effective_timeout_ms,
+    );
     const result = std.process.run(allocator, rt.io, .{
         .argv = argv_storage.items,
         .cwd = .{ .path = cwd },
         .environ_map = &env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
-        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = effective_timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = wait_ms * std.time.ns_per_ms }, .clock = .awake } },
     }) catch |err| switch (err) {
         error.Timeout => {
             if (env_file) |f| {
@@ -9526,6 +9633,180 @@ test "bench-r23: an ExitBudget arms on first use, so discovery is not charged to
     try testing.expect(budget.remainingMs() <= 1_500);
 }
 
+test "bench-r24: the exit budget does not pay for creating the hook process" {
+    // The defect: `std.process.run`'s wait was the budget exactly, so the
+    // wall clock the OS spends turning a hook script into a running process
+    // came out of the hook's own time. Measured on macOS, the first execution
+    // of a freshly written script costs 1300-1600ms before its first line --
+    // more than the whole documented 1.5-second SessionEnd default -- so a
+    // hook the user had just installed was killed inside the loader and
+    // silently never ran. See `HOOK_SPAWN_ALLOWANCE_MS`.
+    var budget: ExitBudget = .{ .total_ms = SESSION_END_DEFAULT_BUDGET_MS };
+
+    // A fresh dispatch carries the whole allowance, and the first hook's wait
+    // is its clamped timeout PLUS that allowance -- enough for the measured
+    // first-exec cost to be paid and the hook still to reach its first line.
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS, budget.startup_ms);
+    const clamped = clampToExitBudget(COMMAND_HOOK_TIMEOUT_MS, budget.remainingMs());
+    try testing.expectEqual(@as(u64, 1_500), clamped);
+    try testing.expectEqual(@as(u64, 2_500), budget.waitMs(clamped));
+
+    // The allowance is NOT a grant to the hook's body: a hook that got going
+    // promptly and was cut off at its budget overruns nothing and leaves the
+    // allowance whole for its successors.
+    budget.chargeStartup(1_500, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS, budget.startup_ms);
+    budget.chargeStartup(12, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS, budget.startup_ms);
+
+    // A hook that spent 600ms of it in the loader takes that 600ms out of the
+    // dispatch's share, so the set as a whole can overrun the budget by at
+    // most one allowance however many hooks it has.
+    budget.chargeStartup(2_100, clamped);
+    try testing.expectEqual(@as(u64, 400), budget.startup_ms);
+    try testing.expectEqual(@as(u64, 1_900), budget.waitMs(clamped));
+
+    // Spent, it stays spent and never goes negative, so an exhausted budget
+    // with an exhausted allowance still means "stop now".
+    budget.chargeStartup(9_000, clamped);
+    try testing.expectEqual(@as(u64, 0), budget.startup_ms);
+    try testing.expectEqual(@as(u64, 1), budget.waitMs(clampToExitBudget(30_000, 0)));
+
+    // A dispatch with no budget at all (every event but SessionEnd) has no
+    // allowance to share either: `runCommandWithStdin` waits exactly the
+    // hook's own timeout, which for a command hook is already ten minutes.
+    try testing.expectEqual(
+        @as(u64, COMMAND_HOOK_TIMEOUT_MS),
+        clampToExitBudget(COMMAND_HOOK_TIMEOUT_MS, null),
+    );
+}
+
+test "bench-r24: a spent SessionEnd budget still lets the hook process get going" {
+    // The end-to-end half of the fix. With the wait equal to the budget, a
+    // dispatch whose budget was already gone handed `std.process.run` 1ms, and
+    // no process on any operating system is up and running in 1ms -- so the
+    // hook was killed before its first line and its side effect never
+    // happened. The budget still bounds the hook: what it no longer bounds is
+    // the OS creating it.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    const marker = try std.fs.path.join(alloc, &.{ root, "ran.txt" });
+    defer alloc.free(marker);
+    const command = try std.fmt.allocPrint(alloc, "printf ran > '{s}'; cat > /dev/null", .{marker});
+    defer alloc.free(command);
+
+    // `total_ms = 0` is a budget with nothing left in it, which is what the
+    // second hook of a dispatch that overran sees.
+    var budget: ExitBudget = .{ .total_ms = 0 };
+    const res = try runCommandWithStdin(
+        alloc,
+        command,
+        &.{},
+        false,
+        root,
+        root,
+        root,
+        "{}",
+        .session_end,
+        COMMAND_HOOK_TIMEOUT_MS,
+        &budget,
+        null,
+    );
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+
+    const wrote = try std.Io.Dir.cwd().readFileAlloc(rt.io, marker, alloc, .limited(64));
+    defer alloc.free(wrote);
+    try testing.expectEqualStrings("ran", wrote);
+    try testing.expect(!res.timed_out);
+    try testing.expectEqual(@as(u8, 0), res.exit_code);
+}
+
+test "bench-r24: the startup allowance is a bound, not a second budget" {
+    // The other direction: the allowance must not become a way for a hook to
+    // outlive its budget by an unbounded margin. A hook that never exits under
+    // a spent budget is still cut off -- at the allowance -- and reports the
+    // documented non-blocking `timed_out` outcome rather than hanging the
+    // exit.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    var budget: ExitBudget = .{ .total_ms = 0 };
+    const started_ns = clock.monotonicNanos();
+    const res = try runCommandWithStdin(
+        alloc,
+        "cat > /dev/null; sleep 30",
+        &.{},
+        false,
+        root,
+        root,
+        root,
+        "{}",
+        .session_end,
+        COMMAND_HOOK_TIMEOUT_MS,
+        &budget,
+        null,
+    );
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    const elapsed_ms = (clock.monotonicNanos() -| started_ns) / std.time.ns_per_ms;
+
+    try testing.expect(res.timed_out);
+    // Bounded by the allowance, nowhere near the hook's own ten-minute
+    // default. Generous on the upper side because this spawns a real process
+    // on a machine that may be busy; the point is the order of magnitude.
+    try testing.expect(elapsed_ms < 10 * std.time.ms_per_s);
+    // And the allowance it spent is gone, so the hook after it gets no second
+    // one.
+    try testing.expectEqual(@as(u64, 0), budget.startup_ms);
+}
+
+test "bench-r24: the worst case a SessionEnd dispatch holds the exit is budget + allowance" {
+    // The allowance sits ON TOP of the budget, so the budget is no longer the
+    // whole wall clock a session can spend on its hooks, and the guide has to
+    // say so rather than keep promising "whichever is smaller, its own timeout
+    // or what the budget has left". What it now states is pinned here: the
+    // operator's 2500 -- set "to bound how long a session takes to exit" --
+    // buys the first hook 3500ms of wall clock, and the dispatch gets ONE
+    // allowance however many hooks it has.
+    const clamped: u64 = 2_500;
+    var budget: ExitBudget = .{ .total_ms = clamped };
+    try testing.expectEqual(clamped + HOOK_SPAWN_ALLOWANCE_MS, budget.waitMs(clamped));
+
+    // Two cold hooks, each spending 400ms of first-exec cost beyond its bound.
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS - 400, budget.startup_ms);
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS - 800, budget.startup_ms);
+
+    // The third finds 200ms of it left, and the fourth none: however many
+    // hooks the dispatch has, the exit is held for at most budget + ONE
+    // allowance, and the budget alone once that is spent.
+    try testing.expectEqual(clamped + 200, budget.waitMs(clamped));
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(@as(u64, 0), budget.startup_ms);
+    try testing.expectEqual(clamped, budget.waitMs(clamped));
+}
+
+test "bench-r24: the SessionEnd allowance stays under the smallest documented budget" {
+    // The allowance exists to cover process creation, not to lengthen the
+    // budget. Were it >= the default budget, a 1.5-second budget would buy a
+    // hook more than 3 seconds and "cut off at the default budget" would stop
+    // meaning anything; the budget has to remain the term that decides when a
+    // hook that is actually RUNNING gets killed.
+    try testing.expect(HOOK_SPAWN_ALLOWANCE_MS < SESSION_END_DEFAULT_BUDGET_MS);
+    // And it has to be big enough to be worth having: a hook under the default
+    // budget must survive a first-exec cost of the order measured on macOS.
+    try testing.expect(SESSION_END_DEFAULT_BUDGET_MS + HOOK_SPAWN_ALLOWANCE_MS > 1_600);
+}
+
 test "bench-r23: the SessionEnd budget defaults to 1.5s and only a settings timeout raises it" {
     // env-vars, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: "By default the
     // budget is 1.5 seconds, automatically raised to the highest per-hook
@@ -9627,9 +9908,13 @@ test "bench-r23: CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS outranks a per-hook tim
     try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "90000");
     try testing.expectEqual(@as(u64, 90_000), sessionEndBudgetMs(alloc, cwd));
 
-    // `0` means "exit now", not "unset".
+    // `0` states no budget and is ignored, so the configured one stands. Round
+    // 23 read it as "exit now" instead; the reference does not -- under `0` a
+    // six-second hook declaring `timeout: 30` runs to completion, which only
+    // the automatic raise to thirty seconds explains. See
+    // `sessionEndBudgetEnvMs`.
     try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "0");
-    try testing.expectEqual(@as(u64, 0), sessionEndBudgetMs(alloc, cwd));
+    try testing.expectEqual(@as(u64, 30_000), sessionEndBudgetMs(alloc, cwd));
 
     // A typo must not stop a session from exiting: it is ignored, and the
     // configured budget stands.
