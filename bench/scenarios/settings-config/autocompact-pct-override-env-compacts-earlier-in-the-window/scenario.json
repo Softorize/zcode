@@ -1,0 +1,94 @@
+{
+  "id": "autocompact-pct-override-env-compacts-earlier-in-the-window",
+  "category": "settings-config",
+  "title": "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE brings auto-compaction forward inside the window",
+  "doc_url": "https://code.claude.com/docs/en/env-vars#variables",
+  "notes": "env-vars, CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: 'Set the percentage (1-100) of the auto-compact window at which auto-compaction triggers. Lower values compact earlier in that window, and higher ones stop at its default threshold ... Applies to both main conversations and subagents.' The window itself is declared with CLAUDE_CODE_MAX_CONTEXT_TOKENS, whose own scenario is max-context-tokens-env-brings-the-auto-compact-window-forward; what had no reader anywhere was the percentage of that window. It is the knob a team turns when their gateway bills by input tokens and they would rather compact at 20% than carry a 200k prefill, so a CLI that parses the window and drops the percentage silently sends the requests the operator was trying not to pay for. The mock reports 60,000 input tokens against a declared 200,000-token window: under any default threshold, over the 20% this run asks for, so the PreCompact(auto) hook fires only if the percentage was read.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/precompact.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\nexit 0\n"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {
+          "matcher": "auto",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/precompact.sh"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "model": "bench-gateway-model-v1",
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": [
+      "--allowedTools",
+      "Bash"
+    ],
+    "env": {
+      "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "200000",
+      "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "20"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_acpct_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch step.txt",
+              "description": "Take a step"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 60000,
+          "output_tokens": 50
+        }
+      },
+      {
+        "type": "assistant",
+        "text": "Step taken.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_exists",
+      "path": "step.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/precompact.log",
+      "value": "PreCompact"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

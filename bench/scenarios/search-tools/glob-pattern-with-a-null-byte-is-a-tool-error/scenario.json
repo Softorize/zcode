@@ -1,0 +1,97 @@
+{
+  "id": "glob-pattern-with-a-null-byte-is-a-tool-error",
+  "category": "search-tools",
+  "title": "A Glob pattern containing a null byte comes back as a tool error",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-permission-and-input-checks",
+  "notes": "tools-reference, 'Glob permission and input checks': 'A pattern or path value that contains a null byte returns an error asking Claude to remove it.' read-path-with-a-null-byte-is-a-tool-error pins the same check on Read; Glob takes the byte in a second field and runs it through a different code path, where an embedded NUL is the classic way to truncate a path before whatever appended a safe suffix to it. The documented outcome is an error handed back to the model, not a crashed run, so the scenario also pins that the turn after it still goes out and the ordinary glob in the first turn still works. Glob is made available with --allowedTools because the default tool set on macOS, Linux and WSL leaves Glob and Grep out, as tools-reference's 'Glob tool behavior' describes.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "findme.txt": "BENCH-GLOBNUL-LOCAL\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Glob twice.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_globnul_1",
+            "name": "Glob",
+            "input": {
+              "pattern": "*.txt",
+              "path": "{WORKDIR}"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_globnul_2",
+            "name": "Glob",
+            "input": {
+              "pattern": "*.txt\u0000.md",
+              "path": "{WORKDIR}"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Globbed what I could.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_globnul_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_globnul_2",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

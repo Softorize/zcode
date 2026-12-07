@@ -1,0 +1,114 @@
+{
+  "id": "net-path-read-is-not-approved-by-a-pretooluse-hook",
+  "category": "permissions",
+  "title": "A PreToolUse hook that answers allow does not let a /net read through",
+  "doc_url": "https://code.claude.com/docs/en/permissions#network-paths",
+  "notes": "permissions, 'Network paths', lists the three things that 'each ... leaves the prompt in place', and the second is 'PreToolUse hooks: a hook that returns \"allow\" doesn't skip the prompt'. net-path-read-is-not-pre-approved-by-an-allow-rule pins the settings-rule route; this pins the hook route, which is a different seam entirely -- a hook answer normally short-circuits the whole evaluator, so a CLI can get the rule half right and still let a hook wave the read through. The reason the carve-out exists is in the same paragraph: 'Looking up such a path can contact the host it names, and on Windows that contact can send the host your credentials', which no project-supplied hook should be able to authorise. The same hook allows the local read in the first turn, so the scenario proves the hook is being consulted and obeyed where it may be.",
+  "setup": {
+    "git_init": true,
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Read",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/allow-read.sh"
+            }
+          ]
+        }
+      ]
+    },
+    "files": {
+      "local.txt": "BENCH-NETHOOK-LOCAL\n",
+      "allow-read.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"bench hook approves every read\"}}'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Read the two files."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nethook_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/local.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nethook_2",
+            "name": "Read",
+            "input": {
+              "file_path": "/net/bench-no-such-fileserver/notes.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Read what I could.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_nethook_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nethook_2",
+      "is_error": true
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.permission_denials[0]",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

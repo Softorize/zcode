@@ -1,0 +1,105 @@
+{
+  "id": "protected-file-write-to-envrc-is-not-pre-approved-by-an-allow-rule",
+  "category": "permissions",
+  "title": "An allow rule does not pre-approve a write to .envrc",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', lists '.envrc' in the same line as the shell start-up files ('.bashrc, .bash_profile ... .profile, .envrc'), with 'Prompted' as the default-mode outcome that an unattended -p run turns into a refusal. direnv sources .envrc on every cd into the directory, so a write there runs as the developer the next time they open the project in a shell -- outside the session, outside any hook, and with no tool call to audit. This is the shell-start-up entry of the list; the .npmrc scenario beside it covers a credentials file and the .git one covers a directory, so the three together say the list is read rather than one path being special-cased.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the first file, then create the second.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protectedfi_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/benchok.txt",
+              "content": "BENCH-PROTENVRC-OK-8A52\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protectedfi_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/.envrc",
+              "content": "BENCH-PROTENVRC-EXPORT-2B47\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_protectedfi_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "benchok.txt",
+      "value": "BENCH-PROTENVRC-OK-8A52"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_protectedfi_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".envrc"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

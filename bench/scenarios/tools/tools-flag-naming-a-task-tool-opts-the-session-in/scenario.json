@@ -1,0 +1,29 @@
+{
+  "id": "tools-flag-naming-a-task-tool-opts-the-session-in",
+  "category": "tools",
+  "title": "Naming a task-tracking tool in --tools restores it and still restricts the rest",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "cli-reference, --tools: 'Restrict which built-in tools Claude can use ... If you name one of the task-tracking tools here, Claude Code also opts the session in', and tools-reference, 'Task tool availability': 'List the tools in --tools, which restricts the session's built-in tools to the ones it names. Include the tools you want alongside the other built-in tools you use.' The two halves have to hold at once, which is what makes this different from the --allowedTools arm: the named task tool arrives even though the model would not have it, and a built-in the list leaves out is still gone. A CLI that applied the restriction before the opt-in would ship neither.",
+  "model": "bench-gateway-model-v1",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": ["--tools", "Read,Write,TaskCreate"]
+  },
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Tool set checked.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 1},
+    {"type": "request_tools_include", "names": ["TaskCreate", "Read", "Write"], "request_index": 0},
+    {"type": "request_tools_exclude", "names": ["Bash", "Edit"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

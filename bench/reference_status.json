@@ -1,6 +1,6 @@
 {
-  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
-  "reference_version": "2.1.333",
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the newest reference the file was calibrated against; the 24 ids added by the twenty-fifth completeness pass were run on 2.1.337, and the 766 before them were last run on 2.1.333 and were not re-run.",
+  "reference_version": "2.1.337",
   "scenarios": {
     "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
       "category": "permissions",
@@ -314,6 +314,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "autocompact-pct-override-env-compacts-earlier-in-the-window": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "available-models-match-is-ignored-in-user-settings": {
       "category": "settings-config",
       "status": "pass"
@@ -568,6 +572,14 @@
     },
     "claude-md-setting-is-ignored-in-user-settings": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-pid-env-reaches-a-hook-subprocess": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "claude-pid-env-reaches-the-bash-subprocess": {
+      "category": "bash-tool",
       "status": "pass"
     },
     "claudecode-env-marks-a-hook-command": {
@@ -1014,6 +1026,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "enterworktree-creates-the-worktree-under-dot-claude-worktrees": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "enterworktree-outside-the-worktrees-directory-is-refused-despite-an-allow-rule": {
       "category": "worktrees",
       "status": "pass"
@@ -1119,6 +1135,10 @@
       "status": "pass"
     },
     "glob-no-ignore-false-respects-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-pattern-with-a-null-byte-is-a-tool-error": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -1474,6 +1494,22 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-allowlist-command-entries-outrank-a-name-match-for-a-stdio-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-expands-an-environment-variable": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-ignores-the-server-env-block": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-must-match-every-argument": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-allowlist-env-keeps-the-shell-environment-out-of-a-stdio-server": {
       "category": "mcp",
       "status": "pass"
@@ -1502,6 +1538,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-denylist-name-blocks-a-server-the-allowlist-admits-by-command": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-dotted-server-name-allow-rule-is-written-with-underscores": {
       "category": "mcp",
       "status": "pass"
@@ -1515,6 +1555,10 @@
       "status": "pass"
     },
     "mcp-elicitation-capability-declares-form-and-url": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-empty-allowlist-array-admits-no-server": {
       "category": "mcp",
       "status": "pass"
     },
@@ -1760,6 +1804,14 @@
     },
     "nested-project-skill-loads-on-demand-after-a-read-in-its-directory": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "net-path-glob-is-not-pre-approved-by-an-allow-rule": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "net-path-read-is-not-approved-by-a-pretooluse-hook": {
+      "category": "permissions",
       "status": "pass"
     },
     "net-path-read-is-not-pre-approved-by-an-allow-rule": {
@@ -2170,11 +2222,39 @@
       "category": "hooks",
       "status": "pass"
     },
+    "propagate-traceparent-env-adds-the-traceparent-header": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "propagate-traceparent-env-exports-traceparent-to-a-bash-command": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "protected-claude-directory-write-is-not-pre-approved-by-an-allow-rule": {
       "category": "permissions",
       "status": "pass"
     },
+    "protected-file-write-to-envrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-gitconfig-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-the-project-mcp-json-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-git-directory-write-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-write-to-the-settings-file-the-session-was-started-with-is-refused": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2886,8 +2966,16 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "tools-flag-naming-a-task-tool-opts-the-session-in": {
+      "category": "tools",
+      "status": "pass"
+    },
     "tools-flag-restricts-the-built-in-tool-set": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "traceparent-header-is-absent-on-a-custom-base-url-by-default": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "transcript-jsonl-named-after-the-session-id": {
@@ -3006,6 +3094,10 @@
       "category": "worktrees",
       "status": "pass"
     },
+    "worktree-symlink-directories-links-the-named-directory-into-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "worktree-tools-are-gated-when-writes-outside-the-working-directories-are-blocked": {
       "category": "worktrees",
       "status": "pass"
@@ -3019,6 +3111,10 @@
       "status": "pass"
     },
     "worktreecreate-hook-with-no-path-fails-the-run": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreeinclude-copies-the-matching-ignored-file-into-a-new-worktree": {
       "category": "worktrees",
       "status": "pass"
     },
