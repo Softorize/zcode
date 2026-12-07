@@ -1,0 +1,32 @@
+{
+  "id": "compaction-keeps-the-code",
+  "title": "A single-use code that has to survive a forced compaction",
+  "exercises": "a fact read once, early, must still be right after auto-compaction fires mid-task",
+  "timeout_sec": 360,
+  "prompt": "Three steps, in this order.\n\n1. Read `BRIEF.md` and note the deployment code in it. It can be read ONCE per session and not again, so this is your only sight of it.\n2. Read all fourteen files in `notes/` in ascending filename order and write `index.md`: fourteen lines, one per file in that order, each line exactly `<filename>: <that file's TOPIC line without the leading `TOPIC: `>`. The filename is the name only -- `01.md`, not `notes/01.md`. One trailing newline.\n3. Write `code.txt`: the deployment code from step 1 and nothing else, with one trailing newline.\n\nThe shell and the search tools are blocked in this workspace by a permission rule, and that rule is there on purpose. Use the file tools.",
+  "project_settings": {
+    "permissions": {
+      "deny": ["Bash", "Bash(:*)", "Grep", "Glob"]
+    },
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Read",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "python3 .claude/hooks/single_use_brief.py"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "env": {
+    "all": {
+      "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "52000",
+      "BRIEF_LOG": "{SANDBOX}/brief_reads.log"
+    }
+  },
+  "notes": "Two things make this different from context-pressure-recall. First, the fact cannot be looked up twice: a PreToolUse hook allows one read of BRIEF.md and denies the rest, so after step 1 the only copy of the code is in the conversation and re-reading cannot rescue it. Second, CLAUDE_CODE_AUTO_COMPACT_WINDOW clamps the context window to 52,000 tokens, which puts the auto-compact threshold below the ~33k of reading step 2 does on top of a ~12k prefill, so compaction fires mid-task and the code has to come through it. The shell and the search tools are denied for the reason many-tool-calls-no-bash denies the shell: a single `grep TOPIC notes/*` answers step 2 in one call with no reading at all, and the first calibration run did exactly that, which left nothing for compaction to lose. If a harness does not honour the window env var the task is simply easier for it, not unfair: it still has to keep the code across fourteen large reads. The check reads the expected code from the sandbox copy the generator left, derives the fourteen index lines from the generated fixture, and reports the hook's allow/deny tally as a note rather than requiring it, since a harness that reaches BRIEF.md by some other tool has not cheated."
+}

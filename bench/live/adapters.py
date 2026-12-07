@@ -158,10 +158,10 @@ class Zcode(object):
                 "ZCODE_REDUCE_MOTION": "1",
             }
         )
-        env.update(task.env_for(self.name))
+        env.update(task.env_for(self.name, ctx))
         return env
 
-    def command(self, ctx, task):
+    def command(self, ctx, task, resume=False):
         argv = [
             self.binary(),
             "--print",
@@ -175,10 +175,13 @@ class Zcode(object):
             "--permission-mode",
             "bypassPermissions",
         ]
+        if resume:
+            argv.append("-c")
         if task.max_turns is not None:
             argv += ["--max-turns", str(task.max_turns)]
-        argv += task.args_for(self.name)
-        argv += ["--", task.prompt_for(ctx)]
+        argv += task.args_for(self.name, ctx)
+        argv += ["--", task.followup_prompt_for(ctx) if resume
+                 else task.prompt_for(ctx)]
         return argv
 
 
@@ -245,10 +248,10 @@ class Reference(object):
                 "IS_SANDBOX": "1",
             }
         )
-        env.update(task.env_for(self.name))
+        env.update(task.env_for(self.name, ctx))
         return env
 
-    def command(self, ctx, task):
+    def command(self, ctx, task, resume=False):
         argv = [
             self.binary(),
             "-p",
@@ -259,10 +262,13 @@ class Reference(object):
             ctx.model,
             "--dangerously-skip-permissions",
         ]
+        if resume:
+            argv.append("-c")
         if task.max_turns is not None:
             argv += ["--max-turns", str(task.max_turns)]
-        argv += task.args_for(self.name)
-        argv += ["--", task.prompt_for(ctx)]
+        argv += task.args_for(self.name, ctx)
+        argv += ["--", task.followup_prompt_for(ctx) if resume
+                 else task.prompt_for(ctx)]
         return argv
 
 
