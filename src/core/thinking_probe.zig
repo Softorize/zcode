@@ -35,7 +35,14 @@
 //!   * **The connection must not be the direct Claude API.** env-vars:
 //!     the retries happen "Except on a direct connection to the Claude API" --
 //!     the upstream's own error bodies are the ones zcode recognises, so there
-//!     is nothing to probe for behind them.
+//!     is nothing to probe for behind them. "The connection" means the
+//!     endpoint the adapter was actually built with, not whichever variable
+//!     names one: zcode resolves a configured base URL AHEAD of the
+//!     environment, so a gate reading only the variable was inert for an
+//!     operator whose gateway lives in settings.json and, worse, called a
+//!     settings-configured direct connection a gateway and sent the real API
+//!     two extra whole-conversation POSTs. See
+//!     `agent_history.providerBaseUrlOverride`.
 //!
 //! `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1` turns off **both** retries,
 //! for the operator whose gateway "rejects requests itself under a content
@@ -71,8 +78,13 @@ pub fn probeableStatus(status: u16) bool {
 /// Whether the endpoint a request went to is "a direct connection to the
 /// Claude API", the one case the probe is documented NOT to apply to.
 ///
-/// `base_url_override` is the provider's base-URL environment variable as the
-/// run resolved it (null or empty when the operator set none). Only the
+/// `base_url_override` is the endpoint override this run resolved for the
+/// provider -- its configured base URL if the operator set one, else its
+/// base-URL environment variable, in the precedence the adapter itself was
+/// built with (`agent_history.providerBaseUrlOverride`); null or empty when
+/// neither is set. It must be the resolved endpoint and not just the
+/// environment variable, or this answers about a different request than the
+/// one that was sent. Only the
 /// Anthropic provider can reach the direct API at all; for every other
 /// provider the endpoint is somebody else's, whatever it is set to. An
 /// Anthropic run with no override lands on the adapter's own default, which

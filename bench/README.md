@@ -142,6 +142,32 @@ one of the five (the probe's armed arm) and was passing a second one
 vacuously, having no probe for the switch to turn off. The suite went
 790 -> 795 and the ratchet 781 -> 786.
 
+Review of that lane found the probe's direct-API gate asking the wrong
+question, and the finding generalises past this feature: **a gate about "where
+does this request go" has to be handed the endpoint the transport was built
+with, not the environment variable that usually names it.** The gate read
+`ANTHROPIC_BASE_URL`, but `providers/mod.makeProviderConfig` resolves an
+explicit `AdapterOverrides.base_url` *ahead* of that variable, and
+`agent_history.providerAdapterOverrides` fills it from the user-settable
+`provider_base_url` / `local_base_url` / `fallback_provider_base_url` keys. So
+the whole feature was inert for an operator whose gateway lives in
+`settings.json` — and in the mirror case, where the variable named a gateway
+and config named the direct API, the gate armed two extra whole-conversation
+POSTs against `api.anthropic.com`, the one endpoint env-vars says they must
+never reach. Neither direction was reachable from the suite, because this
+adapter writes *both* routes at once (`bench/adapters/zcode.py` sets
+`provider_base_url` **and** `ANTHROPIC_BASE_URL`, both at the mock), so the two
+agree in every scenario and a scenario cannot separate them; the regressions
+are unit tests at the seam. Two siblings of the same root came out with it:
+`zcode doctor` ran its egress/SSRF/plaintext verdict against the variable
+rather than the configured URL, so an allowlisted variable passed a run whose
+real endpoint was cloud metadata; and `docs/reference/providers.md` documented
+the precedence backwards. A third is recorded and left open — that check still
+does not know `local_base_url`, which outranks both for `local` / `ollama`, and
+folding it in changes the check's output for every local run (the key defaults
+to `http://127.0.0.1:11434`), so it wants calibrating on its own rather than
+riding along with a precedence fix.
+
 The cache-breakpoint scenario is worth a note, because its first draft was
 itself vacuous and the only thing that caught it was running the negative
 control. "The text above that line gets its own cache breakpoint" looks like a

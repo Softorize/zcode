@@ -795,13 +795,34 @@ const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
 /// The base URL this run would actually send a provider's requests to, as an
 /// override of the adapter's own default, or null when the operator set none.
 ///
-/// Read from the same one table `providers/mod.makeProviderConfig` reads when
-/// it builds the adapter and `zcode doctor` reads when it explains which URL a
-/// run would use, so a provider gaining an override variable cannot leave this
-/// answering about the wrong one. Only a *decision* about the endpoint belongs
-/// on top of this (see `core/thinking_probe.directClaudeApi`, which knows that
-/// an absent override means the Anthropic adapter's direct-API default).
-fn providerBaseUrlOverride(provider_name: []const u8) ?[]const u8 {
+/// Resolved in `providers/mod.makeProviderConfig`'s own precedence, because
+/// that is the function that builds the adapter this run sends through: an
+/// explicit `AdapterOverrides.base_url` FIRST, and only then the provider's
+/// base-URL environment variable. The overrides come from
+/// `providerAdapterOverrides`, the very call `callWithAdapter`'s adapter was
+/// created with, so the two cannot disagree about which endpoint a request
+/// goes to; reading only the environment variable made this answer about a
+/// different request than the one being sent, in both directions -- inert for
+/// an operator whose gateway is a `provider_base_url` / `local_base_url` /
+/// `fallback_provider_base_url` settings key, and claiming "gateway" for a
+/// run that a settings key had pointed back at the direct API.
+///
+/// The provider name is the one arm of `providerAdapterOverrides` this can
+/// reach: `fallback = false` resolves the default provider and, by name, a
+/// distinctly-named fallback provider too, which is every provider
+/// `callWithAdapter` can be called with (it creates its adapter from exactly
+/// this call). The `fallback = true` arm exists for a fallback that reuses the
+/// default provider's name with a different endpoint, and no caller of this
+/// funnel can tell those two apart from the name alone.
+///
+/// Only a *decision* about the endpoint belongs on top of this (see
+/// `core/thinking_probe.directClaudeApi`, which knows that an absent override
+/// means the Anthropic adapter's direct-API default). `zcode doctor` explains
+/// the same resolution to the operator.
+fn providerBaseUrlOverride(cfg: *const config_mod.Config, provider_name: []const u8) ?[]const u8 {
+    if (providerAdapterOverrides(cfg, provider_name, false).base_url) |from_config| {
+        if (from_config.len > 0) return from_config;
+    }
     const env_name = providers.baseUrlEnvName(provider_name) orelse return null;
     return env_mod.getenv(env_name);
 }
@@ -821,7 +842,9 @@ fn callWithAdapter(
     // `active_provider` IS consulted now, by the replayed-thinking probe
     // below: whether an unrecognised 400 may be replayed at all turns on
     // whether this run talks to the Claude API directly, and only the
-    // provider name plus its base-URL override can answer that.
+    // provider name plus the endpoint THIS run resolved for it -- settings
+    // key ahead of environment variable, the precedence the adapter above was
+    // built with -- can answer that. See `providerBaseUrlOverride`.
     //
     // Whether a turn streams
     // used to be decided here, and deciding it from `interactive` is exactly
@@ -1111,7 +1134,7 @@ fn callWithAdapter(
                 thinking_probe.probeableStatus(common.lastAttemptErrorStatus()) and
                 (common.retryHeaderVerdict(common.lastResponseHeaders()) orelse true) and
                 thinking_probe.carriesEarlierThinking(current_request.wire_messages) and
-                thinking_probe.enabled(active_provider, providerBaseUrlOverride(active_provider)))
+                thinking_probe.enabled(active_provider, providerBaseUrlOverride(cfg, active_provider)))
             probe: {
                 if (probe_retries >= thinking_probe.MAX_PROBES) break :probe;
                 // Probe 1 is the unchanged replay; probe 2 drops the earlier
@@ -3889,6 +3912,116 @@ test "probe: a direct connection to the Claude API is never probed" {
         callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
     );
     try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a gateway configured through settings, with no environment variable, still arms the probe" {
+    // `provider_base_url` is a user-settable key, and the adapter this run
+    // sends through is built from it (`providerAdapterOverrides` ->
+    // `makeProviderConfig`, where an explicit override outranks the
+    // environment). So an operator who points zcode at their gateway in
+    // settings.json rather than `ANTHROPIC_BASE_URL` is just as much "not a
+    // direct connection to the Claude API" as one who exports the variable,
+    // and the documented two retries have to arm for them too.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "http://127.0.0.1:4010");
+
+    // Deliberately empty: the gateway is known only from the configuration.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+}
+
+test "probe: a config base URL at the direct API is never probed, whatever the environment says" {
+    // The mirror of the case above, and the one that matters most: the
+    // environment names a gateway but the configuration overrules it, so the
+    // adapter posts to api.anthropic.com. env-vars puts the retries "Except
+    // on a direct connection to the Claude API" -- a gate reading the
+    // variable instead of the endpoint would spend two extra full-conversation
+    // POSTs against the real API, which is the one place they must never go.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "https://api.anthropic.com");
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "providerBaseUrlOverride resolves the endpoint in makeProviderConfig's own precedence" {
+    // One table, one precedence. `makeProviderConfig` reads
+    // `overrides.base_url` first and only then the environment variable, so a
+    // helper that answers "which URL would this run use" has to do the same or
+    // it is describing a different request than the one that gets sent.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    defer env_mod.clearOverrides();
+    // Neither source set. An empty variable reads back as an empty slice
+    // rather than null (`core/env.getenv`), which `directClaudeApi` already
+    // treats the same as absent: the adapter's own default.
+    try testing.expectEqualStrings("", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Environment alone.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try testing.expectEqualStrings("http://127.0.0.1:4010", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Configuration alone.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "https://gateway.example");
+    try testing.expectEqualStrings("https://gateway.example", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Both: the configuration wins, because that is the one the adapter is
+    // built with.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try testing.expectEqualStrings("https://gateway.example", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // A provider with no override variable and no matching configuration key
+    // still has no override -- the adapter's own default stands.
+    try testing.expect(providerBaseUrlOverride(&cfg, "bedrock") == null);
 }
 
 test "probe: a request carrying no thinking block keeps the unretried answer" {
