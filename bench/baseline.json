@@ -580,6 +580,7 @@
     "resume-a-transcript-path-replays-the-prior-conversation",
     "resume-by-session-id-prefers-the-current-projects-transcript",
     "resume-by-session-id-replays-the-project-transcript",
+    "resume-by-session-id-two-other-projects-hold-is-refused",
     "resume-missing-transcript-path-errors-cleanly",
     "resume-short-flag-unknown-session-errors-cleanly",
     "resume-unknown-session-id-errors-cleanly",

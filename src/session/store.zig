@@ -2516,6 +2516,25 @@ pub const Store = struct {
     /// any error reading `projects/` itself, or a given bucket, is treated
     /// as "not found there" rather than propagated. Caller owns a non-null
     /// result.
+    ///
+    /// The scan resolves the id only when EXACTLY ONE bucket holds a
+    /// transcript with messages for it. sessions, "Resume by session ID or
+    /// name": "The cross-project search resolves the ID only when exactly one
+    /// other project holds a transcript with messages for it, so a
+    /// hand-copied duplicate makes Claude Code report not-found rather than
+    /// resume an arbitrary copy." Returning the first hit instead is how one
+    /// checkout's history silently crosses into another: two buckets holding
+    /// the same id hold two DIFFERENT conversations, and picking whichever
+    /// the directory iterator yielded first answers the prompt from a
+    /// conversation the caller never named. Ambiguity therefore returns null,
+    /// which leaves the resolver on its "this id is not here" path and the
+    /// resume refused.
+    ///
+    /// "With messages" is the qualifier that decides what counts as a holder:
+    /// an empty or metadata-only `<id>.jsonl` -- a bucket that happens to
+    /// carry the name without the conversation -- is not one, so it neither
+    /// resolves on its own nor masks the single bucket that does hold the
+    /// conversation.
     fn findInAnyProject(self: *Store, filename: []const u8) ?[]u8 {
         const projects_root = std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" }) catch return null;
         defer self.allocator.free(projects_root);
@@ -2523,14 +2542,151 @@ pub const Store = struct {
         var dir = std.Io.Dir.cwd().openDir(rt.io, projects_root, .{ .iterate = true }) catch return null;
         defer dir.close(rt.io);
 
+        var holder: ?[]u8 = null;
+        var holders: usize = 0;
+
         var it = dir.iterate();
         while (it.next(rt.io) catch null) |entry| {
             if (entry.kind != .directory) continue;
             const candidate = std.fs.path.join(self.allocator, &.{ projects_root, entry.name, filename }) catch continue;
-            if (fileExists(candidate)) return candidate;
-            self.allocator.free(candidate);
+            if (!fileExists(candidate) or !self.transcriptHoldsMessages(candidate)) {
+                self.allocator.free(candidate);
+                continue;
+            }
+            holders += 1;
+            if (holder == null) {
+                holder = candidate;
+            } else {
+                self.allocator.free(candidate);
+            }
         }
+
+        if (holders == 1) return holder;
+        if (holder) |p| self.allocator.free(p);
         return null;
+    }
+
+    /// Does the transcript at `path` hold at least one replayable
+    /// conversation row?
+    ///
+    /// This is the "with messages" test `findInAnyProject` counts holders
+    /// with, and it recognises a row exactly as `load` replays one -- the
+    /// legacy `{"type":"turn","role":…,"content":…}` shape, and the
+    /// sessions-storage-01 `{"type":"user"|"assistant"|"system","message":
+    /// {"content":…}}` shape flattened through `flattenMessageContent`, so a
+    /// file of nothing but thinking blocks or `compact_boundary` markers is
+    /// not a holder either. Lines are decoded through `decodeRecordLine`, so
+    /// an encrypted transcript reads the same way `load` reads one.
+    ///
+    /// It reads a bounded PREFIX, never the file: the first replayable row is
+    /// the whole answer and in a real transcript it is line 1, while the
+    /// callers that reach this sit on a hot path. See `holder_scan_cap`.
+    ///
+    /// Best-effort by design, and it fails toward "not a holder": a row that
+    /// cannot be decoded or parsed is skipped rather than counted, so an
+    /// unreadable file never resolves an id. That direction is the safe one
+    /// -- it ends in the resume being refused, not in a wrong conversation
+    /// being answered from. A holder row that sits beyond `holder_scan_cap`
+    /// is the same kind of miss, for the same reason.
+    fn transcriptHoldsMessages(self: *Store, path: []const u8) bool {
+        const file = std.Io.Dir.cwd().openFile(rt.io, path, .{}) catch return false;
+        defer file.close(rt.io);
+        const file_len = file.length(rt.io) catch return false;
+        if (file_len == 0) return false;
+
+        // The budget for this file: all of it, or the cap, whichever is less.
+        const budget: usize = @intCast(@min(file_len, @as(u64, holder_scan_cap)));
+        const budget_is_whole_file = file_len <= @as(u64, holder_scan_cap);
+
+        // Grow the window rather than opening with the whole budget: line 1
+        // is a conversation row in every transcript a real run wrote, so the
+        // common case reads one small chunk and stops there.
+        var window: usize = @min(@as(usize, 64 * 1024), budget);
+        while (true) {
+            const buf = self.allocator.alloc(u8, window) catch return false;
+            defer self.allocator.free(buf);
+
+            const read_len = file.readPositionalAll(rt.io, buf, 0) catch return false;
+            if (read_len == 0) return false;
+            const prefix = buf[0..read_len];
+
+            // The tail of a window that stops short of the file's end is half
+            // a record, so only whole lines are scanned. When the window IS
+            // the whole file, a last line with no trailing newline counts.
+            const reached_eof = budget_is_whole_file and read_len >= budget;
+            const scan = if (reached_eof)
+                prefix
+            else
+                prefix[0 .. std.mem.lastIndexOfScalar(u8, prefix, '\n') orelse 0];
+
+            if (self.prefixHoldsMessage(scan)) return true;
+            if (read_len < window or window >= budget) return false;
+            window = @min(window * 4, budget);
+        }
+    }
+
+    /// How much of a candidate transcript `transcriptHoldsMessages` may read.
+    ///
+    /// The scan only ever needs the FIRST replayable row, which in a real
+    /// transcript is line 1, so reading the whole file is waste paid on a hot
+    /// path: `findInAnyProject` runs from `ownedSessionPath`, which both
+    /// `sessionPath` (every `appendTurn` / `appendSnapshot` / `load` /
+    /// `countTurns`) and `sidecarPath` (`readLabel` / `readMode` /
+    /// `readTags` / `setOriginIfAbsent` / ...) reach -- so a session resumed
+    /// cross-project, the exact case this scan exists for, re-resolves the
+    /// same id several times per turn. A whole-file read would re-slurp, and
+    /// transiently re-allocate, a multi-megabyte transcript on each of them.
+    /// Before the search looked inside candidates at all this probe was an
+    /// `access()`; bounding the read keeps it about that cheap, the way
+    /// `firstUserTurnContent` bounds its prefix scan and `lastRecordField`
+    /// its tail read.
+    ///
+    /// It is a SCAN budget, deliberately unrelated to `max_session_bytes`: a
+    /// transcript past the store's size cap must still RESOLVE -- its
+    /// sidecars are addressed through the same path, and whether the
+    /// conversation then loads is `load`'s business -- so the scan truncates
+    /// its window instead of failing on a big file.
+    const holder_scan_cap: usize = 1024 * 1024;
+
+    /// The row test `transcriptHoldsMessages` applies to each whole line of
+    /// the prefix it read.
+    fn prefixHoldsMessage(self: *Store, bytes: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+
+            const decoded = self.decodeRecordLine(line) catch continue;
+            defer self.allocator.free(decoded);
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+            const kind = getString(obj, "type") orelse continue;
+
+            if (std.mem.eql(u8, kind, "turn")) {
+                if (getString(obj, "role") == null) continue;
+                const content = getString(obj, "content") orelse continue;
+                if (content.len == 0) continue;
+                return true;
+            }
+
+            if (!(std.mem.eql(u8, kind, "user") or
+                std.mem.eql(u8, kind, "assistant") or
+                std.mem.eql(u8, kind, "system"))) continue;
+            // A `subtype`-bearing row is a structural marker
+            // (`compact_boundary`), not a turn.
+            if (getString(obj, "subtype") != null) continue;
+
+            const message = obj.get("message") orelse continue;
+            if (message != .object) continue;
+            const content = message.object.get("content") orelse continue;
+            const flat = (flattenMessageContent(self.allocator, content) catch continue) orelse continue;
+            self.allocator.free(flat);
+            return true;
+        }
+        return false;
     }
 
     /// Remove the turn record whose `uuid` matches `turn_uuid` from the
@@ -4839,6 +4995,250 @@ test "sessionPath finds a session that lives in a DIFFERENT project's bucket (cr
     var loaded = try store.load("sess-cross");
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), loaded.history.len);
+}
+
+// ── sessions, "Resume by session ID or name": the cross-project search
+// resolves an id only when exactly ONE other project holds a transcript with
+// messages for it. ─────────────────────────────────────────────────────────
+
+/// `<root>/projects/<bucket>/<id>.jsonl`. Caller owns the result.
+fn projectTranscriptPath(root: []const u8, bucket: []const u8, id: []const u8) ![]u8 {
+    const name = try std.fmt.allocPrint(testing.allocator, "{s}.jsonl", .{id});
+    defer testing.allocator.free(name);
+    return std.fs.path.join(testing.allocator, &.{ root, "projects", bucket, name });
+}
+
+/// Plant `<root>/projects/<bucket>/<id>.jsonl` with `body` verbatim, the way a
+/// hand-copied transcript (or another checkout's own run) leaves one.
+fn plantProjectTranscript(root: []const u8, bucket: []const u8, id: []const u8, body: []const u8) !void {
+    const dir = try std.fs.path.join(testing.allocator, &.{ root, "projects", bucket });
+    defer testing.allocator.free(dir);
+    try paths.ensureDir(dir);
+
+    const path = try projectTranscriptPath(root, bucket, id);
+    defer testing.allocator.free(path);
+
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = path, .data = body });
+}
+
+/// One user turn plus one assistant turn, in the on-disk transcript shape.
+/// `marker` is what distinguishes one copy's conversation from another's.
+fn conversationRows(allocator: std.mem.Allocator, id: []const u8, marker: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\{{"type":"user","uuid":"11111111-2222-4333-8444-555555555551","parentUuid":null,"sessionId":"{s}","cwd":"/work","timestamp":"2026-01-01T00:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"{s}"}}]}}}}
+        \\{{"type":"assistant","uuid":"11111111-2222-4333-8444-555555555552","parentUuid":"11111111-2222-4333-8444-555555555551","sessionId":"{s}","cwd":"/work","timestamp":"2026-01-01T00:00:01.000Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Noted."}}]}}}}
+        \\
+    , .{ id, marker, id });
+}
+
+test "sessionPath refuses an id two OTHER projects both hold instead of picking one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-dup";
+    const rows_a = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows_a);
+    const rows_b = try conversationRows(testing.allocator, id, "codename TENANT-B");
+    defer testing.allocator.free(rows_b);
+    try plantProjectTranscript(root, "tenant-a", id, rows_a);
+    try plantProjectTranscript(root, "tenant-b", id, rows_b);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    // Neither copy may win: the id is not unique outside this project, so it
+    // resolves to where a NEW session of that id would be written -- a path
+    // that does not exist yet, which is what leaves the resume refused.
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") == null);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-b") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "sessionPath still resolves a cross-project id when only ONE bucket holds messages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-one-holder";
+    const rows = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows);
+    try plantProjectTranscript(root, "tenant-a", id, rows);
+    // A bucket that carries the NAME but no conversation is not a holder, so
+    // it neither resolves on its own nor masks the one that is.
+    try plantProjectTranscript(root, "tenant-empty", id, "");
+    try plantProjectTranscript(root, "tenant-marker-only", id,
+        \\{"type":"system","subtype":"compact_boundary","uuid":"11111111-2222-4333-8444-5555555555ff","sessionId":"sess-one-holder","timestamp":"2026-01-01T00:00:00.000Z"}
+        \\
+    );
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") != null);
+
+    var loaded = try store.load(id);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), loaded.history.len);
+    try testing.expect(std.mem.indexOf(u8, loaded.history[0].content, "TENANT-A") != null);
+}
+
+test "sessionPath refuses a cross-project id whose only copies hold no messages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-no-messages";
+    try plantProjectTranscript(root, "tenant-empty", id, "");
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-empty") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "the cross-project holder scan reads a bounded prefix, not the whole transcript" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-huge";
+    const rows = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows);
+    try plantProjectTranscript(root, "tenant-a", id, rows);
+
+    // Grow the transcript past any whole-file read budget WITHOUT writing the
+    // bytes: ftruncate leaves a sparse file, so this costs no disk and no
+    // time here, but a scan that slurps the file has to read and allocate
+    // ~300 MiB of it -- and a scan capped at a hardcoded 256 MiB cannot read
+    // it at all (`readFileAlloc` answers `error.StreamTooLong`, which the
+    // holder test swallows into "not a holder"), which would strand the one
+    // bucket that does hold the conversation.
+    const huge_path = try projectTranscriptPath(root, "tenant-a", id);
+    defer testing.allocator.free(huge_path);
+    {
+        const file = try std.Io.Dir.cwd().openFile(rt.io, huge_path, .{ .mode = .read_write });
+        defer file.close(rt.io);
+        try file.setLength(rt.io, 300 * 1024 * 1024);
+    }
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    // The conversation is on line 1, so the first replayable row is reachable
+    // in a few KiB -- the scan must not care how long the file goes on for.
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") != null);
+}
+
+test "a cross-project transcript whose first conversation row sits past the scan cap is not a holder" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-buried";
+
+    // Pad past `holder_scan_cap` with rows that parse but are not turns, then
+    // put the only conversation row after them. The scan is bounded, so it
+    // never reaches that row -- and the documented direction to fail in is
+    // "not a holder", which ends in the resume being refused rather than in
+    // an unbounded read on a hot path.
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    while (body.items().len <= Store.holder_scan_cap) {
+        try body.writer().writeAll(
+            \\{"type":"system","subtype":"compact_boundary","uuid":"11111111-2222-4333-8444-5555555555ff","sessionId":"sess-buried","timestamp":"2026-01-01T00:00:00.000Z"}
+            \\
+        );
+    }
+    const rows = try conversationRows(testing.allocator, id, "codename BURIED");
+    defer testing.allocator.free(rows);
+    try body.writer().writeAll(rows);
+    try plantProjectTranscript(root, "tenant-a", id, body.items());
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "the current project's bucket still wins before the cross-project scan runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_here = try std.fs.path.join(testing.allocator, &.{ root, "proj-here" });
+    defer testing.allocator.free(cwd_here);
+    store.active_cwd = cwd_here;
+
+    const id = "sess-both";
+    try store.appendTurn(id, .user, "the current project's copy", "");
+
+    // Two more buckets hold the same id -- ambiguous for the scan, which must
+    // never be consulted: step 1 of the documented order already answered.
+    const rows_a = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows_a);
+    const rows_b = try conversationRows(testing.allocator, id, "codename TENANT-B");
+    defer testing.allocator.free(rows_b);
+    try plantProjectTranscript(root, "tenant-a", id, rows_a);
+    try plantProjectTranscript(root, "tenant-b", id, rows_b);
+
+    var loaded = try store.load(id);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), loaded.history.len);
+    try testing.expectEqualStrings("the current project's copy", loaded.history[0].content);
 }
 
 test "no active_cwd keeps writing to the pre-migration flat sessions_dir" {
