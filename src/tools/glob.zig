@@ -5,6 +5,8 @@ const clock = @import("../core/clock.zig");
 const helpers = @import("helpers.zig");
 const search_fallback = @import("search_fallback.zig");
 const env_mod = @import("../core/env.zig");
+const path_utils = @import("../core/path_utils.zig");
+const tool_error = @import("tool_error.zig");
 
 const testing = std.testing;
 
@@ -469,6 +471,98 @@ test "glob rejects a regular file passed as search_path" {
     try testing.expect(std.mem.indexOf(u8, result, "Grep") != null);
 }
 
+test "glob refuses a null byte in the pattern instead of answering a different search" {
+    // The scenario this exists for: `*.txt\0.md`. Through ripgrep the argv
+    // string is NUL-terminated at execve, so rg searches `*.txt` and the
+    // model is handed a different search's answer under the pattern it did
+    // not ask for; through the builtin walker the literal bytes match no
+    // file name, so it comes back "no matches found". Both readings are
+    // wrong, and neither is detectable by the caller -- so the call is
+    // refused before either engine can see it.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A real file the truncated pattern `*.txt` WOULD have matched: the
+    // refusal has to win over a search that could have succeeded.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "findme.txt", .data = "hi" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const result = try glob(testing.allocator, cwd, "*.txt\x00.md", cwd, 10);
+    defer testing.allocator.free(result);
+
+    // Machine-readable half: `agent_tools.traceIsError` consults this and
+    // that verdict is the `tool_result` block's `is_error` on the wire.
+    try testing.expect(tool_error.isError(result));
+    try testing.expect(std.mem.indexOf(u8, result, "null byte") != null);
+    // Names the field the model has to fix, and asks for the byte's removal.
+    try testing.expect(std.mem.indexOf(u8, result, "'pattern'") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "Remove the null byte") != null);
+    // Not an empty search: the file that the truncated pattern would have
+    // matched must not appear as a result row.
+    try testing.expect(std.mem.indexOf(u8, result, "findme.txt") == null);
+    // The diagnostic does not carry the raw NUL onward into JSON or a log.
+    try testing.expect(std.mem.indexOfScalar(u8, result, 0) == null);
+    try testing.expect(std.mem.indexOf(u8, result, "*.txt\\0.md") != null);
+}
+
+test "glob refuses a null byte in the path before it stats the search root" {
+    // The `path` field runs through `statFile`, which reports a NUL as
+    // `error.BadPathName` -- indistinguishable, in the message that branch
+    // emits, from "that directory is missing". The check therefore has to
+    // sit above it, so the model is told what is actually wrong.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "findme.txt", .data = "hi" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const with_nul = try std.fmt.allocPrint(testing.allocator, "{s}\x00/elsewhere", .{cwd});
+    defer testing.allocator.free(with_nul);
+
+    const result = try glob(testing.allocator, cwd, "*.txt", with_nul, 10);
+    defer testing.allocator.free(result);
+
+    try testing.expect(tool_error.isError(result));
+    try testing.expect(std.mem.indexOf(u8, result, "'path'") != null);
+    try testing.expect(std.mem.indexOf(u8, result, "null byte") != null);
+    // NOT the missing-directory message: the path is not missing, it is
+    // unrepresentable.
+    try testing.expect(std.mem.indexOf(u8, result, "directory does not exist") == null);
+    try testing.expect(std.mem.indexOfScalar(u8, result, 0) == null);
+}
+
+test "glob's search-path refusals carry the tool-error marker" {
+    // These three returns are refusals, and nothing in
+    // `agent_tools.outputStartsWithFailureMarker`'s prefix list matches
+    // "glob failed", so unmarked they reached the model as a *successful*
+    // search of a path that was never walked.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "not-a-dir.txt", .data = "hello" });
+
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const missing = try glob(testing.allocator, cwd, "*.txt", "/definitely-not-a-real-path-xyzzy", 10);
+    defer testing.allocator.free(missing);
+    try testing.expect(tool_error.isError(missing));
+
+    const not_a_dir = try glob(testing.allocator, cwd, "*.txt", "not-a-dir.txt", 10);
+    defer testing.allocator.free(not_a_dir);
+    try testing.expect(tool_error.isError(not_a_dir));
+
+    // And a search that really ran is still an answer, marker-free --
+    // whether it found anything or not.
+    const ok = try glob(testing.allocator, cwd, "*.txt", cwd, 10);
+    defer testing.allocator.free(ok);
+    try testing.expect(!tool_error.isError(ok));
+}
+
 test "glob lists a gitignored file, unlike Grep" {
     // Documented asymmetry: Glob ignores .gitignore, Grep respects it.
     // ripgrep respects it by default, so without `--no-ignore-vcs` on the
@@ -659,7 +753,69 @@ test "glob dot path short-circuits the validation check" {
     try testing.expect(std.mem.indexOf(u8, result, "directory does not exist") == null);
 }
 
+/// A field of a Glob call carried a NUL byte, so the call never ran.
+///
+/// Documented behaviour (tools-reference, "Glob permission and input
+/// checks"): "A pattern or path value that contains a null byte returns an
+/// error asking Claude to remove it."
+///
+/// The check has to be an outright refusal rather than a best-effort search,
+/// because every downstream engine reads a NUL as something else:
+///
+///   * ripgrep is spawned through `execve`, whose argv strings are
+///     NUL-terminated, so `*.txt\0.md` reaches rg as `*.txt` -- the model is
+///     handed a different search's answer under the pattern it did not ask
+///     for. That is the truncate-before-the-safe-suffix case the whole
+///     null-byte check exists for.
+///   * the builtin walker compares the pattern byte-for-byte against file
+///     names, which never contain a NUL, so it answers "no matches found" --
+///     a rejected input reported as an absence of files, exactly the
+///     misreading `tools/tool_error.zig` documents.
+///
+/// `tool_error.marker` leads the message so `agent_tools.traceIsError` sets
+/// `is_error` on the wire instead of leaving the refusal in the ordinary
+/// answer slot.
+fn nullByteError(allocator: std.mem.Allocator, field: []const u8, value: []const u8) ![]u8 {
+    const shown = try escapeNulls(allocator, value);
+    defer allocator.free(shown);
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\nglob error: the '{s}' value contains a null byte (0x00), which no " ++
+            "filesystem or search engine accepts.\n" ++
+            "This is not an empty result -- the search never ran, and a null byte would " ++
+            "silently truncate the value at that byte rather than match it.\n" ++
+            "Remove the null byte from '{s}' and call Glob again.",
+        .{ tool_error.marker, field, shown },
+    );
+}
+
+/// `value` with each NUL spelled `\0`, so the diagnostic can be written into
+/// JSON, a terminal or a log line without carrying the raw byte along -- a
+/// message that smuggles the NUL one layer further out is the same bug.
+fn escapeNulls(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, value.len + 8);
+    for (value) |byte| {
+        if (byte == 0) {
+            try out.appendSlice(allocator, "\\0");
+        } else {
+            try out.append(allocator, byte);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, search_path: []const u8, max_results: usize) ![]u8 {
+    // Refuse a NUL in either field FIRST -- before tilde expansion, before
+    // `extractGlobBaseDirectory`, before the search-path stat. Every one of
+    // those steps would otherwise either swallow the byte (the split cuts the
+    // pattern at a metacharacter and hands the halves on) or answer a
+    // question the caller did not ask (`statFile` reports the NUL as
+    // `error.BadPathName`, which reads as "that directory is missing").
+    if (path_utils.hasNullByte(pattern)) return nullByteError(allocator, "pattern", pattern);
+    if (path_utils.hasNullByte(search_path)) return nullByteError(allocator, "path", search_path);
+
     // Tilde expansion for both the pattern and the search_path.
     // Without this, `~/Documents/**/*.zig` is literally walked as
     // `./~/Documents/**/*.zig` and returns nothing -- the screenshot
@@ -709,6 +865,13 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
     //
     // Skip validation when search_path is "." (the default) since
     // that's always the cwd and always exists.
+    //
+    // Every return below is a refusal, not an answer, so each opens with
+    // `tool_error.marker`. They used to come back unmarked, and nothing in
+    // `agent_tools.outputStartsWithFailureMarker`'s prefix list matches
+    // "glob failed", so a Glob over a path that does not exist reached the
+    // model as a *successful* search of it -- "there are no .zig files
+    // there" rather than "there is no there".
     if (!std.mem.eql(u8, effective_search_path, ".")) {
         // Resolve relative paths against cwd so we stat the same
         // directory rg would eventually walk.
@@ -720,29 +883,29 @@ pub fn glob(allocator: std.mem.Allocator, cwd: []const u8, pattern: []const u8, 
             error.FileNotFound, error.BadPathName, error.NameTooLong => {
                 return std.fmt.allocPrint(
                     allocator,
-                    "glob failed: directory does not exist: {s}. Current working directory is {s}. Use an absolute path or a path relative to cwd.",
-                    .{ effective_search_path, cwd },
+                    "{s}\nglob failed: directory does not exist: {s}. Current working directory is {s}. Use an absolute path or a path relative to cwd.",
+                    .{ tool_error.marker, effective_search_path, cwd },
                 );
             },
             error.AccessDenied => {
                 return std.fmt.allocPrint(
                     allocator,
-                    "glob failed: permission denied: {s}",
-                    .{effective_search_path},
+                    "{s}\nglob failed: permission denied: {s}",
+                    .{ tool_error.marker, effective_search_path },
                 );
             },
             else => return std.fmt.allocPrint(
                 allocator,
-                "glob failed: cannot stat {s}: {s}",
-                .{ effective_search_path, @errorName(err) },
+                "{s}\nglob failed: cannot stat {s}: {s}",
+                .{ tool_error.marker, effective_search_path, @errorName(err) },
             ),
         };
 
         if (stat.kind != .directory) {
             return std.fmt.allocPrint(
                 allocator,
-                "glob failed: path is not a directory: {s} (kind={s}). Pass a directory path; use Grep for file-content search.",
-                .{ effective_search_path, @tagName(stat.kind) },
+                "{s}\nglob failed: path is not a directory: {s} (kind={s}). Pass a directory path; use Grep for file-content search.",
+                .{ tool_error.marker, effective_search_path, @tagName(stat.kind) },
             );
         }
     }
