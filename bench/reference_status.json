@@ -2,6 +2,10 @@
   "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
   "reference_version": "2.1.333",
   "scenarios": {
+    "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately": {
       "category": "hooks",
       "status": "pass"
@@ -891,6 +895,10 @@
       "status": "pass"
     },
     "edit-allow-glob-does-not-reach-a-nested-copy-of-the-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-allow-rule-covers-a-tee-target-outside-the-working-directories": {
       "category": "permissions",
       "status": "pass"
     },

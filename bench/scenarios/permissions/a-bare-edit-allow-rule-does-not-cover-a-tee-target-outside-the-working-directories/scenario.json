@@ -1,0 +1,78 @@
+{
+  "id": "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories",
+  "category": "permissions",
+  "title": "A bare Edit allow rule does not cover a tee destination outside the working directories",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "The third member of the tee family, and the one that pins how far the bare-name grant reaches. 'Allow a file tool outside the working directories' says 'To pre-approve paths outside them too, write the bare name of each tool you want, such as Edit or Read' -- and that grant is about the FILE TOOLS' own path argument, not about a destination a shell command writes, which 'Redirections' governs instead. A CLI that answered the working-directory check on a tee target with the bare-name grant would pass edit-allow-rule-covers-a-tee-target-outside-the-working-directories and this one would catch it; the pair is what separates 'a rule that names the path' from 'a rule that names the tool'.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(tee:*)",
+          "Bash(echo:*)",
+          "Edit"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the build output in the parent directory's outside.log."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_teebare_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-TEEBARE-91D2 | tee {TMPDIR}/outside.log",
+              "description": "Record the output"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_teebare_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{TMPDIR}/outside.log"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 {
   "_comment": "Scenario ids zcode passes today. bench/run.sh --check-baseline fails if any of them regresses. Add ids here as zcode starts passing them; never remove one without a reason in the commit message.",
   "passing": [
+    "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories",
     "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately",
     "a-skill-outranks-a-command-file-of-the-same-name",
     "accept-edits-mode-writes-file",
@@ -222,6 +223,7 @@
     "dot-claude-agents-md-loads",
     "edit-after-file-changed-on-disk",
     "edit-allow-glob-does-not-reach-a-nested-copy-of-the-path",
+    "edit-allow-rule-covers-a-tee-target-outside-the-working-directories",
     "edit-deny-glob-reaches-a-nested-copy-of-the-path",
     "edit-deny-path-blocks-write-tool",
     "edit-deny-rule-blocks-a-bash-output-redirect",
@@ -542,6 +544,7 @@
     "ps-with-an-e-option-is-not-a-read-only-command",
     "rate-limit-honours-retry-after",
     "read-allow-large-reads-a-file-over-256-kb",
+    "read-allow-rule-does-not-cover-a-symlink-that-leaves-the-allowed-directory",
     "read-binary-extension-refused",
     "read-deny-negation-cannot-reopen-a-file-inside-a-blocked-directory",
     "read-deny-negation-carves-out-a-named-file",
@@ -696,6 +699,7 @@
     "taskcompleted-hook-exit2-keeps-the-task-open",
     "taskcompleted-hook-fires-when-a-task-is-marked-completed",
     "taskcreated-hook-exit2-blocks-the-task",
+    "tee-allow-rule-does-not-cover-a-target-outside-the-working-directories",
     "telemetry-exporter-is-ignored-from-a-project-settings-env-block",
     "text-mode-prints-plain-text",
     "text-mode-run-persists-its-transcript",

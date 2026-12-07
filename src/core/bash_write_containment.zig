@@ -16,6 +16,30 @@
 //! shell is run unwrapped there is nothing left, which is why this lives
 //! in-process and above every approval short-circuit.
 //!
+//! The `Bash` allow rule is the one this floor does not take an answer from.
+//! An `Edit` rule NAMING the destination is a different sentence of the same
+//! paragraph -- "The check covers your `Edit` allow and deny rules, protected
+//! paths, and the working directories" -- so such a rule stands the floor
+//! down, which is what the `store` argument is for. Black-box (claude
+//! 2.1.333, driven through the bench adapters):
+//!
+//!   * `allow: ["Bash(tee:*)"]`, destination one level above the checkout
+//!     -> refused (the lane's own benchmark scenario);
+//!   * `allow: ["Bash(tee:*)", "Edit"]` -> still refused. The bare-name
+//!     grant ("write the bare name of each tool you want") widens the FILE
+//!     TOOLS, not a shell write target, so `decideFileAccessByPathPattern`
+//!     is the narrower question this module asks;
+//!   * `allow: ["Bash(tee:*)", "Edit(//<that directory>/**)"]` -> the file
+//!     is written. Same for `> <dest>` and for a `cp` destination;
+//!   * `--add-dir <that directory>` -> written, which is `extra_dirs`.
+//!
+//! `permissions.blockWritesOutsideWorkingDirectories` is deliberately NOT
+//! consulted: it is the take-back of the file tools' bare-name grant, and the
+//! docs say in its own entry that it "doesn't limit shell commands".
+//! Black-box, the key does not move this floor in either direction -- setting
+//! it `true` alongside the covering `Edit` rule above still writes the file --
+//! so reading it here would invent a second meaning for it.
+//!
 //! What it judges:
 //!
 //!   * every WRITE operand `bash_file_access.collect` reports -- an output
@@ -40,6 +64,8 @@ const rt = @import("zcode_runtime");
 
 const bash_ast = @import("bash_ast.zig");
 const bash_file_access = @import("bash_file_access.zig");
+const path_safety = @import("path_safety.zig");
+const permission_rules = @import("permission_rules.zig");
 const sandbox = @import("sandbox.zig");
 
 /// How the command names the target, for the refusal message.
@@ -80,15 +106,20 @@ pub const Finding = struct {
 /// transfer from a floor nothing can approve past.
 const LAST_OPERAND_DESTINATION = [_][]const u8{ "cp", "mv", "install", "ln" };
 
-/// Judge every file `command` would write against `cwd` + `extra_dirs`.
+/// Judge every file `command` would write against `cwd` + `extra_dirs`, and
+/// against the `Edit` rules in `store` that name a destination outright.
 ///
-/// Returns the first target that resolves outside them, or null when every
-/// write this module can see stays inside. `scratch` holds the returned
-/// target; `std.fs.max_path_bytes` is always enough.
+/// Returns the first target that resolves outside the working directories
+/// with no `Edit` rule covering it, or null when every write this module can
+/// see is accounted for. `store` may be null for a caller with no rules
+/// loaded, which is the fail-closed direction: the floor then answers from
+/// the working directories alone. `scratch` holds the returned target;
+/// `std.fs.max_path_bytes` is always enough.
 pub fn judgeCommand(
     allocator: Allocator,
     cwd: []const u8,
     extra_dirs: []const []const u8,
+    store: ?*const permission_rules.Store,
     command: []const u8,
     scratch: []u8,
 ) !?Finding {
@@ -100,7 +131,7 @@ pub fn judgeCommand(
         // A path the shell only resolves at run time: not this floor's
         // question (see the module comment).
         const path = operand.path orelse continue;
-        if (sandbox.resolvedPathWithinRoots(cwd, extra_dirs, path)) continue;
+        if (!landsOutside(cwd, extra_dirs, store, path)) continue;
         const target = copyInto(scratch, path) orelse continue;
         return .{
             .target = target,
@@ -111,7 +142,56 @@ pub fn judgeCommand(
         };
     }
 
-    return copyDestinationOutside(cwd, extra_dirs, command, scratch);
+    return copyDestinationOutside(cwd, extra_dirs, store, command, scratch);
+}
+
+/// The one containment question, asked the same way for every target shape:
+/// does this write land outside the working directories with nothing naming
+/// it?
+///
+/// Two ways to be accounted for, and the docs name both in the same
+/// paragraph as the floor itself:
+///
+///   * the target resolves inside `cwd` or one of `extra_dirs`
+///     (`--add-dir` / `additionalDirectories`);
+///   * an `Edit` allow rule NAMES it -- "The check covers your `Edit` allow
+///     and deny rules, protected paths, and the working directories."
+///
+/// The rule half is `decideFileAccessByPathPattern`, not `decideFileAccess`,
+/// because a tool-wide `Edit` / `Edit(*)` allow carries no
+/// outside-the-workspace grant for a shell write (see the module comment for
+/// the black-box evidence). A rule that DENIES or ASKS about the path answers
+/// nothing here: the floor stands, and the rule tier refuses it anyway.
+fn landsOutside(
+    cwd: []const u8,
+    extra_dirs: []const []const u8,
+    store: ?*const permission_rules.Store,
+    path: []const u8,
+) bool {
+    if (sandbox.resolvedPathWithinRoots(cwd, extra_dirs, path)) return false;
+    return !editRuleNamesDestination(cwd, store, path);
+}
+
+fn editRuleNamesDestination(
+    cwd: []const u8,
+    store_opt: ?*const permission_rules.Store,
+    path: []const u8,
+) bool {
+    const store = store_opt orelse return false;
+    // A PROTECTED path is not pre-approved by a rule, here or on the file
+    // side: the grant's own section says "Some calls still aren't
+    // pre-approved, such as writes to protected paths", and `path_safety` is
+    // the same verdict `pathSafetyGate` and `bareAllowRuleWidensTool` read.
+    // A `..` or a three-dot component (`.suspicious_pattern`) is NOT in that
+    // class -- it is simply what a path leaving the workspace looks like, and
+    // refusing it would take back the rule for the exact shape the rule was
+    // written to cover.
+    switch (path_safety.check(path)) {
+        .safe, .suspicious_pattern => {},
+        .dangerous_dir, .dangerous_file => return false,
+    }
+    const decided = store.decideFileAccessByPathPattern(cwd, .write, path) orelse return false;
+    return decided.action == .allow;
 }
 
 /// The copying-command half: walk the command's top-level pieces, and for
@@ -120,6 +200,7 @@ pub fn judgeCommand(
 fn copyDestinationOutside(
     cwd: []const u8,
     extra_dirs: []const []const u8,
+    store: ?*const permission_rules.Store,
     command: []const u8,
     scratch: []u8,
 ) ?Finding {
@@ -129,7 +210,7 @@ fn copyDestinationOutside(
         switch (piece.kind) {
             .separator => {
                 if (segment.destination()) |dest| {
-                    if (judgeDestination(cwd, extra_dirs, dest, scratch)) |finding| return finding;
+                    if (judgeDestination(cwd, extra_dirs, store, dest, scratch)) |finding| return finding;
                 }
                 segment = .{};
             },
@@ -147,7 +228,7 @@ fn copyDestinationOutside(
         }
     }
     if (segment.destination()) |dest| {
-        if (judgeDestination(cwd, extra_dirs, dest, scratch)) |finding| return finding;
+        if (judgeDestination(cwd, extra_dirs, store, dest, scratch)) |finding| return finding;
     }
     return null;
 }
@@ -155,6 +236,7 @@ fn copyDestinationOutside(
 fn judgeDestination(
     cwd: []const u8,
     extra_dirs: []const []const u8,
+    store: ?*const permission_rules.Store,
     dest: []const u8,
     scratch: []u8,
 ) ?Finding {
@@ -163,7 +245,7 @@ fn judgeDestination(
     if (unquoted.unresolvable) return null;
     if (unquoted.text.len == 0) return null;
     if (hasNoFileBehindIt(unquoted.text)) return null;
-    if (sandbox.resolvedPathWithinRoots(cwd, extra_dirs, unquoted.text)) return null;
+    if (!landsOutside(cwd, extra_dirs, store, unquoted.text)) return null;
     const target = copyInto(scratch, unquoted.text) orelse return null;
     return .{ .target = target, .origin = .copy_destination };
 }
@@ -368,13 +450,13 @@ const testing = std.testing;
 
 test "a redirect target inside the workspace is not a finding" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "echo hi > out.log", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "echo hi > out.log", &scratch);
     try testing.expect(finding == null);
 }
 
 test "a redirect target above the workspace is a finding" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "echo hi > ../out.log", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "echo hi > ../out.log", &scratch);
     try testing.expect(finding != null);
     try testing.expectEqual(Origin.redirect, finding.?.origin);
     try testing.expectEqualStrings("../out.log", finding.?.target);
@@ -382,7 +464,7 @@ test "a redirect target above the workspace is a finding" {
 
 test "a tee destination outside the workspace is a finding" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "echo hi | tee /var/log/out.log", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "echo hi | tee /var/log/out.log", &scratch);
     try testing.expect(finding != null);
     try testing.expectEqual(Origin.file_command, finding.?.origin);
 }
@@ -390,13 +472,13 @@ test "a tee destination outside the workspace is a finding" {
 test "an extra working directory covers a tee destination inside it" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
     const dirs = [_][]const u8{"/shared"};
-    const finding = try judgeCommand(testing.allocator, "/repo", &dirs, "echo hi | tee /shared/out.log", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &dirs, null, "echo hi | tee /shared/out.log", &scratch);
     try testing.expect(finding == null);
 }
 
 test "a cp destination outside the workspace is a finding" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "cp notes.txt /var/tmp/backup.txt", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "cp notes.txt /var/tmp/backup.txt", &scratch);
     try testing.expect(finding != null);
     try testing.expectEqual(Origin.copy_destination, finding.?.origin);
     try testing.expectEqualStrings("/var/tmp/backup.txt", finding.?.target);
@@ -404,13 +486,13 @@ test "a cp destination outside the workspace is a finding" {
 
 test "a cp destination inside the workspace is not a finding" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "cp -R notes.txt backup/notes.txt", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "cp -R notes.txt backup/notes.txt", &scratch);
     try testing.expect(finding == null);
 }
 
 test "a cp source outside the workspace is not a finding -- only the destination writes" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "cp /etc/hosts hosts.txt", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "cp /etc/hosts hosts.txt", &scratch);
     try testing.expect(finding == null);
 }
 
@@ -426,7 +508,7 @@ test "mv, install, ln and dd destinations are judged" {
         "sudo cp notes.txt /var/tmp/notes.txt",
     };
     for (cases) |command| {
-        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, command, &scratch);
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, command, &scratch);
         try testing.expect(finding != null);
     }
 }
@@ -438,7 +520,7 @@ test "a destination the shell only resolves at run time is left to the prompt" {
         "cp notes.txt /var/tmp/*.txt",
     };
     for (cases) |command| {
-        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, command, &scratch);
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, command, &scratch);
         try testing.expect(finding == null);
     }
 }
@@ -453,20 +535,20 @@ test "a destination with no file behind it is not a finding" {
         "cp notes.txt /dev/stdout",
     };
     for (cases) |command| {
-        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, command, &scratch);
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, command, &scratch);
         try testing.expect(finding == null);
     }
 }
 
 test "a real device file is still judged" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "dd if=notes.txt of=/dev/sda", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "dd if=notes.txt of=/dev/sda", &scratch);
     try testing.expect(finding != null);
 }
 
 test "a later segment's destination is judged too" {
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, "cp a b && mv b /var/tmp/c", &scratch);
+    const finding = try judgeCommand(testing.allocator, "/repo", &.{}, null, "cp a b && mv b /var/tmp/c", &scratch);
     try testing.expect(finding != null);
     try testing.expectEqualStrings("/var/tmp/c", finding.?.target);
 }
@@ -484,11 +566,11 @@ test "a symlink inside the workspace that resolves outside it is a finding" {
     defer testing.allocator.free(cwd);
 
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const escaping = try judgeCommand(testing.allocator, cwd, &.{}, "echo hi > escape/out.log", &scratch);
+    const escaping = try judgeCommand(testing.allocator, cwd, &.{}, null, "echo hi > escape/out.log", &scratch);
     try testing.expect(escaping != null);
     try testing.expectEqual(Origin.redirect, escaping.?.origin);
 
-    const contained = try judgeCommand(testing.allocator, cwd, &.{}, "echo hi > out.log", &scratch);
+    const contained = try judgeCommand(testing.allocator, cwd, &.{}, null, "echo hi > out.log", &scratch);
     try testing.expect(contained == null);
 }
 
@@ -505,7 +587,114 @@ test "a cp destination through an escaping symlink is a finding" {
     defer testing.allocator.free(cwd);
 
     var scratch: [std.fs.max_path_bytes]u8 = undefined;
-    const finding = try judgeCommand(testing.allocator, cwd, &.{}, "cp notes.txt escape/backup.txt", &scratch);
+    const finding = try judgeCommand(testing.allocator, cwd, &.{}, null, "cp notes.txt escape/backup.txt", &scratch);
     try testing.expect(finding != null);
     try testing.expectEqual(Origin.copy_destination, finding.?.origin);
+}
+
+/// A store holding exactly the rules a settings file would carry.
+fn storeWith(rules: []const struct { permission_rules.Action, []const u8 }) !permission_rules.Store {
+    var store = permission_rules.Store.init(testing.allocator);
+    errdefer store.deinit();
+    for (rules) |entry| {
+        try store.addSettingsFileRuleString(entry[0], .global, entry[1], "settings.json", "user");
+    }
+    return store;
+}
+
+test "an Edit allow rule naming the destination stands the floor down" {
+    // Docs: "The check covers your `Edit` allow and deny rules, protected
+    // paths, and the working directories." The sentence this floor enforces
+    // is about a `Bash` allow rule -- "An allow rule such as `Bash(tee *)`
+    // doesn't cover a destination outside the working directories" -- so an
+    // `Edit` rule that names the destination is the rule that DOES cover it,
+    // and refusing it anyway is a refusal the operator wrote a rule against.
+    //
+    // Black-box reference (claude 2.1.333, through the bench adapters):
+    // `allow: ["Bash(tee:*)", "Edit(//<dir>/**)"]` writes the file, and so do
+    // the `>` redirect and the `cp` destination forms.
+    // `/elsewhere` and not `/var/tmp`: an ALLOW rule must cover the path the
+    // write RESOLVES to, and `/var` is a symlink on macOS, so a rule written
+    // at the link would be testing that asymmetry instead of this seam.
+    var store = try storeWith(&.{.{ .allow, "Edit(//elsewhere/out/**)" }});
+    defer store.deinit();
+
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const cases = [_][]const u8{
+        "echo hi | tee /elsewhere/out/out.log",
+        "echo hi > /elsewhere/out/out.log",
+        "echo hi >> /elsewhere/out/out.log",
+        "cp notes.txt /elsewhere/out/backup.txt",
+        "mv notes.txt /elsewhere/out/notes.txt",
+        "dd if=notes.txt of=/elsewhere/out/copy.bin",
+    };
+    for (cases) |command| {
+        const covered = try judgeCommand(testing.allocator, "/repo", &.{}, &store, command, &scratch);
+        try testing.expect(covered == null);
+        // Same command, no store: the floor is what refuses it.
+        const uncovered = try judgeCommand(testing.allocator, "/repo", &.{}, null, command, &scratch);
+        try testing.expect(uncovered != null);
+    }
+
+    // A destination the rule does NOT name is still a finding.
+    const unnamed = try judgeCommand(testing.allocator, "/repo", &.{}, &store, "echo hi | tee /elsewhere/other/out.log", &scratch);
+    try testing.expect(unnamed != null);
+}
+
+test "a tool-wide Edit allow rule does not stand the floor down" {
+    // The bare name is the FILE TOOLS' outside-the-workspace grant
+    // (`Store.widensToolOutsideWorkspace`), and `Edit(*)` "pre-approve[s] the
+    // tool only in the working directories". Black-box reference:
+    // `allow: ["Bash(tee:*)", "Edit"]` refuses a tee one level above the
+    // checkout, exactly as `allow: ["Bash(tee:*)"]` alone does.
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const tool_wide = [_][]const u8{ "Edit", "Edit(*)", "Write", "*" };
+    for (tool_wide) |rule| {
+        var store = try storeWith(&.{.{ .allow, rule }});
+        defer store.deinit();
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, &store, "echo hi | tee /elsewhere/out/out.log", &scratch);
+        try testing.expect(finding != null);
+    }
+}
+
+test "a deny or ask rule over the destination leaves the floor standing" {
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const non_allow = [_]permission_rules.Action{ .deny, .ask };
+    for (non_allow) |action| {
+        var store = try storeWith(&.{.{ action, "Edit(//elsewhere/out/**)" }});
+        defer store.deinit();
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, &store, "echo hi | tee /elsewhere/out/out.log", &scratch);
+        try testing.expect(finding != null);
+    }
+
+    // And a deny outranks an allow over the same path, as everywhere else.
+    var both = try storeWith(&.{
+        .{ .allow, "Edit(//elsewhere/out/**)" },
+        .{ .deny, "Edit(//elsewhere/out/out.log)" },
+    });
+    defer both.deinit();
+    const denied = try judgeCommand(testing.allocator, "/repo", &.{}, &both, "echo hi | tee /elsewhere/out/out.log", &scratch);
+    try testing.expect(denied != null);
+}
+
+test "an Edit allow rule does not stand the floor down for a protected path" {
+    // "Some calls still aren't pre-approved, such as writes to protected
+    // paths." The floor holds over credential and shell-startup material
+    // whatever rule names it, which is the same carve-out the file tools'
+    // bare-name grant has.
+    var store = try storeWith(&.{
+        .{ .allow, "Edit(//home/u/.ssh/**)" },
+        .{ .allow, "Edit(//home/u/.aws/**)" },
+    });
+    defer store.deinit();
+
+    var scratch: [std.fs.max_path_bytes]u8 = undefined;
+    const cases = [_][]const u8{
+        "echo key | tee /home/u/.ssh/authorized_keys",
+        "cp notes.txt /home/u/.aws/credentials",
+    };
+    for (cases) |command| {
+        const finding = try judgeCommand(testing.allocator, "/repo", &.{}, &store, command, &scratch);
+        try testing.expect(finding != null);
+    }
 }

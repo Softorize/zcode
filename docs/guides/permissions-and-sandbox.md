@@ -496,13 +496,42 @@ Five details are worth knowing:
   are confined by its own write set and neither session's `--add-dir` widens
   the other's jail.
 
-With the sandbox **off** — the default — none of this applies to Bash: a shell
-command is gated by the permission layer and by nothing else, which is why
+With the sandbox **off** — the default — none of *this* applies to Bash: no OS
+jail confines a shell command, which is why
 `permissions.blockWritesOutsideWorkingDirectories` says in its own entry that
 it "doesn't limit shell commands" and points at sandboxing for that. zcode's
 file tools (`Write`, `Edit`, `NotebookEdit`, `Read`, `Grep`, `Glob`, …) are a
 separate boundary that is enforced in process, needs no OS sandbox, and
 honours the same additional-directory list.
+
+What that sentence does **not** mean is that a shell command may write
+anywhere. The permission layer has its own working-directory check on the
+files a Bash command writes — a `>`/`>>` redirect target, a `tee`
+destination, a `sed -i` file, and the destination of a `cp`, `mv`, `install`,
+`ln` or `dd of=`. Per the permissions docs' "Redirections" section that check
+"covers your `Edit` allow and deny rules, protected paths, and the working
+directories", and "an allow rule such as `Bash(tee *)` doesn't cover a
+destination outside the working directories". So:
+
+- `allow: ["Bash(tee:*)"]` runs the command but does not approve a
+  destination outside the working directories; the write is asked about where
+  there is somebody to ask and refused in a `-p` run, in **every** permission
+  mode including `bypassPermissions`.
+- The two things that *do* cover such a destination are the ones the same
+  sentence names: an additional working directory (`--add-dir`,
+  `additionalDirectories`), and an `Edit` allow rule whose pattern names the
+  path — `allow: ["Bash(tee:*)", "Edit(//var/log/**)"]` writes
+  `/var/log/build.log`. A bare `Edit` is not one of them: the bare-name grant
+  widens the *file tools* (see "Allow a file tool outside the working
+  directories"), not a shell write target. Neither is a rule over a protected
+  path, which stays refused.
+- `blockWritesOutsideWorkingDirectories` genuinely does not enter into it,
+  in either direction: it takes back the file tools' bare-name grant, and
+  setting it changes nothing about a Bash write target.
+
+A path the shell only produces at run time (`$OUT/x`, a glob) is not judged by
+this check at all — nothing can prove it leaves the workspace — but it already
+needs approval for being unresolvable.
 
 ### Shell isolation fails closed
 

@@ -943,6 +943,54 @@ pub const Store = struct {
         access: FileAccess,
         path: []const u8,
     ) ?DecideResult {
+        return self.decideFileAccessFiltered(cwd, access, path, false);
+    }
+
+    /// `decideFileAccess` restricted to the rules that name a real path
+    /// PATTERN: a tool-wide entry -- a bare `Edit`, or an `Edit(*)` -- takes
+    /// no part in the answer.
+    ///
+    /// For the one caller that needs the narrower question: the
+    /// working-directory floor on a Bash command's write targets
+    /// (`core/bash_write_containment.zig`). That floor is the documented
+    /// sentence "an allow rule such as `Bash(tee *)` doesn't cover a
+    /// destination outside the working directories", and the rule that DOES
+    /// cover such a destination is an `Edit` rule naming it -- "The check
+    /// covers your `Edit` allow and deny rules, protected paths, and the
+    /// working directories."
+    ///
+    /// The tool-wide spellings are excluded because neither carries that
+    /// grant. `Edit(*)` is explicit in the docs ("With an `Edit(*)`,
+    /// `Write(*)`, or `NotebookEdit(*)` allow rule, you pre-approve the tool
+    /// only in the working directories"), and the bare-name grant that DOES
+    /// widen the boundary ("write the bare name of each tool you want") is a
+    /// grant to the FILE TOOLS -- `Store.widensToolOutsideWorkspace`, read by
+    /// `agent_tools.bareAllowRuleWidensTool`, which judges a tool call's own
+    /// path argument. A bare `Edit` does not stand the shell floor down;
+    /// black-box: `allow: ["Bash(tee:*)", "Edit"]` with a destination one
+    /// level above the checkout is refused, while the same run with
+    /// `Edit(//<that directory>/**)` writes the file.
+    ///
+    /// Deny and ask still outrank allow, and a tool-wide DENY still denies
+    /// here, because excluding it would turn `deny: ["Edit"]` into a pass.
+    pub fn decideFileAccessByPathPattern(
+        self: *const Store,
+        cwd: []const u8,
+        access: FileAccess,
+        path: []const u8,
+    ) ?DecideResult {
+        return self.decideFileAccessFiltered(cwd, access, path, true);
+    }
+
+    fn decideFileAccessFiltered(
+        self: *const Store,
+        cwd: []const u8,
+        access: FileAccess,
+        path: []const u8,
+        /// Skip an ALLOW rule that names no path pattern. Deny and ask are
+        /// unaffected: a floor that ignored `deny: ["Edit"]` would be a hole.
+        allow_needs_pattern: bool,
+    ) ?DecideResult {
         const tool: []const u8 = switch (access) {
             .read => "Read",
             .write => "Edit",
@@ -961,6 +1009,9 @@ pub const Store = struct {
                 if (rule.negated) continue;
                 if (!scopeMatches(rule.scope, cwd)) continue;
                 if (!ruleToolCovers(rule, tool, false, .{})) continue;
+                const tool_wide = rule.args_contains.len == 0 or
+                    std.mem.eql(u8, rule.args_contains, "*");
+                if (allow_needs_pattern and want == .allow and tool_wide) continue;
                 // A tool-wide rule (a bare `Read`, or a `*` content) covers
                 // every path this tool could touch.
                 if (rule.args_contains.len > 0 and
@@ -7119,6 +7170,58 @@ test "bench-r9: decideFileAccess splits the Read half from the Edit half" {
     // An allow rule for the Bash TOOL is not a file rule, and an unrelated
     // path is covered by nothing.
     try testing.expect(store.decideFileAccess("/ws", .write, "/ws/other.txt") == null);
+}
+
+test "bench-r24-r2: decideFileAccessByPathPattern ignores a tool-wide ALLOW only" {
+    // The shell write floor's question: does an `Edit` rule NAMING this path
+    // pre-approve it outside the working directories? Documented: "The check
+    // covers your `Edit` allow and deny rules, protected paths, and the
+    // working directories", while `Edit(*)` "pre-approve[s] the tool only in
+    // the working directories" and the bare name widens the FILE TOOLS.
+    //
+    // Black-box reference (claude 2.1.333, bench adapters): with
+    // `allow: ["Bash(tee:*)", "Edit"]` a tee one level above the checkout is
+    // refused; with `allow: ["Bash(tee:*)", "Edit(//<that dir>/**)"]` it
+    // writes the file.
+    //
+    // `/elsewhere` rather than a real directory on purpose: an ALLOW rule
+    // has to cover the path the write RESOLVES to, and `/var` and `/tmp` are
+    // symlinks on macOS, so a rule written at the link would be a test of
+    // that asymmetry rather than of this filter.
+    const alloc = testing.allocator;
+
+    var named = Store.init(alloc);
+    defer named.deinit();
+    try named.addSettingsFileRuleString(.allow, .global, "Edit(//elsewhere/out/**)", "settings.json", "user");
+    try testing.expectEqual(
+        Action.allow,
+        named.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/out/out.log").?.action,
+    );
+    try testing.expect(named.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/other/out.log") == null);
+
+    var bare = Store.init(alloc);
+    defer bare.deinit();
+    try bare.addSettingsFileRuleString(.allow, .global, "Edit", "settings.json", "user");
+    // `decideFileAccess` still answers allow -- that is the question the file
+    // tools ask -- but the pattern-only form does not.
+    try testing.expectEqual(Action.allow, bare.decideFileAccess("/ws", .write, "/elsewhere/out/out.log").?.action);
+    try testing.expect(bare.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/out/out.log") == null);
+
+    var star = Store.init(alloc);
+    defer star.deinit();
+    try star.addSettingsFileRuleString(.allow, .global, "Edit(*)", "settings.json", "user");
+    try testing.expect(star.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/out/out.log") == null);
+
+    // A tool-wide DENY still denies: excluding it would turn `deny: ["Edit"]`
+    // into a pass through the floor.
+    var denied = Store.init(alloc);
+    defer denied.deinit();
+    try denied.addSettingsFileRuleString(.deny, .global, "Edit", "settings.json", "user");
+    try denied.addSettingsFileRuleString(.allow, .global, "Edit(//elsewhere/out/**)", "settings.json", "user");
+    try testing.expectEqual(
+        Action.deny,
+        denied.decideFileAccessByPathPattern("/ws", .write, "/elsewhere/out/out.log").?.action,
+    );
 }
 
 test "bench-r9-r2: anyFileRuleCouldMatch answers the path-free question" {

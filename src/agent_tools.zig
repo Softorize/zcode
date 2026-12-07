@@ -2974,6 +2974,19 @@ fn worktreeCommandGate(ctx: *ToolExecContext, name: []const u8, args: []const u8
 /// refusal in a run with no approver, which is the row the benchmark
 /// scenario and every `-p` run exercise.
 ///
+/// What the floor DOES take an answer from, so it is not a refusal with no
+/// way out: `--add-dir` / `additionalDirectories`, and an `Edit` rule naming
+/// the destination -- the first sentence above lists "your `Edit` allow and
+/// deny rules" in the same breath as "the working directories", and only the
+/// `Bash` rule is the one it goes on to say does not cover a destination.
+/// `ctx.permission_rules` is passed in for exactly that, and
+/// `bash_write_containment` asks it the narrow pattern-only question (a bare
+/// `Edit` is the FILE TOOLS' grant and does not stand this floor down; the
+/// module comment carries the black-box evidence for both halves).
+/// `permissions.blockWritesOutsideWorkingDirectories` is deliberately not
+/// read: its own entry says it "doesn't limit shell commands", and the
+/// reference's behaviour does not change when it is set.
+///
 /// `core/bash_write_containment.zig` decides what the command writes and
 /// whether it lands outside; this function only turns its verdict into the
 /// approval flow.
@@ -2989,6 +3002,7 @@ fn bashWriteContainmentGate(ctx: *ToolExecContext, name: []const u8, args: []con
         ctx.allocator,
         ctx.cwd,
         ctx.additional_directories,
+        ctx.permission_rules,
         command,
         &scratch,
     )) orelse return null;
@@ -2999,7 +3013,7 @@ fn bashWriteContainmentGate(ctx: *ToolExecContext, name: []const u8, args: []con
         const output = try std.fmt.allocPrint(
             ctx.allocator,
             "{s} denied by the working-directory check: {s} '{s}' resolves outside the working directories, and no allow rule covers a destination outside them. " ++
-                "Write inside {s} instead, or ask the user to start the session with --add-dir for that location.",
+                "Write inside {s} instead, or ask the user to start the session with --add-dir for that location or to add an Edit allow rule naming it.",
             .{ name, finding.origin.describe(), finding.target, ctx.cwd },
         );
         notePermissionDenial(ctx.*, name, args, output, .mode_verdict);
