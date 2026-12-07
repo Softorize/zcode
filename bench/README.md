@@ -115,7 +115,31 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 739 / 739 = 100%** (zcode 0.12.102, reference `claude` 2.1.333).
+**Current score: 766 / 766 = 100%** (zcode 0.12.103, reference `claude` 2.1.333).
+Round 24 closed all 13 ids left open by the completeness pass before it (`b43ccdb`,
+whose subject line repeats "twenty-second" but is the twenty-third) and
+added 3 scenarios of its own, taking the suite 763 -> 766; the ratchet went from
+750 to 766 with nothing removed. Its six lanes were mostly about judging a path
+by what it resolves to rather than by the string that was asked for: a rule's
+`paths:` globs were handed to the skill-visibility matcher, whose `*` crosses
+`/`, so most of the documented pattern table did not hold; the auto-attached
+file context did no symlink resolution at all despite a comment claiming it did,
+so a link inside the workspace pointing outside it leaked its target into every
+request of the run; and a Bash write destination outside the working directories
+had no containment floor under it in any permission mode. Elsewhere: three Bash
+classification answers were wrong before any rule spoke (`xargs`, a
+`2>/dev/null` redirect, and the empty-workspace guard); a plugin manifest's
+sub-objects were never validated and a refused one in an installed root took
+every sibling plugin down with it; the stream-json `system/init` event published
+no `capabilities` array and an `interrupt` was answered with an empty success
+payload rather than the documented receipt; `--resume <id>` resumed an arbitrary
+copy when two other projects held that id; and a `SessionEnd` hook the user had
+just installed was killed inside the loader before its first line. See the
+0.12.103 section of `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores
+**61 / 61 = 100%** of its scored scenarios separately (all 66 pass; five are
+`scored: false`).
+
+The round before it scored **739 / 739 = 100%** (zcode 0.12.102).
 Round 23 closed all 13 ids left open by the twenty-second completeness pass, and
 the ratchet went from 726 to 739 with nothing removed. Its six lanes were about
 what a hook is handed and how long a session waits for one (`Stop` and
@@ -128,9 +152,8 @@ the two empty inventory arrays in the stream-json `system:init` event, an
 defaulting, a plugin manifest's `commands` key being read in none of its three
 documented shapes, the first gateway hint header, and a bare Esc at the prompt
 being decided by a 50 ms clock rather than by the input burst. See the 0.12.102
-section of
-`CHANGELOG.md`. The interactive tier (`bench/tui/`) scores **61 / 61 = 100%**
-of its scored scenarios separately (all 66 pass; five are `scored: false`).
+section of `CHANGELOG.md`.
+
 Round 1 of the parity loop took this from 70 to 195/197; a completeness pass then
 added 24 scenarios for documented behaviour nothing covered, and round 2 added a
 25th (`api-retry-event-announces-the-retry-while-streaming`, where a review found

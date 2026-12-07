@@ -4,6 +4,260 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 24 (0.12.103)
+
+Round 24 of the parity loop, six lanes, all merged. Every item below is a
+zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+Two of this round's lanes are about judging a path by what it resolves to
+rather than by the string that was asked for. A rule's `paths:` globs were
+handed to the skill-visibility matcher, whose `*` crosses `/`, so most of the
+documented pattern table did not hold; the auto-attached file context did no
+symlink resolution at all despite a comment claiming it did, so a link inside
+the workspace pointing outside it leaked its target into every request of the
+run; and a Bash write destination outside the working directories had no
+containment floor under it in any permission mode. Elsewhere: three Bash
+classification answers were wrong before any rule spoke (`xargs`, a
+`2>/dev/null` redirect, and the empty-workspace guard); a plugin manifest's
+sub-objects were never validated and a refused one in an installed root took
+every sibling plugin down with it; `--resume <id>` resumed an arbitrary copy
+when two other projects held that id; and a `SessionEnd` hook the user had just
+installed was killed inside the loader before its first line.
+
+#### A rule's `paths:` globs, and what puts a file in focus
+
+- Fixed: a rule's `paths:` glob now means what the documented pattern table
+  says -- brace expansion (`src/**/*.{ts,tsx}`), `**` across segments including
+  none, `*` and `?` that stop at a path separator, backslash escapes, bracket
+  expressions, and a leading `/` that anchors the pattern at the rule's base
+  directory so `/*.md` matches `top.md` but not `docs/note.md`. The globs are
+  now their own dialect in `src/core/rule_path_glob.zig` instead of being
+  handed to `skill_visibility.globMatch`, whose `*` crosses `/` and which skill
+  visibility, `matchesAnyPath` and `claudeMdExcludes` still rely on. Brace
+  expansion runs under a per-rule budget (1,000 patterns / 4 MiB); an overrun
+  uses the pattern unexpanded. Parse also stopped rewriting the pattern -- the
+  trailing `/**` strip is gone, so a rule's recorded globs read as the author
+  wrote them and only the matcher knows a trailing `**` also names its own
+  directory.
+- Fixed: a `paths:` pattern with a `[` that cannot be read as a bracket
+  expression now matches nothing, as documented, instead of scoping the rule to
+  a directory of that literal name -- and the rule's other patterns keep
+  working rather than the whole rule being dropped.
+- Fixed: a path-scoped rule, and a subdirectory `CLAUDE.md`, now load after
+  Claude views a matching file with a Bash read such as `cat src/app.ts`, not
+  only after a Read, Write or Edit. `recordFileFocusFromToolCall` routes a
+  `Bash` call to `bash_file_access.viewedFile`, whose one-file-no-pipes answer
+  is deliberately all that counts, so `grep -r . src` does not widen the gate.
+
+#### Containment is decided on the resolved path
+
+- feat(core): `sandbox.resolvedPathWithinRoots` is the single containment
+  predicate for callers that judge a path found outside a tool's argument blob,
+  requiring both the lexical and the physical resolution to agree -- the
+  lexical one collapses `..` for a path nothing on disk resolves, the physical
+  one asks the kernel so a symlink component is followed the way the open will
+  follow it and a root reached through a symlink (macOS `/tmp` ->
+  `/private/tmp`) still matches.
+- fix(context): the auto-attached file context resolves a path before it
+  injects the bytes, so a symlink inside the workspace that points outside it
+  no longer leaks its target into every request of the run. The old code
+  carried a comment claiming best-effort symlink resolution and did none: it
+  duped the lexically joined path and string-compared it against the cwd, so
+  the first 8 KiB went into every request with no tool call for any permission
+  gate to refuse. Both injection surfaces (`addPromptReferencedFiles`,
+  `addToolReferencedFiles`) route through the one function, and a contained
+  file is still attached.
+- fix(permissions): a Bash write target that resolves outside the working
+  directories is refused in every permission mode, even when an allow rule
+  covers the command and the OS sandbox is off -- redirect targets, tee
+  destinations, `sed -i` files and `cp`/`mv`/`install`/`ln`/`dd of=`
+  destinations alike. The new `bashWriteContainmentGate` sits beside
+  `criticalPathRemovalGate` and `worktreeCommandGate`, above every approval
+  short-circuit, so it holds under `bypassPermissions` too; it prompts where
+  anyone can be asked and refuses where nobody can. Targets with no file behind
+  them (`/dev/null`, the descriptor forms) and destinations the shell only
+  produces at run time (`$OUT/x`, globs) are deliberately left alone.
+- src/core/permission_rules.zig: new `Store.decideFileAccessByPathPattern` --
+  `decideFileAccess` with a tool-wide ALLOW (bare `Edit`, `Edit(*)`, `*`)
+  filtered out, deny and ask unchanged, so a floor that reads it cannot be
+  stood down by a rule that names no path and cannot be walked past by
+  `deny: ["Edit"]`.
+- src/core/bash_write_containment.zig: `judgeCommand` takes
+  `?*const permission_rules.Store`; one `landsOutside` predicate answers every
+  target shape (redirect, `tee`/`sed -i` operand, `cp`/`mv`/`install`/`ln`/
+  `dd` destination) with "outside the working directories AND no `Edit` rule
+  naming it". A protected path (path_safety `.dangerous_dir`/`.dangerous_file`)
+  is never stood down by a rule; a `.suspicious_pattern` (`..` or a three-dot
+  component) is not in that class, since that is simply what an outside path
+  looks like.
+- src/agent_tools.zig: `bashWriteContainmentGate` passes
+  `ctx.permission_rules`; the headless refusal names the two escape hatches
+  (`--add-dir`, an `Edit` allow rule naming the path).
+  `permissions.blockWritesOutsideWorkingDirectories` stays deliberately unread,
+  with the reference evidence recorded at the call site.
+- docs/guides/permissions-and-sandbox.md: the "With the sandbox off" paragraph
+  separates "no OS jail confines a shell command" from "the permission layer
+  still checks a Bash command's write targets", lists the write shapes it
+  covers, names the two things that cover an outside destination and the two
+  that do not (a bare `Edit`, a rule over a protected path), and states that
+  `blockWritesOutsideWorkingDirectories` does not enter into it in either
+  direction.
+
+#### Three Bash answers given before any rule spoke
+
+- fix(permissions): bare `xargs` is now stripped before a Bash rule is
+  matched, in both directions, so `deny: ["Bash(touch:*)"]` refuses
+  `xargs touch f` even under `allow: ["Bash(xargs:*)"]`, and `Bash(grep *)`
+  matches `xargs grep pattern`. An `xargs` that carries its own flags is still
+  matched as an `xargs` command, so rules written for the inner command do not
+  cover it -- the token after an option may be the option's value, which is the
+  whole of why a leading `-` is the test.
+- fix(permissions): a redirect whose target is `/dev/null` no longer takes a
+  command out of the built-in read-only set, so the documented
+  `cd app; grep -r pattern . 2>/dev/null` runs without a prompt. `/dev/null`
+  exactly -- `/dev/sda`, an expansion and a glob still need approval, and
+  `<<`/`<<<` (inline data) and `>&`/`<&` (fd duplication) are excluded.
+- fix(tools): the empty-workspace exploration guard no longer refuses a shell
+  command that names an existing path, so `ls notes/*.md` runs instead of
+  coming back as steering text -- the carve-out the guard's tool-name branch
+  has had since round 20, now applied to its shell branch. Naming the workspace
+  root, or no path at all, is still treated as whole-workspace discovery.
+
+#### Plugin manifests, and what the init event advertises
+
+- plugins: a plugin manifest's strict sub-objects are validated. An
+  unrecognized key inside a `userConfig` option, a `channels` entry, an
+  `lspServers` config or a `monitors` entry now refuses the manifest and the
+  plugin does not load -- previously every such key was silently ignored at
+  every depth, so a manifest the loader could not validate still had its
+  `hooks/hooks.json` run. The check runs before anything is read out of the
+  manifest, so a refused manifest contributes no hook matcher, no MCP server
+  and no command preamble. An unrecognized TOP-LEVEL key is still stripped and
+  the plugin still loads, as documented.
+- plugins: a refused manifest in an installed plugins root no longer aborts the
+  whole directory scan, so one broken `plugin.json` no longer hides every other
+  installed plugin (or exits `zcode plugins list` non-zero). The docs say "the
+  plugin doesn't load", not "no plugin loads".
+- fix(plugins): a refused manifest in an auto-discovered plugin root is
+  recorded in `plugin_errors` instead of vanishing -- `appendPluginsFromRoot`
+  now takes the same `errors: ?*LoadErrorList` the `--plugin-dir` path has
+  always taken, for all three roots (user, workspace, `~/.claude/plugins`).
+- fix(plugins): the two previously silent refusal arms of `parseManifestFile`
+  (manifest is not a JSON object; manifest has no `name` string) now name the
+  offending file on stderr with a one-line remedy, like the invalid-JSON arm.
+- fix(plugins list): `zcode plugins list` prints every plugin that loaded and
+  then exits 1 again when a manifest was refused (`renderListWithErrors`),
+  restoring the `scripts/ci/cli_smoke.sh` Pass-40 signal without reviving the
+  old behaviour where one broken manifest aborted the whole walk. A
+  `--plugin-dir` that names nothing still does not fail the command.
+- fix(plugins): inside a `--plugin-dir` folder of plugins, a subfolder whose
+  manifest is refused is reported against that subfolder and counts as the
+  folder having been handled, instead of being skipped silently and then blamed
+  on the parent folder for having no manifest.
+- headless: the stream-json `system/init` event carries a `capabilities` array
+  naming the protocol behaviours this build implements, so a host can
+  feature-detect instead of comparing version strings. It lists
+  `interrupt_receipt_v1` only; the other four documented values are absent
+  because nothing in the tree implements them.
+- sdk: an `interrupt` control_request is answered with the documented
+  `SDKControlInterruptResponse` receipt (`still_queued`) instead of an empty
+  success payload. The array is empty because the dispatch loop reads one line
+  and runs that turn to completion before reading the next, so nothing can be
+  pending when an interrupt arrives.
+
+#### A session id two other projects hold
+
+- sessions: `--resume <session-id>` now reports not-found when more than one
+  *other* project holds a transcript under that id, instead of resuming
+  whichever copy the directory iterator yielded first. `Store.findInAnyProject`
+  returned the first `<zcode_home>/projects/*` bucket whose `<id>.jsonl`
+  existed -- it neither counted the matches nor looked inside the file -- so a
+  hand-copied duplicate exited 0 having sent one model request built from an
+  arbitrary copy: one checkout's history crossing silently into another. The
+  scan now visits every bucket, counts the ones that hold a conversation, and
+  returns a match only when that count is exactly one; otherwise the existing
+  not-found refusal fires, upstream of the agent loop, with no request built.
+  The order above the scan is unchanged -- the current project's bucket is still
+  checked first and still wins.
+- sessions: "with messages" is what decides whether a bucket counts as holding
+  the id. A new `Store.transcriptHoldsMessages` reads a candidate through the
+  same `decodeRecordLine` + `flattenMessageContent` pair `load` replays a row
+  with, so an empty file, a metadata-only one, or one of nothing but thinking
+  blocks and `compact_boundary` markers is not a holder: it neither resolves an
+  id on its own nor masks the single bucket that does hold the conversation. It
+  fails toward "not a holder", which ends in a refusal rather than in the wrong
+  conversation being answered from.
+- sessions: `--all-projects` is no longer a way around that refusal. It widens
+  the session *listing* to every bucket, which sees a duplicate as two rows
+  carrying the same id and matches the first of them exactly, so
+  `resolveResumeSubject`'s fuzzy arm would have returned an id that
+  `sessionPath` deliberately refuses -- and the turn would then have run with
+  its history silently empty, which is worse than the bug being fixed. A
+  listing match now only stands when the store can still say which file it is.
+- src/session/store.zig: `transcriptHoldsMessages` does not slurp the whole
+  candidate transcript; it reads a bounded prefix via `readPositionalAll` with
+  a growing 64 KiB -> 256 KiB -> 1 MiB window and stops at the first holder
+  row. A new `holder_scan_cap` (1 MiB) documents why the budget is a scan
+  budget and deliberately unrelated to `max_session_bytes`, and why the callers
+  (`findInAnyProject` <- `ownedSessionPath` <- `sessionPath`/`sidecarPath`) make
+  this a hot path. The per-row holder test is lifted verbatim into
+  `prefixHoldsMessage`, semantics unchanged. As a side effect a transcript
+  larger than the old hardcoded 256 MiB limit can be resolved cross-project
+  again (`readFileAlloc` returned `error.StreamTooLong`, which
+  `catch return false` turned into "not a holder").
+
+#### A hook killed inside the loader, and a benchmark guard that miscounted
+
+- fix(hooks): a `SessionEnd` hook is no longer killed inside the loader. The
+  exit budget bounded the hook's whole wall clock, including the operating
+  system creating the process -- which on macOS costs 1.3-1.9s the first time a
+  given hook script is executed, more than the entire documented 1.5-second
+  default, and serializes across concurrent processes. A freshly installed
+  `SessionEnd` hook therefore silently did not run at all. Process creation now
+  has its own bounded allowance that the budget does not cover; the budget
+  still decides when a hook that is actually running is cut off, and a session
+  can be held open at exit by at most budget + allowance. The round-23 section
+  below is corrected to match.
+- src/core/hooks.zig: `sessionEndBudgetEnvMs` returns null for `0` -- a value
+  that states no budget is ignored like an unparseable one, so the
+  default-and-raise rule stands. The doc comment records the black-box
+  observations behind it, the round-23 env-precedence test's `0` arm is
+  corrected from 0 to 30000, and a new test pins the contract the guide now
+  states: budget + ONE allowance per dispatch, charged down across hooks, never
+  a second budget.
+- docs/guides/hooks.md: the `SessionEnd` exit budget section states the real
+  contract -- the budget bounds how long a hook RUNS, one process-creation
+  allowance of up to 1s sits on top (worst case budget + 1s, so an operator's
+  2500 bounds the exit at 3.5s), it is one per dispatch, never a grant to a
+  hook's body, and `command`/`script` only; `0` does not mean "exit now".
+- bench(live): the two-investigations-one-answer anti-dump guard counts
+  enumerated modules instead of substrings, so answering "mod00 through mod06
+  and mod08 through mod11" -- the most concise correct phrasing -- no longer
+  reads as a dump of four modules. A span counts once; a comma, an "and" or a
+  bullet still counts each name, so both dump shapes are rejected as before.
+  `span_joiner()` rejects a dash-family joiner that opens a line (a markdown
+  bullet is not a range dash) and `enumerated_modules` absorbs at most ONE span
+  link instead of an unbounded chain. Pinned by four registered cases --
+  `range-notation-for-the-others` (pass) and three fail cases: the canonical
+  `-`-bulleted dump of twelve bare module paths, the same names ` - `-joined on
+  one line, and the comma-enumerated dump. `bench/live/README.md`'s
+  two-investigations paragraph is rewritten (it asserted that a bullet does not
+  join a span, the opposite of the observed behaviour) and the case count goes
+  forty-seven -> fifty-one.
+
+#### Benchmark and version
+
+- bench: three new scenarios, taking the scripted suite 763 -> 766. Two are the
+  permissions pair that separates "a rule that names the path" from "a rule
+  that names the tool"
+  (`edit-allow-rule-covers-a-tee-target-outside-the-working-directories`,
+  `a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories`);
+  the third is `hooks/sessionend-hooks-timeout-env-zero-is-ignored`. All three
+  are reference-calibrated and registered in `reference_status.json` and
+  `baseline.json`.
+- chore: version 0.12.102 -> 0.12.103.
+
 ### Parity benchmark, round 23 (0.12.102)
 
 Round 23 of the parity loop, six lanes, all merged. Every item below is a

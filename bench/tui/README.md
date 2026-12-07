@@ -418,11 +418,14 @@ picker's chosen session has to carry the earlier session's own planted prompt
 into the next request. For the other five, each scenario's `notes` records
 which discriminator was looked for and why it does not exist.
 
-**Current: 60 / 61 = 98%** (zcode 0.12.96, reference `claude` 2.1.333), with
+**Current: 61 / 61 = 100%** (zcode 0.12.103, reference `claude` 2.1.333), with
 five more scenarios passing outside the denominator because they are
-`scored: false`. The reference passes all 66; zcode passes 65 of them.
+`scored: false`. The reference passes all 66; zcode passes all 66 too, and the
+baseline holds at 66 ids. This line was last stated at 60 / 61 for binary
+0.12.96 and had gone stale: the tier has been at 61 / 61 since round 18, which
+is the figure `bench/README.md` has been carrying.
 
-The round before this one reported 46 / 61 = 75% (51/66) for binary 0.12.94.
+Round 17 reported 46 / 61 = 75% (51/66) for binary 0.12.94.
 Round 17 of the parity loop closed fourteen of the fifteen open failures at the
 root. Six causes, two of which were not what the gaps table above had
 predicted: the documented chords `Ctrl+A`, `Ctrl+E`, `Ctrl+K`, `Ctrl+Y` and
