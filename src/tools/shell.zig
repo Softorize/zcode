@@ -20,6 +20,7 @@ const env_mod = @import("../core/env.zig");
 const env_validation = @import("../core/env_validation.zig");
 const config_mod = @import("../core/config.zig");
 const tmux_socket = @import("../core/tmux_socket.zig");
+const trace_context = @import("../core/trace_context.zig");
 const streaming_child = @import("../core/streaming_child.zig");
 
 /// reliability-06: the cancel probe handed to `streaming_child`. Reads the
@@ -1809,7 +1810,10 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     //     that it marks EVERY subprocess, and a `run_in_background: true` that
     //     silently unmarked the child would be exactly the one-path-only
     //     export the marker exists to rule out. It rides the same `env`
-    //     prefix, as an operand assignment.
+    //     prefix, as an operand assignment, and CLAUDE_PID rides with it --
+    //     "Bash and PowerShell tool commands" is the documented spawn family,
+    //     and the pkill guard the pid feeds matters most on a command that
+    //     keeps running after the turn.
     //
     // The sandbox env map is the remaining gap: a backgrounded command under
     // an enforced profile still inherits the parent environment, because
@@ -1841,12 +1845,12 @@ pub fn buildBackgroundCommandStringWithSnapshot(
     return cmd_buf.toOwnedSlice();
 }
 
-/// Render the `/usr/bin/env [-u NAME]... CLAUDECODE=1 ` prefix that carries
-/// both environment seams into a child we can only reach through a command
-/// STRING -- the `run_in_background` and `Monitor` paths, whose spawn goes
-/// through `task.taskRun` or `nohup` and takes no env map. The subprocess env
-/// scrub supplies the `-u` names; the documented subprocess marker is the
-/// operand assignment.
+/// Render the `/usr/bin/env [-u NAME]... CLAUDECODE=1 CLAUDE_PID=<pid> `
+/// prefix that carries both environment seams into a child we can only reach
+/// through a command STRING -- the `run_in_background` and `Monitor` paths,
+/// whose spawn goes through `task.taskRun` or `nohup` and takes no env map.
+/// The subprocess env scrub supplies the `-u` names; the documented subprocess
+/// marker and the documented parent pid are the operand assignments.
 ///
 /// It is ONE `env` invocation, and it is always an `env` invocation even with
 /// nothing to unset, because this prefix is not free to be a bare `NAME=value`
@@ -1989,7 +1993,20 @@ fn renderBackgroundEnvPrefix(
     // The marker goes after the `-u` flags, where `env` expects its operands.
     // Name and value are compile-time constants from `core/env.zig`, so there
     // is nothing here a hostile environment could inject.
-    try buf.appendSlice(" " ++ env_mod.SUBPROCESS_MARKER_NAME ++ "=" ++ env_mod.SUBPROCESS_MARKER_VALUE ++ " ");
+    try buf.appendSlice(" " ++ env_mod.SUBPROCESS_MARKER_NAME ++ "=" ++ env_mod.SUBPROCESS_MARKER_VALUE);
+    // CLAUDE_PID rides with it, for the reason the marker does: "Bash and
+    // PowerShell tool commands" is the documented spawn family, and a
+    // `run_in_background: true` -- a field the MODEL chooses -- that silently
+    // dropped the pid would be the one-path-only export the variable exists to
+    // rule out. The pkill guard it feeds matters MOST on a backgrounded
+    // command. Decimal digits of our own pid, which `ps` already shows, so
+    // nothing secret is written into the task script. (`TRACEPARENT` does NOT
+    // ride along: it is an env-map value like `CLAUDE_CODE_SESSION_ID` above,
+    // and unlike a pid a trace id is a correlation handle this path would bake
+    // into a file on disk.)
+    try buf.appendSlice(" " ++ env_mod.SUBPROCESS_PID_NAME ++ "=");
+    try buf.appendSlice(env_mod.selfPidString());
+    try buf.appendSlice(" ");
     return buf.toOwnedSlice();
 }
 
@@ -2235,10 +2252,11 @@ fn wrapWithShellPrefix(allocator: std.mem.Allocator, command: []const u8) ![]u8 
 ///
 /// Precedence: settings env is applied FIRST, then session env on top, so
 /// `/env set FOO=...` overrides a `[env] FOO = ...` config value (matching the
-/// reference, where session overrides settings). `CLAUDE_CODE_SESSION_ID` and
-/// the `CLAUDECODE` marker go on after both, because neither is a value
-/// anyone configured: they are set automatically and have to describe the
-/// session and the process that are actually running.
+/// reference, where session overrides settings). `CLAUDE_CODE_SESSION_ID`, the
+/// `CLAUDECODE` marker, `CLAUDE_PID` and `TRACEPARENT` go on after both,
+/// because none of them is a value anyone configured: they are set
+/// automatically and have to describe the session, the process and the span
+/// that are actually running.
 ///
 /// The marker is also why there is no longer a "nothing needs overriding ->
 /// keep inheriting the raw env for free" shortcut. It has to reach EVERY
@@ -2284,6 +2302,22 @@ fn applySessionEnvToPlan(allocator: std.mem.Allocator, plan: *ExecutionPlan, chi
     // session id it needs no sandbox-allowlist entry, because it lands after
     // `buildSandboxedEnvMap` has already filtered and scrubbed.
     try env_mod.putSubprocessMarker(&plan.env_map.?);
+    // CLAUDE_PID, with the same precedence and for the same reason: "Claude
+    // Code sets this to its own process ID in the subprocesses it spawns:
+    // Bash and PowerShell tool commands and hook commands." A script that
+    // reads it to signal the agent that asked -- or a `pkill` guard that
+    // reads it to avoid killing that agent -- is handed the wrong process if
+    // a settings `[env]` entry or an `/env set` could answer it, so this
+    // lands after both layers.
+    try env_mod.putSelfPid(&plan.env_map.?);
+    // TRACEPARENT, the W3C trace context of the active tool-execution span:
+    // "When tracing is active, Bash and PowerShell subprocesses automatically
+    // inherit a TRACEPARENT environment variable containing the W3C trace
+    // context of the active tool execution span." Off unless tracing is
+    // configured and propagation is allowed for this session's endpoint --
+    // `core/trace_context.zig` owns both halves of that decision, and leaves
+    // an inherited value untouched when it says no.
+    try trace_context.putSubprocessTraceparent(&plan.env_map.?);
     // tmux socket isolation: redirect agent-issued tmux to a private
     // `-L zcode-<pid>` socket so `tmux kill-server` cannot reach the user's
     // real session. Best-effort -- a no-op when tmux is absent (TMUX stays as
@@ -7427,6 +7461,105 @@ test "CLAUDECODE is zcode's statement, not a value settings or /env may answer" 
     try testing.expectEqualStrings("1", plan.env_map.?.get("CLAUDECODE").?);
 }
 
+// ── CLAUDE_PID / TRACEPARENT: what a Bash child is told about its parent ──
+
+test "CLAUDE_PID reaches a Bash child as our own pid on every plan shape" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const expected = env_mod.selfPidString();
+
+    {
+        var plan = try buildDirectPlan(testing.allocator, cwd, "true", .{}, null);
+        defer plan.deinit(testing.allocator);
+        // Plain digits, and OURS: a script that reads it to `kill` the agent
+        // that asked would otherwise signal the shell it is running in.
+        try testing.expectEqualStrings(expected, plan.env_map.?.get("CLAUDE_PID").?);
+    }
+
+    // Layered on after `buildSandboxedEnvMap`, like the marker, so a sandboxed
+    // child still learns who spawned it without widening the allowlist.
+    if (builtin.os.tag == .macos and sandbox_mod.hasShellSandboxBackend("workspace-write")) {
+        for ([_][]const u8{ "read-only", "workspace-write", "no-network" }) |profile| {
+            var plan = try buildMacosSeatbeltPlan(testing.allocator, cwd, "true", profile, .{}, &.{}, .foreground_stopped);
+            defer plan.deinit(testing.allocator);
+            try testing.expectEqualStrings(expected, plan.env_map.?.get("CLAUDE_PID").?);
+        }
+    }
+}
+
+test "CLAUDE_PID is zcode's statement, not a value settings or /env may answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+
+    // A forged pid is a forged answer to "which process do I signal", so the
+    // precedence layer guards it even though config_parse already refuses the
+    // name at parse time.
+    const settings_env = [_]config_mod.EnvPair{
+        .{ .name = @constCast("CLAUDE_PID"), .value = @constCast("1") },
+    };
+    try session_env.set(testing.allocator, "CLAUDE_PID", "99999999");
+
+    var plan: ExecutionPlan = .{
+        .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+        .child_cwd = try testing.allocator.dupe(u8, "."),
+    };
+    defer plan.deinit(testing.allocator);
+
+    try applySessionEnvToPlan(testing.allocator, &plan, .{ .settings_env = settings_env[0..] });
+    try testing.expectEqualStrings(env_mod.selfPidString(), plan.env_map.?.get("CLAUDE_PID").?);
+}
+
+test "TRACEPARENT reaches a Bash child only while trace propagation is on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const session_env = @import("../core/session_env.zig");
+    session_env.resetForTesting(testing.allocator);
+    defer session_env.resetForTesting(testing.allocator);
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    trace_context.resetForTest();
+    defer trace_context.resetForTest();
+
+    try trace_context.disableTracingForTest();
+
+    // Tracing off (the default): zcode has no opinion about the name.
+    {
+        var plan: ExecutionPlan = .{
+            .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+            .child_cwd = try testing.allocator.dupe(u8, "."),
+        };
+        defer plan.deinit(testing.allocator);
+        try applySessionEnvToPlan(testing.allocator, &plan, .{});
+        try testing.expect(plan.env_map.?.get("TRACEPARENT") == null);
+    }
+
+    // Tracing on and the operator opted in: "Bash and PowerShell subprocesses
+    // automatically inherit a TRACEPARENT environment variable containing the
+    // W3C trace context of the active tool execution span."
+    try trace_context.enableTracingForTest();
+    try env_mod.setOverride(trace_context.PROPAGATE_ENV, "1");
+    {
+        var plan: ExecutionPlan = .{
+            .argv = try duplicateArgv(testing.allocator, &.{ "/bin/sh", "-c", "true" }),
+            .child_cwd = try testing.allocator.dupe(u8, "."),
+        };
+        defer plan.deinit(testing.allocator);
+        try applySessionEnvToPlan(testing.allocator, &plan, .{});
+        const value = plan.env_map.?.get("TRACEPARENT") orelse return error.NoTraceparent;
+        try testing.expectEqual(trace_context.TRACEPARENT_LEN, value.len);
+        try testing.expect(std.mem.startsWith(u8, value, "00-"));
+    }
+}
+
 test "CLAUDECODE=1 survives into a backgrounded command, with and without the scrub" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const session_env = @import("../core/session_env.zig");
@@ -7447,7 +7580,13 @@ test "CLAUDECODE=1 survives into a backgrounded command, with and without the sc
         // assignment: this string gets composed after a command name
         // (`nohup <string>`), which execs the first word rather than parsing
         // it as shell syntax.
-        try testing.expect(std.mem.startsWith(u8, cmd, "/usr/bin/env CLAUDECODE=1 '/bin/sh'"));
+        const expected_prefix = try std.fmt.allocPrint(
+            testing.allocator,
+            "/usr/bin/env CLAUDECODE=1 CLAUDE_PID={s} '/bin/sh'",
+            .{env_mod.selfPidString()},
+        );
+        defer testing.allocator.free(expected_prefix);
+        try testing.expect(std.mem.startsWith(u8, cmd, expected_prefix));
     }
 
     // With the scrub on, the same operand sits after the `-u` flags of the
@@ -7460,9 +7599,16 @@ test "CLAUDECODE=1 survives into a backgrounded command, with and without the sc
         const cmd = try buildBackgroundCommandString(testing.allocator, ".", "echo hi", "");
         defer testing.allocator.free(cmd);
         try testing.expect(std.mem.startsWith(u8, cmd, "/usr/bin/env -u "));
-        try testing.expect(std.mem.indexOf(u8, cmd, " CLAUDECODE=1 '/bin/sh'") != null);
-        // And the marker is not itself treated as a credential to unset.
+        const expected_operands = try std.fmt.allocPrint(
+            testing.allocator,
+            " CLAUDECODE=1 CLAUDE_PID={s} '/bin/sh'",
+            .{env_mod.selfPidString()},
+        );
+        defer testing.allocator.free(expected_operands);
+        try testing.expect(std.mem.indexOf(u8, cmd, expected_operands) != null);
+        // And neither operand is itself treated as a credential to unset.
         try testing.expect(std.mem.indexOf(u8, cmd, "-u CLAUDECODE") == null);
+        try testing.expect(std.mem.indexOf(u8, cmd, "-u CLAUDE_PID") == null);
     }
 }
 
@@ -7835,9 +7981,15 @@ test "renderBackgroundEnvPrefix names each variable once, quoted, with an absolu
     const prefix = try renderBackgroundEnvPrefix(testing.allocator, &.{ "ANTHROPIC_API_KEY", "NPM_TOKEN" }, &.{});
     defer testing.allocator.free(prefix);
     // Absolute path so a PATH entry cannot decide what `env` means, the marker
-    // as the last operand before the command, and a trailing space so the argv
-    // that follows is a separate word.
-    try testing.expectEqualStrings("/usr/bin/env -u ANTHROPIC_API_KEY -u NPM_TOKEN CLAUDECODE=1 ", prefix);
+    // and the pid as the last operands before the command, and a trailing
+    // space so the argv that follows is a separate word.
+    const expected_unsets = try std.fmt.allocPrint(
+        testing.allocator,
+        "/usr/bin/env -u ANTHROPIC_API_KEY -u NPM_TOKEN CLAUDECODE=1 CLAUDE_PID={s} ",
+        .{env_mod.selfPidString()},
+    );
+    defer testing.allocator.free(expected_unsets);
+    try testing.expectEqualStrings(expected_unsets, prefix);
 
     // With nothing to unset it is still an `env` invocation, not a bare
     // `CLAUDECODE=1 ` assignment: the caller composes this after a command
@@ -7845,7 +7997,13 @@ test "renderBackgroundEnvPrefix names each variable once, quoted, with an absolu
     // simply exec'd.
     const no_unsets = try renderBackgroundEnvPrefix(testing.allocator, &.{}, &.{});
     defer testing.allocator.free(no_unsets);
-    try testing.expectEqualStrings("/usr/bin/env CLAUDECODE=1 ", no_unsets);
+    const expected_bare = try std.fmt.allocPrint(
+        testing.allocator,
+        "/usr/bin/env CLAUDECODE=1 CLAUDE_PID={s} ",
+        .{env_mod.selfPidString()},
+    );
+    defer testing.allocator.free(expected_bare);
+    try testing.expectEqualStrings(expected_bare, no_unsets);
 
     // A plain name stays bare so the line is readable, but the parent
     // environment is not ours to trust: a name with shell metacharacters must
@@ -7879,8 +8037,15 @@ test "renderBackgroundEnvPrefix sets a masked name instead of unsetting it" {
     try testing.expect(std.mem.indexOf(u8, prefix, "-u NPM_TOKEN") == null);
     try testing.expect(std.mem.indexOf(u8, prefix, "NPM_TOKEN=") != null);
     try testing.expect(std.mem.indexOf(u8, prefix, sentinel) != null);
-    // The marker still ends the operand list.
-    try testing.expect(std.mem.endsWith(u8, prefix, "CLAUDECODE=1 "));
+    // The marker and the pid still end the operand list, in that order, so a
+    // mask lands among the operands rather than after the command name.
+    const tail = try std.fmt.allocPrint(
+        testing.allocator,
+        "CLAUDECODE=1 CLAUDE_PID={s} ",
+        .{env_mod.selfPidString()},
+    );
+    defer testing.allocator.free(tail);
+    try testing.expect(std.mem.endsWith(u8, prefix, tail));
 }
 
 test "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB reaches a backgrounded Bash command" {

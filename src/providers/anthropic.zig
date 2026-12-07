@@ -22,6 +22,7 @@ const model_overrides = @import("../core/model_overrides.zig");
 const prompt_cache_ttl = @import("../core/prompt_cache_ttl.zig");
 const effort_level = @import("../core/effort_level.zig");
 const gateway_hints = @import("../core/gateway_hints.zig");
+const trace_context = @import("../core/trace_context.zig");
 
 /// The 1M-context beta token. `/model sonnet[1m]` is a zcode-side session
 /// modifier that both widens the local context budget AND has to be asked for
@@ -100,6 +101,13 @@ pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.Pr
         .auth_scheme = cfg.auth_scheme,
         .cb = circuit_breaker.CircuitBreaker.init(5, 30),
     };
+
+    // Tell `core/trace_context.zig` which Messages endpoint this session
+    // actually talks to. This is the only place the default has already been
+    // substituted for an absent `ANTHROPIC_BASE_URL`, and the Bash tool and
+    // the hook runners have no adapter in hand when they have to answer the
+    // same "is this a direct Anthropic connection" question about `TRACEPARENT`.
+    trace_context.installEndpoint(adapter.base_url);
 
     return .{
         .name = "anthropic",
@@ -263,6 +271,10 @@ fn betaValueForRequest(allocator: std.mem.Allocator, request: types.ModelRequest
 ///     documented as "sent on every request", so there is no per-request
 ///     condition on it beyond that gate -- the class itself always has a
 ///     value.
+///   - `traceparent: 00-<trace>-<span>-01` when `core/trace_context.zig` says
+///     this run's trace context may be propagated to `base_url` -- tracing
+///     configured, and either the operator's explicit
+///     `CLAUDE_CODE_PROPAGATE_TRACEPARENT` or a direct Anthropic connection.
 ///   - each `request.custom_headers` entry verbatim (already `Name: Value`).
 ///
 /// `base_url` is this adapter's endpoint, not a header: it is the only input
@@ -270,9 +282,10 @@ fn betaValueForRequest(allocator: std.mem.Allocator, request: types.ModelRequest
 /// listening there". Passing it in rather than reading it off a global is what
 /// keeps the decision testable.
 ///
-/// Pure with respect to IO: it only reads `request`, the endpoint and the
-/// environment and allocates strings, so it is unit-testable without a live
-/// call (assert on the returned list).
+/// Pure with respect to IO except for the trace span id, which is random
+/// bytes: it otherwise only reads `request`, the endpoint and the environment
+/// and allocates strings, so it is unit-testable without a live call (assert
+/// on the returned list).
 fn buildExtraHeaders(
     allocator: std.mem.Allocator,
     request: types.ModelRequest,
@@ -295,6 +308,19 @@ fn buildExtraHeaders(
             "x-claude-code-request-class: {s}",
             .{request.request_class.wireValue()},
         );
+        try list.append(allocator, h);
+    }
+    // `traceparent`, the W3C trace context of this request's
+    // `claude_code.llm_request` span. Gated by `core/trace_context.zig`: on
+    // only while tracing is configured AND propagation is allowed for this
+    // endpoint, which by default means a direct connection to the Anthropic
+    // API. "The header is not sent to third-party providers."
+    if (trace_context.propagationEnabled(base_url)) {
+        var buf: [trace_context.TRACEPARENT_LEN]u8 = undefined;
+        const h = try std.fmt.allocPrint(allocator, "{s}: {s}", .{
+            trace_context.HEADER_NAME,
+            trace_context.newTraceparent(&buf),
+        });
         try list.append(allocator, h);
     }
     for (request.custom_headers) |h| {
@@ -3238,6 +3264,80 @@ test "buildExtraHeaders: each request class reaches the wire under its own name"
         defer freeExtraHeaders(testing.allocator, &extras);
         try testing.expect(headerListContains(extras.items, c.line));
     }
+}
+
+/// The `traceparent: ` line from an extras list, or null when none is there.
+fn traceparentLineForTest(items: []const []const u8) ?[]const u8 {
+    for (items) |h| {
+        if (std.mem.startsWith(u8, h, "traceparent: ")) return h;
+    }
+    return null;
+}
+
+const trace_test_request = types.ModelRequest{
+    .model = "claude-sonnet-4-5",
+    .prompt = "hi",
+    .max_output_tokens = 64,
+};
+
+test "buildExtraHeaders: no traceparent on a custom base URL by default" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try trace_context.enableTracingForTest();
+
+    var extras = try buildExtraHeaders(testing.allocator, trace_test_request, test_proxy_base_url);
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    // "By default, propagation is enabled only when connected directly to the
+    // Anthropic API" -- a trace id is a correlation handle, and a proxy the
+    // operator has not opted in for does not get one.
+    try testing.expect(traceparentLineForTest(extras.items) == null);
+}
+
+test "buildExtraHeaders: the propagate opt-in puts a W3C traceparent on the request" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try trace_context.enableTracingForTest();
+    try env_mod.setOverride(trace_context.PROPAGATE_ENV, "1");
+
+    var extras = try buildExtraHeaders(testing.allocator, trace_test_request, test_proxy_base_url);
+    defer freeExtraHeaders(testing.allocator, &extras);
+
+    const line = traceparentLineForTest(extras.items) orelse return error.NoTraceparent;
+    const value = line["traceparent: ".len..];
+    try testing.expectEqual(trace_context.TRACEPARENT_LEN, value.len);
+    try testing.expect(std.mem.startsWith(u8, value, "00-"));
+    try testing.expect(std.mem.endsWith(u8, value, "-01"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, value, "-"));
+}
+
+test "buildExtraHeaders: no traceparent while tracing is off, opt-in or not" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try trace_context.disableTracingForTest();
+    try env_mod.setOverride(trace_context.PROPAGATE_ENV, "1");
+
+    // Tracing is the documented precondition: a context no exporter will ever
+    // resolve is a correlation handle handed out for nothing.
+    for ([_][]const u8{ test_proxy_base_url, "https://api.anthropic.com" }) |url| {
+        var extras = try buildExtraHeaders(testing.allocator, trace_test_request, url);
+        defer freeExtraHeaders(testing.allocator, &extras);
+        try testing.expect(traceparentLineForTest(extras.items) == null);
+    }
+}
+
+test "buildExtraHeaders: a traced direct connection carries traceparent by default" {
+    const env_mod = @import("../core/env.zig");
+    try clearHintEnvForTest();
+    defer env_mod.clearOverrides();
+    try trace_context.enableTracingForTest();
+
+    var extras = try buildExtraHeaders(testing.allocator, trace_test_request, "https://api.anthropic.com");
+    defer freeExtraHeaders(testing.allocator, &extras);
+    try testing.expect(traceparentLineForTest(extras.items) != null);
 }
 
 test "mergeHeaders appends extras after base preserving order" {
