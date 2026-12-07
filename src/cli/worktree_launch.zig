@@ -25,7 +25,25 @@
 //! spawn. It now comes through `createWorktreeFor` too, which is also what
 //! lets a subagent isolate in a repository the hook exists to work around.
 //!
-//! Scope: creates the worktree under `<repo_root>/.zcode-worktrees/<name>`
+//! bench-r25: the default location is the documented one. worktrees
+//! ("Start Claude in a worktree") names it rather than only the feature --
+//! "the worktree is created under `.claude/worktrees/<name>/` at your
+//! repository root" -- and "Customize worktree creation" repeats that Claude
+//! Code "creates them under `.claude/worktrees/`". tools-reference makes the
+//! same directory load-bearing for permissions, since "a path outside
+//! `.claude/worktrees/` prompts for your approval before entering", so the
+//! location is what two documented permission rules are written against, as
+//! well as what `.gitignore` entries and CI excludes in the wild are written
+//! against. `core/path_safety.zig` already carried the `.claude/worktrees`
+//! structural exception and `core/worktree_isolation.zig`'s tests were
+//! already written against `/repo/.claude/worktrees/w`, so nothing but the
+//! join and the strings that quote it had to move.
+//!
+//! bench-r25 also adds the two documented things that POPULATE a freshly
+//! git-created worktree -- `.worktreeinclude` and
+//! `worktree.symlinkDirectories` -- see `populateFreshWorktree`.
+//!
+//! Scope: creates the worktree under `<repo_root>/.claude/worktrees/<name>`
 //! on a branch named `<name>` (new branch if it doesn't exist yet, checked
 //! out if it does), and reuses an existing worktree directory unchanged on a
 //! second invocation with the same name (so a resumed `--worktree feature-x`
@@ -40,6 +58,22 @@ const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const rng = @import("../core/rng.zig");
 const hooks = @import("../core/hooks.zig");
+const gitignore = @import("../core/gitignore.zig");
+const paths = @import("../core/paths.zig");
+const worktree_settings = @import("../core/worktree_settings.zig");
+
+/// The documented default worktree location, relative to the repository root
+/// and split into the components the join takes.
+///
+/// worktrees ("Start Claude in a worktree"): "the worktree is created under
+/// `.claude/worktrees/<name>/` at your repository root". One constant rather
+/// than a literal at the join, because the same two names are what
+/// `worktree_dir_display` quotes in every user-facing message and what the
+/// symlink refusal below checks.
+pub const worktree_dir_components = [_][]const u8{ ".claude", "worktrees" };
+
+/// `.claude/worktrees` as it appears in a message or a tool description.
+pub const worktree_dir_display = ".claude/worktrees";
 
 pub const WorktreeError = error{
     NotAGitRepo,
@@ -60,9 +94,16 @@ pub const WorktreeError = error{
     /// resolves to a working tree that is not itself.
     HookPathRefused,
     /// The worktree name cannot be used as a path below
-    /// `<repo_root>/.zcode-worktrees/`: it traverses out of it, is absolute,
+    /// `<repo_root>/.claude/worktrees/`: it traverses out of it, is absolute,
     /// hides a component, or carries bytes git's ref-format rules reject.
     InvalidWorktreeName,
+    /// `.claude`, `.claude/worktrees` or the worktree directory itself is a
+    /// symbolic link. Docs (worktrees, "Worktree creation fails on a
+    /// symlinked path"): "Claude Code refuses to create a worktree when
+    /// `.claude`, `.claude/worktrees`, or the worktree directory itself is a
+    /// symlink". A committed link at one of those paths would otherwise send
+    /// the session's working copy outside the repository.
+    WorktreePathIsSymlink,
 };
 
 /// Longest accepted `--worktree <name>`. A worktree name is a branch name and
@@ -71,7 +112,7 @@ pub const WorktreeError = error{
 pub const worktree_name_max = 128;
 
 /// Is `name` usable as the relative path in
-/// `<repo_root>/.zcode-worktrees/<name>`?
+/// `<repo_root>/.claude/worktrees/<name>`?
 ///
 /// The name arrives from `--worktree`, goes into a `WorktreeCreate` hook's
 /// payload, is passed to `git worktree add -b <name>`, and is joined under
@@ -79,7 +120,7 @@ pub const worktree_name_max = 128;
 /// below that root, and it has to be a legal git ref.
 ///
 /// `/` is allowed as an interior separator, because `feature/login` is an
-/// ordinary branch name and `.zcode-worktrees/feature/login` is still inside
+/// ordinary branch name and `.claude/worktrees/feature/login` is still inside
 /// the root. What is refused is everything that could leave it or hide:
 ///
 ///   * an empty name, or one over `worktree_name_max` bytes;
@@ -185,7 +226,7 @@ pub const CreateRequest = struct {
     name: ?[]const u8 = null,
     /// `EnterWorktree`'s optional `path`: a zcode extension for a caller that
     /// wants the directory somewhere other than
-    /// `<repo_root>/.zcode-worktrees/<name>`. Resolved against `cwd`.
+    /// `<repo_root>/.claude/worktrees/<name>`. Resolved against `cwd`.
     ///
     /// Ignored when a `WorktreeCreate` hook is configured, because the hook
     /// "replaces that default git behavior" and is itself the thing that
@@ -227,7 +268,8 @@ pub const CreateRequest = struct {
 /// `name` (or an auto-generated name when `name` is null), and return its
 /// absolute path. The caller frees the returned slice.
 pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: ?[]const u8) ![]u8 {
-    return resolveWorktreePathFor(allocator, cwd, .{ .name = name });
+    const resolved = try resolveWorktreePathFor(allocator, cwd, .{ .name = name });
+    return resolved.path;
 }
 
 /// The `git worktree add` argv for one creation, as a pure function of the
@@ -265,7 +307,22 @@ fn worktreeAddArgv(
     return buf[0..8];
 }
 
-fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: CreateRequest) ![]u8 {
+/// One resolved default-route worktree, and whether THIS call is what put it
+/// on disk.
+///
+/// `created` exists because the two documented population steps
+/// (`.worktreeinclude`, `worktree.symlinkDirectories`) are scoped to a
+/// worktree Claude Code "creates", and the reuse branch below deliberately
+/// returns an existing directory untouched. Copying a `.env` over a file the
+/// user edited in a worktree they resumed, or re-linking a directory they
+/// replaced with a real one, would be this function silently editing
+/// somebody's working copy.
+const ResolvedPath = struct {
+    path: []u8,
+    created: bool,
+};
+
+fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: CreateRequest) !ResolvedPath {
     const root = try repoRoot(allocator, cwd);
     defer allocator.free(root);
 
@@ -286,14 +343,20 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
     const path = if (req.path) |explicit|
         try std.fs.path.resolve(allocator, &.{ cwd, explicit })
     else
-        try std.fs.path.join(allocator, &.{ root, ".zcode-worktrees", wt_name });
+        try std.fs.path.join(allocator, &.{ root, worktree_dir_components[0], worktree_dir_components[1], wt_name });
     errdefer allocator.free(path);
 
     if (pathExists(path)) {
         // A second `--worktree <same-name>` launch (e.g. resuming a
         // session) reuses the existing worktree rather than erroring.
-        return path;
+        return .{ .path = path, .created = false };
     }
+
+    // Checked only on the creation path, and only once the directory is known
+    // not to exist: an existing worktree is returned untouched above, and a
+    // `--worktree` that has worked for a user must not start failing because
+    // of a link somewhere they never asked us to look.
+    try refuseSymlinkedWorktreePath(allocator, root, path, req.path != null);
 
     var argv_buf: [8][]const u8 = undefined;
     const argv = worktreeAddArgv(
@@ -315,7 +378,58 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
     if (result.term != .exited or result.term.exited != 0) {
         return error.GitCommandFailed;
     }
-    return path;
+    return .{ .path = path, .created = true };
+}
+
+/// The documented symlink refusal for the default location.
+///
+/// worktrees ("Worktree creation fails on a symlinked path"): "Claude Code
+/// refuses to create a worktree when `.claude`, `.claude/worktrees`, or the
+/// worktree directory itself is a symlink, and the error names the symlinked
+/// path. Remove the symlink and retry. Before v2.1.212, if the repository
+/// already contained a committed symlink at one of those paths, worktree
+/// creation followed it and could create files outside the repository."
+///
+/// That last sentence is the whole reason this exists, and it is why the
+/// check arrived with the move into `.claude/`: a `.claude -> /tmp/evil`
+/// symlink is something a repository can COMMIT, and `git worktree add`
+/// through it writes the session's working copy wherever the link points --
+/// outside the repository, outside anything the isolation checks protect.
+///
+/// `explicit_path` suppresses the two parent checks: `EnterWorktree`'s
+/// `path` is not under `.claude/worktrees/` at all, so a link there is not
+/// what the documented sentence is about, and the path itself is still
+/// checked. Detection is `readLink` succeeding, the same idiom
+/// `core/trust.zig` uses for its store; a platform or filesystem that cannot
+/// answer leaves the path to `verifySeparateCheckout`, which refuses a
+/// worktree whose git identity resolves into the main checkout.
+fn refuseSymlinkedWorktreePath(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    path: []const u8,
+    explicit_path: bool,
+) !void {
+    if (isSymlink(path)) return error.WorktreePathIsSymlink;
+    if (explicit_path) return;
+
+    // `<root>/.claude`, then `<root>/.claude/worktrees`.
+    var prefix = try allocator.dupe(u8, root);
+    defer allocator.free(prefix);
+    for (worktree_dir_components) |component| {
+        const next = try std.fs.path.join(allocator, &.{ prefix, component });
+        allocator.free(prefix);
+        prefix = next;
+        if (isSymlink(prefix)) return error.WorktreePathIsSymlink;
+    }
+}
+
+/// True when `path` is itself a symbolic link (not merely reached through
+/// one). `readLink` succeeds only on a link, so a missing path, a real
+/// directory and an unreadable one all answer false -- the same best-effort
+/// reading `core/trust.zig` takes.
+fn isSymlink(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().readLink(rt.io, path, &buf)) |_| return true else |_| return false;
 }
 
 /// Create the session's isolated working copy, firing the documented
@@ -366,8 +480,228 @@ pub fn createWorktreeFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cre
         return .{ .path = hook_path, .main_checkout = main_checkout, .from_hook = true };
     }
 
-    const path = try resolveWorktreePathFor(allocator, cwd, req);
-    return .{ .path = path, .main_checkout = main_checkout, .from_hook = false };
+    const resolved = try resolveWorktreePathFor(allocator, cwd, req);
+    // Only a worktree THIS call created with git is populated. The reuse
+    // branch hands back somebody's existing working copy, and the hook route
+    // returned above -- "Because the hook replaces the default git behavior,
+    // `.worktreeinclude` is not processed when you use `--worktree`. Copy any
+    // local configuration files inside your hook script instead."
+    if (resolved.created) populateFreshWorktree(allocator, cwd, main_checkout, resolved.path);
+    return .{ .path = resolved.path, .main_checkout = main_checkout, .from_hook = false };
+}
+
+/// The two documented things that populate a worktree Claude Code has just
+/// created with git: `.worktreeinclude` and `worktree.symlinkDirectories`.
+///
+/// Best-effort by construction, and that direction is deliberate. A worktree
+/// that exists but is missing its `.env` is a session the user can still work
+/// in and fix; a `--worktree` that refuses to start because a convenience
+/// copy failed is not. Nothing here can fail the creation, so every step
+/// swallows its own errors and the function returns void.
+///
+/// Scoped to a FRESH git-created worktree by the caller -- see
+/// `ResolvedPath.created` and the hook clause quoted there.
+fn populateFreshWorktree(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    main_checkout: []const u8,
+    worktree_path: []const u8,
+) void {
+    // No main checkout means `--worktree` ran outside a repository, which is
+    // only reachable with a hook -- and the hook route never gets here. Guard
+    // anyway: both steps read FROM the main checkout, and an empty root would
+    // make them read from the process's own cwd.
+    if (main_checkout.len == 0) return;
+    copyWorktreeIncludes(allocator, main_checkout, worktree_path);
+    linkSettingsDirectories(allocator, cwd, main_checkout, worktree_path);
+}
+
+/// `.worktreeinclude`: copy the gitignored files it names into the new
+/// worktree.
+///
+/// worktrees ("Copy gitignored files into worktrees"): "A worktree is a fresh
+/// checkout, so untracked files like `.env` or `.env.local` from your main
+/// repository are not present. To copy them automatically when Claude creates
+/// a worktree, add a `.worktreeinclude` file to your project root. The file
+/// uses `.gitignore` syntax. Only files that match a pattern and are also
+/// gitignored are copied, so tracked files are never duplicated. This applies
+/// to every worktree Claude Code creates with git: `--worktree` worktrees,
+/// subagent worktrees, and parallel sessions."
+///
+/// BOTH halves of that rule are load-bearing, and they are asked of git
+/// rather than reimplemented:
+///
+///   * `git ls-files --others --ignored --exclude-from=<.worktreeinclude>`
+///     is "matches a pattern", with `.gitignore` syntax by definition and
+///     with `--others` meaning untracked -- so "tracked files are never
+///     duplicated" falls out of the question rather than out of a filter
+///     that could be wrong.
+///   * `gitignore.ignoredPathSet` is "and is also gitignored", one batched
+///     `git check-ignore` for the whole candidate list.
+///
+/// The second half is not a formality. A copier that took every ignored file
+/// would carry whatever else is lying in the checkout into a tree whose
+/// entire purpose is isolation; a copier that took every PATTERN match would
+/// copy an untracked-but-tracked-able file the user never meant to share
+/// between trees. Only the intersection is copied.
+///
+/// Not reimplementing git's pattern semantics is also what keeps the
+/// documented `**/`-into-a-wholly-ignored-directory behaviour whatever git's
+/// version of it is, rather than zcode's guess at it.
+fn copyWorktreeIncludes(
+    allocator: std.mem.Allocator,
+    main_checkout: []const u8,
+    worktree_path: []const u8,
+) void {
+    const include_file = std.fs.path.join(allocator, &.{ main_checkout, worktreeinclude_name }) catch return;
+    defer allocator.free(include_file);
+    if (!pathExists(include_file)) return;
+
+    const listing = std.process.run(allocator, rt.io, .{
+        .argv = &.{
+            "git",            "-C",         main_checkout,
+            "ls-files",       "--others",   "--ignored",
+            "--exclude-from", include_file, "--full-name",
+            "-z",
+        },
+        .stdout_limit = .limited(4 * 1024 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    }) catch return;
+    defer allocator.free(listing.stdout);
+    defer allocator.free(listing.stderr);
+    if (listing.term != .exited or listing.term.exited != 0) return;
+
+    var candidates: std.ArrayList([]const u8) = .empty;
+    defer candidates.deinit(allocator);
+    var it = std.mem.splitScalar(u8, listing.stdout, 0);
+    while (it.next()) |rel| {
+        if (rel.len == 0) continue;
+        if (candidates.items.len >= worktreeinclude_max_files) break;
+        // git prints repository-relative paths and nothing else, so a path
+        // that is absolute or climbs is a shape we do not understand and
+        // therefore do not act on.
+        if (!relativePathIsContained(rel)) continue;
+        candidates.append(allocator, rel) catch break;
+    }
+    if (candidates.items.len == 0) return;
+
+    // "and are also gitignored". `ignoredPathSet` fails OPEN in its own
+    // caller's direction (an empty set means "nothing was filtered"), which
+    // here means an unanswerable probe copies NOTHING -- the safe direction
+    // for a step that writes files into a tree.
+    var ignored = gitignore.ignoredPathSet(allocator, main_checkout, candidates.items);
+    defer ignored.deinit();
+
+    for (candidates.items) |rel| {
+        if (!ignored.contains(rel)) continue;
+        const src = std.fs.path.join(allocator, &.{ main_checkout, rel }) catch continue;
+        defer allocator.free(src);
+        // A symlinked source is skipped rather than followed. `.worktreeinclude`
+        // is a file a REPOSITORY can commit, and the copy dereferences: a
+        // pattern matching an ignored link that points at `~/.ssh/id_rsa`
+        // would materialise that content INSIDE the working directory, where
+        // a `permissions.deny` rule written against `~/.ssh/**` no longer
+        // matches the path a Read arrives with. The documented sentence is
+        // about carrying "untracked files like `.env`" across, so refusing
+        // the link costs a setup nobody's docs describe and closes the whole
+        // class.
+        if (isSymlink(src)) continue;
+        const dest = std.fs.path.join(allocator, &.{ worktree_path, rel }) catch continue;
+        defer allocator.free(dest);
+        // A fresh checkout cannot already hold an untracked ignored file, so
+        // anything at `dest` is something else -- a tracked file of the same
+        // name under a different ignore rule, or a path the user placed. Not
+        // ours to overwrite.
+        if (pathExists(dest)) continue;
+        copyFileInto(src, dest) catch continue;
+    }
+}
+
+/// `worktree.symlinkDirectories`: link each named directory from the main
+/// checkout into the new worktree.
+///
+/// settings-reference#worktree-symlinkdirectories: "Symlink directories from
+/// the main repository into each worktree so you don't duplicate large
+/// directories on disk", "array of strings, directory paths relative to the
+/// repository root", default unset "so Claude Code symlinks no directories".
+/// worktrees gives the reason the key exists: a worktree "is a fresh
+/// checkout", so an install directory git ignores is simply missing, and
+/// reinstalling it per worktree is the cost the setting removes.
+///
+/// A LINK, not a copy -- "so you don't duplicate large directories on disk"
+/// is the whole point, and the two are not interchangeable: a copy would
+/// double the disk and then drift from the main checkout's installs.
+///
+/// Every entry has already passed `worktree_settings.dirEntryIsSafe`, so it
+/// is a relative path with no `..`, no `.git` component and nothing that
+/// could leave either root. What is left to refuse here is state on disk: a
+/// source that is not a real directory, and a destination that already
+/// exists (which in a fresh checkout means a TRACKED path of that name --
+/// replacing a checked-out directory with a link into the main checkout
+/// would un-isolate the session's edits to it).
+fn linkSettingsDirectories(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    main_checkout: []const u8,
+    worktree_path: []const u8,
+) void {
+    var loaded = worktree_settings.load(allocator, cwd, null) catch return;
+    defer loaded.deinit();
+    for (loaded.settings.symlink_directories) |rel| {
+        const src = std.fs.path.join(allocator, &.{ main_checkout, rel }) catch continue;
+        defer allocator.free(src);
+        // The source has to be a directory that exists in the main checkout,
+        // and it must not itself be a link: following one would place a link
+        // to wherever it points, which is how a committed symlink would turn
+        // this setting into a path out of the repository.
+        if (isSymlink(src) or !isDirectory(src)) continue;
+
+        const dest = std.fs.path.join(allocator, &.{ worktree_path, rel }) catch continue;
+        defer allocator.free(dest);
+        if (pathExists(dest) or isSymlink(dest)) continue;
+        if (std.fs.path.dirname(dest)) |parent| paths.ensureDir(parent) catch continue;
+        std.Io.Dir.cwd().symLink(rt.io, src, dest, .{ .is_directory = true }) catch continue;
+    }
+}
+
+/// The documented file name, at the project root.
+const worktreeinclude_name = ".worktreeinclude";
+
+/// How many `.worktreeinclude` matches one creation will copy. The documented
+/// use is "two env files and a secrets config"; the bound is what keeps a
+/// pattern like `*` (or `node_modules/` on a repository that ignores it) from
+/// turning worktree creation into an unbounded copy of the checkout.
+const worktreeinclude_max_files = 2048;
+
+/// Is `rel` a relative path that stays strictly below the directory it is
+/// joined under?
+///
+/// Deliberately narrower than `worktree_settings.dirEntryIsSafe`, which this
+/// does NOT reuse: that one also refuses whitespace and `.git`, which is
+/// right for a hand-written settings entry and wrong here. `my config.env`
+/// is a perfectly ordinary gitignored file and git listing it is not a
+/// reason to refuse the copy. All this has to answer is "can the join
+/// escape", because the path came from git rather than from a person.
+fn relativePathIsContained(rel: []const u8) bool {
+    if (rel.len == 0) return false;
+    if (std.fs.path.isAbsolute(rel)) return false;
+    var it = std.mem.splitAny(u8, rel, "/\\");
+    while (it.next()) |component| {
+        if (component.len == 0) return false;
+        if (std.mem.eql(u8, component, ".")) return false;
+        if (std.mem.eql(u8, component, "..")) return false;
+    }
+    return true;
+}
+
+/// Copy one file's bytes and mode, creating the destination's parents.
+/// `std.Io.Dir.copyFile` streams rather than slurping, which matters because
+/// a `.worktreeinclude` entry can legitimately name something large. Both
+/// paths are absolute here: they were joined onto the main checkout and the
+/// worktree root, both of which `repoRoot`/`std.fs.path.resolve` produced.
+fn copyFileInto(src: []const u8, dest: []const u8) !void {
+    if (std.fs.path.dirname(dest)) |parent| try paths.ensureDir(parent);
+    try std.Io.Dir.copyFileAbsolute(src, dest, rt.io, .{});
 }
 
 /// Fire `WorktreeCreate` and read the path it returns, or null when no hook is
@@ -617,6 +951,284 @@ fn initGitRepoForTest(allocator: std.mem.Allocator, cwd: []const u8) !void {
     allocator.free(commit.stderr);
 }
 
+/// `git add -A && git commit` in `cwd`, for a fixture that needs tracked
+/// files in the worktree rather than only a HEAD to branch from.
+fn commitAllForTest(allocator: std.mem.Allocator, cwd: []const u8) !void {
+    const steps = [_][]const []const u8{
+        &.{ "git", "-C", cwd, "add", "-A" },
+        &.{ "git", "-C", cwd, "commit", "-q", "-m", "fixture" },
+    };
+    for (steps) |argv| {
+        const result = try std.process.run(allocator, rt.io, .{
+            .argv = argv,
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+        });
+        allocator.free(result.stdout);
+        allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) return error.SkipZigTest;
+    }
+}
+
+/// `<root>/<rel>`'s contents, or null when it does not exist. Caller frees.
+fn readIfPresent(allocator: std.mem.Allocator, root: []const u8, rel: []const u8) !?[]u8 {
+    const path = try std.fs.path.join(allocator, &.{ root, rel });
+    defer allocator.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+test "bench-r25: the default worktree is created under .claude/worktrees/<name>" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "feature-x" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+
+    // "the worktree is created under `.claude/worktrees/<name>/` at your
+    // repository root" -- the exact path, not merely a path containing the
+    // name, because the location is what tools-reference's two permission
+    // rules and every `.gitignore` entry in the wild are written against.
+    const expected = try std.fs.path.join(alloc, &.{ root, ".claude", "worktrees", "feature-x" });
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, resolved.path);
+    try testing.expect(resolved.created);
+    std.Io.Dir.accessAbsolute(rt.io, resolved.path, .{}) catch return error.SkipZigTest;
+}
+
+test "bench-r25: .worktreeinclude copies the matching ignored file and nothing else" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = ".env\nsecret.txt\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".worktreeinclude", .data = ".env\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "ENV-BODY\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret.txt", .data = "SECRET-BODY\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "tracked.txt", .data = "TRACKED-BODY\n" });
+    try commitAllForTest(alloc, root);
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "inc" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    try testing.expect(resolved.created);
+    populateFreshWorktree(alloc, root, root, resolved.path);
+
+    // "Only files that match a pattern and are also gitignored are copied":
+    // `.env` matches and is ignored, so it arrives...
+    const env_body = (try readIfPresent(alloc, resolved.path, ".env")) orelse
+        return error.WorktreeIncludeDidNotCopy;
+    defer alloc.free(env_body);
+    try testing.expectEqualStrings("ENV-BODY\n", env_body);
+
+    // ...and `secret.txt` is ignored but matches no pattern, so a copier
+    // that took every ignored file would have carried it into a tree whose
+    // entire purpose is isolation.
+    if (try readIfPresent(alloc, resolved.path, "secret.txt")) |leaked| {
+        alloc.free(leaked);
+        return error.NonMatchingIgnoredFileWasCopied;
+    }
+
+    // "so tracked files are never duplicated" -- the tracked file is in the
+    // worktree because git checked it out, which is what the copy step must
+    // stay out of the way of.
+    const tracked = (try readIfPresent(alloc, resolved.path, "tracked.txt")) orelse
+        return error.TrackedFileMissing;
+    defer alloc.free(tracked);
+    try testing.expectEqualStrings("TRACKED-BODY\n", tracked);
+}
+
+test "bench-r25: .worktreeinclude does not follow a symlinked source out of the checkout" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_parent = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root_parent);
+
+    // The secret lives OUTSIDE the repository; `link` is an ignored,
+    // untracked symlink to it, and `.worktreeinclude` names the link. A copy
+    // that dereferenced it would put the secret's bytes inside the working
+    // directory, where a deny rule written against the real path no longer
+    // matches what a Read is handed.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret-outside", .data = "OUTSIDE-SECRET\n" });
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const root = try std.fs.path.join(alloc, &.{ root_parent, "repo" });
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/.gitignore", .data = "link\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/.worktreeinclude", .data = "link\n" });
+    tmp.dir.symLink(rt.io, "../secret-outside", "repo/link", .{}) catch return error.SkipZigTest;
+    try commitAllForTest(alloc, root);
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "linksrc" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    populateFreshWorktree(alloc, root, root, resolved.path);
+
+    if (try readIfPresent(alloc, resolved.path, "link")) |leaked| {
+        alloc.free(leaked);
+        return error.SymlinkedSourceWasCopied;
+    }
+    // Nor as a link: a relative link copied verbatim would be dangling here
+    // and so would read as "absent" above, while a resumed session that
+    // moved the worktree could make it resolve again.
+    const dest = try std.fs.path.join(alloc, &.{ resolved.path, "link" });
+    defer alloc.free(dest);
+    try testing.expect(!isSymlink(dest));
+}
+
+test "bench-r25: a .worktreeinclude pattern that matches a tracked file copies nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    // `notes.md` is tracked AND named by the include file. "tracked files are
+    // never duplicated", so the step must leave the checked-out copy alone
+    // rather than overwrite it with the main checkout's working-tree version.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "ignored-but-unmatched\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".worktreeinclude", .data = "notes.md\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.md", .data = "COMMITTED\n" });
+    try commitAllForTest(alloc, root);
+    // Dirty the main checkout's copy after the commit: if the step copied by
+    // pattern alone, THIS is the body that would land in the worktree.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "notes.md", .data = "UNCOMMITTED\n" });
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "tracked" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    populateFreshWorktree(alloc, root, root, resolved.path);
+
+    const body = (try readIfPresent(alloc, resolved.path, "notes.md")) orelse
+        return error.TrackedFileMissing;
+    defer alloc.free(body);
+    try testing.expectEqualStrings("COMMITTED\n", body);
+}
+
+test "bench-r25: worktree.symlinkDirectories links the named directory rather than copying it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = "node_modules/\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "tracked.txt", .data = "TRACKED-BODY\n" });
+    try tmp.dir.createDirPath(rt.io, "node_modules");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "node_modules/marker.txt", .data = "NM-BODY\n" });
+    // An entry the settings name but the main checkout does not have: it
+    // must be skipped, not linked to a missing source.
+    var dirs = [_][]const u8{ "node_modules", "absent_dir" };
+    worktree_settings.test_settings = .{ .symlink_directories = &dirs };
+    defer worktree_settings.test_settings = null;
+    try commitAllForTest(alloc, root);
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "sym" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    populateFreshWorktree(alloc, root, root, resolved.path);
+
+    // "Symlink directories from the main repository into each worktree so
+    // you don't duplicate large directories on disk" -- a LINK, which is
+    // what distinguishes honouring the setting from copying the tree.
+    const link_path = try std.fs.path.join(alloc, &.{ resolved.path, "node_modules" });
+    defer alloc.free(link_path);
+    try testing.expect(isSymlink(link_path));
+
+    // And it resolves to the main checkout's directory.
+    const marker = (try readIfPresent(alloc, resolved.path, "node_modules/marker.txt")) orelse
+        return error.SymlinkedDirectoryNotReadable;
+    defer alloc.free(marker);
+    try testing.expectEqualStrings("NM-BODY\n", marker);
+
+    const absent = try std.fs.path.join(alloc, &.{ resolved.path, "absent_dir" });
+    defer alloc.free(absent);
+    try testing.expect(!pathExists(absent) and !isSymlink(absent));
+}
+
+test "bench-r25: reusing an existing worktree does not re-populate it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = ".env\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".worktreeinclude", .data = ".env\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "ENV-BODY\n" });
+    try commitAllForTest(alloc, root);
+
+    // Both halves below go through the same `if (created) populate` the
+    // caller applies, so what is asserted is the caller's rule and not just
+    // the flag it reads.
+    const first = resolveWorktreePathFor(alloc, root, .{ .name = "reused" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(first.path);
+    try testing.expect(first.created);
+    if (first.created) populateFreshWorktree(alloc, root, root, first.path);
+
+    const copied = try std.fs.path.join(alloc, &.{ first.path, ".env" });
+    defer alloc.free(copied);
+    try testing.expect(pathExists(copied));
+
+    // The user deletes the copy inside their worktree. A second
+    // `--worktree reused` (a resume) must not put it back: the documented
+    // steps belong to a worktree Claude Code CREATES, and re-running them
+    // would be worktree creation silently editing somebody's working copy.
+    try std.Io.Dir.cwd().deleteFile(rt.io, copied);
+
+    const second = resolveWorktreePathFor(alloc, root, .{ .name = "reused" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(second.path);
+    try testing.expect(!second.created);
+    try testing.expectEqualStrings(first.path, second.path);
+    if (second.created) populateFreshWorktree(alloc, root, root, second.path);
+    try testing.expect(!pathExists(copied));
+}
+
+test "bench-r25: a symlink at .claude refuses worktree creation" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    // "Claude Code refuses to create a worktree when `.claude`,
+    // `.claude/worktrees`, or the worktree directory itself is a symlink."
+    // A repository can COMMIT such a link, and before the refusal existed
+    // "worktree creation followed it and could create files outside the
+    // repository".
+    try tmp.dir.createDirPath(rt.io, "elsewhere");
+    tmp.dir.symLink(rt.io, "elsewhere", ".claude", .{ .is_directory = true }) catch
+        return error.SkipZigTest;
+
+    try testing.expectError(
+        error.WorktreePathIsSymlink,
+        resolveWorktreePathFor(alloc, root, .{ .name = "feature-x" }),
+    );
+    // Nothing was created through the link.
+    const leaked = try std.fs.path.join(alloc, &.{ root, "elsewhere", "worktrees" });
+    defer alloc.free(leaked);
+    try testing.expect(!pathExists(leaked));
+}
+
 test "resolveWorktreePath creates a new branch and worktree directory" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -647,11 +1259,13 @@ test "bench-r21: a detached create leaves no branch behind for the teardown to m
     // command deletes the directory and NOT a ref, so a create that made a
     // branch would leave `agent-abc123` in the user's repository for good --
     // `git worktree prune` does not collect it either.
-    const path = resolveWorktreePathFor(alloc, root, .{
+    const resolved = resolveWorktreePathFor(alloc, root, .{
         .name = "agent-abc123",
         .detach = true,
     }) catch return error.SkipZigTest;
+    const path = resolved.path;
     defer alloc.free(path);
+    try testing.expect(resolved.created);
     std.Io.Dir.accessAbsolute(rt.io, path, .{}) catch return error.SkipZigTest;
 
     try testing.expect(!branchExists(alloc, root, "agent-abc123"));
@@ -672,7 +1286,7 @@ test "bench-r21: a detached create leaves no branch behind for the teardown to m
     // outlives the process, so a ref is the point there.
     const kept = resolveWorktreePathFor(alloc, root, .{ .name = "feature-kept" }) catch
         return error.SkipZigTest;
-    defer alloc.free(kept);
+    defer alloc.free(kept.path);
     try testing.expect(branchExists(alloc, root, "feature-kept"));
 }
 
@@ -1050,7 +1664,7 @@ test "pathWithin is a whole-component prefix test" {
 }
 
 test "nameIsSafe accepts a branch-shaped name and refuses anything that leaves the worktree root" {
-    // The name is joined as `<repo_root>/.zcode-worktrees/<name>`, so it has
+    // The name is joined as `<repo_root>/.claude/worktrees/<name>`, so it has
     // to stay strictly below that directory.
     try testing.expect(nameIsSafe("feature-x"));
     try testing.expect(nameIsSafe("feature/login"));

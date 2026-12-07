@@ -1714,6 +1714,11 @@ fn enterWorktreeError(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
         error.HookPrintedNoPath => allocator.dupe(u8, "worktree failed: the WorktreeCreate hook printed no worktree path on stdout."),
         error.HookPathNotADirectory => allocator.dupe(u8, "worktree failed: the path the WorktreeCreate hook returned is not a directory."),
         error.HookPathRefused => allocator.dupe(u8, "worktree failed: refusing the path the WorktreeCreate hook returned -- it is not a separate checkout. Have the hook create its directories outside any git repository."),
+        // Docs (worktrees, "Worktree creation fails on a symlinked path"):
+        // "Claude Code refuses to create a worktree when `.claude`,
+        // `.claude/worktrees`, or the worktree directory itself is a
+        // symlink [...] Remove the symlink and retry."
+        error.WorktreePathIsSymlink => allocator.dupe(u8, "worktree failed: refusing to create a worktree through a symbolic link -- one of <repo>/.claude, <repo>/.claude/worktrees or the worktree directory itself is a symlink. Ask the user to remove it, then retry."),
         else => err,
     };
 }
@@ -4449,10 +4454,10 @@ test "tools-missed-71: EnterWorktree derives ../<name> path and <name> branch; E
     try testing.expect(std.mem.indexOf(u8, out, "worktree failed") == null);
 
     // bench-r19: the default layout is the shared launch path's
-    // `<repo_root>/.zcode-worktrees/<name>` -- the handler no longer keeps its
+    // `<repo_root>/.claude/worktrees/<name>` -- the handler no longer keeps its
     // own, weaker copy of worktree creation, so there is one place that
     // decides where a worktree goes and one `WorktreeCreate` contract.
-    const worktree_path = try std.fmt.allocPrint(testing.allocator, "{s}/.zcode-worktrees/feature-x", .{repo});
+    const worktree_path = try std.fmt.allocPrint(testing.allocator, "{s}/.claude/worktrees/feature-x", .{repo});
     defer testing.allocator.free(worktree_path);
     _ = std.Io.Dir.cwd().statFile(rt.io, worktree_path, .{}) catch |err| {
         std.debug.print("expected worktree at {s}: {}\n", .{ worktree_path, err });
@@ -4467,7 +4472,7 @@ test "tools-missed-71: EnterWorktree derives ../<name> path and <name> branch; E
     // "keep" must not have deleted it.
     _ = try std.Io.Dir.cwd().statFile(rt.io, worktree_path, .{});
 
-    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\".zcode-worktrees/feature-x\",\"action\":\"remove\"", .cwd = repo });
+    const removed = try dispatch(testing.allocator, null, .{ .name = "ExitWorktree", .args = "\"path\":\".claude/worktrees/feature-x\",\"action\":\"remove\"", .cwd = repo });
     defer testing.allocator.free(removed);
     try testing.expect(std.mem.indexOf(u8, removed, "worktree removed") != null);
 }
@@ -4509,7 +4514,7 @@ test "bench-r19: EnterWorktree accepts the documented empty input and moves the 
     try testing.expect(session_worktree.active());
     // A generated name, below the default worktree root, created for real.
     const bound = session_worktree.path().?;
-    try testing.expect(std.mem.indexOf(u8, bound, ".zcode-worktrees") != null);
+    try testing.expect(std.mem.indexOf(u8, bound, worktree_launch.worktree_dir_display) != null);
     _ = try std.Io.Dir.cwd().statFile(rt.io, bound, .{});
 }
 
@@ -4835,7 +4840,7 @@ test "bench-r18: removing a worktree with uncommitted work needs discard_changes
     // exit call needs no path.
     try testing.expect(session_worktree.active());
 
-    const wt = try std.fs.path.join(testing.allocator, &.{ repo, ".zcode-worktrees", "dirty" });
+    const wt = try std.fs.path.join(testing.allocator, &.{ repo, ".claude", "worktrees", "dirty" });
     defer testing.allocator.free(wt);
     const scratch = try std.fs.path.join(testing.allocator, &.{ wt, "scratch.txt" });
     defer testing.allocator.free(scratch);

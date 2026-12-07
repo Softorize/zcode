@@ -2,7 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
 /// For `nameIsSafe` only: the `--worktree` name contract belongs next to the
-/// code that joins it under `.zcode-worktrees/`, so the parser and the
+/// code that joins it under `.claude/worktrees/`, so the parser and the
 /// creation floor cannot drift apart.
 const worktree_launch = @import("worktree_launch.zig");
 const env = @import("../core/env.zig");
@@ -2198,7 +2198,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                     // `--worktree=<name>` says "this IS the name", so a name
                     // that cannot be one is a usage error rather than a
                     // silently auto-generated worktree. The name is joined
-                    // under `<repo>/.zcode-worktrees/`, so a traversing or
+                    // under `<repo>/.claude/worktrees/`, so a traversing or
                     // absolute one would place the "isolated" checkout
                     // outside it.
                     if (!worktree_launch.nameIsSafe(raw)) return reportWorktreeNameError(raw);
@@ -3793,7 +3793,7 @@ fn reportWorktreeNameError(raw: []const u8) error{UsageErrorReported} {
     const shown = raw[0..@min(raw.len, 60)];
     std_io.stderrWriter().print(
         "error: --worktree: '{s}' cannot be used as a worktree name.\n" ++
-            "  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it.\n" ++
+            "  - The worktree is created at <repo>/.claude/worktrees/<name>, so the name must be a relative path below it.\n" ++
             "  - No leading '-', no absolute path, no '.'/'..' component, no whitespace, at most {d} bytes. '/' is allowed between components (feature/login).\n" ++
             "  - Omit the name to have one generated, or put a prompt after `--`.\n",
         .{ shown, worktree_launch.worktree_name_max },
@@ -6275,7 +6275,7 @@ test "cli-flags-08: --worktree <name> takes the name from the next argument" {
     }
     {
         // A nested branch name is still a name: `/` is a legal ref
-        // separator and `.zcode-worktrees/feature/login` is still inside
+        // separator and `.claude/worktrees/feature/login` is still inside
         // the worktree root.
         const argv = [_][]const u8{ "--print", "--worktree", "feature/login", "--", "go" };
         var opts = try parse(allocator, argv[0..]);
@@ -6303,7 +6303,7 @@ test "cli-flags-08: a bare --worktree does not swallow a prompt-shaped positiona
     }
     {
         // A traversal-shaped token is not a name either: the name is
-        // joined under `<repo>/.zcode-worktrees/`, so `..` would place
+        // joined under `<repo>/.claude/worktrees/`, so `..` would place
         // the session's "isolated" checkout outside it.
         const argv = [_][]const u8{ "--print", "--worktree", "../../somewhere" };
         var opts = try parse(allocator, argv[0..]);
@@ -6326,7 +6326,7 @@ test "cli-flags-08: a bare --worktree does not swallow a prompt-shaped positiona
 test "cli-flags-08: --worktree=<name> rejects a name that is not a safe path component" {
     const allocator = testing.allocator;
     // The explicit spelling says "this IS the name", so a name that
-    // cannot be one path-or-more below `<repo>/.zcode-worktrees/` is a
+    // cannot be one path-or-more below `<repo>/.claude/worktrees/` is a
     // usage error rather than a silently auto-generated worktree.
     const bad = [_][]const u8{
         "--worktree=../escape",

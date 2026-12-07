@@ -226,6 +226,11 @@ comptime {
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/sandbox_settings.zig");
+    // worktree_settings owns the documented `worktree` settings.json object
+    // (`baseRef`, `symlinkDirectories`, `sparsePaths`, `bgIsolation`), which
+    // like `sandbox` has no home in the flat TOML Config. Register so its
+    // tests run.
+    _ = @import("core/worktree_settings.zig");
     _ = @import("core/credential_sentinel.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
@@ -1851,7 +1856,15 @@ pub fn main(init: std.process.Init) !void {
                 // The parser rejects this spelling already; this is the floor
                 // for any other caller of `createWorktree`.
                 error.InvalidWorktreeName => try stderr.print(
-                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.claude/worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    .{},
+                ),
+                // Docs (worktrees, "Worktree creation fails on a symlinked
+                // path"): "Claude Code refuses to create a worktree when
+                // `.claude`, `.claude/worktrees`, or the worktree directory
+                // itself is a symlink [...] Remove the symlink and retry."
+                error.WorktreePathIsSymlink => try stderr.print(
+                    "error: --worktree: refusing to create a worktree through a symbolic link.\n  - One of <repo>/.claude, <repo>/.claude/worktrees or the worktree directory itself is a symlink, and creating through it would place the session's working copy outside the repository.\n  - Remove the symlink and retry.\n",
                     .{},
                 ),
                 else => try stderr.print(
@@ -1859,7 +1872,8 @@ pub fn main(init: std.process.Init) !void {
                     .{ base_cwd, @errorName(err) },
                 ),
             }
-            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or err == error.InvalidWorktreeName) 2 else 1);
+            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or
+                err == error.InvalidWorktreeName or err == error.WorktreePathIsSymlink) 2 else 1);
         };
         // `main_checkout` is consumed by `worktree_isolation.install` (which
         // copies into its own fixed storage) and never needed again.

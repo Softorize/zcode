@@ -9028,7 +9028,7 @@ pub const AgentRuntime = struct {
                 // The requested directory keeps the layout
                 // `<cwd>/.zcode/worktrees/agent-<suffix>` that
                 // `cli/repl.inManagedWorktree` reads, rather than the launch
-                // route's default `<repo_root>/.zcode-worktrees/<name>`. It is
+                // route's default `<repo_root>/.claude/worktrees/<name>`. It is
                 // ignored when a `WorktreeCreate` hook is configured, which is
                 // exactly the contract: the hook replaces git and is itself
                 // what "must return the path to the created worktree
