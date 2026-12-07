@@ -52,22 +52,12 @@ pub fn persistsAcrossSessions(tool_name: []const u8) bool {
 /// The rule text to save for an approved call, or null when none can be
 /// derived. Caller owns the result.
 ///
-/// For Bash this is the documented command-prefix form, `Bash(<prefix>)`,
-/// using the same `command_prefix.extract` heuristic that already builds the
-/// prompt's own "Suggested allow-rules:" line -- so the rule that gets saved
-/// is the rule the dialog named, which is the promise the docs make ("a rule
-/// you save from a prompt covers only what its option named"). For WebFetch
-/// it is the `domain:<host>` form.
-///
-/// When no prefix can be derived the fallback is the **exact command**, not a
-/// bare `Bash` rule. `command_prefix.extract` deliberately refuses to turn a
-/// bare shell into a prefix -- `Bash(sh)` would allow every shell invocation
-/// there is -- and that refusal is right, but it is not a reason to save
-/// nothing: a rule naming the whole command allows exactly the call the user
-/// approved and strictly less than any prefix would, so it is the narrowest
-/// rule available rather than a widening. A bare `Bash` rule is never
-/// written, because that would grant far more than the option named, which
-/// is the widening the docs forbid.
+/// For Bash this is `Bash(<content>)` with the content `bashRuleContent`
+/// derives -- the same function `agent_tools` uses to build the prompt's
+/// "Suggested allow-rules:" line, so the rule that gets saved is the rule the
+/// dialog named, which is the promise the docs make ("a rule you save from a
+/// prompt covers only what its option named"). For WebFetch it is the
+/// `domain:<host>` form.
 pub fn ruleFor(
     allocator: std.mem.Allocator,
     tool_name: []const u8,
@@ -89,13 +79,58 @@ pub fn ruleFor(
     }
 
     const command = arg_parse.getArg(args, "command") orelse return null;
+    const content = (try bashRuleContent(allocator, command)) orelse return null;
+    defer allocator.free(content);
+    return try std.fmt.allocPrint(allocator, "Bash({s})", .{content});
+}
+
+/// The content of the `Bash(...)` rule that records an approval of `command`,
+/// or null when none can be derived safely. Caller owns the result.
+///
+/// Two sources, in order, and the order is the whole of the safety argument.
+///
+/// 1. `command_prefix.extract`'s heuristic prefix -- `npm run build` ->
+///    `npm run`, `git -C /repo status --short` -> `git status` -- but **only
+///    when it names at least two words**. A one-word prefix is not a prefix
+///    of the command, it is the command's NAME, and zcode matches a glob-free
+///    `Bash(...)` rule as a word-aligned prefix
+///    (`permission_rules.hasWordPrefix`), so `Bash(rm)` is a standing grant
+///    for every `rm` in the repository. `extract` collapses to the bare
+///    command word for any command with no known subcommand, so that was
+///    reachable from one `a` keypress on `rm -rf build`: a rule orders of
+///    magnitude broader than the call that was approved, which is the one
+///    direction a permission gate may never drift.
+///
+/// 2. Otherwise the **exact command**. That covers the approved call and,
+///    under the same word-prefix matching, calls that extend it with further
+///    arguments (`sh ./deploy.sh` also admits `sh ./deploy.sh --force`) --
+///    broader than the literal call, far narrower than any prefix of it, and
+///    never a different command. It is deliberately NOT narrowed to a bare
+///    `Bash` rule or widened to one: `command_prefix.extract` refuses to turn
+///    a bare shell into a prefix, because `Bash(sh)` would allow every shell
+///    invocation there is, and that refusal is right.
+///
+/// Both arms go through `isRuleSafeCommand`, and null -- the grant stays
+/// session-scoped -- is the answer whenever neither arm is safe to store.
+pub fn bashRuleContent(allocator: std.mem.Allocator, command: []const u8) !?[]u8 {
     if (command_prefix.extract(allocator, command) catch null) |prefix| {
-        defer allocator.free(prefix);
-        if (prefix.len > 0) return try std.fmt.allocPrint(allocator, "Bash({s})", .{prefix});
+        var keep = false;
+        defer if (!keep) allocator.free(prefix);
+        if (wordCount(prefix) >= 2 and isRuleSafeCommand(prefix)) {
+            keep = true;
+            return prefix;
+        }
     }
     const exact = std.mem.trim(u8, command, " \t\r\n");
     if (!isRuleSafeCommand(exact)) return null;
-    return try std.fmt.allocPrint(allocator, "Bash({s})", .{exact});
+    return try allocator.dupe(u8, exact);
+}
+
+fn wordCount(text: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (it.next()) |_| n += 1;
+    return n;
 }
 
 /// May `command` be embedded in a `Bash(...)` rule verbatim?
@@ -189,6 +224,18 @@ pub fn record(
 /// is a hard guardrail and not an optimisation: this function runs because
 /// the user approved ONE action, and a read-modify-write that dropped a
 /// `deny` rule would turn an approval into a privilege escalation.
+///
+/// Which is why a file that exists and does not read as a JSON **object** is
+/// refused with `error.UnreadableSettings` and left untouched. Copying a key
+/// forward requires having read it; a trailing comma, a `//` comment, a
+/// half-saved file or a top-level array or string means every key is
+/// unreadable, so there is nothing to copy and the merge has no safe result.
+/// Swallowing the parse error and writing a fresh root holding only
+/// `permissions.allow` is precisely the escalation above: one `a` keypress at
+/// a prompt would take the user's `deny` and `ask` lists with it. The caller
+/// (`record`) treats the refusal as "the grant stays session-scoped", which
+/// costs a prompt in a later session and nothing more. A file that is empty
+/// or only whitespace has no keys to lose and is not refused.
 pub fn appendAllowRule(
     allocator: std.mem.Allocator,
     settings_path: []const u8,
@@ -206,10 +253,11 @@ pub fn appendAllowRule(
 
     var parsed: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed) |*p| p.deinit();
-    if (existing.len > 0) {
-        if (parse_helpers.parseJsonBounded(std.json.Value, allocator, parse_helpers.stripBom(existing))) |p| {
-            parsed = p;
-        } else |_| {}
+    const body = std.mem.trim(u8, parse_helpers.stripBom(existing), " \t\r\n");
+    if (body.len > 0) {
+        parsed = parse_helpers.parseJsonBounded(std.json.Value, allocator, body) catch
+            return error.UnreadableSettings;
+        if (parsed.?.value != .object) return error.UnreadableSettings;
     }
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -219,26 +267,25 @@ pub fn appendAllowRule(
     var allow_list = std.json.Array.init(sa);
     var perm_map: std.json.ObjectMap = .empty;
 
+    // `parsed`, when present, is an object: anything else was refused above.
     if (parsed) |p| {
-        if (p.value == .object) {
-            if (p.value.object.get("permissions")) |perm_val| {
-                if (perm_val == .object) {
-                    var it = perm_val.object.iterator();
-                    while (it.next()) |kv| {
-                        if (std.mem.eql(u8, kv.key_ptr.*, "allow")) {
-                            if (kv.value_ptr.* == .array) {
-                                for (kv.value_ptr.*.array.items) |item| {
-                                    // Already granted: nothing to do, and
-                                    // appending would grow the file on every
-                                    // approval of the same command.
-                                    if (item == .string and std.mem.eql(u8, item.string, rule)) return;
-                                    try allow_list.append(item);
-                                }
+        if (p.value.object.get("permissions")) |perm_val| {
+            if (perm_val == .object) {
+                var it = perm_val.object.iterator();
+                while (it.next()) |kv| {
+                    if (std.mem.eql(u8, kv.key_ptr.*, "allow")) {
+                        if (kv.value_ptr.* == .array) {
+                            for (kv.value_ptr.*.array.items) |item| {
+                                // Already granted: nothing to do, and
+                                // appending would grow the file on every
+                                // approval of the same command.
+                                if (item == .string and std.mem.eql(u8, item.string, rule)) return;
+                                try allow_list.append(item);
                             }
-                            continue;
                         }
-                        try perm_map.put(sa, kv.key_ptr.*, kv.value_ptr.*);
+                        continue;
                     }
+                    try perm_map.put(sa, kv.key_ptr.*, kv.value_ptr.*);
                 }
             }
         }
@@ -248,12 +295,10 @@ pub fn appendAllowRule(
 
     var root_map: std.json.ObjectMap = .empty;
     if (parsed) |p| {
-        if (p.value == .object) {
-            var it = p.value.object.iterator();
-            while (it.next()) |kv| {
-                if (std.mem.eql(u8, kv.key_ptr.*, "permissions")) continue;
-                try root_map.put(sa, kv.key_ptr.*, kv.value_ptr.*);
-            }
+        var it = p.value.object.iterator();
+        while (it.next()) |kv| {
+            if (std.mem.eql(u8, kv.key_ptr.*, "permissions")) continue;
+            try root_map.put(sa, kv.key_ptr.*, kv.value_ptr.*);
         }
     }
     try root_map.put(sa, "permissions", .{ .object = perm_map });
@@ -463,6 +508,159 @@ test "isRuleSafeCommand fails closed on anything that could change the rule's me
     // "exact" rule would silently widen it to a prefix.
     try testing.expect(!isRuleSafeCommand("curl:*"));
     try testing.expect(!isRuleSafeCommand(""));
+}
+
+test "appendAllowRule refuses a settings file it cannot read as a JSON object" {
+    // The regression: a file that does not parse used to be REPLACED by a
+    // fresh root holding only `permissions.allow`, so a trailing comma or a
+    // `//` comment in the user's settings turned one `a` keypress into the
+    // loss of every `deny` rule they had. Nothing may be written here.
+    const unparsable = [_][]const u8{
+        // A trailing comma.
+        \\{"permissions":{"deny":["Bash(curl:*)"],}}
+        ,
+        // A comment, which JSON does not have.
+        \\{ // mine
+        \\  "permissions":{"deny":["Bash(curl:*)"]}}
+        ,
+        // Half-saved.
+        \\{"permissions":{"deny":["Bash(curl:*)"
+        ,
+        // A root that parses but is not an object: every key the merge wants
+        // to copy forward is absent, so there is nothing safe to rewrite.
+        \\["Bash(curl:*)"]
+        ,
+        \\"nope"
+        ,
+    };
+
+    for (unparsable) |body| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+        defer testing.allocator.free(dir);
+
+        try tmp.dir.createDirPath(rt.io, ".claude");
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = body });
+
+        const path = try std.fs.path.join(testing.allocator, &.{ dir, ".claude", "settings.local.json" });
+        defer testing.allocator.free(path);
+
+        try testing.expectError(error.UnreadableSettings, appendAllowRule(testing.allocator, path, "Bash(npm run)"));
+
+        // Byte-for-byte unchanged: not merged, not rewritten, not truncated.
+        const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(64 * 1024));
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(body, after);
+
+        // And no stray atomic-write temp file left behind.
+        const tmp_path = try std.fmt.allocPrint(testing.allocator, "{s}.tmp", .{path});
+        defer testing.allocator.free(tmp_path);
+        try testing.expect(std.Io.Dir.cwd().readFileAlloc(rt.io, tmp_path, testing.allocator, .limited(64)) == error.FileNotFound);
+    }
+}
+
+test "record leaves an unparsable settings file alone rather than escalating" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    const body =
+        \\{"permissions":{"deny":["Bash(rm:*)"],"ask":["Bash(git push:*)"]},}
+    ;
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = body });
+
+    // The whole point of `record`'s best-effort contract: the grant stays
+    // session-scoped and the file survives.
+    record(testing.allocator, dir, "Bash", "command=npm run build");
+
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, ".claude", "settings.local.json" });
+    defer testing.allocator.free(path);
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(body, after);
+}
+
+test "appendAllowRule treats a whitespace-only file as empty rather than refusing" {
+    // Nothing can be lost from a file with no keys in it, so this one is not
+    // the fail-closed case -- refusing it would cost the user the rule for
+    // ever with nothing gained.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(dir);
+
+    try tmp.dir.createDirPath(rt.io, ".claude");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".claude/settings.local.json", .data = "\n  \n" });
+
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, ".claude", "settings.local.json" });
+    defer testing.allocator.free(path);
+    try appendAllowRule(testing.allocator, path, "Bash(npm run)");
+
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "Bash(npm run)") != null);
+}
+
+test "the rule ruleFor saves matches the approved call and not a different one" {
+    // The regression this is here for: `command_prefix.extract` collapses a
+    // command with no known subcommand to its bare command WORD, and zcode
+    // matches a glob-free `Bash(...)` rule as a word-aligned prefix -- so
+    // `Bash(rm)` persisted from one `rm -rf build` approval auto-approved
+    // every future `rm` in the repository.
+    const permission_rules = @import("permission_rules.zig");
+    const Case = struct {
+        command: []const u8,
+        other: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .command = "rm -rf build", .other = "rm -rf /" },
+        .{ .command = "sh ./deploy.sh", .other = "sh ./wipe.sh" },
+        .{ .command = "chmod 777 one.txt", .other = "chmod 777 /etc/passwd" },
+        .{ .command = "npm run build", .other = "yarn run build" },
+        .{ .command = "curl https://example.org/a", .other = "curl https://evil.example/x" },
+    };
+
+    for (cases) |c| {
+        const args = try std.fmt.allocPrint(testing.allocator, "command={s}", .{c.command});
+        defer testing.allocator.free(args);
+        const rule = (try ruleFor(testing.allocator, "Bash", args)) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(rule);
+
+        try testing.expect(std.mem.startsWith(u8, rule, "Bash("));
+        try testing.expect(std.mem.endsWith(u8, rule, ")"));
+        const content = rule["Bash(".len .. rule.len - 1];
+
+        // It must cover what the user approved...
+        try testing.expect(permission_rules.allowRuleContentMatchesCommand(c.command, content));
+        // ...and nothing materially different.
+        try testing.expect(!permission_rules.allowRuleContentMatchesCommand(c.other, content));
+    }
+}
+
+test "ruleFor never persists a bare command word for a command that had arguments" {
+    // A one-token rule content is a command-wide grant under word-prefix
+    // matching. It is only ever acceptable when the approved command WAS that
+    // one token.
+    const commands = [_][]const u8{
+        "rm -rf build",
+        "chmod 777 one.txt",
+        "kill -9 1234",
+        "dd if=/dev/zero of=./x",
+        "sh ./deploy.sh",
+    };
+    for (commands) |command| {
+        const args = try std.fmt.allocPrint(testing.allocator, "command={s}", .{command});
+        defer testing.allocator.free(args);
+        const rule = (try ruleFor(testing.allocator, "Bash", args)) orelse continue;
+        defer testing.allocator.free(rule);
+        const content = rule["Bash(".len .. rule.len - 1];
+        var words = std.mem.tokenizeAny(u8, content, " \t");
+        _ = words.next();
+        try testing.expect(words.next() != null);
+    }
 }
 
 test "ruleFor never emits a rule that could be read as something else" {

@@ -28,7 +28,6 @@ const permission_rules_mod = @import("core/permission_rules.zig");
 const permission_updates_mod = @import("core/permission_updates.zig");
 const env_mod = @import("core/env.zig");
 const bash_segment_permission = @import("core/bash_segment_permission.zig");
-const command_prefix = @import("core/command_prefix.zig");
 const permission_grant_store = @import("core/permission_grant_store.zig");
 const destructive_warning = @import("core/destructive_warning.zig");
 const path_safety_mod = @import("core/path_safety.zig");
@@ -2064,16 +2063,23 @@ fn buildApprovalDescription(allocator: std.mem.Allocator, out: []u8, name: []con
             }
 
             // repl-ux-03: derive a concrete "Suggested allow-rules: Bash(<rule>)"
-            // line for a single (non-compound) Bash command, the same static
-            // command_prefix heuristic already used for compound/piped Bash
-            // asks (bash_segment_permission.zig) -- so the overlay's "don't
-            // ask again" option can name an actual command/prefix instead of
-            // only the generic "for Bash this session" (mirrors the
-            // reference's Haiku-suggested prefix row / generateShellSuggestionsLabel).
-            if (command_prefix.extract(allocator, command) catch null) |prefix_text| {
-                defer allocator.free(prefix_text);
-                var rule_buf: [160]u8 = undefined;
-                if (std.fmt.bufPrint(&rule_buf, "Suggested allow-rules: {s}({s})", .{ name, prefix_text }) catch null) |line| {
+            // line for a single (non-compound) Bash command -- so the
+            // overlay's "don't ask again" option can name an actual
+            // command/prefix instead of only the generic "for Bash this
+            // session" (mirrors the reference's Haiku-suggested prefix row /
+            // generateShellSuggestionsLabel).
+            //
+            // `permission_grant_store.bashRuleContent`, not `command_prefix.
+            // extract` directly, because that store is what a "don't ask
+            // again" answer actually WRITES. Deriving the row from a second,
+            // broader heuristic made the dialog name a rule the store did not
+            // save (and, for a command with no known subcommand, a rule far
+            // broader than the one it saved): the row must name the rule the
+            // keypress persists, or it is not consent to it.
+            if (permission_grant_store.bashRuleContent(allocator, command) catch null) |rule_content| {
+                defer allocator.free(rule_content);
+                var rule_buf: [640]u8 = undefined;
+                if (std.fmt.bufPrint(&rule_buf, "Suggested allow-rules: {s}({s})", .{ name, rule_content }) catch null) |line| {
                     appendApprovalLine(out, &pos, line);
                 }
             }
@@ -9413,6 +9419,38 @@ test "buildApprovalDescription suggests a concrete allow-rule for a single Bash 
     var buf: [4096]u8 = undefined;
     const desc = buildApprovalDescription(testing.allocator, &buf, "Bash", "command=\"npm run test\"", .MEDIUM);
     try testing.expect(std.mem.indexOf(u8, desc, "Suggested allow-rules: Bash(npm run)") != null);
+}
+
+// The row the overlay turns into "Yes, and don't ask again for: <rule>" is
+// the user's only notice of what a persisting approval writes to
+// `.claude/settings.local.json`. It must name THAT rule -- not a second,
+// broader heuristic's idea of it, which is what deriving it from
+// `command_prefix.extract` here while the store used its own rule did.
+test "the suggested allow-rule row names exactly the rule a persisting approval saves" {
+    const commands = [_][]const u8{
+        "npm run build",
+        "git -C /repo status --short",
+        // No known subcommand: the bare-word prefix `rm` is refused on both
+        // sides, so the row and the stored rule are the whole command.
+        "rm -rf build",
+        // A bare shell has no safe prefix at all.
+        "sh ./deploy.sh",
+    };
+    for (commands) |command| {
+        const args = try std.fmt.allocPrint(testing.allocator, "command={s}", .{command});
+        defer testing.allocator.free(args);
+
+        const rule = (try permission_grant_store.ruleFor(testing.allocator, "Bash", args)) orelse
+            return error.TestUnexpectedResult;
+        defer testing.allocator.free(rule);
+
+        const expected = try std.fmt.allocPrint(testing.allocator, "Suggested allow-rules: {s}", .{rule});
+        defer testing.allocator.free(expected);
+
+        var buf: [4096]u8 = undefined;
+        const desc = buildApprovalDescription(testing.allocator, &buf, "Bash", args, .MEDIUM);
+        try testing.expect(std.mem.indexOf(u8, desc, expected) != null);
+    }
 }
 
 test "webFetchSuggestionNote: non-preapproved host yields a domain suggestion" {
