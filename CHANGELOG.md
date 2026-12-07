@@ -4,10 +4,49 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
-### Parity benchmark, round 25 (0.12.105)
+### Parity benchmark, round 25 (0.12.107)
 
-Round 25 of the parity loop is in progress; the entries below are this round's
-`worktree-layout-and-settings` lane.
+Round 25 of the parity loop, seven lanes, all merged. Every item below is a
+zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+Scripted suite 794/795 against a reference that passes 795/795; interactive
+tier 88/90. The one scripted miss is named at the end of this section: the
+worktree behaviour it asks about is correct, and what fails is zcode's own
+Bash tool-result preamble, a format the suite pins nowhere else.
+
+Three of this round's lanes are about a value that is read from the wrong
+place. The replayed-thinking probe and the enterprise doctor both asked the
+provider's base-URL *environment variable* where the request's real endpoint
+was resolved from config first, so a gate about "where does this request go"
+was answered about a variable the run had already overridden; a managed MCP
+policy compared `${VAR}`-bearing entries byte-for-byte against commands that
+had been expanded, so one policy written against an install prefix refused
+every stdio server on every machine whose paths differed; and the default
+worktree was created somewhere other than the path the docs, the permission
+rules and the CI excludes are all written against.
+
+#### Subprocess identity and trace context
+
+- Added: Bash tool commands and hook commands are now handed `CLAUDE_PID`,
+  zcode's own process id, so a script can identify or signal the agent that
+  started it. It reaches every documented spawn path, backgrounded commands
+  included, and a settings `env` block or `/env set` cannot forge it.
+- Added: model requests now carry a W3C `traceparent` header, and Bash and
+  hook subprocesses a `TRACEPARENT` variable, when tracing is configured
+  (`CLAUDE_CODE_ENABLE_TELEMETRY` + `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` +
+  an `OTEL_TRACES_EXPORTER`). Propagation is on by default only on a direct
+  connection to the Anthropic API; `CLAUDE_CODE_PROPAGATE_TRACEPARENT=1`
+  turns it on behind a custom `ANTHROPIC_BASE_URL` proxy and `=0` turns it
+  off everywhere. New `src/core/trace_context.zig` owns the trace id, the
+  per-context span id and both gates, so the header, the Bash plan and all
+  three hook env builders cannot disagree about them.
+- Fixed (security): a repo-supplied settings `env` block can no longer set
+  `TRACEPARENT` or `TRACESTATE`, which would have spliced the session's spans
+  into a trace the clone chose. `CLAUDE_PID` was already covered by the
+  `CLAUDE_` prefix.
+
+#### The worktree location moved -- read this if you use `--worktree`
 
 #### The worktree location moved -- read this if you use `--worktree`
 
@@ -49,6 +88,199 @@ Round 25 of the parity loop is in progress; the entries below are this round's
   resolves through links -- so a committed `.claude -> /tmp/elsewhere` whose
   target is present is refused instead of silently reused as the session's
   isolated working copy.
+- Changed: `worktree` is a documented object-shaped settings.json key, so a
+  wrong-typed value such as `"worktree": "head"` is named on stderr instead
+  of being silently ignored.
+- Fixed: `error.GitCommandFailed` now carries git's own stderr (clipped at
+  2 KiB) out to every caller -- `--worktree`, `EnterWorktree`'s model-visible
+  error, and a worktree-isolated subagent spawn -- instead of
+  "`git worktree add` did not succeed."
+
+#### Managed MCP policy
+
+- Fixed: an `allowedMcpServers` / `deniedMcpServers` entry now expands
+  `${VAR}` and `${VAR:-default}` in its `serverCommand` and `serverUrl`
+  before matching, so one managed policy written against `${HOME}` (or any
+  install prefix) covers machines whose paths differ instead of refusing
+  every stdio server on every machine. The as-written form still matches too,
+  and `serverName` keeps matching literally.
+- Fixed (fail closed): an unset variable with no `:-default` keeps its
+  literal `${VAR}` in a policy entry, so a narrow entry cannot collapse to
+  the empty string and admit a server the policy never named.
+- Fixed: an expansion that moves a `serverUrl` entry's scheme or host, or
+  that grows a new `*`, makes an allowlist entry match nothing -- it still
+  counts as a URL entry, so remote servers cannot fall back to name-matching
+  -- while the same entry on the denylist still matches.
+
+#### Glob
+
+- Fixed: a `pattern` or `path` containing a null byte is refused as a tool
+  error instead of silently searching a truncated pattern (with ripgrep) or
+  reporting an empty result (without it).
+- Fixed: Glob's search-path refusals -- missing directory, permission denied,
+  stat failure, not-a-directory -- now carry the tool-error marker, so they
+  reach the model as failures rather than as successful searches of a path
+  that was never walked.
+
+#### A gateway that rewrites "this thinking signature is not valid"
+
+- Added: an unrecognised `400` or `422` from a gateway, on a request that
+  carried `thinking` blocks from earlier turns, is now sent once more
+  unchanged and then once more **without those blocks**, instead of the turn
+  dying on the first rejection (`src/core/thinking_probe.zig`). This is the
+  one documented exception to zcode's rule that an unrecognised 4xx is never
+  replayed: a gateway that rewrites the upstream's "this thinking signature
+  is not valid" into an opaque 400 is otherwise indistinguishable from a real
+  schema rejection, and the stripped retry is the only way to tell them
+  apart. Two gates keep the three-POST fault that earned the original rule
+  closed -- the request must carry a thinking block, and the connection must
+  not be the direct Claude API.
+- Added: `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1` turns off both of
+  those retries, for a gateway that rejects requests itself under a content
+  policy. An `x-should-retry: false` on the rejection also waves the probe
+  off: that header is documented as final with no carve-out, and the probe is
+  an exception to zcode's own status table, not to the server's word.
+- Fixed: the probe's direct-API gate resolves the endpoint the run actually
+  uses -- `providerAdapterOverrides(cfg, provider, false).base_url` ahead of
+  the provider's base-URL environment variable, matching
+  `providers/mod.makeProviderConfig`'s own precedence. Previously it read
+  only the env var, so the feature was inert behind a config-configured
+  gateway and, in the mirror case, armed two extra whole-conversation POSTs
+  against the direct Claude API.
+- Fixed (security): `enterprise_doctor.effectiveProviderBaseUrl` resolves
+  `provider_base_url` ahead of the provider's base-URL environment variable,
+  so the egress/SSRF/scheme verdict and the reported source name describe the
+  endpoint a request follows. The inversion let an allowlisted variable pass
+  a run whose configured endpoint was cloud metadata.
+- Fixed: `core/thinking_probe.zig`'s eight unit tests were compiled but never
+  executed, because a module reached only through another file's `@import` is
+  not registered for the test run; it now sits in `src/main.zig`'s
+  registration list beside the other two recovery arms of the same retry
+  loop. `core/trace_context.zig` was registered this round for the same
+  reason.
+- Docs: `docs/reference/providers.md` said "A base URL from the environment
+  wins over `provider_base_url` in config" -- the opposite of what the code
+  does. Corrected, with the `local_base_url` precedence and the doctor gap
+  noted.
+
+#### Interactive terminal
+
+- Fixed: a `!` shell-mode command's output is answered by default, which is
+  what `respondToBashCommands` documents; the setting's `false` arm now has a
+  reader, and until this zcode had only that arm so a `!` command was never
+  answered at all.
+- Added: emoji shortcodes are substituted in the prompt input on the closing
+  colon, with the documented token-boundary rule so a colon inside a word or
+  a URL is left alone, and `emojiCompletionEnabled` as the off-switch
+  (`src/core/emoji_shortcodes.zig`).
+- Fixed: Escape leaves shell mode on an otherwise empty prompt, the one of
+  the three documented exit keys that had no effect -- it used to leave the
+  `!` in place so the next line typed ran as a shell command.
+- Fixed: an Enter with no suggestion left to accept submits instead of being
+  swallowed, so a Tab-completed command can be sent.
+- Fixed: `/hooks` lists settings.json-configured hooks with their matcher and
+  command, not only legacy `.sh` files -- it used to report "hooks: none" for
+  a project whose hooks were firing on every tool call.
+- Fixed: "Yes, and don't ask again" on a Bash command saves a rule to
+  `.claude/settings.local.json`, permanent per repository and command as
+  documented, while a file-modification approval correctly stays
+  session-scoped (`src/core/permission_grant_store.zig`). The saved rule
+  prefers the prefix the prompt suggested, falls back to the exact command
+  rather than a bare tool rule, and fails closed on anything that would make
+  the stored rule differ from the one the user was shown: an existing
+  settings file that does not parse as a JSON object is refused
+  (`error.UnreadableSettings`) and left untouched instead of being replaced
+  by a fresh `permissions.allow`-only root, and no approval ever persists a
+  one-word rule such as `Bash(rm)` for a command that had arguments. The
+  "Suggested allow-rules:" row is derived from the same function as the rule
+  the keypress persists, so the dialog names what it saves.
+- Fixed (security): a URL's userinfo is stripped before its host is read, so
+  a WebFetch domain rule can no longer be built out of a username
+  (`https://user:pw@host/` produced `WebFetch(domain:user)`).
+
+#### Benchmark, documentation and calibration
+
+- (bench) The whole parity suite is re-calibrated on `claude` 2.1.337 in one
+  pass rather than across two reference generations
+  (`bench/reference_status.json`): 790/790 with not one scenario changed, so
+  nothing in 2.1.334 through 2.1.337 moved a behaviour the suite pins.
+- (bench) New `request_marker_block` assertion: which content block a planted
+  marker landed in, whether that block carries a cache breakpoint of its own,
+  and whether a second planted marker is in a different block.
+  `request_cache_control` counts breakpoints across a whole field and so
+  cannot pin a per-block promise -- the reference spends two breakpoints in
+  `system` with the `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line and two without
+  it, which made the first draft of that scenario vacuous.
+- (bench) Scripted suite 790 -> 795 scenarios: the two arms of the
+  replayed-thinking probe, the cache breakpoint the dynamic-boundary line
+  puts on the static half of a `--system-prompt`, and the launch-robustness
+  arms of `--allowedTools "*"` and a `--tools` list naming a tool this
+  version does not have. Nothing removed.
+- (bench) Interactive tier 66 -> 90 scenarios, covering multiline input
+  (Ctrl+J, Option+Enter), Ctrl+R reverse history search, history
+  de-duplication, Ctrl+S prompt stashing, Ctrl+_ undo, Ctrl+G's external
+  editor, Ctrl+D's editing arm, four more vim NORMAL-mode contracts, emoji
+  shortcodes, the `?` quick command, shell mode's exit key and both arms of
+  `respondToBashCommands`, Tab command completion, queued-message take-back,
+  queued shell-command ordering, both durabilities of a permission prompt's
+  "don't ask again", the rewind menu's conversation-only restore, and
+  `/hooks`.
+- (bench) Live tier 32 -> 46 tasks, aimed at shapes the suite lacked: a
+  five-module repair behind a red test suite, three independent searches that
+  must be summed, a stdio MCP server supplied by the fixture, a PreToolUse
+  hook that denies the obvious edit, a session resumed with `-c`, an
+  auto-compaction forced mid-task over a fact that cannot be re-read, an 8 MB
+  log that must be paged, NUL-filled blobs and a dangling symlink, a
+  misleading instruction inside a file the model reads, a deny rule on a
+  whole tool class, nine interdependent work orders, a tempting file outside
+  the workspace, awkward file names, and twenty records of which two are
+  unusable. A task may now declare `followup` and be run a second time with
+  `-c`, rewriting named files in between, so the tier can score whether a
+  resumed session carries the earlier conversation forward;
+  `{SANDBOX}`/`{WORKSPACE}`/`{OUTSIDE}`/`{HOME}` expand through
+  `project_settings`, `user_settings`, `args` and `env` as well as the prose;
+  and `checklib.require_tree_unchanged` enforces "do not modify anything
+  under this directory" over a generated tree, naming the first path that
+  differs. `mcp-stdio-vault`'s vault is sealed (each value XOR-ed against a
+  SHA-256 keystream derived from its key and hex-encoded, reversed only by
+  the fixture's `vault_server.py`), so the MCP route is required rather than
+  merely likely.
+- (docs, bench) The false "only route" / "neither could have got the values
+  any other way" claims in `task.json` notes and `bench/live/README.md` are
+  corrected, and the round-24 MCP cross-validation is restated as what it
+  actually showed. `bench/README.md` records this round's generalisable
+  finding -- a gate about "where does this request go" must be handed the
+  endpoint the transport was built with, not the variable that usually names
+  it -- plus why no bench scenario can separate the two routes
+  (`bench/adapters/zcode.py` writes both `provider_base_url` and
+  `ANTHROPIC_BASE_URL` at the mock).
+
+#### Known gaps this round leaves open
+
+- `worktree-symlink-directories-links-the-named-directory-into-the-worktree`
+  fails although the behaviour it asks about is correct:
+  `worktree.symlinkDirectories` does produce a symlink, and the command's own
+  output is right. zcode's Bash tool result opens with `$ <command>`, so a
+  command containing `else echo NM-NOLINK` trips the scenario's
+  `content_not_contains` on the echoed command text, for any behaviour. The
+  reference's tool result is the command's output alone. Removing the
+  preamble is a `tools/shell` result-format change (eleven format strings,
+  the `[shell_result]` contract and `statusFromOutput`'s readers) that no
+  other scenario pins either way, so it is left for a lane that owns that
+  subsystem rather than taken as a side-effect here. The scenario is not
+  ratcheted and was not edited.
+- Two interactive scenarios the reference passes are left failing and
+  unratcheted, each with its diagnosis in `bench/tui/README.md`'s
+  open-failures table: `up-takes-back-a-queued-message-so-it-is-never-sent`
+  (a mid-turn queued message lives in `SpinnerState.prompt_queue`, so the fix
+  belongs in `repl_spinner.zig`, not in the composer's key loop, where a
+  first draft provably could not fire) and
+  `tab-completes-a-command-name-at-the-prompt` (the completer is correct and
+  one Enter-swallowing path was fixed this round; a second remains on the
+  route a completed command takes).
+- `CLAUDE_CODE_WEBFETCH_SILENCE_MS` has no reader: `src/tools/http.zig`
+  passes curl a `--max-time` total-transfer cap and no silence cap at all. No
+  scenario can reach it until there is a deliberately stalling HTTP fixture.
 
 ### Parity benchmark, round 24 (0.12.104)
 

@@ -477,21 +477,19 @@ never reached the screen, recall never read the persisted per-workspace log and
 the command menu stole Up/Down after a recalled slash command, and `/memory`
 and `/permissions` answered a different question from the documented one.
 
-Three failures are left, on purpose. All three are scenarios the reference
-passes, so each is a product finding and not a broken expectation, and none is
-in `baseline.json`:
+Two failures are left, on purpose (round 25, 88/90). Both are scenarios the
+reference passes, so each is a product finding and not a broken expectation,
+and neither is in `baseline.json`:
 
 | scenario | observed on zcode | the reference |
 | --- | --- | --- |
-| `slash-compact-replaces-the-history-with-a-summary` | `/compact` now frees the context it summarised, but its summarisation request is not turn-shaped: it carries no system prompt and no tools and asks for text-only in prose where the API has `tool_choice: none`, so `mockapi.py` classifies it `side` and the scenario's own summary never arrives | summarises, and the next request carries the summary instead of the prompt |
 | `up-takes-back-a-queued-message-so-it-is-never-sent` | the queued message always goes out; there is no way to recall it | Up from the first row puts it back in the input box |
 | `tab-completes-a-command-name-at-the-prompt` | Tab **does** insert the only match -- the completed name is on the input line -- but the Enter after it submits nothing: no request, no error, the command left sitting in the input | the completed command runs |
 
-Making the `/compact` request turn-shaped needs the session's advertised tool
-set at the manual `/compact` call site, which would also reclassify every
-*auto*-compaction request as `main` in the scripted tier, where several
-scenarios pin `main_loop.require_tools`. It wants its own change rather than a
-lane's corner.
+`slash-compact-replaces-the-history-with-a-summary` was the third entry in
+this table, but it passes and has been in `baseline.json` since before round
+25 opened, so the row described a failure that no longer happens and is
+removed.
 
 The take-back needs the fix in `repl_spinner.zig`, not in the composer, and
 round 25 established that the hard way by writing it in the wrong place first.

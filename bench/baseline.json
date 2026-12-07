@@ -145,6 +145,8 @@
     "claude-md-import-with-escaped-spaces-loads-the-file",
     "claude-md-outranks-agents-md",
     "claude-md-setting-is-ignored-in-user-settings",
+    "claude-pid-env-reaches-a-hook-subprocess",
+    "claude-pid-env-reaches-the-bash-subprocess",
     "claudecode-env-marks-a-hook-command",
     "claudecode-env-marks-the-bash-subprocess",
     "claudeignore-file-does-not-block-a-read",
@@ -285,6 +287,7 @@
     "glob-ignores-gitignore",
     "glob-includes-dotfiles-by-default",
     "glob-no-ignore-false-respects-gitignore",
+    "glob-pattern-with-a-null-byte-is-a-tool-error",
     "glob-recursive-double-star",
     "glob-sorted-by-modification-time",
     "grep-case-insensitive-flag",
@@ -374,6 +377,7 @@
     "max-turns-error-survives-a-pending-background-command",
     "mcp-allow-wildcard-permits-tool",
     "mcp-allowlist-command-entries-outrank-a-name-match-for-a-stdio-server",
+    "mcp-allowlist-command-entry-expands-an-environment-variable",
     "mcp-allowlist-command-entry-ignores-the-server-env-block",
     "mcp-allowlist-command-entry-must-match-every-argument",
     "mcp-allowlist-env-keeps-the-shell-environment-out-of-a-stdio-server",
@@ -554,6 +558,8 @@
     "prompt-cache-ttl-setting-asks-for-the-one-hour-cache",
     "prompt-hook-asks-the-model-with-the-hook-input",
     "prompt-hook-ok-false-with-continueonblock-returns-the-reason-as-a-tool-error",
+    "propagate-traceparent-env-adds-the-traceparent-header",
+    "propagate-traceparent-env-exports-traceparent-to-a-bash-command",
     "protected-claude-directory-write-is-not-pre-approved-by-an-allow-rule",
     "protected-file-write-to-envrc-is-not-pre-approved-by-an-allow-rule",
     "protected-file-write-to-gitconfig-is-not-pre-approved-by-an-allow-rule",
@@ -790,5 +796,5 @@
     "write-unread-file-refused",
     "xargs-with-a-flag-is-not-stripped-for-an-allow-rule"
   ],
-  "updated_at": "2026-12-06"
+  "updated_at": "2026-12-07"
 }

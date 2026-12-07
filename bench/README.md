@@ -63,9 +63,10 @@ style, hooks and MCP inside a session, 200x60 and 20x10 terminals, and SIGTERM
 and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
 deterministic against the same scripted mock, with its own
 `reference_status.json` and `baseline.json` ratchet and its own
-**non-blocking** CI job. 66 scenarios; the reference passes all 66 and zcode
-passes all 66, which is all 61 that are scored (five discriminate nothing
-and declare `scored: false`). See `bench/tui/README.md` for the gaps and for
+**non-blocking** CI job. 90 scenarios after round 25 grew it from 66; the
+reference passes all 90 and zcode 88, which is 83 of the 85 that are scored
+(five discriminate nothing and declare `scored: false`). See
+`bench/tui/README.md` for the gaps and for
 why a screen model, a behavioural readiness barrier and a process-group kill
 are all load-bearing.
 
@@ -115,7 +116,19 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 766 / 766 = 100%** (zcode 0.12.104, reference `claude` 2.1.333).
+**Current score: 794 / 795 = 99.9%** (zcode 0.12.107, reference `claude` 2.1.337,
+all 795 ids calibrated in one pass). The single miss is
+`worktree-symlink-directories-links-the-named-directory-into-the-worktree`,
+where the worktree behaviour is right and what fails is zcode's own Bash
+tool-result preamble: the result opens with `$ <command>`, so a command
+carrying `else echo NM-NOLINK` trips the scenario's `content_not_contains` on
+the echoed command text whatever the behaviour was, while the reference's
+tool result is the command's output alone. Removing that preamble is a
+`tools/shell` result-format change (eleven format strings, the
+`[shell_result]` contract and `statusFromOutput`'s readers) that no other
+scenario pins either way, so round 25 left it for a lane that owns that
+subsystem rather than taking it as a side-effect. The scenario is not in
+`baseline.json` and was not edited.
 
 Round 25 re-ran the **whole** suite on the reference rather than only the
 scenarios a pass had just added, because the calibration had drifted into two
@@ -140,7 +153,11 @@ of that reading — the probe's two arms, the cache breakpoint the
 and a `--tools` list naming a tool this version does not have. zcode failed
 one of the five (the probe's armed arm) and was passing a second one
 vacuously, having no probe for the switch to turn off. The suite went
-790 -> 795 and the ratchet 781 -> 786.
+790 -> 795 and that lane's ratchet 781 -> 786. With all seven of round 25's
+lanes merged the ratchet ends at **794**, six ids above the 788 the round
+opened with (`CLAUDE_PID` and `traceparent` in a Bash command and in a hook
+command, the Glob null-byte refusal, and `${VAR}` expansion in a managed MCP
+allowlist entry) and nothing removed.
 
 Review of that lane found the probe's direct-API gate asking the wrong
 question, and the finding generalises past this feature: **a gate about "where
