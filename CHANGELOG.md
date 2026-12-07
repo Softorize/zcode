@@ -60,8 +60,10 @@ rules and the CI excludes are all written against.
   **A worktree you already have at the old path is not moved for you**, and
   because its branch is still checked out there, git refuses to check the same
   branch out at the new path. `--worktree <name>` and `EnterWorktree` now say
-  so: the failure carries git's own `fatal: '<name>' is already checked out at
-  <path>` plus, when a worktree of that name is still sitting under
+  so: the failure carries git's own `fatal:` line, which names the ref and the
+  worktree already holding it (`'<name>' is already checked out at <path>` on
+  git 2.39; the wording varies by version, so nothing matches on it), plus,
+  when a worktree of that name is still sitting under
   `.zcode-worktrees/`, what to run (`git worktree remove <path>`). Previously
   git's stderr was captured and freed unread, so a previously working resume
   died with nothing but `GitCommandFailed`. Add `.claude/worktrees/` to

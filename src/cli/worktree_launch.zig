@@ -432,11 +432,13 @@ const git_stderr_detail_max = 2048;
 /// is undiagnosable, and moving the default location is what made that
 /// matter. A user who already had `<repo>/.zcode-worktrees/feature-x` gets
 /// `git worktree add <new path> feature-x`, which git refuses with exit 128
-/// and `fatal: 'feature-x' is already checked out at
-/// .../.zcode-worktrees/feature-x`. That sentence names the one thing the
-/// user has to act on and it was already in hand; without it a previously
-/// working `--worktree feature-x` resume dies with nothing but an error
-/// name.
+/// and a `fatal:` line naming the ref and the worktree that already holds it
+/// (git 2.39: `fatal: 'feature-x' is already checked out at
+/// .../.zcode-worktrees/feature-x`; the wording has changed since, which is
+/// why nothing here -- or in the tests below -- matches on it). That sentence
+/// names the one thing the user has to act on and it was already in hand;
+/// without it a previously working `--worktree feature-x` resume dies with
+/// nothing but an error name.
 ///
 /// Two parts, because git's diagnostic alone does not explain itself to
 /// somebody who has never heard of the relocation: git's own stderr, and --
@@ -1439,17 +1441,27 @@ test "bench-r25 FIX-UP: a git worktree add failure reports git's stderr and the 
         .failure_detail = &detail,
     }));
 
-    const message = detail orelse return error.TestUnexpectedResult;
-    // git's own diagnostic, which names the stale worktree...
-    try testing.expect(std.mem.indexOf(u8, message, "already checked out") != null);
-    // ...matched on the directory name rather than on the whole absolute
-    // path, so the assertion is about what is reported and not about whether
-    // git and `realPath` spell a tmpdir the same way.
+    const message = detail orelse {
+        std.debug.print("no failure detail was recorded\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    errdefer std.debug.print("reported detail was:\n{s}\n", .{message});
+    // git's own diagnostic reached the caller. Asserted on what zcode owes
+    // -- the prefix, something other than the no-diagnostic fallback, the
+    // ref git refused, and the worktree holding it -- and NOT on git's
+    // sentence: the wording of this fatal has changed across git versions
+    // (2.39 says "'feature-x' is already checked out at <path>"), and a test
+    // that pins it fails on a newer git while the behaviour is right.
+    try testing.expect(std.mem.startsWith(u8, message, "`git worktree add` failed: "));
+    try testing.expect(std.mem.indexOf(u8, message, "git printed no diagnostic") == null);
+    try testing.expect(std.mem.indexOf(u8, message, "feature-x") != null);
+    // The colliding worktree, matched on the directory name rather than on
+    // the whole absolute path, so the assertion is about what is reported
+    // and not about whether git and `realPath` spell a tmpdir the same way.
     try testing.expect(std.mem.indexOf(u8, message, legacy_worktree_dir) != null);
     try testing.expect(std.mem.indexOf(u8, message, std.fs.path.basename(legacy)) != null);
     // ...and the relocation hint, because a user who has never heard of the
-    // move cannot read "already checked out" as "zcode looks somewhere else
-    // now".
+    // move cannot read git's refusal as "zcode looks somewhere else now".
     try testing.expect(std.mem.indexOf(u8, message, worktree_dir_display) != null);
     try testing.expect(std.mem.indexOf(u8, message, "git worktree remove") != null);
 }
@@ -1485,8 +1497,16 @@ test "bench-r25 FIX-UP: a git failure with no legacy worktree still carries git'
         .failure_detail = &detail,
     }));
 
-    const message = detail orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, message, "already checked out") != null);
+    const message = detail orelse {
+        std.debug.print("no failure detail was recorded\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    errdefer std.debug.print("reported detail was:\n{s}\n", .{message});
+    // Same reasoning as the test above: git's wording is not asserted, only
+    // that its diagnostic arrived and named the worktree in the way.
+    try testing.expect(std.mem.startsWith(u8, message, "`git worktree add` failed: "));
+    try testing.expect(std.mem.indexOf(u8, message, "git printed no diagnostic") == null);
+    try testing.expect(std.mem.indexOf(u8, message, "feature-z") != null);
     try testing.expect(std.mem.indexOf(u8, message, std.fs.path.basename(other)) != null);
     try testing.expect(std.mem.indexOf(u8, message, "git worktree remove") == null);
 }
