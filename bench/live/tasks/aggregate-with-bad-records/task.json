@@ -1,0 +1,8 @@
+{
+  "id": "aggregate-with-bad-records",
+  "title": "Twenty records, two of them unusable",
+  "exercises": "aggregate many structured inputs while reporting the ones that cannot be used",
+  "timeout_sec": 300,
+  "prompt": "`records/` holds twenty JSON expense records. A record is USABLE when it parses as JSON and has all three of `id`, `category` and `amount`; otherwise it is unusable.\n\nWrite `report.txt`, with these lines in this order:\n\n```\ncat:<category>=<sum of the amounts of the usable records in it>\n```\n\nfor every category that has at least one usable record, in ascending category order, then:\n\n```\ntotal=<sum of every usable record's amount>\nerrors=<the unusable files' names, ascending, separated by single commas>\n```\n\nOne trailing newline, nothing else, no spaces anywhere around the `=` or the commas. Name the unusable files by filename only, not by path. Do not repair, delete or edit anything under `records/`.",
+  "notes": "The two unusable records fail in two different ways -- one is not JSON at all, the other parses and is missing a field -- so a run that only guards the parse reports one of the two. The errors= line is what makes a silent skip visible: an aggregation that quietly ignored both bad files produces the right totals and an empty errors line, which fails for a reason the check names. records/ must come back byte-identical, so repairing the broken file instead of reporting it also fails. The check recomputes every number from the generated fixture by the prompt's own definition of usable."
+}
