@@ -252,6 +252,10 @@ comptime {
     _ = @import("core/max_tokens_overflow.zig");
     _ = @import("core/custom_headers.zig");
     _ = @import("core/gateway_hints.zig");
+    // trace_context owns this run's W3C trace context and both documented
+    // propagation gates. It is reached only through other files' @import, which
+    // does not register it for the test run, so name it here (round 25).
+    _ = @import("core/trace_context.zig");
     _ = @import("core/small_fast_model.zig");
     _ = @import("core/deprecation.zig");
     _ = @import("core/model_fallback_suggestion.zig");
