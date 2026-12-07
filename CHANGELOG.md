@@ -4,7 +4,7 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
-### Parity benchmark, round 24 (0.12.103)
+### Parity benchmark, round 24 (0.12.104)
 
 Round 24 of the parity loop, six lanes, all merged. Every item below is a
 zcode behaviour change unless its bullet names a benchmark, CI or
@@ -256,7 +256,37 @@ installed was killed inside the loader before its first line.
   the third is `hooks/sessionend-hooks-timeout-env-zero-is-ignored`. All three
   are reference-calibrated and registered in `reference_status.json` and
   `baseline.json`.
-- chore: version 0.12.102 -> 0.12.103.
+- chore: version 0.12.102 -> 0.12.104.
+
+#### Follow-up from the round's own Linux CI
+
+- fix(plugins): a plugin's shell-form hook command that references
+  `${user_config.*}` is refused by zcode instead of being handed to a shell.
+  Docs (plugins/manifest-reference, "Fields that run through a shell"):
+  "Shell-form hook commands, monitor commands, and MCP headersHelper reject
+  `${user_config.*}`. A component that references it in one of these fields
+  fails with an error instead of running, because the field's value is passed
+  to a shell that would re-parse the substituted value." zcode substitutes
+  `${user_config.*}` nowhere -- `PluginSpec` carries no `userConfig` values at
+  all -- so the literal reached `sh -c` and the SHELL decided the outcome, which
+  made the documented behaviour depend on which `/bin/sh` the machine has: a bad
+  substitution exits 1 under bash (macOS) and 2 under dash (Debian/Ubuntu), and
+  2 is the documented "block this tool call" signal on `PreToolUse`. The same
+  plugin therefore let a `Write` through on macOS and DENIED it on Ubuntu. The
+  component is now refused before the spawn, with a once-per-file warning on
+  stderr naming the plugin, the file and the fix (exec-form `args`, where no
+  shell re-parses the value); it counts as neither a hook that ran nor a hook
+  that failed, so `onFailure: block` cannot turn a plugin author's mistake into
+  a denied tool call. Exec-form `args` and `script` hooks are untouched -- no
+  shell sees those fields -- and a settings-file hook carrying the same literal
+  keeps its old behaviour, because `${user_config.*}` has no meaning outside a
+  plugin manifest. This is what
+  `hooks/plugin-shell-form-hook-referencing-a-user-config-value-does-not-run`
+  was pinning; it was ratcheted into `baseline.json` on macOS evidence and had
+  never passed on Linux, so the round's own ubuntu-latest parity job is what
+  surfaced it. Reproduced on macOS by putting `dash` on `PATH` as `sh`
+  (control binary fails on the same assertion, fixed binary passes), and pinned
+  by a unit test over all six shapes the predicate has to separate.
 
 ### Parity benchmark, round 23 (0.12.102)
 

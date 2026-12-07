@@ -115,7 +115,12 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 766 / 766 = 100%** (zcode 0.12.103, reference `claude` 2.1.333).
+**Current score: 766 / 766 = 100%** (zcode 0.12.104, reference `claude` 2.1.333).
+Round 24's own ubuntu-latest parity job surfaced one scenario that had been
+ratcheted on macOS evidence and had never passed on Linux, because the
+behaviour it pins was being decided by whether `/bin/sh` is bash or dash; that
+is fixed at the root rather than un-ratcheted (see the `${user_config.*}` entry
+in the 0.12.104 section of `CHANGELOG.md`).
 Round 24 closed all 13 ids left open by the completeness pass before it (`b43ccdb`,
 whose subject line repeats "twenty-second" but is the twenty-third) and
 added 3 scenarios of its own, taking the suite 763 -> 766; the ratchet went from

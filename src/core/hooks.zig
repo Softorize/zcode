@@ -2513,6 +2513,92 @@ pub const PluginOrigin = struct {
     data: []const u8,
 };
 
+/// Does `input` carry a `${user_config.*}` reference?
+///
+/// Only the BRACED spelling, which is the one the docs use and the only one a
+/// shell treats as an error: `${user_config.marker}` is a bad substitution (a
+/// `.` is not allowed in a parameter name), while a brace-less
+/// `$user_config.marker` is the empty expansion of `$user_config` followed by
+/// the literal `.marker` and fails nothing.
+pub fn referencesUserConfig(input: []const u8) bool {
+    return std.mem.indexOf(u8, input, "${user_config.") != null;
+}
+
+/// Is this def one of the components the docs say must be REFUSED rather than
+/// run, because its field is passed to a shell that would re-parse the
+/// substituted value?
+///
+/// Docs (plugins/manifest-reference, "Fields that run through a shell"):
+/// "Shell-form hook commands, monitor commands, and MCP headersHelper reject
+/// `${user_config.*}`. A component that references it in one of these fields
+/// fails with an error instead of running, because the field's value is
+/// passed to a shell that would re-parse the substituted value."
+///
+/// zcode substitutes `${user_config.*}` NOWHERE -- `PluginSpec` carries no
+/// `userConfig` values at all (see the note beside `CLAUDE_PLUGIN_ROOT` in
+/// `runCommandWithStdin`) -- so before this check the literal reached the
+/// shell, and the SHELL decided the outcome. That made the documented
+/// behaviour depend on which `/bin/sh` the machine has: a bad substitution
+/// exits 1 under bash (macOS) and 2 under dash (Debian/Ubuntu), and 2 is the
+/// documented "block this tool call" signal for a `PreToolUse` hook. So the
+/// same plugin let a `Write` through on macOS and denied it on Linux. Refusing
+/// the component here is what the docs describe and is the same answer on
+/// every platform.
+///
+/// SHELL FORM only, which is the whole reason the sentence is scoped that way:
+/// `runCommandWithStdin` spawns `script` hooks and any def carrying exec-form
+/// `args` directly, with no shell to re-parse anything, so those are left
+/// alone. `.plugin` only, because `${user_config.*}` has no meaning outside a
+/// plugin manifest and a settings-file hook carrying that literal is an
+/// operator's own typo, not a documented refusal.
+fn rejectsUserConfigReference(def: hook_config.HookDef) bool {
+    if (def.source != .plugin) return false;
+    if (def.hook_type != .command) return false;
+    if (def.args.len > 0) return false;
+    return referencesUserConfig(def.body);
+}
+
+/// `hooks/hooks.json` files already reported for a `${user_config.*}` in a
+/// shell-form command, so a `PreToolUse` hook does not print the same line
+/// once per tool call.
+///
+/// Same shape and the same reasoning as `untrusted_hook_warned_*`: statically
+/// backed, because these entries live for the whole process and a never-freed
+/// heap key is indistinguishable from a leak. Four slots; a fifth distinct
+/// file just repeats its line, which is the harmless failure.
+const user_config_warn_slots = 4;
+var user_config_warned_bufs: [user_config_warn_slots][4096]u8 = undefined;
+var user_config_warned_lens: [user_config_warn_slots]usize = @splat(0);
+var user_config_warned_count: usize = 0;
+var user_config_warned_lock: std.Io.Mutex = .init;
+
+/// Say, once, that a plugin's shell-form hook command was refused.
+///
+/// "Fails with an error instead of running" has to be visible: the author sees
+/// their hook configured and the session succeed, and otherwise has no way to
+/// tell that the guard they wrote never fired. The line names the plugin, the
+/// file and the fix (exec-form `args`, where no shell re-parses the value).
+fn warnUserConfigInShellForm(plugin_id: []const u8, hooks_path: []const u8) void {
+    user_config_warned_lock.lock(rt.io) catch {};
+    defer user_config_warned_lock.unlock(rt.io);
+    for (user_config_warned_lens[0..user_config_warned_count], 0..) |len, i| {
+        if (std.mem.eql(u8, user_config_warned_bufs[i][0..len], hooks_path)) return;
+    }
+    if (user_config_warned_count < user_config_warn_slots and hooks_path.len <= user_config_warned_bufs[0].len) {
+        const slot = user_config_warned_count;
+        @memcpy(user_config_warned_bufs[slot][0..hooks_path.len], hooks_path);
+        user_config_warned_lens[slot] = hooks_path.len;
+        user_config_warned_count = slot + 1;
+    }
+
+    std_io.stderrWriter().print(
+        "warning: hooks: plugin '{s}': a shell-form hook command in {s} references ${{user_config.*}}, " ++
+            "which is rejected in a field that runs through a shell; the hook was not run. " ++
+            "Use exec-form \"args\" for a command that needs an option value.\n",
+        .{ plugin_id, hooks_path },
+    ) catch {};
+}
+
 /// A `HookDef` whose `${CLAUDE_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_DATA}`
 /// references have been substituted, plus the allocations that holds.
 const ExpandedDef = struct {
@@ -2704,6 +2790,18 @@ fn runPluginFileHooks(
 
             var expanded = expandPluginVars(allocator, tagged, origin) catch continue;
             defer expanded.deinit(allocator);
+
+            // "A component that references it in one of these fields fails
+            // with an error instead of running." Reported and skipped, never
+            // run: it is not a hook that ran (so `ran`/`last_output` stay
+            // untouched) and not a hook that FAILED (so `onFailure: block`
+            // cannot turn a plugin author's mistake into a denied tool call
+            // -- the refusal is the component's, not the session's).
+            if (rejectsUserConfigReference(expanded.def)) {
+                warnUserConfigInShellForm(plugin.plugin_id, hooks_path);
+                continue;
+            }
+
             if (try processDef(allocator, ctx, expanded.def, zcode_home, dedup, ran, last_output, failed, elicit, origin)) |early| {
                 return early;
             }
@@ -9805,6 +9903,61 @@ test "bench-r24: the SessionEnd allowance stays under the smallest documented bu
     // And it has to be big enough to be worth having: a hook under the default
     // budget must survive a first-exec cost of the order measured on macOS.
     try testing.expect(SESSION_END_DEFAULT_BUDGET_MS + HOOK_SPAWN_ALLOWANCE_MS > 1_600);
+}
+
+test "bench-r24: a shell-form plugin hook referencing user_config is refused, not shelled out" {
+    // plugins/manifest-reference, "Fields that run through a shell": "Shell-form
+    // hook commands, monitor commands, and MCP headersHelper reject
+    // `${user_config.*}`. A component that references it in one of these fields
+    // fails with an error instead of running."
+    //
+    // Before the fix the literal reached `sh -c`, so the SHELL answered: a bad
+    // substitution exits 1 under bash and 2 under dash, and 2 is the documented
+    // "block this tool call" signal on `PreToolUse`. The same plugin therefore
+    // let a `Write` through on macOS and denied it on Ubuntu. These assertions
+    // are the platform-independent answer.
+    const shell_form: hook_config.HookDef = .{
+        .event = .pre_tool_use,
+        .hook_type = .command,
+        .source = .plugin,
+        .body = "\"/p/root/scripts/mark.sh\" ${user_config.marker_word}",
+    };
+    try testing.expect(rejectsUserConfigReference(shell_form));
+
+    // Exec form is the documented way to pass an option value: no shell sees
+    // the field, so nothing re-parses it and nothing is refused.
+    var exec_args = [_][]const u8{ "/p/root/scripts/mark.sh", "${user_config.marker_word}" };
+    var exec_form = shell_form;
+    exec_form.body = "/p/root/scripts/mark.sh";
+    exec_form.args = &exec_args;
+    try testing.expect(!rejectsUserConfigReference(exec_form));
+
+    // A `script` hook is spawned directly too (see `runCommandWithStdin`'s
+    // `direct_spawn`), so it is not a shell-form field either.
+    var script_form = shell_form;
+    script_form.hook_type = .script;
+    try testing.expect(!rejectsUserConfigReference(script_form));
+
+    // Not a plugin: `${user_config.*}` has no meaning in a settings file, so an
+    // operator's typo there is not a documented refusal and keeps its old
+    // behaviour rather than silently becoming a skipped hook.
+    var settings_form = shell_form;
+    settings_form.source = .settings;
+    try testing.expect(!rejectsUserConfigReference(settings_form));
+
+    // A shell-form command with no reference is untouched, and the brace-less
+    // spelling is not a reference: `$user_config` expands to nothing and
+    // `.marker_word` is a literal, so no shell fails and nothing is refused.
+    var plain = shell_form;
+    plain.body = "\"/p/root/scripts/mark.sh\" fixed-word";
+    try testing.expect(!rejectsUserConfigReference(plain));
+    var braceless = shell_form;
+    braceless.body = "\"/p/root/scripts/mark.sh\" $user_config.marker_word";
+    try testing.expect(!rejectsUserConfigReference(braceless));
+
+    try testing.expect(referencesUserConfig("a ${user_config.x} b"));
+    try testing.expect(!referencesUserConfig("a ${user_configx} b"));
+    try testing.expect(!referencesUserConfig("a ${CLAUDE_PLUGIN_ROOT} b"));
 }
 
 test "bench-r23: the SessionEnd budget defaults to 1.5s and only a settings timeout raises it" {
