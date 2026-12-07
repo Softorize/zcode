@@ -2518,6 +2518,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "sessionend-hooks-timeout-env-zero-is-ignored": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "sessionend-plugin-hook-timeout-does-not-raise-the-budget": {
       "category": "hooks",
       "status": "pass"

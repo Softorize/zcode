@@ -328,14 +328,35 @@ the first of them runs:
 - `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` overrides the budget outright. It
   is a ceiling, not a floor - it caps a hook that asked for longer, and it is
   not bound by the 60-second limit on the automatic raise. It is also the
-  effective timeout for each hook that declares none of its own. `0` means
-  "exit now"; an unparseable value is ignored.
+  effective timeout for each hook that declares none of its own. A value that
+  does not state a budget - unparseable, or `0` - is ignored, and the default
+  rule above stands; in particular `0` does **not** mean "exit now".
 
-Each hook is bounded by whichever is smaller, its own timeout or what the
-budget has left, so a slow first hook shortens the ones after it. A hook cut
-off by the budget is a timed-out hook: non-blocking, and the session still
-exits `success`. An `async` `command`/`script` hook is not charged to the
-budget, because nothing waits on it.
+Each hook **runs** for whichever is smaller, its own timeout or what the budget
+has left, so a slow first hook shortens the ones after it. A hook cut off by
+the budget is a timed-out hook: non-blocking, and the session still exits
+`success`. An `async` `command`/`script` hook is not charged to the budget,
+because nothing waits on it.
+
+For a `command` or `script` hook, the budget bounds how long the hook *runs*
+and **not** the operating system turning its script into a running process (no
+other hook type spawns one, so none of this applies to them). That cost is
+real: on macOS the first execution of a freshly written script can take well
+over a second before its first line, and it serialises across concurrent
+spawns, so charging it to a 1.5-second budget meant a hook the user had just
+installed was killed inside the loader and silently never ran. One dispatch
+therefore shares a single **process-creation allowance of up to 1 second** that
+sits on top of the budget. It is charged by whatever a hook spends beyond its
+own bound, so a hook that got going promptly leaves it whole for its successors
+and four cold hooks cannot add four allowances to the exit. Two consequences
+worth knowing:
+
+- The worst case a session can be held open at exit is **budget + 1 second**,
+  not the budget. An operator who sets the variable to `2500` to bound how long
+  a session takes to exit is bounding it at 3.5 seconds.
+- The allowance is never a grant to the hook's own body: a hook that starts and
+  then overruns is still cut off at the budget, so the budget remains the term
+  that decides when a *running* hook is killed.
 
 Every hook type is bound by it - `command`, `script`, `http` and `mcp_tool`
 outright. For a `prompt` or `agent` hook the budget becomes the model call's

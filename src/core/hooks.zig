@@ -98,17 +98,35 @@ pub const SESSION_END_MAX_RAISED_BUDGET_MS: u64 = 60_000;
 /// The documented override/ceiling for the SessionEnd budget.
 pub const SESSION_END_BUDGET_ENV = "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS";
 
-/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a budget, or null when it is
-/// unset or unparseable.
+/// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a budget, or null when it does
+/// not state one -- unset, unparseable, or `0`.
 ///
-/// `0` is honoured as itself ("run no SessionEnd hook to completion"), not
-/// treated as unset: an operator who writes `0` is asking for the session to
-/// exit immediately, and silently restoring the 1.5s default would be the
-/// opposite of what the variable is for. A non-numeric value is ignored rather
-/// than fatal -- a typo in an env var must not stop a session from exiting.
+/// A non-numeric value is ignored rather than fatal: a typo in an env var must
+/// not change whether or how fast a session exits.
+///
+/// `0` is ignored the same way, which round 23 had the other way round. It read
+/// `0` as the operator asking for the session to exit without running a hook at
+/// all, and that is not the documented behaviour -- the documentation describes
+/// the variable only as an override of "the time budget in milliseconds for
+/// SessionEnd hooks", with no special value -- nor is it the observed one.
+/// Observed black-box, with a `SessionEnd` hook that marks its start, sleeps six
+/// seconds and marks its finish, and the variable set to `0`:
+///
+///   * with `timeout: 30` on the hook in a settings file, the hook ran to
+///     completion and wrote its finish marker (whole run 9.3s), so the budget
+///     was at least six seconds -- which only the automatic raise explains;
+///   * with no per-hook timeout, the hook started and was cut off before the
+///     six seconds were up (whole run 2.3s), which is the 1.5s default.
+///
+/// Both arms are the ordinary default-and-raise rule, i.e. a `0` that was not
+/// honoured at all. The `hooks` scenario
+/// `sessionend-hooks-timeout-env-zero-is-ignored` pins the first arm, which is
+/// the one no budget the variable could have set explains: every such budget is
+/// at most zero, and a hook cut off at zero cannot have slept for six seconds.
 fn sessionEndBudgetEnvMs() ?u64 {
     const raw = env_mod.getenv(SESSION_END_BUDGET_ENV) orelse return null;
-    return std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
+    const ms = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+    return if (ms == 0) null else ms;
 }
 
 /// `forEachConfiguredDefs` visitor that answers "how high may the SessionEnd
@@ -9750,6 +9768,33 @@ test "bench-r24: the startup allowance is a bound, not a second budget" {
     try testing.expectEqual(@as(u64, 0), budget.startup_ms);
 }
 
+test "bench-r24: the worst case a SessionEnd dispatch holds the exit is budget + allowance" {
+    // The allowance sits ON TOP of the budget, so the budget is no longer the
+    // whole wall clock a session can spend on its hooks, and the guide has to
+    // say so rather than keep promising "whichever is smaller, its own timeout
+    // or what the budget has left". What it now states is pinned here: the
+    // operator's 2500 -- set "to bound how long a session takes to exit" --
+    // buys the first hook 3500ms of wall clock, and the dispatch gets ONE
+    // allowance however many hooks it has.
+    const clamped: u64 = 2_500;
+    var budget: ExitBudget = .{ .total_ms = clamped };
+    try testing.expectEqual(clamped + HOOK_SPAWN_ALLOWANCE_MS, budget.waitMs(clamped));
+
+    // Two cold hooks, each spending 400ms of first-exec cost beyond its bound.
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS - 400, budget.startup_ms);
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(HOOK_SPAWN_ALLOWANCE_MS - 800, budget.startup_ms);
+
+    // The third finds 200ms of it left, and the fourth none: however many
+    // hooks the dispatch has, the exit is held for at most budget + ONE
+    // allowance, and the budget alone once that is spent.
+    try testing.expectEqual(clamped + 200, budget.waitMs(clamped));
+    budget.chargeStartup(clamped + 400, clamped);
+    try testing.expectEqual(@as(u64, 0), budget.startup_ms);
+    try testing.expectEqual(clamped, budget.waitMs(clamped));
+}
+
 test "bench-r24: the SessionEnd allowance stays under the smallest documented budget" {
     // The allowance exists to cover process creation, not to lengthen the
     // budget. Were it >= the default budget, a 1.5-second budget would buy a
@@ -9863,9 +9908,13 @@ test "bench-r23: CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS outranks a per-hook tim
     try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "90000");
     try testing.expectEqual(@as(u64, 90_000), sessionEndBudgetMs(alloc, cwd));
 
-    // `0` means "exit now", not "unset".
+    // `0` states no budget and is ignored, so the configured one stands. Round
+    // 23 read it as "exit now" instead; the reference does not -- under `0` a
+    // six-second hook declaring `timeout: 30` runs to completion, which only
+    // the automatic raise to thirty seconds explains. See
+    // `sessionEndBudgetEnvMs`.
     try @import("env.zig").setOverride(SESSION_END_BUDGET_ENV, "0");
-    try testing.expectEqual(@as(u64, 0), sessionEndBudgetMs(alloc, cwd));
+    try testing.expectEqual(@as(u64, 30_000), sessionEndBudgetMs(alloc, cwd));
 
     // A typo must not stop a session from exiting: it is ignored, and the
     // configured budget stands.
