@@ -1,0 +1,42 @@
+{
+  "id": "tab-completes-a-command-name-at-the-prompt",
+  "title": "Tab completes a partially typed command name and the completed command runs",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented twice: the general-controls row 'Tab | Accept an autocomplete suggestion ... While autocomplete suggestions are showing in the prompt input, accepts the selected suggestion', and the completion section's 'Press Tab to insert the only match'. The command is one the scenario installs itself, with a name no built-in shares a prefix with, so Tab has exactly one match to insert and the outcome does not depend on either CLI's menu layout, highlighting or ordering.\n\nThe oracle is a conjunction on the wire: the command's own body marker has to arrive, AND the partial name must reach no request. A CLI where Tab does nothing sends the literal '/benchtui-tabtar', which matches no command and is forwarded as ordinary prompt text -- that fails both halves at once.\n\nTwo deliberate choices, both learned from drafts that failed for reasons that were not the contract. The settle before Tab is 2.5s because a CLI is entitled to gather its custom-command list on a refresh tick rather than on every keystroke; how fast the menu populates is not a documented promise, and the step that waits for the completed name on the input line is what pins the behaviour. And NO argument is typed after the completion: a character sent immediately after a completer closes can be swallowed, which bench/tui/README.md already records against the `@` completer, and chasing it here would make this scenario about the completer's input handling rather than about Tab. The command body therefore carries a fixed marker and takes no argument, which is all 'Tab inserted the only match, so the command resolved' needs.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{COMMANDS_DIR}/benchtui-tabtarget.md": "---\ndescription: A command used to test Tab completion\n---\n\nBENCHTUITABEXPANDED57 -- reply with one short line.\n"
+    }
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-TABCMD-RAN", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "/benchtui-tabtar"},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 30},
+    {"op": "key", "name": "tab"},
+    {"op": "expect", "value": "/benchtui-tabtarget", "where": "screen", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-TABCMD-RAN", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "value": "BENCHTUITABEXPANDED57", "where": "any",
+     "because": "Tab completed the name, so the command resolved and its body expanded"},
+    {"type": "request_no_marker", "kind": "any", "value": "/benchtui-tabtar\n",
+     "because": "the partial name was completed, so it was never sent as prompt text"},
+    {"type": "process_running"}
+  ]
+}

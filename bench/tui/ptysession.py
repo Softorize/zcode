@@ -72,12 +72,22 @@ KEYS = {
     "ctrl-j": b"\n",
     "ctrl-k": b"\x0b",
     "ctrl-l": b"\x0c",
+    "ctrl-n": b"\x0e",
     "ctrl-o": b"\x0f",
+    "ctrl-p": b"\x10",
     "ctrl-r": b"\x12",
+    "ctrl-s": b"\x13",
+    "ctrl-t": b"\x14",
     "ctrl-u": b"\x15",
+    "ctrl-v": b"\x16",
     "ctrl-w": b"\x17",
+    "ctrl-x": b"\x18",
     "ctrl-y": b"\x19",
     "ctrl-z": b"\x1a",
+    # The documented spelling of "undo last input edit".  A terminal sends
+    # the same byte for `Ctrl+_` and `Ctrl+Shift+-`, which is why the docs
+    # list the two together.
+    "ctrl-underscore": b"\x1f",
     "alt-enter": b"\x1b\r",
     # A literal backslash followed by Enter: the documented way to continue a
     # prompt onto a second line.

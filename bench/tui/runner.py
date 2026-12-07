@@ -354,8 +354,14 @@ def drive(session, scenario, cli_spec, deadline, step_log, workdir):
             send_answer(session, cli_spec.permission_allow)
         elif op == "permission_deny":
             send_answer(session, cli_spec.permission_deny)
+        elif op == "permission_allow_always":
+            send_answer(session, cli_spec.permission_allow_always,
+                        gap=float(step.get("gap", 0.3)))
         elif op == "rewind_restore_code":
             send_answer(session, cli_spec.rewind_restore_code,
+                        gap=float(step.get("gap", 0.6)))
+        elif op == "rewind_restore_conversation":
+            send_answer(session, cli_spec.rewind_restore_conversation,
                         gap=float(step.get("gap", 0.6)))
         elif op == "directory_trust_allow":
             send_answer(session, cli_spec.directory_trust_allow,

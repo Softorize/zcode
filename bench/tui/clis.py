@@ -83,7 +83,8 @@ class Spec(object):
 
     def __init__(self, name, binary, argv, env, layout, headless_argv,
                  permission_allow, permission_deny, rewind_restore_code,
-                 directory_trust_allow, version=None):
+                 directory_trust_allow, permission_allow_always,
+                 rewind_restore_conversation, version=None):
         self.name = name
         self.binary = binary
         self.argv = argv
@@ -94,6 +95,8 @@ class Spec(object):
         self.permission_deny = permission_deny
         self.rewind_restore_code = rewind_restore_code
         self.directory_trust_allow = directory_trust_allow
+        self.permission_allow_always = permission_allow_always
+        self.rewind_restore_conversation = rewind_restore_conversation
         self.version = version
 
 
@@ -175,6 +178,18 @@ def _zcode_spec(ctx, scenario, cols, rows, term):
         rewind_restore_code=["enter", "type:y"],
         # zcode adds a directory without asking, so there is nothing to answer.
         directory_trust_allow=[],
+        # zcode's approval overlay opens with "No" selected (its safety
+        # default) and its arrows cycle a 3-row list, so a positional answer
+        # would depend on that starting row.  It also binds a direct key per
+        # outcome -- y / a / n -- and "a" names the always-approve entry
+        # outright, which is the same kind of adapter knowledge as the
+        # "right, enter" above.
+        permission_allow_always=["type:a"],
+        # zcode's rewind menu asks about the working tree as a single-key
+        # yes/no question; declining it rewinds the conversation and leaves
+        # the code where it is, which is the documented "Restore
+        # conversation" choice.
+        rewind_restore_conversation=["enter", "type:n"],
     )
 
 
@@ -228,6 +243,12 @@ def _reference_spec(ctx, scenario, cols, rows, term):
         # trusted, with the declining option selected first, and then how long
         # to add it for, where the session-scoped answer is already selected.
         directory_trust_allow=["down", "enter", "enter"],
+        # The reference's permission prompt lists "Yes" first and the
+        # "Yes, and don't ask again for: <rule>" row second.
+        permission_allow_always=["down", "enter"],
+        # Its rewind action list is numbered and "Restore conversation" is
+        # the second entry, below "Restore code and conversation".
+        rewind_restore_conversation=["up", "enter", "type:2"],
     )
 
 

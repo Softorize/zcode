@@ -65,7 +65,9 @@ STEP_OPS = {
     "signal",      # send a signal to the process group
     "permission_allow",  # the adapter's affirmative answer to a permission prompt
     "permission_deny",   # the adapter's refusal
+    "permission_allow_always",  # the adapter's "yes, and don't ask again" answer
     "rewind_restore_code",  # the adapter's "restore the code" answer to an open rewind menu
+    "rewind_restore_conversation",  # the adapter's "restore the conversation only" answer
     "directory_trust_allow",  # the adapter's "yes, add it" answer to a directory-trust question
     "expect_file",     # wait until a path exists (fails if it never does)
     "expect_no_file",  # assert a path does NOT exist at this point in the run

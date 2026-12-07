@@ -1,0 +1,47 @@
+{
+  "id": "up-takes-back-a-queued-message-so-it-is-never-sent",
+  "title": "Up takes a queued message back into the input, and clearing it drops the message",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented under 'Take back what you queued': 'Press Up from the first line of the input box to take back the queued messages and commands. Claude Code removes them from the queue and puts them in the input box ... Edit the text and press Enter to queue it again as one entry, or clear the input box to drop it.' The oracle is the tier's strongest negative and it is only reachable because the complement is already calibrated: a-prompt-queued-while-a-turn-streams-is-sent-after-it proves a queued line DOES go out on its own, so a run where it never goes out can only be the take-back working. Hence exactly one main request and the marker in none of them. Deliberately NOT asserted on the screen: the first draft waited for the marker to leave the grid after Ctrl-U and the reference failed, because a queued entry is LISTED IN THE CONVERSATION as well as held in the input box -- the docs say so ('lists the queued entries in the conversation until it sends them') -- so the string stays on screen no matter what the take-back does. The screen cannot witness this contract; only the wire can. The first turn's stream is slowed enough that the Up lands while the turn is still running.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "slow", "delay_ms": 2000, "text": "BENCHTUI-TAKEBACK-FIRST-TURN",
+       "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-TAKEBACK-SHOULD-NOT-ARRIVE",
+       "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Take your time on this one."},
+    {"op": "expect", "value": "BENCHTUI-TAKEBACK-FIRST-TURN", "timeout_sec": 90},
+    {"op": "type", "text": "Also answer BENCHTUI-TAKENBACK-LINE-36."},
+    {"op": "key", "name": "enter"},
+    {"op": "sleep", "seconds": 1.0},
+    {"op": "snapshot", "label": "queued"},
+    {"op": "key", "name": "up"},
+    {"op": "sleep", "seconds": 1.5},
+    {"op": "snapshot", "label": "after-up"},
+    {"op": "key", "name": "ctrl-u"},
+    {"op": "sleep", "seconds": 1.0},
+    {"op": "snapshot", "label": "after-clear"},
+    {"op": "quiet", "seconds": 5.0, "timeout_sec": 120},
+    {"op": "sleep", "seconds": 5.0}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "the queued message was taken back and dropped, so no second turn happened"},
+    {"type": "request_no_marker", "kind": "any", "value": "BENCHTUI-TAKENBACK-LINE-36",
+     "because": "a message taken out of the queue and cleared is never sent"},
+    {"type": "output_contains", "value": "BENCHTUI-TAKEBACK-FIRST-TURN",
+     "because": "the turn that was running still finished"},
+    {"type": "process_running"}
+  ]
+}

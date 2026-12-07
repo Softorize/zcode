@@ -1,0 +1,49 @@
+{
+  "id": "a-prompt-sent-twice-is-one-history-entry",
+  "title": "Submitting the same prompt twice records one history entry, so Up reaches the distinct one before it",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented under Command history: 'Submitting the same prompt twice in a row records one history entry, so pressing Up steps to the previous distinct prompt'. Three prompts are sent -- A, then B, then B again -- and then Up is pressed twice. With de-duplication the two presses land on B and then on A; without it they land on B and then on B again, so the oracle is simply which prompt the fourth request carries. That makes the scenario a clean discriminator rather than a check that recall works at all, which up-arrow-recalls-the-previous-prompt already covers.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-DEDUP-ONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-DEDUP-TWO", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-DEDUP-THREE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-DEDUP-FOUR", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "first prompt BENCHTUIALPHA51"},
+    {"op": "expect", "value": "BENCHTUI-DEDUP-ONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "second prompt BENCHTUIBETA52"},
+    {"op": "expect", "value": "BENCHTUI-DEDUP-TWO", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "submit", "text": "second prompt BENCHTUIBETA52"},
+    {"op": "expect", "value": "BENCHTUI-DEDUP-THREE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "key", "name": "up"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "up"},
+    {"op": "expect", "value": "first prompt BENCHTUIALPHA51", "where": "screen",
+     "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-DEDUP-FOUR", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 4},
+    {"type": "request_marker", "where": "messages", "request_index": -1,
+     "value": "first prompt BENCHTUIALPHA51",
+     "because": "the duplicate B counted once, so two Ups reached A"},
+    {"type": "process_running"}
+  ]
+}

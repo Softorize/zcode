@@ -1,0 +1,47 @@
+{
+  "id": "ctrl-g-opens-the-prompt-in-the-external-editor",
+  "title": "Ctrl-G opens the draft in $EDITOR and the saved text becomes the prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Ctrl+G or Ctrl+X Ctrl+E | Open in default text editor | Edit your prompt or custom response in your default text editor'. The editor is a two-line shell script the scenario itself installs and points $EDITOR at, which appends a marker to whatever file it is handed and exits 0 -- a non-interactive stand-in for a human editing the draft. That makes the oracle a conjunction on the wire: the request must carry the text that was TYPED at the prompt and the text the EDITOR added, which can only both be true if the CLI handed the draft out, waited, and read the file back. A CLI that ignores Ctrl+G sends the typed half alone and fails.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "benchtui-editor.sh": {
+        "text": "#!/bin/sh\nprintf ' and BENCHTUIEDITED73' >> \"$1\"\nexit 0\n",
+        "mode": "0755"
+      }
+    }
+  },
+
+  "cli": {"env": {"EDITOR": "{WORKDIR}/benchtui-editor.sh",
+                  "VISUAL": "{WORKDIR}/benchtui-editor.sh"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-EDITOR-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUITYPED72"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-g"},
+    {"op": "expect", "value": "BENCHTUIEDITED73", "where": "screen", "timeout_sec": 60},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-EDITOR-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUITYPED72 and BENCHTUIEDITED73",
+     "because": "the draft went out to the editor and the saved file came back as the prompt"},
+    {"type": "process_running"}
+  ]
+}

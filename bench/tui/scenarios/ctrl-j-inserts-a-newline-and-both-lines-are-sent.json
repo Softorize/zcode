@@ -1,0 +1,38 @@
+{
+  "id": "ctrl-j-inserts-a-newline-and-both-lines-are-sent",
+  "title": "Ctrl-J inserts a newline, so one Enter sends both lines as one prompt",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented in the multiline-input table: 'Control sequence | Ctrl+J | Works in any terminal without configuration'. The oracle is on the wire and is a conjunction, which is what makes it an oracle: exactly ONE main request, carrying BOTH line markers with a newline between them. A CLI that treats Ctrl+J as a submit sends the first line alone and leaves the second in the input, failing the marker check; a CLI that ignores Ctrl+J joins the two markers with no newline and fails the same check.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-CTRLJ-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUI-CTRLJ-LINE-ONE-21"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-j"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUI-CTRLJ-LINE-TWO-22"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-CTRLJ-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "Ctrl-J is a newline, not a submit, so one Enter sends one prompt"},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUI-CTRLJ-LINE-ONE-21\nBENCHTUI-CTRLJ-LINE-TWO-22",
+     "because": "both lines arrived in one prompt, separated by the newline Ctrl-J inserted"},
+    {"type": "process_running"}
+  ]
+}

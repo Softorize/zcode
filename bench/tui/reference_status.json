@@ -1,11 +1,23 @@
 {
-  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing.",
-  "reference_version": "2.1.333",
+  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing. The round-25 ids (the 24 added with this round) were measured on reference 2.1.337; the 66 before them were taken on 2.1.333 and were not re-run, so reference_version names the newer binary that the latest measurements used.",
+  "reference_version": "2.1.337",
   "scenarios": {
     "a-long-single-line-prompt-wraps-and-is-sent-intact": {
       "status": "pass"
     },
     "a-prompt-queued-while-a-turn-streams-is-sent-after-it": {
+      "status": "pass"
+    },
+    "a-prompt-sent-twice-is-one-history-entry": {
+      "status": "pass"
+    },
+    "a-queued-shell-command-runs-only-after-the-turn-ends": {
+      "status": "pass"
+    },
+    "alt-enter-inserts-a-newline-and-both-lines-are-sent": {
+      "status": "pass"
+    },
+    "an-emoji-shortcode-is-replaced-by-the-emoji": {
       "status": "pass"
     },
     "arrow-keys-edit-the-middle-of-a-prompt": {
@@ -38,6 +50,15 @@
     "ctrl-d-on-empty-input-exits": {
       "status": "pass"
     },
+    "ctrl-d-with-text-deletes-the-character-after-the-cursor": {
+      "status": "pass"
+    },
+    "ctrl-g-opens-the-prompt-in-the-external-editor": {
+      "status": "pass"
+    },
+    "ctrl-j-inserts-a-newline-and-both-lines-are-sent": {
+      "status": "pass"
+    },
     "ctrl-k-deletes-to-the-end-of-the-line": {
       "status": "pass"
     },
@@ -47,7 +68,16 @@
     "ctrl-o-toggles-the-transcript-and-returns": {
       "status": "pass"
     },
+    "ctrl-r-reverse-search-recalls-and-runs-an-earlier-prompt": {
+      "status": "pass"
+    },
+    "ctrl-s-stashes-the-prompt-and-restores-it": {
+      "status": "pass"
+    },
     "ctrl-u-then-ctrl-y-restores-the-deleted-line": {
+      "status": "pass"
+    },
+    "ctrl-underscore-undoes-the-last-input-edit": {
       "status": "pass"
     },
     "ctrl-w-deletes-back-to-the-previous-whitespace": {
@@ -74,6 +104,9 @@
     "esc-interrupts-a-streaming-reply": {
       "status": "pass"
     },
+    "escape-leaves-shell-mode-so-the-next-line-is-a-prompt": {
+      "status": "pass"
+    },
     "large-bracketed-paste-arrives-as-one-prompt": {
       "status": "pass"
     },
@@ -87,6 +120,12 @@
       "status": "pass"
     },
     "one-prompt-makes-one-model-request-by-default": {
+      "status": "pass"
+    },
+    "permission-dont-ask-again-for-a-write-is-not-saved-to-settings": {
+      "status": "pass"
+    },
+    "permission-dont-ask-again-for-bash-saves-a-local-rule": {
       "status": "pass"
     },
     "permission-prompt-allow-writes-the-file": {
@@ -107,10 +146,22 @@
     "prompt-enter-sends-one-request-and-renders-the-reply": {
       "status": "pass"
     },
+    "question-mark-after-text-is-inserted-not-a-help-toggle": {
+      "status": "pass"
+    },
+    "respond-to-bash-commands-off-adds-output-without-a-reply": {
+      "status": "pass"
+    },
+    "rewind-restore-conversation-keeps-the-current-code": {
+      "status": "pass"
+    },
     "rewind-restores-a-file-the-model-edited": {
       "status": "pass"
     },
     "sessionstart-hook-context-reaches-the-first-prompt": {
+      "status": "pass"
+    },
+    "shell-mode-output-gets-a-reply-by-default": {
       "status": "pass"
     },
     "shift-tab-switches-to-accept-edits": {
@@ -152,6 +203,9 @@
     "slash-export-writes-the-conversation-to-a-file": {
       "status": "pass"
     },
+    "slash-hooks-lists-a-configured-hook": {
+      "status": "pass"
+    },
     "slash-init-writes-the-project-instructions-file": {
       "status": "pass"
     },
@@ -182,6 +236,9 @@
     "startup-prompt-survives-a-resize": {
       "status": "pass"
     },
+    "tab-completes-a-command-name-at-the-prompt": {
+      "status": "pass"
+    },
     "tiny-terminal-20x10-stays-usable": {
       "status": "pass"
     },
@@ -191,15 +248,30 @@
     "up-arrow-recalls-the-previous-prompt": {
       "status": "pass"
     },
+    "up-takes-back-a-queued-message-so-it-is-never-sent": {
+      "status": "pass"
+    },
+    "vim-mode-append-at-end-of-line-adds-to-the-prompt": {
+      "status": "pass"
+    },
     "vim-mode-dd-deletes-the-line-so-nothing-is-sent": {
       "status": "pass"
     },
+    "vim-mode-dw-deletes-the-word-under-the-cursor": {
+      "status": "pass"
+    },
+    "vim-mode-f-jumps-to-a-character-then-d-deletes-to-the-end": {
+      "status": "pass"
+    },
     "vim-mode-normal-mode-insert-goes-to-the-line-start": {
+      "status": "pass"
+    },
+    "vim-mode-x-deletes-a-character-and-u-restores-it": {
       "status": "pass"
     },
     "wide-terminal-200x60-renders-the-reply": {
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-04"
+  "updated_at": "2026-12-07T08:32:39Z"
 }
