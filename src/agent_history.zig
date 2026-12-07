@@ -13,6 +13,7 @@ const env_budgets = @import("core/env_budgets.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
 const wire_protocol = @import("core/wire_protocol.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
+const thinking_probe = @import("core/thinking_probe.zig");
 const env_mod = @import("core/env.zig");
 
 const types = @import("core/types.zig");
@@ -791,6 +792,20 @@ pub fn callModel(
 /// unattended mode lifts it.
 const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
 
+/// The base URL this run would actually send a provider's requests to, as an
+/// override of the adapter's own default, or null when the operator set none.
+///
+/// Read from the same one table `providers/mod.makeProviderConfig` reads when
+/// it builds the adapter and `zcode doctor` reads when it explains which URL a
+/// run would use, so a provider gaining an override variable cannot leave this
+/// answering about the wrong one. Only a *decision* about the endpoint belongs
+/// on top of this (see `core/thinking_probe.directClaudeApi`, which knows that
+/// an absent override means the Anthropic adapter's direct-API default).
+fn providerBaseUrlOverride(provider_name: []const u8) ?[]const u8 {
+    const env_name = providers.baseUrlEnvName(provider_name) orelse return null;
+    return env_mod.getenv(env_name);
+}
+
 fn callWithAdapter(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
@@ -803,8 +818,12 @@ fn callWithAdapter(
     fallback_out: ?*?[]const u8,
     reactive_applied_out: ?*bool,
 ) !types.ModelResponse {
-    _ = active_provider;
-    // Not consulted, same as `active_provider` above. Whether a turn streams
+    // `active_provider` IS consulted now, by the replayed-thinking probe
+    // below: whether an unrecognised 400 may be replayed at all turns on
+    // whether this run talks to the Claude API directly, and only the
+    // provider name plus its base-URL override can answer that.
+    //
+    // Whether a turn streams
     // used to be decided here, and deciding it from `interactive` is exactly
     // what pinned headless runs to the whole-response transport and turned
     // the operator's timeout into a total-transfer cap. It is now one
@@ -879,6 +898,15 @@ fn callWithAdapter(
     // rejecting cannot loop; one adjustment is normally enough.
     var max_tokens_retries: u8 = 0;
     const MAX_OVERFLOW_RETRIES: u8 = 2;
+
+    // Replayed-thinking probe state (`core/thinking_probe.zig`): how many of
+    // the two documented probes this rejection has already cost. Same
+    // ownership rule as the reductions above -- the stripped conversation's
+    // two slices are ours, the strings inside them still borrow from the
+    // caller's conversation.
+    var probe_retries: u8 = 0;
+    var owned_stripped_wire: ?thinking_probe.Stripped = null;
+    defer if (owned_stripped_wire) |s| s.deinit(allocator);
 
     // Persistent / unattended retry mode (Task 7.8) counter. Separate from
     // `attempt` so the normal provider_retry_count cap does not gate it; this one
@@ -1046,6 +1074,62 @@ fn callWithAdapter(
                 max_tokens_retries += 1;
                 emitMaxTokensAdjustProgress(current_reporter, prev_max, new_max);
                 // Client-side correction, no backoff needed.
+                continue;
+            }
+
+            // The replayed-thinking probe (`core/thinking_probe.zig`). An
+            // unrecognised 400/422 is otherwise surfaced on the first response
+            // -- `isRetriableProviderError` leaves `HttpStatusCode` out on
+            // purpose, because a schema rejection cannot succeed on replay --
+            // and this is the one documented exception to that, for the one
+            // case where the replay is not pointless: a gateway that rewrote
+            // the upstream's "this thinking signature is not valid" into an
+            // opaque 400. Intercepted BEFORE the retry gate for the same
+            // reason the two arms above are: the retry is only correct AFTER
+            // the request has been changed (on the second probe), and the
+            // first probe exists to tell a transient rejection from a
+            // standing one. See that module for the two gates that keep this
+            // off every non-thinking request and off the direct API.
+            // `lastAttemptErrorStatus`, not `lastErrorStatus`: the narrow one
+            // is reset at the top of every transport attempt and set again
+            // only when that attempt really saw a >= 400, so it cannot answer
+            // with a status some earlier attempt of the same request got. The
+            // wide one is a whole-request stash kept for the SDK result
+            // envelope, and arming a replay off a stale 400 is the one
+            // mistake this gate must not make.
+            //
+            // And an `x-should-retry: false` on the rejection waves the probe
+            // off like everything else. The public retry contract says `false`
+            // "is final here, with no carve-out ... which leaves no class of
+            // error the server cannot wave off" (see
+            // `common.retryHeaderVerdict`), and the probe is an exception to
+            // THIS layer's status table, not to the server's own word. The
+            // gate below is the generic one and would honour the header
+            // anyway, but it is never reached once the probe `continue`s, so
+            // the header has to be read here too.
+            if (err == error.HttpStatusCode and
+                thinking_probe.probeableStatus(common.lastAttemptErrorStatus()) and
+                (common.retryHeaderVerdict(common.lastResponseHeaders()) orelse true) and
+                thinking_probe.carriesEarlierThinking(current_request.wire_messages) and
+                thinking_probe.enabled(active_provider, providerBaseUrlOverride(active_provider)))
+            probe: {
+                if (probe_retries >= thinking_probe.MAX_PROBES) break :probe;
+                // Probe 1 is the unchanged replay; probe 2 drops the earlier
+                // thinking blocks. A conversation with nothing to drop would
+                // make probe 2 byte-identical to probe 1, which is exactly the
+                // pointless replay this does not do -- so it gives up instead.
+                if (probe_retries == thinking_probe.MAX_PROBES - 1) {
+                    const stripped = thinking_probe.stripEarlierThinking(
+                        allocator,
+                        current_request.wire_messages,
+                    ) catch break :probe orelse break :probe;
+                    if (owned_stripped_wire) |old| old.deinit(allocator);
+                    owned_stripped_wire = stripped;
+                    current_request.wire_messages = stripped.messages;
+                }
+                probe_retries += 1;
+                // Both probes are client-side decisions about one rejection,
+                // not a wait for a far side to recover, so neither sleeps.
                 continue;
             }
 
@@ -3585,6 +3669,416 @@ test "bench-r16: the recoverable 400s still recover instead of being surfaced" {
     try testing.expect(isRetriableProviderError(error.HttpTransport));
     try testing.expect(isRetriableProviderError(error.ServerOverloaded));
     try testing.expect(!isRetriableProviderError(error.HttpStatusCode));
+}
+
+// ---------------------------------------------------------------------------
+// The replayed-thinking probe, the one documented exception to the rule above.
+// ---------------------------------------------------------------------------
+
+/// A scripted adapter that also records, per call, how many thinking blocks
+/// the request it was handed carried. The count is the whole point: the
+/// probe's two retries differ from each other only in that the second has none
+/// left, and an adapter that discards the request cannot tell them apart.
+const ProbeTestAdapter = struct {
+    script: []const anyerror,
+    call_count: usize = 0,
+    thinking_per_call: [8]usize = @splat(0),
+
+    fn make(self: *ProbeTestAdapter) types.ProviderAdapter {
+        return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = types.ProviderAdapter.VTable{
+        .deinit = deinitImpl,
+        .listModels = listModelsImpl,
+        .send = sendImpl,
+        .stream = streamImpl,
+        .healthcheck = healthcheckImpl,
+        .stream_live = null,
+    };
+
+    fn deinitImpl(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    fn listModelsImpl(_: *anyopaque, _: std.mem.Allocator) anyerror![]types.ModelInfo {
+        return &.{};
+    }
+
+    fn countThinking(request: types.ModelRequest) usize {
+        var found: usize = 0;
+        for (request.wire_messages) |message| {
+            for (message.content) |block| {
+                if (block == .thinking) found += 1;
+            }
+        }
+        return found;
+    }
+
+    fn sendImpl(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror!types.ModelResponse {
+        const self: *ProbeTestAdapter = @ptrCast(@alignCast(ctx));
+        const idx = self.call_count;
+        self.call_count += 1;
+        if (idx < self.thinking_per_call.len) self.thinking_per_call[idx] = countThinking(request);
+        if (idx < self.script.len) return self.script[idx];
+        return types.ModelResponse{
+            .raw = try allocator.dupe(u8, ""),
+            .text = try allocator.dupe(u8, "ok"),
+            .usage_input_tokens = 0,
+            .usage_output_tokens = 0,
+        };
+    }
+
+    fn streamImpl(_: *anyopaque, allocator: std.mem.Allocator, _: types.ModelRequest) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn healthcheckImpl(_: *anyopaque, _: std.mem.Allocator) anyerror!void {}
+};
+
+/// A two-turn conversation whose assistant message carries a thinking block,
+/// which is the shape the probe is documented to apply to: "a request that
+/// carried `thinking` or `redacted_thinking` blocks from earlier turns".
+fn probeTestWireMessages() []const wire_protocol.Message {
+    const assistant_blocks = &[_]wire_protocol.ContentBlock{
+        .{ .thinking = .{ .thinking = "pondering", .signature = "sig" } },
+        .{ .tool_use = .{ .id = "toolu_1", .name = "Bash", .input = "{}" } },
+    };
+    const user_blocks = &[_]wire_protocol.ContentBlock{
+        .{ .tool_result = .{ .tool_use_id = "toolu_1", .content = "ok", .is_error = false } },
+    };
+    const messages = &[_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "hi" } }} },
+        .{ .role = "assistant", .content = assistant_blocks },
+        .{ .role = "user", .content = user_blocks },
+    };
+    return messages;
+}
+
+fn probeTestRequest() types.ModelRequest {
+    var request = fallbackTestRequest();
+    request.wire_messages = probeTestWireMessages();
+    return request;
+}
+
+/// A probe run needs an unrecognised 400 and a gateway to have sent it, so
+/// every test below sets both and resets them afterwards.
+fn probeTestConfig(alloc: std.mem.Allocator) !config_mod.Config {
+    var cfg = try config_mod.Config.init(alloc);
+    cfg.provider_retry_count = 10;
+    cfg.interactive_streaming = false;
+    return cfg;
+}
+
+test "probe: an unrecognised 400 behind a gateway is replayed once, then sent without the earlier thinking" {
+    // code.claude.com/docs/en/llm-gateway-protocol, "Retry unchanged, then
+    // without earlier thinking": the operator's log shows "1. The same body
+    // again" and "2. The same body without those blocks". Three requests in
+    // all, and the third is the only one with no thinking block left --
+    // without that last clause a CLI could pass by replaying twice, which is
+    // precisely the fault `bench-r16` above closed.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 1), fake.thinking_per_call[0]);
+    try testing.expectEqual(@as(usize, 1), fake.thinking_per_call[1]);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+    // Neither probe is a wait for a far side to recover, so neither sleeps.
+    try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
+}
+
+test "probe: CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1 turns off both retries" {
+    // env-vars: "Set to 1 to turn off both retries" -- so the rejection is
+    // surfaced on the first response, exactly as for any other unrecognised
+    // 4xx. Asserted with a generous retry budget, so what this pins is the
+    // switch and not an exhausted allowance.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "1");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a direct connection to the Claude API is never probed" {
+    // env-vars: the retries happen "Except on a direct connection to the
+    // Claude API". With no base-URL override the Anthropic adapter talks to
+    // the real API, whose own error bodies are the ones zcode recognises --
+    // there is no rewritten rejection to probe for, so the 400 stands.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a request carrying no thinking block keeps the unretried answer" {
+    // The gate that keeps the whole `bench-r16` decision intact. A body with
+    // no thinking block has nothing the second probe could change, so the
+    // replay would be the pointless kind -- one request, whatever the
+    // endpoint.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a 403 behind a gateway is not probed, however much thinking the request carries" {
+    // Only the two statuses the guide names are probeable. A 403 maps to
+    // `AuthenticationFailed` in the status table, so it cannot reach the
+    // probe at all -- this pins the status gate itself on an error that DOES
+    // arrive as `HttpStatusCode`, which is what a stale `last_error_status`
+    // from an earlier request would look like.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(451);
+    common.setLastAttemptErrorStatusForTest(451);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a 422 is probed exactly as a 400 is" {
+    // "a `400` or `422` that it doesn't recognize" -- both, with no second
+    // table row for the other one.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(422);
+    common.setLastAttemptErrorStatusForTest(422);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+}
+
+test "probe: a gateway that rejects all three gives up rather than replaying forever" {
+    // "Rejects both retries" is a terminal row in the documented table: the
+    // developer sees the original error. The budget here is 10, so what this
+    // pins is the probe's own cap of two.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+}
+
+test "probe: an x-should-retry: false on the rejection waves the probe off" {
+    // The public retry contract: "If the response has an `x-should-retry`
+    // header (true or false), the SDK follows it", and `false` is final with
+    // no carve-out for any class of error. The probe is an exception to this
+    // layer's own status table, not to the server's word -- and it has to read
+    // the header itself, because the generic gate that would honour it is
+    // never reached once the probe retries.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+    const no_retry = [_]common.HeaderPair{.{ .name = "x-should-retry", .value = "false" }};
+    common.setLastResponseHeadersForTest(&no_retry);
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
 }
 
 test "callWithAdapter: a single overload then success does NOT trigger fallback" {

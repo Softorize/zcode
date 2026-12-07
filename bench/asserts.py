@@ -753,6 +753,88 @@ def check_request_marker_absent(outcome, spec):
     )
 
 
+def check_request_marker_block(outcome, spec):
+    """Which *block* a planted marker landed in, and how that block is cached.
+
+    The only thing it reads is a marker the scenario itself planted, exactly as
+    ``request_marker`` does; what it adds is the block boundary around that
+    marker, which is structure rather than prose.  Two questions no other check
+    can answer:
+
+      * ``cache_control: true`` -- the block holding the marker carries a
+        prompt-caching breakpoint of its own.  ``request_cache_control`` counts
+        breakpoints in a whole field, which cannot say *which* block got one,
+        and a CLI's own prompt stack spends breakpoints there too.
+      * ``without`` -- a second planted marker is NOT in that same block, i.e.
+        the two markers were split apart rather than shipped as one block.
+
+    Together they pin a documented split-and-cache (the
+    ``__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`` line) without asserting anything
+    about how many blocks a CLI puts in the field in total, which is its own
+    business and differs between CLIs.
+
+    ``where`` is system | messages (default system).
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    body = request.get("body") or {}
+    where = spec.get("where", "system")
+    field = body.get(where)
+    if isinstance(field, str):
+        return Failure(_label(spec), "%s as a list of content blocks" % where,
+                       "it is a plain string, which has no blocks to cache")
+    if not isinstance(field, list):
+        return Failure(_label(spec), "%s as a list of content blocks" % where,
+                       "it is %s" % type(field).__name__)
+
+    # A message's content is itself a list of blocks, so flatten one level for
+    # `messages` and leave `system` (already a block list) alone.
+    blocks = []
+    for item in field:
+        if not isinstance(item, dict):
+            continue
+        inner = item.get("content")
+        if where == "messages" and isinstance(inner, list):
+            blocks.extend(b for b in inner if isinstance(b, dict))
+        else:
+            blocks.append(item)
+
+    value = spec["value"]
+    holders = []
+    for block in blocks:
+        text = []
+        _flatten_text(block, text)
+        if any(value in chunk for chunk in text):
+            holders.append((block, text))
+    if not holders:
+        return Failure(
+            _label(spec),
+            "a %s block holding the marker %r" % (where, value),
+            "no block holds it (%d block(s) searched)" % len(blocks),
+        )
+
+    if spec.get("cache_control"):
+        if not any(isinstance(block.get("cache_control"), dict)
+                   for block, _ in holders):
+            return Failure(
+                _label(spec),
+                "the %s block holding %r to carry a cache_control breakpoint" % (where, value),
+                "none of the %d block(s) holding it does" % len(holders),
+            )
+
+    other = spec.get("without")
+    if other is not None:
+        for block, text in holders:
+            if any(other in chunk for chunk in text):
+                return Failure(
+                    _label(spec),
+                    "%r and %r in different %s blocks" % (value, other, where),
+                    "one block holds both, so the field was not split there",
+                )
+    return None
+
+
 def check_tool_result(outcome, spec):
     request, failure = _pick_request(outcome, spec)
     if failure:
@@ -1319,6 +1401,7 @@ CHECKS = {
     "request_tools_exclude": check_request_tools_exclude,
     "request_marker": check_request_marker,
     "request_marker_absent": check_request_marker_absent,
+    "request_marker_block": check_request_marker_block,
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
     "tool_result_error_count": check_tool_result_error_count,

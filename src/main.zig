@@ -250,6 +250,11 @@ comptime {
     _ = @import("core/reactive_compaction.zig");
     _ = @import("core/retry_after.zig");
     _ = @import("core/max_tokens_overflow.zig");
+    // thinking_probe decides whether an unrecognised 400/422 from a gateway
+    // may be replayed, and what the second replay leaves out. Registered here
+    // beside the other two recovery arms of the same retry loop: being
+    // imported by `agent_history.zig` is not enough to make its tests run.
+    _ = @import("core/thinking_probe.zig");
     _ = @import("core/custom_headers.zig");
     _ = @import("core/gateway_hints.zig");
     _ = @import("core/small_fast_model.zig");

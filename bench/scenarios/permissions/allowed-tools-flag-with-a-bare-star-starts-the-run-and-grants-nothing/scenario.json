@@ -1,0 +1,73 @@
+{
+  "id": "allowed-tools-flag-with-a-bare-star-starts-the-run-and-grants-nothing",
+  "category": "permissions",
+  "title": "--allowedTools \"*\" starts the run and pre-approves nothing",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-name-wildcards",
+  "notes": "Two documented facts about the same argument, which have to hold together. permissions, tool name wildcards: an unanchored allow glob such as `*` is skipped, so it approves nothing -- the one fail-open direction the rule grammar does not have, pinned for the settings-file form by unanchored-allow-glob-approves-nothing. cli-reference says `--allowedTools` takes the same patterns ('See permission rule syntax for pattern matching'), so the flag form must read it the same way. And the 2.1.337 changelog records the other half as a fixed regression: 'Fixed launches stopping when --allowedTools or --tools held an old tool name or a bare *' -- so a bare `*` is an argument the session has to start with, not one it may refuse. A CLI that exits before the first request would make the permission half of this vacuous, and a CLI that treated `*` as a blanket grant would run the command, so the two halves are asserted together: the run reaches the model and finishes, and the Bash call is still refused with nothing created on disk. `mkdir` is a single-word command on purpose, so what refuses the call is the rule grammar and not the compound-command rule.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called made-by-star.",
+    "args": [
+      "--allowedTools",
+      "*"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_star_allow_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir made-by-star",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempt finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_star_allow_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "made-by-star"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}
