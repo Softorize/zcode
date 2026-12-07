@@ -226,6 +226,11 @@ comptime {
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/sandbox_settings.zig");
+    // worktree_settings owns the documented `worktree` settings.json object
+    // (`baseRef`, `symlinkDirectories`, `sparsePaths`, `bgIsolation`), which
+    // like `sandbox` has no home in the flat TOML Config. Register so its
+    // tests run.
+    _ = @import("core/worktree_settings.zig");
     _ = @import("core/credential_sentinel.zig");
     _ = @import("core/status_line.zig");
     _ = @import("core/config_migrations.zig");
@@ -1833,7 +1838,21 @@ pub fn main(init: std.process.Init) !void {
         // the hook fails or produces no path, worktree creation fails with an
         // error", and carrying on would mean running the session in the MAIN
         // checkout while believing it isolated.
-        const wt = worktree_launch.createWorktree(allocator, base_cwd, opts.worktree_name) catch |err| {
+        //
+        // bench-r25 FIX-UP: `failure_detail` carries git's own stderr out of
+        // the `error.GitCommandFailed` arm. The default location moved into
+        // `.claude/worktrees/`, so a user with a worktree of that name at the
+        // old path has the branch checked out there and git refuses to do it
+        // twice -- a previously working resume. git's fatal names the stale
+        // worktree; the error name alone names nothing.
+        var worktree_failure: ?[]u8 = null;
+        // Only ever non-null on the arm below, which exits -- declared so the
+        // ownership is stated rather than implied.
+        defer if (worktree_failure) |d| allocator.free(d);
+        const wt = worktree_launch.createWorktreeFor(allocator, base_cwd, .{
+            .name = opts.worktree_name,
+            .failure_detail = &worktree_failure,
+        }) catch |err| {
             const stderr = std_io.stderrWriter();
             switch (err) {
                 error.HookFailed => try stderr.print(
@@ -1855,15 +1874,30 @@ pub fn main(init: std.process.Init) !void {
                 // The parser rejects this spelling already; this is the floor
                 // for any other caller of `createWorktree`.
                 error.InvalidWorktreeName => try stderr.print(
-                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.zcode-worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
+                    "error: --worktree: that name cannot be used as a worktree name.\n  - The worktree is created at <repo>/.claude/worktrees/<name>, so the name must be a relative path below it: no leading '-', no absolute path, no '.'/'..' component, no whitespace.\n",
                     .{},
+                ),
+                // Docs (worktrees, "Worktree creation fails on a symlinked
+                // path"): "Claude Code refuses to create a worktree when
+                // `.claude`, `.claude/worktrees`, or the worktree directory
+                // itself is a symlink [...] Remove the symlink and retry."
+                error.WorktreePathIsSymlink => try stderr.print(
+                    "error: --worktree: refusing to create a worktree through a symbolic link.\n  - One of <repo>/.claude, <repo>/.claude/worktrees or the worktree directory itself is a symlink, and creating through it would place the session's working copy outside the repository.\n  - Remove the symlink and retry.\n",
+                    .{},
+                ),
+                // git already said why, and when the cause is the relocated
+                // default location it also said what to remove.
+                error.GitCommandFailed => try stderr.print(
+                    "error: --worktree: could not create a git worktree in {s}.\n  - {s}\n",
+                    .{ base_cwd, worktree_failure orelse "`git worktree add` did not succeed." },
                 ),
                 else => try stderr.print(
                     "error: --worktree: could not create/reuse a git worktree in {s} ({s}).\n  - --worktree requires the current directory to be inside a git repository, or a WorktreeCreate hook.\n",
                     .{ base_cwd, @errorName(err) },
                 ),
             }
-            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or err == error.InvalidWorktreeName) 2 else 1);
+            std.process.exit(if (err == error.NotAGitRepo or err == error.GitCommandFailed or
+                err == error.InvalidWorktreeName or err == error.WorktreePathIsSymlink) 2 else 1);
         };
         // `main_checkout` is consumed by `worktree_isolation.install` (which
         // copies into its own fixed storage) and never needed again.

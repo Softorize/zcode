@@ -374,6 +374,16 @@ pub const settings_keys = [_]SettingsKeySpec{
     .{ .name = "statusLine", .shapes = &shape_object },
     .{ .name = "subagentPromptCacheTtl", .shapes = &shape_string },
     .{ .name = "theme", .shapes = &shape_string },
+    // "object with `baseRef`, `symlinkDirectories`, `sparsePaths`, and
+    // `bgIsolation`". Only the OUTER shape is checked here, like
+    // `permissions` and `env` above: a member of the wrong type, or a
+    // `baseRef` spelling that is not one of the two documented values, is
+    // dropped by `core/worktree_settings.zig`'s own validation. The key is
+    // listed even though no `Config` field carries it, so a
+    // `"worktree": "head"` -- the obvious mistake, since every member is a
+    // scalar or list under one object -- is named on stderr instead of
+    // silently doing nothing.
+    .{ .name = "worktree", .shapes = &shape_object },
 };
 
 /// The JSON type name of an actual value, for the "but received X" half of the

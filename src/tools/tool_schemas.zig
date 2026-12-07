@@ -488,7 +488,7 @@ pub const builtin_schemas = [_]types.ToolSchema{
     },
     .{
         .name = "EnterWorktree",
-        .description = "Create a git worktree for isolated work on a branch and move this session into it. Every field is optional: `name` identifies the worktree and defaults to a generated one, `path` defaults to `<repo_root>/.zcode-worktrees/<name>`, and `branch` defaults to `<name>`.",
+        .description = "Create a git worktree for isolated work on a branch and move this session into it. Every field is optional: `name` identifies the worktree and defaults to a generated one, `path` defaults to `<repo_root>/.claude/worktrees/<name>`, and `branch` defaults to `<name>`.",
         // tools-missed-71: the reference's deferred one-liner is
         // "EnterWorktree (name)" -- `name` is a first-class field that
         // derives `path`/`branch` when they are not given explicitly, while
@@ -501,7 +501,7 @@ pub const builtin_schemas = [_]types.ToolSchema{
         // field the model is documented not to have to send, which the
         // handler then refused the call for omitting. Same correction, and
         // same reason, as `ExitWorktree`'s `path` below.
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worktree identifier. Derives path=<repo_root>/.zcode-worktrees/<name> and branch=<name> when those are omitted; generated when omitted itself.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional: directory for the new worktree, instead of the default layout.\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional: branch name (created if not exists). Defaults to <name>.\"}},\"required\":[]}",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worktree identifier. Derives path=<repo_root>/.claude/worktrees/<name> and branch=<name> when those are omitted; generated when omitted itself.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional: directory for the new worktree, instead of the default layout.\"},\"branch\":{\"type\":\"string\",\"description\":\"Optional: branch name (created if not exists). Defaults to <name>.\"}},\"required\":[]}",
         .usage_hint = "Use to create an isolated copy of the repo for parallel work. Call it with no arguments for a generated name, or pass `name`/`path`/`branch` for control.",
     },
     .{

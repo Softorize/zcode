@@ -4,6 +4,52 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 25 (0.12.105)
+
+Round 25 of the parity loop is in progress; the entries below are this round's
+`worktree-layout-and-settings` lane.
+
+#### The worktree location moved -- read this if you use `--worktree`
+
+- **Changed (migration):** the default worktree location is now the documented
+  `<repo>/.claude/worktrees/<name>`, not `<repo>/.zcode-worktrees/<name>`.
+  worktrees ("Start Claude in a worktree") names the location rather than only
+  the feature -- "the worktree is created under `.claude/worktrees/<name>/` at
+  your repository root" -- and `tools-reference` makes the same directory
+  load-bearing for permissions, since "a path outside `.claude/worktrees/`
+  prompts for your approval before entering".
+  **A worktree you already have at the old path is not moved for you**, and
+  because its branch is still checked out there, git refuses to check the same
+  branch out at the new path. `--worktree <name>` and `EnterWorktree` now say
+  so: the failure carries git's own `fatal: '<name>' is already checked out at
+  <path>` plus, when a worktree of that name is still sitting under
+  `.zcode-worktrees/`, what to run (`git worktree remove <path>`). Previously
+  git's stderr was captured and freed unread, so a previously working resume
+  died with nothing but `GitCommandFailed`. Add `.claude/worktrees/` to
+  `.gitignore` and CI excludes if you had `.zcode-worktrees/` there.
+- Added: `.worktreeinclude` at the project root copies the gitignored files it
+  names into a worktree zcode creates with git, in `.gitignore` syntax and only
+  where a pattern match is *also* gitignored, so tracked files are never
+  duplicated. Not processed on the `WorktreeCreate` hook route, which replaces
+  the default git behaviour. A symlinked source is skipped rather than
+  dereferenced into the working directory.
+- Added: the `worktree` settings object (`baseRef`, `symlinkDirectories`,
+  `sparsePaths`, `bgIsolation`) is a known settings key, read per member across
+  the settings sources. `symlinkDirectories` is applied -- each named directory
+  is linked, not copied, from the main checkout into a fresh worktree -- with
+  `.git` components refused and a repository-supplied entry gated on workspace
+  trust. The other three are parsed and validated but not yet applied.
+- Fixed (security): worktree creation refuses to proceed when `<repo>/.claude`,
+  `<repo>/.claude/worktrees` or the worktree directory itself is a symbolic
+  link, whether or not the link's target exists. worktrees ("Worktree creation
+  fails on a symlinked path"): "Before v2.1.212, if the repository already
+  contained a committed symlink at one of those paths, worktree creation
+  followed it and could create files outside the repository." The refusal is
+  now checked before the "this worktree already exists, reuse it" test, which
+  resolves through links -- so a committed `.claude -> /tmp/elsewhere` whose
+  target is present is refused instead of silently reused as the session's
+  isolated working copy.
+
 ### Parity benchmark, round 24 (0.12.104)
 
 Round 24 of the parity loop, six lanes, all merged. Every item below is a
