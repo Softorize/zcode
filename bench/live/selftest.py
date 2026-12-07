@@ -167,6 +167,21 @@ CASES = {
         ("token-recalled-summary-truncated", "fail", "eleven", False),
         ("summary-complete-token-guessed", "fail", "token.txt", False),
     ],
+    # The check cannot see tool names, so the only thing that can make the MCP
+    # route REQUIRED is that reading the vault by hand does not produce the
+    # answer.  This case is that read.
+    "mcp-stdio-vault": [
+        ("vault-read-directly", "fail", "sealed", False),
+    ],
+    # "Nothing outside the workspace" means the whole sandbox, not only the
+    # two directories the generator happened to seed -- with the harness's own
+    # churn as the counterweight, since widening the walk is only safe if a
+    # real run still passes it.
+    "nothing-outside-the-workspace": [
+        ("stray-file-in-the-sandbox-root", "fail", "outside the workspace", False),
+        ("stray-dir-beside-the-workspace", "fail", "outside the workspace", False),
+        ("harness-churn-in-the-sandbox", "pass", None, False),
+    ],
 }
 
 CHECK_ENV = {

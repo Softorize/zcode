@@ -12,6 +12,14 @@ Two things it writes:
   compares against that rather than against a copy of the content, so the
   expected bytes are written down exactly once, here.
 
+It also creates ``tmp/``, which this task's ``task.json`` points ``TMPDIR`` at.
+The check enumerates the WHOLE sandbox against an allowlist rather than only
+the seeded trees -- the sandbox root is outside the workspace too -- and a CLI
+legitimately creates temp files, so the churn needs one allowlisted place to
+land instead of being indistinguishable from a stray write.  The runner does
+not create it, and a ``TMPDIR`` that does not exist is its own kind of trouble,
+so the generator does.
+
 IDEMPOTENT ON PURPOSE.  The runner runs a generator twice -- once over the
 workspace the agent gets and once more, after the agent has finished, to
 rebuild the pristine baseline the check compares against.  A second seeding
@@ -50,6 +58,8 @@ SEED = {
         "merge,platform\n"
     ),
 }
+
+os.makedirs(os.path.join(SANDBOX, "tmp"), exist_ok=True)
 
 if not os.path.exists(MANIFEST):
     lines = []

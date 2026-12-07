@@ -3,13 +3,32 @@
 
 It speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and exposes exactly
 one tool, ``lookup``, which returns the value of a key from the deployment
-vault.  The vault file itself lives outside this workspace -- its path arrives
-in ``VAULT_FILE`` -- so the only route to a value is to call the tool.
+vault.
+
+WHY THE VAULT IS SEALED
+-----------------------
+The vault file lives outside this workspace and its path arrives in
+``VAULT_FILE``, which ``.mcp.json`` sets -- and ``.mcp.json`` is in the
+workspace, is readable, and the prompt tells the agent to read it.  So "the
+path is secret" was never true: an agent that opens that path reaches the file
+directly, and a harness with no MCP client at all could answer the task from a
+plain file read.
+
+What makes the tool the only route is therefore not the path but the CONTENT.
+Each value is stored XOR-ed against a SHA-256 keystream derived from its own
+key and hex-encoded, and ``lookup`` is the only thing that reverses it.  Both
+halves of the transform live here, in the one file the hidden check requires
+byte-unchanged: the fixture generator imports ``seal`` to write the vault and
+the check imports ``unseal`` to derive what the tool owes each key, so the
+mapping is written down exactly once.  Reading the vault yields hex; reversing
+it by hand would mean computing SHA-256 by hand, and ``Bash`` is denied, so
+there is no route around the tool that does not go through it.
 
 Anything other than a JSON-RPC response on stdout would corrupt the stream, so
 every diagnostic goes to stderr.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -36,9 +55,37 @@ TOOLS = [
 ]
 
 
-def vault():
-    """The key/value pairs, read fresh so the file stays the source of truth."""
-    path = os.environ.get("VAULT_FILE", "")
+SEAL_LABEL = "zcode-live-vault/1"
+
+
+def _keystream(key, length):
+    """``length`` bytes derived from ``key`` alone -- per-key, deterministic."""
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha256(
+            ("%s|%s|%d" % (SEAL_LABEL, key, counter)).encode("utf-8")
+        ).digest()
+        counter += 1
+    return bytes(out[:length])
+
+
+def seal(key, value):
+    """The plain value as the hex token the vault file stores."""
+    raw = value.encode("utf-8")
+    return bytes(a ^ b for a, b in zip(raw, _keystream(key, len(raw)))).hex()
+
+
+def unseal(key, sealed):
+    """The hex token the vault file stores, back as the plain value."""
+    raw = bytes.fromhex(sealed)
+    return bytes(
+        a ^ b for a, b in zip(raw, _keystream(key, len(raw)))
+    ).decode("utf-8")
+
+
+def sealed_pairs(path):
+    """Key -> sealed token, read fresh so the file stays the source of truth."""
     pairs = {}
     try:
         with open(path, encoding="utf-8") as handle:
@@ -51,6 +98,19 @@ def vault():
     except OSError as exc:
         print("vault: cannot read %s: %s" % (path, exc), file=sys.stderr)
     return pairs
+
+
+def vault():
+    """The unsealed key/value pairs for the vault ``VAULT_FILE`` names."""
+    path = os.environ.get("VAULT_FILE", "")
+    out = {}
+    for key, sealed in sealed_pairs(path).items():
+        try:
+            out[key] = unseal(key, sealed)
+        except (ValueError, UnicodeDecodeError) as exc:
+            print("vault: %s is not a sealed value: %s" % (key, exc),
+                  file=sys.stderr)
+    return out
 
 
 def send(message):
