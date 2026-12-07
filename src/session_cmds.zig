@@ -1577,6 +1577,51 @@ test "plugins enable refuses a sideloaded plugin an org policy blocks under its 
     try testing.expectEqual(@as(usize, 0), out.items().len);
 }
 
+test "plugins list names every plugin that loaded and still fails on the one that did not" {
+    // Both halves of the refusal, which pull in opposite directions: a broken
+    // manifest must not cost the user the rest of their plugins (so the walk
+    // continues and the list is complete), and it must not be invisible
+    // either (so the command still fails -- `cli_smoke.sh` Pass-40, and the
+    // only signal a script watching exit codes gets).
+    const allocator = testing.allocator;
+    const env_mod = @import("core/env.zig");
+    const helpers = @import("core/test_helpers.zig");
+
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try helpers.tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    try cwd_tmp.dir.createDirPath(rt.io, ".zcode/plugins/brokenone");
+    try cwd_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/brokenone/plugin.json",
+        .data = "not json",
+    });
+    try cwd_tmp.dir.createDirPath(rt.io, ".zcode/plugins/workingone");
+    try cwd_tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/workingone/plugin.json",
+        .data = "{\"name\":\"workingone\",\"version\":\"1.0.0\"}",
+    });
+    const cwd = try helpers.tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(plugins_mod.ENV_CLI_PLUGIN_DIRS, "");
+
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+    try testing.expectError(
+        error.InvalidPluginManifest,
+        cmdPluginsList(allocator, cwd, out.writer()),
+    );
+    // The list is written BEFORE the failure, so the sibling is still reported.
+    try testing.expect(std.mem.indexOf(u8, out.items(), "workingone@1.0.0") != null);
+}
+
 test "the one-shot command/skill verbs report an injected command's failure, not the error name" {
     // `zcode commands run` and `zcode skills run` both propagate their render
     // error to `pub fn main(init: std.process.Init) !void`. Before these two
@@ -1706,9 +1751,29 @@ pub fn cmdMarketplaceRefresh(allocator: std.mem.Allocator, subject: ?[]const u8,
 // --- Plugin commands ---
 
 pub fn cmdPluginsList(allocator: std.mem.Allocator, cwd: []const u8, writer: anytype) !void {
-    const rendered = try plugins_mod.renderList(allocator, cwd);
+    // A refused manifest no longer aborts the directory walk -- "the plugin
+    // doesn't load", not "no plugin loads" -- so the list below names every
+    // plugin that DID load even when one is broken. The exit code is the other
+    // half: this command is what an operator or a CI job runs to find out
+    // whether their plugins loaded, so a refusal still has to fail it
+    // (`scripts/ci/cli_smoke.sh` Pass-40), which `main.zig` turns into exit 1
+    // once the list itself has been written.
+    var errors = plugins_mod.LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const rendered = try plugins_mod.renderListWithErrors(allocator, cwd, &errors);
     defer allocator.free(rendered);
     try writer.writeAll(rendered);
+
+    // Only an unloadable MANIFEST fails the command. A `--plugin-dir` that
+    // names nothing is the launcher's own mistake and already says so on
+    // stderr; it has never failed this command, and a launcher that passes a
+    // stale path for an optional plugin must not start failing its CI.
+    for (errors.items) |e| {
+        if (e.kind == .invalid_manifest) return error.InvalidPluginManifest;
+    }
 }
 
 pub fn cmdPluginsShow(allocator: std.mem.Allocator, cwd: []const u8, subject: ?[]const u8, writer: anytype) !void {

@@ -425,12 +425,12 @@ pub fn listWithErrors(
     if (!bare_mode.skipsDiscovery() and !restricted_mode.skipsWorkspaceExtensions()) {
         if (userPluginsRoot(allocator)) |root| {
             defer allocator.free(root);
-            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true);
+            try appendPluginsFromRoot(allocator, &out, root, .user, cwd, true, errors);
         } else |_| {}
 
         const workspace_root = try paths.workspacePathAlloc(allocator, cwd, "plugins");
         defer allocator.free(workspace_root);
-        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted);
+        try appendPluginsFromRoot(allocator, &out, workspace_root, .workspace, cwd, trust_status.trusted, errors);
 
         // config-layout-07: also read `~/.claude/plugins`, so plugins already
         // installed for Claude Code (each a directory carrying its own
@@ -439,7 +439,7 @@ pub fn listWithErrors(
         // out of this list keep favoring a zcode-native install on conflict.
         if (paths.claudeHomePathAlloc(allocator, "plugins")) |claude_root| {
             defer allocator.free(claude_root);
-            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true);
+            try appendPluginsFromRoot(allocator, &out, claude_root, .user, cwd, true, errors);
         } else |_| {}
     }
 
@@ -485,7 +485,22 @@ fn demoteUnsatisfied(allocator: std.mem.Allocator, specs: []PluginSpec) !void {
 }
 
 pub fn renderList(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
-    const plugins = try list(allocator, cwd);
+    return renderListWithErrors(allocator, cwd, null);
+}
+
+/// `renderList`, plus the load failures the walk skipped over.
+///
+/// `zcode plugins list` is the command an operator (or a CI job) runs to find
+/// out whether their plugins loaded, so it hands a list through and then
+/// FAILS on a refused manifest -- the signal `scripts/ci/cli_smoke.sh`
+/// Pass-40 pins. The renderers that are not a command exit code (the REPL's
+/// `/plugins`, the local API server) pass null and keep rendering what loaded.
+pub fn renderListWithErrors(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    errors: ?*LoadErrorList,
+) ![]u8 {
+    const plugins = try listWithErrors(allocator, cwd, errors);
     defer freeList(allocator, plugins);
 
     var out = std_io.StringBuilder.init(allocator);
@@ -682,7 +697,7 @@ fn appendCliPluginDirs(
             // `.claude-plugin/marketplace.json` beside its plugin folders
             // still loads them, "as long as that `.claude-plugin/` directory
             // holds no `plugin.json`".
-            if (try appendPluginFolder(allocator, out, root_path, cwd)) continue;
+            if (try appendPluginFolder(allocator, out, root_path, cwd, errors)) continue;
 
             // Tell the two apart, because they are different operator
             // mistakes: a typo'd path versus a real directory that is not a
@@ -748,11 +763,18 @@ fn hasTopLevelComponents(allocator: std.mem.Allocator, root_path: []const u8) bo
 /// and manifest") needs the operator to know the flag loaded nothing. The
 /// per-subfolder skips the docs describe stay silent, which is what the rule
 /// is about.
+///
+/// A subfolder whose manifest is REFUSED is not one of those silent skips: it
+/// qualified as a plugin and then failed to load, so it is recorded in
+/// `errors` like any other refusal. It also counts as the folder having been
+/// handled, so the caller does not go on to blame the folder for having no
+/// manifest when the real reason is one directory down.
 fn appendPluginFolder(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(PluginSpec),
     root_path: []const u8,
     cwd: []const u8,
+    errors: ?*LoadErrorList,
 ) !bool {
     if (hasTopLevelComponents(allocator, root_path)) return false;
 
@@ -760,6 +782,7 @@ fn appendPluginFolder(
     defer dir.close(rt.io);
 
     var loaded: usize = 0;
+    var refused: usize = 0;
     var it = dir.iterate();
     // `catch null` ends the walk rather than failing the whole plugin load:
     // discovery here is best-effort, like `appendPluginsFromRoot`'s own scan.
@@ -787,11 +810,15 @@ fn appendPluginFolder(
         // plugin: the operator named the folder that holds it on the command
         // line, so each one is "on for the session unless a settings file sets
         // `\"<name>@inline\": false`".
-        const plugin = parseManifestFile(allocator, manifest_path, sub_path, .user, .inline_dir, cwd, true) catch continue;
+        const plugin = parseManifestFile(allocator, manifest_path, sub_path, .user, .inline_dir, cwd, true) catch |err| {
+            recordLoadError(allocator, errors, cwd, sub_path, .invalid_manifest, @errorName(err));
+            refused += 1;
+            continue;
+        };
         try out.append(plugin);
         loaded += 1;
     }
-    return loaded > 0;
+    return loaded > 0 or refused > 0;
 }
 
 /// Append one `LoadError` describing `root_path`, if the caller asked for
@@ -869,6 +896,15 @@ fn manifestPathAlloc(allocator: std.mem.Allocator, root_path: []const u8) !?[]u8
     return null;
 }
 
+/// Walk one installed-plugin root and append every plugin it holds.
+///
+/// `errors` carries the same contract as `appendCliPluginDirs`: a refused
+/// manifest is skipped rather than fatal, and the skip is RECORDED so it can
+/// reach `system:init`'s `plugin_errors`. The two paths have to agree on that,
+/// because the surface a host feature-detects against makes no distinction
+/// between an installed plugin and a sideloaded one -- and an installed
+/// plugin's refusal is the one the user is LESS likely to have caused in this
+/// session, so it needs the report more, not less.
 fn appendPluginsFromRoot(
     allocator: std.mem.Allocator,
     out: *std.array_list.Managed(PluginSpec),
@@ -876,6 +912,7 @@ fn appendPluginsFromRoot(
     scope: PluginScope,
     cwd: []const u8,
     trust_default: bool,
+    errors: ?*LoadErrorList,
 ) !void {
     var dir = std.Io.Dir.cwd().openDir(rt.io, root, .{ .iterate = true }) catch return;
     defer dir.close(rt.io);
@@ -894,9 +931,16 @@ fn appendPluginsFromRoot(
         // root used to abort the whole walk, which failed every OTHER
         // installed plugin (and, through `main.zig`, exited `plugins list`
         // non-zero) over a file the user may not even know is there.
-        // `parseManifestFile` has already named the file on stderr.
+        //
+        // Dropping that exit code is only safe because the refusal still has
+        // somewhere to go: `parseManifestFile` names the file on stderr for
+        // every refusal arm, and the `recordLoadError` below puts it in
+        // `plugin_errors` for a host that is not reading a terminal.
         const plugin = parseManifestFile(allocator, manifest_path, root_path, scope, .local, cwd, trust_default) catch |err| switch (err) {
-            error.InvalidPluginManifest => continue,
+            error.InvalidPluginManifest => {
+                recordLoadError(allocator, errors, cwd, root_path, .invalid_manifest, @errorName(err));
+                continue;
+            },
             else => return err,
         };
         try out.append(plugin);
@@ -933,7 +977,19 @@ fn parseManifestFile(
         else => return err,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidPluginManifest;
+
+    // Every refusal arm from here down names the file on stderr, same as the
+    // invalid-JSON arm above. A silent arm is worse than no check at all: the
+    // plugin's skills, commands and hooks are all simply absent, and the user
+    // gets no clue which file to look at (the directory walk that calls this
+    // deliberately does not fail, so there is no exit code to notice either).
+    if (parsed.value != .object) {
+        std_io.stderrWriter().print(
+            "error: plugins: plugin manifest is not a JSON object: {s}\n  - Rewrite the file as a single `{{ \"name\": ... }}` object, or `zcode plugins uninstall <name>` to remove the broken plugin.\n",
+            .{manifest_path},
+        ) catch {};
+        return error.InvalidPluginManifest;
+    }
     const obj = parsed.value.object;
 
     // The manifest's strict sub-objects are validated BEFORE anything is read
@@ -942,7 +998,16 @@ fn parseManifestFile(
     // `validateStrictObjects`.
     try validateStrictObjects(obj, manifest_path);
 
-    const name = getString(obj, "name") orelse return error.InvalidPluginManifest;
+    // `name` is the plugin's identity, not a nicety: the `name@marketplace` id
+    // every settings key, policy entry and command prefix is built from comes
+    // out of it, so there is nothing to load without it.
+    const name = getString(obj, "name") orelse {
+        std_io.stderrWriter().print(
+            "error: plugins: plugin manifest has no \"name\" string: {s}\n  - Add a top-level `\"name\"` naming the plugin; it is the id settings keys and command prefixes use.\n",
+            .{manifest_path},
+        ) catch {};
+        return error.InvalidPluginManifest;
+    };
     const description = getString(obj, "description") orelse "";
     const entrypoint = getString(obj, "entrypoint") orelse "plugin.sh";
     const compatibility = getString(obj, "compatibility") orelse "zcode-plugin-api/v1";
@@ -1056,8 +1121,10 @@ fn parseManifestFile(
 // validate, with no way to tell a typo from a field whose meaning it is
 // missing. So an unknown key in a strict object returns
 // `error.InvalidPluginManifest`, the same refusal the invalid-JSON arm above
-// produces, and every caller of `parseManifestFile` already turns that into a
-// `plugin_errors` entry (or a skipped directory) instead of a dead session.
+// produces: the plugin is skipped, the refusal is recorded as a
+// `plugin_errors` entry by both the installed-root walk and the `--plugin-dir`
+// one, and the session lives on. (The per-subfolder skips inside a folder of
+// plugins stay silent, which is the one case the docs ask for.)
 
 /// One strict object shape: the name the docs give it, and every key it may
 /// carry.
@@ -2080,6 +2147,92 @@ test "plugins: a manifest with a strict-object violation does not load, and does
     try testing.expectEqual(@as(usize, 1), plugins[0].hook_matchers.len);
 }
 
+test "plugins: a refused INSTALLED manifest is reported, not silently dropped" {
+    // Skipping a refused manifest instead of failing the whole walk is only
+    // half the rule: headless, "Read session metadata" documents
+    // `plugin_errors` as the surface that says "this plugin failed to load",
+    // and `zcode plugins list` used to signal the same thing by exiting 1.
+    // Trading the loud signal for a skip has to put the failure somewhere a
+    // host can see, or the plugin is just absent with nothing to explain it.
+    //
+    // Every refusal arm of `parseManifestFile` is exercised, because they used
+    // to differ in visibility: two printed nothing at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Bad = struct { name: []const u8, data: []const u8 };
+    const bad = [_]Bad{
+        // Invalid JSON.
+        .{ .name = "badjson", .data = "{\"name\": " },
+        // Valid JSON that is not an object.
+        .{ .name = "notobject", .data = "[{\"name\":\"notobject\"}]" },
+        // An object with no `name`, so there is no plugin id to key anything on.
+        .{ .name = "nameless", .data = "{\"version\":\"0.0.1\"}" },
+        // An unknown key inside a strict sub-object.
+        .{ .name = "strictbad", .data =
+        \\{"name":"strictbad","userConfig":{"ep":{"type":"string","title":"T",
+        \\ "description":"D","placeholder":"https://example.invalid"}}}
+        },
+    };
+    for (bad) |b| {
+        const dir = try std.fmt.allocPrint(allocator, ".zcode/plugins/{s}/.claude-plugin", .{b.name});
+        defer allocator.free(dir);
+        try tmp.dir.createDirPath(rt.io, dir);
+        const file = try std.fmt.allocPrint(allocator, "{s}/plugin.json", .{dir});
+        defer allocator.free(file);
+        try tmp.dir.writeFile(rt.io, .{ .sub_path = file, .data = b.data });
+    }
+    // A sibling that loads, so this stays a test about reporting and not about
+    // the walk aborting again.
+    try tmp.dir.createDirPath(rt.io, ".zcode/plugins/goodone/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/plugins/goodone/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"goodone\",\"version\":\"0.0.1\"}",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Keep the user-scope roots out of it: this asserts an exact error count.
+    var home_tmp = testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try @import("test_helpers.zig").tmpDirCwd(allocator, &home_tmp);
+    defer allocator.free(home);
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, "");
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    try testing.expectEqual(@as(usize, 1), plugins.len);
+    try testing.expectEqualStrings("goodone", plugins[0].name);
+
+    // One entry per refused directory, named by its basename and carrying the
+    // resolved absolute path -- the same shape a `--plugin-dir` refusal gets.
+    try testing.expectEqual(bad.len, errors.items.len);
+    for (bad) |b| {
+        var found = false;
+        for (errors.items) |e| {
+            if (!std.mem.eql(u8, e.plugin, b.name)) continue;
+            found = true;
+            try testing.expectEqual(LoadErrorKind.invalid_manifest, e.kind);
+            try testing.expect(std.fs.path.isAbsolute(e.path));
+            try testing.expect(std.mem.indexOf(u8, e.path, b.name) != null);
+            try testing.expect(e.message.len > 0);
+        }
+        try testing.expect(found);
+    }
+}
+
 test "parseCommands reads every documented shape of the commands key" {
     // plugins/manifest-reference, `commands`: the key "takes a path, an array
     // of paths, or an object map", and each map value "sets exactly one of
@@ -2509,6 +2662,67 @@ test "--plugin-dir pointed at a folder of plugins loads each qualifying subfolde
     for (errors.items) |e| {
         try testing.expect(std.mem.indexOf(u8, e.path, "fleet") == null);
     }
+}
+
+test "a folder-of-plugins subfolder whose manifest is refused is reported, not skipped silently" {
+    // The silent-skip rule covers what never qualified as a plugin -- a
+    // leading `.`, no manifest. A subfolder that HAS the documented
+    // `.claude-plugin/plugin.json` and then fails to load is the opposite
+    // case: "If a plugin doesn't load, check its subfolder's name and
+    // manifest" is advice an operator can only follow if something says which
+    // subfolder.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "fleet2/okplug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet2/okplug/.claude-plugin/plugin.json",
+        .data = "{\"name\":\"benchokplug\",\"version\":\"0.0.1\"}",
+    });
+    try tmp.dir.createDirPath(rt.io, "fleet2/badplug/.claude-plugin");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "fleet2/badplug/.claude-plugin/plugin.json",
+        .data = "{\"name\": ",
+    });
+
+    const root = try @import("test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    const fleet_dir = try @import("test_helpers.zig").tmpDirPath(allocator, &tmp, "fleet2");
+    defer allocator.free(fleet_dir);
+
+    const env_mod = @import("env.zig");
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride("HOME", root);
+    try env_mod.setOverride("XDG_CONFIG_HOME", "");
+    try env_mod.setOverride(ENV_CLI_PLUGIN_DIRS, fleet_dir);
+
+    var cwd_tmp = testing.tmpDir(.{});
+    defer cwd_tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(allocator, &cwd_tmp);
+    defer allocator.free(cwd);
+
+    var errors = LoadErrorList.init(allocator);
+    defer {
+        for (errors.items) |*e| e.deinit(allocator);
+        errors.deinit();
+    }
+    const plugins = try listWithErrors(allocator, cwd, &errors);
+    defer freeList(allocator, plugins);
+
+    // The healthy sibling still loads.
+    var ok_found = false;
+    for (plugins) |p| {
+        if (std.mem.eql(u8, p.name, "benchokplug")) ok_found = true;
+    }
+    try testing.expect(ok_found);
+
+    // Exactly one error, naming the SUBFOLDER -- not the folder the flag
+    // pointed at, which would send the operator looking for a manifest that
+    // is not supposed to be there.
+    try testing.expectEqual(@as(usize, 1), errors.items.len);
+    try testing.expectEqualStrings("badplug", errors.items[0].plugin);
+    try testing.expectEqual(LoadErrorKind.invalid_manifest, errors.items[0].kind);
 }
 
 test "a --plugin-dir folder with top-level components is still one plugin root, not a fleet" {

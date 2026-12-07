@@ -2344,11 +2344,14 @@ pub fn buildInitInfo(
         });
     }
 
-    // A `--plugin-dir` that cannot be loaded is non-fatal (the rest of the
-    // session must still start), but it is NOT invisible: each failure lands
-    // in the documented `plugin_errors` array, which is what a CI gate reads
-    // to fail a run whose plugin never loaded. The array itself is omitted
-    // from the line when empty, exactly like `mcp_server_errors`.
+    // A plugin that cannot be loaded is non-fatal (the rest of the session
+    // must still start), but it is NOT invisible: each failure lands in the
+    // documented `plugin_errors` array, which is what a CI gate reads to fail
+    // a run whose plugin never loaded. That covers both discovery paths -- a
+    // `--plugin-dir` this launcher passed, and an installed plugin under one
+    // of the three auto-discovered roots, which is the failure a host is least
+    // able to guess at. The array itself is omitted from the line when empty,
+    // exactly like `mcp_server_errors`.
     var load_errors = plugins_mod.LoadErrorList.init(allocator);
     buf.plugin_specs = plugins_mod.listWithErrors(allocator, rc.cwd, &load_errors) catch &.{};
     buf.plugin_load_errors = load_errors.toOwnedSlice() catch blk: {
