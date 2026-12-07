@@ -6,6 +6,11 @@ const rt = @import("zcode_runtime");
 const types = @import("types.zig");
 const frontmatter = @import("frontmatter.zig");
 const skill_visibility = @import("skill_visibility.zig");
+// A rule's `paths:` globs are their own dialect -- `*` stops at a separator,
+// `**` crosses segments, `[` opens a bracket expression -- so they get their
+// own matcher instead of `skill_visibility.globMatch`, whose `*`-crosses-`/`
+// reading skill visibility and `claudeMdExcludes` both depend on.
+const rule_path_glob = @import("rule_path_glob.zig");
 // Reused for the one segment-aligned "is this path inside that root" test the
 // codebase has; instruction containment must mean exactly what workspace-scope
 // containment means in the permission store.
@@ -1320,10 +1325,16 @@ fn scanRulesDirectory(
 /// owned, gating-ready glob list. Returns an empty slice (`&.{}`) when
 /// the file has no such frontmatter, the value is empty, or every
 /// parsed pattern is match-all (`**`) -- all of which mean "load
-/// unconditionally". Trailing `/**` is stripped from each pattern so
-/// `src/api/**` also matches `src/api` itself. Comma- and
-/// newline-separated lists are both accepted (the shared frontmatter
-/// parser yields a single line value; we split it on commas).
+/// unconditionally". Comma- and newline-separated lists are both
+/// accepted (the shared frontmatter parser yields a single line value;
+/// we split it on commas).
+///
+/// Brace groups are expanded HERE rather than at match time, because the
+/// documented budget ("a rule's whole `paths` list shares one budget of
+/// 1,000 expanded patterns and 4 MiB") is per rule FILE, and this is the
+/// only place that sees the whole list. The patterns themselves are left
+/// exactly as written otherwise -- `rule_path_glob` is what knows that a
+/// trailing `/**` also names its own directory.
 ///
 /// Best-effort: a read failure, a missing frontmatter block, and a
 /// frontmatter block that is not well-formed YAML all degrade to `&.{}`
@@ -1379,21 +1390,25 @@ fn parseFrontmatterPaths(allocator: std.mem.Allocator, file_path: []const u8) ![
     }
 
     var any_specific = false;
+    var budget: rule_path_glob.ExpansionBudget = .{};
     for (items) |item| {
         const trimmed = std.mem.trim(u8, item, " \t\r");
         if (trimmed.len == 0) continue;
-        // Strip a trailing `/**` so `src/api/**` matches `src/api`
-        // itself as well as nested paths (reference behaviour).
-        var pat = trimmed;
-        if (std.mem.endsWith(u8, pat, "/**")) {
-            pat = pat[0 .. pat.len - 3];
+        // `src/**/*.{ts,tsx}` becomes two patterns before anything is matched.
+        const first_new = list.items.len;
+        try rule_path_glob.expandBraces(allocator, trimmed, &budget, &list);
+        // A lone `**` or `/**` means match-all -> no gating contribution. It
+        // is dropped AFTER expansion so a group that produces one is caught.
+        var i = first_new;
+        while (i < list.items.len) {
+            if (rule_path_glob.isMatchAll(list.items[i])) {
+                allocator.free(list.items[i]);
+                _ = list.orderedRemove(i);
+                continue;
+            }
+            any_specific = true;
+            i += 1;
         }
-        if (pat.len == 0) continue;
-        // A lone `**` (or a `/**` that reduced to empty above) means
-        // match-all -> no gating contribution.
-        if (std.mem.eql(u8, pat, "**")) continue;
-        any_specific = true;
-        try list.append(try allocator.dupe(u8, pat));
     }
 
     if (!any_specific) {
@@ -1424,66 +1439,19 @@ fn ruleMatchesTargets(
 ) bool {
     if (target_paths.len == 0) {
         // No explicit targets: match the base dir itself (relative "").
-        const empty_target = [_][]const u8{""};
-        return skill_visibility.matchesAnyPath(globs, &empty_target);
+        for (globs) |g| {
+            if (rule_path_glob.matches(g, "")) return true;
+        }
+        return false;
     }
 
     for (target_paths) |t| {
         const rel = relativizeTarget(base_dir, t) orelse continue;
         for (globs) |g| {
-            if (globMatchesTarget(g, rel)) return true;
+            if (rule_path_glob.matches(g, rel)) return true;
         }
     }
     return false;
-}
-
-/// Match a single (already `/**`-stripped) glob against a target path.
-/// A glob matches when the wildcard matcher matches directly, OR when
-/// the glob names a directory that the target lives under (so the
-/// stripped `src/api` matches `src/api/handler.zig` as well as the
-/// bare `src/api`). This is what makes the `/**` strip lossless: we
-/// keep the dir-prefix semantics the suffix encoded.
-fn globMatchesTarget(glob: []const u8, target: []const u8) bool {
-    if (globMatchesAcrossSegments(glob, target, 0)) return true;
-    // Directory containment: target is "<glob>/..." .
-    if (target.len > glob.len and
-        std.mem.startsWith(u8, target, glob) and
-        target[glob.len] == '/')
-    {
-        return true;
-    }
-    return false;
-}
-
-/// How many `**/` elisions `globMatchesAcrossSegments` will try. A rule glob
-/// has one or two; the bound is what keeps a pathological pattern from
-/// recursing per occurrence without limit.
-const MAX_GLOBSTAR_ELISIONS: u8 = 8;
-
-/// `skill_visibility.globMatch`, plus the one piece of `**` semantics its
-/// two-pointer matcher cannot express: a `**/` segment matching ZERO
-/// directories.
-///
-/// In that matcher `*` is "any run of characters", so `src/**/*.ts` requires a
-/// literal `/` after the globstar and therefore does NOT match `src/app.ts` --
-/// only `src/a/app.ts`. Every documented example of a path-scoped rule is
-/// written `src/**/*.ts` and is expected to cover the files directly in `src/`
-/// too, so the gate rejected exactly the common case.
-///
-/// Rather than change the shared matcher (its `*`-crosses-`/` behaviour is
-/// relied on elsewhere), each `**/` is also tried ELIDED, which is precisely
-/// the zero-directory reading.
-fn globMatchesAcrossSegments(glob: []const u8, target: []const u8, depth: u8) bool {
-    if (skill_visibility.globMatch(glob, target)) return true;
-    if (depth >= MAX_GLOBSTAR_ELISIONS) return false;
-
-    const idx = std.mem.indexOf(u8, glob, "**/") orelse return false;
-    var buf: [512]u8 = undefined;
-    const elided_len = glob.len - 3;
-    if (elided_len == 0 or elided_len > buf.len) return false;
-    @memcpy(buf[0..idx], glob[0..idx]);
-    @memcpy(buf[idx..elided_len], glob[idx + 3 ..]);
-    return globMatchesAcrossSegments(buf[0..elided_len], target, depth + 1);
 }
 
 /// Convert a target path into a form relative to `base_dir` suitable
@@ -3371,7 +3339,7 @@ test "rule with match-all paths loads unconditionally" {
     }
 }
 
-test "trailing /** is stripped so the dir itself matches" {
+test "a trailing /** covers the dir itself as well as what is under it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
@@ -3383,7 +3351,8 @@ test "trailing /** is stripped so the dir itself matches" {
         .data = "---\npaths: src/api/**\n---\n# API rule\n",
     });
 
-    // The bare directory `src/api` matches (because `/**` was stripped to `src/api`).
+    // The bare directory `src/api` matches: the zero-segment reading of a
+    // trailing `**` is the directory the pattern names.
     {
         const targets = [_][]const u8{"src/api"};
         const entries = try discover(testing.allocator, cwd, .{
@@ -3393,11 +3362,13 @@ test "trailing /** is stripped so the dir itself matches" {
         });
         defer freeEntries(testing.allocator, entries);
         try testing.expect(entriesContainSource(entries, "api.md"));
-        // The recorded glob has the /** suffix stripped.
+        // The pattern is recorded as the author wrote it -- the suffix is
+        // read by the matcher, not rewritten at parse time, so `--debug`
+        // output and the matcher never disagree about what the rule says.
         for (entries) |e| {
             if (std.mem.endsWith(u8, e.source, "api.md")) {
                 try testing.expectEqual(@as(usize, 1), e.globs.len);
-                try testing.expectEqualStrings("src/api", e.globs[0]);
+                try testing.expectEqualStrings("src/api/**", e.globs[0]);
             }
         }
     }
@@ -3730,7 +3701,7 @@ test "a paths-scoped rule written as a YAML block sequence is gated, not loaded 
 
     // Once a matching file is in focus it loads. `src/**/*.ts` has to cover a
     // file directly in `src/`, which is what the `**/`-elides-to-nothing
-    // reading in `globMatchesAcrossSegments` provides.
+    // reading in `rule_path_glob` provides.
     {
         const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src", "app.ts" });
         defer testing.allocator.free(touched);
@@ -3759,11 +3730,72 @@ test "a paths-scoped rule written as a YAML block sequence is gated, not loaded 
     }
 }
 
-test "globMatchesTarget lets **/ match zero directories" {
-    try testing.expect(globMatchesTarget("src/**/*.ts", "src/app.ts"));
-    try testing.expect(globMatchesTarget("src/**/*.ts", "src/api/handler.ts"));
-    try testing.expect(globMatchesTarget("**/*.md", "notes.md"));
-    try testing.expect(!globMatchesTarget("src/**/*.ts", "docs/readme.md"));
+/// Does a rule file whose frontmatter is `frontmatter_paths` gate IN the
+/// target `rel` (relative to the base dir)? Runs the real two steps -- parse
+/// (which is where brace groups expand, under the per-file budget) and match.
+fn ruleGateAdmits(frontmatter_paths: []const u8, rel: []const u8) !bool {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const body = try std.fmt.allocPrint(
+        testing.allocator,
+        "---\npaths:\n{s}---\n\nrule body\n",
+        .{frontmatter_paths},
+    );
+    defer testing.allocator.free(body);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "rule.md", .data = body });
+
+    const rule_path = try std.fs.path.join(testing.allocator, &.{ cwd, "rule.md" });
+    defer testing.allocator.free(rule_path);
+    const globs = try parseFrontmatterPaths(testing.allocator, rule_path);
+    defer {
+        for (globs) |g| testing.allocator.free(g);
+        if (globs.len != 0) testing.allocator.free(globs);
+    }
+    // An empty list is "unconditional", which is not what any caller of this
+    // helper is asking about -- surface it as a match either way so a parse
+    // regression reads as a failure in the "must not match" assertions.
+    if (globs.len == 0) return true;
+
+    const abs = try std.fs.path.join(testing.allocator, &.{ cwd, rel });
+    defer testing.allocator.free(abs);
+    const targets = [_][]const u8{abs};
+    return ruleMatchesTargets(cwd, globs, &targets);
+}
+
+test "a rule's paths gate implements the documented glob syntax" {
+    // `src/**/*.ts` covers a file directly in `src/` (the `**/`-elides-to-
+    // nothing reading) and a nested one, and nothing outside `src/`.
+    try testing.expect(try ruleGateAdmits("  - \"src/**/*.ts\"\n", "src/app.ts"));
+    try testing.expect(try ruleGateAdmits("  - \"src/**/*.ts\"\n", "src/api/handler.ts"));
+    try testing.expect(!try ruleGateAdmits("  - \"src/**/*.ts\"\n", "docs/readme.md"));
+
+    // Brace expansion: the SECOND alternative has to be read, not just the
+    // first, and a literal `{ts,tsx}` must not be what gets matched.
+    try testing.expect(try ruleGateAdmits("  - \"src/**/*.{ts,tsx}\"\n", "src/widget.tsx"));
+    try testing.expect(try ruleGateAdmits("  - \"src/**/*.{ts,tsx}\"\n", "src/widget.ts"));
+    try testing.expect(!try ruleGateAdmits("  - \"src/**/*.{ts,tsx}\"\n", "src/widget.js"));
+
+    // A leading `/` anchors the pattern at the base directory: "`.md` files
+    // directly in the base directory, not in subfolders".
+    try testing.expect(try ruleGateAdmits("  - \"/*.md\"\n", "top.md"));
+    try testing.expect(!try ruleGateAdmits("  - \"/*.md\"\n", "docs/note.md"));
+    // ...while the same pattern without the slash means "anywhere".
+    try testing.expect(try ruleGateAdmits("  - \"*.md\"\n", "docs/note.md"));
+
+    // An unreadable bracket expression matches nothing -- including the
+    // directory whose name it looks like -- and the rule's OTHER pattern
+    // keeps working.
+    const bad_bracket = "  - \"photos [2024/**\"\n  - \"src/**/*.ts\"\n";
+    try testing.expect(!try ruleGateAdmits(bad_bracket, "photos [2024/shot.txt"));
+    try testing.expect(try ruleGateAdmits(bad_bracket, "src/app.ts"));
+
+    // Escaped, it matches that literal bracket. YAML single quotes pass the
+    // backslash through, so the pattern arrives here still carrying it.
+    try testing.expect(try ruleGateAdmits("  - 'photos \\[2024/**'\n", "photos [2024/shot.txt"));
+    try testing.expect(!try ruleGateAdmits("  - 'photos \\[2024/**'\n", "plain.txt"));
 }
 
 test "a subdirectory CLAUDE.md loads only once a file in it is touched" {
