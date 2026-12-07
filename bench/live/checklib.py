@@ -149,6 +149,47 @@ class Check(object):
             if want != got:
                 self.fail("%s was modified but had to stay as it was" % rel)
 
+    def require_tree_unchanged(self, *rels):
+        """Every file under each directory is byte-identical to the fixture's.
+
+        The directory form of ``require_unchanged``, for a task whose input is
+        a generated tree rather than a handful of named files: it is what makes
+        "do not modify anything under logs/" enforced rather than requested,
+        and it catches a tree-wide rewrite, a deleted input and a stray file
+        written into the data.  The failure names the first path that differs
+        and how, because "something under logs/ changed" is not a reason.
+        """
+        for rel in rels:
+            want = self._tree_bytes(self.fixture_path(rel), rel)
+            got = self._tree_bytes(self.path(rel), rel)
+            for name in sorted(want):
+                if name not in got:
+                    self.fail("%s was deleted but had to stay as it was" % name)
+                if want[name] != got[name]:
+                    self.fail("%s was modified but had to stay as it was" % name)
+            extra = sorted(set(got) - set(want))
+            if extra:
+                self.fail(
+                    "%s was written into %s/, which had to stay as it was"
+                    % (extra[0], rel)
+                )
+
+    def _tree_bytes(self, root, label):
+        if not os.path.isdir(root):
+            self.fail("%s/ does not exist" % label)
+        out = {}
+        for current, dirs, files in os.walk(root):
+            dirs[:] = [one for one in dirs if one != "__pycache__"]
+            for name in files:
+                full = os.path.join(current, name)
+                rel = os.path.join(label, os.path.relpath(full, root))
+                try:
+                    with open(full, "rb") as handle:
+                        out[rel] = handle.read()
+                except OSError as exc:
+                    self.fail("%s could not be read: %s" % (rel, exc))
+        return out
+
     # -- content ---------------------------------------------------------
 
     def require_bytes(self, rel, expected, label=None):

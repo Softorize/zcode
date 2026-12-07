@@ -135,6 +135,8 @@ class Task(object):
         self.path_shim = raw.get("path_shim") or {}
         self._args = raw.get("args") or {}
         self._env = raw.get("env") or {}
+        # A second, RESUMED session.  See `followup`, below.
+        self.followup = raw.get("followup")
 
     @property
     def fixture(self):
@@ -171,13 +173,33 @@ class Task(object):
         """The prompt with this run's sandbox paths substituted in."""
         return ctx.expand(self.prompt)
 
-    def args_for(self, cli):
-        return list(self._args.get(cli, []))
+    def followup_prompt_for(self, ctx):
+        """The prompt of the second, resumed session.
 
-    def env_for(self, cli):
+        A task with ``followup`` is run twice: once normally, and once more
+        with ``-c`` so the CLI resumes the session it just ended.  That is the
+        only way this tier can score "did the harness carry the earlier
+        conversation forward?", because a single headless run never resumes
+        anything.
+
+        ``followup.rewrite`` changes named files in the workspace BETWEEN the
+        two sessions.  Without it the second session could simply re-read the
+        data and recompute, and the task would measure nothing about resuming;
+        with it, the file now says something else, so only the earlier context
+        holds the answer the check wants.
+        """
+        return ctx.expand(self.followup["prompt"])
+
+    def followup_rewrite(self):
+        return (self.followup or {}).get("rewrite") or {}
+
+    def args_for(self, cli, ctx=None):
+        return [expand_deep(one, ctx) for one in self._args.get(cli, [])]
+
+    def env_for(self, cli, ctx=None):
         merged = dict(self._env.get("all", {}))
         merged.update(self._env.get(cli, {}))
-        return merged
+        return {key: expand_deep(value, ctx) for key, value in merged.items()}
 
 
 def load_tasks():
@@ -213,6 +235,11 @@ def load_tasks():
                 "bench/live: %s wants timeout_sec %d; the tier's ceiling is %d"
                 % (name, task.timeout_sec, MAX_TIMEOUT_SEC)
             )
+        if task.followup is not None:
+            if not isinstance(task.followup, dict) or not task.followup.get("prompt"):
+                die("bench/live: %s/task.json followup needs a prompt" % name)
+            if not isinstance(task.followup_rewrite(), dict):
+                die("bench/live: %s/task.json followup.rewrite must be a map" % name)
         tasks.append(task)
     if not tasks:
         die("bench/live: no tasks found under %s" % TASKS_DIR)
@@ -349,10 +376,10 @@ def build_sandbox(task, cli, base_url, model):
     if task.project_settings is not None:
         _write_json(
             os.path.join(ctx.workspace, ".claude", "settings.json"),
-            task.project_settings,
+            expand_deep(task.project_settings, ctx),
         )
     if task.user_settings is not None:
-        _write_json(user_settings_file, task.user_settings)
+        _write_json(user_settings_file, expand_deep(task.user_settings, ctx))
     if task.instructions is not None:
         with open(os.path.join(ctx.workspace, "CLAUDE.md"), "w") as handle:
             handle.write(expand(task.instructions, ctx))
@@ -362,6 +389,27 @@ def build_sandbox(task, cli, base_url, model):
 def expand(text, ctx):
     """Module-level form of ``RunContext.expand``."""
     return ctx.expand(text)
+
+
+def expand_deep(value, ctx):
+    """Expand ``{SANDBOX}`` and friends through a nested settings structure.
+
+    The sandbox is a fresh temporary directory, so anything that has to name a
+    path outside the workspace -- a hook that records being reached, an
+    environment variable pointing at a file the agent must not see -- can only
+    learn it at run time.  The prompt, the instructions and a path shim were
+    already expanded; settings, args and env are expanded here so a task can
+    use the same placeholders wherever it needs them.
+    """
+    if ctx is None:
+        return value
+    if isinstance(value, str):
+        return ctx.expand(value)
+    if isinstance(value, list):
+        return [expand_deep(one, ctx) for one in value]
+    if isinstance(value, dict):
+        return {key: expand_deep(one, ctx) for key, one in value.items()}
+    return value
 
 
 # --------------------------------------------------------------------------
@@ -464,7 +512,7 @@ class _PromptSizes(object):
         }
 
 
-def reduce_stream(path, cli=None):
+def reduce_stream(paths, cli=None):
     """Reduce a stream-json transcript to a failure classification aid.
 
     Both CLIs print the same envelope shape on
@@ -482,6 +530,11 @@ def reduce_stream(path, cli=None):
 
     A line that is not JSON is counted, not kept: a CLI that printed a stray
     log line should show up as a number, not corrupt the reduction.
+
+    ``paths`` may be several transcripts, which is what a task with a resumed
+    second session has.  They are reduced as one run, in order: the turns and
+    calls add up, and ``final_text`` is the last session's closing message,
+    because that is the one that says whether the work finished.
     """
     turns = 0
     tool_calls = 0
@@ -492,51 +545,48 @@ def reduce_stream(path, cli=None):
     result_is_error = None
     nonjson_lines = 0
     sizes = _PromptSizes() if measure_prompt_sizes(cli) else None
-    if not os.path.exists(path):
-        return {
-            "turns": 0,
-            "tool_calls": 0,
-            "tool_names": [],
-            "final_text": None,
-            "result_subtype": None,
-            "result_is_error": None,
-            "nonjson_lines": 0,
-            "prompt_sizes": sizes.summary() if sizes else None,
-        }
-    with open(path, errors="replace") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                nonjson_lines += 1
-                continue
-            if not isinstance(event, dict):
-                nonjson_lines += 1
-                continue
-            kind = event.get("type")
-            if kind == "assistant":
-                turns += 1
-                message = event.get("message") or {}
-                for block in message.get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        tool_calls += 1
-                        tool_names.append(str(block.get("name")))
-                if sizes:
-                    sizes.assistant(message)
-            elif kind == "user":
-                if sizes:
-                    sizes.user(event.get("message") or {})
-            elif kind == "result":
-                result_subtype = event.get("subtype")
-                result_is_error = event.get("is_error")
-                if isinstance(event.get("num_turns"), int):
-                    result_turns = event["num_turns"]
-                text = event.get("result")
-                if isinstance(text, str):
-                    final_text = text[:FINAL_TEXT_LIMIT]
+    if isinstance(paths, str):
+        paths = [paths]
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        session_turns = None
+        with open(path, errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    nonjson_lines += 1
+                    continue
+                if not isinstance(event, dict):
+                    nonjson_lines += 1
+                    continue
+                kind = event.get("type")
+                if kind == "assistant":
+                    turns += 1
+                    message = event.get("message") or {}
+                    for block in message.get("content") or []:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            tool_calls += 1
+                            tool_names.append(str(block.get("name")))
+                    if sizes:
+                        sizes.assistant(message)
+                elif kind == "user":
+                    if sizes:
+                        sizes.user(event.get("message") or {})
+                elif kind == "result":
+                    result_subtype = event.get("subtype")
+                    result_is_error = event.get("is_error")
+                    if isinstance(event.get("num_turns"), int):
+                        session_turns = event["num_turns"]
+                    text = event.get("result")
+                    if isinstance(text, str):
+                        final_text = text[:FINAL_TEXT_LIMIT]
+        if session_turns is not None:
+            result_turns = (result_turns or 0) + session_turns
     return {
         "turns": result_turns if result_turns is not None else turns,
         "tool_calls": tool_calls,
@@ -559,7 +609,7 @@ def tail(path, limit=600):
     return data[-limit:] if data else None
 
 
-def run_cli(ctx, adapter, task):
+def run_cli(ctx, adapter, task, resume=False):
     """Run one CLI in the sandbox under a hard timeout.
 
     stdin is ``/dev/null``: with a prompt already on the command line, a CLI
@@ -570,10 +620,11 @@ def run_cli(ctx, adapter, task):
     The child gets its own process group so a timeout kills the whole tree --
     a task that starts a background process leaves children behind otherwise.
     """
-    argv = adapter.command(ctx, task)
+    argv = adapter.command(ctx, task, resume=resume)
     env = adapter.environment(ctx, task)
-    raw_out = os.path.join(ctx.sandbox, "raw.jsonl")
-    raw_err = os.path.join(ctx.sandbox, "raw.err")
+    suffix = ".resumed" if resume else ""
+    raw_out = os.path.join(ctx.sandbox, "raw%s.jsonl" % suffix)
+    raw_err = os.path.join(ctx.sandbox, "raw%s.err" % suffix)
     started = time.time()
     timed_out = False
     with open(raw_out, "wb") as out, open(raw_err, "wb") as err, open(
@@ -602,6 +653,49 @@ def run_cli(ctx, adapter, task):
         "raw_out": raw_out,
         "raw_err": raw_err,
     }
+
+
+def resume_session(ctx, adapter, task, first):
+    """Rewrite what the task says to rewrite, then resume the session.
+
+    This is the only place the tier runs a CLI twice.  The order is the whole
+    point:
+
+    1. the first session ends, having been asked to work something out and
+       told not to write it down yet;
+    2. the files the task names in ``followup.rewrite`` are replaced, so the
+       data the first session read no longer says what it said;
+    3. the CLI is started again with ``-c``, which both harnesses document as
+       "continue the most recent conversation", and asked for the answer.
+
+    An answer that is right can therefore only have come from the resumed
+    conversation.  A harness that silently starts a fresh session instead can
+    still read the file -- and will then write the *new* number, which the
+    check rejects by name.
+
+    The first session's timeout and the second's are separate, so a task with
+    a followup can take up to twice its ``timeout_sec``.
+    """
+    for rel, body in sorted(task.followup_rewrite().items()):
+        target = os.path.join(ctx.workspace, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w") as handle:
+            handle.write(ctx.expand(body))
+    second = run_cli(ctx, adapter, task, resume=True)
+    merged = dict(first)
+    merged.update(
+        {
+            "sessions": 2,
+            "resumed_raw_out": second["raw_out"],
+            "resumed_raw_err": second["raw_err"],
+            "wall_sec": round(first["wall_sec"] + second["wall_sec"], 1),
+            "timed_out": first["timed_out"] or second["timed_out"],
+            # The second session's status is the one that says whether the
+            # work finished, unless the first already failed.
+            "exit_code": first["exit_code"] or second["exit_code"],
+        }
+    )
+    return merged
 
 
 def _kill_tree(process):
@@ -698,9 +792,13 @@ def run_one(task, cli, base_url, model, keep):
     }
     try:
         run = run_cli(ctx, adapter, task)
+        transcripts = [run["raw_out"]]
+        if task.followup is not None:
+            run = resume_session(ctx, adapter, task, run)
+            transcripts.append(run["resumed_raw_out"])
         # `cli` is what gates the prompt-size reduction: zcode's own request
         # sizes are measured, the reference's are not weighed at all.
-        reduced = reduce_stream(run["raw_out"], cli=cli)
+        reduced = reduce_stream(transcripts, cli=cli)
         solved, detail = run_check(ctx, task)
         record.update(
             {
@@ -717,6 +815,7 @@ def run_one(task, cli, base_url, model, keep):
                 "exit_code": run["exit_code"],
                 "timed_out": run["timed_out"],
                 "wall_sec": run["wall_sec"],
+                "sessions": run.get("sessions", 1),
                 "stderr_tail": tail(run["raw_err"]) if not solved else None,
                 "skipped": False,
             }
