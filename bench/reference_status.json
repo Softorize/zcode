@@ -1,5 +1,5 @@
 {
-  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the newest reference the file was calibrated against; the 24 ids added by the twenty-fifth completeness pass were run on 2.1.337, and the 766 before them were last run on 2.1.333 and were not re-run.",
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it.",
   "reference_version": "2.1.337",
   "scenarios": {
     "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
@@ -195,6 +195,10 @@
       "status": "pass"
     },
     "allowed-tools-flag-permits-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-tools-flag-with-a-bare-star-starts-the-run-and-grants-nothing": {
       "category": "permissions",
       "status": "pass"
     },
@@ -836,6 +840,10 @@
     },
     "disable-prompt-caching-sonnet-env-removes-every-breakpoint": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-replayed-thinking-probe-env-surfaces-the-gateway-400": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "disable-sideload-flags-is-ignored-in-user-settings": {
@@ -2882,6 +2890,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "system-prompt-dynamic-boundary-caches-the-static-half": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "system-prompt-dynamic-boundary-line-is-removed": {
       "category": "memory-instructions",
       "status": "pass"
@@ -2974,6 +2986,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "tools-flag-with-an-unrecognised-tool-name-still-starts-the-run": {
+      "category": "tools",
+      "status": "pass"
+    },
     "traceparent-header-is-absent-on-a-custom-base-url-by-default": {
       "category": "api-protocol",
       "status": "pass"
@@ -3008,6 +3024,10 @@
     },
     "unquoted-glob-with-a-write-capable-command-leaves-the-read-only-set": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "unrecognised-gateway-400-is-retried-then-sent-without-earlier-thinking": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "user-claude-md-loads": {
@@ -3163,5 +3183,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-06"
+  "updated_at": "2026-12-07"
 }

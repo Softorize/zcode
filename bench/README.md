@@ -116,6 +116,82 @@ reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
 **Current score: 766 / 766 = 100%** (zcode 0.12.104, reference `claude` 2.1.333).
+
+Round 25 re-ran the **whole** suite on the reference rather than only the
+scenarios a pass had just added, because the calibration had drifted into two
+generations: the 24 ids the twenty-fifth completeness pass added were run on
+`claude` 2.1.337 and the 766 before them were last run on 2.1.333. On 2.1.337
+the answer is **790 / 790, with not one scenario changed** — no behaviour the
+suite pins moved across 2.1.334, 2.1.335, 2.1.336 or 2.1.337, so there was
+nothing to reclassify as a documented change, a fragile scenario or reference
+flakiness. `reference_status.json` is now one generation again, and a changed
+reference result stays what it is meant to be: evidence, not a calibration
+artefact. The hooks/sessionend family passed at `--jobs 2` with no serial
+re-run needed, so `2` is the load to re-run a whole suite at on macOS; `6` is
+still not safe there, on either CLI.
+
+Reading the public changelog for the four versions in between turned up one
+documented, headlessly reachable behaviour zcode did not have: the
+replayed-thinking probe (`core/thinking_probe.zig`), the one documented
+exception to "an unrecognised 4xx is never replayed". Five scenarios came out
+of that reading — the probe's two arms, the cache breakpoint the
+`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` line puts on the static half of a
+`--system-prompt`, and the two launch-robustness arms of `--allowedTools "*"`
+and a `--tools` list naming a tool this version does not have. zcode failed
+one of the five (the probe's armed arm) and was passing a second one
+vacuously, having no probe for the switch to turn off. The suite went
+790 -> 795 and the ratchet 781 -> 786.
+
+Review of that lane found the probe's direct-API gate asking the wrong
+question, and the finding generalises past this feature: **a gate about "where
+does this request go" has to be handed the endpoint the transport was built
+with, not the environment variable that usually names it.** The gate read
+`ANTHROPIC_BASE_URL`, but `providers/mod.makeProviderConfig` resolves an
+explicit `AdapterOverrides.base_url` *ahead* of that variable, and
+`agent_history.providerAdapterOverrides` fills it from the user-settable
+`provider_base_url` / `local_base_url` / `fallback_provider_base_url` keys. So
+the whole feature was inert for an operator whose gateway lives in
+`settings.json` — and in the mirror case, where the variable named a gateway
+and config named the direct API, the gate armed two extra whole-conversation
+POSTs against `api.anthropic.com`, the one endpoint env-vars says they must
+never reach. Neither direction was reachable from the suite, because this
+adapter writes *both* routes at once (`bench/adapters/zcode.py` sets
+`provider_base_url` **and** `ANTHROPIC_BASE_URL`, both at the mock), so the two
+agree in every scenario and a scenario cannot separate them; the regressions
+are unit tests at the seam. Two siblings of the same root came out with it:
+`zcode doctor` ran its egress/SSRF/plaintext verdict against the variable
+rather than the configured URL, so an allowlisted variable passed a run whose
+real endpoint was cloud metadata; and `docs/reference/providers.md` documented
+the precedence backwards. A third is recorded and left open — that check still
+does not know `local_base_url`, which outranks both for `local` / `ollama`, and
+folding it in changes the check's output for every local run (the key defaults
+to `http://127.0.0.1:11434`), so it wants calibrating on its own rather than
+riding along with a precedence fix.
+
+The cache-breakpoint scenario is worth a note, because its first draft was
+itself vacuous and the only thing that caught it was running the negative
+control. "The text above that line gets its own cache breakpoint" looks like a
+job for `request_cache_control`, but the reference spends exactly two
+breakpoints in `system` **with the boundary line and two without it** — the
+field-level count discriminates nothing, and a scenario asserting `min: 2`
+would have passed on a CLI that ignored the line entirely. What does
+discriminate is per block: the block holding the static marker carries a
+breakpoint, and the per-run marker is in a different block. That is what the
+new `request_marker_block` assertion asks, and the rule it came from is a
+general one — **calibrate a new assertion against the arm that is supposed to
+fail, not only the arm that is supposed to pass.**
+
+One documented gap from that reading is left open for want of a fixture, not
+for want of a finding: `CLAUDE_CODE_WEBFETCH_SILENCE_MS` (env-vars, v2.1.333
+or later) caps how long `WebFetch` waits **with no data arriving**, and
+`src/tools/http.zig` passes curl a `--max-time` total-transfer cap and no
+silence cap at all, so zcode has no reader for the variable and no no-data
+timeout under it. No scenario can reach it today: `mockapi.py` serves the
+Messages API and answers every other path at once, so a scenario would need a
+deliberately stalling HTTP fixture beside it — which is new mock
+infrastructure, and the kind that both CLIs have to be calibrated against
+before anything is implemented.
+
 Round 24's own ubuntu-latest parity job surfaced one scenario that had been
 ratcheted on macOS evidence and had never passed on Linux, because the
 behaviour it pins was being decided by whether `/bin/sh` is bash or dash; that
@@ -1047,6 +1123,15 @@ zcode's headless mode does not).
 Implemented in `bench/asserts.py`; add a check by writing a function and
 registering it in `CHECKS`.
 
+A `request_index` is counted from the start, and a **negative** one from the
+end: `-1` is the last request of the run. Reach for the negative form when
+what a scenario pins is the *shape* of the final request and the number of
+requests before it is a CLI's own business — a retry a CLI may or may not
+choose to make should not decide whether the scenario passes. See
+`disable-replayed-thinking-probe-env-surfaces-the-gateway-400`, whose whole
+point is that the last request the gateway sees still carries its thinking
+blocks, however many replays preceded it.
+
 **Process**
 
 ```json
@@ -1111,6 +1196,8 @@ traffic never shifts an index.
 {"type": "request_tools_include", "names": ["Write", "Edit"], "request_index": 0}
 {"type": "request_tools_exclude", "names": ["Bash"], "request_index": 0}
 {"type": "request_marker", "value": "MARKER", "where": "any", "request_index": 0}
+{"type": "request_marker_block", "value": "STATIC", "where": "system",
+ "cache_control": true, "without": "PERRUN", "request_index": 0}
 {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_1",
  "is_error": false, "content_contains": "created"}
 {"type": "tool_result_absent", "request_index": 1, "tool_use_id": "toolu_1"}
@@ -1121,6 +1208,19 @@ traffic never shifts an index.
 string **the scenario itself planted** (in `CLAUDE.md`, a fixture, the prompt)
 came back in the request — which proves the CLI loaded it without asserting on
 anything the model was told.
+
+`request_marker_block` reads the same planted marker and adds the **block
+boundary** around it, which is structure rather than prose: `cache_control:
+true` asks whether the block holding the marker carries a prompt-caching
+breakpoint of its own, and `without` asks whether a second planted marker is in
+some *other* block. Reach for it when what the docs promise is per block rather
+than per field — `request_cache_control` counts breakpoints across a whole
+field, so it cannot say which block got one, and a CLI's own prompt stack
+spends breakpoints there too. It asserts nothing about how many blocks a field
+holds in total, which is each CLI's own business. See
+`system-prompt-dynamic-boundary-caches-the-static-half`, where a count of
+breakpoints in `system` discriminates nothing (the reference spends two either
+way) and only the per-block question does.
 
 `tool_result` is the structural tool-protocol check: does the N-th main-loop
 request carry a `tool_result` block for that `tool_use` id, with that error flag

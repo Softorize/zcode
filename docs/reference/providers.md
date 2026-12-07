@@ -16,7 +16,12 @@ zcode speaks to one model provider at a time, named by `default_provider` in
 | `local` / `ollama` | Ollama `/api/chat` | — | `OLLAMA_BASE_URL` |
 | `mock` | none (deterministic, offline) | — | — |
 
-A base URL from the environment wins over `provider_base_url` in config.
+`provider_base_url` in config wins over a base URL from the environment — the
+config key is the explicit choice and the variable is its fallback, so exporting
+one cannot silently redirect a run that already names its endpoint in
+`config.toml`. For `local` / `ollama`, `local_base_url` comes ahead of both.
+(`zcode doctor`'s `provider_base_url` check does not yet know that third key —
+it reports the first two.)
 `zcode --list-env` prints every variable zcode reads, with the current value and
 secrets redacted.
 
@@ -273,7 +278,8 @@ zcode doctor
 ```
 
 The `provider_base_url` check names the URL a run would actually use, which
-source it came from (an environment variable or `provider_base_url`), and what
+source it came from (`provider_base_url` in config, or the provider's base-URL
+environment variable as its fallback — in that precedence), and what
 its host resolves to — so it can tell you that your `.local` name resolves to a
 public address, or does not resolve at all, or that the URL is fine and the
 *provider* is the one without the grant:

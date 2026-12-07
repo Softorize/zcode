@@ -1,0 +1,61 @@
+{
+  "id": "system-prompt-dynamic-boundary-caches-the-static-half",
+  "category": "memory-instructions",
+  "title": "The __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ line gives the text above it its own cache breakpoint",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#system-prompt-flags",
+  "notes": "cli-reference, system prompt flags: 'When the replacement text combines instructions that are the same on every run with context that changes per run, add a line containing only __SYSTEM_PROMPT_DYNAMIC_BOUNDARY__ between the instructions and the context. The text above that line gets its own cache breakpoint.' Its sibling system-prompt-dynamic-boundary-line-is-removed pins the split itself -- both halves arrive, the token does not -- and says nothing about caching, so a CLI that merely deleted the line would pass it while charging the operator a full prompt write on every run. This scenario pins the other half of the same sentence, and it has to do so per block rather than per field: a count of breakpoints in `system` does not discriminate at all, because the reference spends two of them on its own prompt stack with the boundary line and two without it. So the assertion is about the block the static marker landed in -- it carries a breakpoint of its own, and the per-run marker is NOT in that same block, which is what 'its own' means. Nothing is said about how many blocks a CLI puts in `system` in total: that is its own business and differs between CLIs. Both markers are strings this scenario planted, and the check reads nothing else.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--system-prompt",
+      "BENCHCACHE-5510 house rules.\n__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__\nBENCHFRESH-6620 today's context."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Cached half checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHCACHE-5510",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCHFRESH-6620",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_block",
+      "request_index": 0,
+      "where": "system",
+      "value": "BENCHCACHE-5510",
+      "cache_control": true,
+      "without": "BENCHFRESH-6620"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}
