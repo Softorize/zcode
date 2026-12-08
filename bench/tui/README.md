@@ -477,38 +477,41 @@ never reached the screen, recall never read the persisted per-workspace log and
 the command menu stole Up/Down after a recalled slash command, and `/memory`
 and `/permissions` answered a different question from the documented one.
 
-Two failures are left, on purpose (round 25, 88/90). Both are scenarios the
-reference passes, so each is a product finding and not a broken expectation,
-and neither is in `baseline.json`:
+Round 26 closed the last two (90/90). Both were scenarios the reference
+passed, so each was a product finding rather than a broken expectation, and
+what each one turned out to be is worth keeping:
 
-| scenario | observed on zcode | the reference |
-| --- | --- | --- |
-| `up-takes-back-a-queued-message-so-it-is-never-sent` | the queued message always goes out; there is no way to recall it | Up from the first row puts it back in the input box |
-| `tab-completes-a-command-name-at-the-prompt` | Tab **does** insert the only match -- the completed name is on the input line -- but the Enter after it submits nothing: no request, no error, the command left sitting in the input | the completed command runs |
+`up-takes-back-a-queued-message-so-it-is-never-sent` needed the take-back in
+`repl_spinner.zig`, not in the composer, and round 25 established that the
+hard way by writing it in the wrong place first. A message queued mid-turn
+never reaches the composer's key loop at all: the composer is blocked inside
+`handler.call` for the whole turn, the only keyboard reader then is the
+spinner's poll, and the entry lives in `SpinnerState.prompt_queue`. It is now
+answered by `SpinnerState.takeBackQueuedPromptsLocked`, and Ctrl+U during a
+turn clears the input box so a taken-back message can actually be dropped.
+Getting there needed a second fix, because the scenario's Up was landing after
+the turn had already ended and sent the queue: a reply with no newline in it
+was held in `stream_buf` for the whole turn, since the flush emits only up to
+the last `\n`. The unfinished line is now painted once the stream goes quiet
+mid-line (`repl_agent.repaintStalledStreamLine`), which is also the difference
+between watching a spinner and seeing a short answer arrive.
 
-`slash-compact-replaces-the-history-with-a-summary` was the third entry in
-this table, but it passes and has been in `baseline.json` since before round
-25 opened, so the row described a failure that no longer happens and is
-removed.
+`tab-completes-a-command-name-at-the-prompt` was mis-diagnosed three times,
+twice as the completer and once as Tab having worked (the completed name on
+the input line was the inline ghost text, not the buffer). Two real causes,
+both in key routing. Chord detection ran across the whole context list before
+any exact match was looked for, so `tab tab` in `Chat` shadowed `tab` in
+`PromptSuggestions`: Tab started a chord instead of accepting the suggestion,
+and the Enter after it was consumed cancelling that chord. And the
+custom-command list was gathered on the footer refresh tick, which only runs
+when the input loop iterates -- and that loop blocks until a key arrives, so a
+settle before Tab changed nothing and Tab resolved against the suggestion
+state from before the pause. The list is now gathered as soon as a slash query
+is active, and the tick only invalidates it.
 
-The take-back needs the fix in `repl_spinner.zig`, not in the composer, and
-round 25 established that the hard way by writing it in the wrong place first.
-A message queued mid-turn never reaches the composer's key loop at all: the
-composer is blocked inside `handler.call` for the whole turn, the only keyboard
-reader then is the spinner's poll, and the entry lives in
-`SpinnerState.prompt_queue`. The composer-side `queued_prompt` slot cannot
-carry the fix either, because it is drained at the top of every loop iteration
--- restored to the editor or submitted -- so it is always null by the time a key
-is read. `src/cli/repl.zig`'s `.history_prev` arm carries a comment saying so.
-
-The `Tab` one is narrower than it looks and was mis-diagnosed twice. It is not
-the completer: `applyCommandAutocomplete` inserts the match correctly. One real
-cause was found and fixed -- `.prompt_open` with nothing left to accept used to
-`continue`, swallowing the key -- and the scenario still fails, so a second
-Enter-swallowing path remains on the route a completed command takes. Worth
-noting for whoever picks it up: the partial name typed before Tab needs about
-2.5s to populate the menu, because the custom-command list is gathered on the
-footer refresh tick rather than per keystroke.
+`slash-compact-replaces-the-history-with-a-summary` used to be listed here
+too, but it passes and has been in `baseline.json` since before round 25
+opened, so the row described a failure that no longer happens.
 
 Three divergences found while calibrating the first round have **no scenario**,
 because each one is either a design choice the public docs do not speak to, or

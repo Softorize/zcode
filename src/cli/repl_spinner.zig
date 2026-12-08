@@ -193,6 +193,15 @@ pub const SpinnerState = struct {
     stream_buf: [4096]u8 = undefined,
     stream_buf_len: usize = 0,
     stream_last_flush_ns: i128 = 0,
+    /// When the last streamed chunk was appended to `stream_buf`. Read by
+    /// `repl_agent.repaintStalledStreamLine` to tell "the model is still
+    /// producing this line" from "this line is all there is going to be for
+    /// a while".
+    stream_last_chunk_ns: i128 = 0,
+    /// How many bytes of an UNSTYLED preview of the unfinished line are on
+    /// screen; 0 when none is. The real flush erases the preview before
+    /// emitting the styled line, so it never survives into the transcript.
+    stream_partial_painted_len: usize = 0,
     stream_transcript_buf: [32768]u8 = undefined,
     stream_transcript_len: usize = 0,
     /// Scroll offset adjusted by arrow keys during agent work (for fullscreen)
@@ -319,6 +328,70 @@ pub const SpinnerState = struct {
         return true;
     }
 
+    /// Take every pending prompt back OUT of the queue and into the input
+    /// buffer. Caller MUST hold self.mutex. Returns false when nothing was
+    /// queued, in which case the caller should let the key keep its other
+    /// meaning.
+    ///
+    /// Documented under "Take back what you queued": "Press `Up` from the
+    /// first line of the input box to take back the queued messages and
+    /// commands. Claude Code removes them from the queue and puts them in the
+    /// input box ... Edit the text and press `Enter` to queue it again as one
+    /// entry, or clear the input box to drop it."
+    /// (code.claude.com/docs/en/interactive-mode)
+    ///
+    /// This lives on the spinner rather than in the composer's key loop
+    /// because a message queued MID-TURN never reaches that loop: the
+    /// composer is blocked inside `handler.call` for the whole turn and
+    /// `pollInputDuringThinking` is then the only keyboard reader, so both
+    /// the entries to take back and the Up that asks for it arrive here.
+    /// `src/cli/repl.zig`'s `.history_prev` arm records the same thing from
+    /// the other side.
+    ///
+    /// Everything pending comes back as ONE input-box text, newline
+    /// separated, which is what "press Enter to queue it again as one entry"
+    /// describes. A draft already half-typed in the box is kept after the
+    /// taken-back text instead of being overwritten, so a take-back can
+    /// never destroy work. "From the first line" needs no test here: Enter
+    /// in this buffer enqueues rather than inserting a newline, so a draft
+    /// typed during a turn is always a single line.
+    pub fn takeBackQueuedPromptsLocked(self: *SpinnerState) bool {
+        if (self.prompt_queue_count == 0) return false;
+
+        // Copied out first: the rebuild below writes over queued_input.
+        var draft: [QUEUED_PROMPT_CAP]u8 = undefined;
+        const draft_len = @min(self.queued_input_len, draft.len);
+        @memcpy(draft[0..draft_len], self.queued_input[0..draft_len]);
+
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < self.prompt_queue_count) : (i += 1) {
+            if (out_len > 0 and out_len < self.queued_input.len) {
+                self.queued_input[out_len] = '\n';
+                out_len += 1;
+            }
+            const entry = self.prompt_queue[i][0..self.prompt_queue_lens[i]];
+            const take = @min(self.queued_input.len - out_len, entry.len);
+            @memcpy(self.queued_input[out_len..][0..take], entry[0..take]);
+            out_len += take;
+        }
+        if (draft_len > 0) {
+            if (out_len > 0 and out_len < self.queued_input.len) {
+                self.queued_input[out_len] = '\n';
+                out_len += 1;
+            }
+            const take = @min(self.queued_input.len - out_len, draft_len);
+            @memcpy(self.queued_input[out_len..][0..take], draft[0..take]);
+            out_len += take;
+        }
+        self.queued_input_len = out_len;
+
+        i = 0;
+        while (i < self.prompt_queue_count) : (i += 1) self.prompt_queue_lens[i] = 0;
+        self.prompt_queue_count = 0;
+        return true;
+    }
+
     /// Pop the front-of-queue prompt, shift the rest forward, and
     /// return an owned copy of the popped bytes. Returns null when
     /// the queue is empty. Caller owns the returned slice.
@@ -394,6 +467,10 @@ pub const SpinnerState = struct {
         self.queued_input_submitted.store(false, .release);
         self.stream_md_state = repl_markdown.MarkdownRenderState{};
         self.stream_filter = .{};
+        self.stream_last_chunk_ns = 0;
+        // No preview of the previous turn's line can be outstanding once this
+        // turn starts, so the next real flush must not try to erase one.
+        self.stream_partial_painted_len = 0;
         self.last_tool_block_hash = 0;
         self.last_tool_block_repeats = 0;
         // Clear the previous turn's spinner tip; the main thread sets a fresh
@@ -581,6 +658,11 @@ pub const SpinnerState = struct {
         const repl_agent = @import("repl_agent.zig");
         repl_agent.flushStreamToScreen(self);
     }
+
+    pub fn repaintStalledStreamLine(self: *SpinnerState) void {
+        const repl_agent = @import("repl_agent.zig");
+        repl_agent.repaintStalledStreamLine(self);
+    }
 };
 
 pub const ThinkingSpinner = struct {
@@ -687,6 +769,11 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
                 state.write_mutex.lock(rt.io) catch {};
                 if (state.stream_buf_len > 0) {
                     state.flushStreamBuf();
+                    // flushStreamBuf stops at the last newline, so a reply
+                    // that has not produced one yet leaves the buffer full
+                    // and the screen empty. Show it anyway once the stream
+                    // goes quiet mid-line.
+                    state.repaintStalledStreamLine();
                 }
                 state.write_mutex.unlock(rt.io);
             }
@@ -1002,6 +1089,26 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                     is_bare_escape = true;
                 }
             }
+            if (seq_n >= 2 and seq_buf[0] == '[' and seq_buf[1] == 'A') {
+                // Up takes the queue back before it means "scroll". See
+                // `takeBackQueuedPromptsLocked` for the documented
+                // behaviour and for why the answer has to be given here.
+                // With nothing queued Up falls through to the scroll
+                // handling below, which is its other documented job.
+                state.mutex.lock(rt.io) catch {};
+                const took_back = state.takeBackQueuedPromptsLocked();
+                state.mutex.unlock(rt.io);
+                if (took_back) {
+                    // Nothing is pending any more, so the main loop must
+                    // not be told a queued prompt is waiting for it.
+                    state.queued_input_submitted.store(false, .release);
+                    const msg = "\r\x1b[2K\x1b[36m[queue taken back into the input]\x1b[0m";
+                    state.write_mutex.lock(rt.io) catch {};
+                    _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+                    state.write_mutex.unlock(rt.io);
+                    return;
+                }
+            }
             if (seq_n >= 2 and seq_buf[0] == '[') {
                 // Scroll step sizes. Matches the reference's
                 // src/utils/keyboard.ts: arrow keys move 1 row at a
@@ -1173,6 +1280,18 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").len);
             state.write_mutex.unlock(rt.io);
         }
+    } else if (byte[0] == 0x15) {
+        // "`Ctrl+U` | Delete from cursor to line start"
+        // (code.claude.com/docs/en/interactive-mode). It has to work while a
+        // turn is running, not only at an idle prompt: with a taken-back
+        // queue sitting in the input box this is the documented way to
+        // "clear the input box to drop it", so without it a message can be
+        // taken back out of the queue but never actually dropped. The buffer
+        // the spinner keeps has no cursor and Enter enqueues instead of
+        // inserting a newline, so "to line start" is the whole of it.
+        state.mutex.lock(rt.io) catch {};
+        state.queued_input_len = 0;
+        state.mutex.unlock(rt.io);
     } else if (byte[0] == 0x7f or byte[0] == 0x08) {
         state.mutex.lock(rt.io) catch {};
         if (state.queued_input_len > 0) state.queued_input_len -= 1;
@@ -2470,6 +2589,74 @@ test "prompt queue supports multiple FIFO slots" {
     // Queue is drained.
     try testing.expect((try state.dequeuePromptOwned(testing.allocator)) == null);
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+}
+
+// bench-r26 `up-takes-back-a-queued-message-so-it-is-never-sent`: "Press `Up`
+// from the first line of the input box to take back the queued messages and
+// commands. Claude Code removes them from the queue and puts them in the input
+// box ... Edit the text and press `Enter` to queue it again as one entry, or
+// clear the input box to drop it."  (code.claude.com/docs/en/interactive-mode)
+test "Up takes every queued prompt back into the input box as one entry" {
+    var state: SpinnerState = .{};
+    for ([_][]const u8{ "first", "second" }) |p| {
+        @memcpy(state.queued_input[0..p.len], p);
+        state.queued_input_len = p.len;
+        state.mutex.lock(rt.io) catch {};
+        try testing.expect(state.enqueuePromptFromBufferLocked());
+        state.mutex.unlock(rt.io);
+    }
+    try testing.expectEqual(@as(usize, 2), state.queuedPromptCount());
+
+    state.mutex.lock(rt.io) catch {};
+    const took_back = state.takeBackQueuedPromptsLocked();
+    state.mutex.unlock(rt.io);
+
+    try testing.expect(took_back);
+    // Removed from the queue...
+    try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+    try testing.expect((try state.dequeuePromptOwned(testing.allocator)) == null);
+    // ...and put in the input box, as ONE entry.
+    try testing.expectEqualStrings("first\nsecond", state.queued_input[0..state.queued_input_len]);
+}
+
+test "a take-back keeps a draft already in the input box" {
+    var state: SpinnerState = .{};
+    const queued = "queued line";
+    @memcpy(state.queued_input[0..queued.len], queued);
+    state.queued_input_len = queued.len;
+    state.mutex.lock(rt.io) catch {};
+    try testing.expect(state.enqueuePromptFromBufferLocked());
+    state.mutex.unlock(rt.io);
+
+    // The user started typing something new on top of the queued entry.
+    const draft = "half typed";
+    @memcpy(state.queued_input[0..draft.len], draft);
+    state.queued_input_len = draft.len;
+
+    state.mutex.lock(rt.io) catch {};
+    try testing.expect(state.takeBackQueuedPromptsLocked());
+    state.mutex.unlock(rt.io);
+
+    // The taken-back entry comes first (it was typed first) and the draft
+    // survives: a take-back must never destroy work.
+    try testing.expectEqualStrings(
+        "queued line\nhalf typed",
+        state.queued_input[0..state.queued_input_len],
+    );
+}
+
+test "a take-back with nothing queued leaves Up free to mean scroll" {
+    var state: SpinnerState = .{};
+    const draft = "untouched";
+    @memcpy(state.queued_input[0..draft.len], draft);
+    state.queued_input_len = draft.len;
+
+    state.mutex.lock(rt.io) catch {};
+    const took_back = state.takeBackQueuedPromptsLocked();
+    state.mutex.unlock(rt.io);
+
+    try testing.expect(!took_back);
+    try testing.expectEqualStrings("untouched", state.queued_input[0..state.queued_input_len]);
 }
 
 test "prompt queue enqueue returns false when buffer is empty" {
