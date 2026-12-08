@@ -9,6 +9,7 @@ const streaming_child = @import("core/streaming_child.zig");
 const detached_commands = @import("core/detached_commands.zig");
 const async_hook_registry = @import("core/async_hook_registry.zig");
 const stdio_servers = @import("core/stdio_servers.zig");
+const terminate = @import("core/terminate.zig");
 const http_common = @import("providers/common.zig");
 
 /// Install our runtime-configurable log function so `--log-level`
@@ -469,11 +470,53 @@ fn ignoreSigPipe() void {
 /// scrollback painted with alt-screen bytes. This handler emits
 /// the minimum ANSI restore sequence (show cursor, reset attributes,
 /// leave alt screen) then exits with 128+signo per POSIX convention.
+///
+/// SIGTERM has a second path, taken whenever a run loop is watching for it:
+/// the handler records the request and RETURNS, so the loop can unwind to the
+/// teardown that runs `SessionEnd` and exit 143 from there. See the branch
+/// below and `core/terminate.zig`.
 // Signature changed in Zig 0.16: Sigaction.handler_fn takes the
 // platform-specific SIG enum, not c_int. Use the alias from posix.
 fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     if (@import("builtin").os.tag == .windows) {
         std.process.exit(128);
+    }
+    // ── SIGTERM, when a run loop is watching ──────────────────────────────
+    //
+    // headless.md, "Stop a run with SIGTERM": "Claude Code terminates the
+    // process tree of any Bash command that is still running. Claude Code then
+    // runs `SessionEnd` hooks and exits."
+    //
+    // The hook is the part this function cannot do. Running it spawns a child,
+    // allocates a payload and takes the hook registry's mutex -- which the
+    // interrupted thread may be holding -- so it is not available on a signal
+    // stack, and the `std.process.exit` at the bottom of this function never
+    // unwinds to the teardown that fires it. `core/terminate.zig` carries the
+    // whole argument; the short version is that the handler records the
+    // request and the agent loop acts on it at its next round boundary.
+    //
+    // Only the three async-signal-safe clauses happen here, and only the ones
+    // whose absence would let the run keep working: the terminal goes back
+    // (idempotent, and a no-op off a tty), the in-flight model request is
+    // cancelled so no reply can start another round, and every Bash process
+    // tree -- foreground and backgrounded alike -- is terminated, which is
+    // both the documented behaviour and what keeps the exit wait for
+    // backgrounded commands from holding the process open after the signal.
+    //
+    // The two registries the hard path below also sweeps -- in-flight async
+    // hooks and the long-lived stdio/MCP/LSP servers -- are deliberately NOT
+    // swept here. The teardown this returns into shuts both down properly
+    // (`finalizeAsyncHooks`, `lsp_manager.shutdown`, the MCP client's own
+    // deinit), and killing an MCP server from here would break a `SessionEnd`
+    // hook of type `mcp_tool` before it ran.
+    if (@backingInt(signo) == @backingInt(std.posix.SIG.TERM) and
+        terminate.request(@intCast(@backingInt(signo) & 0xff)))
+    {
+        term_restore.restore();
+        http_common.killActiveChild();
+        streaming_child.killActiveGroup();
+        detached_commands.killAdoptedGroups();
+        return;
     }
     // reliability-03: the full restore -- `tcsetattr` back to the saved
     // termios plus the reset string for mouse reporting, bracketed paste,
@@ -3034,6 +3077,17 @@ fn dispatch(
     const yolo_mode = opts.yolo;
     const auto_approve_high = opts.approve_high or yolo_mode;
 
+    // The exit half of the cooperative SIGTERM path, for every command at
+    // once. headless.md, "Stop a run with SIGTERM": "Claude Code exits with
+    // code 143 ... Claude Code then runs `SessionEnd` hooks and exits."
+    //
+    // Registered first, so it runs LAST: by the time it fires, every `defer`
+    // of every run path below has unwound -- the `AgentRuntime.deinit` that
+    // fires `SessionEnd` included -- which is the whole reason the signal
+    // handler returns instead of exiting. A run that was never terminated
+    // leaves this a no-op. See `core/terminate.zig`.
+    defer terminate.exitIfRequested();
+
     // phase-26 daemon-background-01: `--bg`/`--background` detaches a
     // session-running command instead of executing it in this process. Only
     // the run-bearing commands (REPL + one-shot run/exec) are detachable; for
@@ -3107,6 +3161,11 @@ fn dispatch(
             };
             var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, run_prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
             defer one_shot.deinit(allocator);
+            // A SIGTERM stopped the run. `runOneShot` has returned, so its
+            // `defer runtime.deinit()` has already fired `SessionEnd`, and
+            // exiting before the body is written is the "records no result for
+            // it" half of headless.md's SIGTERM contract.
+            terminate.exitIfRequested();
             // headless-sdk-02: `--no-session-persistence` used to be a silent
             // no-op here -- this LEGACY plain-text `--print` path (no
             // --output-format json|stream-json) never routed through
@@ -3155,6 +3214,8 @@ fn dispatch(
             };
             var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
             defer one_shot.deinit(allocator);
+            // See the identical call in the .run branch above.
+            terminate.exitIfRequested();
             // headless-sdk-02: see the identical comment in the .run branch above.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
             try stdout.writeAll(one_shot.body);
@@ -3531,6 +3592,8 @@ fn dispatch(
                 };
                 var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
                 defer one_shot.deinit(allocator);
+                // See the identical call in the .run branch above.
+                terminate.exitIfRequested();
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
                 // See the `.run` branch: each turn's result with text output.
                 for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
@@ -4569,6 +4632,72 @@ const testing = std.testing;
 
 test "main module compiles and version is available" {
     try testing.expect(build_options.app_version.len > 0);
+}
+
+test "bench-r26: a SIGTERM with a run loop watching returns from the handler instead of exiting" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    // headless.md, "Stop a run with SIGTERM": "On SIGTERM, Claude Code
+    // terminates the process tree of any Bash command that is still running.
+    // Claude Code then runs `SessionEnd` hooks and exits."
+    //
+    // The hook is why the handler may not exit: spawning it is not
+    // async-signal-safe, and `std.process.exit` from a handler never unwinds
+    // to the teardown that fires it -- so the run exited 143 with the Bash
+    // tree killed and the request count right, and `SessionEnd` simply never
+    // ran. This test is the handler half of the fix, and REACHING its last
+    // line is the assertion: with the old handler the process was gone on the
+    // `raise` below and the whole test binary died mid-suite.
+    terminate.resetForTest();
+    defer terminate.resetForTest();
+    // `killActiveChild` inside the handler latches the provider-wide cancel
+    // flag -- correct for a terminating run (no new model request), and not
+    // something a later test in this binary should inherit.
+    defer http_common.beginNewRequest();
+
+    var prev: std.posix.Sigaction = undefined;
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = restoreTermAndExit },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &act, &prev);
+    defer std.posix.sigaction(std.posix.SIG.TERM, &prev, null);
+
+    terminate.arm();
+    defer terminate.disarm();
+    try std.posix.raise(std.posix.SIG.TERM);
+
+    try testing.expect(terminate.isRequested());
+    try testing.expectEqual(@as(u8, 143), terminate.exitCode());
+    // ...and the in-flight model request is cancelled, which is the other
+    // documented clause the handler owns: "While exiting, Claude Code ...
+    // sends no new model request."
+    try testing.expect(http_common.isCancelRequested());
+}
+
+test "bench-r26: a SIGTERM with nothing watching is left on the hard-exit path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    // The guard that keeps the cooperative path from turning `kill` into a
+    // no-op. Nothing polls the flag during startup, or while an interactive
+    // REPL is blocked reading a line, so there the handler must still exit by
+    // itself. No signal is raised here -- that would kill the test binary,
+    // which IS the behaviour under test -- so the decision function is asked
+    // directly instead.
+    terminate.resetForTest();
+    defer terminate.resetForTest();
+
+    try testing.expect(!terminate.isArmed());
+    try testing.expect(!terminate.request(15));
+
+    // And a second signal takes the hard exit even with a watcher armed, so a
+    // supervisor that escalates is never ignored.
+    terminate.resetForTest();
+    terminate.arm();
+    defer terminate.disarm();
+    try testing.expect(terminate.request(15));
+    try testing.expect(!terminate.request(15));
 }
 
 test "the settings env block reaches zcode's own process, without shadowing a real export" {
