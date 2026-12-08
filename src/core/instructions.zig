@@ -81,8 +81,8 @@ pub const DiscoverOptions = struct {
     /// family -- a subdirectory `CLAUDE.md`/`CLAUDE.local.md`, a path-scoped
     /// `.claude/rules/` file, and anything either of them `@path`-imports.
     ///
-    /// Separate from `per_file_cap`, and not a second ceiling on top of it, for
-    /// three reasons the docs are explicit about:
+    /// Separate from `per_file_cap` for three reasons the docs are explicit
+    /// about:
     ///
     ///   - It is scoped. "The limit applies to these files, which load on
     ///     demand" -- a project-root CLAUDE.md is not in the list, and it is
@@ -90,11 +90,17 @@ pub const DiscoverOptions = struct {
     ///   - It is in characters, not bytes, and is derived from the context
     ///     window rather than configured (`onDemandCharLimit`). zcode's
     ///     `per_file_cap` is an internal byte knob with no documented value;
-    ///     this is the documented limit, so for this family it IS the limit.
+    ///     this is the documented limit, so for this family it is the limit the
+    ///     docs describe.
     ///   - Reaching it is announced. "That part ends with a note telling Claude
     ///     to read the rest with the Read tool", which `per_file_cap` has never
     ///     done -- it just stopped reading, so the model saw instructions that
     ///     ended mid-sentence with no way to know more existed.
+    ///
+    /// It does NOT replace `per_file_cap`: the read ceiling is the tighter of
+    /// the two, so a user who lowered `instruction_file_cap_bytes` to bound
+    /// instruction cost still has it honoured here, and a cut it makes is
+    /// announced with the same note. See `recordEntry`.
     ///
     /// Defaulted so no existing caller has to pass it; production passes the
     /// run's own window through `onDemandCharLimit`.
@@ -1763,12 +1769,22 @@ fn addInstructionFile(
     // `limit * 4` bytes always contain the first `limit` characters -- which
     // makes that the read ceiling, and a file bigger than it one that is
     // certainly over the limit.
+    //
+    // The two COMBINE rather than one replacing the other: whichever is
+    // tighter wins. `per_file_cap` is `instruction_file_cap_bytes`, a knob a
+    // user sets to bound what one instruction file may cost, and dropping it
+    // for this family would ignore it for exactly the files most likely to be
+    // large -- and with a 1M window configured would let one on-demand file
+    // take ~200,000 of the 262,144-byte default total cap. A file cut by the
+    // byte knob still arrives with `truncated` set, so the documented
+    // read-the-rest note is still appended, and the documented character
+    // limit still governs whenever it is the tighter of the two.
     const char_limit: ?usize = switch (scan_phase) {
         .on_demand => opts.on_demand_char_limit,
         .at_launch => null,
     };
     const read_cap = if (char_limit) |limit|
-        (if (limit > std.math.maxInt(usize) / 4) std.math.maxInt(usize) else limit * 4)
+        @min(opts.per_file_cap, if (limit > std.math.maxInt(usize) / 4) std.math.maxInt(usize) else limit * 4)
     else
         opts.per_file_cap;
 
@@ -4102,6 +4118,52 @@ test "bench-r26 per-file limit: an over-sized subdirectory CLAUDE.md arrives as 
         try testing.expect(!e.truncated);
         try testing.expect(std.mem.indexOf(u8, e.content, truncated_note_marker) == null);
     }
+}
+
+test "bench-r26 per-file limit: the byte knob still applies when it is tighter" {
+    // `instruction_file_cap_bytes` is a user-configurable ceiling on what one
+    // instruction file may cost. The documented character limit is what
+    // governs the on-demand family, but it must not REPLACE the knob: with
+    // `limit * 4` as the only read ceiling, a user who deliberately lowered
+    // `instruction_file_cap_bytes` has that setting silently ignored for
+    // exactly the files most likely to be large, and with a 1M window
+    // configured a single on-demand file can take ~200,000 of the 262,144-byte
+    // default total cap. Whichever is tighter wins.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // Well under the 40,000-character documented limit, well over the byte knob.
+    const filler = comptime_str.repeat("subsystem notes line\n", 60);
+    const sub_md = try std.fmt.allocPrint(
+        testing.allocator,
+        "HEAD-MARKER\n{s}TAIL-MARKER\n",
+        .{filler},
+    );
+    defer testing.allocator.free(sub_md);
+
+    try tmp.dir.createDirPath(rt.io, "sub");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/CLAUDE.md", .data = sub_md });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/widget.txt", .data = "body\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "widget.txt" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 400,
+        .total_cap = 10_000_000,
+        .on_demand_char_limit = 40_000,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainContent(entries, "HEAD-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "TAIL-MARKER"));
+    // A file cut by the byte knob is still a cut file, so the documented
+    // read-the-rest note is still what the model's copy ends with.
+    try testing.expect(entriesContainContent(entries, truncated_note_marker));
 }
 
 test "bench-r26 per-file limit: an on-demand file under the limit is untouched" {
