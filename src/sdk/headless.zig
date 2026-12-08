@@ -1462,6 +1462,15 @@ const PromptToolGate = struct {
             // The named authorizer may approve a call with a rewritten input;
             // this is how the tool gate collects it.
             .updatedInput = structured_io.RelayApprover.updatedInputCb,
+            // This authorizer is a program, not a person. The one gate that
+            // has to know the difference is `requiresUserInteraction`: mcp,
+            // "Require approval for a specific tool" -- "The prompt has to
+            // reach a person. In non-interactive mode with
+            // `--permission-prompt-tool`, an allow result from the prompt tool
+            // for a flagged tool is converted to a deny." Set here, on the
+            // only handler built from `--permission-prompt-tool`, so the flag
+            // cannot drift from the flag it describes.
+            .prompt_tool = true,
         };
     }
 };

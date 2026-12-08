@@ -28,6 +28,7 @@ const mcp_name = @import("../core/mcp_name.zig");
 const tool_search_policy = @import("../core/tool_search_policy.zig");
 const stdio_servers = @import("../core/stdio_servers.zig");
 const detached_commands = @import("../core/detached_commands.zig");
+const project_dir_mod = @import("../core/project_dir.zig");
 
 // Connection / handshake budget. Reference: client.ts:456-458
 // getConnectionTimeoutMs = MCP_TIMEOUT || 30000.
@@ -736,6 +737,27 @@ fn terminateChild(child: *std.process.Child) void {
 /// unrecognised value, because that is what the table documents; what the
 /// allowlist must never do is fall back to inheritance on an *error*, so the
 /// baseline builder's failure propagates.
+/// `${CLAUDE_PROJECT_DIR}` for a spawned stdio server, or null when this
+/// process cannot name a project root at all.
+///
+/// `project_dir.resolve` answers from the pinned session start directory when
+/// there is one (every real run: `main.zig` pins it before anything spawns),
+/// and only falls back to the `cwd` argument when nothing pinned one -- so the
+/// process CWD is looked up only on that path, and a failure there means the
+/// variable is left unset rather than set to a wrong directory. Unset is the
+/// honest answer: a server that reads an absent variable can still fall back
+/// to its working directory, whereas one handed `/` would resolve every
+/// project-relative path against the filesystem root.
+fn projectDirEnvValue(allocator: std.mem.Allocator) ?[]u8 {
+    if (project_dir_mod.startDir() != null) {
+        return project_dir_mod.resolve(allocator, "") catch null;
+    }
+    const cwd = std.process.currentPathAlloc(rt.io, allocator) catch return null;
+    defer allocator.free(cwd);
+    if (cwd.len == 0) return null;
+    return project_dir_mod.resolve(allocator, cwd) catch null;
+}
+
 fn buildStdioEnvMap(
     allocator: std.mem.Allocator,
     server_env: []const mcp_config.EnvEntry,
@@ -756,6 +778,24 @@ fn buildStdioEnvMap(
     // `env` entry still overrides it, matching how the rest of the merge
     // orders parent-then-server.
     try env_map.put("CLAUDECODE", "1");
+    // mcp, "Option 3: Add a local stdio server": "Claude Code sets
+    // CLAUDE_PROJECT_DIR in the spawned server's environment to the project
+    // root, so your server can resolve project-relative paths without
+    // depending on the working directory. This is the same directory hooks
+    // receive in their CLAUDE_PROJECT_DIR variable." A server launched from a
+    // wrapper script, or one whose `cwd` the host moved, has nothing else to
+    // resolve `.claude/` or a repo-relative data file against -- falling back
+    // to its working directory is exactly the breakage the variable exists to
+    // prevent. "The same directory hooks receive" is why the value comes from
+    // `core/project_dir.resolve`, the single answer to "what does
+    // ${CLAUDE_PROJECT_DIR} expand to" that the hook runner and a skill's
+    // expanded `allowed-tools` rules already go through: three readers, one
+    // directory. Ordered with CLAUDECODE, before the per-server loop, so an
+    // explicit per-server `env` entry still overrides it.
+    if (projectDirEnvValue(allocator)) |dir| {
+        defer allocator.free(dir);
+        try env_map.put("CLAUDE_PROJECT_DIR", dir);
+    }
     // Per-server env overrides parent (insertion order: parent first, then
     // per-server so put() replaces a same-named parent var).
     for (server_env) |entry| {
@@ -7341,6 +7381,51 @@ test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {
     var custom = try buildStdioEnvMap(allocator, &overridden, null);
     defer custom.deinit();
     try testing.expectEqualStrings("0", custom.get("CLAUDECODE").?);
+}
+
+test "bench-r26: a stdio server subprocess gets CLAUDE_PROJECT_DIR, the same directory hooks receive" {
+    const allocator = testing.allocator;
+    defer project_dir_mod.reset();
+
+    // Pin a session start directory the way `main.zig` does, so the value
+    // under test is the pin and not this test process's cwd. It is not a git
+    // work tree, so `project_dir.resolve` falls back to the directory itself
+    // -- which is the documented "project root" for a session started outside
+    // a repo.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    project_dir_mod.reset();
+    project_dir_mod.pinStartDir(root);
+
+    // "This is the same directory hooks receive in their CLAUDE_PROJECT_DIR
+    // variable" -- so the assertion is against the one accessor the hook
+    // runner also goes through, not against a second spelling of the rule.
+    const expected = try project_dir_mod.resolve(allocator, root);
+    defer allocator.free(expected);
+
+    var spawned = try buildStdioEnvMap(allocator, &.{}, null);
+    defer spawned.deinit();
+    try testing.expectEqualStrings(expected, spawned.get("CLAUDE_PROJECT_DIR").?);
+
+    // The allowlist environment is "a safe baseline environment plus the
+    // server's configured env" -- the variables zcode itself puts there are
+    // part of that baseline, so a server cannot lose its project root by
+    // opting out of inheriting the user's shell.
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "1");
+    defer env.clearOverrides();
+    var gated = try buildStdioEnvMap(allocator, &.{}, null);
+    defer gated.deinit();
+    try testing.expectEqualStrings(expected, gated.get("CLAUDE_PROJECT_DIR").?);
+
+    // And a per-server `env` entry still overrides it, like CLAUDECODE above.
+    var key = [_]u8{ 'C', 'L', 'A', 'U', 'D', 'E', '_', 'P', 'R', 'O', 'J', 'E', 'C', 'T', '_', 'D', 'I', 'R' };
+    var value = [_]u8{ '/', 'e', 'l', 's', 'e' };
+    const overridden = [_]mcp_config.EnvEntry{.{ .key = &key, .value = &value }};
+    var custom = try buildStdioEnvMap(allocator, &overridden, null);
+    defer custom.deinit();
+    try testing.expectEqualStrings("/else", custom.get("CLAUDE_PROJECT_DIR").?);
 }
 
 test "CLAUDE_CODE_MCP_ALLOWLIST_ENV swaps inheritance for a safe baseline plus the server's env" {

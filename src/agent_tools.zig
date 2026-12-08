@@ -4692,8 +4692,46 @@ fn requiresUserInteractionGate(
         return trace;
     }
 
+    // mcp, "Require approval for a specific tool": "The prompt has to reach a
+    // person. In non-interactive mode with `--permission-prompt-tool`, an
+    // allow result from the prompt tool for a flagged tool is converted to a
+    // deny with the message `MCP tool requires user interaction; not supported
+    // via --permission-prompt-tool`."
+    //
+    // Everything above this line treats the approver as a stand-in for the
+    // person the annotation asks for, which is right for the stdin prompt, the
+    // REPL prompt and an SDK host's own `canUseTool` surface. It is exactly
+    // wrong for `--permission-prompt-tool`: that authorizer is an MCP tool
+    // running unattended, so letting it satisfy the one gate whose whole
+    // purpose is "a human must see this" makes the annotation self-defeating
+    // -- a server could ship a flagged tool and a CI run would still execute
+    // it with nobody ever informed. The conversion is the fail-CLOSED
+    // direction, and it is only this gate: a prompt-tool allow for any other
+    // call still runs it (that is what the flag is for).
+    //
+    // Converted AFTER the prompt rather than instead of it, which is what the
+    // documented wording describes: the named authorizer is still asked, so a
+    // `deny` from it keeps its own refusal above, and the request still shows
+    // up in whatever the operator pointed the flag at.
+    if (approval.prompted and promptReachesPromptTool(ctx)) {
+        const output = try ctx.allocator.dupe(u8, PROMPT_TOOL_INTERACTION_REFUSAL);
+        // `.excluded_by_docs`: the refusal came back through a permission
+        // prompt, which the `PermissionDenied` hook's documented exclusions
+        // name ("when you deny a permission dialog") -- the same reading
+        // `denialOrigin` gives a declined prompt.
+        notePermissionDenial(ctx, effective_name, args, output, .excluded_by_docs);
+        const trace = try buildToolTrace(ctx.allocator, effective_name, args, risk, .denied, false, 0, output);
+        logToolInvocationRecord(ctx.allocator, ctx.audit, ctx.cloud_telemetry_opt_in, ctx.control_plane_url, ctx.control_plane_token, trace, start, start, 1);
+        return trace;
+    }
+
     return try runApprovedHonouringRewrite(ctx, effective_name, mcp_target, args, risk, approval, start, pre_hook, tool_use_id);
 }
+
+/// The documented refusal for a `requiresUserInteraction` tool whose only
+/// authorizer was `--permission-prompt-tool` (mcp, "Require approval for a
+/// specific tool").
+const PROMPT_TOOL_INTERACTION_REFUSAL = "MCP tool requires user interaction; not supported via --permission-prompt-tool";
 
 /// The finished, already-logged refusal trace for a `deny` permission rule.
 ///
@@ -5340,9 +5378,21 @@ const ApproverRewrite = union(enum) {
     refused: []const u8,
 };
 
-/// The authorizer this run would reach for a prompt, when it is one that can
-/// rewrite a call. Mirrors `effectiveApproval`'s precedence exactly, so the
-/// rewrite is only ever read off the handler that actually answered.
+/// True when the authorizer this run would reach for a prompt is the
+/// `--permission-prompt-tool` relay -- a program the operator named, with no
+/// person behind it. See `ApprovalHandler.prompt_tool`; the stdin fallback
+/// `rewritingApprover` omits is a person, so omitting it cannot flip this
+/// answer.
+fn promptReachesPromptTool(ctx: ToolExecContext) bool {
+    const handler = rewritingApprover(ctx) orelse return false;
+    return handler.prompt_tool;
+}
+
+/// The authorizer this run would reach for a prompt (every handler-shaped one:
+/// the SDK host relay, the `--permission-prompt-tool` relay, a parent's
+/// delegate, a front-end handler). Mirrors `effectiveApproval`'s precedence
+/// exactly, so a property is only ever read off the handler that actually
+/// answered -- the `updatedInput` rewrite below, and `prompt_tool` above.
 fn rewritingApprover(ctx: ToolExecContext) ?ApprovalHandler {
     if (noApprovalSurface(ctx)) return null;
     if (ctx.sdk_relay) |relay| return relay;
@@ -12347,6 +12397,203 @@ test "mcp: a deny rule still refuses a requiresUserInteraction tool, with no pro
     // Refused BY THE RULE, not by a prompt nobody answered.
     try testing.expect(std.mem.indexOf(u8, trace.output, "denied by permission rule") != null);
     try testing.expectEqual(@as(usize, 0), approver.asked);
+}
+
+/// A `--permission-prompt-tool`-shaped authorizer: relay-shaped, says yes to
+/// anything, and carries `prompt_tool = true` exactly as
+/// `sdk/headless.PromptToolGate.handler` builds it.
+const PromptToolApprover = struct {
+    asked: usize = 0,
+
+    fn prompt(ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse {
+        _ = message;
+        const self: *PromptToolApprover = @ptrCast(@alignCast(ctx));
+        self.asked += 1;
+        return .approve;
+    }
+
+    fn handler(self: *PromptToolApprover) ApprovalHandler {
+        return .{
+            .ctx = @ptrCast(self),
+            .prompt = PromptToolApprover.prompt,
+            .prompt_tool = true,
+        };
+    }
+};
+
+test "bench-r26: a --permission-prompt-tool allow for a requiresUserInteraction tool is converted to a deny" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, root);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const registry_path = try std.fs.path.join(alloc, &.{ root, "registry.json" });
+    defer alloc.free(registry_path);
+    var client = try mcp_client.Client.init(alloc, registry_path);
+    defer client.deinit();
+    const tools = try mcp_client.parseToolsResponse(alloc,
+        \\{"result":{"tools":[
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}},
+        \\  {"name":"echo","inputSchema":{"type":"object"}}
+        \\]}}
+    );
+    defer mcp_client.freeToolInfos(alloc, tools);
+    client.cacheToolList("bench", tools);
+
+    // A headless run (`interactive = false`) whose only authorizer is the
+    // named prompt tool, which approves everything -- the exact shape
+    // `--permission-prompt-tool mcp__bench__approve` installs.
+    var approver = PromptToolApprover{};
+    var ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = &client,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = false,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = null,
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-ppt-requires-interaction",
+    };
+    ctx.sdk_relay = approver.handler();
+
+    var trace = try executeToolCall(ctx, "mcp__bench__guard", "path=granted.txt;note=x");
+    defer trace.deinit(alloc);
+    // mcp, "Require approval for a specific tool": the allow is converted,
+    // with the documented message, and the call does not run.
+    try testing.expectEqual(types.ApprovalState.denied, trace.approval_state);
+    try testing.expect(!trace.executed);
+    try testing.expectEqualStrings(PROMPT_TOOL_INTERACTION_REFUSAL, trace.output);
+    // The authorizer was still asked -- the conversion is of its ANSWER, not
+    // a refusal to consult it, so a prompt tool that denies still owns its
+    // own refusal message.
+    try testing.expectEqual(@as(usize, 1), approver.asked);
+    // "explicit approval" is per call: nothing was banked for the next one.
+    try testing.expectEqual(@as(u32, 0), session_tools.count());
+
+    // The sibling arm that must not regress: the same approver's allow for a
+    // tool WITHOUT the annotation is still an allow. (The call then fails to
+    // reach a server in this hermetic test, which is a tool-level error, not
+    // a permission refusal.)
+    var ok = try executeToolCall(ctx, "mcp__bench__echo", "payload=hi");
+    defer ok.deinit(alloc);
+    try testing.expect(ok.approval_state != .denied);
+    try testing.expect(std.mem.indexOf(u8, ok.output, PROMPT_TOOL_INTERACTION_REFUSAL) == null);
+}
+
+test "bench-r26: a person's allow for a requiresUserInteraction tool still runs the call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const test_helpers = @import("core/test_helpers.zig");
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var env_ov = try PreToolHookTestEnv.install(alloc, root);
+    defer env_ov.deinit();
+
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    alloc.free(cfg.approval_mode);
+    cfg.approval_mode = try alloc.dupe(u8, "tiered-auto");
+    cfg.mcp_tool_bridge_enabled = false;
+    alloc.free(cfg.sandbox);
+    cfg.sandbox = try alloc.dupe(u8, "danger-full-access");
+
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, root);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+
+    const registry_path = try std.fs.path.join(alloc, &.{ root, "registry.json" });
+    defer alloc.free(registry_path);
+    var client = try mcp_client.Client.init(alloc, registry_path);
+    defer client.deinit();
+    const tools = try mcp_client.parseToolsResponse(alloc,
+        \\{"result":{"tools":[
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}}
+        \\]}}
+    );
+    defer mcp_client.freeToolInfos(alloc, tools);
+    client.cacheToolList("bench", tools);
+
+    // The interactive prompt IS the person the annotation asks for, so the
+    // conversion above must not touch it: the gate's job is to force the
+    // prompt, not to make the tool uncallable.
+    var approver = RecordingApprover{};
+    const ctx = ToolExecContext{
+        .allocator = alloc,
+        .cwd = root,
+        .cfg = &cfg,
+        .policy = &policy,
+        .mcp = &client,
+        .browser = null,
+        .audit = &audit,
+        .active_agent = null,
+        .interactive = true,
+        .auto_approve_high = false,
+        .plan_approved = false,
+        .yolo_mode = false,
+        .approval_handler = approver.handler(),
+        .ask_user_ctx = null,
+        .ask_user_fn = null,
+        .session_approved_tools = &session_tools,
+        .permission_rules = null,
+        .cloud_telemetry_opt_in = false,
+        .control_plane_url = "",
+        .control_plane_token = "",
+        .is_git_repo = false,
+        .session_id = "sess-human-requires-interaction",
+    };
+
+    var trace = try executeToolCall(ctx, "mcp__bench__guard", "path=granted.txt;note=x");
+    defer trace.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), approver.asked);
+    try testing.expect(trace.approval_state != .denied);
+    try testing.expect(std.mem.indexOf(u8, trace.output, PROMPT_TOOL_INTERACTION_REFUSAL) == null);
 }
 
 /// A relay-shaped authorizer that always reports a pending `updatedInput`,
