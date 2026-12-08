@@ -116,7 +116,7 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 819 / 819 = 100%** (zcode 0.12.109, reference `claude` 2.1.337,
+**Current score: 819 / 819 = 100%** (zcode 0.12.110, reference `claude` 2.1.337,
 all 819 ids calibrated in one pass). Round 26 closed all 11 ids its
 completeness pass had left open, across six lanes, so the ratchet went from 807
 to 819 — every scenario in the suite — with nothing removed. Its lanes were
@@ -148,6 +148,19 @@ ran.** The preamble is gone from every result shape; the command still appears
 in the `[suggested_action=/! <command>]` line, where it is an instruction
 rather than an echo. The scenario was never edited and was not in
 `baseline.json` until this round.
+
+Round 26's own ubuntu-latest parity job surfaced one more scenario that had
+been ratcheted on macOS evidence and had never passed on Linux, the same way
+round 24's did:
+`sandbox-denyread-from-the-settings-flag-outranks-a-repository-allowread`. The
+two sandbox backends disagreed about a wildcard entry — Seatbelt translates a
+pattern into an anchored regex in the deny direction, bwrap skipped every
+pattern with a warning — so the documented lock held on macOS and not on
+Linux. Fixed at the root (see the 0.12.110 entry in `CHANGELOG.md`), not
+un-ratcheted. **A scenario whose subject is the sandbox's filesystem layer
+needs reading on both backends before its id goes in `baseline.json`: the
+macOS leg is where this suite mostly runs, and `bench/run.sh` cannot tell
+"zcode enforces this" from "zcode enforces this on the OS you are on".**
 
 Round 25 re-ran the **whole** suite on the reference rather than only the
 scenarios a pass had just added, because the calibration had drifted into two

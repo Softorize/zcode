@@ -2820,9 +2820,30 @@ const EntrySelection = enum {
 /// a dead Bash tool rather than the documented no-op ("on Linux and WSL2, an
 /// entry for a path that doesn't exist yet has no effect").
 ///
-/// A WILDCARD entry has no bwrap equivalent and is skipped with a warning.
-/// Skipping is not a hole in the other direction: the entries that CAN be
-/// expressed are all still applied, and a pattern entry grants nothing.
+/// A WILDCARD entry has no bwrap primitive of its own, so it is translated
+/// the way the Seatbelt side translates one: in the DENY direction only, and
+/// never into something that GRANTS. The two halves:
+///
+///   * a deny whose wildcards name nothing but a SUBTREE
+///     (`<dir>/**`, `<dir>/*`, `<dir>/**/*`) takes the same mount the plain
+///     path `<dir>` would take, which is exactly what the pattern asks for;
+///     `wildcardDenySubtree` is the predicate.
+///   * every other shape -- a wildcard in a middle segment
+///     (`/home/u/**/.env`), a partial segment (`/w/*.log`) -- is still
+///     skipped with a warning, because the only bwrap mount that would cover
+///     it is one over the pattern's literal prefix, and that denies paths the
+///     operator did not name.
+///
+/// An ALLOW pattern stays unenforced in both backends: a pattern translated
+/// imperfectly must never be the thing that opens access, and an `allowRead`
+/// that re-opens nothing leaves the deny standing, which is the safe
+/// failure. That asymmetry is what the documented lock needs -- a
+/// repository's `allowRead: ["<workdir>/vault/**"]` cannot reopen a
+/// `--settings` `denyRead` of the same subtree.
+///
+/// Skipping the rest is not a hole in the other direction: the entries that
+/// CAN be expressed are all still applied, and a pattern entry grants
+/// nothing.
 fn appendLinuxFilesystemPolicy(
     argv: *std.array_list.Managed([]const u8),
     allocator: std.mem.Allocator,
@@ -2833,38 +2854,101 @@ fn appendLinuxFilesystemPolicy(
     const read_only = std.mem.eql(u8, sandbox_profile, "read-only");
     for (policy.filesystem) |entry| {
         if (!selection.covers(entry)) continue;
+        // The path this entry's mount is applied to. A plain entry uses its
+        // own path; a deny pattern that names a subtree uses that subtree.
+        var target = entry.path;
         if (entry.is_pattern) {
-            warnUnsupportedPatternEntry(entry.path);
-            continue;
+            const subtree = if (entry.isDeny()) wildcardDenySubtree(entry.path) else null;
+            if (subtree) |dir| {
+                target = dir;
+            } else {
+                warnUnsupportedPatternEntry(entry.path);
+                continue;
+            }
         }
         // Same narrowing as the Seatbelt side: `allowWrite` is the one key
         // that widens the sandbox, and it may not undo `--sandbox read-only`.
         if (entry.kind == .allow_write and read_only) continue;
         switch (entry.kind) {
             .deny_read => {
-                if (denyReadTargetIsRegularFile(entry.path)) {
+                if (denyReadTargetIsRegularFile(target)) {
                     // A file cannot carry a tmpfs; cover it with an empty,
                     // read-only node instead. See the contract above.
                     try appendOwnedArg(argv, allocator, "--ro-bind-try");
                     try appendOwnedArg(argv, allocator, "/dev/null");
-                    try appendOwnedArg(argv, allocator, entry.path);
+                    try appendOwnedArg(argv, allocator, target);
                 } else {
                     try appendOwnedArg(argv, allocator, "--tmpfs");
-                    try appendOwnedArg(argv, allocator, entry.path);
+                    try appendOwnedArg(argv, allocator, target);
                 }
             },
             .allow_read, .deny_write => {
                 try appendOwnedArg(argv, allocator, "--ro-bind-try");
-                try appendOwnedArg(argv, allocator, entry.path);
-                try appendOwnedArg(argv, allocator, entry.path);
+                try appendOwnedArg(argv, allocator, target);
+                try appendOwnedArg(argv, allocator, target);
             },
             .allow_write => {
                 try appendOwnedArg(argv, allocator, "--bind-try");
-                try appendOwnedArg(argv, allocator, entry.path);
-                try appendOwnedArg(argv, allocator, entry.path);
+                try appendOwnedArg(argv, allocator, target);
+                try appendOwnedArg(argv, allocator, target);
             },
         }
     }
+}
+
+/// The directory subtree a DENY pattern names, or null when the pattern names
+/// anything less than a whole subtree.
+///
+/// bwrap mounts a path, not a glob, so the only patterns it can express
+/// exactly are the ones whose wildcards say "and everything under here":
+/// every segment after the pattern's literal prefix has to be a bare `*` or
+/// `**`. `/w/vault/**` is `/w/vault`; so are `/w/vault/*` and
+/// `/w/vault/**/*`.
+///
+/// Everything else returns null and keeps the warning, deliberately:
+///
+///   * `/home/u/**/.env` -- the wildcard is in a MIDDLE segment, so the only
+///     mount that covers every match is one over `/home/u`, which denies the
+///     whole home directory. Over-denying is the fail-closed direction, but
+///     it refuses paths the operator never named, and silently turning one
+///     named file into a home directory nobody can read is not a translation
+///     of the entry, it is a different entry.
+///   * `/w/*.log` -- a PARTIAL segment, same reasoning: `/w` is broader than
+///     what was asked.
+///
+/// A `*`-only last segment (`<dir>/*`) does not, strictly, ask for `<dir>`'s
+/// own directory listing to be denied, and mounting the subtree denies that
+/// too. That is the one over-reach kept, because it is a single directory's
+/// entries and it is the fail-closed direction: a `*` deny whose children are
+/// all covered leaves nothing to list anyway.
+///
+/// Callers must only pass DENY entries. For an allow, re-binding the literal
+/// prefix would GRANT every sibling the pattern excluded, which is the one
+/// direction a lossy translation may never take.
+fn wildcardDenySubtree(pattern: []const u8) ?[]const u8 {
+    // A relative pattern has no stable mount target: bwrap resolves a mount
+    // path against the HOST root, not the child's `--chdir`, so `vault/**`
+    // would deny whatever `vault` happens to be next to the zcode process.
+    if (pattern.len == 0 or pattern[0] != '/') return null;
+    const first = std.mem.indexOfAny(u8, pattern, "*?") orelse return null;
+    // The literal prefix is everything before the separator that introduces
+    // the first wildcard segment. An absolute path is required: a relative
+    // pattern has no stable mount target.
+    const cut = std.mem.lastIndexOfScalar(u8, pattern[0..first], '/') orelse return null;
+    if (cut == 0) return null; // `/**` -- the whole filesystem, never implicit.
+    const prefix = pattern[0..cut];
+    if (std.mem.indexOfAny(u8, prefix, "*?") != null) return null;
+
+    // Every remaining segment must be a bare `*` or `**`. A trailing
+    // separator is ignored, so `<dir>/**/` reads the same as `<dir>/**`.
+    var rest = pattern[cut + 1 ..];
+    while (rest.len > 0 and rest[rest.len - 1] == '/') rest = rest[0 .. rest.len - 1];
+    if (rest.len == 0) return null;
+    var it = std.mem.splitScalar(u8, rest, '/');
+    while (it.next()) |segment| {
+        if (!std.mem.eql(u8, segment, "*") and !std.mem.eql(u8, segment, "**")) return null;
+    }
+    return prefix;
 }
 
 /// Express the sandbox's protected paths as bwrap mount operations.
@@ -6794,6 +6878,111 @@ test "the bwrap argv expresses the filesystem policy after the workspace bind" {
     // refuses to start and kills the Bash tool outright.
     try testing.expect(argvIndexOfBind(items, "--ro-bind", "/vault/open") == null);
     try testing.expect(argvIndexOfBind(items, "--bind", "/workspace/guarded/ok") == null);
+}
+
+test "bench-r26 fix-up: wildcardDenySubtree takes a subtree pattern and nothing else" {
+    // The shapes bwrap CAN express exactly: every segment after the literal
+    // prefix says "and everything under here".
+    try testing.expectEqualStrings("/w/vault", wildcardDenySubtree("/w/vault/**").?);
+    try testing.expectEqualStrings("/w/vault", wildcardDenySubtree("/w/vault/**/").?);
+    try testing.expectEqualStrings("/w/vault", wildcardDenySubtree("/w/vault/*").?);
+    try testing.expectEqualStrings("/w/vault", wildcardDenySubtree("/w/vault/**/*").?);
+
+    // A wildcard in a MIDDLE segment: the only covering mount is `/home/u`,
+    // which denies paths the operator never named.
+    try testing.expect(wildcardDenySubtree("/home/u/**/.env") == null);
+    // A PARTIAL segment, same reasoning.
+    try testing.expect(wildcardDenySubtree("/w/*.log") == null);
+    try testing.expect(wildcardDenySubtree("/w/vault/secret.?") == null);
+    // The whole filesystem is never implied by a pattern.
+    try testing.expect(wildcardDenySubtree("/**") == null);
+    // A relative pattern has no stable mount target, and a pattern with no
+    // wildcard at all is not this function's business.
+    try testing.expect(wildcardDenySubtree("vault/**") == null);
+    try testing.expect(wildcardDenySubtree("/w/vault") == null);
+}
+
+test "bench-r26 fix-up: a denyRead SUBTREE pattern is enforced on bwrap, an allowRead one is not" {
+    // Linux-only behaviour, asserted on every OS from the argv builder: this
+    // is the Seatbelt/bwrap parity gap that let a repository's
+    // `allowRead: ["<workdir>/vault/**"]` stand while a `--settings`
+    // `denyRead` of the same subtree was dropped with a warning, so the lock
+    // held on macOS and not on Linux.
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .allow_read, .path = "/workspace/vault/**", .is_pattern = true },
+        .{ .kind = .deny_read, .path = "/workspace/vault/**", .is_pattern = true },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        &.{},
+        "cat vault/secret.txt",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    const items = argv.items;
+
+    // The deny is expressed, on the subtree the pattern names, after the
+    // workspace bind it has to cover.
+    const workspace = argvIndexOfBind(items, "--bind", "/workspace") orelse
+        return error.MissingWorkspaceBind;
+    const deny_read = argvIndexOf(items, "--tmpfs") orelse return error.MissingTmpfs;
+    try testing.expectEqualStrings("/workspace/vault", items[deny_read + 1]);
+    try testing.expect(workspace < deny_read);
+
+    // The allow pattern contributed nothing: a lossy translation may never be
+    // the thing that GRANTS, so it cannot reopen the denied subtree.
+    try testing.expect(argvIndexOfBind(items, "--ro-bind-try", "/workspace/vault") == null);
+    try testing.expect(argvIndexOfBind(items, "--bind-try", "/workspace/vault") == null);
+    // And no mount is ever a path literally named `**`.
+    for (items) |arg| try testing.expect(std.mem.indexOf(u8, arg, "**") == null);
+}
+
+test "bench-r26 fix-up: a denyWrite SUBTREE pattern becomes a read-only bind" {
+    const entries = [_]sandbox_settings.FsEntry{
+        .{ .kind = .deny_write, .path = "/workspace/guarded/**", .is_pattern = true },
+        // Still unsupported: the wildcard is in a middle segment.
+        .{ .kind = .deny_read, .path = "/home/u/**/.env", .is_pattern = true },
+    };
+    sandbox_settings.installForTesting(.{ .enabled = true, .filesystem = &entries });
+    defer sandbox_settings.resetForTesting();
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        &.{},
+        "echo hi",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    const items = argv.items;
+
+    try testing.expect(argvIndexOfBind(items, "--ro-bind-try", "/workspace/guarded") != null);
+    // The middle-segment pattern is still skipped rather than turned into a
+    // tmpfs over the whole of `/home/u`.
+    try testing.expect(argvIndexOf(items, "--tmpfs") == null);
+    for (items) |arg| try testing.expect(std.mem.indexOf(u8, arg, "/home/u") == null);
 }
 
 test "a denyRead on a FILE is covered with an empty node, not a tmpfs that bwrap refuses" {

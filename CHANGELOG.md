@@ -82,6 +82,27 @@ output.
   that is not there, a sandboxed command on Linux and WSL2 can still create a
   protected file that was absent -- the asymmetry the published docs already
   name. The Linux half is verified by CI only.
+- Fixed (0.12.110, found by this round's own ubuntu-latest parity job): on
+  Linux, a `sandbox.filesystem` DENY entry that names a subtree with a
+  wildcard is now enforced. bwrap has no glob primitive, so every pattern
+  entry was skipped with a warning — while the Seatbelt side translates a
+  pattern into an anchored regex in the deny direction. The two backends
+  therefore disagreed about the documented lock "an `allowRead` ... at or
+  under a path that managed settings or `--settings` deny reading" : on macOS
+  a repository's `allowRead: ["<workdir>/vault/**"]` could not reopen a
+  `--settings` `denyRead` of that subtree because neither pattern was
+  emitted as a grant, and on Linux the deny was dropped too, so the read went
+  through. A deny whose wildcards name nothing but a subtree (`<dir>/**`,
+  `<dir>/*`, `<dir>/**/*`) now takes the same mount the plain path `<dir>`
+  would take, which is exactly what the pattern asks for. Every other
+  shape — a wildcard in a middle segment (`/home/u/**/.env`), a partial
+  segment (`/w/*.log`), a relative pattern — keeps the warning, because the
+  only mount that would cover it is one over the pattern's literal prefix and
+  that denies paths the operator never named. An ALLOW pattern stays
+  unenforced on both backends: a lossy translation may never be the thing
+  that opens access. `wildcardDenySubtree` in `tools/shell.zig` is the
+  predicate, with three regression tests over the argv (so they run on every
+  OS, since no bwrap exists on the macOS leg).
 - `core/sandbox_protected.zig`: `collectRoots(arena, roots, groups)` is the
   entry point; `collect` is a one-root, all-groups call of it. The returned
   list is de-duplicated, because roots in the same repository walk the same
