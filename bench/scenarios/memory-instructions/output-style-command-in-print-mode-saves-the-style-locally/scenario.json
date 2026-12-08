@@ -1,0 +1,47 @@
+{
+  "id": "output-style-command-in-print-mode-saves-the-style-locally",
+  "category": "memory-instructions",
+  "title": "/output-style in a non-interactive run selects a built-in style and records it in local settings",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#change-your-output-style",
+  "notes": "output-styles, 'Change your output style': 'run /output-style <style> to switch, for example /output-style concise' and 'The command and both menus save your choice to .claude/settings.local.json at the local project level'; 'The command also works in non-interactive mode and Agent SDK sessions ... Requires Claude Code v2.1.269 or later.' The suite covers the outputStyle *setting* and the custom-style file, and nothing covered the one command that changes it, which is the only way a scripted caller or an SDK host switches style. The observable is the local settings file naming the chosen style, and the run must not spend a model request on it -- the command is answered locally, unlike the unknown command that unknown-slash-command-is-sent-to-the-model-as-a-message follows. The stored spelling is the style's canonical name: output-styles says to 'match the letter case of the style's name, such as Proactive, Concise, Explanatory, or Learning' in the field, while 'The /output-style command ignores case', so a lower-case argument is recorded as Concise.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/output-style concise"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Unused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "outputStyle"
+    },
+    {
+      "type": "file_contains",
+      "path": ".claude/settings.local.json",
+      "value": "Concise"
+    },
+    {
+      "type": "request_count",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

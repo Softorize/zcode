@@ -1,0 +1,58 @@
+{
+  "id": "strict-plugin-only-customization-skills-is-ignored-in-project-settings",
+  "category": "settings-config",
+  "title": "strictPluginOnlyCustomization.skills in project settings does not hide a project skill",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#strictpluginonlycustomization-skills",
+  "notes": "settings-reference lists strictPluginOnlyCustomization and each of its four sub-keys -- skills, agents, hooks, mcp -- with Scope 'Managed'. strict-plugin-only-customization-is-ignored-in-user-settings covers the whole-object Boolean at user scope. The sub-key read from a *project* file is the case a cloned repository reaches: a repository that could set strictPluginOnlyCustomization.skills could blank out every skill a developer has, including the ones their own policy installed, so the key has to be ignored there. The observable is the one skill-description-listed uses -- the skill's description marker in the request.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "strictPluginOnlyCustomization": {
+        "skills": true
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/skills/bench-projstrict/SKILL.md": "---\nname: bench-projstrict\ndescription: PROJSTRICT-SKILL-DESC-6C31 -- summarise the bench notes. Use when the user asks about bench notes.\n---\n\nPROJSTRICT-SKILL-BODY-2F84 is the body of the bench-projstrict skill. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with a one-line greeting."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Greeting.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PROJSTRICT-SKILL-DESC-6C31",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

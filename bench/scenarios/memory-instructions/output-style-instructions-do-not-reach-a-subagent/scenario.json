@@ -1,0 +1,96 @@
+{
+  "id": "output-style-instructions-do-not-reach-a-subagent",
+  "category": "memory-instructions",
+  "title": "A selected output style's instructions stay out of a definition-file subagent's request",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#how-output-styles-work",
+  "notes": "output-styles, 'How output styles work': 'Output styles apply to the main conversation and to a fork, which inherits the parent's whole conversation and system prompt. Other subagents run their own system prompt, so styles don't change how they respond.' output-style-instructions-sent pins the positive half for the main conversation; the boundary had no reader, and it is the half that decides whether a style written for a human reader ('lead with a diagram', 'ask me to write some of the code') leaks into every delegated task. Same setup shape as output-style-instructions-sent, with the style marker required in request 0 and absent from the nested request.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "outputStyle": "BenchSubStyle"
+    },
+    "files": {
+      ".claude/output-styles/bench-sub-style.md": "---\nname: BenchSubStyle\ndescription: A bench harness style for the subagent boundary\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename MI-OUTSTYLE-SUB-3C68.\n",
+      "{WORKDIR}/.claude/agents/bench-styleworker.md": "---\nname: bench-styleworker\ndescription: STYLEAGENT-DESC-4B16 -- a worker subagent for the bench.\nbackground: false\n---\n\nSTYLEAGENT-SYSTEM-9F05 You are the bench style worker. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench style worker."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_styleagent_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-styleworker",
+              "description": "Run the bench style worker",
+              "prompt": "STYLEAGENT-PROMPT-5D83 reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "STYLE-NESTED-REPLY-7A20",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-OUTSTYLE-SUB-3C68",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "STYLEAGENT-SYSTEM-9F05",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-OUTSTYLE-SUB-3C68",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_styleagent_1",
+      "is_error": false,
+      "content_contains": "STYLE-NESTED-REPLY-7A20"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

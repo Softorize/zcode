@@ -1,0 +1,54 @@
+{
+  "id": "overloaded-retry-base-delay-env-with-a-non-numeric-value-reads-as-unset",
+  "category": "api-protocol",
+  "title": "A non-numeric CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS leaves the default backoff in place",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS: 'Give whole milliseconds from 500 to 32000 in plain digits; Claude Code treats any other value as unset.' Paired with overloaded-retry-base-delay-env-lengthens-the-first-backoff, this is the arm that keeps a typo or a templating accident in a fleet's environment from turning every 529 into a long stall: the same single 529 must be retried at the 500 ms default, so the run finishes quickly rather than waiting out whatever the malformed value looked like.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS": "ten-seconds"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded"
+      },
+      {
+        "type": "assistant",
+        "text": "Retried at the default backoff.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Retried at the default backoff."
+    },
+    {
+      "type": "request_count",
+      "min": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 6
+    }
+  ]
+}

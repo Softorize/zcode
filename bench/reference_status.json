@@ -1,9 +1,13 @@
 {
-  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it. Round 26's completeness pass added 24 ids and ran them on the same reference (claude 2.1.337), 24/24, so this file is still one generation of evidence; no whole-suite re-run was owed because the reference version did not move.",
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it. Round 26's completeness pass added 24 ids and ran them on the same reference (claude 2.1.337), 24/24, so this file is still one generation of evidence; no whole-suite re-run was owed because the reference version did not move. Round 27's completeness pass added 18 scenarios, run against the same reference (claude 2.1.337) the 819 before them were last calibrated on, so the file stays one generation: all 18 pass.",
   "reference_version": "2.1.337",
   "scenarios": {
     "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "a-fork-cannot-spawn-another-fork": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately": {
@@ -76,6 +80,10 @@
     },
     "agent-flag-session-starts-without-the-git-status-snapshot": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "agent-fork-deny-rule-refuses-the-fork": {
+      "category": "permissions",
       "status": "pass"
     },
     "agent-frontmatter-hook-fires-for-the-main-session-agent": {
@@ -240,6 +248,10 @@
     },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "append-subagent-system-prompt-does-not-reach-a-fork": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "append-subagent-system-prompt-file-reaches-the-subagent": {
@@ -1034,6 +1046,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "enable-tool-search-true-does-not-override-disable-experimental-betas": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "enable-workflows-false-removes-the-workflow-tool": {
       "category": "settings-config",
       "status": "pass"
@@ -1118,6 +1134,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "fork-isolation-worktree-parameter-writes-outside-the-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "fork-session-flag-is-accepted-in-print-mode": {
       "category": "sessions",
       "status": "pass"
@@ -1128,6 +1148,18 @@
     },
     "fork-session-on-a-resumed-transcript-gets-a-new-session-id": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "fork-subagent-carries-the-parents-appended-system-prompt": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "fork-subagent-env-zero-refuses-a-fork": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "fork-subagent-inherits-the-parent-conversation-history": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "forward-subagent-text-env-tags-messages-with-parent-tool-use-id": {
@@ -1167,6 +1199,10 @@
       "status": "pass"
     },
     "glob-recursive-double-star": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-results-are-capped-at-one-hundred-files": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -1542,6 +1578,14 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-auto-background-ms-moves-a-slow-tool-call-off-the-turn": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-auto-background-ms-zero-turns-automatic-backgrounding-off": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-broken-command-no-hang": {
       "category": "mcp",
       "status": "pass"
@@ -1906,7 +1950,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "output-style-command-in-print-mode-saves-the-style-locally": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "output-style-frontmatter-name-replaces-the-file-name-as-the-style-name": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-instructions-do-not-reach-a-subagent": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-instructions-reach-a-fork": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -1916,6 +1972,14 @@
     },
     "output-style-with-unparseable-frontmatter-loads-under-its-file-name": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "overloaded-retry-base-delay-env-lengthens-the-first-backoff": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "overloaded-retry-base-delay-env-with-a-non-numeric-value-reads-as-unset": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "overloaded-then-success": {
@@ -2922,12 +2986,20 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "strict-plugin-only-customization-skills-is-ignored-in-project-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "strict-sandbox-ignores-the-unsandboxed-retry-parameter": {
       "category": "sandbox",
       "status": "pass"
     },
     "subagent-effort-env-sets-the-subagent-effort-only": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "subagent-model-env-does-not-change-a-forks-model": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "subagent-model-env-sets-the-subagent-model": {
@@ -3279,5 +3351,5 @@
       "status": "pass"
     }
   },
-  "updated_at": "2026-12-07"
+  "updated_at": "2026-12-08"
 }

@@ -1,0 +1,55 @@
+{
+  "id": "overloaded-retry-base-delay-env-lengthens-the-first-backoff",
+  "category": "api-protocol",
+  "title": "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS sets the wait before the retry of a 529",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS: 'Starting delay in milliseconds of the backoff between retries of a request that the API rejects with a 529 overloaded error (default: 500). Raise it to spread the retries over a longer window when the API is at capacity. Give whole milliseconds from 500 to 32000 in plain digits.' server-error-500-retried and rate-limit-honours-retry-after pin that a retry happens; nothing pinned how long it waits, which is the whole point of the variable for an operator whose fleet is hammering an at-capacity endpoint. One 529 then a success, with the base delay at ten seconds: the run must still succeed and must not finish before the wait has been spent.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS": "10000"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded"
+      },
+      {
+        "type": "assistant",
+        "text": "Retried after the backoff.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "json_path",
+      "path": "$.result",
+      "contains": "Retried after the backoff."
+    },
+    {
+      "type": "request_count",
+      "min": 2
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 7,
+      "max_sec": 100
+    }
+  ]
+}

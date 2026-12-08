@@ -1,0 +1,68 @@
+{
+  "id": "fork-subagent-env-zero-refuses-a-fork",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_FORK_SUBAGENT=0 turns fork mode off, so the Agent tool refuses a fork",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#turn-fork-mode-off",
+  "notes": "sub-agents, 'Turn fork mode off': 'Turn fork mode off: set CLAUDE_CODE_FORK_SUBAGENT to 0'. tools-reference, 'Agent tool behavior': 'wherever fork mode is on, the tool can launch a forked subagent'. With the variable at 0 there is no fork to launch, so the call has to come back as a tool error rather than quietly running a fresh subagent with the parent's conversation in it. Paired with fork-subagent-inherits-the-parent-conversation-history, which runs the same call with the variable unset, the two pin the switch rather than either state alone.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation to draft the summary.",
+    "env": {
+      "CLAUDE_CODE_FORK_SUBAGENT": "0"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_off_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-4F18 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_fork_off_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

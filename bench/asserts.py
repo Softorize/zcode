@@ -105,6 +105,13 @@ traffic such as title generation never shifts an index):
         tool_use id, with that error flag and content substring
     {"type": "tool_result_absent", "request_index": 1,
      "tool_use_id": "toolu_1"}
+    {"type": "tool_result_match_count", "request_index": 1,
+     "tool_use_id": "toolu_1", "pattern": "glob-cap-\\d{3}\\.txt",
+     "equals": 100}
+        how many times a regex matches in a result, for a documented *cap* on
+        how much a tool returns.  The pattern names only strings the scenario
+        itself planted, and the answer is a count, so a cap can be pinned
+        without reading the tool's own truncation wording
     {"type": "tool_result_error_count", "request_index": 1,
      "tool_use_ids": ["toolu_1", "toolu_2"], "equals": 1}
         how many of several tool_use ids came back as errors, without saying
@@ -904,6 +911,49 @@ def check_tool_result_absent(outcome, spec):
     return None
 
 
+def check_tool_result_match_count(outcome, spec):
+    """How many times a regex matches inside one tool_result's content.
+
+    This exists for a documented *cap* on how much a tool hands back -- Glob's
+    hundred-file ceiling is the one it was added for.  A cap cannot be checked
+    with ``content_contains``, because the interesting fact is a number, and it
+    must not be checked by looking for the tool's own truncation wording, which
+    is prose the reference authored and out of bounds.  So the scenario plants
+    N files whose names it chose, matches those names, and bounds the count.
+
+        {"type": "tool_result_match_count", "request_index": 1,
+         "tool_use_id": "toolu_1", "pattern": "glob-cap-\\d{3}\\.txt",
+         "equals": 100}
+
+    ``equals`` / ``min`` / ``max`` bound the count; the default is at least one,
+    so a result that carries nothing cannot pass vacuously.
+    """
+    request, failure = _pick_request(outcome, spec)
+    if failure:
+        return failure
+    results = _tool_results(request)
+    wanted = spec.get("tool_use_id")
+    matches = [r for r in results if wanted is None or r.get("tool_use_id") == wanted]
+    if not matches:
+        return Failure(
+            _label(spec),
+            "a tool_result for tool_use id %r" % wanted,
+            "request has tool_result ids %r" % [r.get("tool_use_id") for r in results],
+        )
+    chunks = []
+    _flatten_text(matches[0].get("content"), chunks)
+    joined = "\n".join(chunks)
+    count = len(re.findall(spec["pattern"], joined, re.DOTALL))
+    bounds = {"type": spec["type"]}
+    for name in ("equals", "min", "max"):
+        if name in spec:
+            bounds[name] = spec[name]
+    if len(bounds) == 1:
+        bounds["min"] = 1
+    return _bounds(bounds, count,
+                   "matches of /%s/ in the tool_result" % spec["pattern"])
+
+
 def check_tool_result_error_count(outcome, spec):
     """How many of several tool_use ids came back as errors, without saying which.
 
@@ -1404,6 +1454,7 @@ CHECKS = {
     "request_marker_block": check_request_marker_block,
     "tool_result": check_tool_result,
     "tool_result_absent": check_tool_result_absent,
+    "tool_result_match_count": check_tool_result_match_count,
     "tool_result_error_count": check_tool_result_error_count,
     "no_request_to": check_no_request_to,
     "request_to": check_request_to,
