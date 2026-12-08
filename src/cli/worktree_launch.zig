@@ -561,8 +561,8 @@ fn runRemoteGit(
     return result.term == .exited and result.term.exited == 0;
 }
 
-/// The parent environment plus the four switches that turn every credential
-/// prompt a fetch could raise into a failure.
+/// The parent environment plus the switches that turn every credential prompt
+/// a fetch could raise into a failure.
 ///
 /// The parent environment, not a baseline: a fetch needs the user's real
 /// `PATH`, `HOME`, `SSH_AUTH_SOCK` and proxy variables to work at all, and
@@ -570,21 +570,60 @@ fn runRemoteGit(
 fn remoteGitEnv(allocator: std.mem.Allocator) !std.process.Environ.Map {
     var map = try env.parentEnvMap(allocator);
     errdefer map.deinit();
-    // git's own switch: never prompt on the terminal.
+    try denyCredentialPrompts(allocator, &map, env.getenv("GIT_SSH_COMMAND") orelse "ssh");
+    return map;
+}
+
+/// Edit `map` so that git and ssh FAIL rather than ask anybody for a
+/// credential. `base_ssh` is the `GIT_SSH_COMMAND` the user configured, which
+/// the ssh options are appended to.
+///
+/// Separate from `remoteGitEnv` so the rule can be tested against a map with a
+/// hostile parent environment already in it, which is the half that matters:
+/// the dangerous case is not what this function sets but what it leaves.
+///
+/// bench-r26 FIX-UP: this used to set `GIT_ASKPASS=echo` / `SSH_ASKPASS=echo`
+/// on the belief that an askpass helper answering with an empty line makes
+/// authentication fail instead of blocking. It does the opposite. git runs the
+/// helper with the prompt as its argument and takes the helper's first line of
+/// stdout as the credential, so `echo` hands git the PROMPT TEXT as both
+/// username and password -- and because an askpass helper takes precedence
+/// over `GIT_TERMINAL_PROMPT`, that replaced a clean local failure with a real
+/// authentication attempt against the remote using fabricated credentials, on
+/// a path that is on by default (`baseRef` defaults to `.fresh`, and the fetch
+/// fires whenever `FETCH_HEAD` is missing or over a day old). A host that
+/// locks or rate-limits an account after N failed authentications would count
+/// every worktree creation. `GIT_ASKPASS=true` is no better: empty
+/// credentials are still an attempt.
+///
+/// So there is no askpass helper at all. git's prompt order is `GIT_ASKPASS`,
+/// then `core.askpass`, then `SSH_ASKPASS`, so an askpass variable INHERITED
+/// from the parent environment would hijack the prompt just as effectively --
+/// hence `swapRemove` rather than leaving them alone. (`SSH_ASKPASS_REQUIRE`
+/// does not cover this: it is ssh's knob, and git consults `SSH_ASKPASS`
+/// itself without asking ssh.)
+fn denyCredentialPrompts(
+    allocator: std.mem.Allocator,
+    map: *std.process.Environ.Map,
+    base_ssh: []const u8,
+) !void {
+    // git's own switch: never prompt on the terminal. With no askpass helper
+    // to pre-empt it, this is what produces the documented failure --
+    // `fatal: could not read Username for '<url>': terminal prompts
+    // disabled`, exit 128.
     try map.put("GIT_TERMINAL_PROMPT", "0");
-    // The two helpers git and ssh shell out to for a password when they cannot
-    // use the terminal. `echo` answers with an empty line, so authentication
-    // FAILS instead of blocking on a tty or opening a GUI dialog;
-    // `SSH_ASKPASS_REQUIRE=never` stops ssh reaching for one at all.
-    try map.put("GIT_ASKPASS", "echo");
-    try map.put("SSH_ASKPASS", "echo");
+    // The helpers git and ssh shell out to for a password when they cannot use
+    // the terminal. Removed, not overwritten: see above.
+    _ = map.swapRemove("GIT_ASKPASS");
+    _ = map.swapRemove("SSH_ASKPASS");
+    // ...and ssh is told not to go looking for one of its own (a GUI dialog on
+    // a desktop session) now that the variable is gone.
     try map.put("SSH_ASKPASS_REQUIRE", "never");
     // `BatchMode=yes` makes ssh fail rather than ask for a password or a key
     // passphrase; `StrictHostKeyChecking=yes` makes an unknown host a failure
     // rather than an "are you sure" question. Appended to whatever the user
     // configured, so a custom identity file or port still applies -- these two
     // options come last and win.
-    const base_ssh = env.getenv("GIT_SSH_COMMAND") orelse "ssh";
     const ssh_command = try std.fmt.allocPrint(
         allocator,
         "{s} -oBatchMode=yes -oStrictHostKeyChecking=yes",
@@ -592,7 +631,6 @@ fn remoteGitEnv(allocator: std.mem.Allocator) !std.process.Environ.Map {
     );
     defer allocator.free(ssh_command);
     try map.put("GIT_SSH_COMMAND", ssh_command);
-    return map;
 }
 
 /// `argv` run for its exit status alone, with git's output discarded.
@@ -2231,6 +2269,61 @@ test "bench-r26: freshNeedsRemote fires on a stale fetch and on a missing origin
     // on a repository that has a perfectly good remote.
     try testing.expect(freshNeedsRemote(0, false));
     try testing.expect(freshNeedsRemote(null, false));
+}
+
+test "bench-r26 FIX-UP: the fetch environment has no askpass helper to answer with" {
+    var map = try remoteGitEnv(testing.allocator);
+    defer map.deinit();
+
+    // The documented outcome is a FAILED fetch, which `GIT_TERMINAL_PROMPT=0`
+    // alone produces: `fatal: could not read Username for '<url>': terminal
+    // prompts disabled`, exit 128.
+    try testing.expectEqualStrings("0", map.get("GIT_TERMINAL_PROMPT").?);
+
+    // An askpass helper OVERRIDES that switch: git runs the helper with the
+    // prompt as argv[1] and takes its first stdout line as the credential, so
+    // naming one here turns the clean local failure into a real authentication
+    // attempt against the remote. `echo` is the worst version of it -- it
+    // echoes the prompt back, so git puts the prompt TEXT on the wire as the
+    // username and password -- but `true` is no better, because empty
+    // credentials are still an attempt, and a host that locks or rate-limits
+    // an account after N failures counts them.
+    try testing.expect(map.get("GIT_ASKPASS") == null);
+    try testing.expect(map.get("SSH_ASKPASS") == null);
+
+    // ssh's own refusals stay.
+    try testing.expectEqualStrings("never", map.get("SSH_ASKPASS_REQUIRE").?);
+    const ssh = map.get("GIT_SSH_COMMAND").?;
+    try testing.expect(std.mem.containsAtLeast(u8, ssh, 1, "-oBatchMode=yes"));
+    try testing.expect(std.mem.containsAtLeast(u8, ssh, 1, "-oStrictHostKeyChecking=yes"));
+}
+
+test "bench-r26 FIX-UP: an askpass helper inherited from the parent is removed, not left" {
+    const alloc = testing.allocator;
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+
+    // The parent environment a developer actually has: a desktop session or a
+    // credential-manager wrapper exports these. git's prompt order is
+    // `GIT_ASKPASS`, `core.askpass`, `SSH_ASKPASS`, so EITHER of them answers
+    // an https username/password prompt and defeats `GIT_TERMINAL_PROMPT=0`.
+    try map.put("GIT_ASKPASS", "/usr/bin/my-credential-dialog");
+    try map.put("SSH_ASKPASS", "/usr/libexec/openssh/ssh-askpass");
+    try map.put("PATH", "/usr/bin");
+
+    try denyCredentialPrompts(alloc, &map, "ssh -oIdentityFile=/key");
+
+    try testing.expect(map.get("GIT_ASKPASS") == null);
+    try testing.expect(map.get("SSH_ASKPASS") == null);
+    try testing.expectEqualStrings("0", map.get("GIT_TERMINAL_PROMPT").?);
+    try testing.expectEqualStrings("never", map.get("SSH_ASKPASS_REQUIRE").?);
+    // The rest of the parent environment is untouched, and the user's own ssh
+    // command keeps its options with ours appended after them.
+    try testing.expectEqualStrings("/usr/bin", map.get("PATH").?);
+    try testing.expectEqualStrings(
+        "ssh -oIdentityFile=/key -oBatchMode=yes -oStrictHostKeyChecking=yes",
+        map.get("GIT_SSH_COMMAND").?,
+    );
 }
 
 test "resolveWorktreePath reuses an existing worktree on a second call" {
