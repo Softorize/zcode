@@ -17,7 +17,7 @@ const todo_write = @import("todo_write.zig");
 const mcp_auth = @import("mcp_auth.zig");
 const repl_tool = @import("repl_tool.zig");
 const fs_extra = @import("fs_extra.zig");
-const path_safety = @import("../core/path_safety.zig");
+const path_safety_mode = @import("../core/path_safety_mode.zig");
 const git_extra = @import("git_extra.zig");
 const http_tool = @import("http.zig");
 const web_summarize = @import("web_summarize.zig");
@@ -1454,11 +1454,22 @@ fn handleSendMessage(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: 
 ///
 /// Returns the refusal string to hand back as the tool result, or null when
 /// every supplied path is safe (or the user approved it).
+///
+/// The verdict comes from `path_safety_mode.check`, not the pure
+/// `path_safety.check`, because the gate that can set `approved` asks the
+/// mode-aware question (`approval.pathSafetyVerdicts`), as does the other
+/// write-side floor (`tools/file.zig`'s `checkPathSafetyResolved`). With the
+/// two out of step the gate reports no hit for a markdown note in this
+/// session's auto-memory directory, so it never prompts and never sets
+/// `path_safety_approved`, and a mode-blind floor then refuses with
+/// "requires explicit user approval" for an approval nobody can supply:
+/// `Delete`/`Move`/`Copy` of an auto-memory note becomes unreachable, which is
+/// the lost-work-05 failure above inverted.
 fn fsPathSafetyRefusal(allocator: std.mem.Allocator, approved: bool, paths: []const ?[]const u8) !?[]u8 {
     if (approved) return null;
     for (paths) |maybe| {
         const path = maybe orelse continue;
-        const verdict = path_safety.check(path);
+        const verdict = path_safety_mode.check(path);
         if (verdict.isSafe()) continue;
         return switch (verdict) {
             .safe => unreachable,
@@ -5586,6 +5597,65 @@ test "an approved path-safety verdict is not then refused by the floor" {
 
     const default_request = ToolExecutionRequest{ .name = "Delete", .args = "path=.git/index.lock", .cwd = "." };
     try testing.expect(!default_request.path_safety_approved);
+}
+
+test "bench-r26 the fs floor answers the same question the gate asks" {
+    // The gate (`approval.pathSafetyVerdicts`) and this floor have to agree,
+    // or one of them is unreachable. The gate became mode-aware for the
+    // documented auto-memory exception, so it reports no hit for a markdown
+    // note in this session's auto-memory directory and
+    // `agent_tools.pathSafetyGate` returns without setting
+    // `path_safety_approved`. A floor still asking the mode-BLIND question
+    // then refuses with "requires explicit user approval ... even in
+    // bypass/yolo mode" -- an approval the user is never asked for and has no
+    // way to supply, so `Delete`/`Move`/`Copy` of an auto-memory note is
+    // permanently unreachable. That is the same "the gate's prompt a lie"
+    // failure `fsPathSafetyRefusal`'s own docstring says it was fixed to
+    // avoid, inverted.
+    const a = testing.allocator;
+    const env = @import("../core/env.zig");
+    const test_helpers = @import("../core/test_helpers.zig");
+    const restricted_mode = @import("../core/restricted_mode.zig");
+
+    env.clearOverrides();
+    restricted_mode.resetForTest();
+    defer {
+        restricted_mode.resetForTest();
+        env.clearOverrides();
+    }
+    try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", "bench-memproj");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try test_helpers.tmpDirCwd(a, &tmp);
+    defer a.free(home);
+    var home_override = try test_helpers.HomeOverride.install(a, home);
+    defer home_override.deinit();
+
+    const note = try std.fmt.allocPrint(a, "{s}/.zcode/projects/bench-memproj/memory/deploy.md", .{home});
+    defer a.free(note);
+
+    // What the gate decided (it asks `path_safety_mode.check`, exactly as
+    // `tools/file.zig`'s floor does), and what this floor must decide with it.
+    try testing.expect(path_safety_mode.check(note).isSafe());
+    try testing.expect((try fsPathSafetyRefusal(a, false, &.{note})) == null);
+    try testing.expect((try fsPathSafetyRefusal(a, false, &.{ note, note })) == null);
+
+    // And the floor is still a floor: a non-markdown file in the same
+    // directory, and the config dir proper, are refused as before.
+    const settings = try std.fmt.allocPrint(a, "{s}/.zcode/projects/bench-memproj/memory/hooks.sh", .{home});
+    defer a.free(settings);
+    const refused = (try fsPathSafetyRefusal(a, false, &.{settings})).?;
+    defer a.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "even in bypass/yolo mode") != null);
+
+    // Under `--restricted` the exception is withdrawn, and the floor refuses
+    // the note itself again -- in step with the gate, which prompts for it.
+    restricted_mode.install(true);
+    try testing.expect(!path_safety_mode.check(note).isSafe());
+    const restricted_refusal = (try fsPathSafetyRefusal(a, false, &.{note})).?;
+    defer a.free(restricted_refusal);
+    try testing.expect(std.mem.indexOf(u8, restricted_refusal, "even in bypass/yolo mode") != null);
 }
 
 test "viewing a file with Bash satisfies read-before-write" {
