@@ -19045,10 +19045,10 @@ test "bench-r16: an outcome whose result block is in the request does not re-shi
     // re-sent on every later round of the turn.
     const alloc = testing.allocator;
     // A real Bash result, shaped like the live capture this came from: the
-    // command echo, the output, the exit marker and the `[shell_result]`
-    // contract line.
-    const body = "$ ./run_tests.sh\n" ++
-        "ok   reverse_in_place(\"\")\n" ++
+    // output, the exit marker and the `[shell_result]` contract line. There is
+    // no `$ <command>` echo in front of it -- the result is the command's
+    // output alone.
+    const body = "ok   reverse_in_place(\"\")\n" ++
         "FAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n" ++
         "FAIL reverse_in_place(\"abcd\") = \"dbca\", want \"dcba\"\n" ++
         "\n3 test(s) failed\n\n[exit_code=1]\n" ++
@@ -19103,7 +19103,7 @@ test "bench-r16: an outcome the request does NOT carry keeps its full output" {
     // later. That case is `wireForWorkingContext`'s, covered by the next test;
     // this one only pins `hasToolResultContent` itself.
     const alloc = testing.allocator;
-    const body = "$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+    const body = "all tests passed\n[exit_code=0]";
     const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
 
     var conv = wire_turn.Conversation.init(alloc);
@@ -19137,7 +19137,7 @@ test "bench-r16: a pending wire restart stops the elision before the reset runs"
     // compaction paths, a Stop-hook continuation leaves `recent_tool_outcomes`
     // full, so there is a real body to lose.
     const alloc = testing.allocator;
-    const body = "$ ./run_tests.sh\nFAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n[exit_code=1]";
+    const body = "FAIL reverse_in_place(\"ab\") = \"ab\", want \"ba\"\n[exit_code=1]";
     const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\noutput=" ++ body;
 
     var conv = wire_turn.Conversation.init(alloc);
@@ -19180,9 +19180,9 @@ test "bench-r16: a near-miss output is not treated as the same bytes" {
     // output that merely RESEMBLES what the wire carries is different
     // evidence, and dropping it would be information loss.
     const alloc = testing.allocator;
-    const on_wire = "$ ./run_tests.sh\n3 test(s) failed\n[exit_code=1]";
+    const on_wire = "3 test(s) failed\n[exit_code=1]";
     const outcome = "tool=Bash\nargs=command=./run_tests.sh\nstate=auto_approved\nrisk=MEDIUM\n" ++
-        "output=$ ./run_tests.sh\nall tests passed\n[exit_code=0]";
+        "output=all tests passed\n[exit_code=0]";
 
     var conv = wire_turn.Conversation.init(alloc);
     defer conv.deinit();

@@ -68,6 +68,20 @@
 //! Every route out of the sandbox is gated on the lock, with no exceptions --
 //! one left open makes the lock bypassable by a settings file.
 //!
+//! `admin_required` is the THIRD lock, and the only one that is not binary
+//! across the whole family: it drops the loosening entries a REPOSITORY
+//! supplied while leaving the identical entry in the operator's own files
+//! alone. It is set when `allowUnsandboxedCommands: false` arrives from
+//! managed settings or `--settings` (or a managed
+//! `network.allowManagedDomainsOnly: true`), which is why
+//! `excluded_commands` carries each entry's scope -- see `ExcludedCommand`.
+//!
+//! `protected_write_paths` is the one member of this struct that no settings
+//! file writes. It is the OS sandbox's protected-path list, computed by
+//! `core/sandbox_protected.zig` from the workspace and the config homes, and
+//! it is carried here only because the two backends already receive a
+//! `Policy` and nothing else.
+//!
 //! `enabled: false` is the newest such route out -- it removes the wrapper
 //! from every Bash child at once -- and the lock that holds it is the TRUST
 //! verdict above, not `managed_locked`. The managed lock pins the TOML
@@ -109,6 +123,7 @@ const permission_rules = @import("permission_rules.zig");
 const bash_ast = @import("bash_ast.zig");
 const env_mod = @import("env.zig");
 const workspace_trust = @import("workspace_trust.zig");
+const sandbox_protected = @import("sandbox_protected.zig");
 
 /// One normalised `sandbox.filesystem` entry.
 ///
@@ -139,6 +154,28 @@ pub const FsEntry = struct {
     pub fn isRead(self: FsEntry) bool {
         return self.kind == .deny_read or self.kind == .allow_read;
     }
+};
+
+/// One normalised `sandbox.excludedCommands` entry, with the PROVENANCE that
+/// decides whether an admin-required sandbox still honours it.
+///
+/// sandboxing.md, "Repository settings under an admin-required sandbox": while
+/// the sandbox is admin-required Claude Code "ignores these settings in a
+/// repository's `.claude/settings.json` and `.claude/settings.local.json`",
+/// and for `excludedCommands` what it ignores is "Every entry". The same
+/// entry in a developer's own `~/.claude/settings.json` keeps working -- "the
+/// settings in the table still apply from `~/.claude/settings.json` or
+/// `--settings`" -- so the list cannot be a bare `[][]const u8`: without the
+/// scope there is nothing left to discriminate on, and the only two choices
+/// are to keep every exclusion (the hole) or drop every one (breaking the
+/// developer's own file).
+pub const ExcludedCommand = struct {
+    /// The entry text: "the same syntax as the content of a `Bash(...)`
+    /// permission rule".
+    pattern: []const u8,
+    /// Did it come from a file a `git clone` brings with it (`.project` /
+    /// `.local`)? `isRepoSupplied` is the single definition.
+    repo_supplied: bool,
 };
 
 /// The whole `sandbox.*` family for one session. A zero value is "nothing
@@ -178,9 +215,34 @@ pub const Policy = struct {
     /// `sandbox.allowUnsandboxedCommands`. False means "Claude Code ignores
     /// the `dangerouslyDisableSandbox` parameter".
     allow_unsandboxed_commands: bool = true,
+    /// Is the sandbox ADMIN-REQUIRED -- i.e. did the `false` above (or a
+    /// managed `network.allowManagedDomainsOnly: true`) come from a scope the
+    /// repository cannot write?
+    ///
+    /// sandboxing.md, "Repository settings under an admin-required sandbox":
+    /// "The sandbox is admin-required while one of these settings is in
+    /// effect: `allowUnsandboxedCommands` set to `false` in managed settings,
+    /// or with the `--settings` flag unless managed settings set it to `true`
+    /// [or] `allowManagedDomainsOnly` set to `true` in managed settings."
+    ///
+    /// WHY THE PROVENANCE AND NOT THE VALUE. `allow_unsandboxed_commands` is
+    /// restrictive-wins, so a `false` in a cloned repository's own
+    /// `.claude/settings.json` sets it too -- and reading THAT as
+    /// "admin-required" would let an untrusted file decide which of its own
+    /// entries the session ignores. Only `.policy` (managed settings) and
+    /// `.flag` (`--settings`) can make the sandbox admin-required, and a
+    /// `true` in managed settings takes the `--flag` trigger back, which is
+    /// the one exception the sentence spells out.
+    ///
+    /// A developer's own `~/.claude/settings.json` is deliberately NOT a
+    /// trigger: the same page lists `~/.claude/settings.json` among the scopes
+    /// an admin-required sandbox keeps taking loosening settings FROM, so
+    /// reading it as a trigger would make the key self-cancelling.
+    admin_required: bool = false,
     /// `sandbox.excludedCommands`, verbatim: each entry "uses the same syntax
-    /// as the content of a `Bash(...)` permission rule".
-    excluded_commands: []const []const u8 = &.{},
+    /// as the content of a `Bash(...)` permission rule". Carries each entry's
+    /// scope; see `ExcludedCommand`.
+    excluded_commands: []const ExcludedCommand = &.{},
     /// Every `sandbox.filesystem` entry plus the `credentials.files` denies
     /// (those carry `is_credential`, because they outlive
     /// `filesystem.disabled` and the `sandbox.filesystem` entries do not),
@@ -189,6 +251,33 @@ pub const Policy = struct {
     /// path applies", in both directions (a narrow allow re-opens part of a
     /// denied region, and a narrow deny holds inside a wider allow).
     filesystem: []const FsEntry = &.{},
+    /// The sandbox's PROTECTED PATHS for this session: absolute paths a
+    /// sandboxed command may not write to even when the configured policy
+    /// grants the directory they sit in. `core/sandbox_protected.zig` holds
+    /// the list, its provenance and the reasoning; this field only carries it
+    /// to the two backends.
+    ///
+    /// NOT part of `sandbox.filesystem` and deliberately a separate field
+    /// rather than more `FsEntry` values. `filesystem` is sorted broadest
+    /// first and emitted in order so the NARROWER rule wins, and these denies
+    /// have to win over a narrower configured allow -- "If you add an
+    /// `allowWrite` entry or an `Edit` allow rule that covers one of these
+    /// paths, the protection still applies." Sorting them into the same list
+    /// would put a configured `allowWrite:
+    /// ["<workdir>/.claude/settings.json"]` after the `.claude/settings.json`
+    /// deny and re-open it. They are therefore emitted LAST, after the whole
+    /// list, by both backends.
+    ///
+    /// Shares the LIFETIME of the `sandbox.filesystem` entries rather than
+    /// that of the `credentials.files` denies: "To turn the protection off,
+    /// set `filesystem.disabled`, which also turns off the rest of filesystem
+    /// isolation."
+    ///
+    /// Derived from the workspace and the config homes rather than read from a
+    /// settings file, so `isEmpty` ignores it -- a session with no `sandbox`
+    /// key at all still has protected paths, and counting them would make
+    /// "nothing configured" permanently false.
+    protected_write_paths: []const []const u8 = &.{},
     /// `sandbox.filesystem.disabled`, verbatim: "Skip filesystem isolation
     /// while keeping network isolation. Sandboxed commands get unrestricted
     /// read and write access to the host filesystem", and "true: Claude Code
@@ -368,7 +457,15 @@ pub const Policy = struct {
 
     fn excludesSegment(self: Policy, segment: []const u8) bool {
         for (self.excluded_commands) |entry| {
-            if (permission_rules.allowRuleContentMatchesCommand(segment, entry)) return true;
+            // "While the sandbox is admin-required, Claude Code ... ignores
+            // these settings in a repository's `.claude/settings.json` and
+            // `.claude/settings.local.json`: `excludedCommands` ... Every
+            // entry." Dropped here rather than during `load` so the policy
+            // keeps a record of what the repository asked for -- `/sandbox`
+            // and the diagnostics can still say the entry exists and is being
+            // ignored, which "it silently vanished" cannot.
+            if (self.admin_required and entry.repo_supplied) continue;
+            if (permission_rules.allowRuleContentMatchesCommand(segment, entry.pattern)) return true;
         }
         return false;
     }
@@ -432,6 +529,15 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
 
     var policy: Policy = .{};
 
+    // The three facts that decide `admin_required`. They are PROVENANCES, not
+    // values: `allow_unsandboxed_commands` below is restrictive-wins and a
+    // repository's own file can set it, so the value alone cannot say whether
+    // an admin asked for the lock. See `Policy.admin_required`.
+    var unsandboxed_false_from_policy = false;
+    var unsandboxed_true_from_policy = false;
+    var unsandboxed_false_from_flag = false;
+    var managed_domains_only = false;
+
     // Scalars: last-wins down `sourceOrder`, except `allowUnsandboxedCommands`
     // where one `false` anywhere decides it.
     for (settings_sources.sourceOrder()) |source| {
@@ -469,6 +575,35 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         }
         if (settings_sources.getBool(sandbox, "allowUnsandboxedCommands")) |v| {
             if (!v) policy.allow_unsandboxed_commands = false;
+            switch (source) {
+                .policy => if (v) {
+                    unsandboxed_true_from_policy = true;
+                } else {
+                    unsandboxed_false_from_policy = true;
+                },
+                .flag => if (!v) {
+                    unsandboxed_false_from_flag = true;
+                },
+                else => {},
+            }
+        }
+        // The second documented admin-required trigger:
+        // "`allowManagedDomainsOnly` set to `true` in managed settings."
+        //
+        // `sandbox.network` is otherwise absent from zcode on purpose -- the
+        // module header says why, it describes a TLS-terminating proxy zcode
+        // does not have -- but this one key is read anyway, for its SIDE
+        // EFFECT rather than its own meaning: it is half of the published
+        // definition of an admin-required sandbox, and an admin who set it
+        // asked for a repository's loosening entries to stop applying. Reading
+        // only the other trigger would make the lock depend on which of the
+        // two spellings the admin happened to use.
+        if (source == .policy) {
+            if (settings_sources.getObject(sandbox, "network")) |net| {
+                if (settings_sources.getBool(net, "allowManagedDomainsOnly")) |v| {
+                    if (v) managed_domains_only = true;
+                }
+            }
         }
         // `sandbox.filesystem.disabled` is a SCALAR, so it is read here --
         // on `sourceOrder()`, where managed policy is last and therefore
@@ -491,7 +626,17 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
         }
     }
 
-    var excluded: std.ArrayList([]const u8) = .empty;
+    // "... set to `false` in managed settings, or with the `--settings` flag
+    // unless managed settings set it to `true`" -- the `unless` clause is why
+    // the managed `true` is tracked separately rather than folded into
+    // `allow_unsandboxed_commands`: that field is restrictive-wins, so a
+    // managed `true` leaves no trace in it at all once any other scope said
+    // `false`.
+    policy.admin_required = managed_domains_only or
+        unsandboxed_false_from_policy or
+        (unsandboxed_false_from_flag and !unsandboxed_true_from_policy);
+
+    var excluded: std.ArrayList(ExcludedCommand) = .empty;
     var entries: std.ArrayList(FsEntry) = .empty;
     var denied_env: std.ArrayList([]const u8) = .empty;
     var masked_env: std.ArrayList([]const u8) = .empty;
@@ -514,7 +659,10 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
             if (settings_sources.getArray(sandbox, "excludedCommands")) |arr| {
                 for (arr) |item| {
                     const text = trimmedString(item) orelse continue;
-                    try excluded.append(arena, try arena.dupe(u8, text));
+                    try excluded.append(arena, .{
+                        .pattern = try arena.dupe(u8, text),
+                        .repo_supplied = isRepoSupplied(source),
+                    });
                 }
             }
         }
@@ -532,6 +680,18 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                 // subpath to a sandboxed command. From an untrusted tree that
                 // is `allowRead: ["~/.ssh"]`.
                 if (!may_grant and (list.kind == .allow_read or list.kind == .allow_write)) continue;
+                // "While the sandbox is admin-required, Claude Code ...
+                // ignores these settings in a repository's
+                // `.claude/settings.json` and `.claude/settings.local.json`:
+                // `filesystem.allowWrite` ... The write access each entry
+                // gives sandboxed commands. Claude's file tools still follow
+                // the `Edit(...)` rules and additional directories."
+                //
+                // So only the SANDBOX half is dropped, which is exactly what
+                // dropping the entry here does: this list feeds the Seatbelt
+                // and bwrap emitters and nothing else.
+                if (policy.admin_required and isRepoSupplied(source) and
+                    list.kind == .allow_write) continue;
                 const arr = settings_sources.getArray(fs, list.key) orelse continue;
                 for (arr) |item| {
                     const text = trimmedString(item) orelse continue;
@@ -591,6 +751,12 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
 
     policy.excluded_commands = try excluded.toOwnedSlice(arena);
     policy.filesystem = try entries.toOwnedSlice(arena);
+    // The sandbox's own protected paths. Derived from the workspace and the
+    // config homes rather than read from a settings file, so they are filled
+    // unconditionally: there is no key that adds them, and the only key that
+    // takes them away is `filesystem.disabled`, which the backends honour at
+    // emit time.
+    policy.protected_write_paths = try sandbox_protected.collect(arena, cwd);
     policy.denied_env_vars = try denied_env.toOwnedSlice(arena);
 
     // "When the same variable is listed with `deny` in any scope, `deny`
@@ -874,7 +1040,13 @@ test "the flag scope supplies the whole family" {
     try testing.expect(p.auto_allow_bash);
     try testing.expect(!p.allow_unsandboxed_commands);
     try testing.expectEqual(@as(usize, 1), p.excluded_commands.len);
-    try testing.expectEqualStrings("docker *", p.excluded_commands[0]);
+    try testing.expectEqualStrings("docker *", p.excluded_commands[0].pattern);
+    // It came from `--settings`, not from the repository, so an
+    // admin-required sandbox keeps honouring it.
+    try testing.expect(!p.excluded_commands[0].repo_supplied);
+    // And the `false` above arrived from `--settings` with no managed `true`
+    // to take it back, which is one of the two documented triggers.
+    try testing.expect(p.admin_required);
     try testing.expect(p.deniesEnvVar("DENIED"));
     try testing.expect(!p.deniesEnvVar("KEPT"));
 
@@ -989,7 +1161,10 @@ test "allowUnsandboxedCommands is restrictive-wins across scopes" {
 }
 
 test "excludedCommands uses Bash rule-content syntax and needs every segment" {
-    const entries = [_][]const u8{ "touch *", "npm ci" };
+    const entries = [_]ExcludedCommand{
+        .{ .pattern = "touch *", .repo_supplied = false },
+        .{ .pattern = "npm ci", .repo_supplied = false },
+    };
     const policy: Policy = .{ .enabled = true, .excluded_commands = &entries };
 
     try testing.expect(policy.excludesCommand(testing.allocator, "touch guarded/new.txt"));
@@ -1005,7 +1180,7 @@ test "excludedCommands uses Bash rule-content syntax and needs every segment" {
 }
 
 test "an excludedCommands entry never covers a smuggled second command" {
-    const entries = [_][]const u8{"touch *"};
+    const entries = [_]ExcludedCommand{.{ .pattern = "touch *", .repo_supplied = false }};
     const policy: Policy = .{ .enabled = true, .excluded_commands = &entries };
     // `$(...)` and a backtick run a command the leading-token anchor never
     // sees; an exclusion is a grant, so it must refuse them.
@@ -1289,7 +1464,7 @@ test "a managed lock on the sandbox key refuses every exclusion" {
     // `dangerouslyDisableSandbox` under this lock. `excludedCommands` is the
     // other route out of the sandbox, so it has to honour it too -- otherwise
     // the admin lock is bypassable by a settings file.
-    const entries = [_][]const u8{"touch *"};
+    const entries = [_]ExcludedCommand{.{ .pattern = "touch *", .repo_supplied = false }};
     const unlocked: Policy = .{ .enabled = true, .excluded_commands = &entries };
     try testing.expect(unlocked.excludesCommand(testing.allocator, "touch a"));
 
@@ -1404,4 +1579,249 @@ test "installForTesting and resetForTesting round-trip" {
     try testing.expect(current().auto_allow_bash);
     resetForTesting();
     try testing.expect(current().isEmpty());
+}
+
+/// Write `<home>/.zcode/policy/settings.json` -- the `.policy` (managed
+/// settings) scope -- and point `HOME`/`XDG_CONFIG_HOME` at that home.
+///
+/// `.zcode` is created first on purpose: `paths.resolve` prefers an existing
+/// `$HOME/.zcode` and otherwise falls back to `$XDG_CONFIG_HOME/zcode`, and
+/// pinning the layout is what keeps the test off whatever the developer or CI
+/// runner has in their real config home.
+fn writeManagedSettingsHome(tmp: *std.testing.TmpDir, json: []const u8) ![]u8 {
+    const home = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, tmp);
+    errdefer testing.allocator.free(home);
+    const policy_dir = try std.fs.path.join(testing.allocator, &.{ home, ".zcode", "policy" });
+    defer testing.allocator.free(policy_dir);
+    try std.Io.Dir.cwd().createDirPath(rt.io, policy_dir);
+    const path = try std.fs.path.join(testing.allocator, &.{ policy_dir, "settings.json" });
+    defer testing.allocator.free(path);
+    const file = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    defer file.close(rt.io);
+    try file.writeStreamingAll(rt.io, json);
+    try @import("env.zig").setOverride("HOME", home);
+    try @import("env.zig").setOverride("XDG_CONFIG_HOME", home);
+    return home;
+}
+
+test "bench-r26: allowUnsandboxedCommands false from --settings ignores a repository exclusion" {
+    // sandboxing.md, "Repository settings under an admin-required sandbox":
+    // "The sandbox is admin-required while one of these settings is in
+    // effect: `allowUnsandboxedCommands` set to `false` in managed settings,
+    // or with the `--settings` flag", and while it is, Claude Code ignores
+    // "Every entry" of a repository's `excludedCommands`.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"excludedCommands":["touch *"]}}
+    );
+    defer testing.allocator.free(cwd);
+
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"allowUnsandboxedCommands":false}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expect(p.admin_required);
+    // The entry is still RECORDED -- the diagnostics can say it exists and is
+    // being ignored -- and it no longer excludes anything.
+    try testing.expectEqual(@as(usize, 1), p.excluded_commands.len);
+    try testing.expect(p.excluded_commands[0].repo_supplied);
+    try testing.expect(!p.excludesCommand(testing.allocator, "touch guarded/new.txt"));
+}
+
+test "bench-r26: an admin-required sandbox keeps the operator's own exclusion" {
+    // The other half of the pair. "In a developer's own settings: the
+    // settings in the table still apply from `~/.claude/settings.json` or
+    // `--settings`." A rule that dropped every exclusion would break the
+    // operator's own file to close a repository's hole.
+    const env_local = @import("env.zig");
+    defer env_local.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try writeUserSettingsHome(&tmp,
+        \\{"sandbox":{"enabled":true,"excludedCommands":["touch *"]}}
+    );
+    defer testing.allocator.free(home);
+
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"allowUnsandboxedCommands":false}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expect(p.admin_required);
+    try testing.expectEqual(@as(usize, 1), p.excluded_commands.len);
+    try testing.expect(!p.excluded_commands[0].repo_supplied);
+    try testing.expect(p.excludesCommand(testing.allocator, "touch guarded/new.txt"));
+}
+
+test "bench-r26: a repository's own allowUnsandboxedCommands false is not an admin trigger" {
+    // `allow_unsandboxed_commands` is restrictive-wins, so a cloned
+    // repository can set it -- and if THAT counted as admin-required, an
+    // untrusted file would be choosing which of its own entries the session
+    // ignores. Only `.policy` and `.flag` can arm the lock.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,
+        \\ "excludedCommands":["touch *"]}}
+    );
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expect(!p.allow_unsandboxed_commands);
+    try testing.expect(!p.admin_required);
+    try testing.expect(p.excludesCommand(testing.allocator, "touch guarded/new.txt"));
+}
+
+test "bench-r26: a managed allowUnsandboxedCommands false is an admin trigger" {
+    const env_local = @import("env.zig");
+    defer env_local.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try writeManagedSettingsHome(&tmp,
+        \\{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false}}
+    );
+    defer testing.allocator.free(home);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.admin_required);
+}
+
+test "bench-r26: a managed allowUnsandboxedCommands true takes the --settings trigger back" {
+    // "... or with the `--settings` flag UNLESS managed settings set it to
+    // `true`." The managed `true` leaves no trace in
+    // `allow_unsandboxed_commands` -- that field is restrictive-wins and the
+    // flag's `false` already decided it -- which is why the provenance is
+    // tracked separately.
+    const env_local = @import("env.zig");
+    defer env_local.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try writeManagedSettingsHome(&tmp,
+        \\{"sandbox":{"enabled":true,"allowUnsandboxedCommands":true}}
+    );
+    defer testing.allocator.free(home);
+
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"allowUnsandboxedCommands":false}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    try testing.expect(!loaded.policy.allow_unsandboxed_commands);
+    try testing.expect(!loaded.policy.admin_required);
+}
+
+test "bench-r26: a managed network.allowManagedDomainsOnly is the second admin trigger" {
+    // The other documented trigger. `sandbox.network` is otherwise absent
+    // from zcode -- it describes a TLS-terminating proxy zcode does not have
+    // -- but reading only one of the two spellings would make the lock depend
+    // on which one the admin happened to use.
+    const env_local = @import("env.zig");
+    defer env_local.clearOverrides();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try writeManagedSettingsHome(&tmp,
+        \\{"sandbox":{"enabled":true,"network":{"allowManagedDomainsOnly":true}}}
+    );
+    defer testing.allocator.free(home);
+
+    var loaded = try load(testing.allocator, "/w", null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.admin_required);
+    // It says nothing about `dangerouslyDisableSandbox`, which is the other
+    // key's own job.
+    try testing.expect(loaded.policy.allow_unsandboxed_commands);
+}
+
+test "bench-r26: an admin-required sandbox drops a repository filesystem.allowWrite" {
+    // "`filesystem.allowWrite` ... The write access each entry gives
+    // sandboxed commands." Dropping the entry here drops exactly that: this
+    // list feeds the Seatbelt and bwrap emitters and nothing else, so the
+    // file tools' own rules are untouched.
+    const env_local = @import("env.zig");
+    try env_local.setOverride(workspace_trust.ENV_POLICY, "always");
+    defer env_local.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try writeProjectSettings(&tmp,
+        \\{"sandbox":{"enabled":true,
+        \\ "filesystem":{"allowWrite":["/tmp/build"],"denyWrite":["/vault"]}}}
+    );
+    defer testing.allocator.free(cwd);
+
+    settings_sources.installFlagSource(
+        \\{"sandbox":{"allowUnsandboxedCommands":false}}
+    );
+    defer settings_sources.installFlagSource(null);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    const p = loaded.policy;
+
+    try testing.expect(p.admin_required);
+    // The repository's deny still applies -- "In a repository's files: deny
+    // entries ... still apply while the sandbox is admin-required."
+    var saw_deny = false;
+    for (p.filesystem) |entry| {
+        try testing.expect(entry.kind != .allow_write);
+        if (entry.kind == .deny_write) saw_deny = true;
+    }
+    try testing.expect(saw_deny);
+}
+
+test "bench-r26: every session gets the sandbox protected paths" {
+    // They are derived from the workspace rather than read from a key, so a
+    // session with no `sandbox` object at all still has them -- and `isEmpty`
+    // has to keep ignoring them, or "nothing configured" is never true again.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    var loaded = try load(testing.allocator, cwd, null);
+    defer loaded.deinit();
+    try testing.expect(loaded.policy.isEmpty());
+    try testing.expect(loaded.policy.protected_write_paths.len > 0);
+
+    const mcp = try std.fs.path.join(testing.allocator, &.{ cwd, ".mcp.json" });
+    defer testing.allocator.free(mcp);
+    var found = false;
+    for (loaded.policy.protected_write_paths) |path| {
+        if (std.mem.eql(u8, path, mcp)) found = true;
+    }
+    try testing.expect(found);
 }

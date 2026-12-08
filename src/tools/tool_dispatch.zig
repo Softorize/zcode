@@ -598,8 +598,8 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         if (bash_security.backgroundOutputConflict(cmd)) |reason| {
             return std.fmt.allocPrint(
                 allocator,
-                "$ {s}\n[background_task_started=false]\nerror: {s}\n",
-                .{ cmd, reason },
+                "[background_task_started=false]\nerror: {s}\n",
+                .{reason},
             );
         }
         // A backgrounded command is still an invocation, so it is charged
@@ -610,7 +610,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
             .allowed => {},
             .refused => |cap| {
                 defer allocator.free(cap.key);
-                return shell_tool.formatScriptCapRefusal(allocator, cmd, cap.key, cap.limit);
+                return shell_tool.formatScriptCapRefusal(allocator, cap.key, cap.limit);
             },
         }
         const title_owned = backgroundShellTitle(allocator, cmd) catch null;
@@ -620,7 +620,7 @@ fn handleShell(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: ToolEx
         defer allocator.free(sandboxed_command);
         const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, "background shell command", "shell", "normal", "");
         defer allocator.free(raw);
-        return renderManagedBackgroundShellStart(allocator, cmd, raw, req.collects_background_outcome);
+        return renderManagedBackgroundShellStart(allocator, raw, req.collects_background_outcome);
     }
     // settings-02: apply the `[env]` config table to the spawned shell when
     // a runtime config is plumbed through. Empty slice (no config) preserves
@@ -722,7 +722,6 @@ fn creditBashFileView(
 /// once.
 fn renderManagedBackgroundShellStart(
     allocator: std.mem.Allocator,
-    command: []const u8,
     raw: []const u8,
     collects_outcome: bool,
 ) ![]u8 {
@@ -741,8 +740,8 @@ fn renderManagedBackgroundShellStart(
     if (task_id.len == 0 or output_path.len == 0) {
         return std.fmt.allocPrint(
             allocator,
-            "$ {s}\n[background_task_started=false]\n{s}\n",
-            .{ command, raw },
+            "[background_task_started=false]\n{s}\n",
+            .{raw},
         );
     }
     // bench-r19 background-process: the last sentence used to be "nothing has
@@ -785,12 +784,12 @@ fn renderManagedBackgroundShellStart(
 
     return std.fmt.allocPrint(
         allocator,
-        "$ {s}\n[background_task_started=true]\n[background_task_id={s}]\n[background_task_pid={s}]\n[background_output={s}]\n" ++
+        "[background_task_started=true]\n[background_task_id={s}]\n[background_task_pid={s}]\n[background_output={s}]\n" ++
             "The command is running detached and its output -- stdout and stderr -- is being captured to the path above. " ++
             "`Read` that path when you want to see it; no other tool is needed. " ++
             "{s}" ++
             "The pid above is the wrapper shell, for stopping the command (TaskStop id={s}), NOT for checking on it: it is not a liveness handle, and under an OS sandbox profile a `ps`/`kill -0` on it is refused and looks exactly like a command that has already exited. Read the output file instead.\n",
-        .{ command, task_id, pid_text, output_path, collection_sentence, task_id },
+        .{ task_id, pid_text, output_path, collection_sentence, task_id },
     );
 }
 
@@ -2880,7 +2879,7 @@ fn handleMonitor(allocator: std.mem.Allocator, _: ?*mcp_client.Client, req: Tool
     defer allocator.free(sandboxed_command);
     const raw = try ext_tool.taskRun(allocator, req.cwd, null, title, sandboxed_command, description, "monitor", "normal", "");
     defer allocator.free(raw);
-    return renderManagedBackgroundShellStart(allocator, command, raw, req.collects_background_outcome);
+    return renderManagedBackgroundShellStart(allocator, raw, req.collects_background_outcome);
 }
 
 // --- tools-09: ScheduleWakeup ---
@@ -3688,7 +3687,7 @@ test "bench-r14-r2: a Bash view that printed no file text does not unlock Write"
         testing.allocator,
         cwd,
         "grep -c TODO notes.txt",
-        "$ grep -c TODO notes.txt\n1\n[exit_code=0]\n",
+        "1\n[exit_code=0]\n",
     );
     const refused = try handleFileWrite(testing.allocator, null, write_req);
     defer testing.allocator.free(refused);
@@ -3700,13 +3699,13 @@ test "bench-r14-r2: a Bash view that printed no file text does not unlock Write"
         testing.allocator,
         cwd,
         "grep -l TODO notes.txt",
-        "$ grep -l TODO notes.txt\nnotes.txt\n[exit_code=0]\n",
+        "notes.txt\n[exit_code=0]\n",
     );
     try creditBashFileView(
         testing.allocator,
         cwd,
         "sed -n '$=' notes.txt",
-        "$ sed -n '$=' notes.txt\n1\n[exit_code=0]\n",
+        "1\n[exit_code=0]\n",
     );
     const still_refused = try handleFileWrite(testing.allocator, null, write_req);
     defer testing.allocator.free(still_refused);
@@ -3726,7 +3725,7 @@ test "bench-r14-r2: a Bash view that printed no file text does not unlock Write"
         testing.allocator,
         cwd,
         "cat notes.txt",
-        "$ cat notes.txt\none TODO here\n[exit_code=0]\n",
+        "one TODO here\n[exit_code=0]\n",
     );
     const allowed = try handleFileWrite(testing.allocator, null, write_req);
     defer testing.allocator.free(allowed);

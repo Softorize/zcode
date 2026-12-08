@@ -8823,9 +8823,9 @@ test "enterprise-ops-002: the audit args field is always a valid UTF-8 string" {
 }
 
 test "traceIsError flags refusals, non-runs and self-reported failures" {
-    const shell_ok = "$ diff a b\n1c1\n[exit_code=1]\n[shell_result] " ++
+    const shell_ok = "1c1\n[exit_code=1]\n[shell_result] " ++
         "{\"return_code_interpretation\":\"files_differ\"}\n";
-    const shell_bad = "$ cat missing\n[stderr]\nNo such file or directory\n[exit_code=1]\n" ++
+    const shell_bad = "[stderr]\nNo such file or directory\n[exit_code=1]\n" ++
         "[shell_result] {\"return_code_interpretation\":\"error\"}\n";
 
     // A permission gate said no.
@@ -9228,7 +9228,7 @@ test "autoAllowBashIfSandboxed approves only a call that really runs sandboxed" 
 
     // An excluded command runs "outside the sandbox", so it keeps the ordinary
     // permission flow.
-    const excluded = [_][]const u8{"mkdir *"};
+    const excluded = [_]sandbox_settings.ExcludedCommand{.{ .pattern = "mkdir *", .repo_supplied = false }};
     sandbox_settings.installForTesting(.{
         .enabled = true,
         .auto_allow_bash = true,
@@ -10326,17 +10326,17 @@ test "action success classification uses shell result contract" {
     try testing.expect(toolActionSucceeded(
         "Bash",
         "command=\"git status\"",
-        "$ git status\n[exit_code=0]\n[shell_result] {\"return_code_interpretation\":\"success\"}\n",
+        "[exit_code=0]\n[shell_result] {\"return_code_interpretation\":\"success\"}\n",
     ));
     try testing.expect(!toolActionSucceeded(
         "Bash",
         "command=\"sed -i '' s/a/b/ missing.txt\"",
-        "$ sed -i '' s/a/b/ missing.txt\n[exit_code=1]\n[shell_result] {\"return_code_interpretation\":\"error\"}\n",
+        "[exit_code=1]\n[shell_result] {\"return_code_interpretation\":\"error\"}\n",
     ));
     try testing.expect(toolActionSucceeded(
         "Bash",
         "command=\"grep needle missing.txt\"",
-        "$ grep needle missing.txt\n[exit_code=1]\n[shell_result] {\"return_code_interpretation\":\"no_matches_found\"}\n",
+        "[exit_code=1]\n[shell_result] {\"return_code_interpretation\":\"no_matches_found\"}\n",
     ));
 }
 
