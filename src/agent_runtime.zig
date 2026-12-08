@@ -984,6 +984,22 @@ pub const ApprovalHandler = struct {
     /// collects it. `null` for every handler that cannot rewrite a call (the
     /// REPL prompt, the stdin prompt) -- they are unaffected.
     updatedInput: ?*const fn (ctx: *anyopaque) ?[]const u8 = null,
+    /// True only for the `--permission-prompt-tool` relay: an MCP tool the
+    /// operator named as this run's authorizer, answering on its own with no
+    /// person in the loop.
+    ///
+    /// mcp, "Require approval for a specific tool": "The prompt has to reach a
+    /// person. In non-interactive mode with `--permission-prompt-tool`, an
+    /// allow result from the prompt tool for a flagged tool is converted to a
+    /// deny." A tool annotated
+    /// `_meta["anthropic/requiresUserInteraction"]` asks for a HUMAN decision,
+    /// and this flag is how `agent_tools.requiresUserInteractionGate` can tell
+    /// that the yes it just received came from an unattended program -- the
+    /// one approver whose allow is not consent. Every other handler leaves it
+    /// false: the stdin and REPL prompts are a person, and the SDK host's
+    /// `canUseTool` callback is the embedding application's own surface, which
+    /// the documented sentence does not name.
+    prompt_tool: bool = false,
 };
 
 /// Minimum turn duration (seconds) at which we emit a terminal
