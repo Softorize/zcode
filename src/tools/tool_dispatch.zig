@@ -2374,7 +2374,91 @@ fn invokeMcpDynamic(
     // argument was missing and the call failed on its own parameters.
     const rebuilt = rebuildMcpArguments(allocator, mcp.?, server, tool, req.args);
     defer if (rebuilt) |json| allocator.free(json);
-    return mcp.?.invokeDetailed(server, tool, rebuilt orelse payload);
+    const outcome = try mcp.?.invokeDetailed(server, tool, rebuilt orelse payload);
+    // The call outran `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` and the client
+    // abandoned the wait. "Moved to a background task" has to mean a task
+    // actually exists, or the sentence the model is handed is a fiction.
+    if (outcome.moved_to_background) {
+        defer mcp.?.allocator.free(outcome.text);
+        return .{
+            .text = try registerMovedMcpCallTask(allocator, req.cwd, server, tool, outcome.text),
+            .is_error = false,
+            .moved_to_background = true,
+        };
+    }
+    return outcome;
+}
+
+/// The notice an abandoned MCP call's background task writes to its own log.
+///
+/// Fixed text with nothing interpolated, so the command this is embedded in
+/// carries no server- or model-supplied bytes beyond the two quoted names the
+/// caller appends. Which tool call it stands for is on the task record (its
+/// title and summary), where it is data rather than a shell word.
+const MOVED_MCP_CALL_LOG_LINE =
+    "This task stands for an MCP tool call that zcode moved off its turn when the call " ++
+    "reached CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS. The in-flight JSON-RPC request was abandoned, " ++
+    "not cancelled and not waited on, so the server may still be working on it -- but its result " ++
+    "is lost and cannot be recovered from here.";
+
+/// Turn an abandoned MCP tool call into a real background task, and replace
+/// the client's notice with one that names the task.
+///
+/// Registered through `ext_tool.taskRun`, the same runner Bash's
+/// `run_in_background` and `Monitor` use, so the moved call shows up in
+/// `/tasks`, `TaskGet` and `TaskStop` exactly like every other background task
+/// instead of inventing a second bookkeeping scheme for one case.
+///
+/// Two deliberate differences from `renderManagedBackgroundShellStart`:
+///
+///   * the pid is NOT adopted into `detached_commands`. Adoption is what makes
+///     a non-interactive run hold itself open and spend one more turn
+///     collecting the command's outcome, and there is no outcome to collect
+///     here: the documented contract is that "the call's result is lost". A
+///     run that held a turn open for it would be waiting for an answer that
+///     cannot arrive, which is the 20-second wait this whole deadline exists
+///     to end.
+///   * the result says nothing about reading an output file for the tool's
+///     answer, because the file does not contain it.
+///
+/// A failure to register the task is not a failure of the call: the wait was
+/// already abandoned and the model still has to be told. In that case `notice`
+/// stands on its own, without the task lines.
+///
+/// `notice` is borrowed, and the returned text is the caller's to free.
+fn registerMovedMcpCallTask(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    server: []const u8,
+    tool: []const u8,
+    notice: []const u8,
+) ![]u8 {
+    const title = try std.fmt.allocPrint(allocator, "mcp: {s}__{s} (moved to background)", .{ server, tool });
+    defer allocator.free(title);
+    const summary = try std.fmt.allocPrint(
+        allocator,
+        "MCP tool call '{s}' on server '{s}', moved off its turn at the automatic-backgrounding deadline; its result is lost.",
+        .{ tool, server },
+    );
+    defer allocator.free(summary);
+
+    const helpers = @import("helpers.zig");
+    const quoted = try helpers.shellQuoteAlloc(allocator, MOVED_MCP_CALL_LOG_LINE);
+    defer allocator.free(quoted);
+    const command = try std.fmt.allocPrint(allocator, "printf '%s\\n' {s}", .{quoted});
+    defer allocator.free(command);
+
+    const raw = ext_tool.taskRun(allocator, cwd, null, title, command, summary, "mcp", "normal", "") catch
+        return allocator.dupe(u8, notice);
+    defer allocator.free(raw);
+
+    const task_id = fieldValue(raw, "id") orelse return allocator.dupe(u8, notice);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "[mcp_call_moved_to_background=true]\n[background_task_id={s}]\n{s}",
+        .{ task_id, notice },
+    );
 }
 
 /// Best-effort: look up `tool`'s declared input schema on `server` and
@@ -4018,6 +4102,36 @@ test "a backgrounded command's envelope names its log once and does not deny hav
     try testing.expect(std.mem.indexOf(u8, out, "\noutput=") == null);
     // One mention of the log, not two.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "background_output="));
+}
+
+test "a moved MCP call is registered as a real background task and keeps its notice" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const notice = "The 'nap' tool call was moved to a background task. Its result is LOST.";
+    const out = try registerMovedMcpCallTask(testing.allocator, cwd, "bench", "nap", notice);
+    defer testing.allocator.free(out);
+
+    // "Moved to a background task" has to mean a task that exists, or the
+    // sentence handed to the model is a fiction -- so the id is reported and
+    // the task record is really on disk.
+    try testing.expect(std.mem.indexOf(u8, out, "[mcp_call_moved_to_background=true]") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[background_task_id=") != null);
+    // The client's own notice survives intact: the task lines are a prefix,
+    // not a replacement for the one sentence that says the answer is lost.
+    try testing.expect(std.mem.indexOf(u8, out, notice) != null);
+
+    // And the envelope says nothing about reading an output file for the
+    // tool's answer, because the file does not contain it.
+    try testing.expect(std.mem.indexOf(u8, out, "[background_output=") == null);
+
+    // The task is listed under its own owner, with the call it stands for in
+    // its title rather than shell-interpolated into a command.
+    const listed = try ext_tool.taskList(testing.allocator, cwd, null);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.indexOf(u8, listed, "bench__nap") != null);
 }
 
 test "bench-r19: the background envelope says the run collects the outcome and warns off the pid" {

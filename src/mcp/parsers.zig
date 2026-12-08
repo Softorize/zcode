@@ -152,6 +152,15 @@ pub const TransformContext = struct {
 pub const ToolCallResult = struct {
     text: []u8,
     is_error: bool,
+    /// The call outran `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` and was abandoned
+    /// rather than answered, so `text` is a notice and NOT the server's result
+    /// -- documented as lost. Set only by `Client.invokeDetailed`; a server
+    /// response can never produce it, which is why it defaults to false and is
+    /// never read out of the JSON.
+    ///
+    /// The dispatch layer keys the background-task registration on this flag
+    /// instead of matching on the notice's wording.
+    moved_to_background: bool = false,
 
     pub fn deinit(self: *ToolCallResult, allocator: std.mem.Allocator) void {
         allocator.free(self.text);

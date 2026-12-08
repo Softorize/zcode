@@ -240,6 +240,29 @@ fn toolTimeoutMs() u32 {
     return parseTimeoutMs(env.getenv("MCP_TOOL_TIMEOUT"), DEFAULT_MCP_TOOL_TIMEOUT_MS);
 }
 
+/// The soft deadline a `tools/call` gets before it is moved to a background
+/// task, or null when automatic backgrounding is off for this run.
+///
+/// Two independent switches, and both have to be on:
+///
+///   * `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` says how long to wait, and `0`
+///     turns the feature off outright (`mcp_config.parseAutoBackgroundMs`).
+///   * `CLAUDE_AUTO_BACKGROUND_TASKS` is what "also enables automatic
+///     backgrounding of long MCP tool calls IN NON-INTERACTIVE MODE". A
+///     headless run that did not set it waits the call out exactly as before,
+///     which is why a `-p` run cannot silently start losing tool results the
+///     day this landed.
+///
+/// `interactive` is the run's own interactivity (`Client.consent.interactive`),
+/// passed in rather than read here so the precedence is directly testable.
+fn autoBackgroundMs(interactive: bool) ?u32 {
+    const ms = mcp_config.parseAutoBackgroundMs(
+        env.getenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV),
+    ) orelse return null;
+    if (!interactive and !env.isEnvTruthy(mcp_config.AUTO_BACKGROUND_TASKS_ENV)) return null;
+    return ms;
+}
+
 /// Pick the read budget for an RPC: the long tool-call budget for
 /// `tools/call`, the connection budget for every connect-phase RPC. Shared by
 /// the stdio and HTTP transports.
@@ -1150,6 +1173,19 @@ pub const Client = struct {
     registry_path: []u8,
     http_sessions: std.StringHashMapUnmanaged(HttpSession) = .{},
     stdio_sessions: std.StringHashMapUnmanaged(StdioSession) = .{},
+    /// Stdio sessions whose current tool call was moved to a background task.
+    ///
+    /// The child is deliberately still ALIVE and still working on the call this
+    /// process stopped waiting for -- that is what "moved to a background task"
+    /// means -- but it is no longer reachable under its server's name, because
+    /// one pipe can only be read in order: the next RPC on that session would
+    /// queue behind the abandoned request and pay the whole wait the deadline
+    /// just avoided. So the session is retired here and the server's name is
+    /// free for a fresh one.
+    ///
+    /// Retired, not forgotten: these are owned and terminated by `deinit`, so a
+    /// moved call cannot outlive the process that abandoned it.
+    detached_stdio_sessions: std.array_list.Managed(StdioSession),
     websocket_sessions: std.StringHashMapUnmanaged(PersistentWebSocketSession) = .{},
     /// Cached InitializeResult.instructions blocks, keyed by server
     /// name. MCP servers can send a markdown string at handshake
@@ -1347,6 +1383,7 @@ pub const Client = struct {
             .registry_path = try allocator.dupe(u8, registry_path),
             .notifications = std.array_list.Managed(NotificationEvent).init(allocator),
             .bridge_stack = std.array_list.Managed(ClientBridge).init(allocator),
+            .detached_stdio_sessions = std.array_list.Managed(StdioSession).init(allocator),
             .config_skips = std.array_list.Managed(SkippedServer).init(allocator),
         };
     }
@@ -2236,6 +2273,12 @@ pub const Client = struct {
             entry.value_ptr.deinit();
         }
         self.stdio_sessions.deinit(self.allocator);
+        // A session retired by automatic backgrounding: its child is still
+        // running the call this process walked away from, and this is where
+        // that child is stopped. Nothing is owed to the call -- its result is
+        // documented as lost -- but the process is still ours to reap.
+        for (self.detached_stdio_sessions.items) |*detached| detached.deinit();
+        self.detached_stdio_sessions.deinit();
         var ws_it = self.websocket_sessions.iterator();
         while (ws_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -2608,6 +2651,27 @@ pub const Client = struct {
             .http, .sse, .ws => .network,
         } else .stdio;
         return toolIdleTimeoutMs(kind, limit, rpcTimeoutMsForMethodWithServerLimit(method, limit));
+    }
+
+    /// The auto-background soft deadline for one RPC, or null when there is
+    /// none: every method other than `tools/call` (a handshake that outran its
+    /// budget is a broken server, not work to move off the turn) and every run
+    /// where automatic backgrounding is switched off.
+    ///
+    /// Deliberately NOT capped by the wall budget or by a server's own
+    /// `timeout` field. Whichever deadline runs out first wins, and if the
+    /// server's hard limit is the shorter one then the call really did fail
+    /// rather than get moved -- `waitReadableWithBudget` reports whichever
+    /// expired.
+    ///
+    /// SCOPE: like the idle window, this is enforced where a frame is actually
+    /// waited for, `readRpcResponseById`, which is the stdio transport. An
+    /// HTTP/SSE/WebSocket tool call is still bounded only by its wall budget;
+    /// moving one off the turn needs a soft deadline inside the HTTP read loop
+    /// (`providers/common.zig`), which is a separate change.
+    fn autoBackgroundMsFor(self: *Client, method: []const u8) ?u32 {
+        if (!std.mem.eql(u8, method, "tools/call")) return null;
+        return autoBackgroundMs(self.consent.interactive);
     }
 
     pub fn list(self: *Client) ![]Server {
@@ -3058,6 +3122,27 @@ pub const Client = struct {
             // whereas a successful string output would be fed back to
             // the model as if the MCP server had responded "cancelled".
             if (err == error.UserCancelled) return err;
+            // The call outran the auto-background deadline and was abandoned
+            // mid-flight. Documented (headless, "MCP work when a
+            // non-interactive run ends"): for "MCP calls that automatic
+            // backgrounding moved: the call's result is lost" -- so this is not
+            // an error result, and it must not carry a result either. It says,
+            // in the one place the model can act on, that the answer is not
+            // coming, and the dispatch layer turns the flag into a real
+            // background task.
+            if (err == error.McpToolMovedToBackground) {
+                return .{
+                    .text = try std.fmt.allocPrint(
+                        self.allocator,
+                        "The '{s}' tool call to MCP server '{s}' was still running when it reached the automatic-backgrounding deadline, so it was moved to a background task and this turn stopped waiting for it. " ++
+                            "Its result is LOST: nothing will deliver the server's answer to this conversation, so do not wait for it and do not report what it might have said. " ++
+                            "Carry on with other work, and call the tool again if you really do need the answer. Raise or disable the deadline with {s} (milliseconds; 0 turns automatic backgrounding off).",
+                        .{ tool_name, server_name, mcp_config.MCP_AUTO_BACKGROUND_MS_ENV },
+                    ),
+                    .is_error = false,
+                    .moved_to_background = true,
+                };
+            }
             // The idle window ran out. Documented: the call "aborts with an
             // error instead of waiting for the wall-clock limit" -- an error
             // RESULT for this one tool call, not an aborted turn, so the model
@@ -4005,6 +4090,7 @@ pub const Client = struct {
             request_id,
             self.rpcTimeoutMsFor(server_name, method),
             self.toolIdleTimeoutMsFor(server_name, method),
+            self.autoBackgroundMsFor(method),
         );
         session.framing = response.mode;
         return response.payload;
@@ -4550,7 +4636,24 @@ pub const Client = struct {
                 request_id,
                 self.rpcTimeoutMsFor(server_name, method),
                 self.toolIdleTimeoutMsFor(server_name, method),
+                self.autoBackgroundMsFor(method),
             ) catch |err| {
+                // The call was moved off the turn. The server is still working
+                // on it and its child is deliberately left running -- this is
+                // the one deadline that is not a verdict on the server -- but
+                // the session is retired from the cache, because the abandoned
+                // request is still outstanding on that pipe and the next RPC
+                // under this name would queue behind it and pay the whole wait
+                // the deadline just avoided.
+                //
+                // No retry either. Re-sending the call would start the same
+                // slow work a second time, and the contract is that the turn
+                // goes on WITHOUT the result ("the call's result is lost"), not
+                // that it is fetched some other way.
+                if (err == error.McpToolMovedToBackground) {
+                    self.detachStdioSession(server_name);
+                    return err;
+                }
                 // An idle abort is final for this call. The request is still
                 // outstanding on a stream we can no longer read in order, so
                 // the session has to go -- but the call must NOT be retried:
@@ -4628,6 +4731,35 @@ pub const Client = struct {
             var session = entry.value;
             session.deinit();
         }
+    }
+
+    /// Retire `server_name`'s stdio session without stopping its child, because
+    /// the child is still working on a call this process has stopped waiting
+    /// for (automatic backgrounding).
+    ///
+    /// The difference from `clearStdioSession` is the whole point: that one
+    /// ends a session whose server is broken, this one keeps a working server
+    /// running and only gives up the NAME. Both have to remove it from the
+    /// cache, for the same reason -- a request is still outstanding on that
+    /// pipe, so the next RPC under that name must not read it. The session that
+    /// replaces it is a fresh spawn.
+    ///
+    /// Leaving the child in the cache instead was the bug this exists to fix:
+    /// the tool call was abandoned on time, and then the very next RPC to that
+    /// server (a `tools/list` for the following round) sat behind the abandoned
+    /// request for the full twenty seconds, so the turn paid the wait anyway.
+    ///
+    /// Not a terminal error, so the consecutive-error counter is untouched: the
+    /// server did nothing wrong.
+    ///
+    /// On an allocation failure the session is stopped outright rather than
+    /// left in the cache. Losing the background work is a far smaller harm than
+    /// leaving a poisoned session under a live name.
+    fn detachStdioSession(self: *Client, server_name: []const u8) void {
+        const entry = self.stdio_sessions.fetchRemove(server_name) orelse return;
+        self.allocator.free(entry.key);
+        var session = entry.value;
+        self.detached_stdio_sessions.append(session) catch session.deinit();
     }
 
     fn ensureWebSocketSession(self: *Client, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !*PersistentWebSocketSession {
@@ -5593,7 +5725,7 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
     // No idle window on the handshake: the idle timeout is documented as a
     // bound on a TOOL CALL, and the connect-phase RPCs are already held to the
     // short `MCP_TIMEOUT` budget rather than the ~27.8h tool budget.
-    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms, null);
+    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms, null, null);
     errdefer self.allocator.free(init_resp.payload);
 
     const initialized = try encodeRpcNotificationRawParamsAlloc(self.allocator, "notifications/initialized", "{}");
@@ -5615,8 +5747,12 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
 /// as progress: such a frame is read, handed to `recordNotification` and
 /// discarded here, and the bytes it was made of have already reset the window
 /// on their way in.
-fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32) !RpcFrame {
-    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms);
+/// `auto_background_ms` is the soft deadline after which a still-running
+/// `tools/call` is abandoned with `error.McpToolMovedToBackground`, or null
+/// when automatic backgrounding is off for this read (every connect-phase RPC,
+/// and a `tools/call` in a run that did not enable it).
+fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32, auto_background_ms: ?u32) !RpcFrame {
+    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms, auto_background_ms);
     var attempts: usize = 0;
     while (attempts < 16) : (attempts += 1) {
         try http_common.checkCancelled();
@@ -5773,13 +5909,16 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
 }
 
 /// The deadlines one RPC read is bounded by: one wall-clock deadline for the
-/// whole RPC, and one sliding idle window that any byte from the server resets.
+/// whole RPC, one sliding idle window that any byte from the server resets, and
+/// one soft deadline after which a still-running tool call is moved off the turn.
 ///
-/// Two separate timers, because they answer two different questions and report
-/// two different errors. The wall deadline asks "has this call run too long",
-/// and its default is ~27.8 hours. The idle window asks "has this server gone
-/// quiet", and without it a silent stdio server held the whole run until
-/// something outside zcode killed it.
+/// Three separate timers, because they answer three different questions and
+/// report three different errors. The wall deadline asks "has this call run too
+/// long", and its default is ~27.8 hours. The idle window asks "has this server
+/// gone quiet", and without it a silent stdio server held the whole run until
+/// something outside zcode killed it. The auto-background deadline asks "has
+/// this call been on the turn long enough to move it", and unlike the other two
+/// it is not a failure: the call is abandoned, not aborted.
 const RpcReadBudget = struct {
     /// Absolute deadline for the whole RPC.
     wall_ns: i128,
@@ -5787,8 +5926,16 @@ const RpcReadBudget = struct {
     idle_window_ns: ?i128,
     /// When the last byte arrived, or when the read started.
     last_activity_ns: i128,
+    /// Absolute deadline after which the call moves to a background task, or
+    /// null when automatic backgrounding is off for this read.
+    ///
+    /// Absolute and never refreshed, unlike the idle window: the documented
+    /// knob measures "elapsed time ... before a still-running MCP tool call
+    /// moves to a background task", so a server that streams progress
+    /// notifications for ten minutes has still spent ten minutes of the turn.
+    background_ns: ?i128,
 
-    fn init(timeout_ms: u32, idle_timeout_ms: ?u32) RpcReadBudget {
+    fn init(timeout_ms: u32, idle_timeout_ms: ?u32, auto_background_ms: ?u32) RpcReadBudget {
         const now = clock.nowNanos();
         return .{
             .wall_ns = now + (@as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms),
@@ -5797,6 +5944,10 @@ const RpcReadBudget = struct {
             else
                 null,
             .last_activity_ns = now,
+            .background_ns = if (auto_background_ms) |ms|
+                now + (@as(i128, @intCast(ms)) * std.time.ns_per_ms)
+            else
+                null,
         };
     }
 
@@ -5903,10 +6054,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
 /// Wait for `file` to become readable, or for one of `budget`'s two deadlines
 /// to run out.
 ///
-/// Which deadline expired decides the error, and the two are not
+/// Which deadline expired decides the error, and the three are not
 /// interchangeable: `McpResponseTimeout` is "this call ran too long" and is a
-/// terminal transport error the caller may retry on a fresh session, while
-/// `McpToolIdleTimeout` is "this server went quiet" and ends the call for good.
+/// terminal transport error the caller may retry on a fresh session,
+/// `McpToolIdleTimeout` is "this server went quiet" and ends the call for good,
+/// and `McpToolMovedToBackground` is "this call is still running and the turn
+/// is not waiting for it any longer" -- not a failure at all, and the one case
+/// where the session stays usable.
 fn waitReadableWithBudget(file: std.Io.File, budget: *const RpcReadBudget) !void {
     // Poll in short slices so ESC during an MCP tool call becomes responsive
     // rather than blocking for up to 30 seconds on a single long poll.
@@ -5917,6 +6071,13 @@ fn waitReadableWithBudget(file: std.Io.File, budget: *const RpcReadBudget) !void
         if (budget.idleDeadlineNs()) |idle_ns| {
             const idle_remaining = remainingTimeoutMs(idle_ns) orelse return error.McpToolIdleTimeout;
             if (idle_remaining < remaining) remaining = idle_remaining;
+        }
+        // Checked after the two failure deadlines, so a call that has blown its
+        // wall budget or gone silent is reported as what it is rather than
+        // dressed up as deliberately moved work.
+        if (budget.background_ns) |bg_ns| {
+            const bg_remaining = remainingTimeoutMs(bg_ns) orelse return error.McpToolMovedToBackground;
+            if (bg_remaining < remaining) remaining = bg_remaining;
         }
         const wait_ms: i32 = if (remaining < slice_ms) remaining else slice_ms;
         var poll_fds = [_]std.posix.pollfd{.{
@@ -6958,7 +7119,7 @@ test "mcp: the read budget reports an idle abort separately from a wall-clock ti
     // that has already passed, and it must NOT be reported as
     // McpResponseTimeout -- that error is terminal-and-retryable, while an
     // idle abort ends the call.
-    var idle = RpcReadBudget.init(10_000, 1);
+    var idle = RpcReadBudget.init(10_000, 1, null);
     idle.last_activity_ns = clock.nowNanos() - (5 * std.time.ns_per_s);
     try testing.expect(idle.idleDeadlineNs().? < clock.nowNanos());
     try testing.expect(idle.wall_ns > clock.nowNanos());
@@ -6966,14 +7127,14 @@ test "mcp: the read budget reports an idle abort separately from a wall-clock ti
     // Any byte from the server resets it -- which is what makes a progress
     // notification count as progress, since its bytes come through this same
     // reader before the frame is recorded and discarded.
-    var live = RpcReadBudget.init(10_000, 5_000);
+    var live = RpcReadBudget.init(10_000, 5_000, null);
     const before = live.idleDeadlineNs().?;
     live.last_activity_ns = clock.nowNanos();
     live.touch();
     try testing.expect(live.idleDeadlineNs().? >= before);
 
     // With the check off there is no second deadline at all.
-    var off = RpcReadBudget.init(10_000, null);
+    var off = RpcReadBudget.init(10_000, null, null);
     try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
     off.touch();
     try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
@@ -6994,7 +7155,7 @@ test "mcp: a quiet pipe aborts on the idle window, and a byte on it buys more ti
     // An hour of wall clock, 120ms of idle window. Nothing is ever written,
     // so the read must end on the idle window -- in a fraction of a second,
     // not in an hour -- and say so with its own error.
-    var idle_budget = RpcReadBudget.init(60 * 60 * 1000, 120);
+    var idle_budget = RpcReadBudget.init(60 * 60 * 1000, 120, null);
     const started_ns = clock.nowNanos();
     try testing.expectError(
         error.McpToolIdleTimeout,
@@ -7005,7 +7166,7 @@ test "mcp: a quiet pipe aborts on the idle window, and a byte on it buys more ti
     // The same pipe with the check off is bounded by the wall clock alone, so
     // a short wall deadline still reports the wall-clock error and the idle
     // error can never be mistaken for it.
-    var wall_budget = RpcReadBudget.init(120, null);
+    var wall_budget = RpcReadBudget.init(120, null, null);
     try testing.expectError(
         error.McpResponseTimeout,
         readRpcFrame(testing.allocator, read_file, 1024, &wall_budget),
@@ -7019,7 +7180,7 @@ test "mcp: a quiet pipe aborts on the idle window, and a byte on it buys more ti
     _ = std.c.write(fds[1], payload.ptr, payload.len);
     _ = std.c.close(fds[1]);
     write_open = false;
-    var live = RpcReadBudget.init(60 * 60 * 1000, 5_000);
+    var live = RpcReadBudget.init(60 * 60 * 1000, 5_000, null);
     const frame = try readRpcFrame(testing.allocator, read_file, 1024, &live);
     defer testing.allocator.free(frame.payload);
     try testing.expectEqualStrings(std.mem.trimEnd(u8, payload, "\n"), frame.payload);
@@ -7036,6 +7197,230 @@ test "mcp: an idle abort is a terminal connection error, so the session is dropp
     // And it is not a configuration refusal, so it does not take the
     // policy/approval wording.
     try testing.expectEqual(@as(?[]const u8, null), refusalReason(error.McpToolIdleTimeout));
+}
+
+test "mcp: CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS needs CLAUDE_AUTO_BACKGROUND_TASKS in a headless run" {
+    _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+    _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    // An interactive run gets the documented default with nothing set, because
+    // the opt-in variable is only about non-interactive mode.
+    try testing.expectEqual(@as(?u32, 120_000), autoBackgroundMs(true));
+    // A headless run that said nothing waits the call out exactly as before.
+    // This is the half that keeps every pre-existing `-p` run's tool results
+    // intact: without it, landing this feature would silently start throwing
+    // slow MCP answers away in CI.
+    try testing.expectEqual(@as(?u32, null), autoBackgroundMs(false));
+
+    // "Also enables automatic backgrounding of long MCP tool calls in
+    // non-interactive mode."
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    try testing.expectEqual(@as(?u32, 120_000), autoBackgroundMs(false));
+
+    // An explicit deadline is honoured in both modes.
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "2000", 1);
+    try testing.expectEqual(@as(?u32, 2000), autoBackgroundMs(false));
+    try testing.expectEqual(@as(?u32, 2000), autoBackgroundMs(true));
+
+    // "Set to 0 to turn automatic backgrounding off" -- and `0` outranks the
+    // enabling variable, in either mode. Otherwise the sibling behaviour the
+    // operator asked for ("wait the call out") would depend on which of the
+    // two variables was read first.
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "0", 1);
+    try testing.expectEqual(@as(?u32, null), autoBackgroundMs(false));
+    try testing.expectEqual(@as(?u32, null), autoBackgroundMs(true));
+}
+
+test "mcp: the auto-background deadline bounds a tool call and nothing else" {
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "2000", 1);
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "mcp/servers.json");
+    defer testing.allocator.free(registry);
+
+    var client = try Client.init(testing.allocator, registry);
+    defer client.deinit();
+
+    // Only `tools/call`. A handshake that outran its budget is a server that
+    // does not work, not work to move off the turn -- and backgrounding a
+    // `tools/list` would leave the run with no tools and a task standing in
+    // for them.
+    try testing.expectEqual(@as(?u32, 2000), client.autoBackgroundMsFor("tools/call"));
+    try testing.expectEqual(@as(?u32, null), client.autoBackgroundMsFor("initialize"));
+    try testing.expectEqual(@as(?u32, null), client.autoBackgroundMsFor("tools/list"));
+    try testing.expectEqual(@as(?u32, null), client.autoBackgroundMsFor("ping"));
+}
+
+test "mcp: the read budget reports a move to the background separately from both failures" {
+    // 10s of wall clock, no idle check, 1ms of auto-background deadline: the
+    // soft deadline is the first of the three to run out, and it must NOT be
+    // reported as either failure. `McpResponseTimeout` is retried on a fresh
+    // session and `McpToolIdleTimeout` kills the session; this one does
+    // neither, and is not an error result at all. (Which error the expired
+    // deadline actually produces is pinned on a real pipe below.)
+    const moved = RpcReadBudget.init(10_000, null, 1);
+    try testing.expect(moved.background_ns.? < moved.wall_ns);
+    try testing.expectEqual(@as(?i128, null), moved.idleDeadlineNs());
+
+    // Activity does NOT push it out, unlike the idle window: the knob measures
+    // elapsed time on the turn, so a server that streams progress for ten
+    // minutes has still spent ten minutes.
+    var live = RpcReadBudget.init(10_000, 5_000, 5_000);
+    const before = live.background_ns.?;
+    live.touch();
+    try testing.expectEqual(before, live.background_ns.?);
+
+    // With the feature off there is no third deadline at all.
+    const off = RpcReadBudget.init(10_000, 1_000, null);
+    try testing.expectEqual(@as(?i128, null), off.background_ns);
+}
+
+test "mcp: a quiet pipe moves to the background on the soft deadline, not on the wall or idle one" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const read_file = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+
+    // An hour of wall clock, half an hour of idle window (the stdio default),
+    // 120ms of auto-background deadline. Nothing is ever written, so the read
+    // must end on the soft deadline in a fraction of a second -- this is the
+    // 20-second wait the scenario pays when the deadline is missing.
+    var budget = RpcReadBudget.init(60 * 60 * 1000, 30 * 60 * 1000, 120);
+    const started_ns = clock.nowNanos();
+    try testing.expectError(
+        error.McpToolMovedToBackground,
+        readRpcFrame(testing.allocator, read_file, 1024, &budget),
+    );
+    try testing.expect(clock.nowNanos() - started_ns < 5 * std.time.ns_per_s);
+
+    // The two failure deadlines still outrank it where they have really
+    // expired, so a call that blew its wall budget or went silent is never
+    // dressed up as deliberately moved work.
+    var wall_first = RpcReadBudget.init(1, null, 60 * 60 * 1000);
+    try testing.expectError(
+        error.McpResponseTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &wall_first),
+    );
+    var idle_first = RpcReadBudget.init(60 * 60 * 1000, 1, 60 * 60 * 1000);
+    try testing.expectError(
+        error.McpToolIdleTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &idle_first),
+    );
+}
+
+test "mcp: a move to the background is neither a terminal error nor a refusal" {
+    // Not terminal: the server is working, not broken, so nothing about this
+    // error justifies the reconnect counter or a same-call retry. The session
+    // is still retired at the catch site (`detachStdioSession`) because the
+    // abandoned request is outstanding on its pipe -- a different reason, with
+    // a different outcome for the child, which stays alive.
+    try testing.expect(!isTerminalError(error.McpToolMovedToBackground));
+    try testing.expectEqual(@as(?[]const u8, null), refusalReason(error.McpToolMovedToBackground));
+}
+
+test "mcp: a napping server's call is moved off the turn and its session retired" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A deadline well under the nap, so only the soft deadline can end the
+    // call: the wall budget here is the ~27.8h default and the stdio idle
+    // window is 30 minutes.
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "300", 1);
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    // Handshakes normally, then naps for a minute on `tools/call` without so
+    // much as a progress notification -- the shape the parity fixture has.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/nap_server.py", .data =
+        \\import json, sys, time
+        \\def write_frame(obj):
+        \\    body = json.dumps(obj).encode("utf-8")
+        \\    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8"))
+        \\    sys.stdout.buffer.write(body)
+        \\    sys.stdout.buffer.flush()
+        \\def read_frame():
+        \\    header = b""
+        \\    while b"\r\n\r\n" not in header:
+        \\        c = sys.stdin.buffer.read(1)
+        \\        if not c:
+        \\            return None
+        \\        header += c
+        \\    length = 0
+        \\    for line in header.decode("utf-8", errors="replace").split("\r\n"):
+        \\        if line.lower().startswith("content-length:"):
+        \\            length = int(line.split(":",1)[1].strip())
+        \\            break
+        \\    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+        \\while True:
+        \\    msg = read_frame()
+        \\    if msg is None:
+        \\        break
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"nap","version":"0.1"}}})
+        \\    elif method == "tools/call":
+        \\        time.sleep(60)
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"content":[{"type":"text","text":"napped"}]}})
+    });
+
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/nap_server.py");
+    defer allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/servers.json");
+    defer allocator.free(registry);
+
+    var client = try Client.init(allocator, registry);
+    defer client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "python3 '{s}'", .{script});
+    defer allocator.free(transport);
+    try client.add("napper", transport);
+
+    const started_ns = clock.nowNanos();
+    var outcome = try client.invokeDetailed("napper", "nap", "{}");
+    defer outcome.deinit(allocator);
+    // The whole point: the turn does not pay the nap.
+    try testing.expect(clock.nowNanos() - started_ns < 30 * std.time.ns_per_s);
+
+    // The flag, not the wording, is what the dispatch layer keys on.
+    try testing.expect(outcome.moved_to_background);
+    // Not an error result: the server did not fail, the turn stopped waiting.
+    try testing.expect(!outcome.is_error);
+    // And emphatically NOT the server's answer, which is documented as lost.
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "napped") == null);
+    // The notice has to say the answer is not coming, or the model ends its
+    // turn waiting for a result nothing will ever deliver.
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "LOST") != null);
+    // And it names the knob, which is the one thing an operator needs.
+    try testing.expect(std.mem.indexOf(u8, outcome.text, mcp_config.MCP_AUTO_BACKGROUND_MS_ENV) != null);
+
+    // The session is retired rather than reused, so the next RPC does not
+    // queue behind the abandoned request on that pipe -- which is what made
+    // the turn pay the full nap anyway before `detachStdioSession` existed.
+    try testing.expect(!client.stdio_sessions.contains("napper"));
+    try testing.expectEqual(@as(usize, 1), client.detached_stdio_sessions.items.len);
+    // Retired, not leaked: the child is still ours and `deinit` stops it.
+    try testing.expect(client.detached_stdio_sessions.items[0].child.id != null);
 }
 
 test "mcp: the stdio handshake probes jsonl first, then content-length, then jsonl in full" {
