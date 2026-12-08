@@ -14,13 +14,19 @@
 //!     refuses even in bypass/yolo mode;
 //!   - `core/approval.zig`'s `pathSafetyVerdicts` and `callNamesProtectedPath`,
 //!     the agent gate that prompts even in yolo and the predicate that decides
-//!     whether a bare allow rule would hand out a protected path.
+//!     whether a bare allow rule would hand out a protected path;
+//!   - `tools/tool_dispatch.zig`'s `fsPathSafetyRefusal`, the Move/Copy/Delete
+//!     floor. It has to ask the SAME question the gate asks: a gate that sees
+//!     the exception and a floor that does not leaves no reachable path -- the
+//!     user is never prompted, so the approval the floor demands can never be
+//!     supplied, and deleting an auto-memory note becomes impossible.
 //!
-//! Both of those are allocation-free hot paths, and they stay that way: the
-//! fast path below is a single `path_safety.check` call, and nothing is
-//! resolved or allocated until a verdict has already come back unsafe AND the
-//! path has the documented auto-memory shape. An ordinary `.git/config` write
-//! never reaches the slow half.
+//! Those are allocation-free hot paths, and they stay that way: the fast path
+//! below is a single `path_safety.check` call, and nothing is resolved or
+//! allocated until a verdict has already come back unsafe AND the path has the
+//! documented auto-memory shape. An ordinary `.git/config` write never reaches
+//! the slow half, where the config dir and this run's project segment are
+//! resolved.
 //!
 //! `core/bash_write_containment.zig` deliberately keeps calling
 //! `path_safety.check` directly. The documented exception is about markdown
@@ -31,6 +37,7 @@
 const std = @import("std");
 const path_safety = @import("path_safety.zig");
 const paths = @import("paths.zig");
+const memory = @import("memory.zig");
 const restricted_mode = @import("restricted_mode.zig");
 const rt = @import("zcode_runtime");
 
@@ -56,12 +63,19 @@ pub fn check(path: []const u8) path_safety.Verdict {
     // dir is resolved: under `--restricted` there is no exception to anchor.
     if (restricted_mode.active()) return verdict;
 
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const config_dir = resolveConfigDir(&buf) orelse return verdict;
+    var config_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_dir = resolveConfigDir(&config_buf) orelse return verdict;
+
+    // The `<project>` of the documented path is THIS run's, not any run's.
+    // Null withdraws the exception rather than widening it to every project's
+    // auto-memory directory -- see `path_safety.Mode.project_dir`.
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_dir = resolveProjectDir(&project_buf) orelse return verdict;
 
     return path_safety.checkWithMode(path, .{
         .restricted = false,
         .config_dir = config_dir,
+        .project_dir = project_dir,
     });
 }
 
@@ -91,6 +105,37 @@ fn resolveConfigDir(buf: []u8) ?[]const u8 {
     return buf[0..home.len];
 }
 
+/// The `projects/<project>` segment THIS run's auto memory is written to,
+/// copied into `buf`.
+///
+/// `core/memory.projectDirSegment` is the single source of it -- the same
+/// function `memoryDirPathForCwd` builds the directory from, so the exception
+/// cannot be granted over a `projects/<other>/memory/` the feature never
+/// writes. `CLAUDE_CODE_PROJECT_DIR_NAME` short-circuits ahead of it so the
+/// common pinned case costs no `getcwd`.
+///
+/// Null on any failure -- a missing cwd, an allocation failure, a segment too
+/// long for the buffer -- which withdraws the exception. So does a process cwd
+/// that is spelled differently from the one the session handed
+/// `memoryDirPathForCwd` (a symlinked checkout, say): the segments then differ,
+/// the exception is not granted, and the write is PROMPTED rather than
+/// silently allowed -- the fail-closed direction.
+fn resolveProjectDir(buf: []u8) ?[]const u8 {
+    if (paths.projectDirNameOverride()) |name| return copyInto(buf, name);
+
+    const cwd = std.process.currentPathAlloc(rt.io, rt.gpa) catch return null;
+    defer rt.gpa.free(cwd);
+    const segment = memory.projectDirSegment(rt.gpa, cwd) catch return null;
+    defer rt.gpa.free(segment);
+    return copyInto(buf, segment);
+}
+
+fn copyInto(buf: []u8, value: []const u8) ?[]const u8 {
+    if (value.len == 0 or value.len > buf.len) return null;
+    @memcpy(buf[0..value.len], value);
+    return buf[0..value.len];
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -100,14 +145,21 @@ const test_helpers = @import("test_helpers.zig");
 /// One throwaway `$HOME` whose `{home}/.zcode` exists, so `paths.resolve`
 /// takes the legacy-home branch and `zcode_home` is pinned, plus a reset
 /// restricted-mode latch.
+///
+/// `project` pins the `projects/<project>` segment through
+/// `CLAUDE_CODE_PROJECT_DIR_NAME`, the same mechanism the bench scenario uses
+/// and the same one `memory.projectDirSegment` reads, so a test does not have
+/// to derive the cwd slug. Null leaves it unset, which is the arm where the
+/// segment IS the cwd slug.
 const Session = struct {
     tmp: std.testing.TmpDir,
     home_override: test_helpers.HomeOverride,
     home: []u8,
 
-    fn init() !Session {
+    fn init(project: ?[]const u8) !Session {
         env.clearOverrides();
         restricted_mode.resetForTest();
+        if (project) |name| try env.setOverride("CLAUDE_CODE_PROJECT_DIR_NAME", name);
         var tmp = testing.tmpDir(.{});
         const home = test_helpers.tmpDirCwd(testing.allocator, &tmp) catch |err| {
             tmp.cleanup();
@@ -141,7 +193,7 @@ test "bench-r26 protected paths: auto-memory markdown is exempt outside restrict
     // as `~/.claude/projects/<project>/memory/`, in a session started without
     // `--restricted`". Auto memory is written by the agent as a session goes
     // on, so without this the feature's own writes hit the bypass-immune floor.
-    var s = try Session.init();
+    var s = try Session.init("bench-memproj");
     defer s.deinit();
 
     const note = try s.path(".zcode/projects/bench-memproj/memory/deploy.md");
@@ -154,7 +206,7 @@ test "bench-r26 protected paths: auto-memory markdown is exempt outside restrict
 }
 
 test "bench-r26 protected paths: --restricted withdraws the auto-memory exception" {
-    var s = try Session.init();
+    var s = try Session.init("bench-memproj");
     defer s.deinit();
 
     const note = try s.path(".zcode/projects/bench-memproj/memory/deploy.md");
@@ -169,7 +221,7 @@ test "bench-r26 protected paths: --restricted withdraws the auto-memory exceptio
 }
 
 test "bench-r26 protected paths: the exception does not widen past the one directory" {
-    var s = try Session.init();
+    var s = try Session.init("p");
     defer s.deinit();
 
     const refused = [_][]const u8{
@@ -213,15 +265,68 @@ test "bench-r26 protected paths: the exception does not widen past the one direc
 test "bench-r26 protected paths: another config dir's auto memory is not exempt" {
     // The exception is anchored on THIS run's resolved config dir. A path that
     // merely has the shape, under someone else's home, is not it.
-    var s = try Session.init();
+    var s = try Session.init("p");
     defer s.deinit();
 
     try testing.expect(!check("/Users/someone-else/.zcode/projects/p/memory/note.md").isSafe());
     try testing.expect(!check("/Users/someone-else/.claude/projects/p/memory/note.md").isSafe());
 }
 
+test "bench-r26 protected paths: another PROJECT's auto memory is not exempt" {
+    // The exception is "the project's auto memory directory" -- the one THIS
+    // session writes to. Accepting any `projects/<anything>/memory/` segment
+    // instead would let a session running in repo A drop markdown into repo
+    // B's auto-memory directory with no prompt and no floor refusal, and that
+    // markdown is loaded as instructions the next time a session runs in repo
+    // B: unprompted cross-project instruction injection, through the gate that
+    // is supposed to hold even in bypass/yolo mode.
+    var s = try Session.init("proj-a");
+    defer s.deinit();
+
+    const mine = try s.path(".zcode/projects/proj-a/memory/deploy.md");
+    defer testing.allocator.free(mine);
+    try testing.expect(check(mine).isSafe());
+
+    const theirs = [_][]const u8{
+        ".zcode/projects/proj-b/memory/deploy.md",
+        ".zcode/projects/proj-b/memory/MEMORY.md",
+        ".zcode/projects/proj-a2/memory/deploy.md",
+        ".zcode/projects/PROJ-A/memory/deploy.md",
+    };
+    for (theirs) |rel| {
+        const abs = try s.path(rel);
+        defer testing.allocator.free(abs);
+        try testing.expect(!check(abs).isSafe());
+    }
+}
+
+test "bench-r26 protected paths: with no override the project segment is this cwd's slug" {
+    // `memory.projectDirSegment` is the single source of the segment, so the
+    // exception cannot be granted over a directory auto memory is not written
+    // to. With no `CLAUDE_CODE_PROJECT_DIR_NAME` that segment is the cwd slug.
+    var s = try Session.init(null);
+    defer s.deinit();
+
+    const cwd = try std.process.currentPathAlloc(rt.io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    const slug = try memory.projectDirSegment(testing.allocator, cwd);
+    defer testing.allocator.free(slug);
+
+    const rel = try std.fmt.allocPrint(testing.allocator, ".zcode/projects/{s}/memory/note.md", .{slug});
+    defer testing.allocator.free(rel);
+    const mine = try s.path(rel);
+    defer testing.allocator.free(mine);
+    try testing.expect(check(mine).isSafe());
+
+    const other_rel = try std.fmt.allocPrint(testing.allocator, ".zcode/projects/{s}-x/memory/note.md", .{slug});
+    defer testing.allocator.free(other_rel);
+    const theirs = try s.path(other_rel);
+    defer testing.allocator.free(theirs);
+    try testing.expect(!check(theirs).isSafe());
+}
+
 test "bench-r26 protected paths: everything else the floor decides is unchanged" {
-    var s = try Session.init();
+    var s = try Session.init("p");
     defer s.deinit();
 
     const refused = [_][]const u8{

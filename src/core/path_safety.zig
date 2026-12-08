@@ -414,6 +414,23 @@ pub const Mode = struct {
     /// tell the auto-memory directory from any other subtree of a config dir,
     /// and the fail-closed answer is to keep refusing.
     config_dir: []const u8 = "",
+    /// The ONE `projects/<project>` segment THIS run's auto memory is written
+    /// to -- `core/memory.projectDirSegment`, i.e.
+    /// `CLAUDE_CODE_PROJECT_DIR_NAME` or the cwd slug.
+    ///
+    /// The documented exception is "the project's auto memory directory", and
+    /// the project is this session's. Accepting any plain segment instead
+    /// would be strictly wider than the feature needs and strictly wider than
+    /// the sentence: a session running in repo A could write
+    /// `{config_dir}/projects/<slug-of-repo-B>/memory/MEMORY.md` unprompted,
+    /// and markdown there is loaded as INSTRUCTIONS the next time a session
+    /// runs in repo B. Cross-project instruction injection is not a hole this
+    /// gate may have, least of all one that holds in bypass/yolo mode.
+    ///
+    /// Empty withdraws the exception, for the same reason an empty
+    /// `config_dir` does: with nothing to compare the segment against there is
+    /// no way to tell this session's auto-memory directory from any other's.
+    project_dir: []const u8 = "",
 };
 
 /// `check`, plus the protected-path exceptions that depend on the session's
@@ -437,36 +454,44 @@ pub fn checkWithMode(path: []const u8, mode: Mode) Verdict {
 /// Is `path` a markdown file in the project auto-memory directory of a session
 /// that is allowed to write there?
 ///
-/// The shape is pinned to the documented one -- `<config dir>/projects/<one
-/// project segment>/memory/<...>.md` -- rather than to "anything under the
-/// config dir with `memory` in it", because the point of the exception is one
-/// directory whose contents the agent authors, not a hole in the config dir.
+/// The shape is pinned to the documented one -- `<config dir>/projects/<THIS
+/// run's project segment>/memory/<...>.md` -- rather than to "anything under
+/// the config dir with `memory` in it", because the point of the exception is
+/// one directory whose contents the agent authors, not a hole in the config
+/// dir.
 ///
-/// Three things keep it from widening into one:
+/// Four things keep it from widening into one:
 ///
 ///   1. Every segment below the config dir must be an ordinary name. That is
 ///      what rules out `..` (which would walk back up into the config dir
 ///      proper) and any dot-directory or dotfile.
-///   2. The leaf must end in `.md`. "Markdown files in the project's auto
+///   2. The project segment must be `mode.project_dir` exactly -- this
+///      session's own, the one `core/memory.projectDirSegment` derives. Any
+///      plain segment would be a licence to write another project's
+///      instruction directory; see `Mode.project_dir`.
+///   3. The leaf must end in `.md`. "Markdown files in the project's auto
 ///      memory directory" -- a `settings.json` or a `hooks.sh` dropped there
 ///      is not one.
-///   3. The remainder below the config dir is run back through `check`. `check`
+///   4. The remainder below the config dir is run back through `check`. `check`
 ///      returns at the FIRST dangerous segment, which here was the config dir
 ///      itself, so without this second pass a nested `LaunchAgents/` or an
 ///      `authorized_keys` inside the auto-memory tree would be excused along
 ///      with it.
 fn isAutoMemoryMarkdown(path: []const u8, mode: Mode) bool {
     if (mode.restricted) return false;
+    // Fail closed: no project segment to compare against, no exception.
+    if (mode.project_dir.len == 0) return false;
 
     const rel = relativeTo(path, mode.config_dir) orelse return false;
     if (!check(rel).isSafe()) return false;
 
     var it = SegmentIterator{ .path = rel };
     if (!nextPlainSegmentEquals(&it, "projects")) return false;
-    // The project directory: one segment, the `<project>` of the documented
-    // path. Its spelling is not checked beyond being an ordinary name -- it is
-    // a cwd slug or whatever `CLAUDE_CODE_PROJECT_DIR_NAME` set.
-    if (nextPlainSegment(&it) == null) return false;
+    // The project directory: exactly one segment, and exactly THIS run's. The
+    // comparison is case-sensitive and whole-segment, like `relativeTo`'s, and
+    // for the same reason -- this is the allow side, where a looser match
+    // excuses more.
+    if (!nextPlainSegmentEquals(&it, mode.project_dir)) return false;
     if (!nextPlainSegmentEquals(&it, "memory")) return false;
 
     // At least one more segment, every one of them an ordinary name, and the
@@ -745,9 +770,9 @@ test "check flags .claude directory" {
 test "bench-r26 checkWithMode: the auto-memory exception, as a pure verdict" {
     // The pure contract, with no environment in play: `core/path_safety_mode.zig`
     // tests the same rule end to end against a real resolved config dir.
-    const unrestricted: Mode = .{ .restricted = false, .config_dir = "/h/.zcode" };
-    const restricted: Mode = .{ .restricted = true, .config_dir = "/h/.zcode" };
-    const anchorless: Mode = .{ .restricted = false, .config_dir = "" };
+    const unrestricted: Mode = .{ .restricted = false, .config_dir = "/h/.zcode", .project_dir = "proj1" };
+    const restricted: Mode = .{ .restricted = true, .config_dir = "/h/.zcode", .project_dir = "proj1" };
+    const anchorless: Mode = .{ .restricted = false, .config_dir = "", .project_dir = "proj1" };
 
     const note = "/h/.zcode/projects/proj1/memory/deploy.md";
     try testing.expect(!check(note).isSafe());
@@ -759,8 +784,8 @@ test "bench-r26 checkWithMode: the auto-memory exception, as a pure verdict" {
 
     // A trailing separator on the anchor is tolerated, and the anchor's case
     // is not.
-    try testing.expect(checkWithMode(note, .{ .config_dir = "/h/.zcode/" }).isSafe());
-    try testing.expect(!checkWithMode(note, .{ .config_dir = "/h/.ZCODE" }).isSafe());
+    try testing.expect(checkWithMode(note, .{ .config_dir = "/h/.zcode/", .project_dir = "proj1" }).isSafe());
+    try testing.expect(!checkWithMode(note, .{ .config_dir = "/h/.ZCODE", .project_dir = "proj1" }).isSafe());
 
     // The exception is one directory, not a hole in the config dir.
     const refused = [_][]const u8{
@@ -779,6 +804,37 @@ test "bench-r26 checkWithMode: the auto-memory exception, as a pure verdict" {
     try testing.expect(!checkWithMode("/h/.ssh/authorized_keys", unrestricted).isSafe());
     try testing.expect(!checkWithMode("repo/.git/config", unrestricted).isSafe());
     try testing.expect(checkWithMode("repo/src/main.zig", unrestricted).isSafe());
+}
+
+test "bench-r26 checkWithMode: the exception is scoped to THIS session's project" {
+    // "Markdown files in THE PROJECT'S auto memory directory" -- one
+    // directory, the one this run writes its own auto memory to, not
+    // `projects/<anything>/memory/`.
+    //
+    // With the `<project>` segment unchecked, a session running in repo A
+    // could write `{config_dir}/projects/<slug-of-repo-B>/memory/MEMORY.md`
+    // with no prompt and no floor refusal -- and markdown there is loaded as
+    // INSTRUCTIONS the next time a session runs in repo B. That is unprompted
+    // cross-project instruction injection through the one gate whose stated
+    // job is to hold even in bypass/yolo mode, and it is wider than both the
+    // documented sentence and anything the feature needs.
+    const mine: Mode = .{ .config_dir = "/h/.zcode", .project_dir = "proj-a" };
+
+    try testing.expect(checkWithMode("/h/.zcode/projects/proj-a/memory/deploy.md", mine).isSafe());
+
+    // Another project's memory directory, under the same config dir.
+    try testing.expect(!checkWithMode("/h/.zcode/projects/proj-b/memory/deploy.md", mine).isSafe());
+    try testing.expect(!checkWithMode("/h/.zcode/projects/proj-b/memory/MEMORY.md", mine).isSafe());
+    // Not a prefix, suffix or case match either: the segment is the segment.
+    try testing.expect(!checkWithMode("/h/.zcode/projects/proj-a2/memory/x.md", mine).isSafe());
+    try testing.expect(!checkWithMode("/h/.zcode/projects/xproj-a/memory/x.md", mine).isSafe());
+    try testing.expect(!checkWithMode("/h/.zcode/projects/PROJ-A/memory/x.md", mine).isSafe());
+
+    // Fail closed: with no project segment to compare against there is no way
+    // to tell this session's auto-memory directory from any other's.
+    const segmentless: Mode = .{ .config_dir = "/h/.zcode" };
+    try testing.expect(!checkWithMode("/h/.zcode/projects/proj-a/memory/deploy.md", segmentless).isSafe());
+    try testing.expect(!checkWithMode("/h/.zcode/projects//memory/deploy.md", segmentless).isSafe());
 }
 
 test "check allows .claude/worktrees structural exception" {
