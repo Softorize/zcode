@@ -16,6 +16,10 @@ const rule_path_glob = @import("rule_path_glob.zig");
 // containment means in the permission store.
 const permission_rules = @import("permission_rules.zig");
 const repo_root_cache = @import("repo_root.zig");
+// `**` is gone in 0.17, and this is the single place in the tree that knows
+// the comptime trick for repeating a string -- used by the size-limit tests
+// below to build an over-sized fixture.
+const comptime_str = @import("comptime_str.zig");
 
 const Candidate = struct {
     name: []const u8,
@@ -42,9 +46,59 @@ pub const InstructionFamily = enum {
 
 const primary_instruction_name = "ZCODE.md";
 
+/// The documented per-file limit, in CHARACTERS, for the instruction files
+/// that load on demand, at a 200K context window.
+///
+/// memory, "Claude ignores the end of my subdirectory CLAUDE.md": "**200K
+/// context window**: 40,000 characters".
+pub const on_demand_char_limit_at_200k: usize = 40_000;
+
+/// The documented per-file character limit for the on-demand instruction
+/// family, for a session whose context window is `context_window` tokens.
+///
+/// The docs give the limit as a two-row table -- "**200K context window**:
+/// 40,000 characters", "**1M context window**: 200,000 characters on Claude
+/// Opus 4.6 and Claude Sonnet 4.6" -- and both rows are the same ratio, one
+/// character per five context tokens. So the table is a straight proportion
+/// and the rule scales to the windows it does not name (a 32K window, a
+/// provider's 128K one), which a hard-coded 40,000 would not: the point of the
+/// limit is that one subdirectory note cannot blow a session's window open, and
+/// 40,000 characters in a 32K window is the whole window.
+///
+/// Deliberately NOT modelled: the "and 150,000 characters on later models" half
+/// of the 1M row. That is a per-model carve-out off a model identifier zcode
+/// does not map to generations, and guessing which models are "later" would be
+/// a worse answer than the proportion for every model on either side of it.
+pub fn onDemandCharLimit(context_window: usize) usize {
+    if (context_window == 0) return on_demand_char_limit_at_200k;
+    return @max(context_window / 5, 1);
+}
+
 pub const DiscoverOptions = struct {
     per_file_cap: usize,
     total_cap: usize,
+    /// The documented per-file CHARACTER limit for the on-demand instruction
+    /// family -- a subdirectory `CLAUDE.md`/`CLAUDE.local.md`, a path-scoped
+    /// `.claude/rules/` file, and anything either of them `@path`-imports.
+    ///
+    /// Separate from `per_file_cap`, and not a second ceiling on top of it, for
+    /// three reasons the docs are explicit about:
+    ///
+    ///   - It is scoped. "The limit applies to these files, which load on
+    ///     demand" -- a project-root CLAUDE.md is not in the list, and it is
+    ///     the one file a repository expects to arrive whole.
+    ///   - It is in characters, not bytes, and is derived from the context
+    ///     window rather than configured (`onDemandCharLimit`). zcode's
+    ///     `per_file_cap` is an internal byte knob with no documented value;
+    ///     this is the documented limit, so for this family it IS the limit.
+    ///   - Reaching it is announced. "That part ends with a note telling Claude
+    ///     to read the rest with the Read tool", which `per_file_cap` has never
+    ///     done -- it just stopped reading, so the model saw instructions that
+    ///     ended mid-sentence with no way to know more existed.
+    ///
+    /// Defaulted so no existing caller has to pass it; production passes the
+    /// run's own window through `onDemandCharLimit`.
+    on_demand_char_limit: usize = on_demand_char_limit_at_200k,
     imports_enabled: bool = true,
     /// "Imported files can recursively import other files, with a maximum
     /// depth of four hops." (memory reference, "Import additional files".)
@@ -508,6 +562,12 @@ fn hashDecisionInputs(opts: DiscoverOptions) u64 {
     // replay an entry set gathered under the other answer.
     h.update(&[_]u8{4});
     h.update(&[_]u8{if (opts.omit_hierarchy) 1 else 0});
+    // The on-demand per-file limit decides how much of a subdirectory
+    // CLAUDE.md is in the entry set, and it is derived from the session's
+    // context window -- which `/model` can change mid-session. A cached entry
+    // set cut to the old window must not be replayed under the new one.
+    h.update(&[_]u8{5});
+    h.update(std.mem.asBytes(&opts.on_demand_char_limit));
     return h.final();
 }
 
@@ -1008,6 +1068,11 @@ fn scanTouchedSubdirectories(
                     omitted_due_budget,
                     &.{},
                     false,
+                    // "`CLAUDE.md` and `CLAUDE.local.md` in a subdirectory of
+                    // the directory where you started Claude Code" -- this
+                    // scan is exactly that family, so it is the one the
+                    // documented per-file character limit governs.
+                    .on_demand,
                 );
 
                 if (total_used.* >= opts.total_cap) return;
@@ -1065,6 +1130,7 @@ fn scanDirectoryCandidates(
             omitted_due_budget,
             &.{},
             false,
+            .at_launch,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -1100,6 +1166,7 @@ fn scanDirectoryCandidates(
             omitted_due_budget,
             &.{},
             false,
+            .at_launch,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -1148,6 +1215,7 @@ fn scanDirectoryCandidates(
             omitted_due_budget,
             &.{},
             false,
+            .at_launch,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -1315,6 +1383,12 @@ fn scanRulesDirectory(
             omitted_due_budget,
             globs_owned,
             true,
+            // A rule with non-trivial `paths:` frontmatter reached here only
+            // because a target matched it, which is the documented on-demand
+            // load ("Path-scoped rules in your project's `.claude/rules/` or
+            // in `~/.claude/rules/`"). An unconditional rule is part of the
+            // launch-time stack and is not in the limited family.
+            if (globs_owned.len != 0) .on_demand else .at_launch,
         );
 
         if (total_used.* >= opts.total_cap) return;
@@ -1640,6 +1714,18 @@ fn addInstructionFile(
     /// Off for CLAUDE.md / ZCODE.md and friends: no frontmatter is documented
     /// for those, so a file that happens to open with `---` is content.
     strip_frontmatter: bool,
+    /// Whether this file is part of the launch-time instruction stack or loads
+    /// ON DEMAND. The documented per-file size limit applies to the on-demand
+    /// family only (`DiscoverOptions.on_demand_char_limit`), so the phase has
+    /// to travel with the file rather than be inferred from its path: a
+    /// `.claude/rules/*.md` file is in the family when its `paths:` frontmatter
+    /// gated it and not when it loads unconditionally, and those are the same
+    /// path in the same directory.
+    ///
+    /// Inherited unchanged by `@path` imports -- "`CLAUDE.md` and
+    /// `CLAUDE.local.md` in a subdirectory ... and the files they import with
+    /// `@path`".
+    scan_phase: InstructionScanPhase,
 ) !void {
     // The globs list is owned by this call. If we bail out before
     // building the entry (dedup, budget, empty content), free it so
@@ -1671,7 +1757,22 @@ fn addInstructionFile(
 
     if (seen_sources.contains(canonical)) return;
 
-    const maybe_content = try readCappedFile(allocator, canonical, opts.per_file_cap);
+    // The documented per-file limit is a CHARACTER count and applies to the
+    // on-demand family only; `per_file_cap` is zcode's own byte knob and keeps
+    // governing the launch-time stack. A codepoint is at most four bytes, so
+    // `limit * 4` bytes always contain the first `limit` characters -- which
+    // makes that the read ceiling, and a file bigger than it one that is
+    // certainly over the limit.
+    const char_limit: ?usize = switch (scan_phase) {
+        .on_demand => opts.on_demand_char_limit,
+        .at_launch => null,
+    };
+    const read_cap = if (char_limit) |limit|
+        (if (limit > std.math.maxInt(usize) / 4) std.math.maxInt(usize) else limit * 4)
+    else
+        opts.per_file_cap;
+
+    const maybe_content = try readCappedFile(allocator, canonical, read_cap);
     if (maybe_content == null) return;
     var content = maybe_content.?;
     errdefer allocator.free(content.bytes);
@@ -1695,6 +1796,30 @@ fn addInstructionFile(
     if (stripped.stripped) {
         allocator.free(content.bytes);
         content.bytes = stripped.bytes;
+    }
+
+    // The documented per-file limit for the on-demand family. Applied here,
+    // after the frontmatter and comment strips, so what is measured and what
+    // reaches the model are the same text -- and before the dedup hash and the
+    // budget accounting, which both describe what entered context.
+    //
+    // "When a subdirectory `CLAUDE.md` or a rules file that loads on demand is
+    // over a per-file size limit, Claude receives only the start of it. That
+    // part ends with a note telling Claude to read the rest with the Read tool,
+    // and until Claude chooses to, the later instructions aren't in its
+    // context." (memory, "Claude ignores the end of my subdirectory
+    // CLAUDE.md".)
+    if (char_limit) |limit| {
+        // Two ways to be over it: more characters than the limit in what was
+        // read, or a file too big for the read ceiling in the first place.
+        const head_len = charPrefixLen(content.bytes, limit);
+        if (head_len != null or content.truncated) {
+            const head = content.bytes[0 .. head_len orelse content.bytes.len];
+            const with_note = try renderTruncatedHead(allocator, head, canonical, limit);
+            allocator.free(content.bytes);
+            content.bytes = with_note;
+            content.truncated = true;
+        }
     }
 
     // Content hash dedup: skip files with identical content at different paths
@@ -1797,10 +1922,70 @@ fn addInstructionFile(
             omitted_due_budget,
             &.{},
             false,
+            // "`CLAUDE.md` and `CLAUDE.local.md` in a subdirectory ... and the
+            // files they import with `@path`": an import is in the limited
+            // family exactly when its importer is, so the phase is inherited
+            // rather than decided again here.
+            scan_phase,
         );
 
         if (total_used.* >= opts.total_cap) return;
     }
+}
+
+/// The byte length of the first `limit` CHARACTERS of `bytes`, or null when
+/// `bytes` holds `limit` characters or fewer (i.e. nothing to cut).
+///
+/// Counts UTF-8 codepoints, which is what `wc -m` -- the command the docs tell
+/// you to check your file with -- counts, and cuts on a codepoint boundary so a
+/// multi-byte character is never split into mojibake. A byte that cannot start
+/// a codepoint is counted as one character on its own: a file that is not valid
+/// UTF-8 still has to be cut somewhere, and a conservative over-count cuts
+/// earlier rather than later.
+fn charPrefixLen(bytes: []const u8, limit: usize) ?usize {
+    var i: usize = 0;
+    var chars: usize = 0;
+    while (i < bytes.len) {
+        if (chars == limit) return i;
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+        i += if (i + len <= bytes.len) len else 1;
+        chars += 1;
+    }
+    return null;
+}
+
+/// Marker the documented read-the-rest note opens with, so the cut is
+/// greppable in a transcript and in a test. Not the whole note: the sentence
+/// after it is what tells the model what to do about it.
+pub const truncated_note_marker = "[instruction-truncated]";
+
+/// `head` plus the note the docs require a cut file's start to end with.
+///
+/// The note names the file and the tool, because that is the whole point of it:
+/// "until Claude chooses to [read the rest], the later instructions aren't in
+/// its context", and a model that is not told which file was cut cannot choose.
+fn renderTruncatedHead(
+    allocator: std.mem.Allocator,
+    head: []const u8,
+    path: []const u8,
+    limit: usize,
+) ![]u8 {
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try buf.writer().writeAll(head);
+    if (head.len != 0 and head[head.len - 1] != '\n') try buf.writer().writeAll("\n");
+    // "Only the start", not "the first N characters": when the file was too
+    // big for the read ceiling and a comment or frontmatter strip then shrank
+    // what was read, the head is shorter than the limit, and a note that
+    // overstated it would be a false claim about what the model holds.
+    try buf.writer().print(
+        "\n" ++ truncated_note_marker ++ " Only the start of `{s}` is above:" ++
+            " the file is over the {d}-character per-file limit for instruction" ++
+            " files that load on demand. Use the Read tool on it before relying" ++
+            " on anything later in it.\n",
+        .{ path, limit },
+    );
+    return buf.toOwnedSlice();
 }
 
 const ReadResult = struct {
@@ -3841,6 +4026,274 @@ test "a subdirectory CLAUDE.md loads only once a file in it is touched" {
         try testing.expect(entriesContainSource(entries, "sub/CLAUDE.md"));
         try testing.expect(entriesContainSource(entries, "sub/deeper/CLAUDE.md"));
     }
+}
+
+test "bench-r26 per-file limit: the documented table is a proportion of the context window" {
+    // memory, "Claude ignores the end of my subdirectory CLAUDE.md": "**200K
+    // context window**: 40,000 characters", "**1M context window**: 200,000
+    // characters". Both documented rows have to come out of the one rule, or
+    // the rule is not the table.
+    try testing.expectEqual(@as(usize, 40_000), onDemandCharLimit(200_000));
+    try testing.expectEqual(@as(usize, 200_000), onDemandCharLimit(1_000_000));
+    // And it scales to the windows the table does not name, which is the point
+    // of deriving it: 40,000 characters in a 32K window is the whole window.
+    try testing.expectEqual(@as(usize, 6_400), onDemandCharLimit(32_000));
+    // An unknown window falls back to the documented 200K row rather than to
+    // zero, which would cut every on-demand file to nothing.
+    try testing.expectEqual(on_demand_char_limit_at_200k, onDemandCharLimit(0));
+}
+
+test "bench-r26 per-file limit: an over-sized subdirectory CLAUDE.md arrives as its start plus a read-the-rest note" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // One file comfortably over a small limit, with a marker at each end.
+    const filler = comptime_str.repeat("subsystem notes line\n", 200);
+    const sub_md = try std.fmt.allocPrint(
+        testing.allocator,
+        "HEAD-MARKER\n{s}TAIL-MARKER\n",
+        .{filler},
+    );
+    defer testing.allocator.free(sub_md);
+
+    try tmp.dir.createDirPath(rt.io, "sub");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "CLAUDE.md", .data = "ROOT-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/CLAUDE.md", .data = sub_md });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/widget.txt", .data = "body\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "widget.txt" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const entries = try discover(testing.allocator, cwd, .{
+        // Deliberately far ABOVE the on-demand limit: the documented limit is
+        // the one that governs this family, so a generous byte knob must not
+        // be what decides the cut.
+        .per_file_cap = 1_000_000,
+        .total_cap = 10_000_000,
+        .on_demand_char_limit = 500,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    // "Claude receives only the start of it."
+    try testing.expect(entriesContainContent(entries, "HEAD-MARKER"));
+    try testing.expect(!entriesContainContent(entries, "TAIL-MARKER"));
+    // "That part ends with a note telling Claude to read the rest with the
+    // Read tool."
+    try testing.expect(entriesContainContent(entries, truncated_note_marker));
+    try testing.expect(entriesContainContent(entries, "Read tool"));
+
+    for (entries) |e| {
+        if (!std.mem.endsWith(u8, e.source, "sub/CLAUDE.md")) continue;
+        try testing.expect(e.truncated);
+        // The note names the file, so the model can act on it.
+        try testing.expect(std.mem.indexOf(u8, e.content, e.source) != null);
+        break;
+    } else return error.NestedEntryMissing;
+
+    // The project-root file is NOT in the limited family -- "The limit applies
+    // to these files, which load on demand" -- so it is untouched.
+    for (entries) |e| {
+        if (!std.mem.endsWith(u8, e.source, "/CLAUDE.md")) continue;
+        if (std.mem.endsWith(u8, e.source, "sub/CLAUDE.md")) continue;
+        try testing.expect(!e.truncated);
+        try testing.expect(std.mem.indexOf(u8, e.content, truncated_note_marker) == null);
+    }
+}
+
+test "bench-r26 per-file limit: an on-demand file under the limit is untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    try tmp.dir.createDirPath(rt.io, "sub");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "sub/CLAUDE.md",
+        .data = "HEAD-MARKER\nshort and specific\nTAIL-MARKER\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/widget.txt", .data = "body\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "widget.txt" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 1_000_000,
+        .total_cap = 10_000_000,
+        .on_demand_char_limit = 40_000,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainContent(entries, "TAIL-MARKER"));
+    try testing.expect(!entriesContainContent(entries, truncated_note_marker));
+}
+
+test "bench-r26 per-file limit: it is counted in characters, on a codepoint boundary" {
+    // The docs say to check a file with `wc -m`, which counts characters -- and
+    // a cut made in bytes would split a multi-byte character into mojibake the
+    // model then reads as an instruction.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    // 300 three-byte characters: 300 characters, 900 bytes. Under a
+    // 400-character limit, over a 400-BYTE one.
+    const body = comptime_str.repeat("\u{4e2d}", 300);
+    try tmp.dir.createDirPath(rt.io, "sub");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/CLAUDE.md", .data = body ++ "TAIL-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/widget.txt", .data = "body\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "widget.txt" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 1_000_000,
+            .total_cap = 10_000_000,
+            .on_demand_char_limit = 400,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        // 311 characters is under 400, so nothing is cut even though the file
+        // is 911 bytes.
+        try testing.expect(entriesContainContent(entries, "TAIL-MARKER"));
+        try testing.expect(!entriesContainContent(entries, truncated_note_marker));
+    }
+
+    {
+        const entries = try discover(testing.allocator, cwd, .{
+            .per_file_cap = 1_000_000,
+            .total_cap = 10_000_000,
+            .on_demand_char_limit = 100,
+            .target_paths = &targets,
+        });
+        defer freeEntries(testing.allocator, entries);
+        try testing.expect(!entriesContainContent(entries, "TAIL-MARKER"));
+        try testing.expect(entriesContainContent(entries, truncated_note_marker));
+        for (entries) |e| {
+            if (!std.mem.endsWith(u8, e.source, "sub/CLAUDE.md")) continue;
+            // 100 characters at three bytes each, and not one byte more: a cut
+            // inside a sequence would leave an invalid prefix.
+            try testing.expect(std.mem.startsWith(u8, e.content, comptime_str.repeat("\u{4e2d}", 100)));
+            try testing.expect(std.unicode.utf8ValidateSlice(e.content));
+            break;
+        } else return error.NestedEntryMissing;
+    }
+}
+
+test "bench-r26 per-file limit: charPrefixLen counts characters and never splits one" {
+    try testing.expectEqual(@as(?usize, null), charPrefixLen("abc", 3));
+    try testing.expectEqual(@as(?usize, null), charPrefixLen("abc", 4));
+    try testing.expectEqual(@as(?usize, 2), charPrefixLen("abc", 2));
+    try testing.expectEqual(@as(?usize, 0), charPrefixLen("abc", 0));
+    // Three-byte characters: two of them are six bytes.
+    try testing.expectEqual(@as(?usize, 6), charPrefixLen("\u{4e2d}\u{4e2d}\u{4e2d}", 2));
+    try testing.expectEqual(@as(?usize, null), charPrefixLen("\u{4e2d}\u{4e2d}", 2));
+    // A truncated sequence at the end is still counted as one character rather
+    // than running off the slice.
+    try testing.expectEqual(@as(?usize, null), charPrefixLen("a\xe4\xb8", 3));
+}
+
+test "bench-r26 per-file limit: a path-scoped rule is in the family, an unconditional one is not" {
+    // "The limit applies to these files, which load on demand: ... Path-scoped
+    // rules in your project's `.claude/rules/`". An unconditional rule is part
+    // of the launch-time stack and is not in the list.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const filler = comptime_str.repeat("rule body line\n", 100);
+
+    try tmp.dir.createDirPath(rt.io, ".claude/rules");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/scoped.md",
+        .data = "---\npaths: src/**\n---\nSCOPED-HEAD\n" ++ filler ++ "SCOPED-TAIL\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".claude/rules/always.md",
+        .data = "ALWAYS-HEAD\n" ++ filler ++ "ALWAYS-TAIL\n",
+    });
+    try tmp.dir.createDirPath(rt.io, "src");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "src/app.zig", .data = "// code\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "src", "app.zig" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 1_000_000,
+        .total_cap = 10_000_000,
+        .on_demand_char_limit = 400,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainContent(entries, "SCOPED-HEAD"));
+    try testing.expect(!entriesContainContent(entries, "SCOPED-TAIL"));
+    try testing.expect(entriesContainContent(entries, truncated_note_marker));
+
+    try testing.expect(entriesContainContent(entries, "ALWAYS-HEAD"));
+    try testing.expect(entriesContainContent(entries, "ALWAYS-TAIL"));
+}
+
+test "bench-r26 per-file limit: a file a subdirectory CLAUDE.md imports inherits it" {
+    // "`CLAUDE.md` and `CLAUDE.local.md` in a subdirectory of the directory
+    // where you started Claude Code, and the files they import with `@path`".
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    const filler = comptime_str.repeat("imported detail line\n", 100);
+
+    try tmp.dir.createDirPath(rt.io, "sub");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/CLAUDE.md", .data = "SUB-HEAD\n@./detail.md\n" });
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "sub/detail.md",
+        .data = "IMPORT-HEAD\n" ++ filler ++ "IMPORT-TAIL\n",
+    });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sub/widget.txt", .data = "body\n" });
+
+    const touched = try std.fs.path.join(testing.allocator, &.{ cwd, "sub", "widget.txt" });
+    defer testing.allocator.free(touched);
+    const targets = [_][]const u8{ cwd, touched };
+
+    const entries = try discover(testing.allocator, cwd, .{
+        .per_file_cap = 1_000_000,
+        .total_cap = 10_000_000,
+        .on_demand_char_limit = 400,
+        .target_paths = &targets,
+    });
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expect(entriesContainSource(entries, "sub/detail.md"));
+    try testing.expect(entriesContainContent(entries, "IMPORT-HEAD"));
+    try testing.expect(!entriesContainContent(entries, "IMPORT-TAIL"));
+}
+
+test "bench-r26 per-file limit: it is part of the discovery cache key" {
+    // The limit is derived from the context window, which `/model` can change
+    // mid-session, so a cached entry set cut to the old window must not be
+    // replayed under the new one.
+    const base: DiscoverOptions = .{ .per_file_cap = 1, .total_cap = 1 };
+    var small = base;
+    small.on_demand_char_limit = 40_000;
+    var large = base;
+    large.on_demand_char_limit = 200_000;
+
+    env.clearOverrides();
+    defer env.clearOverrides();
+
+    try testing.expect(hashDecisionInputs(small) != hashDecisionInputs(large));
+    try testing.expectEqual(hashDecisionInputs(small), hashDecisionInputs(small));
 }
 
 test "claudeMdExcludes skips an instruction file by exact path and by glob" {
