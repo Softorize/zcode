@@ -137,7 +137,7 @@ pub const builtin_schemas = [_]types.ToolSchema{
     .{
         .name = "Glob",
         .description = desc.GLOB,
-        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \\\"undefined\\\" or \\\"null\\\" - simply omit it for the default behavior. Must be a valid directory path if provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Defaults to 200. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
+        .json_schema = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"The glob pattern to match files against\"},\"path\":{\"type\":\"string\",\"description\":\"The directory to search in. If not specified, the current working directory will be used. IMPORTANT: Omit this field to use the default directory. DO NOT enter \\\"undefined\\\" or \\\"null\\\" - simply omit it for the default behavior. Must be a valid directory path if provided.\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Maximum number of matching paths to return. Results are capped at 100 regardless; a smaller value narrows further. Use smaller values for large codebases.\"}},\"required\":[\"pattern\"]}",
         .usage_hint = desc.GLOB_USAGE,
         .is_read_only = true,
     },
