@@ -7061,6 +7061,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var file_suggestion_data_loaded = false;
     var dynamic_command_suggestions = DynamicCommandSuggestionCache.init(allocator);
     defer dynamic_command_suggestions.deinit(allocator);
+    // False means "this cache does not describe the slash query currently in
+    // the input box". See the gather site below for why it cannot be left to
+    // the footer tick.
+    var dynamic_command_suggestions_loaded = false;
     var dynamic_reference_suggestions = DynamicCommandSuggestionCache.init(allocator);
     defer dynamic_reference_suggestions.deinit(allocator);
     var prompt_attachments = repl_attachments_mod.Store.init(allocator);
@@ -7278,19 +7282,46 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     options.footer_agent_state = fetchCompactFooterState(allocator, handler, "__agent_footer_state", footer_agent_state_buf[0..]);
                     options.footer_tmux_state = fetchCompactFooterState(allocator, handler, "__tmux_footer_state", footer_tmux_state_buf[0..]);
                     options.footer_worktree_state = fetchCompactFooterState(allocator, handler, "__worktree_footer_state", footer_worktree_state_buf[0..]);
-                    if (repl_input_mod.slashAutocompleteQuery(input_buf.items()) != null) {
-                        dynamic_command_suggestions.clear(allocator);
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_agents");
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_teams");
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_commands");
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_skills");
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_mcp");
-                        dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_shell_bins");
-                    }
+                    // The tick only INVALIDATES the command cache; the gather
+                    // itself happens below, as soon as a slash query is being
+                    // typed. Re-gathering here is what made the custom-command
+                    // list up to a second stale -- and, worse, arbitrarily
+                    // stale, because this tick only runs when the input loop
+                    // iterates and the loop blocks until a key arrives.
+                    dynamic_command_suggestions_loaded = false;
                     if (extractReferenceToken(input_buf.items(), input_cursor) != null) {
                         dynamic_reference_suggestions.clear(allocator);
                         dynamic_reference_suggestions.appendFromCommand(allocator, handler, "__prompt_reference_suggestions");
                     }
+                }
+                // Gather the workspace's own commands, agents, skills and MCP
+                // tools the moment a slash query is active, not on the footer
+                // refresh tick. The gathered lists do not depend on the query
+                // text -- `collectCommandSuggestions` does the filtering -- so
+                // one gather per slash query is enough, and the tick above
+                // only drops the cache so a command file added mid-session
+                // still turns up.
+                //
+                // Doing it on the tick instead was load-bearing for the wrong
+                // reason: this loop iterates only when a key arrives (the
+                // input read blocks), so a once-a-second tick can be skipped
+                // for as long as the user pauses. Every key was then resolved
+                // against the suggestion state computed BEFORE that pause --
+                // `prompt_context` included -- so a settle before Tab made no
+                // difference at all and Tab saw an empty suggestion list for a
+                // command that was plainly on screen.
+                const slash_query_active = repl_input_mod.slashAutocompleteQuery(input_buf.items()) != null;
+                if (!slash_query_active) {
+                    dynamic_command_suggestions_loaded = false;
+                } else if (!dynamic_command_suggestions_loaded) {
+                    dynamic_command_suggestions_loaded = true;
+                    dynamic_command_suggestions.clear(allocator);
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_agents");
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_teams");
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_commands");
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_skills");
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_mcp");
+                    dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_shell_bins");
                 }
                 const command_suggestions = collectCommandSuggestions(input_buf.items(), &dynamic_command_suggestions);
                 const slash_suggestion_count = syncCommandSuggestionSelection(
@@ -8891,12 +8922,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         }
                         // NOT the place for the documented "Press `Up` from
                         // the first line of the input box to take back the
-                        // queued messages and commands"
-                        // (bench tui `up-takes-back-a-queued-message-so-it-is-never-sent`,
-                        // which zcode fails). Two reasons, both load-bearing,
-                        // recorded here so the next attempt does not start by
-                        // patching this branch as a first draft of this change
-                        // did:
+                        // queued messages and commands". That lives in
+                        // `SpinnerState.takeBackQueuedPromptsLocked`, answered
+                        // from the spinner's own key poll. Two reasons, both
+                        // load-bearing, recorded here so nobody moves it back:
                         //
                         //   * a message queued MID-TURN never reaches this
                         //     loop. The composer is blocked inside

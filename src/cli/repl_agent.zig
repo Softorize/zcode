@@ -5,6 +5,7 @@ const repl_spinner_mod = @import("repl_spinner.zig");
 const repl_edit_mod = @import("repl_edit.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_tool_detail = @import("repl_tool_detail.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 
 const streaming_md_options = .{
     .color_enabled = true,
@@ -142,6 +143,8 @@ pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
         }
     }
 
+    state.stream_last_chunk_ns = clock.nowNanos();
+
     // Also accumulate filtered text in transcript buffer for scrollback
     const t_remaining = state.stream_transcript_buf.len - state.stream_transcript_len;
     const t_copy = @min(filtered.len, t_remaining);
@@ -155,6 +158,122 @@ pub fn flushStreamToScreen(state: *SpinnerState) void {
     // Like Claude Code: only display complete lines (truncate at last \n).
     // Incomplete final line stays in buffer until more tokens arrive.
     flushStreamImpl(state, false);
+}
+
+/// How long the stream has to be quiet mid-line before the unfinished line is
+/// painted anyway. Short enough that a stalled reply shows up while the user
+/// is still waiting for it, long enough that a stream arriving token by token
+/// is still painted a whole styled line at a time.
+pub const STREAM_PARTIAL_REPAINT_STALL_NS: i128 = 250 * std.time.ns_per_ms;
+
+/// Whether `repaintStalledStreamLine` has anything to do at `now_ns`. Split
+/// out from the writing so the rule is testable without a terminal.
+pub fn shouldRepaintStalledStreamLine(state: *const SpinnerState, now_ns: i128) bool {
+    if (state.stream_buf_len == 0) return false;
+    const content = state.stream_buf[0..state.stream_buf_len];
+    // A complete line is the real flush's job; it styles it properly.
+    if (std.mem.findScalar(u8, content, '\n') != null) return false;
+    // Already on screen, unchanged: the stall condition stays true for as
+    // long as the stream is quiet, so without this the same bytes would be
+    // rewritten on every frame tick.
+    if (state.stream_partial_painted_len == content.len) return false;
+    return now_ns - state.stream_last_chunk_ns >= STREAM_PARTIAL_REPAINT_STALL_NS;
+}
+
+/// The stalled line, cut to the single row `repaintStalledStreamLine` paints
+/// it on. `cols` is the terminal width; the preview stops one column short of
+/// it so no terminal is left holding a pending wrap.
+///
+/// The clamp is what makes the preview safe to write at an absolute position
+/// with no scroll region. `flushStreamImpl`'s multi-line path sets
+/// `\x1b[1;{scroll_bottom}r` first precisely so wrapped output cannot bleed
+/// into the composer chrome; an unclamped preview had neither, and a prose
+/// paragraph -- one logical line until the model emits `\n\n`, with a quiet
+/// quarter second mid-paragraph being entirely ordinary -- wrapped from the
+/// content row down over the spinner, the composer border and the footer,
+/// then scrolled the whole screen once it reached the last row. Because this
+/// can now only ever paint one row, the single-row erase in
+/// `eraseStalledStreamLine` is enough to take it all back.
+pub fn buildStalledStreamPreview(out: []u8, content: []const u8, cols: usize) []const u8 {
+    return repl_spinner_mod.buildOneRowPreview(out, content, cols -| 1);
+}
+
+/// Paint the newline-less tail of the stream buffer, so a reply that has not
+/// produced a `\n` yet is visible while the turn is still running.
+///
+/// `flushStreamImpl` deliberately emits only up to the last newline: markdown
+/// styling is decided per line, so emitting half a line would commit to a
+/// style run before the line that determines it exists. The cost was that a
+/// reply containing NO newline -- a one-line answer, or merely the first
+/// sentence of a longer one -- stayed completely invisible until the turn
+/// ended and `replEndStream` hard-flushed it. On a slow model that means the
+/// answer had already arrived and the user was still watching a spinner, and
+/// anything that waits to SEE the reply before acting (taking a queued
+/// message back, for instance) had no window left to act in.
+///
+/// The compromise is to keep the bytes in the buffer and repaint them in
+/// place, unstyled, only once the stream has gone quiet. Nothing is consumed,
+/// so the eventual real flush still emits the whole line with its styling and
+/// overwrites this preview; and because a fast stream never stalls, it keeps
+/// paying nothing. The row is cleared before each repaint, so repainting the
+/// same growing line is idempotent, and the preview is cut to that one row so
+/// it can never reach the chrome around it.
+pub fn repaintStalledStreamLine(state: *SpinnerState) void {
+    if (!shouldRepaintStalledStreamLine(state, clock.nowNanos())) return;
+    const content = state.stream_buf[0..state.stream_buf_len];
+
+    // Cut to the row it is painted on: see `buildStalledStreamPreview`. The
+    // buffer is `stream_buf`-sized plus the ellipsis the cut appends.
+    var preview_buf: [
+        @typeInfo(@TypeOf(state.stream_buf)).array.len +
+            repl_spinner_mod.PREVIEW_ELLIPSIS.len
+    ]u8 = undefined;
+    const preview = buildStalledStreamPreview(&preview_buf, content, repl_spinner_mod.terminalCols());
+    if (preview.len == 0) return;
+
+    const stdout_handle = std.Io.File.stdout().handle;
+    if (state.use_fullscreen) {
+        // Same row flushStreamImpl writes its content to, addressed
+        // absolutely and with the cursor restored afterwards so the composer
+        // and the spinner line are left alone.
+        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
+        const content_row = if (composer_top > 2) composer_top - 2 else 1;
+        var seq_buf: [64]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K", .{content_row}) catch return;
+        _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
+        _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
+        _ = std.c.write(stdout_handle, ("\x1b8").ptr, ("\x1b8").len);
+    } else {
+        // Inline mode has no addressable content row: the partial line is
+        // the last thing written, so rewind to the start of it instead. The
+        // same clamp applies -- a wrapped preview would leave its earlier
+        // rows in the scrollback for the `\r\x1b[2K` erase to miss, and the
+        // styled flush would then duplicate the text below them.
+        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+        _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
+    }
+    // The SOURCE length, not the painted length: it is what
+    // `shouldRepaintStalledStreamLine` compares to spot a line that has grown
+    // since the last repaint. A line that has outgrown the row repaints the
+    // same visible text, which costs one write per stall and keeps the "a
+    // preview is showing" flag honest for the erase.
+    state.stream_partial_painted_len = content.len;
+}
+
+/// Undo `repaintStalledStreamLine`'s preview. No-op when none is showing.
+fn eraseStalledStreamLine(state: *SpinnerState) void {
+    if (state.stream_partial_painted_len == 0) return;
+    state.stream_partial_painted_len = 0;
+    const stdout_handle = std.Io.File.stdout().handle;
+    if (state.use_fullscreen) {
+        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
+        const content_row = if (composer_top > 2) composer_top - 2 else 1;
+        var seq_buf: [64]u8 = undefined;
+        const seq = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K\x1b8", .{content_row}) catch return;
+        _ = std.c.write(stdout_handle, (seq).ptr, (seq).len);
+    } else {
+        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    }
 }
 
 fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
@@ -205,6 +324,13 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
         }
         break :blk styled_buf[0..styled_stream.end];
     };
+
+    // Erase the unstyled stall preview, if one is showing, BEFORE the styled
+    // emit below. Without this the fullscreen path's scroll moves the preview
+    // row up out of the way and leaves it in the transcript as a duplicate of
+    // the line about to be written, and the inline path appends the styled
+    // line after the preview instead of over it.
+    eraseStalledStreamLine(state);
 
     if (state.use_fullscreen) {
         // Scroll region ends one row above the thinking line so chat
@@ -502,4 +628,78 @@ test "repl_agent progress callbacks are reachable" {
     try testing.expect(@TypeOf(replEndStream) == @TypeOf(replEndStream));
     try testing.expect(@TypeOf(replEmitToolOutput) == @TypeOf(replEmitToolOutput));
     try testing.expect(@TypeOf(replEmitDiffBlock) == @TypeOf(replEmitDiffBlock));
+}
+
+// bench-r26: a reply with no newline in it was held in `stream_buf` for the
+// whole turn, because `flushStreamImpl` emits only up to the last `\n`. The
+// user watched a spinner while the answer sat in a buffer, and anything that
+// waits to SEE the reply before acting had no window left.
+test "a stalled newline-less line is painted, a live one is left to the real flush" {
+    var state: SpinnerState = .{};
+    const text = "a one line answer";
+    @memcpy(state.stream_buf[0..text.len], text);
+    state.stream_buf_len = text.len;
+    state.stream_last_chunk_ns = 1_000_000_000;
+
+    // Still arriving: leave it alone so the line is painted once, styled.
+    try testing.expect(!shouldRepaintStalledStreamLine(&state, 1_000_000_000));
+    try testing.expect(!shouldRepaintStalledStreamLine(
+        &state,
+        1_000_000_000 + STREAM_PARTIAL_REPAINT_STALL_NS - 1,
+    ));
+
+    // Gone quiet mid-line: show what arrived.
+    const stalled_at = 1_000_000_000 + STREAM_PARTIAL_REPAINT_STALL_NS;
+    try testing.expect(shouldRepaintStalledStreamLine(&state, stalled_at));
+
+    // Once painted, the same bytes are not rewritten every frame...
+    state.stream_partial_painted_len = text.len;
+    try testing.expect(!shouldRepaintStalledStreamLine(&state, stalled_at));
+    // ...but a longer line that then stalls again is.
+    const more = " plus more";
+    @memcpy(state.stream_buf[text.len..][0..more.len], more);
+    state.stream_buf_len += more.len;
+    try testing.expect(shouldRepaintStalledStreamLine(&state, stalled_at));
+}
+
+test "a complete line is never previewed unstyled" {
+    var state: SpinnerState = .{};
+    const text = "line one\npartial";
+    @memcpy(state.stream_buf[0..text.len], text);
+    state.stream_buf_len = text.len;
+    state.stream_last_chunk_ns = 0;
+    // There is a `\n` in the buffer, so flushStreamImpl has styled output to
+    // emit and owns the screen; previewing here would duplicate it.
+    try testing.expect(!shouldRepaintStalledStreamLine(&state, STREAM_PARTIAL_REPAINT_STALL_NS * 10));
+}
+
+test "an empty stream buffer has nothing to preview" {
+    var state: SpinnerState = .{};
+    try testing.expect(!shouldRepaintStalledStreamLine(&state, STREAM_PARTIAL_REPAINT_STALL_NS * 10));
+}
+
+// bench-r26 fix-up: the preview is written at an absolute cursor position
+// with no scroll region, so it MUST fit the row it is given. A paragraph is
+// one logical line until the model emits `\n\n`, and a >=250ms gap mid
+// paragraph is ordinary, so the unclamped write wrapped from the content row
+// down over the spinner, the composer border and the footer -- and scrolled
+// the whole screen once it reached the last row -- while the single-row erase
+// left the overflow behind as a stale duplicate of the line the real styled
+// flush was about to emit.
+test "a stalled preview of a long paragraph stays inside one row" {
+    const paragraph: [600]u8 = @splat('p');
+    var out: [1024]u8 = undefined;
+    const preview = buildStalledStreamPreview(&out, &paragraph, 80);
+    // One spare column: writing the last cell of a row leaves some terminals
+    // with a pending wrap that the next byte written would act on.
+    try testing.expect(wcwidth.displayWidth(preview) <= 79);
+    try testing.expect(std.mem.findScalar(u8, preview, '\n') == null);
+}
+
+test "a stalled preview short enough for the row is painted whole" {
+    var out: [1024]u8 = undefined;
+    try testing.expectEqualStrings(
+        "a one line answer",
+        buildStalledStreamPreview(&out, "a one line answer", 80),
+    );
 }
