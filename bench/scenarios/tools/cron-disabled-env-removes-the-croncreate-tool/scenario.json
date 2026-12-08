@@ -1,0 +1,62 @@
+{
+  "id": "cron-disabled-env-removes-the-croncreate-tool",
+  "category": "tools",
+  "title": "CLAUDE_CODE_DISABLE_CRON takes CronCreate out of the advertised tool set",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_DISABLE_CRON: 'Set to 1 to disable session-scoped scheduled tasks. The /loop skill and CronCreate become unavailable and any already-scheduled tasks stop firing'. CronCreate is not in the default headless tool set, so --tools names it: that is the documented way to keep a deferred built-in, and it makes the assertion non-vacuous -- the tool is asked for and still has to be absent. A container or CI image that must not let a session arm a timer is the case this covers.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--tools",
+      "CronCreate,Read,Bash"
+    ],
+    "env": {
+      "CLAUDE_CODE_DISABLE_CRON": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "CronCreate"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

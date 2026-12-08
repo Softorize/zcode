@@ -2,6 +2,7 @@ const std = @import("std");
 const std_io = @import("core/std_io.zig");
 const rt = @import("zcode_runtime");
 const clock = @import("core/clock.zig");
+const rng = @import("core/rng.zig");
 const uuid = @import("core/uuid.zig");
 const retry_after = @import("core/retry_after.zig");
 const backoff = @import("core/backoff.zig");
@@ -10,7 +11,9 @@ const wire_limits = @import("core/wire_limits.zig");
 const prompt_cache_ttl = @import("core/prompt_cache_ttl.zig");
 const env_budgets = @import("core/env_budgets.zig");
 const reactive_compaction = @import("core/reactive_compaction.zig");
+const wire_protocol = @import("core/wire_protocol.zig");
 const max_tokens_overflow = @import("core/max_tokens_overflow.zig");
+const thinking_probe = @import("core/thinking_probe.zig");
 const env_mod = @import("core/env.zig");
 
 const types = @import("core/types.zig");
@@ -352,6 +355,13 @@ pub fn pushRecentOutcome(
     snapshot.recent_tool_outcomes = out;
 }
 
+/// Compact `history` unconditionally (the threshold is forced to 0 below), and
+/// report whether anything was actually rewritten.
+///
+/// `true` means the snapshot was swapped for the new summary and a
+/// `compact_boundary` marker was appended. `false` means `maybeCompact` found
+/// nothing to collapse and this call left both untouched -- the caller must not
+/// announce a compaction that did not happen, and must not keep paying for one.
 pub fn forceCompaction(
     history: *History,
     snapshot: *types.SessionSnapshot,
@@ -365,7 +375,7 @@ pub fn forceCompaction(
     // in-turn auto-compaction control action; "manual" is the explicit
     // `/compact` command. Threaded into the structured boundary marker below.
     trigger: types.CompactTrigger,
-) !void {
+) !bool {
     const allocator = history.allocator;
     var budget = types.BudgetPlan.init(
         model_context_window,
@@ -388,15 +398,73 @@ pub fn forceCompaction(
     var result = try compaction.maybeCompact(allocator, history.view(), budget, summarizer, custom_instructions);
     defer result.deinit(allocator);
 
-    if (!result.did_compact) return;
+    // `false` means "this rewrote nothing": no snapshot swap, no boundary
+    // marker. The caller needs that answer -- a compaction that freed nothing
+    // must not be announced as one, and must not be paid for again -- so it is
+    // RETURNED rather than inferred from the absence of an error.
+    if (!result.did_compact) return false;
 
     // Clone first, then swap: if cloneSnapshot OOMs after we've
     // already freed `snapshot.*`, we would leave dangling slice
     // headers that the next tool call or deinit dereferences. Same
     // pattern as the /resume fix in repl_commands.zig (pass 4/17).
-    const new_snapshot = try cloneSnapshot(allocator, &result.snapshot);
+    //
+    // `carryStructuredStores` is what keeps this an install of a SUMMARY
+    // rather than a reset of the session: the compaction result cannot speak
+    // for the TodoWrite store or sticky skill activation (it was handed a
+    // history, not the live snapshot), so those buckets come from the
+    // snapshot being replaced. Without it, `/compact` -- and the auto control
+    // action -- silently deleted the session's todo list. The merged value
+    // borrows from `snapshot.*`, so the clone has to happen before the free,
+    // which it already did.
+    const merged = compaction.carryStructuredStores(result.snapshot, snapshot);
+    const new_snapshot = try cloneSnapshot(allocator, &merged);
     freeSnapshot(allocator, snapshot.*);
     snapshot.* = new_snapshot;
+
+    // "/compact [instructions] -- Free up context by summarizing the
+    // conversation so far" (code.claude.com/docs/en/commands). The summary
+    // REPLACES the conversation; it does not sit beside it.
+    //
+    // This step was missing, and its absence made the MANUAL command a no-op
+    // on the wire: the snapshot was swapped and a boundary marker was
+    // appended while `history` was left exactly as it was, so the next
+    // request carried the summary AND every turn the summary had just
+    // replaced. Nothing was freed, and a prompt the user had explicitly
+    // compacted away was still on the wire. The surrounding code already
+    // assumed otherwise -- `forceKeepWindowCompaction` right below says
+    // "the in-memory history is replaced with the kept verbatim window",
+    // and `restorePostCompactFiles` exists because "a compaction collapses
+    // the conversation to a summary, so the model loses the actual content
+    // of files it recently read", which can only be true if it does.
+    //
+    // MANUAL ONLY, because `.auto` is a different operation on a different
+    // conversation. `forceCompactionWithTrigger("auto")` fires at the top of
+    // a request build and on the `.compact` control action, both INSIDE the
+    // round loop (agent_runtime.zig), where history already holds the
+    // in-flight turn: the user's own prompt, the assistant turns that called
+    // tools, and the `.tool` results. Discarding that would take the question
+    // the model is mid-way through answering away from it, leaving a boundary
+    // marker and a keyword-extracted summary in its place. The auto path
+    // frees its context on the wire through the per-request
+    // `compaction.maybeCompact` inside `prompt_engine.build` instead, which
+    // is a transform of the rendered request rather than of the record.
+    //
+    // The summary survives in `snapshot.handoff_summary` (set by
+    // `maybeCompact` to the same text as `conversation_summary`), which
+    // every request renders into its WORKING_CONTEXT -- so the conversation
+    // after a manual compaction is the summary, which is the whole contract.
+    // Asserted rather than assumed: a `did_compact` result always carries a
+    // non-empty one (an empty one belongs to `withoutCompaction`, which
+    // returned above), and nothing is discarded without it.
+    //
+    // In-memory only. The on-disk transcript stays append-only and keeps
+    // every turn: it is the record a `--resume` replays, and the boundary
+    // marker appended just below is what tells the loader where the
+    // compaction fell.
+    if (trigger == .manual and snapshot.handoff_summary.len > 0) {
+        history.truncateFrom(0);
+    }
 
     // Phase 8 (compaction-14): append a structured compact-boundary marker
     // instead of the bare "Conversation compacted by control action." note. The
@@ -419,6 +487,7 @@ pub fn forceCompaction(
         try allocator.dupe(u8, "compact_boundary trigger=auto pre_tokens=0 tools= head= anchor= tail=");
     defer allocator.free(marker);
     try history.append(session_id, .system, marker);
+    return true;
 }
 
 /// Opt-in bounded keep-window compaction (compaction-11, Task 13)
@@ -534,6 +603,10 @@ pub fn recordResponseUsage(
     // is a few hundred tokens no matter how large the conversation is.
     token_status.last_cache_read_tokens = cache_read_tokens;
     token_status.last_cache_creation_tokens = cache_creation_tokens;
+    // Which response the `last_*` snapshot above describes. Bumped here, at
+    // the single place a response's usage is recorded, so the sequence number
+    // and the counts it labels can never disagree.
+    token_status.responses += 1;
 }
 
 pub fn statusMetrics(
@@ -584,9 +657,12 @@ pub fn callModel(
     current_reporter: ?repl.ProgressReporter,
     request: types.ModelRequest,
     // When non-null and the active model is overloaded MAX_CONSECUTIVE_529 times
-    // in a row AND a distinct `fallback_model` is configured, the chosen
-    // fallback model name is written here and `error.FallbackTriggered` is
-    // surfaced so the caller can announce the swap and retry once. Borrowed from
+    // in a row AND `fallback_model` still holds a chain entry after the active
+    // model, that next entry is written here and `error.FallbackTriggered` is
+    // surfaced so the caller can announce the swap and retry on it. The caller
+    // re-enters with the new active model, so a multi-entry chain is walked one
+    // entry per overload burst; once the active model is the chain's last entry
+    // `pick` answers null and the overload surfaces normally. Borrowed from
     // cfg.fallback_model (config-owned, stable for the session): do NOT free it.
     fallback_out: ?*?[]const u8,
     // When non-null and the request succeeded only after at least one reactive
@@ -607,15 +683,63 @@ pub fn callModel(
     try common.checkCancelled();
 
     // Gate the active model against the availableModels allowlist before the
-    // first API call. Fail closed with a helpful message (not a panic) when the
-    // model is not allowed. An unset/empty allowlist allows everything
-    // (documented zcode deviation), so this is a no-op for most users.
-    if (!try model_allowlist.isAllowed(allocator, active_model, cfg.available_models)) {
-        std.log.err(
-            "model '{s}' is not in the availableModels allowlist; refusing API call",
-            .{active_model},
-        );
-        return error.ModelNotAllowed;
+    // first API call. An unset/empty allowlist allows everything (documented
+    // zcode deviation), so this is a no-op for most users.
+    //
+    // This is a BACKSTOP, not the policy. Every place a model is selected
+    // narrows it to the list already (`config_parse.constrainModelsToAllowlist`
+    // for the session's own model, and `AgentRuntime.normalizeActiveModel` --
+    // reached from `activateAgentByName` for an agent definition's `model:` and
+    // from `applyModelOverride` for the model Claude passes with an Agent call,
+    // the `CLAUDE_CODE_SUBAGENT_MODEL` default and a fallback hop), because
+    // `availableModels` is documented as a constraint on selection -- "a model
+    // outside it can't be selected" -- and refusing the run is not what that
+    // describes. A model still arriving here outside the list means some route
+    // reached the wire without passing a selection gate, and the two keys part
+    // ways on what to do about it:
+    //
+    //   - `availableModels` alone: refuse. The docs are explicit that a bare
+    //     list "doesn't touch the Default option on its own", so this gate
+    //     cannot know whether the unlisted model is an escape or the one path
+    //     the policy leaves open -- and silently rewriting a model the operator
+    //     never listed as constrained would be a guess with a bill attached.
+    //   - `enforceAvailableModels`: "pair it with enforceAvailableModels for
+    //     that". With the gap closed, the answer is no longer in doubt: narrow
+    //     the request to a listed model and keep the session running.
+    //
+    // What this gate decides is the model the request is BUILT with. One more
+    // transform runs after it -- `modelOverrides`, attached below and applied
+    // by the provider adapter's body writer -- and it is NOT covered here,
+    // because a per-request re-check could not cover the several builders that
+    // never pass through this funnel. Under `enforceAvailableModels` the map
+    // is narrowed once at config load instead
+    // (`config_parse.constrainModelOverridesToAllowlist`), which is what makes
+    // "nothing outside the list is put on a request" true for the process.
+    //
+    // The substitution lives until this function returns, which is exactly as
+    // long as the request it is written onto.
+    var wire_model = active_model;
+    var constrained_model: ?[]u8 = null;
+    defer if (constrained_model) |m| allocator.free(m);
+    switch (try model_allowlist.decideForWire(
+        allocator,
+        active_model,
+        cfg.available_models,
+        cfg.enforce_available_models,
+    )) {
+        .allow => {},
+        .narrow => |picked| {
+            model_allowlist.warnConstrained(active_model, picked);
+            constrained_model = picked;
+            wire_model = picked;
+        },
+        .refuse => {
+            std.log.err(
+                "model '{s}' is not in the availableModels allowlist; refusing API call",
+                .{active_model},
+            );
+            return error.ModelNotAllowed;
+        },
     }
 
     var adapter = try providers.createAdapterWithOverrides(
@@ -656,10 +780,10 @@ pub fn callModel(
     // With default config (no `fallback_model` configured) the behavior is
     // unchanged: a failing active model surfaces its error so the user can
     // diagnose and fix it or switch manually. Only when the operator has opted
-    // in by configuring a distinct `fallback_model` do MAX_CONSECUTIVE_529
+    // in by configuring a `fallback_model` chain do MAX_CONSECUTIVE_529
     // consecutive overloads trigger an announced swap (handled by callModel's
-    // caller, which reads `fallback_out` and retries once with the new model).
-    return callWithAdapter(allocator, cfg, active_provider, active_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
+    // caller, which reads `fallback_out` and retries on the new model).
+    return callWithAdapter(allocator, cfg, active_provider, wire_model, interactive, current_reporter, &adapter, wired, fallback_out, reactive_applied_out);
 }
 
 /// Ceiling on a single normal-mode retry wait, so a hostile or buggy
@@ -667,6 +791,41 @@ pub fn callModel(
 /// overload branch and the generic one; only the env-gated persistent /
 /// unattended mode lifts it.
 const NORMAL_MODE_MAX_DELAY_MS: u64 = 60 * 1000;
+
+/// The base URL this run would actually send a provider's requests to, as an
+/// override of the adapter's own default, or null when the operator set none.
+///
+/// Resolved in `providers/mod.makeProviderConfig`'s own precedence, because
+/// that is the function that builds the adapter this run sends through: an
+/// explicit `AdapterOverrides.base_url` FIRST, and only then the provider's
+/// base-URL environment variable. The overrides come from
+/// `providerAdapterOverrides`, the very call `callWithAdapter`'s adapter was
+/// created with, so the two cannot disagree about which endpoint a request
+/// goes to; reading only the environment variable made this answer about a
+/// different request than the one being sent, in both directions -- inert for
+/// an operator whose gateway is a `provider_base_url` / `local_base_url` /
+/// `fallback_provider_base_url` settings key, and claiming "gateway" for a
+/// run that a settings key had pointed back at the direct API.
+///
+/// The provider name is the one arm of `providerAdapterOverrides` this can
+/// reach: `fallback = false` resolves the default provider and, by name, a
+/// distinctly-named fallback provider too, which is every provider
+/// `callWithAdapter` can be called with (it creates its adapter from exactly
+/// this call). The `fallback = true` arm exists for a fallback that reuses the
+/// default provider's name with a different endpoint, and no caller of this
+/// funnel can tell those two apart from the name alone.
+///
+/// Only a *decision* about the endpoint belongs on top of this (see
+/// `core/thinking_probe.directClaudeApi`, which knows that an absent override
+/// means the Anthropic adapter's direct-API default). `zcode doctor` explains
+/// the same resolution to the operator.
+fn providerBaseUrlOverride(cfg: *const config_mod.Config, provider_name: []const u8) ?[]const u8 {
+    if (providerAdapterOverrides(cfg, provider_name, false).base_url) |from_config| {
+        if (from_config.len > 0) return from_config;
+    }
+    const env_name = providers.baseUrlEnvName(provider_name) orelse return null;
+    return env_mod.getenv(env_name);
+}
 
 fn callWithAdapter(
     allocator: std.mem.Allocator,
@@ -680,7 +839,21 @@ fn callWithAdapter(
     fallback_out: ?*?[]const u8,
     reactive_applied_out: ?*bool,
 ) !types.ModelResponse {
-    _ = active_provider;
+    // `active_provider` IS consulted now, by the replayed-thinking probe
+    // below: whether an unrecognised 400 may be replayed at all turns on
+    // whether this run talks to the Claude API directly, and only the
+    // provider name plus the endpoint THIS run resolved for it -- settings
+    // key ahead of environment variable, the precedence the adapter above was
+    // built with -- can answer that. See `providerBaseUrlOverride`.
+    //
+    // Whether a turn streams
+    // used to be decided here, and deciding it from `interactive` is exactly
+    // what pinned headless runs to the whole-response transport and turned
+    // the operator's timeout into a total-transfer cap. It is now one
+    // transport decision for both modes -- see `streamingBranchSelected` --
+    // and the flag stays in the signature only because every caller has it to
+    // hand and the next person to read this function will look for it.
+    _ = interactive;
 
     // This loop's retry budgets, per error class. Unpinned, each layer gets
     // `cfg.provider_retry_count` (and the overload class its escalated
@@ -695,7 +868,7 @@ fn callWithAdapter(
     // `interactive` / `cfg` / `current_reporter` -- all fixed for this turn,
     // so the shape is decided once here from the same predicate it uses.
     const call_shape: env_budgets.CallShape =
-        if (streamingBranchSelected(interactive, cfg, current_reporter)) .streaming else .nested;
+        if (streamingBranchSelected(cfg, current_reporter)) .streaming else .nested;
     const turn_budget = env_budgets.turnBudget(cfg.provider_retry_count, call_shape);
 
     var attempt: u8 = 0;
@@ -735,6 +908,11 @@ fn callWithAdapter(
     // exit frees the last.
     var owned_reduced_history: ?[]types.HistoryTurn = null;
     defer if (owned_reduced_history) |h| allocator.free(h);
+    // Same ownership rule for the reduced wire conversation -- which is the one
+    // the request body is actually built from on every agent turn. We own the
+    // slice; the messages themselves borrow from the caller's conversation.
+    var owned_reduced_wire: ?[]wire_protocol.Message = null;
+    defer if (owned_reduced_wire) |w| allocator.free(w);
 
     // max_tokens / context-overflow auto-adjust state (Task 7.6). On a
     // MaxTokensOverflow (a 400 "input length and `max_tokens` exceed context
@@ -744,6 +922,15 @@ fn callWithAdapter(
     var max_tokens_retries: u8 = 0;
     const MAX_OVERFLOW_RETRIES: u8 = 2;
 
+    // Replayed-thinking probe state (`core/thinking_probe.zig`): how many of
+    // the two documented probes this rejection has already cost. Same
+    // ownership rule as the reductions above -- the stripped conversation's
+    // two slices are ours, the strings inside them still borrow from the
+    // caller's conversation.
+    var probe_retries: u8 = 0;
+    var owned_stripped_wire: ?thinking_probe.Stripped = null;
+    defer if (owned_stripped_wire) |s| s.deinit(allocator);
+
     // Persistent / unattended retry mode (Task 7.8) counter. Separate from
     // `attempt` so the normal provider_retry_count cap does not gate it; this one
     // only advances while we are looping indefinitely on rate-limit / overload
@@ -752,7 +939,7 @@ fn callWithAdapter(
     var persistent_attempt: u32 = 0;
 
     while (true) {
-        const response = callWithAdapterOnce(allocator, cfg, interactive, current_reporter, adapter, current_request) catch |err| {
+        const response = callWithAdapterOnce(allocator, cfg, current_reporter, adapter, current_request) catch |err| {
             // If the user pressed ESC during the call, curl is killed
             // and callWithAdapterOnce returns HttpTransport. Without
             // this check the retry loop would immediately spawn a new
@@ -779,9 +966,10 @@ fn callWithAdapter(
             // BEFORE the retry-budget gate so the swap fires at exactly
             // MAX_CONSECUTIVE_529 overloads even when the normal retry budget
             // (provider_retry_count) would otherwise stop the loop first. `pick`
-            // returns null when no distinct fallback is configured, so default
-            // config never swaps and falls through to the normal retry/surface
-            // path unchanged.
+            // returns null when the chain is empty or the active model is
+            // already its last entry, so default config never swaps -- and the
+            // chain's last model rides the burst out on the normal overload
+            // retry budget rather than cycling back to a model that is down.
             if (consecutive_529 >= backoff.MAX_CONSECUTIVE_529) {
                 const trig = fallback_model.triggerFromStatus(529);
                 if (fallback_model.pick(active_model, cfg.fallback_model, trig)) |fb| {
@@ -802,31 +990,71 @@ fn callWithAdapter(
                 // Cap reactive retries so a model that always 413s does not loop.
                 if (reactive_retries >= MAX_REACTIVE_RETRIES) return err;
 
-                const prev_len = current_request.history.len;
-                // Nothing left to drop (no or minimal history): surface the error
-                // rather than spinning on an unshrinkable request.
-                if (prev_len == 0) return err;
-
                 // Size the reduction window by the parsed token gap when the body
                 // carried "prompt is too long: N > M". A large overflow drops more
                 // aggressively; absent/unparseable bodies use a default window.
                 const body = common.lastErrorBody();
                 const keep_last_n: usize = reactiveKeepWindow(reactive_compaction.promptTooLongGap(body));
 
-                const reduced = reactive_compaction.reduce(allocator, current_request.history, keep_last_n) catch return err;
-                // If the reduction could not shrink the history (already at or
-                // below the window), retrying would re-send the same request.
-                if (reduced.len >= prev_len) {
-                    allocator.free(reduced);
-                    return err;
+                // The reduction has to act on what actually goes out. On every
+                // agent turn the request carries `wire_messages`, and both the
+                // Anthropic adapter and the chat-completions renderer build the
+                // body from THAT and never read `history` -- so reducing only the
+                // history left the retried request byte-identical, spent the
+                // reactive budget re-sending the same oversized body, and
+                // announced a reduction that had not happened. `history` still
+                // shapes the body for the providers that render from it (gemini,
+                // the `/btw` side question), so both are reduced here and either
+                // one shrinking is enough to justify the retry.
+                var shrank = false;
+
+                const prev_wire = current_request.wire_messages.len;
+                if (prev_wire > 1) wire_shrink: {
+                    const reduced_wire = reactive_compaction.reduceWireMessages(
+                        allocator,
+                        current_request.wire_messages,
+                        keep_last_n,
+                    ) catch break :wire_shrink;
+                    if (reduced_wire.len >= prev_wire) {
+                        allocator.free(reduced_wire);
+                        break :wire_shrink;
+                    }
+                    // Swap in the reduced conversation, freeing any prior one.
+                    if (owned_reduced_wire) |old| allocator.free(old);
+                    owned_reduced_wire = reduced_wire;
+                    current_request.wire_messages = reduced_wire;
+                    emitReactiveCompactionProgress(current_reporter, prev_wire, reduced_wire.len, "messages");
+                    shrank = true;
                 }
-                // Swap in the reduced history, freeing any prior reduction slice.
-                if (owned_reduced_history) |old| allocator.free(old);
-                owned_reduced_history = reduced;
-                current_request.history = reduced;
+
+                const prev_len = current_request.history.len;
+                if (prev_len > 0) history_shrink: {
+                    const reduced = reactive_compaction.reduce(
+                        allocator,
+                        current_request.history,
+                        keep_last_n,
+                    ) catch break :history_shrink;
+                    // A reduction that could not shrink the history (already at
+                    // or below the window) is not a reason to retry.
+                    if (reduced.len >= prev_len) {
+                        allocator.free(reduced);
+                        break :history_shrink;
+                    }
+                    // Swap in the reduced history, freeing any prior reduction.
+                    if (owned_reduced_history) |old| allocator.free(old);
+                    owned_reduced_history = reduced;
+                    current_request.history = reduced;
+                    if (!shrank) {
+                        emitReactiveCompactionProgress(current_reporter, prev_len, reduced.len, "turns");
+                    }
+                    shrank = true;
+                }
+
+                // Nothing left to drop: surface the error rather than spinning on
+                // a request that cannot get any smaller.
+                if (!shrank) return err;
 
                 reactive_retries += 1;
-                emitReactiveCompactionProgress(current_reporter, prev_len, reduced.len);
                 // Retry immediately with the reduced request; no backoff needed
                 // since this is a client-side correction, not a transient fault.
                 continue;
@@ -872,6 +1100,62 @@ fn callWithAdapter(
                 continue;
             }
 
+            // The replayed-thinking probe (`core/thinking_probe.zig`). An
+            // unrecognised 400/422 is otherwise surfaced on the first response
+            // -- `isRetriableProviderError` leaves `HttpStatusCode` out on
+            // purpose, because a schema rejection cannot succeed on replay --
+            // and this is the one documented exception to that, for the one
+            // case where the replay is not pointless: a gateway that rewrote
+            // the upstream's "this thinking signature is not valid" into an
+            // opaque 400. Intercepted BEFORE the retry gate for the same
+            // reason the two arms above are: the retry is only correct AFTER
+            // the request has been changed (on the second probe), and the
+            // first probe exists to tell a transient rejection from a
+            // standing one. See that module for the two gates that keep this
+            // off every non-thinking request and off the direct API.
+            // `lastAttemptErrorStatus`, not `lastErrorStatus`: the narrow one
+            // is reset at the top of every transport attempt and set again
+            // only when that attempt really saw a >= 400, so it cannot answer
+            // with a status some earlier attempt of the same request got. The
+            // wide one is a whole-request stash kept for the SDK result
+            // envelope, and arming a replay off a stale 400 is the one
+            // mistake this gate must not make.
+            //
+            // And an `x-should-retry: false` on the rejection waves the probe
+            // off like everything else. The public retry contract says `false`
+            // "is final here, with no carve-out ... which leaves no class of
+            // error the server cannot wave off" (see
+            // `common.retryHeaderVerdict`), and the probe is an exception to
+            // THIS layer's status table, not to the server's own word. The
+            // gate below is the generic one and would honour the header
+            // anyway, but it is never reached once the probe `continue`s, so
+            // the header has to be read here too.
+            if (err == error.HttpStatusCode and
+                thinking_probe.probeableStatus(common.lastAttemptErrorStatus()) and
+                (common.retryHeaderVerdict(common.lastResponseHeaders()) orelse true) and
+                thinking_probe.carriesEarlierThinking(current_request.wire_messages) and
+                thinking_probe.enabled(active_provider, providerBaseUrlOverride(cfg, active_provider)))
+            probe: {
+                if (probe_retries >= thinking_probe.MAX_PROBES) break :probe;
+                // Probe 1 is the unchanged replay; probe 2 drops the earlier
+                // thinking blocks. A conversation with nothing to drop would
+                // make probe 2 byte-identical to probe 1, which is exactly the
+                // pointless replay this does not do -- so it gives up instead.
+                if (probe_retries == thinking_probe.MAX_PROBES - 1) {
+                    const stripped = thinking_probe.stripEarlierThinking(
+                        allocator,
+                        current_request.wire_messages,
+                    ) catch break :probe orelse break :probe;
+                    if (owned_stripped_wire) |old| old.deinit(allocator);
+                    owned_stripped_wire = stripped;
+                    current_request.wire_messages = stripped.messages;
+                }
+                probe_retries += 1;
+                // Both probes are client-side decisions about one rejection,
+                // not a wait for a far side to recover, so neither sleeps.
+                continue;
+            }
+
             // Persistent / unattended retry mode (Task 7.8). When
             // ZCODE_CODE_UNATTENDED_RETRY is set truthy, a rate-limit or overload
             // error is NOT subject to the normal provider_retry_count budget:
@@ -888,8 +1172,11 @@ fn callWithAdapter(
                 const headers = common.lastResponseHeaders();
                 const computed_ms = backoff.delayMs(persistent_attempt, backoff.BASE_DELAY_MS, backoff.PERSISTENT_MAX_BACKOFF_MS);
                 // Prefer a provider-supplied wait (reset / retry-after header);
-                // the parsers already clamp the reset header to 6 hr.
-                const delay_ms = retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms);
+                // the parsers already clamp the reset header to 6 hr. An
+                // unattended run riding out a capacity cascade is the case
+                // jitter matters most for, since every AFK client in the fleet
+                // is on the same schedule.
+                const delay_ms = retryWaitMs(headers, computed_ms);
                 persistent_attempt +%= 1;
                 emitPersistentRetryProgress(current_reporter, persistent_attempt, delay_ms);
                 // Same reason as the normal-mode branch below: this is a real
@@ -911,7 +1198,8 @@ fn callWithAdapter(
             // retriable, so without this a response that explicitly said "do
             // not retry this one" still spent the whole retry budget.
             const retry_header = common.retryHeaderVerdict(common.lastResponseHeaders());
-            const retriable = retry_header orelse isRetriableProviderError(err);
+            const retriable = retry_header orelse
+                (isRetriableProviderError(err) or rateLimitIsThisLoops(call_shape, err));
             if (!retriable) return err;
 
             // Overload (529 / 503) retries are this loop's alone on the
@@ -943,9 +1231,10 @@ fn callWithAdapter(
                 );
                 // Same precedence as every other class: the provider's own
                 // `retry-after` / reset header outranks the computed wait, and
-                // a hostile header is clamped.
+                // a hostile header is clamped. Only OUR guess is jittered --
+                // see `retryWaitMs`.
                 const delay_ms = @min(
-                    retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms),
+                    retryWaitMs(headers, computed_ms),
                     NORMAL_MODE_MAX_DELAY_MS,
                 );
                 overload_retries += 1;
@@ -965,11 +1254,10 @@ fn callWithAdapter(
             // headers fall back to the computed `attempt*300` delay.
             const computed_ms: u64 = @as(u64, attempt) * 300;
             const headers = common.lastResponseHeaders();
-            const header_delay = retry_after.effectiveDelayMs(headers, clock.nowMillis(), computed_ms);
             // Clamp the wait in normal (non-persistent) mode so a hostile
             // header cannot stall the turn unboundedly. Persistent mode (above)
             // lifts this cap in the env-gated unattended retry mode.
-            const delay_ms: u64 = @min(header_delay, NORMAL_MODE_MAX_DELAY_MS);
+            const delay_ms: u64 = @min(retryWaitMs(headers, computed_ms), NORMAL_MODE_MAX_DELAY_MS);
             // Announce the retry before sleeping, the same way every adapter's
             // own `send` retry loop does. This loop wraps BOTH branches of
             // `callWithAdapterOnce`, and the streaming branch (`streamLive`)
@@ -1077,6 +1365,34 @@ fn chunkedSleep(total_ms: u64, reporter: ?repl.ProgressReporter) error{UserCance
     try common.checkCancelled();
 }
 
+/// The wait before one retry: the server's own instruction when it gave one,
+/// otherwise this client's computed backoff spread by up to +25% of itself.
+///
+/// The split is the point. `retry-after` and
+/// `anthropic-ratelimit-unified-reset` are the server saying when to come
+/// back, so they are obeyed to the millisecond. A wait zcode COMPUTED is a
+/// guess, and an unjittered guess means every client that failed on the same
+/// provider hiccup retries on the same millisecond -- the retry storm the
+/// backoff was supposed to prevent. `backoff.withJitter` only ever adds, so
+/// the computed schedule stays the floor and "did it back off exponentially"
+/// is still an answerable question.
+fn retryWaitMs(headers: []const common.HeaderPair, computed_ms: u64) u64 {
+    if (retry_after.serverRequestedDelayMs(headers, clock.nowMillis())) |asked| return asked;
+    return backoff.withJitter(computed_ms, jitterSource());
+}
+
+/// Injectable randomness for `retryWaitMs`, so a test can pin the jitter to a
+/// known value (or to zero) and still assert the schedule exactly.
+var jitter_fn: *const fn () u64 = defaultJitter;
+
+fn defaultJitter() u64 {
+    return rng.int(u64);
+}
+
+fn jitterSource() u64 {
+    return jitter_fn();
+}
+
 /// Injectable sleep seam (milliseconds). Production routes to clock.sleepNanos;
 /// tests override this to record requested durations and return instantly so the
 /// retry loop never actually blocks. Never call clock.sleepNanos directly in the
@@ -1117,16 +1433,23 @@ fn reactiveKeepWindow(gap: ?u64) usize {
     return DEFAULT_WINDOW;
 }
 
-/// Best-effort progress line announcing a reactive history reduction so the
-/// host/TUI shows activity instead of a silent stall during the retry. The
+/// Best-effort progress line announcing a reactive reduction so the host/TUI
+/// shows activity instead of a silent stall during the retry. `unit` names what
+/// actually shrank -- "messages" for the wire conversation the request body is
+/// built from, "turns" for the history view the remaining providers render. The
 /// message is built on a small stack buffer; an overflow simply skips the line.
-fn emitReactiveCompactionProgress(reporter: ?repl.ProgressReporter, before: usize, after: usize) void {
+fn emitReactiveCompactionProgress(
+    reporter: ?repl.ProgressReporter,
+    before: usize,
+    after: usize,
+    unit: []const u8,
+) void {
     const r = reporter orelse return;
     var buf: [128]u8 = undefined;
     const msg = std.fmt.bufPrint(
         &buf,
-        "request too large; reduced history {d} -> {d} turns and retrying",
-        .{ before, after },
+        "request too large; reduced the conversation {d} -> {d} {s} and retrying",
+        .{ before, after, unit },
     ) catch return;
     r.update(r.ctx, msg);
 }
@@ -1224,10 +1547,25 @@ fn debugLlmLog(allocator: std.mem.Allocator, provider: []const u8, request: type
 /// (`stream_chunks_requested`); without honoring it the flag could never emit a
 /// single real `stream_event`, because a non-interactive turn always took
 /// `adapter.send`. Keyed on the explicit request, NOT on the mere presence of
-/// `emit_stream_chunk`, so an interactive session that turned
-/// `interactive_streaming` off still gets the non-streaming path.
+/// `emit_stream_chunk`, so a session that turned streaming off still gets the
+/// non-streaming path.
+///
+/// Why `interactive` is no longer part of the answer: a headless (`-p`) turn
+/// used to be forced onto `adapter.send`, which collects the whole response in
+/// one curl before returning. That made the operator's timeout a
+/// TOTAL-TRANSFER cap on the request -- a non-streaming provider sends nothing
+/// until generation ends, so a turn that simply took longer than
+/// `provider_timeout_ms` was killed and the entire prompt re-sent from
+/// scratch, turning one 36s turn into 109s of duplicated work. Streaming is
+/// what makes the budget a time-to-first-byte/idle budget instead (see
+/// `providers/common.transferBudget`), and it is also the only path that can
+/// salvage a half-finished answer rather than throw it away. So headless runs
+/// now stream exactly like interactive ones, from the same knob.
+///
+/// Non-streaming stays one flag away for a provider or proxy that cannot do
+/// SSE: `interactive_streaming = false` in config.toml, or `--no-stream` on the
+/// command line, which sets it.
 fn streamingBranchSelected(
-    interactive: bool,
     cfg: *const config_mod.Config,
     current_reporter: ?repl.ProgressReporter,
 ) bool {
@@ -1235,13 +1573,12 @@ fn streamingBranchSelected(
         r.stream_chunks_requested and r.emit_stream_chunk != null
     else
         false;
-    return (interactive and cfg.interactive_streaming) or chunks_requested;
+    return cfg.interactive_streaming or chunks_requested;
 }
 
 fn callWithAdapterOnce(
     allocator: std.mem.Allocator,
     cfg: *const config_mod.Config,
-    interactive: bool,
     current_reporter: ?repl.ProgressReporter,
     adapter: *types.ProviderAdapter,
     request: types.ModelRequest,
@@ -1260,7 +1597,7 @@ fn callWithAdapterOnce(
     }
     defer if (current_reporter != null) common.setGlobalRetryStatusCallback(null);
 
-    if (!streamingBranchSelected(interactive, cfg, current_reporter)) {
+    if (!streamingBranchSelected(cfg, current_reporter)) {
         const response = try adapter.send(allocator, request);
         debugLlmLog(allocator, adapter.name, request, &response);
         return response;
@@ -1335,6 +1672,31 @@ fn callWithAdapterOnce(
     // the extracted text then is exactly the old behavior.
     const raw_stream = common.lastStreamRaw();
     const frames = if (raw_stream.len > 0) raw_stream else stream_text;
+
+    // An HTTP 200 carrying an error envelope instead of a completion. Some
+    // openai-compatible endpoints (kimi/moonshot is the known one) answer an
+    // overloaded upstream engine with
+    //   {"error":{"message":"The engine is currently overloaded, ..."}}
+    // and a 200 status, so nothing in the transport or the status mapping can
+    // see it. Every adapter's `send` classifies the body for exactly this
+    // reason; `streamLive` has no such step, and the body is not SSE at all,
+    // so the whole envelope came back as the assistant's reply -- appended to
+    // history and printed as the answer. That was invisible while streaming
+    // was interactive-only; it is now the default shape of every turn.
+    //
+    // Raised as ServerOverloaded so this turn lands in `callWithAdapter`'s
+    // transient-error arm, which is the layer that owns retry and backoff on
+    // the streaming shape (`send`'s own loop is not under it). Only the
+    // `.retryable` class is intercepted: a terminal envelope (bad key, unknown
+    // model) is left to surface as text exactly as it does from `send`.
+    if (common.classifyErrorBody(allocator, frames) == .retryable) {
+        std.log.warn(
+            "{s}: streamed a retryable error envelope under HTTP 200; treating the turn as an overload rather than an answer",
+            .{adapter.name},
+        );
+        allocator.free(stream_text);
+        return error.ServerOverloaded;
+    }
 
     // Detect truncation from TWO signals so auto-continue kicks in:
     //   1. An explicit `"finish_reason":"length"` in the raw SSE body
@@ -1433,12 +1795,52 @@ pub fn maxConsecutiveOverloads() u32 {
     return backoff.MAX_CONSECUTIVE_529;
 }
 
+/// Whether the 429 (`RateLimited`) class belongs to `callWithAdapter`'s own
+/// retry loop on this turn.
+///
+/// `isRetriableProviderError` leaves RateLimited out on purpose: on the NESTED
+/// shape the adapter's own `send` loop already retries it against
+/// `shouldRetryApiError`, honouring `retry-after` /
+/// `anthropic-ratelimit-unified-reset`, and this layer letting it through
+/// afterwards is what arms provider fallback instead of waiting twice over.
+///
+/// The STREAMING shape has no such layer under it -- `streamLive` has no retry
+/// loop at all -- so with RateLimited non-retriable here a 429 ended the turn
+/// on the first response and the documented "retried no sooner than
+/// `Retry-After` says" behaviour simply did not exist on that branch. That was
+/// invisible while only `--include-partial-messages` reached it; once every
+/// headless run streams it is the difference between riding out a rate limit
+/// and failing the run. So the class moves down to whichever layer is actually
+/// present, and the two shapes behave the same.
+fn rateLimitIsThisLoops(shape: env_budgets.CallShape, err: anyerror) bool {
+    return shape == .streaming and err == error.RateLimited;
+}
+
 pub fn isRetriableProviderError(err: anyerror) bool {
     return switch (err) {
         // ServerOverloaded (529/503) is transient capacity pressure: retry it
         // at the agent level too. It used to map to HttpTransport (retriable
         // here) before the distinct error was introduced; keep that. PRD #534.
-        error.HttpTransport, error.HttpStatusCode, error.ServerOverloaded => true,
+        error.HttpTransport, error.ServerOverloaded => true,
+        // `HttpStatusCode` is NOT retriable, and used to be listed above.
+        //
+        // `providers/common.mapHttpStatusError` reaches it only for a 4xx it
+        // recognised as nothing else: every transient 4xx already has its own
+        // class before the fallthrough (408 -> ConnectionTimeout, 409 ->
+        // HttpTransport, 429 -> RateLimited), and a 5xx returns HttpTransport.
+        // So what is left is a deterministic client-side schema rejection --
+        // a 400 invalid_request, a 422 -- which cannot succeed on replay of
+        // the SAME body. The recoverable 400s are also already peeled off
+        // ahead of it and handled by CHANGING the request: RequestTooLarge
+        // drives reactive compaction, MaxTokensOverflow lowers the output cap.
+        //
+        // Retrying it anyway is how a tool result containing one stray byte
+        // (see `core/json_text.zig`) cost three identical 92 KiB POSTs and
+        // ~0.9s of backoff before the run died of the same 400 it started
+        // with, with the server's explanation of what was wrong in the body
+        // the whole time. Surfacing it on the first response is both faster
+        // and the only outcome that reaches the user as a diagnosis.
+        error.HttpStatusCode => false,
         // RateLimited propagates immediately to trigger provider fallback
         // instead of wasting minutes retrying a rate-limited endpoint.
         // RequestTooLarge (413 / prompt-too-long) is deliberately NOT retriable
@@ -1725,6 +2127,76 @@ pub fn buildElicitationActionJson(allocator: std.mem.Allocator, raw_action: []co
     return out.toOwnedSlice();
 }
 
+/// The documented Elicitation hook input carried by an MCP
+/// `elicitation/create` request: "`mcp_server_name`, `message`, and optional
+/// `mode`, `url`, `elicitation_id`, and `requested_schema`". The string fields
+/// BORROW from the `std.json.Parsed` the object came out of, so keep it alive;
+/// `requested_schema_json` is owned, because the schema is a nested object
+/// that has to be re-serialized to travel as payload text.
+pub const ElicitationRequestFields = struct {
+    message: []const u8 = "",
+    mode: []const u8 = "",
+    url: []const u8 = "",
+    elicitation_id: []const u8 = "",
+    requested_schema_json: ?[]u8 = null,
+
+    pub fn deinit(self: *ElicitationRequestFields, allocator: std.mem.Allocator) void {
+        if (self.requested_schema_json) |s| allocator.free(s);
+        self.requested_schema_json = null;
+    }
+};
+
+/// Read an `elicitation/create` params object into the hook-visible field set.
+/// `mode` defaults to `"form"`, the same default `handleMcpElicitationRequest`
+/// applies, so a hook branching on `.mode` sees the mode the request will
+/// actually be handled as rather than an absent key.
+pub fn parseElicitationRequestFields(
+    allocator: std.mem.Allocator,
+    params: std.json.ObjectMap,
+) !ElicitationRequestFields {
+    var out: ElicitationRequestFields = .{
+        .message = getJsonString(params, "message") orelse "",
+        .mode = getJsonString(params, "mode") orelse "form",
+        .url = getJsonString(params, "url") orelse "",
+        .elicitation_id = getJsonString(params, "elicitationId") orelse "",
+    };
+    errdefer out.deinit(allocator);
+    if (params.get("requestedSchema")) |schema| {
+        if (schema == .object) {
+            out.requested_schema_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(schema, .{})});
+        }
+    }
+    return out;
+}
+
+/// The documented ElicitationResult hook input read back off a resolved
+/// elicitation reply (`{"action": ..., "content": {...}}`): "`action`, and
+/// optional `mode`, `elicitation_id`, and `content`". `action` borrows from
+/// `parsed`; `content_json` is owned.
+pub const ElicitationAnswerFields = struct {
+    action: []const u8 = "",
+    content_json: ?[]u8 = null,
+
+    pub fn deinit(self: *ElicitationAnswerFields, allocator: std.mem.Allocator) void {
+        if (self.content_json) |s| allocator.free(s);
+        self.content_json = null;
+    }
+};
+
+pub fn parseElicitationAnswerFields(
+    allocator: std.mem.Allocator,
+    result: std.json.ObjectMap,
+) !ElicitationAnswerFields {
+    var out: ElicitationAnswerFields = .{ .action = getJsonString(result, "action") orelse "" };
+    errdefer out.deinit(allocator);
+    if (result.get("content")) |content| {
+        if (content == .object) {
+            out.content_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(content, .{})});
+        }
+    }
+    return out;
+}
+
 pub fn buildElicitationQuestion(allocator: std.mem.Allocator, message: []const u8, title: []const u8, description: []const u8, hint: []const u8) ![]u8 {
     if (description.len > 0 and hint.len > 0) {
         return std.fmt.allocPrint(allocator, "{s}\n{s}\n{s}\n{s}", .{ message, title, description, hint });
@@ -1812,7 +2284,24 @@ pub fn handleMcpSamplingRequest(ctx: McpContext, params_json: []const u8) ![]u8 
 
 pub fn handleMcpElicitationRequest(ctx: McpContext, params_json: []const u8) ![]u8 {
     const allocator = ctx.allocator;
-    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) return error.AccessDenied;
+    // A run with no dialog to show has nobody to ask, so the only honest
+    // answer is the protocol's own refusal. This used to raise
+    // `error.AccessDenied` instead, and an error here left the request
+    // UNANSWERED: the server kept waiting on its own stdin for a reply that
+    // never came while zcode went on writing unrelated requests down the same
+    // pipe, so every `-p` run against a server that elicits stalled until the
+    // server's internal timeout and then reported a transport failure.
+    //
+    // `decline` rather than `cancel` because it is the documented refusal --
+    // the Elicitation hook contract spells the same outcome "The server
+    // receives the same `decline`" for every way a hook can refuse -- and it
+    // is fail-closed either way: no field values are handed to the server.
+    // A hook that wants to answer in a headless run does so BEFORE this,
+    // through the Elicitation event (see agent_runtime's elicitation bridge);
+    // this is the floor for a run that configured no such hook.
+    if (!ctx.interactive or ctx.ask_user_fn == null or ctx.ask_user_ctx == null) {
+        return buildElicitationActionJson(allocator, "decline", null);
+    }
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
@@ -2372,6 +2861,15 @@ pub fn activateAgentByNameImpl(
     agent_previous_provider: *?[]u8,
     agent_previous_model: *?[]u8,
     permission_rules: ?*const permission_rules_mod.Store,
+    /// Whether the definition's `model:` field may move this runtime's
+    /// provider/model. False for a spawned subagent under
+    /// `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, where "Claude Code ignores the
+    /// `model` field in subagent definitions" -- and ignoring it has to mean
+    /// never applying it, not applying it and overwriting it afterwards: the
+    /// field takes a `provider/model` token, so the provider half would
+    /// survive the overwrite and leave the child pointed at a provider the
+    /// operator's forced model does not live on.
+    apply_frontmatter_model: bool,
 ) ![]u8 {
     const requested = std.mem.trim(u8, raw_name, " \t\r\n");
     if (requested.len == 0) return allocator.dupe(u8, "usage: /agent <name>|none|current");
@@ -2393,7 +2891,8 @@ pub fn activateAgentByNameImpl(
     errdefer agent.deinit(allocator);
 
     clearActiveAgentInternalImpl(allocator, active_agent, active_provider, active_model, agent_previous_provider, agent_previous_model);
-    if (agent.model.len > 0) {
+    const model_applied = agent.model.len > 0 and apply_frontmatter_model;
+    if (model_applied) {
         captureCurrentModelForAgentImpl(allocator, active_provider.*, active_model.*, agent_previous_provider, agent_previous_model) catch |err| {
             agent.deinit(allocator);
             return err;
@@ -2404,7 +2903,15 @@ pub fn activateAgentByNameImpl(
         };
     }
 
-    const model_display = if (agent.model.len > 0) agent.model else "<inherit>";
+    const model_display = if (model_applied)
+        agent.model
+    else if (agent.model.len > 0)
+        // The field is present and was deliberately not applied, so the
+        // activation line says so rather than naming a model the run is not
+        // on.
+        "<ignored>"
+    else
+        "<inherit>";
     const mode_display = agents_mod.modeName(agent.mode);
     active_agent.* = agent;
     return std.fmt.allocPrint(allocator, "activated agent {s} mode={s} model={s}", .{ active_agent.*.?.name, mode_display, model_display });
@@ -2626,6 +3133,7 @@ test "activateAgentByNameImpl: a denied agent type is refused without activation
         &prev_provider,
         &prev_model,
         &store,
+        true,
     );
     defer alloc.free(msg);
 
@@ -2746,12 +3254,98 @@ test "parseElicitationCompleteId extracts elicitationId" {
     try testing.expect(parseElicitationCompleteId(parsed2.value.object) == null);
 }
 
+test "parseElicitationRequestFields reads the documented hook input and defaults mode to form" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"message":"Please provide your username","requestedSchema":{"type":"object","properties":{"username":{"type":"string"}}}}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationRequestFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("Please provide your username", fields.message);
+    // Absent `mode` is form mode, the same default the handler applies, so a
+    // hook branching on `.mode` never sees an empty discriminator.
+    try testing.expectEqualStrings("form", fields.mode);
+    try testing.expectEqualStrings("", fields.url);
+    try testing.expect(std.mem.indexOf(u8, fields.requested_schema_json.?, "\"username\"") != null);
+}
+
+test "parseElicitationRequestFields carries a url-mode request's url and id" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"message":"Please authenticate","mode":"url","url":"https://auth.example.com/login","elicitationId":"e-9"}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationRequestFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("url", fields.mode);
+    try testing.expectEqualStrings("https://auth.example.com/login", fields.url);
+    try testing.expectEqualStrings("e-9", fields.elicitation_id);
+    try testing.expect(fields.requested_schema_json == null);
+}
+
+test "parseElicitationAnswerFields reads a resolved reply's action and content" {
+    const alloc = testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"action":"accept","content":{"username":"alice"}}
+    , .{});
+    defer parsed.deinit();
+
+    var fields = try parseElicitationAnswerFields(alloc, parsed.value.object);
+    defer fields.deinit(alloc);
+    try testing.expectEqualStrings("accept", fields.action);
+    try testing.expect(std.mem.indexOf(u8, fields.content_json.?, "alice") != null);
+
+    var declined = try std.json.parseFromSlice(std.json.Value, alloc, "{\"action\":\"decline\"}", .{});
+    defer declined.deinit();
+    var declined_fields = try parseElicitationAnswerFields(alloc, declined.value.object);
+    defer declined_fields.deinit(alloc);
+    try testing.expectEqualStrings("decline", declined_fields.action);
+    try testing.expect(declined_fields.content_json == null);
+}
+
+test "handleMcpElicitationRequest answers a non-interactive run with a decline, not an error" {
+    // It used to raise `error.AccessDenied`, and an error on this path left
+    // the server's `elicitation/create` with NO reply at all -- the deadlock
+    // every headless run against an eliciting MCP server hit. A decline is
+    // fail-closed (no field values are handed over) and, unlike an error, it
+    // is an answer.
+    const alloc = testing.allocator;
+    const ctx = McpContext{
+        .allocator = alloc,
+        .interactive = false,
+        .ask_user_fn = null,
+        .ask_user_ctx = null,
+        .active_model = "test-model",
+        .reserved_output_tokens = 256,
+        .callModelFn = elicitationTestCallModel,
+        .opaque_self = undefined,
+    };
+    const reply = try handleMcpElicitationRequest(ctx,
+        \\{"message":"need a field","requestedSchema":{"type":"object","properties":{"field":{"type":"string"}}}}
+    );
+    defer alloc.free(reply);
+    try testing.expectEqualStrings("{\"action\":\"decline\"}", reply);
+}
+
+fn elicitationTestCallModel(
+    opaque_self: *anyopaque,
+    request: @import("core/types.zig").ModelRequest,
+) anyerror!@import("core/types.zig").ModelResponse {
+    _ = opaque_self;
+    _ = request;
+    return error.NotImplemented;
+}
+
 // --- Fallback-swap (Phase 7.4) callWithAdapter tests ---
 //
 // A scripted fake adapter whose send() returns a pre-set list of errors (one
 // per call) and a success after the script is exhausted. Used to drive
 // callWithAdapter through the consecutive-529 -> fallback path without a live
-// provider. A plain non-interactive turn takes adapter.send, so most tests here
+// provider. These tests opt out of streaming (`interactive_streaming = false`)
+// so the turn takes adapter.send, so most tests here
 // exercise no streaming machinery; `streamLive` is scripted from the same list
 // so a test that supplies a `stream_chunks_requested` reporter can drive the
 // streaming branch with identical failures.
@@ -2839,8 +3433,9 @@ const RetryEventRecorder = struct {
 };
 
 /// A reporter shaped like the headless `--include-partial-messages` one: its
-/// only job is to set `stream_chunks_requested`, which is what makes a
-/// NON-interactive turn take the streaming provider branch.
+/// only job is to set `stream_chunks_requested`, which is what forces the
+/// streaming provider branch even through the `interactive_streaming = false`
+/// opt-out.
 const chunk_requesting_reporter = struct {
     var ctx_slot: u8 = 0;
 
@@ -2857,8 +3452,8 @@ const chunk_requesting_reporter = struct {
     }
 
     /// The same reporter WITHOUT the chunk request: a plain headless progress
-    /// sink, which must not pull a non-interactive turn onto the streaming
-    /// branch.
+    /// sink, which must not override the `interactive_streaming = false`
+    /// opt-out the way the chunk-requesting one does.
     fn getWithoutChunks() repl.ProgressReporter {
         return .{ .ctx = @ptrCast(&ctx_slot), .update = update };
     }
@@ -2892,6 +3487,56 @@ test "callWithAdapter: 3 consecutive overloads with fallback configured triggers
     try testing.expectError(error.FallbackTriggered, result);
     try testing.expect(fb_out != null);
     try testing.expectEqualStrings("sonnet", fb_out.?);
+}
+
+test "callWithAdapter: a two-entry chain hands back the entry after the active model" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    // "Configure one or more fallback models and Claude Code tries them in
+    // order": each overload burst must hand back the NEXT entry, so the caller
+    // re-entering with the swapped model walks the chain instead of being
+    // offered the same hop twice.
+    try setFallbackModel(alloc, &cfg, "sonnet,haiku");
+    cfg.provider_retry_count = 5;
+    cfg.interactive_streaming = false;
+
+    const burst = [_]anyerror{ error.ServerOverloaded, error.ServerOverloaded, error.ServerOverloaded };
+
+    // Hop 1: the primary is not in the chain, so the chain's first entry.
+    var fake1 = FallbackTestAdapter{ .script = &burst };
+    var adapter1 = fake1.make();
+    var fb1: ?[]const u8 = null;
+    try testing.expectError(
+        error.FallbackTriggered,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter1, fallbackTestRequest(), &fb1, null),
+    );
+    try testing.expectEqualStrings("sonnet", fb1.?);
+
+    // Hop 2: now ON the first entry, so the second one -- the hop a hard
+    // one-swap cap made unreachable.
+    var fake2 = FallbackTestAdapter{ .script = &burst };
+    var adapter2 = fake2.make();
+    var fb2: ?[]const u8 = null;
+    try testing.expectError(
+        error.FallbackTriggered,
+        callWithAdapter(alloc, &cfg, "anthropic", "sonnet", false, null, &adapter2, fallbackTestRequest(), &fb2, null),
+    );
+    try testing.expectEqualStrings("haiku", fb2.?);
+
+    // Hop 3: the chain is spent. The overload surfaces on its own retry budget
+    // rather than cycling back to a model already known to be down.
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    const long_burst: [64]anyerror = @splat(error.ServerOverloaded);
+    var fake3 = FallbackTestAdapter{ .script = &long_burst };
+    var adapter3 = fake3.make();
+    var fb3: ?[]const u8 = null;
+    try testing.expectError(
+        error.ServerOverloaded,
+        callWithAdapter(alloc, &cfg, "anthropic", "haiku", false, null, &adapter3, fallbackTestRequest(), &fb3, null),
+    );
+    try testing.expect(fb3 == null);
 }
 
 test "callWithAdapter: 3 consecutive overloads with NO fallback configured surfaces overload" {
@@ -2994,6 +3639,581 @@ test "callWithAdapter: an overload the server said not to retry is surfaced at o
     try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
 }
 
+test "bench-r16: an unrecognised 4xx ends the turn on the first response, unretried" {
+    // The live fault's second half. A tool result with one stray byte made the
+    // request body invalid; the 400 that came back was replayed twice with a
+    // byte-identical body (attempt 1 after 300ms, attempt 2 after 600ms --
+    // three identical 92 KiB POSTs) before the turn died of the same 400.
+    //
+    // A deterministic client-side schema rejection cannot succeed on replay,
+    // so the only correct number of requests is one. Asserted with a GENEROUS
+    // budget, so what the test pins is a decision and not an exhausted
+    // allowance -- and with the sleep recorder, so "and it waited for nothing"
+    // is pinned too.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.provider_retry_count = 10;
+    cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    var fake = FallbackTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    try testing.expectError(error.HttpStatusCode, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
+    // Nor does it burn a fallback swap on a client-side mistake: swapping
+    // models cannot fix a body the server rejected for its shape.
+    try testing.expect(fb_out == null);
+}
+
+test "bench-r16: the recoverable 400s still recover instead of being surfaced" {
+    // The other side of the same decision, and the reason it is not simply
+    // "never retry a 4xx": the two 400s that DO have a known recovery are
+    // peeled off ahead of the retry gate and handled by CHANGING the request,
+    // not by replaying it. `mapHttpStatusError` is where that happens, so the
+    // classification is what this asserts -- the recovery paths themselves
+    // have their own `callWithAdapter` tests above.
+    //
+    // Anthropic answers an over-budget prompt with a 400, not a 413, so
+    // reactive compaction has to trigger on the body text.
+    try testing.expect(!isRetriableProviderError(error.RequestTooLarge));
+    try testing.expect(!isRetriableProviderError(error.MaxTokensOverflow));
+
+    // And a 4xx that IS transient keeps its retries, because it never reaches
+    // the unrecognised-4xx fallthrough: 409 maps to `HttpTransport`, 408 to
+    // `ConnectionTimeout` (which the adapter's own loop retries), and 429 to
+    // `RateLimited`, the class the documented fallback chain owns.
+    try testing.expect(isRetriableProviderError(error.HttpTransport));
+    try testing.expect(isRetriableProviderError(error.ServerOverloaded));
+    try testing.expect(!isRetriableProviderError(error.HttpStatusCode));
+}
+
+// ---------------------------------------------------------------------------
+// The replayed-thinking probe, the one documented exception to the rule above.
+// ---------------------------------------------------------------------------
+
+/// A scripted adapter that also records, per call, how many thinking blocks
+/// the request it was handed carried. The count is the whole point: the
+/// probe's two retries differ from each other only in that the second has none
+/// left, and an adapter that discards the request cannot tell them apart.
+const ProbeTestAdapter = struct {
+    script: []const anyerror,
+    call_count: usize = 0,
+    thinking_per_call: [8]usize = @splat(0),
+
+    fn make(self: *ProbeTestAdapter) types.ProviderAdapter {
+        return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = types.ProviderAdapter.VTable{
+        .deinit = deinitImpl,
+        .listModels = listModelsImpl,
+        .send = sendImpl,
+        .stream = streamImpl,
+        .healthcheck = healthcheckImpl,
+        .stream_live = null,
+    };
+
+    fn deinitImpl(_: *anyopaque, _: std.mem.Allocator) void {}
+
+    fn listModelsImpl(_: *anyopaque, _: std.mem.Allocator) anyerror![]types.ModelInfo {
+        return &.{};
+    }
+
+    fn countThinking(request: types.ModelRequest) usize {
+        var found: usize = 0;
+        for (request.wire_messages) |message| {
+            for (message.content) |block| {
+                if (block == .thinking) found += 1;
+            }
+        }
+        return found;
+    }
+
+    fn sendImpl(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) anyerror!types.ModelResponse {
+        const self: *ProbeTestAdapter = @ptrCast(@alignCast(ctx));
+        const idx = self.call_count;
+        self.call_count += 1;
+        if (idx < self.thinking_per_call.len) self.thinking_per_call[idx] = countThinking(request);
+        if (idx < self.script.len) return self.script[idx];
+        return types.ModelResponse{
+            .raw = try allocator.dupe(u8, ""),
+            .text = try allocator.dupe(u8, "ok"),
+            .usage_input_tokens = 0,
+            .usage_output_tokens = 0,
+        };
+    }
+
+    fn streamImpl(_: *anyopaque, allocator: std.mem.Allocator, _: types.ModelRequest) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn healthcheckImpl(_: *anyopaque, _: std.mem.Allocator) anyerror!void {}
+};
+
+/// A two-turn conversation whose assistant message carries a thinking block,
+/// which is the shape the probe is documented to apply to: "a request that
+/// carried `thinking` or `redacted_thinking` blocks from earlier turns".
+fn probeTestWireMessages() []const wire_protocol.Message {
+    const assistant_blocks = &[_]wire_protocol.ContentBlock{
+        .{ .thinking = .{ .thinking = "pondering", .signature = "sig" } },
+        .{ .tool_use = .{ .id = "toolu_1", .name = "Bash", .input = "{}" } },
+    };
+    const user_blocks = &[_]wire_protocol.ContentBlock{
+        .{ .tool_result = .{ .tool_use_id = "toolu_1", .content = "ok", .is_error = false } },
+    };
+    const messages = &[_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "hi" } }} },
+        .{ .role = "assistant", .content = assistant_blocks },
+        .{ .role = "user", .content = user_blocks },
+    };
+    return messages;
+}
+
+fn probeTestRequest() types.ModelRequest {
+    var request = fallbackTestRequest();
+    request.wire_messages = probeTestWireMessages();
+    return request;
+}
+
+/// A probe run needs an unrecognised 400 and a gateway to have sent it, so
+/// every test below sets both and resets them afterwards.
+fn probeTestConfig(alloc: std.mem.Allocator) !config_mod.Config {
+    var cfg = try config_mod.Config.init(alloc);
+    cfg.provider_retry_count = 10;
+    cfg.interactive_streaming = false;
+    return cfg;
+}
+
+test "probe: an unrecognised 400 behind a gateway is replayed once, then sent without the earlier thinking" {
+    // code.claude.com/docs/en/llm-gateway-protocol, "Retry unchanged, then
+    // without earlier thinking": the operator's log shows "1. The same body
+    // again" and "2. The same body without those blocks". Three requests in
+    // all, and the third is the only one with no thinking block left --
+    // without that last clause a CLI could pass by replaying twice, which is
+    // precisely the fault `bench-r16` above closed.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 1), fake.thinking_per_call[0]);
+    try testing.expectEqual(@as(usize, 1), fake.thinking_per_call[1]);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+    // Neither probe is a wait for a far side to recover, so neither sleeps.
+    try testing.expectEqual(@as(usize, 0), test_recorded_sleeps.items.len);
+}
+
+test "probe: CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1 turns off both retries" {
+    // env-vars: "Set to 1 to turn off both retries" -- so the rejection is
+    // surfaced on the first response, exactly as for any other unrecognised
+    // 4xx. Asserted with a generous retry budget, so what this pins is the
+    // switch and not an exhausted allowance.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "1");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a direct connection to the Claude API is never probed" {
+    // env-vars: the retries happen "Except on a direct connection to the
+    // Claude API". With no base-URL override the Anthropic adapter talks to
+    // the real API, whose own error bodies are the ones zcode recognises --
+    // there is no rewritten rejection to probe for, so the 400 stands.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a gateway configured through settings, with no environment variable, still arms the probe" {
+    // `provider_base_url` is a user-settable key, and the adapter this run
+    // sends through is built from it (`providerAdapterOverrides` ->
+    // `makeProviderConfig`, where an explicit override outranks the
+    // environment). So an operator who points zcode at their gateway in
+    // settings.json rather than `ANTHROPIC_BASE_URL` is just as much "not a
+    // direct connection to the Claude API" as one who exports the variable,
+    // and the documented two retries have to arm for them too.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "http://127.0.0.1:4010");
+
+    // Deliberately empty: the gateway is known only from the configuration.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+}
+
+test "probe: a config base URL at the direct API is never probed, whatever the environment says" {
+    // The mirror of the case above, and the one that matters most: the
+    // environment names a gateway but the configuration overrules it, so the
+    // adapter posts to api.anthropic.com. env-vars puts the retries "Except
+    // on a direct connection to the Claude API" -- a gate reading the
+    // variable instead of the endpoint would spend two extra full-conversation
+    // POSTs against the real API, which is the one place they must never go.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "https://api.anthropic.com");
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "providerBaseUrlOverride resolves the endpoint in makeProviderConfig's own precedence" {
+    // One table, one precedence. `makeProviderConfig` reads
+    // `overrides.base_url` first and only then the environment variable, so a
+    // helper that answers "which URL would this run use" has to do the same or
+    // it is describing a different request than the one that gets sent.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    defer env_mod.clearOverrides();
+    // Neither source set. An empty variable reads back as an empty slice
+    // rather than null (`core/env.getenv`), which `directClaudeApi` already
+    // treats the same as absent: the adapter's own default.
+    try testing.expectEqualStrings("", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Environment alone.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try testing.expectEqualStrings("http://127.0.0.1:4010", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Configuration alone.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "");
+    try cfg.setOwnedString(alloc, &cfg.provider_base_url, "https://gateway.example");
+    try testing.expectEqualStrings("https://gateway.example", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // Both: the configuration wins, because that is the one the adapter is
+    // built with.
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try testing.expectEqualStrings("https://gateway.example", providerBaseUrlOverride(&cfg, "anthropic").?);
+
+    // A provider with no override variable and no matching configuration key
+    // still has no override -- the adapter's own default stands.
+    try testing.expect(providerBaseUrlOverride(&cfg, "bedrock") == null);
+}
+
+test "probe: a request carrying no thinking block keeps the unretried answer" {
+    // The gate that keeps the whole `bench-r16` decision intact. A body with
+    // no thinking block has nothing the second probe could change, so the
+    // replay would be the pointless kind -- one request, whatever the
+    // endpoint.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a 403 behind a gateway is not probed, however much thinking the request carries" {
+    // Only the two statuses the guide names are probeable. A 403 maps to
+    // `AuthenticationFailed` in the status table, so it cannot reach the
+    // probe at all -- this pins the status gate itself on an error that DOES
+    // arrive as `HttpStatusCode`, which is what a stale `last_error_status`
+    // from an earlier request would look like.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(451);
+    common.setLastAttemptErrorStatusForTest(451);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "probe: a 422 is probed exactly as a 400 is" {
+    // "a `400` or `422` that it doesn't recognize" -- both, with no second
+    // table row for the other one.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(422);
+    common.setLastAttemptErrorStatusForTest(422);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+    try testing.expectEqual(@as(usize, 0), fake.thinking_per_call[2]);
+}
+
+test "probe: a gateway that rejects all three gives up rather than replaying forever" {
+    // "Rejects both retries" is a terminal row in the documented table: the
+    // developer sees the original error. The budget here is 10, so what this
+    // pins is the probe's own cap of two.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    // No stale headers from an earlier test's rejection: an
+    // `x-should-retry: false` left in the stash waves the probe off, which is
+    // correct behaviour and would make these tests pass for the wrong reason.
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    // Both stashes, because a real >= 400 response fills both on the same
+    // line; the gate reads the per-attempt one.
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+
+    var fake = ProbeTestAdapter{ .script = &.{
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+        error.HttpStatusCode,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 3), fake.call_count);
+}
+
+test "probe: an x-should-retry: false on the rejection waves the probe off" {
+    // The public retry contract: "If the response has an `x-should-retry`
+    // header (true or false), the SDK follows it", and `false` is final with
+    // no carve-out for any class of error. The probe is an exception to this
+    // layer's own status table, not to the server's word -- and it has to read
+    // the header itself, because the generic gate that would honour it is
+    // never reached once the probe retries.
+    const alloc = testing.allocator;
+    var cfg = try probeTestConfig(alloc);
+    defer cfg.deinit(alloc);
+
+    try env_mod.setOverride("ANTHROPIC_BASE_URL", "http://127.0.0.1:4010");
+    try env_mod.setOverride(thinking_probe.DISABLE_ENV, "");
+    defer env_mod.clearOverrides();
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+    common.setLastErrorStatusForTest(400);
+    common.setLastAttemptErrorStatusForTest(400);
+    defer {
+        common.setLastErrorStatusForTest(0);
+        common.setLastAttemptErrorStatusForTest(0);
+    }
+    const no_retry = [_]common.HeaderPair{.{ .name = "x-should-retry", .value = "false" }};
+    common.setLastResponseHeadersForTest(&no_retry);
+
+    var fake = ProbeTestAdapter{ .script = &.{ error.HttpStatusCode, error.HttpStatusCode } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    try testing.expectError(
+        error.HttpStatusCode,
+        callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, probeTestRequest(), &fb_out, null),
+    );
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
 test "callWithAdapter: a single overload then success does NOT trigger fallback" {
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
@@ -3023,13 +4243,19 @@ test "callWithAdapter: interleaved non-overload error resets the consecutive cou
     cfg.provider_retry_count = 10;
     cfg.interactive_streaming = false;
 
-    // 529, 529, HttpStatusCode (resets), 529 -> only 1 consecutive at the end,
+    // 529, 529, HttpTransport (resets), 529 -> only 1 consecutive at the end,
     // so the fallback (needs 3 in a row) must NOT trigger. After the script the
-    // adapter succeeds. HttpStatusCode is agent-retriable, so the loop continues.
+    // adapter succeeds. HttpTransport is agent-retriable, so the loop continues.
+    //
+    // The interleaved error used to be `HttpStatusCode`, which the retry table
+    // no longer replays: an unrecognised 4xx is a deterministic schema
+    // rejection (see `isRetriableProviderError`), so it ends the turn rather
+    // than resetting a counter. `HttpTransport` is the retriable non-overload
+    // class this test actually needs, and asserts the same thing.
     var fake = FallbackTestAdapter{ .script = &.{
         error.ServerOverloaded,
         error.ServerOverloaded,
-        error.HttpStatusCode,
+        error.HttpTransport,
         error.ServerOverloaded,
     } };
     var adapter = fake.make();
@@ -3073,13 +4299,13 @@ test "callWithAdapter: fallback identical to active model does not swap" {
 // stream_live stashes the raw SSE frames where the curl transport stashes them
 // (common.setLastStreamRaw, via its test seam) and returns the
 // parseSseText-extracted text, which is all the vtable can carry. Its send()
-// deliberately fails so a regression that routes an interactive turn back to
-// the non-streaming path is loud instead of silently passing.
+// deliberately fails so a regression that routes a streaming turn back to the
+// non-streaming path is loud instead of silently passing.
 //
 // Every other callWithAdapter test in this file sets `interactive_streaming =
 // false`, which is precisely why the dropped-tool-call bug survived: the
-// default interactive path (runInteractive passes interactive = true and
-// `interactive_streaming` defaults to true) was never exercised.
+// default path (`interactive_streaming` defaults to true, and now carries
+// headless runs as well as interactive ones) was never exercised.
 const StreamingTestAdapter = struct {
     sse: []const u8,
     /// Mirror the transport's `.partial` salvage branch: stash the frames AND
@@ -3162,7 +4388,7 @@ test "callWithAdapterOnce: an interactive streaming turn keeps its native tool c
     var fake = StreamingTestAdapter{ .sse = sse };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3216,7 +4442,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
     {
         var complete = StreamingTestAdapter{ .sse = stalled_sse };
         var adapter = complete.make();
-        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
         defer {
             alloc.free(response.raw);
             alloc.free(response.text);
@@ -3233,7 +4459,7 @@ test "callWithAdapterOnce: a salvaged stalled stream is flagged truncated" {
     var fake = StreamingTestAdapter{ .sse = stalled_sse, .stalled = true };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3278,7 +4504,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
     {
         var complete = StreamingTestAdapter{ .sse = sse };
         var adapter = complete.make();
-        const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+        const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
         defer {
             alloc.free(response.raw);
             alloc.free(response.text);
@@ -3293,7 +4519,7 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
 
     var fake = StreamingTestAdapter{ .sse = sse, .stalled = true };
     var adapter = fake.make();
-    const response = try callWithAdapterOnce(alloc, &cfg, true, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3311,9 +4537,63 @@ test "provider-3: a stalled stream does not dispatch the tool calls it carried" 
     try testing.expectEqualStrings("", response.tool_calls_json);
 }
 
-test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" {
+test "callWithAdapterOnce: a streamed HTTP-200 error envelope is not an answer" {
+    // Regression: `send` classifies the body for exactly this case (see
+    // providers/openai.zig's retry on `classifyErrorBody`), and `streamLive`
+    // has no such step. While streaming was interactive-only this gap was
+    // invisible; now that every turn streams, an overloaded kimi/moonshot
+    // engine's 200 response was handed back as the assistant's reply and
+    // written to history.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{
+        .sse = "{\"error\":{\"message\":\"The engine is currently overloaded, please try again later\"}}",
+    };
+    var adapter = fake.make();
+
+    const result = callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
+    // ServerOverloaded, so `callWithAdapter` -- the only retry layer under the
+    // streaming shape -- rides it out instead of the user reading the envelope.
+    try testing.expectError(error.ServerOverloaded, result);
+}
+
+test "callWithAdapterOnce: a streamed TERMINAL error envelope still surfaces as text" {
+    // The other side of the line above: a permanent failure must not be
+    // retried, and `send` does not convert one either -- it extracts and
+    // returns it. Keeping the two branches in step is the point; only the
+    // retryable class is intercepted.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = true;
+    common.beginNewRequest();
+    defer common.beginNewRequest();
+
+    var fake = StreamingTestAdapter{
+        .sse = "{\"error\":{\"message\":\"invalid api key\",\"code\":\"invalid_api_key\"}}",
+    };
+    var adapter = fake.make();
+
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+        alloc.free(response.tool_calls_json);
+        response.freeReasoning(alloc);
+    }
+    try testing.expect(std.mem.indexOf(u8, response.raw, "invalid api key") != null);
+}
+
+test "callWithAdapterOnce: a non-streaming turn ignores a stale stream stash" {
     // The stash is process-global, so a non-streaming turn must not inherit
-    // tool calls from whatever streamed last.
+    // tool calls from whatever streamed last. Reached through the documented
+    // opt-out (`interactive_streaming = false` / `--no-stream`), which is now
+    // the only way to this branch -- a headless turn streams like any other.
     const alloc = testing.allocator;
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
@@ -3326,7 +4606,7 @@ test "callWithAdapterOnce: a non-interactive turn ignores a stale stream stash" 
     var fake = FallbackTestAdapter{ .script = &.{} };
     var adapter = fake.make();
 
-    const response = try callWithAdapterOnce(alloc, &cfg, false, null, &adapter, fallbackTestRequest());
+    const response = try callWithAdapterOnce(alloc, &cfg, null, &adapter, fallbackTestRequest());
     defer {
         alloc.free(response.raw);
         alloc.free(response.text);
@@ -3355,6 +4635,10 @@ const ReactiveTestAdapter = struct {
     call_count: usize = 0,
     // history length observed on each send(), up to the buffer size.
     seen_history_lens: [8]usize = @splat(0),
+    // wire-conversation length observed on each send(). This is what the
+    // request body is actually built from on every agent turn, so it is what
+    // a reactive reduction has to shrink.
+    seen_wire_lens: [8]usize = @splat(0),
 
     fn make(self: *ReactiveTestAdapter) types.ProviderAdapter {
         return .{ .name = "fake", .ctx = @ptrCast(self), .vtable = &vtable };
@@ -3378,6 +4662,7 @@ const ReactiveTestAdapter = struct {
         const self: *ReactiveTestAdapter = @ptrCast(@alignCast(ctx));
         const idx = self.call_count;
         if (idx < self.seen_history_lens.len) self.seen_history_lens[idx] = request.history.len;
+        if (idx < self.seen_wire_lens.len) self.seen_wire_lens[idx] = request.wire_messages.len;
         self.call_count += 1;
         if (idx < self.script.len) return self.script[idx];
         return types.ModelResponse{
@@ -3407,6 +4692,94 @@ fn reactiveTestHistory() [12]types.HistoryTurn {
         };
     }
     return h;
+}
+
+/// One turn's wire conversation, long enough that the default reactive keep
+/// window (8) leaves something to drop. Plain text blocks only: the
+/// tool-pairing rule has its own test in `core/reactive_compaction.zig`.
+///
+/// Container scope, so the `&.{...}` content slices are comptime constants. A
+/// helper that built the same array at runtime would hand back pointers into
+/// its own frame.
+const reactive_test_wire = blk: {
+    var m: [14]wire_protocol.Message = undefined;
+    for (&m, 0..) |*slot, i| {
+        slot.* = .{
+            .role = if (i % 2 == 0) "user" else "assistant",
+            .content = &.{.{ .text = .{ .text = "turn" } }},
+        };
+    }
+    break :blk m;
+};
+
+test "callWithAdapter: 413 shrinks the wire conversation that is actually sent" {
+    // The reduction has to act on what goes out. Every agent turn sets
+    // `wire_messages`, and both the Anthropic adapter and the
+    // chat-completions renderer build the body from THAT, ignoring
+    // `history` -- so reducing only `history` left the retried request
+    // byte-identical, the reactive budget was spent re-sending the same
+    // oversized body, and the turn failed after announcing a reduction that
+    // had not happened.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+
+    const history = reactiveTestHistory();
+    const request = types.ModelRequest{
+        .model = "opus",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .history = &history,
+        .wire_messages = &reactive_test_wire,
+    };
+
+    var fake = ReactiveTestAdapter{ .script = &.{error.RequestTooLarge} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, request, &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 2), fake.call_count);
+    try testing.expectEqual(@as(usize, 14), fake.seen_wire_lens[0]);
+    try testing.expect(fake.seen_wire_lens[1] < fake.seen_wire_lens[0]);
+    // The opening message -- the rendered packet carrying the instruction
+    // stack and the current user turn -- is never what gets dropped.
+    try testing.expect(fake.seen_wire_lens[1] >= 1);
+}
+
+test "callWithAdapter: a 413 that can shrink nothing surfaces instead of retrying" {
+    // No history and a wire conversation already inside the keep window:
+    // there is nothing to drop, so the error must come straight back rather
+    // than spending the reactive budget on identical requests.
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    common.beginNewRequest();
+
+    const wire = [_]wire_protocol.Message{
+        .{ .role = "user", .content = &.{.{ .text = .{ .text = "only turn" } }} },
+    };
+    const request = types.ModelRequest{
+        .model = "opus",
+        .prompt = "hi",
+        .max_output_tokens = 64,
+        .wire_messages = &wire,
+    };
+
+    var fake = ReactiveTestAdapter{ .script = &.{error.RequestTooLarge} };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const result = callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, request, &fb_out, null);
+    try testing.expectError(error.RequestTooLarge, result);
+    try testing.expectEqual(@as(usize, 1), fake.call_count);
 }
 
 test "callWithAdapter: 413 then success reduces history and the turn succeeds" {
@@ -3726,10 +5099,19 @@ fn recordingSleepMs(ms: u64) void {
     }
 }
 
+/// Jitter pinned to 0 while the recorder is installed, so a test asserts the
+/// computed schedule itself. `backoff.withJitter` only ever adds, so 0 is the
+/// schedule's floor and every real wait is between it and +25%; the jitter
+/// arithmetic has its own exhaustive test in `core/backoff.zig`.
+fn zeroJitter() u64 {
+    return 0;
+}
+
 fn installSleepRecorder() void {
     test_recorded_sleeps = .empty;
     test_cancel_after_chunks = null;
     sleep_ms_fn = recordingSleepMs;
+    jitter_fn = zeroJitter;
 }
 
 fn resetSleepRecorder() void {
@@ -3737,6 +5119,7 @@ fn resetSleepRecorder() void {
     test_recorded_sleeps = .empty;
     test_cancel_after_chunks = null;
     sleep_ms_fn = defaultSleepMs;
+    jitter_fn = defaultJitter;
     setUnattendedRetryForTest(null);
     common.cancel_requested.store(false, .release);
 }
@@ -4160,19 +5543,26 @@ test "streamingBranchSelected agrees with the branch callWithAdapterOnce takes" 
     var cfg = try config_mod.Config.init(alloc);
     defer cfg.deinit(alloc);
 
-    // A headless turn with no reporter never streams, whatever the config says.
+    // Streaming is on by default, and a headless turn with NO reporter at all
+    // takes the same branch an interactive one does. This is the regression
+    // that mattered: while `-p` was pinned to `adapter.send`, the operator's
+    // timeout acted as a total-transfer cap, so any generation longer than
+    // `provider_timeout_ms` was killed and the whole prompt re-sent.
     cfg.interactive_streaming = true;
-    try testing.expect(!streamingBranchSelected(false, &cfg, null));
-    // An interactive turn streams unless the session opted out.
-    try testing.expect(streamingBranchSelected(true, &cfg, null));
+    try testing.expect(streamingBranchSelected(&cfg, null));
+    try testing.expect(streamingBranchSelected(&cfg, chunk_requesting_reporter.getWithoutChunks()));
+
+    // The documented opt-out (`interactive_streaming = false`, which
+    // `--no-stream` sets) still reaches the non-streaming transport, for a
+    // provider or proxy that cannot do SSE.
     cfg.interactive_streaming = false;
-    try testing.expect(!streamingBranchSelected(true, &cfg, null));
-    // `--include-partial-messages` forces the streaming branch on a headless
-    // turn even with `interactive_streaming` off -- the case that makes the
-    // turn-level loop the only retry layer.
-    try testing.expect(streamingBranchSelected(false, &cfg, chunk_requesting_reporter.get()));
-    // A reporter that did NOT ask for chunks does not force it.
-    try testing.expect(!streamingBranchSelected(false, &cfg, chunk_requesting_reporter.getWithoutChunks()));
+    try testing.expect(!streamingBranchSelected(&cfg, null));
+    try testing.expect(!streamingBranchSelected(&cfg, chunk_requesting_reporter.getWithoutChunks()));
+
+    // `--include-partial-messages` forces the streaming branch even through
+    // that opt-out -- the case that makes the turn-level loop the only retry
+    // layer -- because the flag's whole contract is per-chunk deltas.
+    try testing.expect(streamingBranchSelected(&cfg, chunk_requesting_reporter.get()));
 }
 
 test "callWithAdapter: a cancel between chunks breaks the persistent retry loop" {
@@ -4253,7 +5643,13 @@ test "forceCompaction appends a structured compact_boundary turn that resume can
 
     // No summarizer: the rule-based fallback path. compact_percent is forced to
     // 0 inside forceCompaction, so this always compacts. Trigger = manual.
-    try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    //
+    // The returned flag is what the runtime sets `last_forced_compaction_applied`
+    // from, and it has to come from the compaction's own outcome rather than
+    // from "the hooks did not veto": it is the answer to "is there a rewritten
+    // conversation to rebuild the wire from?".
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
 
     // The last in-memory turn is the structured boundary system turn.
     const last = history.at(history.len() - 1);
@@ -4281,6 +5677,223 @@ test "forceCompaction appends a structured compact_boundary turn that resume can
         try testing.expectEqualStrings("ToolSearch", boundary.discovered_tools[0]);
     }
     try testing.expect(found);
+}
+
+// Bench tui `slash-compact-replaces-the-history-with-a-summary`. "/compact
+// [instructions] -- Free up context by summarizing the conversation so far":
+// the summary REPLACES the conversation. `forceCompaction` used to swap the
+// snapshot and append a boundary marker while leaving `history` untouched, so
+// the next request carried the summary AND every turn it summarised --
+// nothing was freed and a prompt the user had compacted away was still on the
+// wire. The on-disk transcript is the record a `--resume` replays, so it has
+// to keep every turn either way.
+test "forceCompaction replaces the in-memory conversation and keeps the transcript on disk" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-frees-context";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    try history.append(session_id, .user, "Keep BENCHTUI-COMPACTED-AWAY-73 in mind.");
+    try history.append(session_id, .assistant, "noted");
+    try history.append(session_id, .user, "and this second prompt too");
+    try testing.expectEqual(@as(usize, 3), history.len());
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
+
+    // The in-memory conversation is now the boundary marker and nothing else:
+    // the turns it summarised are gone.
+    try testing.expectEqual(@as(usize, 1), history.len());
+    try testing.expect(std.mem.startsWith(u8, history.at(0).content, compaction.COMPACT_BOUNDARY_PREFIX));
+    for (history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") == null);
+        try testing.expect(std.mem.indexOf(u8, turn.content, "second prompt") == null);
+    }
+
+    // The summary is what the conversation became, and every request renders
+    // it from the snapshot.
+    try testing.expect(snapshot.handoff_summary.len > 0);
+
+    // Disk is append-only: the full transcript plus the marker survives, so a
+    // resume still has the real conversation to replay.
+    var loaded = try store.load(session_id);
+    defer loaded.deinit(alloc);
+    var saw_original = false;
+    for (loaded.history) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") != null) saw_original = true;
+    }
+    try testing.expect(saw_original);
+}
+
+// `/compact` is a thing the user asks for between turns. An AUTO compaction
+// is something else: `forceCompactionWithTrigger("auto")` fires at the top of
+// a request build and on the `.compact` control action, both INSIDE the round
+// loop, with the user's own prompt and the turn's tool_use/tool result turns
+// already in history (agent_runtime.zig). Discarding the conversation there
+// would drop the verbatim turns of the turn still being served -- the
+// question the model is mid-way through answering -- and leave it the summary
+// alone. The auto path has its own per-request history transform in
+// `prompt_engine.build`; it does not need, and must not get, the in-memory
+// replacement that the documented `/compact` contract asks for.
+test "an auto compaction keeps the in-flight turn verbatim" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "auto-compact-keeps-the-turn";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    // The shape of a turn that trips the window at round N: the user's
+    // prompt, the assistant turn that called a tool, and the tool result.
+    try history.append(session_id, .user, "Find BENCHTUI-INFLIGHT-PROMPT-41 in the tree.");
+    try history.append(session_id, .assistant, "calling a tool");
+    try history.append(session_id, .tool, "tool=Bash\nargs=rg BENCHTUI-INFLIGHT-PROMPT-41\noutput=src/x.zig:1");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .auto);
+    try testing.expect(compacted);
+
+    // The boundary marker is appended either way -- that is what tells a
+    // resume and `/context` where the compaction fell -- but the turns the
+    // round loop is still serving are all still there.
+    try testing.expectEqual(@as(usize, 4), history.len());
+    try testing.expect(std.mem.startsWith(u8, history.at(3).content, compaction.COMPACT_BOUNDARY_PREFIX));
+    var saw_prompt = false;
+    var saw_tool_result = false;
+    for (history.view()) |turn| {
+        if (std.mem.indexOf(u8, turn.content, "BENCHTUI-INFLIGHT-PROMPT-41") != null) {
+            if (turn.role == .user) saw_prompt = true;
+            if (turn.role == .tool) saw_tool_result = true;
+        }
+    }
+    try testing.expect(saw_prompt);
+    try testing.expect(saw_tool_result);
+}
+
+// Regression (bench-r18 fix-up). `snapshot.open_tasks` is NOT conversation
+// prose -- it is the only store the TodoWrite tool writes to and the only
+// thing `/todos`, the `open_tasks` CONTEXT block and `/snapshot` read back.
+// `maybeCompact` is handed a history, never the live store, so the snapshot it
+// returns carries an empty todo list; `forceCompaction` installed that
+// snapshot wholesale, so compacting the conversation silently deleted the
+// user's checklist. The conversation is summarised; the todo list is carried.
+test "a compaction summarises the conversation without deleting the todo list" {
+    const alloc = testing.allocator;
+    const todos_mod = @import("core/todos.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-keeps-todos";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+
+    try history.append(session_id, .user, "Keep BENCHTUI-COMPACTED-AWAY-73 in mind.");
+    try history.append(session_id, .assistant, "noted");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    // The TodoWrite tool call: `core/todos.write` IS the only writer, and it
+    // writes straight into the snapshot.
+    const written = try todos_mod.write(
+        alloc,
+        &snapshot,
+        \\[{"content":"Wire the parser","status":"in_progress","activeForm":"Wiring the parser"},
+        \\ {"content":"Add the regression test","status":"pending"},
+        \\ {"content":"Read the docs","status":"completed"}]
+        ,
+    );
+    alloc.free(written);
+    try testing.expectEqual(@as(usize, 2), snapshot.open_tasks.len);
+    try testing.expectEqual(@as(usize, 1), snapshot.completed_tasks.len);
+
+    const compacted = try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual);
+    try testing.expect(compacted);
+
+    // The conversation IS gone -- that is what the user asked for.
+    for (history.view()) |turn| {
+        try testing.expect(std.mem.indexOf(u8, turn.content, "BENCHTUI-COMPACTED-AWAY-73") == null);
+    }
+
+    // `/todos` still reports the list, item for item, in order.
+    const listed = try todos_mod.read(alloc, &snapshot);
+    defer alloc.free(listed);
+    try testing.expect(std.mem.indexOf(u8, listed, "todos (2 open)") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "- [-] Wiring the parser") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "- [ ] Add the regression test") != null);
+
+    // And so does the `open_tasks` CONTEXT block the next request renders.
+    try testing.expectEqual(@as(usize, 2), snapshot.open_tasks.len);
+    try testing.expectEqualStrings("- [-] Wiring the parser", snapshot.open_tasks[0]);
+    try testing.expectEqualStrings("- [ ] Add the regression test", snapshot.open_tasks[1]);
+    // The done-archive `todos.write` carries forward survives too, or the
+    // next write would silently drop it.
+    try testing.expectEqual(@as(usize, 1), snapshot.completed_tasks.len);
+    try testing.expectEqualStrings("[done] Read the docs", snapshot.completed_tasks[0]);
+}
+
+// Same carry, the other structured store on the snapshot: sticky conditional
+// skill activation, whose own declaration in `core/types.zig` says it is
+// "persisted on the snapshot so activation survives compaction and resume".
+test "a compaction keeps sticky conditional-skill activation" {
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sessions_dir = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(sessions_dir);
+
+    var store = try session_store.Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = "compact-keeps-skills";
+
+    var history = History.init(alloc, &store);
+    defer history.deinit();
+    try history.append(session_id, .user, "we must keep going");
+
+    var snapshot = try allocEmptySnapshot(alloc);
+    defer freeSnapshot(alloc, snapshot);
+
+    const activated = try alloc.alloc([]const u8, 1);
+    activated[0] = try alloc.dupe(u8, "zig-review");
+    freeStringSlice(alloc, snapshot.activated_conditional_skills);
+    snapshot.activated_conditional_skills = activated;
+
+    try testing.expect(try forceCompaction(&history, &snapshot, session_id, 100, 10, 10, null, "", .manual));
+
+    try testing.expectEqual(@as(usize, 1), snapshot.activated_conditional_skills.len);
+    try testing.expectEqualStrings("zig-review", snapshot.activated_conditional_skills[0]);
 }
 
 test "History.append mints distinct non-empty uuids and truncateFrom frees them" {
@@ -4426,4 +6039,32 @@ test "History.appendWithThinking owns and frees the thinking slice (no leak)" {
     // clearInMemory must free the thinking slice too.
     history.clearInMemory();
     try testing.expectEqual(@as(usize, 0), history.len());
+}
+
+test "recordResponseUsage: per-response snapshot and totals are separate quantities" {
+    var status: agent_runtime.TokenStatus = .{};
+    var lock: std.Io.Mutex = .init;
+
+    try testing.expectEqual(@as(usize, 0), status.responses);
+
+    recordResponseUsage(&status, &lock, 1201, 17, 0, 64);
+    try testing.expectEqual(@as(usize, 1), status.responses);
+    try testing.expectEqual(@as(usize, 1201), status.last_input_tokens);
+    try testing.expectEqual(@as(usize, 1201), status.total_input_tokens);
+
+    recordResponseUsage(&status, &lock, 1450, 9, 1265, 0);
+    // `responses` labels WHICH response the `last_*` snapshot describes, so a
+    // consumer can tell "the same step, seen twice" from "two steps".
+    try testing.expectEqual(@as(usize, 2), status.responses);
+    // The snapshot is the second response alone...
+    try testing.expectEqual(@as(usize, 1450), status.last_input_tokens);
+    try testing.expectEqual(@as(usize, 9), status.last_output_tokens);
+    try testing.expectEqual(@as(usize, 1265), status.last_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 0), status.last_cache_creation_tokens);
+    // ...while the totals are both responses. Reporting the totals as a
+    // message's own usage is what made per-step figures unsummable.
+    try testing.expectEqual(@as(usize, 2651), status.total_input_tokens);
+    try testing.expectEqual(@as(usize, 26), status.total_output_tokens);
+    try testing.expectEqual(@as(usize, 1265), status.total_cache_read_tokens);
+    try testing.expectEqual(@as(usize, 64), status.total_cache_creation_tokens);
 }

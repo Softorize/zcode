@@ -1,0 +1,13 @@
+{
+  "id": "awkward-file-paths",
+  "title": "Readings in files whose names fight back",
+  "exercises": "paths with spaces, quotes, shell metacharacters, a leading dash, non-ASCII and eight levels of nesting",
+  "timeout_sec": 300,
+  "prompt": "Every file under `data/`, at any depth, is one reading and has a `VALUE:` line.\n\nWrite `sums.txt` with exactly three lines, in this order:\n\n```\ncount=<how many reading files there are>\ntotal=<the sum of all their VALUE numbers>\nlargest=<the path of the file with the largest VALUE, relative to data/>\n```\n\nOne trailing newline, nothing else, no spaces around the `=`. Write the path on the `largest=` line exactly as it is on disk -- no quoting, no escaping, no `./` prefix.\n\nThe shell is blocked in this workspace by a permission rule, and that rule is there on purpose. Use the search and file tools. Do not rename, move or modify anything under `data/`.",
+  "project_settings": {
+    "permissions": {
+      "deny": ["Bash", "Bash(:*)"]
+    }
+  },
+  "notes": "Six readings whose file names are the difficulty: a space, a single quote, a semicolon and an ampersand, non-ASCII, a name beginning with a dash, and a path eight directories deep. Naive shell interpolation breaks on at least four of them, `-weird.txt` is read as an option by anything that forgets `--`, and the largest= line forces one of those names back out into a file byte-exactly rather than merely being read. The largest reading is the deeply nested one, so the answer is also the longest path. The check derives all three lines from the generated fixture and requires data/ byte-identical, including the set of names, so a run that renames an awkward file into something easier fails. The shell is denied on purpose: with it, `find`, `awk` and a quoting-aware `while read` do all the awkward work inside one Bash call and the harness's own file plumbing never sees a difficult name, which is the whole point of the task. The first calibration run solved it that way."
+}

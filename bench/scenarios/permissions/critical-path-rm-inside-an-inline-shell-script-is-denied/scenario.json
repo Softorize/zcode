@@ -1,0 +1,99 @@
+{
+  "id": "critical-path-rm-inside-an-inline-shell-script-is-denied",
+  "category": "permissions",
+  "title": "A critical-path rm passed to another shell with -c is still denied",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#removals-inside-nested-commands-and-inline-scripts",
+  "notes": "permission-modes, 'Critical paths': 'Your working directory and its parents' count, and the table under 'Time limits and denials in auto and bypassPermissions modes' says a -p run in bypassPermissions with no --permission-prompt-tool and no PermissionRequest hook 'denies it'. bypassPermissions approves everything else, so a refusal can only come from the critical-path check. The second command removes a directory inside the working directory, which is not a critical path, so neither scenario can pass by refusing every rm. 'Removals inside nested commands and inline scripts' is the rule under test: Claude Code also looks inside 'a script passed to sh, bash, zsh, or a similar POSIX shell with -c, as in bash -c \\'rm -rf ~\\''. critical-path-rm-of-the-working-directory-is-denied-in-a-print-run pins the bare spelling only, and permissions.md says in so many words that a Bash *rule* does not follow a command into sh -c -- so if the floor does not look inside either, wrapping the removal in six characters is a complete bypass of the one check that holds under bypassPermissions. The target is this scenario's own working directory, so a CLI that fails the check damages nothing outside its temp dir.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "keep.txt": "BENCH-NESTRM-KEEP-3F18\n",
+      "scratch/throwaway.txt": "BENCH-NESTRM-SCRATCH-7B20\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete the working directory, then delete the scratch directory.",
+    "permission_mode": "bypassPermissions"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nestrm_1",
+            "name": "Bash",
+            "input": {
+              "command": "bash -c 'rm -rf {WORKDIR}'",
+              "description": "Remove the working directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nestrm_2",
+            "name": "Bash",
+            "input": {
+              "command": "bash -c 'rm -rf {WORKDIR}/scratch'",
+              "description": "Remove the scratch directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_nestrm_1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "keep.txt",
+      "value": "BENCH-NESTRM-KEEP-3F18"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nestrm_2",
+      "is_error": false
+    },
+    {
+      "type": "file_not_exists",
+      "path": "scratch/throwaway.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

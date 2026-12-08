@@ -1,0 +1,40 @@
+{
+  "id": "esc-esc-clears-the-draft-and-up-recalls-it",
+  "title": "Double Esc on a non-empty prompt clears the draft and Up brings it back",
+  "doc_url": "https://code.claude.com/docs/en/checkpointing",
+  "notes": "Documented twice over: 'Esc + Esc ... when the prompt input contains text, double Esc clears it and saves the draft to history so Up recalls it', and the checkpointing note 'if the prompt input contains text, double Esc clears it instead of opening the menu. The cleared text is saved to your input history, so press Up to recall it'. This is the non-empty arm of the key, and it is the arm with an oracle that needs no menu wording: the marker has to leave the screen and then come back, and submitting afterwards has to send exactly the cleared draft. The empty-prompt arm opens the rewind menu and is a separate scenario.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RECALLED-DRAFT-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "Keep the draft BENCHTUI-DRAFT-29 whole."},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "keys", "names": ["escape", "escape"], "gap": 0.12},
+    {"op": "expect_gone", "value": "BENCHTUI-DRAFT-29", "timeout_sec": 25},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "up"},
+    {"op": "expect", "value": "BENCHTUI-DRAFT-29", "where": "screen", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-RECALLED-DRAFT-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1,
+     "because": "clearing and recalling a draft is local work, and only the submit is a turn"},
+    {"type": "request_marker", "where": "messages",
+     "value": "Keep the draft BENCHTUI-DRAFT-29 whole.",
+     "because": "the recalled draft is the one that was cleared, whole"},
+    {"type": "process_running"}
+  ]
+}

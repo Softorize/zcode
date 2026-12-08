@@ -1,0 +1,80 @@
+{
+  "id": "stop-hook-payload-carries-the-last-assistant-message",
+  "category": "hooks",
+  "title": "A Stop hook's stdin carries last_assistant_message and the loop guard",
+  "doc_url": "https://code.claude.com/docs/en/hooks#common-fields",
+  "notes": "hooks.md, common input fields: 'Hooks that need the final assistant text of the current turn should use last_assistant_message on Stop and SubagentStop instead of reading the transcript', because 'The transcript file is written asynchronously and may lag the in-memory conversation'. The Stop event's own input also carries stop_hook_active, the guard that tells a hook it is running again after it blocked. stop-hook-blocks-then-allows and stop-hook-block-cap-ends-the-turn-anyway pin the decision side and read neither field. The text asserted here is the mock's own reply, which this scenario scripted, so nothing model-authored is being matched.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/stop-payload.json\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with the marker."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "BENCH-STOPMSG-REPLY-6C18",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "stop-payload.json",
+      "contains": "Stop"
+    },
+    {
+      "type": "file_contains",
+      "path": "stop-payload.json",
+      "value": "last_assistant_message"
+    },
+    {
+      "type": "file_contains",
+      "path": "stop-payload.json",
+      "value": "BENCH-STOPMSG-REPLY-6C18"
+    },
+    {
+      "type": "file_contains",
+      "path": "stop-payload.json",
+      "value": "stop_hook_active"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

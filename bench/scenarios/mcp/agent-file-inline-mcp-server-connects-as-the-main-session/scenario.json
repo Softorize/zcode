@@ -1,0 +1,72 @@
+{
+  "id": "agent-file-inline-mcp-server-connects-as-the-main-session",
+  "category": "mcp",
+  "title": "An agent file's inline mcpServers entry connects when the agent is the main session",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents",
+  "notes": "sub-agents.md: 'The mcpServers field applies in both contexts where an agent file can run ... As the main session, launched with --agent or the agent setting', and 'When the agent is the main session, inline server definitions connect at startup alongside servers from .mcp.json and settings files.' So the session has to report the inline server and advertise its tools, which a CLI that reads mcpServers only for a spawned subagent never does. The server name and tool name come from this scenario's own fixture. The agent file is at user scope, which is where an agent a developer keeps for every project lives; a project-scope agent file's inline servers wait on folder trust, which is a separate rule.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "{AGENTS_DIR}/bench-mcp-main.md": "---\nname: bench-mcp-main\ndescription: AGENT-MCP-DESC-3C77 -- the bench agent with an inline MCP server.\nmcpServers:\n  - benchinline:\n      type: stdio\n      command: python3\n      args: [\"-I\", \"-u\", \"{WORKDIR}/mcp_server.py\"]\n      env:\n        BENCH_MCP_CAPS: tools\n      alwaysLoad: true\n---\n\nAGENT-MCP-SYSTEM-8E31 You are the bench agent. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--agent",
+      "bench-mcp-main"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].name",
+      "equals": "benchinline",
+      "jsonl_line": 0
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__benchinline__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ],
+  "timeout_sec": 90
+}

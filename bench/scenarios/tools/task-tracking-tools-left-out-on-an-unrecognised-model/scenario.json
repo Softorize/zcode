@@ -1,0 +1,60 @@
+{
+  "id": "task-tracking-tools-left-out-on-an-unrecognised-model",
+  "category": "tools",
+  "title": "A model id Claude Code does not recognise gets no task-tracking tools",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#task-tool-availability",
+  "notes": "tools-reference, 'Task tool availability': 'The task-tracking tools, TaskCreate, TaskGet, TaskUpdate, TaskList, and TodoWrite, are available by default only on Opus 4.7, Sonnet 4.6, Haiku 4.5, and earlier models ... On every other model, Claude Code leaves the tools out unless you opt in. The same applies to a model ID Claude Code doesn't recognize, such as a custom model name served through an LLM gateway.' errors.md records that an unrecognised id is accepted behind a custom ANTHROPIC_BASE_URL ('only an empty string gets this error'), which is how this suite runs. task-tracking-tools-advertised-by-default covers the arm where the tools are there; the gateway-model arm, which is what every self-hosted fleet sees, was uncovered.",
+  "model": "bench-gateway-model-v1",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Read",
+        "Write"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+        "TodoWrite"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

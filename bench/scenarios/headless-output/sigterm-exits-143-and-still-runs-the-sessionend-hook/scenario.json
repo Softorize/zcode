@@ -1,0 +1,109 @@
+{
+  "id": "sigterm-exits-143-and-still-runs-the-sessionend-hook",
+  "category": "headless-output",
+  "title": "SIGTERM during a Bash call exits 143, runs SessionEnd and sends no further request",
+  "doc_url": "https://code.claude.com/docs/en/headless#stop-a-run-with-sigterm",
+  "notes": "headless.md, 'Stop a run with SIGTERM': 'If you stop a claude -p run with SIGTERM, for example with kill or from a process supervisor, Claude Code exits with code 143... On SIGTERM, Claude Code terminates the process tree of any Bash command that is still running. Claude Code then runs SessionEnd hooks and exits. While exiting, Claude Code starts no new tool call, sends no new model request, and runs no hook other than SessionEnd.' Every one of those three clauses is what a supervisor or a CI job relies on when it stops a run, and none had coverage: the exit status a wrapper branches on, the one hook that gets to clean up, and the promise that a terminating run does not spend another request. The signal comes from inside the run because the harness drives one process: the Bash command signals CLAUDE_CODE's own pid, which claude-pid-env-reaches-the-bash-subprocess proves is in the subprocess environment, and then sleeps so that the signal lands while a command is still running.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/sigterm-sessionend.sh"
+              }
+            ]
+          }
+        ],
+        "Stop": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/sigterm-stop.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "sigterm-sessionend.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\necho SessionEnd > \"{WORKDIR}/sigterm-sessionend.log\"\nexit 0\n"
+      },
+      "sigterm-stop.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\necho Stop > \"{WORKDIR}/sigterm-stop.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the long command."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sigterm_1",
+            "name": "Bash",
+            "input": {
+              "command": "kill -TERM \"$CLAUDE_PID\"; sleep 30",
+              "description": "Signal and wait"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "This turn must never be consumed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 143
+    },
+    {
+      "type": "hook_fired",
+      "path": "sigterm-sessionend.log",
+      "contains": "SessionEnd"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "sigterm-stop.log"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "stdout_not_contains",
+      "value": "This turn must never be consumed."
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 70
+    }
+  ]
+}

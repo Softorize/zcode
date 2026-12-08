@@ -8,6 +8,8 @@ const parse_helpers = @import("parse_helpers.zig");
 const workspace_dirs = @import("workspace_dirs.zig");
 const git_fs = @import("git_fs.zig");
 const permission_rules = @import("permission_rules.zig");
+const git_instructions = @import("git_instructions.zig");
+const sandbox = @import("sandbox.zig");
 
 /// Cross-turn cache for the three subprocess-heavy git captures
 /// (`git status`, `git diff --stat`, and the directory walk that
@@ -23,6 +25,12 @@ pub const GitCaptureCache = struct {
     cwd: []u8 = &.{},
     fingerprint: u64 = 0,
     has_entry: bool = false,
+    /// Was the entry captured with the git-status snapshot enabled? Part of
+    /// the hit condition so a gated turn (`includeGitInstructions: false`)
+    /// cannot serve its empty status/diff to a later ungated turn, or the
+    /// other way round. The gate is session-constant in practice; this keeps
+    /// the cache honest if it ever stops being.
+    snapshot_included: bool = true,
     status: ?[]u8 = null,
     diff: ?[]u8 = null,
     repo_map: ?[]u8 = null,
@@ -56,6 +64,7 @@ pub const GitCaptureCache = struct {
         }
         self.fingerprint = 0;
         self.has_entry = false;
+        self.snapshot_included = true;
     }
 };
 
@@ -64,6 +73,14 @@ pub const GitCaptureCache = struct {
 /// cover this surface too, not just the Read tool. Null means "no store
 /// available" (unit tests, the benchmark harness) and injection proceeds as
 /// before; every production caller passes the real store.
+///
+/// `git_gate` is the session's resolved `includeGitInstructions` decision (see
+/// `core/git_instructions.zig`). When its `include_snapshot` is false the
+/// `git-status` and `git-diff` blocks are not merely dropped from the result --
+/// the two `git` subprocesses behind them are never spawned, because the
+/// documented behaviour is that the snapshot is not taken at all. The repo map
+/// is NOT part of the snapshot the setting names ("the current branch, the main
+/// branch, `git status` output, and recent commits"), so it is unaffected.
 pub fn gather(
     allocator: std.mem.Allocator,
     cwd: []const u8,
@@ -71,6 +88,7 @@ pub fn gather(
     snapshot: *const types.SessionSnapshot,
     capture_cache: ?*GitCaptureCache,
     read_rules: ?*const permission_rules.Store,
+    git_gate: git_instructions.Decision,
 ) ![]types.ContextBlock {
     var blocks = std.array_list.Managed(types.ContextBlock).init(allocator);
     // NOT `freeBlocks(allocator, blocks.items)`: `freeBlocks` ends in
@@ -94,7 +112,7 @@ pub fn gather(
     const include_repo_context = shouldIncludeRepoContext(user_prompt);
 
     if (include_repo_context) {
-        const captures = try obtainGitCaptures(allocator, cwd, capture_cache);
+        const captures = try obtainGitCaptures(allocator, cwd, capture_cache, git_gate.include_snapshot);
         defer captures.deinit(allocator);
 
         if (captures.status) |status| {
@@ -110,7 +128,6 @@ pub fn gather(
 
     try addPromptReferencedFiles(allocator, &blocks, cwd, user_prompt, now, read_rules);
     try addSessionMemory(allocator, &blocks, snapshot, now);
-    try addRecentToolOutcomes(allocator, &blocks, snapshot, now);
     try addToolReferencedFiles(allocator, &blocks, cwd, snapshot, now, read_rules);
     try addWorkspaceDirs(allocator, &blocks, now);
 
@@ -332,10 +349,11 @@ fn obtainGitCaptures(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     cache: ?*GitCaptureCache,
+    include_snapshot: bool,
 ) !Captures {
     if (cache) |c| {
         const fp = computeGitFingerprint(allocator, cwd);
-        if (c.has_entry and c.fingerprint == fp and std.mem.eql(u8, c.cwd, cwd)) {
+        if (c.has_entry and c.snapshot_included == include_snapshot and c.fingerprint == fp and std.mem.eql(u8, c.cwd, cwd)) {
             c.hits += 1;
             return .{
                 .status = try dupeOpt(allocator, c.status),
@@ -347,8 +365,11 @@ fn obtainGitCaptures(
     }
 
     var out = Captures{
-        .status = try captureGitStatus(allocator, cwd),
-        .diff = try captureGitDiffSummary(allocator, cwd),
+        // Not "capture then drop": with the snapshot gated off the two
+        // captures behind it are never run, so a session that asked for no
+        // git context pays nothing for it either.
+        .status = if (include_snapshot) try captureGitStatus(allocator, cwd) else null,
+        .diff = if (include_snapshot) try captureGitDiffSummary(allocator, cwd) else null,
         .repo_map = try captureRepoMap(allocator, cwd),
     };
     errdefer out.deinit(allocator);
@@ -367,6 +388,7 @@ fn obtainGitCaptures(
         c.diff = diff_copy;
         c.repo_map = map_copy;
         c.fingerprint = computeGitFingerprint(allocator, cwd);
+        c.snapshot_included = include_snapshot;
         c.has_entry = true;
     }
 
@@ -674,10 +696,26 @@ fn addPromptReferencedFiles(
     }
 }
 
-/// Resolve a user-supplied path token into an absolute path, but only if it
-/// is safely contained inside `cwd`. Rejects absolute paths, `..` traversal,
-/// and anything that canonicalizes outside the workspace. Returns an allocated
-/// absolute path on success, or an error if the reference should be skipped.
+/// Resolve a user-supplied path token into an absolute path, but only if the
+/// bytes it would inject really come from inside `cwd`. Rejects absolute
+/// paths, `~`, `..` traversal, and anything that RESOLVES outside the
+/// workspace. Returns an allocated absolute path on success, or an error if
+/// the reference should be skipped.
+///
+/// This is the only gate in front of an injection surface with no tool call
+/// behind it: both callers read the file themselves and put its first
+/// kilobytes into every request of the run, so nothing downstream can refuse
+/// what this function lets through. The lexical checks below are therefore
+/// not the containment test, only its cheap first pass -- the test is
+/// `sandbox.resolvedPathWithinRoots`, which canonicalizes.
+///
+/// It used to be a `dupe` of the lexically joined path compared against the
+/// `cwd` string, under a comment claiming "best-effort symlink resolution":
+/// realpath was never called at all. A symlink planted anywhere inside an
+/// approved directory (`inside/link.txt -> /etc/passwd`, which a
+/// `SessionStart` hook or any earlier write can create) was contained on
+/// paper and exfiltrated its target on every turn. The resolver is now the
+/// thing that answers, and it fails closed.
 fn resolveReferencedFile(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
     if (path.len == 0) return error.InvalidReference;
     if (std.fs.path.isAbsolute(path)) return error.InvalidReference;
@@ -688,30 +726,13 @@ fn resolveReferencedFile(allocator: std.mem.Allocator, cwd: []const u8, path: []
         if (std.mem.eql(u8, seg, "..")) return error.InvalidReference;
     }
 
-    const joined = try std.fs.path.join(allocator, &.{ cwd, path });
-    // Best-effort symlink resolution to catch a link that would escape cwd.
-    // If the file does not exist (realpath errors), we fall back to the
-    // joined path; any later open will simply fail with FileNotFound and
-    // is still contained by the earlier absolute/`..` checks.
-    if (allocator.dupe(u8, joined)) |resolved| {
-        allocator.free(joined);
-        errdefer allocator.free(resolved);
-        const cwd_resolved = allocator.dupe(u8, cwd) catch {
-            return resolved;
-        };
-        defer allocator.free(cwd_resolved);
-        if (!std.mem.startsWith(u8, resolved, cwd_resolved)) {
-            allocator.free(resolved);
-            return error.InvalidReference;
-        }
-        if (resolved.len > cwd_resolved.len and resolved[cwd_resolved.len] != std.fs.path.sep) {
-            allocator.free(resolved);
-            return error.InvalidReference;
-        }
-        return resolved;
-    } else |_| {
-        return joined;
-    }
+    // `extra_dirs` is deliberately empty: a bare relative token in a prompt or
+    // a tool outcome is workspace-relative, and resolving it against an
+    // unrelated `--add-dir` root would let that root rescue a link that
+    // escapes the working directory.
+    if (!sandbox.resolvedPathWithinRoots(cwd, &.{}, path)) return error.InvalidReference;
+
+    return std.fs.path.join(allocator, &.{ cwd, path });
 }
 
 fn addSessionMemory(
@@ -800,25 +821,23 @@ fn addWorkspaceDirs(
     try appendBlock(allocator, blocks, "workspace-dirs", .session_memory, 80, owned, now);
 }
 
-fn addRecentToolOutcomes(
-    allocator: std.mem.Allocator,
-    blocks: *std.array_list.Managed(types.ContextBlock),
-    snapshot: *const types.SessionSnapshot,
-    now: i64,
-) !void {
-    if (snapshot.recent_tool_outcomes.len == 0) return;
-
-    var buf = std_io.StringBuilder.init(allocator);
-    defer buf.deinit();
-
-    for (snapshot.recent_tool_outcomes) |item| {
-        try buf.writer().print("- {s}\n", .{item});
-    }
-
-    const owned = try buf.toOwnedSlice();
-    defer allocator.free(owned);
-    try appendBlock(allocator, blocks, "recent-tools", .tool_result, 82, owned, now);
-}
+// bench-r11: there is deliberately no `recent-tools` context block here.
+//
+// `snapshot.recent_tool_outcomes` is already rendered into every user packet
+// by `agent_runtime`'s `[WORKING_CONTEXT]` writer, which is the emitter that
+// carries the documented per-entry caps (6 entries, 1200 bytes each). A
+// second emitter here appended the SAME list verbatim and uncapped as
+// `[CONTEXT] id=recent-tools source=tool_result`, so every round after the
+// first sent each tool outcome to the model twice -- once trimmed, once in
+// full. Measured on a kept bench capture, the duplicate was ~0.9 KB on a
+// single `echo` round and scales with tool output, which is exactly the
+// material that grows fastest over a long loop.
+//
+// The working-context list is the one that stays: it is the capped one, it
+// sits above the `[USER]` turn where the round delta picks it up, and it is
+// the only copy a round-delta request (the Anthropic path and now every
+// OpenAI-shaped path) re-sends. Anything that wants recent outcomes in the
+// packet belongs there, not here.
 
 fn addToolReferencedFiles(
     allocator: std.mem.Allocator,
@@ -1007,6 +1026,94 @@ test "path detector" {
     try testing.expect(!looksLikePath("hello"));
 }
 
+/// Scaffolding for the two leak tests below: a workspace holding a plain file
+/// and a symlink that points at a file OUTSIDE it, plus the workspace's real
+/// absolute path.
+fn symlinkLeakFixture(tmp: *std.testing.TmpDir) ![]u8 {
+    try tmp.dir.createDirPath(rt.io, "workspace/inside");
+    try tmp.dir.createDirPath(rt.io, "outside");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "outside/secret.txt", .data = "OUTSIDE-CTX-MARKER\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "workspace/inside/plain.txt", .data = "INSIDE-CTX-MARKER\n" });
+    try tmp.dir.symLink(rt.io, "../../outside/secret.txt", "workspace/inside/link.txt", .{});
+    return @import("test_helpers.zig").tmpDirPath(testing.allocator, tmp, "workspace");
+}
+
+fn expectNoOutsideLeak(blocks: []const types.ContextBlock) !void {
+    var saw_inside = false;
+    for (blocks) |block| {
+        try testing.expect(std.mem.indexOf(u8, block.content, "OUTSIDE-CTX-MARKER") == null);
+        if (std.mem.indexOf(u8, block.content, "INSIDE-CTX-MARKER") != null) saw_inside = true;
+    }
+    // The contained file still gets injected: the fix is containment, not a
+    // retreat from auto-attaching prompt-referenced files.
+    try testing.expect(saw_inside);
+}
+
+test "bench-r24: a prompt-referenced symlink that resolves outside the workspace injects nothing" {
+    if (@import("builtin").target.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try symlinkLeakFixture(&tmp);
+    defer testing.allocator.free(cwd);
+
+    var blocks = std.array_list.Managed(types.ContextBlock).init(testing.allocator);
+    defer {
+        for (blocks.items) |block| {
+            testing.allocator.free(block.id);
+            testing.allocator.free(block.content);
+        }
+        blocks.deinit();
+    }
+
+    try addPromptReferencedFiles(
+        testing.allocator,
+        &blocks,
+        cwd,
+        // No trailing punctuation on either token: the tokenizer splits on
+        // `,` and `:` but not on `.`, so `inside/plain.txt.` would be a path
+        // that does not exist and the test would be asserting nothing.
+        "Read inside/link.txt and then inside/plain.txt please",
+        0,
+        null,
+    );
+    try expectNoOutsideLeak(blocks.items);
+}
+
+test "bench-r24: a tool outcome naming an escaping symlink injects nothing" {
+    if (@import("builtin").target.os.tag == .windows) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try symlinkLeakFixture(&tmp);
+    defer testing.allocator.free(cwd);
+
+    const outcomes = [_][]const u8{
+        "tool=Read\nargs=path=inside/link.txt\noutput=sandbox blocks paths outside workspace",
+        "tool=Read\nargs=path=inside/plain.txt\noutput=ok",
+    };
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = outcomes[0..],
+        .handoff_summary = "",
+    };
+
+    var blocks = std.array_list.Managed(types.ContextBlock).init(testing.allocator);
+    defer {
+        for (blocks.items) |block| {
+            testing.allocator.free(block.id);
+            testing.allocator.free(block.content);
+        }
+        blocks.deinit();
+    }
+
+    try addToolReferencedFiles(testing.allocator, &blocks, cwd, &snapshot, 0, null);
+    try expectNoOutsideLeak(blocks.items);
+}
+
 test "repo context stays enabled for code prompts" {
     try testing.expect(shouldIncludeRepoContext("fix the failing zig tests in src/main.zig"));
 }
@@ -1147,15 +1254,118 @@ test "GitCaptureCache hits on a second gather with unchanged working tree" {
         .handoff_summary = "",
     };
 
-    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
+    const first = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
     freeBlocks(testing.allocator, first);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 0), cache.hits);
 
-    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null);
+    const second = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
     freeBlocks(testing.allocator, second);
     try testing.expectEqual(@as(u64, 1), cache.misses);
     try testing.expectEqual(@as(u64, 1), cache.hits);
+}
+
+test "bench-r9: a gated snapshot keeps git-status and git-diff out of the blocks" {
+    // The documented gate (`includeGitInstructions: false`,
+    // `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`, or a replaced system prompt in
+    // a non-interactive run) resolves to a `Decision` whose `include_snapshot`
+    // is false. From here on that is the only thing that decides whether the
+    // two git blocks exist -- the prompt-text heuristic above can only ADD
+    // them, never override the operator.
+    const cwd_alloc = try testing.allocator.dupe(u8, ".");
+    defer testing.allocator.free(cwd_alloc);
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    // The control: the same call with the gate open really does produce a
+    // git-status block, so the assertion below is not vacuous.
+    const ungated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, null, null, .all);
+    defer freeBlocks(testing.allocator, ungated);
+    var saw_status = false;
+    for (ungated) |block| {
+        if (block.source_type == .git_status) saw_status = true;
+    }
+    try testing.expect(saw_status);
+
+    const gated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, null, null, .{
+        .include_snapshot = false,
+    });
+    defer freeBlocks(testing.allocator, gated);
+    for (gated) |block| {
+        try testing.expect(block.source_type != .git_status);
+        try testing.expect(block.source_type != .git_diff);
+    }
+}
+
+test "bench-r9: a gated capture is not served to an ungated turn from the cache" {
+    const cwd_alloc = try testing.allocator.dupe(u8, ".");
+    defer testing.allocator.free(cwd_alloc);
+
+    var cache = GitCaptureCache.init(testing.allocator);
+    defer cache.deinit();
+
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = &.{},
+        .handoff_summary = "",
+    };
+
+    const gated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .{
+        .include_snapshot = false,
+    });
+    freeBlocks(testing.allocator, gated);
+    try testing.expectEqual(@as(u64, 1), cache.misses);
+
+    // Same cwd, same working tree, different gate -> a miss, and the block
+    // really comes back.
+    const ungated = try gather(testing.allocator, cwd_alloc, "update the git status", &snapshot, &cache, null, .all);
+    defer freeBlocks(testing.allocator, ungated);
+    try testing.expectEqual(@as(u64, 2), cache.misses);
+    try testing.expectEqual(@as(u64, 0), cache.hits);
+    var saw_status = false;
+    for (ungated) |block| {
+        if (block.source_type == .git_status) saw_status = true;
+    }
+    try testing.expect(saw_status);
+}
+
+test "bench-r11: recent tool outcomes get no context block of their own" {
+    // The packet's `[WORKING_CONTEXT]` writer already renders this exact
+    // list, capped. A `[CONTEXT] id=recent-tools` block alongside it sent
+    // every tool outcome to the model twice per round. `gather` must not
+    // produce one, however many outcomes the snapshot carries.
+    const cwd_alloc = try testing.allocator.dupe(u8, ".");
+    defer testing.allocator.free(cwd_alloc);
+
+    const outcomes = [_][]const u8{
+        "tool=Bash\nargs=command=cat seed.txt\noutput=permission mode requires interactive approval",
+        "tool=Read\nargs=path=notes.md\noutput=hello",
+    };
+    const snapshot = types.SessionSnapshot{
+        .facts = &.{},
+        .decisions = &.{},
+        .open_tasks = &.{},
+        .file_focus = &.{},
+        .recent_tool_outcomes = outcomes[0..],
+        .handoff_summary = "",
+    };
+
+    const blocks = try gather(testing.allocator, cwd_alloc, "keep going", &snapshot, null, null, .all);
+    defer freeBlocks(testing.allocator, blocks);
+    for (blocks) |block| {
+        try testing.expect(!std.mem.eql(u8, block.id, "recent-tools"));
+        try testing.expect(std.mem.indexOf(u8, block.content, "permission mode requires interactive approval") == null);
+    }
 }
 
 test "computeGitFingerprint is stable across repeated calls on unchanged state" {

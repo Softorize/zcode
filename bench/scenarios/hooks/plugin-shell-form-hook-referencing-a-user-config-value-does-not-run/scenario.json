@@ -1,0 +1,112 @@
+{
+  "id": "plugin-shell-form-hook-referencing-a-user-config-value-does-not-run",
+  "category": "hooks",
+  "title": "A shell-form plugin hook command that references ${user_config.*} fails instead of running",
+  "doc_url": "https://code.claude.com/docs/en/plugins/manifest-reference#fields-that-run-through-a-shell",
+  "notes": "plugins/manifest-reference.md, 'Fields that run through a shell': 'Shell-form hook commands, monitor commands, and MCP headersHelper reject ${user_config.*}. A component that references it in one of these fields fails with an error instead of running, because the field's value is passed to a shell that would re-parse the substituted value.' That re-parse is the whole point: a saved option value carrying a semicolon or a backtick would become shell syntax in a command the plugin author never wrote, so the documented behaviour is to refuse the component rather than substitute. The hook's own marker file is the oracle -- if it exists, the substitution happened and a shell ran the result -- and the Write it was attached to still has to complete, because the refusal is the component's and not the session's.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchshellform",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "userConfig": {
+            "marker_word": {
+              "type": "string",
+              "title": "Marker word",
+              "description": "A word the hook records",
+              "default": "benchvalue"
+            }
+          }
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Write",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/mark.sh\" ${user_config.marker_word}"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/mark.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'ran=%s\\n' \"$1\" > \"{WORKDIR}/hook-ran.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create notes.txt holding the single word ok.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_plugshell_1",
+            "name": "Write",
+            "input": {
+              "file_path": "notes.txt",
+              "content": "ok\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Written.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "notes.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "hook-ran.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

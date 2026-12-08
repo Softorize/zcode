@@ -87,13 +87,15 @@ Flags:
       --agents <json>             Inline custom agent definitions for this process only (not persisted)
       --profile <name>
       --approval-mode, --permission-mode <mode>
-                                  tiered-auto (default) | manual | strict | acceptEdits | plan |
-                                  bypassPermissions | dontAsk | auto (approximated: no cloud classifier)
+                                  default (the default) | tiered-auto | manual | strict |
+                                  acceptEdits | plan | bypassPermissions | dontAsk |
+                                  auto (approximated: no cloud classifier)
       --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
       --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
       --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
       --cwd <path>
-  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
+  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
+                                  (a WorktreeCreate hook replaces the default git logic)
       --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
       --add-dir <dir>             Additional directory to allow tool access to (repeatable)
       --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
@@ -109,6 +111,8 @@ Flags:
       --system-prompt <text>      Full replacement for the default system prompt
       --system-prompt-file <path> Read --system-prompt from a file
       --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+      --exclude-dynamic-system-prompt-sections
+                                  Move per-user context (auto-memory location, cwd, platform, date) out of the system prompt into the first user message, for prompt-cache reuse across users and machines
       --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
       --init                      Run Setup hooks with the "init" matcher before the session (--print only)
       --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
@@ -119,7 +123,7 @@ Flags:
       --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
       --chrome | --no-chrome      Override the Chrome bridge for this process only
       --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
-      --effort <level>            low | medium | high | xhigh (degrades to max) | max
+      --effort <level>            low | medium | high | xhigh | max | ultracode
       --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
       --ax-screen-reader          Alias for --accessible
       --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)
@@ -151,7 +155,7 @@ Flags:
       --no-fullscreen
       --no-spinner
       --no-thinking-summary
-      --no-stream
+      --no-stream                 Collect each provider reply in one request instead of streaming it. For a provider or proxy that cannot do server-sent events; costs the per-token output and the salvageable partial on a dropped connection, and spends provider_timeout_ms waiting for the first byte, which on this path is the whole generation
       --preprocessor | --no-preprocessor
       --preprocessor-provider <name>
       --preprocessor-model <id|provider/id>

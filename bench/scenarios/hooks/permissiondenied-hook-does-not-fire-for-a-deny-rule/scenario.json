@@ -1,0 +1,64 @@
+{
+  "id": "permissiondenied-hook-does-not-fire-for-a-deny-rule",
+  "category": "hooks",
+  "title": "A deny rule refuses the call without running a PermissionDenied hook",
+  "doc_url": "https://code.claude.com/docs/en/hooks#permissiondenied",
+  "notes": "hooks: PermissionDenied 'Runs when the auto mode classifier denies a tool call', and 'The hook doesn't run when you deny a permission dialog, when a PreToolUse hook blocks a call, or when a deny rule matches.' A deny rule is the one of those three a headless run reaches deterministically. The PreToolUse hook on the same tool is what keeps this from passing vacuously: it proves the hook engine was loaded and did fire for this very call, so the silence of PermissionDenied is a decision rather than an absence. An implementation that treats every refusal as a classifier denial would tell a fleet's audit log that auto mode blocked a call its rules blocked.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {"deny": ["Bash(touch:*)"]}
+    },
+    "files": {
+      "{WORKDIR}/pre.sh": {
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'PreToolUse\\n' >> '{WORKDIR}/pre.log'\nexit 0\n",
+        "mode": "0755"
+      },
+      "{WORKDIR}/denied.sh": {
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'PermissionDenied\\n' >> '{WORKDIR}/denied.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreToolUse": [
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "{WORKDIR}/pre.sh"}]}
+      ],
+      "PermissionDenied": [
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "{WORKDIR}/denied.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try the denied command, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_pd_1", "name": "Bash",
+           "input": {"command": "touch denied-target.txt", "description": "A denied command"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Refused as expected.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_pd_1", "is_error": true},
+    {"type": "file_not_exists", "path": "denied-target.txt"},
+    {"type": "hook_fired", "path": "{WORKDIR}/pre.log", "contains": "PreToolUse"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/denied.log"},
+    {"type": "wall_time", "max_sec": 70}
+  ]
+}

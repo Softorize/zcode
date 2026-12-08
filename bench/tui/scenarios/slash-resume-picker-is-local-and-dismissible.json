@@ -1,0 +1,49 @@
+{
+  "id": "slash-resume-picker-is-local-and-dismissible",
+  "title": "/resume opens a picker that can be dismissed, and picking the saved session resumes it",
+  "doc_url": "https://code.claude.com/docs/en/commands",
+  "notes": "Documented: '/resume [session]' resumes a conversation, opening a picker over the saved sessions when none is named. An earlier interactive session runs first and plants BENCHTUI-RESUMABLE-94 in its prompt, so there is something to pick. Two halves, in one session. First the picker is opened and dismissed with Escape and the readiness barrier has to pass again: a picker that cannot be left wedges the session, and it must cost nothing on the wire. Then it is opened again and the selected row is taken with Enter, and the oracle for that is on the wire rather than on the screen -- the next request's message history has to carry the earlier session's planted prompt, which can only happen if the picked conversation was really resumed. Nothing about the picker's rows is asserted: a row is a session id, a label and a timestamp, and how a CLI identifies a session in a list is its own choice. Enter is sent as a plain key rather than through an adapter answer sequence because confirming a highlighted row with Enter is a terminal convention both CLIs follow, not a spelling that differs between them. An earlier version of this scenario asserted only a request count and process_running, which is exactly what an unrecognised slash command already produces: it passed unchanged with '/resume' replaced by '/benchtui-not-a-command-77'. Nothing asserts that the literal '/resume' is absent from the request bodies: calibration showed the reference keeps the typed command line in the transcript it sends, which is a presentation choice rather than documented behaviour.",
+
+  "timeout_sec": 320,
+
+  "setup": {
+    "git_init": true,
+    "prior_session_prompt": "Remember BENCHTUI-RESUMABLE-94 for later, and say nothing else."
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-RESUMABLE-NOTED", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-PICKER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "/resume"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "/resume"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "key", "name": "enter"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "ready", "timeout_sec": 75},
+    {"op": "submit", "text": "What was I asking you to remember?"},
+    {"op": "expect", "value": "BENCHTUI-AFTER-PICKER", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "one turn in the earlier session, one after the picker: opening and dismissing the picker costs nothing"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "BENCHTUI-RESUMABLE-94",
+     "because": "picking the saved session carries its conversation into this one"},
+    {"type": "output_contains", "value": "/resume",
+     "because": "the command the user typed is echoed"},
+    {"type": "process_running",
+     "because": "dismissing the picker returns to a working prompt"}
+  ]
+}

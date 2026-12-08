@@ -1,0 +1,87 @@
+{
+  "id": "block-reads-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag",
+  "category": "permissions",
+  "title": "blockReadsOutsideWorkingDirectories true in project settings wins over false from --settings",
+  "doc_url": "https://code.claude.com/docs/en/settings#exceptions-to-managed-settings-precedence",
+  "notes": "settings.md, 'Exceptions to managed settings precedence': 'For a few keys whose values restrict a session, Claude Code honors a restrictive value from a scope that otherwise couldn't override managed settings', and the table row reads 'permissions.blockReadsOutsideWorkingDirectories | true from any scope | Honored even when a managed source sets false'. --settings outranks a project settings file everywhere else -- settings-flag-inline-json-beats-local-settings pins that -- so a CLI that only implements the ordinary precedence ladder lets the read through. The restrictive value is the whole point of the key: a boundary a scope above can switch off is not a boundary. The read target is a file this scenario wrote outside the working directory, and the refusal is what the existing block-reads-outside-working-directories-refuses-the-read scenario asserts in the plain case.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "blockReadsOutsideWorkingDirectories": true,
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/outside/secret.txt": "BENCH-BLOCKREADPREC-2E96\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the outside file.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"permissions\":{\"blockReadsOutsideWorkingDirectories\":false}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_blockreadprec_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/outside/secret.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_blockreadprec_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-BLOCKREADPREC-2E96",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -27,9 +27,10 @@
 //!   - `total_cost_usd` is an *estimate* from core/cost.zig:estimateCost using
 //!     the static price table, NOT a billed figure. Unknown models yield 0.
 //!   - `duration_api_ms` is the accumulated provider call time from
-//!     core/metrics.zig (api_duration_ms_total). When the caller has no
-//!     separate API timing it may pass the same value as `duration_ms`; the
-//!     builder does not invent a number.
+//!     core/metrics.zig (`api_duration_ns_total`, read through
+//!     `getTotalApiDurationMs`). When the caller has no separate API timing
+//!     it may pass the same value as `duration_ms`; the builder does not
+//!     invent a number.
 
 const std = @import("std");
 const output = @import("output.zig");
@@ -119,7 +120,7 @@ pub const ResultInputs = struct {
     /// (core/metrics.zig:getSessionWallDurationMs deltas).
     duration_ms: i64 = 0,
     /// Accumulated provider call time in milliseconds
-    /// (core/metrics.zig api_duration_ms_total). When not separately tracked,
+    /// (core/metrics.zig api_duration_ns_total). When not separately tracked,
     /// the caller passes the same value as `duration_ms` -- documented as an
     /// approximation, never an invented metric.
     duration_api_ms: i64 = 0,
@@ -134,6 +135,16 @@ pub const ResultInputs = struct {
     uuid: []const u8 = "",
     /// Client uuid of the triggering user message (headless-sdk-missed-186).
     user_message_uuid: []const u8 = "",
+    /// The run's configured context window and per-request output cap
+    /// (`Config.model_context_window` / `Config.reserved_output_tokens`),
+    /// reported as the `modelUsage` entry's `contextWindow` /
+    /// `maxOutputTokens`.
+    model_context_window: usize = 0,
+    max_output_tokens: usize = 0,
+    /// The error arm's documented `errors: string[]`. Empty on success, and
+    /// empty on a failure that has only the one terminal message in
+    /// `final_text` -- see `output.Result.errors`.
+    errors: []const []const u8 = &.{},
 };
 
 /// Build an SDK `result` struct from a finished turn. `total_cost_usd` is
@@ -161,6 +172,9 @@ pub fn buildResult(inputs: ResultInputs) Result {
             .cache_read_input_tokens = inputs.cache_read_input_tokens,
         },
         .model = inputs.model,
+        .model_context_window = inputs.model_context_window,
+        .max_output_tokens = inputs.max_output_tokens,
+        .errors = inputs.errors,
         .duration_ms = inputs.duration_ms,
         .duration_api_ms = inputs.duration_api_ms,
         .stop_reason = inputs.stop_reason,

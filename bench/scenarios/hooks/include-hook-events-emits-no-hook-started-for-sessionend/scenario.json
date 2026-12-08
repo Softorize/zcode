@@ -1,0 +1,76 @@
+{
+  "id": "include-hook-events-emits-no-hook-started-for-sessionend",
+  "category": "hooks",
+  "title": "--include-hook-events emits no hook_started event for SessionEnd",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference",
+  "notes": "cli-reference, --include-hook-events: 'Include hook lifecycle events in the output stream. SessionStart and Setup hook events are always included and don't need this flag. Some hook events, such as Notification, SessionEnd, PreCompact, and PostCompact, never produce a hook_started event, even with this flag.' The only hook this session configures is a SessionEnd one, and the flag is on, so the documented stream carries no hook_started line at all -- while the hook itself must still have run, which the log file pins. include-hook-events-emits-hook-lifecycle-events covers the events that DO get one.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--include-hook-events"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Stream checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "SessionEnd"
+    },
+    {
+      "type": "stdout_jsonl_any",
+      "match": {
+        "$.subtype": "hook_started"
+      },
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

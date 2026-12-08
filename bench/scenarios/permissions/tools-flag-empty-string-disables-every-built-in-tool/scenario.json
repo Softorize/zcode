@@ -1,0 +1,58 @@
+{
+  "id": "tools-flag-empty-string-disables-every-built-in-tool",
+  "category": "permissions",
+  "title": "--tools \"\" advertises no built-in tool",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--tools | Restrict which built-in tools Claude can use. Use \"\" to disable all, \"default\" for the default set, or tool names like \"Bash,Edit,Read\".' tools-flag-restricts-the-built-in-tool-set pins the name-list spelling; the two documented keywords had nothing. The empty string is the lockdown an evaluation harness passes when it wants a text-only turn, and a CLI that parsed it as 'no restriction' rather than 'no tools' would hand the model the whole tool set instead. The assertion is on tool NAMES in the request body, which is structure.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      ""
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "min_tools": 0
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

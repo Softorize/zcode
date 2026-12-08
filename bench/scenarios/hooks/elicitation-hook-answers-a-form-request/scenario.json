@@ -1,0 +1,118 @@
+{
+  "id": "elicitation-hook-answers-a-form-request",
+  "category": "hooks",
+  "title": "An Elicitation hook answers an MCP server's form request without a dialog",
+  "doc_url": "https://code.claude.com/docs/en/hooks#elicitation",
+  "notes": "Hooks reference, Elicitation: 'Runs when an MCP server requests user input mid-task. By default, Claude Code shows an interactive dialog for the user to respond. Hooks can intercept this request and respond programmatically, skipping the dialog entirely', and 'To answer ... exit 0 and print a hookSpecificOutput object with an action', where accept sends 'accept with your content'. In an unattended run no dialog can ever be answered, so without this hook a server that elicits deadlocks or fails -- this is the only route an MCP server needing input has in a headless pipeline. The fixture's ask tool returns whatever the hook answered, so the answer is visible in the tool_result.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__ask"
+        ]
+      },
+      "hooks": {
+        "Elicitation": [
+          {
+            "matcher": "bench",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/elicit-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "elicit-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/elicit.json\"\nprintf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":\"accept\",\"content\":{\"field\":\"BENCH-ELICIT-ANSWER-5A83\"}}}'\nexit 0\n"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "ask"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the ask tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__ask"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_elicit_1",
+            "name": "mcp__bench__ask",
+            "input": {}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Answered.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "elicit.json",
+      "contains": "Elicitation"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_elicit_1",
+      "content_contains": "BENCH-ELICIT-ANSWER-5A83"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

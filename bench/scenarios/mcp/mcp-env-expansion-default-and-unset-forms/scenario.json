@@ -1,0 +1,84 @@
+{
+  "id": "mcp-env-expansion-default-and-unset-forms",
+  "category": "mcp",
+  "title": "${VAR:-default} falls back and a bare ${VAR} that is unset stays unexpanded",
+  "doc_url": "https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcp-json",
+  "notes": "mcp.md: a reference may be written '${VAR}' or '${VAR:-default}', and 'If a referenced environment variable isn't set and has no default value, the config still loads: Claude Code reports a missing-variable warning for that server ... and uses the unexpanded ${VAR} text as-is.' The fixture server dumps the BENCH_* variables it actually received, so both arms are read from what the server got: the defaulted one carries the default, the unset bare one carries the literal reference. A CLI that dropped the server over a missing variable fails the first assertion.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_DUMP": "{WORKDIR}/server-dump.json",
+                "BENCH_MCP_DEFAULTED": "${BENCH_NOT_SET_HERE:-bench-default-C42A}",
+                "BENCH_MCP_UNSET": "${BENCH_ALSO_NOT_SET_HERE}"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "file_exists",
+      "path": "server-dump.json"
+    },
+    {
+      "type": "file_contains",
+      "path": "server-dump.json",
+      "value": "bench-default-C42A"
+    },
+    {
+      "type": "file_contains",
+      "path": "server-dump.json",
+      "value": "${BENCH_ALSO_NOT_SET_HERE}"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ],
+  "timeout_sec": 90
+}

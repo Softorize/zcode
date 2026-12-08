@@ -1,0 +1,47 @@
+{
+  "id": "vim-mode-dw-deletes-the-word-under-the-cursor",
+  "title": "With vim mode on, 0 then dw deletes the first word and the rest is sent",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Two documented NORMAL-mode rows at once: navigation '0 Beginning of line' and editing 'dw/de/db Delete word/to end/back'. The 0 is not decoration -- Esc leaves the cursor on the last character, so without a motion to the line start 'dw' would have nothing but the final word to delete and the scenario would not be measuring dw. The oracle is a pair on the wire: the surviving word is in the request and the deleted word is in no request at all, which a CLI that types 'dw' as literal characters fails on both counts. Operator-pending has no time limit in vim, so d and w are sent as separate steps with a pause, as the dd scenario does.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {"autoMemoryEnabled": false, "editorMode": "vim"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-VIMDW-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIDROPPED84 BENCHTUIKEPT85"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "0"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "d"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "type", "text": "w"},
+    {"op": "expect_gone", "value": "BENCHTUIDROPPED84", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-VIMDW-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIKEPT85",
+     "because": "dw removed one word, not the line"},
+    {"type": "request_no_marker", "where": "messages", "kind": "any",
+     "value": "BENCHTUIDROPPED84",
+     "because": "the word dw deleted must never reach the model"},
+    {"type": "process_running"}
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "id": "mcp-streamable-http-type-is-an-alias-for-http",
+  "category": "mcp",
+  "title": "An .mcp.json entry whose type is streamable-http is a configured http server, not a skipped entry",
+  "doc_url": "https://code.claude.com/docs/en/mcp#installing-mcp-servers",
+  "notes": "mcp.md: 'When configuring MCP servers via JSON in .mcp.json, ~/.claude.json, or claude mcp add-json, the type field accepts streamable-http as an alias for http. The MCP specification uses the name streamable-http for this transport, so configurations copied from server documentation work without modification.' That copy-paste case is the whole point: every server whose own README follows the MCP spec spells the transport this way, and a reader that knows only 'http' drops the entry the way mcp-url-without-a-type-is-skipped documents for a malformed one -- silently, with the server simply absent. The oracle is the init event's server list: the alias entry has to be there under its own name beside the stdio server, with a status of its own; it is pointed at a URL that is not an MCP endpoint, so it cannot reach 'connected' and the run still has to finish.",
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "bench": {
+        "type": "stdio",
+        "command": "python3",
+        "args": [
+          "-I",
+          "-u",
+          "{WORKDIR}/mcp_server.py"
+        ],
+        "env": {
+          "BENCH_MCP_CAPS": "tools"
+        },
+        "alwaysLoad": true
+      },
+      "remote": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:{PORT}/not-an-mcp-server"
+      }
+    },
+    "user_settings": {
+      "enableAllProjectMcpServers": true,
+      "permissions": {
+        "allow": [
+          "mcp__bench__echo"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "One short line.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].name",
+      "equals": "bench",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[0].status",
+      "equals": "connected",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.mcp_servers[1].name",
+      "equals": "remote",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.mcp_servers[1].status",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.type",
+      "equals": "result",
+      "jsonl_line": -1
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ],
+  "timeout_sec": 90
+}

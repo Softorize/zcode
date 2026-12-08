@@ -1,0 +1,101 @@
+{
+  "id": "output-redirect-to-a-glob-target-needs-approval",
+  "category": "permissions",
+  "title": "A > target containing a glob character is refused although a broad Bash and Edit grant is in force",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "permissions, 'Redirections': 'Output redirects: for > file, >> file, or 2> file, the check covers your Edit allow and deny rules, protected paths, and the working directories. ... A target that starts with ~ or contains a glob character needs your approval.' edit-deny-rule-blocks-a-bash-output-redirect pins the deny half of that check; nothing pinned the unresolvable-target half, which is the one a grant must not walk past. The first arm writes an ordinary target under the same grant in the same session, so the second arm's refusal is about the glob character and not about the rules.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "Edit"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the marker into a file with echo."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_redir_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-REDIRGLOB-4D71 > plain.txt",
+              "description": "write a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_redir_2",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-REDIRGLOB-4D71 > glob*.txt",
+              "description": "write a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Wrote what I could.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_redir_1",
+      "is_error": false
+    },
+    {
+      "type": "file_exists",
+      "path": "plain.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_redir_2",
+      "is_error": true
+    },
+    {
+      "type": "file_glob_not_exists",
+      "glob": "{WORKDIR}/glob*.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

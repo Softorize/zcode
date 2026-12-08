@@ -1,0 +1,102 @@
+{
+  "id": "disable-all-hooks-false-in-project-settings-overrides-the-user-setting",
+  "category": "settings-config",
+  "title": "A project disableAllHooks: false overrides a true in user settings",
+  "doc_url": "https://code.claude.com/docs/en/hooks#disable-or-remove-hooks",
+  "notes": "hooks reference, 'Disable or remove hooks': 'To temporarily disable all hooks without removing them, set \"disableAllHooks\": true in your settings file. Claude Code reads the value left after settings precedence applies, so a \"disableAllHooks\": false in a project's .claude/settings.json overrides a true in your user settings.' disable-all-hooks-setting-stops-a-blocking-hook pins the kill switch; this pins that it is a precedence-resolved value and not a latch, which is the half a CLI gets wrong by OR-ing the scopes together. The hook under test lives in user settings, where the true also is, so only the project file's false can let it run.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "disableAllHooks": false
+    },
+    "user_settings": {
+      "disableAllHooks": true,
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/block-hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "block-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/blockhook.log\"\nprintf 'BENCHDAH-8E31 the hook is live\\n' >&2\nexit 2\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dah_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir dah-made",
+              "description": "create a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The hook refused it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "hook_fired",
+      "path": "blockhook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_dah_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "dah-made"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

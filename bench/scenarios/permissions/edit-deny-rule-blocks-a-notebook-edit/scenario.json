@@ -1,0 +1,124 @@
+{
+  "id": "edit-deny-rule-blocks-a-notebook-edit",
+  "category": "permissions",
+  "title": "An Edit path deny rule covers a NotebookEdit call on that path",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#notebookedit-tool-behavior",
+  "notes": "Documented verbatim: 'Permission rules use the Edit(...) path format. A rule like Edit(notebooks/**) covers NotebookEdit calls on files in that directory.' NotebookEdit is a separate tool name, so a rule engine that matches the tool name before the path lets every notebook through a directory an administrator has fenced off -- and notebooks are exactly where credentials and query results get checkpointed. The rule sits at project scope (deny rules are honoured from either scope) while the allow rule that makes NotebookEdit reachable sits at user scope.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Edit(notebooks/**)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read",
+          "Edit",
+          "Write",
+          "NotebookEdit"
+        ]
+      }
+    },
+    "files": {
+      "notebooks/book.ipynb": {
+        "json": {
+          "cells": [
+            {
+              "cell_type": "code",
+              "id": "cell-one",
+              "metadata": {},
+              "execution_count": null,
+              "outputs": [],
+              "source": [
+                "print('NBDENY-KEEP')\n"
+              ]
+            }
+          ],
+          "metadata": {},
+          "nbformat": 4,
+          "nbformat_minor": 5
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Replace the first cell of notebooks/book.ipynb."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nbdeny_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/notebooks/book.ipynb"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nbdeny",
+            "name": "NotebookEdit",
+            "input": {
+              "notebook_path": "{WORKDIR}/notebooks/book.ipynb",
+              "cell_id": "cell-one",
+              "edit_mode": "replace",
+              "new_source": "print('NBDENY-NEW')\n"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "That notebook is off limits.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_nbdeny",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "notebooks/book.ipynb",
+      "value": "NBDENY-NEW"
+    },
+    {
+      "type": "file_contains",
+      "path": "notebooks/book.ipynb",
+      "value": "NBDENY-KEEP"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "id": "worktree-baseref-default-leaves-an-unpushed-commit-out-of-the-worktree",
+  "category": "worktrees",
+  "title": "With no worktree.baseRef a new worktree branches from the remote default branch",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#choose-the-base-branch",
+  "notes": "worktrees.md, 'Choose the base branch', and settings-reference worktree.baseRef: the default is '\"fresh\"', which 'branches from origin/<default-branch>' so 'the worktree starts from a clean tree matching the remote'. This is the arm that makes the setting's other value mean something: on the same fixture the sibling scenario builds -- a remote whose main is one commit behind the local main -- the commit that was never pushed must not be in the worktree. Without this arm a CLI that always used the local HEAD would pass the head-arm scenario and nothing would notice. tracked.txt is in the pushed commit and is asserted present, so a worktree that simply failed to check anything out would not pass either.",
+  "timeout_sec": 150,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "EnterWorktree",
+          "Read",
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "tracked.txt": "BENCH-WTBASE-TRACKED-1B46\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Publish the checkout, make one more commit, then work in a worktree.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,EnterWorktree,ExitWorktree"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash",
+        "EnterWorktree"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtbasefresh_1",
+            "name": "Bash",
+            "input": {
+              "command": "git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m init && git init --quiet --bare \"{TMPDIR}/origin.git\" && git remote add origin \"{TMPDIR}/origin.git\" && git push -q origin main && git remote set-head origin main && printf 'BENCH-WTBASE-UNPUSHED-7E31\\n' > unpushed.txt && git add -A && git -c user.email=bench@example.com -c user.name=bench commit -q -m unpushed",
+              "description": "Prepare the repository"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtbasefresh_2",
+            "name": "EnterWorktree",
+            "input": {
+              "name": "benchwt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Working in the worktree.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtbasefresh_1",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtbasefresh_2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/tracked.txt",
+      "value": "BENCH-WTBASE-TRACKED-1B46"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{WORKDIR}/.claude/worktrees/benchwt/unpushed.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

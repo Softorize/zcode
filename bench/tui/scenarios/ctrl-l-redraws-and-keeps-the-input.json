@@ -1,0 +1,43 @@
+{
+  "id": "ctrl-l-redraws-and-keeps-the-input",
+  "title": "Ctrl-L redraws the screen without losing what was typed",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: Ctrl+L 'Forces a full terminal redraw, keeping input and conversation history'. The marker is the scenario's own half-typed prompt. 'Keeping input' is checked twice over: the marker is still on the screen after the redraw, and submitting afterwards sends exactly the text that was there before it -- a CLI that clears the draft would send a truncated or empty prompt. 'Keeping conversation history' is checked by the earlier reply still being on the screen surface after the redraw.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-BEFORE-REDRAW", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-REDRAW", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "First turn please."},
+    {"op": "expect", "value": "BENCHTUI-BEFORE-REDRAW", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "type", "text": "Second turn, keep BENCHTUI-DRAFT-45 intact."},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-l"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40},
+    {"op": "expect", "value": "BENCHTUI-DRAFT-45", "where": "screen", "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-AFTER-REDRAW", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 2,
+     "because": "a redraw is local work and costs no turn of its own"},
+    {"type": "request_marker", "request_index": -1, "where": "messages",
+     "value": "Second turn, keep BENCHTUI-DRAFT-45 intact.",
+     "because": "the draft survived the redraw exactly as it was typed"},
+    {"type": "output_contains", "value": "BENCHTUI-BEFORE-REDRAW",
+     "because": "the conversation history survives the redraw"},
+    {"type": "process_running"}
+  ]
+}

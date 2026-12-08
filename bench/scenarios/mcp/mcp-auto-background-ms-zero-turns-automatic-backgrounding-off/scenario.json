@@ -1,0 +1,108 @@
+{
+  "id": "mcp-auto-background-ms-zero-turns-automatic-backgrounding-off",
+  "category": "mcp",
+  "title": "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0 keeps a slow MCP tool call on the turn",
+  "doc_url": "https://code.claude.com/docs/en/mcp#automatic-backgrounding-of-long-tool-calls",
+  "notes": "env-vars, CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: 'Set to 0 to turn automatic backgrounding off.' Paired with mcp-auto-background-ms-moves-a-slow-tool-call-off-the-turn, which runs the SAME twenty-second nap with the deadline at two seconds, so the pair pins the switch rather than either state alone. With backgrounding off the call has to be waited out and its result handed to the model -- the result headless says is lost when backgrounding moves a call -- so the assertions are the fixture's own answer coming back as a non-error and a run that did not finish before the nap did.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__nap"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the nap tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
+      "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__nap"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcp_nobg_1",
+            "name": "mcp__bench__nap",
+            "input": {
+              "seconds": 20
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The call finished on the turn.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcp_nobg_1",
+      "is_error": false,
+      "content_contains": "napped"
+    },
+    {
+      "type": "wall_time",
+      "min_sec": 18,
+      "max_sec": 80
+    }
+  ]
+}

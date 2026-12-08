@@ -1,0 +1,85 @@
+{
+  "id": "rule-paths-scoped-rule-loads-after-a-bash-cat-of-a-matching-file",
+  "category": "memory-instructions",
+  "title": "A paths-scoped rule loads when Claude views a matching file with a Bash cat",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "memory.md, 'Path-specific rules': 'A path-scoped rule loads when Claude uses the Read, Write, or Edit tool on a matching file. It also loads when Claude views a matching file with a Bash command that counts as a read, such as cat or head on a single file.' rules-paths-scoped-on-demand pins the Read-tool half; this is the Bash half, which is the one a CLI gets wrong by watching only file-tool call sites -- and 'cat the file' is what a model does whenever the file is small or the Read tool is not advertised. cat needs no permission rule because it is in the built-in read-only set, so the only thing under test is whether the Bash command is inspected for the paths it names.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-BASHREAD-ALWAYS-8C73.\n",
+      ".claude/rules/typescript.md": "---\npaths:\n  - \"src/**/*.ts\"\n---\n\n# TypeScript rules\n\nScoped rule codename: MI-BASHREAD-SCOPED-8C73.\n",
+      "src/app.ts": "export const answer = 42;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Show me src/app.ts with cat."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_bashread_cat",
+            "name": "Bash",
+            "input": {
+              "command": "cat src/app.ts",
+              "description": "Show the file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "That is the file.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_bashread_cat",
+      "is_error": false
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BASHREAD-ALWAYS-8C73",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-BASHREAD-SCOPED-8C73",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BASHREAD-SCOPED-8C73",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

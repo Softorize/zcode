@@ -424,8 +424,79 @@ pub fn buildMemoryLines(allocator: std.mem.Allocator, memory_dir: []const u8) ![
     return out.toOwnedSlice();
 }
 
-/// Build the `## Searching past context` section. zcode's search tool is
-/// `Grep`; emit the `Grep with pattern=... path=<dir> glob="*.md"` form.
+/// The compact memory block a HEADLESS (`-p` / SDK) turn carries instead of
+/// `buildMemoryLines`.
+///
+/// bench-r10 (a): the full block above is ~14 KB of every single request --
+/// a third of zcode's 43.5 KB system prompt, measured against a loopback
+/// stand-in that records sizes only. Almost all of it teaches the model to
+/// NOTICE things across a conversation: four `<type>` entries with ten worked
+/// `user:`/`assistant:` exchanges, when to access a memory, how memory
+/// relates to plans and tasks, how to search past context. A `-p` run has no
+/// conversation to notice across and no past context to search -- it is one
+/// prompt, a few turns, and an exit.
+///
+/// What a headless run CAN still do is honour an explicit "remember this", so
+/// everything needed to write a correct memory file stays: the directory, the
+/// four type names, the exclusions (which hold "even when the user explicitly
+/// asks"), the frontmatter template, the two-step save, and the staleness
+/// caveat. Nothing is dropped that changes whether a memory the model does
+/// write is well-formed; what is dropped is the coaching that only pays off
+/// over a long interactive session.
+///
+/// The always-loaded `MEMORY.md` index is NOT part of this block -- it is
+/// rendered separately by `prompt_helpers.renderMemoryIndex` and reaches a
+/// headless turn unchanged, so recall is untouched.
+///
+/// Caller owns the returned slice.
+pub fn buildMemoryLinesCompact(allocator: std.mem.Allocator, memory_dir: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    defer out.deinit();
+
+    const w = out.writer();
+    try w.print(
+        "# auto memory\n" ++
+            "\n" ++
+            "You have a persistent, file-based memory system at `{s}`. " ++ DIR_EXISTS_GUIDANCE ++ "\n" ++
+            "\n" ++
+            "If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry. Otherwise save only what a future conversation could not work out for itself.\n" ++
+            "\n",
+        .{memory_dir},
+    );
+
+    try w.writeAll(
+        \\Types: `user` (their role, goals and expertise, so future work can be pitched for them), `feedback` (guidance they gave about how to work -- a correction OR a confirmed non-obvious choice), `project` (goals, decisions, incidents and deadlines behind the work, with relative dates converted to absolute), `reference` (where something lives in an external system).
+        \\
+        \\Do NOT save what the current project state already answers: code patterns, conventions, architecture, file paths or structure; git history or who-changed-what; debugging recipes; anything already in a CLAUDE.md; or ephemeral task state. These exclusions hold even when the user asks you to save such a thing.
+        \\
+        \\
+    );
+
+    try w.print(
+        "Saving is two steps. **Step 1** -- write the memory to its own file (e.g. `user_role.md`) with this frontmatter:\n" ++
+            "\n" ++
+            MEMORY_FRONTMATTER_EXAMPLE ++ "\n" ++
+            "\n" ++
+            "**Step 2** -- add a pointer to it in `" ++ ENTRYPOINT_NAME ++ "`, which is an index and not a memory: one line per entry, under ~150 characters, `- [Title](file.md) - one-line hook`, no frontmatter. Never write memory content directly into `" ++ ENTRYPOINT_NAME ++ "`. Update or remove an existing memory rather than writing a duplicate.\n" ++
+            "\n" ++
+            "A memory that names a file, function or flag is a claim about when it was written, not about now: check it still exists before recommending it, and trust what you observe this turn over what you recall.\n",
+        .{},
+    );
+
+    return out.toOwnedSlice();
+}
+
+/// Build the `## Searching past context` section.
+///
+/// bench-r14: this used to emit `Grep with pattern=... path=<dir>
+/// glob="*.md"`. `Grep` is out of the documented default tool set on macOS,
+/// Linux and WSL, and this section ships in the memory block of every turn
+/// that has one, so it named a schema the request need not carry -- the same
+/// defect `core/prompt_helpers.zig`'s "a prompt zcode always sends may not
+/// tell the model to call a deferred tool" invariant guards. The instruction
+/// is about the search, so it gives the shell form, which every session can
+/// run (`Bash` is on the advertised floor), and defers to a dedicated
+/// content-search tool when the session has one.
 ///
 /// The reference gates this on the `tengu_coral_fern` GrowthBook flag; zcode
 /// has no GrowthBook, so it is always included (the flag becomes always-on, per
@@ -442,8 +513,9 @@ pub fn buildSearchingPastContextSection(allocator: std.mem.Allocator, memory_dir
             "When looking for past context:\n" ++
             "1. Search topic files in your memory directory:\n" ++
             "```\n" ++
-            "Grep with pattern=\"<search term>\" path=\"{s}\" glob=\"*.md\"\n" ++
+            "grep -rn \"<search term>\" \"{s}\" --include='*.md'\n" ++
             "```\n" ++
+            "Run that through Bash, or pass the same term, path and `*.md` filter to a dedicated content-search tool if this session loaded one.\n" ++
             "Use narrow search terms (error messages, file paths, function names) rather than broad keywords.\n",
         .{memory_dir},
     );
@@ -510,17 +582,26 @@ test "buildMemoryLines substitutes the resolved memory dir (not ~/.claude)" {
     try testing.expect(std.mem.indexOf(u8, out, dir) != null);
     // It must not hardcode the reference default.
     try testing.expect(std.mem.indexOf(u8, out, "~/.claude") == null);
-    // And the search section must reference it as the Grep path.
-    const needle = "path=\"" ++ dir ++ "\" glob=\"*.md\"";
+    // And the search section must reference it as the searched path.
+    const needle = "\"" ++ dir ++ "\" --include='*.md'";
     try testing.expect(std.mem.indexOf(u8, out, needle) != null);
 }
 
-test "buildSearchingPastContextSection emits the Grep form with the dir" {
+test "buildSearchingPastContextSection names a route every session has" {
+    // bench-r14: the emitted form used to be `Grep with pattern=...`, which
+    // on macOS, Linux and WSL named a tool the request need not carry. The
+    // shell form works in every session, and the sentence after it is what
+    // redirects a session that does have a content-search tool.
     const a = testing.allocator;
     const out = try buildSearchingPastContextSection(a, "/m/dir");
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "## Searching past context") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Grep with pattern=\"<search term>\" path=\"/m/dir\" glob=\"*.md\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "grep -rn \"<search term>\" \"/m/dir\" --include='*.md'") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "dedicated content-search tool") != null);
+    // And it names neither withdrawn tool as an identifier.
+    const tool_schemas = @import("../tools/tool_schemas.zig");
+    try testing.expect(!tool_schemas.namesToolIdentifier(out, "Grep"));
+    try testing.expect(!tool_schemas.namesToolIdentifier(out, "Glob"));
 }
 
 // ---------------------------------------------------------------------------

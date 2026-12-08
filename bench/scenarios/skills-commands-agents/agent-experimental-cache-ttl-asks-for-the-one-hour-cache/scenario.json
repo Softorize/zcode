@@ -1,0 +1,53 @@
+{
+  "id": "agent-experimental-cache-ttl-asks-for-the-one-hour-cache",
+  "category": "skills-commands-agents",
+  "title": "A subagent file's experimental.cacheTtl puts the one-hour lifetime on that subagent's request only",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#supported-frontmatter-fields",
+  "notes": "sub-agents, frontmatter reference: 'experimental | Map of experimental options. Set its cacheTtl key to 5m or 1h to choose the prompt cache lifetime for this subagent's requests ... Claude Code ... reads the field only from subagent files', and 'Write cacheTtl inside the experimental map, not at the top level of the frontmatter'. The paired assertions read the two requests separately: the nested request's breakpoints must ask for 1h while the main conversation's must not, since the higher cache-write price would otherwise apply to every turn. subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache covers the environment arm of the same precedence chain.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-ttlfile.md": "---\nname: bench-ttlfile\ndescription: A subagent whose requests use the one-hour prompt cache.\nexperimental:\n  cacheTtl: 1h\nbackground: false\n---\n\nYou are the bench ttl-file subagent. Reply with one line and stop.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate this to the bench ttl-file agent."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ttlfile_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-ttlfile",
+              "description": "Run the bench ttl-file subagent",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "BENCH-TTLFILE-NESTED-REPLY", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Top-level finished.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_count", "equals": 3},
+    {"type": "request_cache_ttl", "where": "system", "equals": "1h", "request_index": 1},
+    {"type": "request_cache_ttl", "where": "system", "absent": true, "request_index": 0},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

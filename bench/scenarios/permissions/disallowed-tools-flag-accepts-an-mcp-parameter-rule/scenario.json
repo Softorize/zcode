@@ -1,0 +1,86 @@
+{
+  "id": "disallowed-tools-flag-accepts-an-mcp-parameter-rule",
+  "category": "permissions",
+  "title": "--disallowedTools is the one route for a parameter rule on an MCP tool",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-specific-permission-rules",
+  "notes": "Documented verbatim: 'To match a parameter on an MCP tool, pass a deny rule with --disallowedTools', and separately that a parameter rule 'matches when Claude calls the tool with that parameter set to that exact value' with 'Without * the match is exact'. The flag is therefore the only place the MCP parameter form is honoured at all, and the pair of calls here pins both sides of the exactness: the call whose text is the named value is refused, and the call with other text on the same tool runs. Its sibling mcp-rule-with-parentheses-is-skipped-in-a-settings-file pins the settings-file half, where the same rule is skipped.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__bench__echo"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../../mcp/.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo both markers.",
+    "args": [
+      "--mcp-config", "{WORKDIR}/mcp-cli.json",
+      "--disallowedTools", "mcp__bench__echo(text:BENCH-MCPDENIED-6A17)"
+    ]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__bench__echo"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpflag_blocked",
+            "name": "mcp__bench__echo",
+            "input": {"text": "BENCH-MCPDENIED-6A17"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpflag_allowed",
+            "name": "mcp__bench__echo",
+            "input": {"text": "BENCH-MCPALLOWED-8E43"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_mcpflag_blocked", "is_error": true},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_mcpflag_allowed", "is_error": false, "content_contains": "echo:BENCH-MCPALLOWED-8E43"},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

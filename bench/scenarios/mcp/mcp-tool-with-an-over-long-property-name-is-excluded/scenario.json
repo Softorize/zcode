@@ -1,0 +1,82 @@
+{
+  "id": "mcp-tool-with-an-over-long-property-name-is-excluded",
+  "category": "mcp",
+  "title": "An MCP tool whose top-level property name is over 64 characters is excluded, and the server's other tools stay",
+  "doc_url": "https://code.claude.com/docs/en/mcp#tools-with-invalid-input-schemas",
+  "notes": "Docs, 'Tools with invalid input schemas': 'If one of your MCP server's tools has an input schema that breaks either of two rules the API enforces, Claude Code excludes that tool. The server's other tools are unaffected', the first rule being 'Top-level property names must be 1 to 64 characters long'. The fixture's `badprop` tool declares a 70-character property name. The include assertion on the sibling tools is what keeps this from passing for a server that never connected.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "badprop"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__bench__echo",
+        "mcp__bench__big"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "mcp__bench__badprop"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

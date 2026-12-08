@@ -1,0 +1,66 @@
+{
+  "id": "resume-by-session-id-prefers-the-current-projects-transcript",
+  "category": "sessions",
+  "title": "--resume with an id another project also holds takes the current project's copy",
+  "doc_url": "https://code.claude.com/docs/en/sessions#resume-by-session-id-or-name",
+  "notes": "sessions.md, 'Resume by session ID or name': 'You can run claude --resume <session-id> from any directory', and 'Claude Code looks for the ID in this order: 1. The current project directory and its git worktrees. 2. Every other project on this machine.' 'Where transcripts are stored' gives the layout the fixture writes, <config-dir>/projects/<project>/<session-id>.jsonl, and 'Name the project directory yourself' says CLAUDE_CODE_PROJECT_DIR_NAME pins <project> so a scenario does not have to derive it from a temp path -- the same mechanism project-dir-name-env-names-the-transcript-directory already pins. Of the four resume scenarios here, three assert error paths and the fourth uses the transcript-path form, so the id form -- the one a script uses after reading session_id out of a -p result -- had no positive coverage. This is the ordering itself: two project directories under the same config directory hold a transcript for the same id, with different conversations in them, and the current project's one has to win. The docs also say the cross-project search 'resolves the ID only when exactly one other project holds a transcript with messages for it, so a hand-copied duplicate makes Claude Code report not-found rather than resume an arbitrary copy' -- a CLI that searched every project and took the first hit could answer from the wrong conversation, which is why both markers are asserted, one present and one absent.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{CONFIG_DIR}/projects/bench-tenant/7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40.jsonl": "{\"type\": \"user\", \"uuid\": \"21111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEBYID-CURRENT-1A2B. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"21111111-2222-4333-8444-555555555552\", \"parentUuid\": \"21111111-2222-4333-8444-555555555551\", \"sessionId\": \"7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_byid\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n",
+      "{CONFIG_DIR}/projects/-srv-elsewhere/7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40.jsonl": "{\"type\": \"user\", \"uuid\": \"21111111-2222-4333-8444-555555555551\", \"parentUuid\": null, \"sessionId\": \"7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"The project codename is BENCH-RESUMEBYID-OTHER-3C4D. Remember it.\"}]}}\n{\"type\": \"assistant\", \"uuid\": \"21111111-2222-4333-8444-555555555552\", \"parentUuid\": \"21111111-2222-4333-8444-555555555551\", \"sessionId\": \"7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40\", \"cwd\": \"{WORKDIR}\", \"timestamp\": \"2026-01-01T00:00:01.000Z\", \"isSidechain\": false, \"userType\": \"external\", \"gitBranch\": \"main\", \"message\": {\"id\": \"msg_bench_byid\", \"type\": \"message\", \"role\": \"assistant\", \"model\": \"{MODEL}\", \"stop_reason\": \"end_turn\", \"stop_sequence\": null, \"content\": [{\"type\": \"text\", \"text\": \"Noted the codename.\"}], \"usage\": {\"input_tokens\": 12, \"output_tokens\": 5}}}\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "What is the project codename?",
+    "args": [
+      "--resume",
+      "7c2a1b90-3d4e-4f51-8a62-9b0c1d2e3f40"
+    ],
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "bench-tenant"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "It is in the history.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-RESUMEBYID-CURRENT-1A2B",
+      "where": "messages"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-RESUMEBYID-OTHER-3C4D",
+      "where": "messages"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

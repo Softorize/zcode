@@ -1,0 +1,55 @@
+{
+  "id": "skill-injected-command-exit-1-from-a-search-is-injected",
+  "category": "skills-commands-agents",
+  "title": "Exit code 1 from an injected search command is a normal result and the skill still renders",
+  "doc_url": "https://code.claude.com/docs/en/skills#when-an-injected-command-fails",
+  "notes": "Docs, 'When an injected command fails': 'One carveout applies: Claude Code treats exit code 1 from search and comparison commands as a normal result and injects their output. Exit codes of 2 or higher fail even for those commands.' grep is one of those commands and a pattern that matches nothing makes it exit 1, so the skill content must still reach the model. Paired with skill-injected-command-failure-aborts-the-invocation, which is the same shape with a command outside the carveout, so neither can pass by accident.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-searchinject/SKILL.md": "---\nname: bench-searchinject\ndescription: Show the injected bench value. Use when the user asks for the injected bench value.\nallowed-tools: Bash(grep *)\n---\n\nBENCH-SEARCHBODY-4A90 the matches are !`grep BENCH-NO-SUCH-LINE {WORKDIR}/haystack.txt`. Reply with one short line.\n",
+      "haystack.txt": "a line that does not hold the pattern\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-searchinject"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Searched.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-SEARCHBODY-4A90",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

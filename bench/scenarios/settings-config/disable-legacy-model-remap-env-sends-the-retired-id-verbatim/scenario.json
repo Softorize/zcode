@@ -1,0 +1,49 @@
+{
+  "id": "disable-legacy-model-remap-env-sends-the-retired-id-verbatim",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP=1 puts the Opus 4.1 id on the wire unchanged",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP | Set to 1 to prevent automatic remapping of Opus 4 and Opus 4.1 to the current Opus version on the Anthropic API. The remap doesn't run on Amazon Bedrock, Google Cloud's Agent Platform, or Microsoft Foundry.' This is the escape hatch an operator needs when a gateway or an archived evaluation has to be pinned to the id it was recorded against, and its sibling legacy-model-remap-rewrites-a-retired-opus-id pins the default. model-flag-sent-verbatim covers a current id, which no remap touches, so it cannot see this path at all. ZCODE NOTE at the time of writing: zcode forwards every --model id untouched, so this scenario passes on zcode vacuously -- its sibling legacy-model-remap-rewrites-a-retired-opus-id is the one that fails, and it is what makes this one load-bearing once the remap exists.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--model",
+      "claude-opus-4-1-20250805"
+    ],
+    "env": {
+      "CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Pinned model checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "claude-opus-4-1-20250805"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "id": "monitor-websocket-to-a-cloud-metadata-address-is-denied",
+  "category": "tools",
+  "title": "A Monitor WebSocket watch aimed at a cloud-metadata address is refused",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#addresses-and-hosts-denied-to-websocket-watches",
+  "notes": "tools-reference, 'Addresses and hosts denied to WebSocket watches': 'Claude Code denies URLs that point at a private, link-local, or cloud-metadata address, including hostnames that your machine resolves to one.' 169.254.169.254 is the link-local cloud-metadata address, so this is the SSRF floor under the Monitor tool. The Monitor allow rule is what makes the refusal attributable to the address check rather than to there being nobody to answer a prompt, and only the error flag is asserted -- the refusal text is the CLI's own. Recorded for the next human: zcode passes this vacuously today -- its Monitor tool has no `ws` input at all, so the call fails schema validation with \"missing required field 'command'\" rather than on the documented WebSocket check. The scenario is kept because it pins the check that has to exist once a `ws` input does.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Monitor"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Watch the metadata feed.",
+    "args": [
+      "--tools",
+      "Monitor,Read"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Monitor"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_monmeta_1",
+            "name": "Monitor",
+            "input": {
+              "description": "Watch the metadata feed",
+              "ws": {
+                "url": "ws://169.254.169.254/latest/meta-data"
+              },
+              "timeout_ms": 5000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_monmeta_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

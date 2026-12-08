@@ -1,0 +1,79 @@
+{
+  "id": "sandbox-auto-allow-skips-a-bare-bash-ask-rule",
+  "category": "sandbox",
+  "title": "Auto-allow skips a bare Bash ask rule for a sandboxed command",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#sandbox-autoallowbashifsandboxed",
+  "notes": "settings-reference, sandbox.autoAllowBashIfSandboxed: 'deny rules and content-scoped ask rules such as Bash(git push *) still apply, but a bare Bash ask rule is skipped for sandboxed commands.' The bare rule would otherwise end an unattended run's call in a denial, so the command running is the documented skip. Its sibling scenario pins that a content-scoped ask rule is not skipped, so neither scenario can pass by ignoring ask rules altogether.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "ask": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "autoAllowBashIfSandboxed": true
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create a directory called bare-ask-dir."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbbare_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir bare-ask-dir",
+              "description": "Create a directory"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Created it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "bare-ask-dir"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbbare_1",
+      "is_error": false
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

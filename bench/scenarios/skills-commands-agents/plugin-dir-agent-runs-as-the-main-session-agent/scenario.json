@@ -1,0 +1,66 @@
+{
+  "id": "plugin-dir-agent-runs-as-the-main-session-agent",
+  "category": "skills-commands-agents",
+  "title": "An agent a --plugin-dir plugin ships is addressable as plugin:agent",
+  "doc_url": "https://code.claude.com/docs/en/plugins/components",
+  "notes": "Documented: 'Each Markdown file under agents/ defines one' subagent, and Claude Code 'joins the plugin name, each subfolder name, and the file name with colons to form the agent's scoped name', so agents/reviewer.md in a plugin named benchplug loads as benchplug:reviewer. plugin-dir-skill-namespaced and plugin-dir-command-namespaced pin the skill and command components of a plugin; the agents component had no scenario, and it is the one that carries a system prompt -- so a CLI that scans the directory but drops the namespace, or that ignores agents/ entirely, silently runs the default session instead of the agent the operator named. --agent makes the plugin agent the main session, which is the headless-reachable form.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchplug",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/agents/reviewer.md": "---\nname: reviewer\ndescription: PLUGIN-AGENT-DESC-7C5E -- review the bench changes.\ntools: Read, Write\n---\n\nPLUGIN-AGENT-SYSTEM-2B84 You are the bench plugin reviewer. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug",
+      "--agent",
+      "benchplug:reviewer"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Plugin agent replied.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "PLUGIN-AGENT-SYSTEM-2B84",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

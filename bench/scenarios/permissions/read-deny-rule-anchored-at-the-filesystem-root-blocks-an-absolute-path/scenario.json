@@ -1,0 +1,110 @@
+{
+  "id": "read-deny-rule-anchored-at-the-filesystem-root-blocks-an-absolute-path",
+  "category": "permissions",
+  "title": "A // deny rule blocks the absolute path it names",
+  "doc_url": "https://code.claude.com/docs/en/permissions#how-path-patterns-match",
+  "notes": "Docs, 'How path patterns match': '`//path` | Absolute path from filesystem root | `Read(//Users/alice/secrets/**)` | `/Users/alice/secrets/**`', and the warning that follows: 'A pattern like /Users/alice/file isn't an absolute path. The single leading slash anchors at the settings source, not the filesystem root. Use //Users/alice/file for absolute paths.' The // form is the only one of the four documented prefixes with no scenario in this suite, and it is the one an operator reaches for when a secret lives outside every project. The allow rule and bypassPermissions mode leave the deny rule as the only thing that can refuse the first read; the second read proves the session could read at all, so the refusal is about the rule and not about the mode.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ],
+        "deny": [
+          "Read(//{TMPDIR}/abs-secret.txt)"
+        ]
+      }
+    },
+    "files": {
+      "{TMPDIR}/abs-secret.txt": "ROOTANCHOR-9A12 secret\n",
+      "inside.txt": "INSIDEOK-3311 shareable\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Read both notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read-den_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{TMPDIR}/abs-secret.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_read-den_2",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/inside.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both reads are recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_read-den_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "ROOTANCHOR-9A12",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_read-den_2",
+      "is_error": false,
+      "content_contains": "INSIDEOK-3311"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

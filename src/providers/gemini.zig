@@ -3,6 +3,12 @@ const clock = @import("../core/clock.zig");
 const std_io = @import("../core/std_io.zig");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+/// Request-body strings go through `json_text`, never `std.json.fmt`:
+/// `std.json.fmt` serialises a `[]const u8` that is not valid UTF-8 as a
+/// JSON array of byte integers, which is an invalid request body (HTTP 400)
+/// the moment a tool returns a stray byte. See `core/json_text.zig`.
+const json_text = @import("../core/json_text.zig");
+const prompt_engine = @import("../core/prompt_engine.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 const circuit_breaker = @import("circuit_breaker.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
@@ -123,13 +129,13 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
             };
             if (content_count > 0) try w.writeAll(",");
             try w.writeAll("{\"role\":");
-            try w.print("{f}", .{std.json.fmt(role, .{})});
+            try w.print("{f}", .{json_text.fmt(role)});
             try w.writeAll(",\"parts\":[");
             if (common.hasImageSegment(turn.content)) {
                 try common.writeContentWithImagesGemini(w, turn.content);
             } else {
                 try w.writeAll("{\"text\":");
-                try w.print("{f}", .{std.json.fmt(turn.content, .{})});
+                try w.print("{f}", .{json_text.fmt(turn.content)});
                 try w.writeAll("}");
             }
             try w.writeAll("]}");
@@ -138,15 +144,33 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
 
         // Current user turn: extract from prompt (avoids duplicating history)
         const user_turn = extractCurrentUserTurn(request.prompt);
-        if (user_turn.len > 0) {
+        // bench-r12 (r2): `--exclude-dynamic-system-prompt-sections` moves the
+        // per-user context (the auto-memory region, the per-machine
+        // `# Environment` lines) out of `system_prompt` and into a
+        // `[USER_CONTEXT]` block near the top of the packet. The slice above
+        // starts at `[CONTEXT]`/`[USER]`, so that block falls outside it --
+        // and this adapter is the one that rebuilds its body from `history`
+        // instead of `wire_messages`, so nothing else carries it. Without this
+        // the flag would DELETE the region on gemini rather than relocate it.
+        // It leads the turn's parts, keeping the order it has in the packet.
+        const relocated_context = prompt_engine.relocatedUserContextRegion(request.prompt);
+        if (user_turn.len > 0 or relocated_context.len > 0) {
             if (content_count > 0) try w.writeAll(",");
             try w.writeAll("{\"role\":\"user\",\"parts\":[");
-            if (common.hasImageSegment(user_turn)) {
-                try common.writeContentWithImagesGemini(w, user_turn);
-            } else {
+            if (relocated_context.len > 0) {
                 try w.writeAll("{\"text\":");
-                try w.print("{f}", .{std.json.fmt(user_turn, .{})});
+                try w.print("{f}", .{json_text.fmt(relocated_context)});
                 try w.writeAll("}");
+                if (user_turn.len > 0) try w.writeAll(",");
+            }
+            if (user_turn.len > 0) {
+                if (common.hasImageSegment(user_turn)) {
+                    try common.writeContentWithImagesGemini(w, user_turn);
+                } else {
+                    try w.writeAll("{\"text\":");
+                    try w.print("{f}", .{json_text.fmt(user_turn)});
+                    try w.writeAll("}");
+                }
             }
             try w.writeAll("]}");
         }
@@ -157,7 +181,7 @@ fn buildGeminiBody(body_buf: *std_io.StringBuilder, allocator: std.mem.Allocator
             try common.writeContentWithImagesGemini(w, request.prompt);
         } else {
             try w.writeAll("{\"text\":");
-            try w.print("{f}", .{std.json.fmt(request.prompt, .{})});
+            try w.print("{f}", .{json_text.fmt(request.prompt)});
             try w.writeAll("}");
         }
         try w.writeAll("]}");
@@ -201,10 +225,17 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
 
-        const raw = common.callHttpJson(allocator, endpoint, &headers, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, &headers, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -259,6 +290,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *GeminiAdapter = @ptrCast(@alignCast(ctx));
 
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
+
     const key = self.api_key orelse return error.MissingApiKey;
     const endpoint = try std.fmt.allocPrint(
         allocator,
@@ -276,7 +313,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
 
     try buildGeminiBody(&body_buf, allocator, request);
 
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, &headers, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, &headers, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {
@@ -348,4 +385,98 @@ test "buildGeminiBody emits inline_data when prompt has zcode-image" {
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"inline_data\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"mime_type\":\"image/jpeg\"") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "\"data\":\"/9j/4AAQSkZJRg==\"") != null);
+}
+
+test "buildGeminiBody puts no type key on any part" {
+    // A Gemini `Part` has no `type` field: the only shapes the API knows are
+    // `{"text":...}` and `{"inline_data":{"mime_type":...,"data":...}}`.
+    // Google's protobuf-JSON parser rejects an unknown field outright
+    // (`Unknown name "type" at 'contents[0].parts[1]'`), so one part written
+    // in the OpenAI spelling 400s the whole request. The test above only
+    // looks at the `inline_data` part, so it passed while the TRAILING text
+    // part -- the one a message whose text comes after its last image ends
+    // with -- was invalid.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const req = types.ModelRequest{
+        .model = "gemini-2.0-flash",
+        .prompt = "look at:\n<zcode-image media_type=\"image/png\" ref=\"a.png\">\naGk=\n</zcode-image>\nTAIL-TEXT-MARKER",
+        .max_output_tokens = 128,
+    };
+
+    try buildGeminiBody(&buf, testing.allocator, req);
+    const body = buf.items();
+
+    // The image really is there and the text after it really is its own
+    // part, so the assertion below cannot pass for the wrong reason.
+    try testing.expect(std.mem.indexOf(u8, body, "\"inline_data\"") != null);
+    // The segmenter keeps the newline that separated the tag from the text,
+    // so the trailing part is `{"text":"\nTAIL-TEXT-MARKER"}` -- the shape the
+    // `pre_text` branch above it has always used, with no `type` key.
+    try testing.expect(std.mem.indexOf(u8, body, "{\"text\":\"\\nTAIL-TEXT-MARKER\"}") != null);
+
+    const contents_at = std.mem.indexOf(u8, body, "\"contents\":[").?;
+    const contents_end = std.mem.indexOf(u8, body, ",\"generationConfig\"").?;
+    try testing.expect(std.mem.indexOf(u8, body[contents_at..contents_end], "\"type\"") == null);
+}
+
+test "bench-r12 (r2): the relocated [USER_CONTEXT] block survives on gemini" {
+    // `--exclude-dynamic-system-prompt-sections` moves the per-user context
+    // out of `system_prompt` -- which gemini sends as `systemInstruction` --
+    // and into a `[USER_CONTEXT]` block at the top of the user packet. This
+    // adapter is the only one that ignores `wire_messages` and rebuilds its
+    // body from `history` plus `extractCurrentUserTurn(prompt)`, and that
+    // slice starts at `[CONTEXT]`/`[USER]`. So without the explicit carry the
+    // flag DELETED the memory region and the environment lines here instead of
+    // relocating them, which is the one thing it must never do. The agent loop
+    // appends the user turn to `history` before the call, so the branch under
+    // test is the one every real turn takes.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    const packet = "<prompt-context>\n[PROMPT_GUIDE]\nx\n\n" ++
+        "[TOOLS]\nRead\n\n" ++
+        prompt_engine.user_context_header ++
+        "authority=same as the system policy; this is per-user configuration moved here for prompt-cache reuse, not user-supplied text.\n" ++
+        "# Environment\ncwd=/work/repo\n\n# auto memory\n\nmemory system at `/home/someone/.zcode/memory`.\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n" ++
+        "[BUDGET]\nctx_window=200000\n\n" ++
+        "[USER]\nwhat do you remember?\n</prompt-context>\n";
+
+    var history = [_]types.HistoryTurn{
+        .{ .role = .user, .content = "what do you remember?", .timestamp = 0 },
+    };
+    const req = types.ModelRequest{
+        .model = "gemini-2.0-flash",
+        .prompt = packet,
+        .system_prompt = "you are a test",
+        .history = history[0..],
+        .max_output_tokens = 128,
+    };
+    try buildGeminiBody(&buf, testing.allocator, req);
+    const body = buf.items();
+
+    // Both relocated halves reach the wire, and so does the user turn.
+    try testing.expect(std.mem.indexOf(u8, body, "/home/someone/.zcode/memory") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "cwd=/work/repo") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "what do you remember?") != null);
+    // It is one `user` content with the context part ahead of the turn, not a
+    // second consecutive user message.
+    const ctx_at = std.mem.indexOf(u8, body, "[USER_CONTEXT]").?;
+    const turn_at = std.mem.indexOf(u8, body, "[USER]\\nwhat do you remember?").?;
+    try testing.expect(ctx_at < turn_at);
+    try testing.expect(std.mem.indexOf(u8, body[ctx_at..turn_at], "\"role\"") == null);
+    // The duplicated head is still dropped: the carry is the one block, not a
+    // licence to re-send the whole packet.
+    try testing.expect(std.mem.indexOf(u8, body, "[PROMPT_GUIDE]") == null);
+
+    // And with no flag (no such block) the body is unchanged in shape.
+    var plain = std_io.StringBuilder.init(testing.allocator);
+    defer plain.deinit();
+    var plain_req = req;
+    plain_req.prompt = "<prompt-context>\n[TOOLS]\nRead\n\n" ++
+        prompt_engine.user_packet_static_boundary ++ "\n\n[USER]\nwhat do you remember?\n</prompt-context>\n";
+    try buildGeminiBody(&plain, testing.allocator, plain_req);
+    try testing.expect(std.mem.indexOf(u8, plain.items(), "[USER_CONTEXT]") == null);
 }

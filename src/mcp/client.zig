@@ -12,8 +12,11 @@ const mcp_approval = @import("../core/mcp_approval.zig");
 const trust = @import("../core/trust.zig");
 const workspace_trust = @import("../core/workspace_trust.zig");
 const plugin_mcp = @import("../core/plugin_mcp.zig");
+const plugins_mod = @import("../core/plugins.zig");
+const agents_mod = @import("../core/agents.zig");
 const settings_sources = @import("../core/settings_sources.zig");
 const restricted_mode = @import("../core/restricted_mode.zig");
+const bare_mode = @import("../core/bare_mode.zig");
 const headers_helper = @import("headers_helper.zig");
 const http_common = @import("../providers/common.zig");
 const egress = @import("../core/egress.zig");
@@ -22,6 +25,10 @@ const websocket = @import("websocket.zig");
 const parsers = @import("parsers.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
 const mcp_name = @import("../core/mcp_name.zig");
+const tool_search_policy = @import("../core/tool_search_policy.zig");
+const stdio_servers = @import("../core/stdio_servers.zig");
+const detached_commands = @import("../core/detached_commands.zig");
+const project_dir_mod = @import("../core/project_dir.zig");
 
 // Connection / handshake budget. Reference: client.ts:456-458
 // getConnectionTimeoutMs = MCP_TIMEOUT || 30000.
@@ -30,6 +37,81 @@ const DEFAULT_MCP_CONNECTION_TIMEOUT_MS: u32 = 30_000;
 // 100_000_000 (~27.8h); getMcpToolTimeoutMs = parseInt(MCP_TOOL_TIMEOUT) ||
 // default. Effectively "no timeout" unless the operator sets one.
 const DEFAULT_MCP_TOOL_TIMEOUT_MS: u32 = 100_000_000;
+
+// ── Idle window on a tool call ───────────────────────────────────────────
+//
+// The budget above is a single WALL-CLOCK deadline, and its default is ~27.8
+// hours, so "the server has said nothing for ten minutes" was indistinguishable
+// from "the server is still working" and nothing could end the call. Documented
+// (mcp, "Time limits on MCP tool calls"): "A tool call to an MCP server that
+// sends no response and no progress notification for the idle window aborts
+// with an error instead of waiting for the wall-clock limit. The idle timeout
+// applies to every server type except IDE servers and SDK in-process servers.
+// The idle window defaults to five minutes for HTTP, SSE, WebSocket, and
+// claude.ai connector servers, and to 30 minutes for stdio servers. Set the
+// CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT environment variable in milliseconds to
+// change the idle window, or set it to `0` to disable the check."
+//
+// And from the env-vars reference: "Values below 1000 are raised to one second,
+// and the value is capped at the effective `MCP_TOOL_TIMEOUT`. A per-server
+// `timeout` in `.mcp.json` of at least 1000 raises that server's idle window to
+// at least the `timeout` value."
+pub const MCP_TOOL_IDLE_TIMEOUT_ENV = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+const DEFAULT_MCP_TOOL_IDLE_TIMEOUT_STDIO_MS: u32 = 1_800_000;
+const DEFAULT_MCP_TOOL_IDLE_TIMEOUT_NETWORK_MS: u32 = 300_000;
+/// Floor the documented "values below 1000 are raised to one second" imposes.
+const MIN_MCP_TOOL_IDLE_TIMEOUT_MS: u32 = 1_000;
+
+/// Which of the two documented idle defaults a server gets.
+pub const IdleTransportKind = enum {
+    /// A server zcode speaks to over a spawned child's stdin/stdout.
+    stdio,
+    /// HTTP, SSE, WebSocket or a claude.ai connector.
+    network,
+
+    fn defaultIdleMs(self: IdleTransportKind) u32 {
+        return switch (self) {
+            .stdio => DEFAULT_MCP_TOOL_IDLE_TIMEOUT_STDIO_MS,
+            .network => DEFAULT_MCP_TOOL_IDLE_TIMEOUT_NETWORK_MS,
+        };
+    }
+};
+
+/// The idle window for one `tools/call`, in ms, or null when the idle check is
+/// off for this call.
+///
+/// `wall_timeout_ms` is the effective `MCP_TOOL_TIMEOUT` for this server (the
+/// per-server `timeout` when it set one), and `server_limit_ms` is that
+/// per-server field, already null for a value below 1000 -- the same pair
+/// `rpcTimeoutMsForMethodWithServerLimit` works from. Pure, so the precedence
+/// is directly testable.
+fn toolIdleTimeoutMs(kind: IdleTransportKind, server_limit_ms: ?u32, wall_timeout_ms: u32) ?u32 {
+    // The documented defaults cannot go through `parseTimeoutMs`: that reader
+    // folds `0` into the default, and here `0` is the documented way to turn
+    // the check off, so it has to survive to the caller.
+    var ms: u32 = blk: {
+        const raw = env.getenv(MCP_TOOL_IDLE_TIMEOUT_ENV) orelse break :blk kind.defaultIdleMs();
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) break :blk kind.defaultIdleMs();
+        const parsed = std.fmt.parseInt(u64, trimmed, 10) catch break :blk kind.defaultIdleMs();
+        // "Set to `0` to disable the idle check."
+        if (parsed == 0) return null;
+        break :blk std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+    };
+    // "Values below 1000 are raised to one second."
+    if (ms < MIN_MCP_TOOL_IDLE_TIMEOUT_MS) ms = MIN_MCP_TOOL_IDLE_TIMEOUT_MS;
+    // "the value is capped at the effective MCP_TOOL_TIMEOUT" -- an idle
+    // window past the wall deadline can never fire, and claiming otherwise
+    // would only make the two deadlines disagree about which error to report.
+    if (ms > wall_timeout_ms) ms = wall_timeout_ms;
+    // "A per-server `timeout` of at least 1000 raises that server's idle
+    // window to at least the `timeout` value", i.e. a server that declared its
+    // own hard limit is never aborted for idleness before that limit.
+    if (server_limit_ms) |limit| {
+        if (limit >= 1000 and ms < limit) ms = limit;
+    }
+    return ms;
+}
 
 // Consecutive terminal connection errors tolerated on one session before we
 // force-close it (drop the cached session so the next call reconnects fresh).
@@ -70,6 +152,11 @@ fn isTerminalError(err: anyerror) bool {
         error.NetworkUnreachable,
         error.ConnectionClosed,
         error.McpResponseTimeout,
+        // The idle window ran out with a request still outstanding, so the
+        // stream is desynced and the session cannot be reused. Whether the
+        // CALL may be retried is a separate question, answered where the error
+        // is caught: it may not.
+        error.McpToolIdleTimeout,
         => true,
         else => false,
     };
@@ -93,6 +180,58 @@ fn parseTimeoutMs(raw: ?[]const u8, default_ms: u32) u32 {
 /// Connection / handshake timeout in ms. Reads `MCP_TIMEOUT`, default 30000.
 fn connectionTimeoutMs() u32 {
     return parseTimeoutMs(env.getenv("MCP_TIMEOUT"), DEFAULT_MCP_CONNECTION_TIMEOUT_MS);
+}
+
+/// bench-r18: the operator's own first-turn wait. "How long in milliseconds
+/// the first turn of a non-interactive session waits for MCP servers that are
+/// still connecting, IN PLACE OF the default first-turn wait ... Set to `0` to
+/// skip the wait for every other server." (env-vars reference.)
+pub const MCP_STARTUP_WAIT_ENV = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS";
+
+/// The WHOLE-PHASE budget `connectUpfrontServers` spends, in ms.
+///
+/// `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` when it is set to a parseable value,
+/// otherwise the documented default this variable replaces: "When you pass
+/// `--mcp-config` with `-p`, Claude Code waits for still-pending servers
+/// before running the first turn, up to the `MCP_TIMEOUT` startup timeout, 30
+/// seconds by default." (headless.)
+///
+/// Why this cannot go through `parseTimeoutMs`: that reader folds `0` into
+/// the default, mirroring the reference's `parseInt(env) || default` for
+/// `MCP_TIMEOUT`. Here `0` is the documented POINT of the variable -- a CI job
+/// whose one slow server must not hold every run for half a minute -- so it
+/// has to survive to the caller. Only a missing, empty or unparseable value
+/// falls back.
+///
+/// It replaces the startup wait ONLY. `MCP_TIMEOUT` keeps its other job as
+/// the per-RPC connect/handshake read budget (`rpcTimeoutMsForMethod`), which
+/// is what bounds the on-demand connection a server gets on its first tool
+/// call after the startup phase declined to wait for it.
+///
+/// NOT modelled: the documented floors that "apply whatever value you set,
+/// including `0`" -- a `permissionPromptToolName` server (zcode has no such
+/// option), an in-process SDK server (zcode has no in-process transport), and
+/// a still-connecting NAMED server, which keeps "at least up to 2 seconds".
+/// The last one needs the documented notion of a named server (one whose
+/// tools an `allowedTools` entry, a `permissions.allow` rule or an `mcp_tool`
+/// hook names), which nothing in this file has yet; a 2-second floor applied
+/// to every server instead would be the wrong behaviour for the servers the
+/// variable exists to skip.
+fn startupWaitMs() u32 {
+    return explicitStartupWaitMs() orelse connectionTimeoutMs();
+}
+
+/// The first-turn wait the operator asked for, or null when they asked for
+/// none (the variable is unset, empty or unparseable). Distinguishing the two
+/// is what lets a run that said nothing about the wait keep every pre-r18
+/// behaviour, including `system:init`'s per-server status probe -- see
+/// `Client.startupWaitRemainingMs`.
+fn explicitStartupWaitMs() ?u32 {
+    const raw = env.getenv(MCP_STARTUP_WAIT_ENV) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const parsed = std.fmt.parseInt(u64, trimmed, 10) catch return null;
+    return std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
 }
 
 /// Tool-call (`tools/call`) timeout in ms. Reads `MCP_TOOL_TIMEOUT`, default
@@ -251,6 +390,14 @@ pub const ToolInfo = struct {
     /// `core/mcp_output_limits.textResultThreshold`). Null is "no
     /// annotation": the tool uses the default.
     max_result_size_chars: ?usize = null,
+    /// The tool's `_meta["anthropic/alwaysLoad"]`: "To control how one of
+    /// your server's tools loads, set `anthropic/alwaysLoad` in that tool's
+    /// `_meta` object." `true` loads the tool upfront even while tool search
+    /// defers the rest of the server; `false` keeps it deferred when the
+    /// configuration exempts the whole server. Null is "no marking", which is
+    /// a third answer, not a synonym for either -- see
+    /// `core/tool_search_policy.Plan.shouldDefer`.
+    always_load: ?bool = null,
 };
 
 pub const ResourceInfo = struct {
@@ -353,7 +500,11 @@ fn dupeNotificationEvent(
 pub const ClientBridge = struct {
     ctx: *anyopaque,
     list_roots: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]RootInfo = null,
-    handle_request: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 = null,
+    /// Answer a server-to-client request. `server_name` is the server that
+    /// sent it, which the host needs for more than logging: an
+    /// `elicitation/create` is dispatched to the Elicitation hook event whose
+    /// documented matcher target IS the MCP server name.
+    handle_request: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 = null,
     handle_notification: ?*const fn (ctx: *anyopaque, allocator: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!void = null,
 };
 
@@ -547,6 +698,23 @@ const StdioSession = struct {
 };
 
 fn terminateChild(child: *std.process.Child) void {
+    // Drop the sweep registry's slot FIRST: once this returns the pid is a
+    // number the kernel may hand to anyone, and `stdio_servers` signals what
+    // is in that table by process group.
+    stdio_servers.forget(child.id);
+    // A stdio server spawned with `pgid = 0` leads a group of its own, so take
+    // the group and not only the direct child. That is the difference between
+    // stopping `npx @scope/server` and stopping the node process it started:
+    // `child.kill` reaps the wrapper and leaves the server. Refused for a pid
+    // that does not lead its own group (a test child, a pid already reaped),
+    // in which case `child.kill` below is the whole stop, as before.
+    if (child.id) |raw| {
+        if (std.math.cast(i32, raw)) |pid| {
+            if (detached_commands.mayBeSignalled(pid)) {
+                std.posix.kill(-@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.TERM) catch {};
+            }
+        }
+    }
     // In 0.16, child.kill internally waits and reaps; calling wait() after
     // would assert child.id != null and panic.
     child.kill(rt.io);
@@ -558,12 +726,47 @@ fn terminateChild(child: *std.process.Child) void {
 /// overrides parent, matching the reference's `{ ...subprocessEnv(),
 /// ...serverRef.env }` at `client.ts:944-958`), and finally inject the auth
 /// token. Caller owns the returned map and must `deinit` it.
+///
+/// env-vars: "CLAUDE_CODE_MCP_ALLOWLIST_ENV | Set to 1 to spawn stdio MCP
+/// servers with only a safe baseline environment plus the server's configured
+/// env, instead of inheriting your shell environment." When that is set, the
+/// starting point becomes `env.safeBaselineEnvMap` instead of the whole
+/// parent environment -- everything layered after it is unchanged, which is
+/// what makes the result "baseline PLUS the server's configured env" rather
+/// than an empty environment. Inheritance stays the default, including for an
+/// unrecognised value, because that is what the table documents; what the
+/// allowlist must never do is fall back to inheritance on an *error*, so the
+/// baseline builder's failure propagates.
+/// `${CLAUDE_PROJECT_DIR}` for a spawned stdio server, or null when this
+/// process cannot name a project root at all.
+///
+/// `project_dir.resolve` answers from the pinned session start directory when
+/// there is one (every real run: `main.zig` pins it before anything spawns),
+/// and only falls back to the `cwd` argument when nothing pinned one -- so the
+/// process CWD is looked up only on that path, and a failure there means the
+/// variable is left unset rather than set to a wrong directory. Unset is the
+/// honest answer: a server that reads an absent variable can still fall back
+/// to its working directory, whereas one handed `/` would resolve every
+/// project-relative path against the filesystem root.
+fn projectDirEnvValue(allocator: std.mem.Allocator) ?[]u8 {
+    if (project_dir_mod.startDir() != null) {
+        return project_dir_mod.resolve(allocator, "") catch null;
+    }
+    const cwd = std.process.currentPathAlloc(rt.io, allocator) catch return null;
+    defer allocator.free(cwd);
+    if (cwd.len == 0) return null;
+    return project_dir_mod.resolve(allocator, cwd) catch null;
+}
+
 fn buildStdioEnvMap(
     allocator: std.mem.Allocator,
     server_env: []const mcp_config.EnvEntry,
     auth_token: ?[]const u8,
 ) !std.process.Environ.Map {
-    var env_map = try env.parentEnvMap(allocator);
+    var env_map = if (env.isEnvTruthy("CLAUDE_CODE_MCP_ALLOWLIST_ENV"))
+        try env.safeBaselineEnvMap(allocator)
+    else
+        try env.parentEnvMap(allocator);
     errdefer env_map.deinit();
     // "CLAUDECODE | Set to 1 in subprocesses Claude Code spawns (Bash and
     // PowerShell tools, tmux sessions, hook commands, status line commands,
@@ -575,6 +778,24 @@ fn buildStdioEnvMap(
     // `env` entry still overrides it, matching how the rest of the merge
     // orders parent-then-server.
     try env_map.put("CLAUDECODE", "1");
+    // mcp, "Option 3: Add a local stdio server": "Claude Code sets
+    // CLAUDE_PROJECT_DIR in the spawned server's environment to the project
+    // root, so your server can resolve project-relative paths without
+    // depending on the working directory. This is the same directory hooks
+    // receive in their CLAUDE_PROJECT_DIR variable." A server launched from a
+    // wrapper script, or one whose `cwd` the host moved, has nothing else to
+    // resolve `.claude/` or a repo-relative data file against -- falling back
+    // to its working directory is exactly the breakage the variable exists to
+    // prevent. "The same directory hooks receive" is why the value comes from
+    // `core/project_dir.resolve`, the single answer to "what does
+    // ${CLAUDE_PROJECT_DIR} expand to" that the hook runner and a skill's
+    // expanded `allowed-tools` rules already go through: three readers, one
+    // directory. Ordered with CLAUDECODE, before the per-server loop, so an
+    // explicit per-server `env` entry still overrides it.
+    if (projectDirEnvValue(allocator)) |dir| {
+        defer allocator.free(dir);
+        try env_map.put("CLAUDE_PROJECT_DIR", dir);
+    }
     // Per-server env overrides parent (insertion order: parent first, then
     // per-server so put() replaces a same-named parent var).
     for (server_env) |entry| {
@@ -612,8 +833,23 @@ fn spawnStdioSession(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Its own process group, for the same reason an async hook gets one:
+        // the only handle a signal handler or an `atexit` sweep can have on
+        // this server is its pid, and a bare-pid send stops a wrapper
+        // (`npx`, `uvx`, `docker run`) while the server it started keeps
+        // running. One `kill(-pid)` reaches the whole thing.
+        //
+        // It also takes the server out of zcode's own group, so a Ctrl+C in
+        // the terminal no longer kills it out from under the session before
+        // zcode has decided what to do -- zcode's handler sweeps it instead.
+        .pgid = 0,
     });
     errdefer terminateChild(&child);
+    // Register it for the sweeps that have no other handle. A clean `deinit`
+    // is still the shutdown path -- it closes stdin, which is what a
+    // well-behaved stdio server exits on -- and this is the backstop for the
+    // ~150 `std.process.exit` call sites and every signal that skips it.
+    stdio_servers.track(child.id);
 
     return .{
         .child = child,
@@ -745,6 +981,64 @@ pub const ConsentContext = struct {
 fn helperTrustGranted(server_name: []const u8) bool {
     _ = server_name;
     return true;
+}
+
+/// Re-label a batch of parsed servers with the merge scope they are joining.
+/// `mergeScopes` keeps each entry's own `scope` field, and every downstream
+/// filter (the project-approval gate above all) switches on it, so a server
+/// parsed outside the scoped files has to be stamped before it is merged or it
+/// silently bypasses the filter for the scope it was placed in.
+fn restampScope(servers: []mcp_config.ServerConfig, scope: mcp_config.ConfigScope) void {
+    for (servers) |*s| s.scope = scope;
+}
+
+/// Which bucket of the scoped-config merge a MAIN-SESSION agent file's inline
+/// `mcpServers` block joins.
+///
+/// Deliberately not a boolean. "Did this come from the workspace?" has two
+/// answers but four sources, and testing only the workspace case put every
+/// other source -- a PLUGIN's `agents/*.md` above all -- into `local`: the
+/// highest-precedence, least-gated scope in the merge, where third-party
+/// content got no approval gate, no namespacing, no dedup against manual
+/// servers, and enough precedence to shadow a `.mcp.json` or user-registry
+/// server of the same name.
+pub const AgentMcpOrigin = enum {
+    /// The developer's own file (`~/.claude/agents`, `~/.zcode/agents`, or
+    /// `--agents <json>` for this process). No repo approval is owed, so the
+    /// servers join `local` -- the same bargain `--mcp-config` strikes.
+    local,
+    /// Repo-supplied (`<cwd>/.claude/agents`, `<cwd>/.zcode/agents`): a file
+    /// that arrives with `git clone` and names a `command` to spawn. Joins
+    /// `project`, behind workspace trust and the per-server approval filter.
+    project,
+    /// Plugin-supplied (`<plugin root>/agents`). Joins the `plugin` bucket --
+    /// lowest precedence, deduped against manual servers -- after the entries
+    /// have been namespaced `plugin:<plugin>:<server>` and stamped with
+    /// `plugin_source`, exactly as a plugin manifest's own `mcpServers` block
+    /// is. The namespace is what makes shadowing impossible rather than merely
+    /// gated: no manual server can be called `plugin:x:y`.
+    plugin,
+    /// Not trusted to contribute servers at all; the block is dropped.
+    none,
+};
+
+/// Decide the bucket from the agent file's scope. Exhaustive on purpose: a new
+/// `AgentScope` is a compile error here, so the only way into the ungated lane
+/// is for someone to name it and say why.
+pub fn agentMcpOrigin(scope: agents_mod.AgentScope) AgentMcpOrigin {
+    return switch (scope) {
+        .user => .local,
+        // cli-flags-05 `--agents <json>`: this invocation's own argument, which
+        // is as much the operator speaking as `--mcp-config` is.
+        .cli => .local,
+        .workspace => .project,
+        .plugin => .plugin,
+        // A builtin agent is a template compiled into zcode and cannot carry an
+        // `mcpServers` block at all. Named as `.none` rather than folded in
+        // with `.local` so this switch has no "and everything else is trusted"
+        // arm.
+        .builtin => .none,
+    };
 }
 
 fn helperTrustDenied(server_name: []const u8) bool {
@@ -939,6 +1233,24 @@ pub const Client = struct {
     /// plugin-contributed servers entirely.
     cli_mcp_strict: bool = false,
 
+    /// The inline `mcpServers` block of the agent file running as the MAIN
+    /// SESSION agent (`--agent <name>` / the `agent` setting). Documented
+    /// behaviour: "When the agent is the main session, inline server
+    /// definitions connect at startup alongside servers from .mcp.json and
+    /// settings files." Installed by `setAgentMcpConfig` before the first
+    /// scoped-config load, owned by the Client, and consumed (moved out,
+    /// replaced with `&.{}`) by that load -- or freed by `deinit` if the load
+    /// never happens.
+    ///
+    /// A SPAWNED sub-agent's inline servers are a different mechanism with a
+    /// different lifetime and do not come through here.
+    agent_mcp_servers: []mcp_config.ServerConfig = &.{},
+    /// Which merge bucket those servers join, derived from the agent file's own
+    /// scope by `agentMcpOrigin`. `.none` means they were not trusted to
+    /// contribute at all, in which case `setAgentMcpConfig` has already freed
+    /// them and this slot is empty.
+    agent_mcp_origin: AgentMcpOrigin = .none,
+
     /// Memoized answers to the two trust questions (`storeTrusted` and
     /// `projectConfigTrusted`). Separate fields on purpose: both resolutions
     /// shell out to `git rev-parse`, and sharing one slot -- or writing back
@@ -995,6 +1307,30 @@ pub const Client = struct {
     /// reconnected on the next round, or its tools silently vanish from the
     /// tool set for the rest of the turn. Owned keys; freed in `deinit`.
     upfront_failed: std.StringHashMapUnmanaged(void) = .{},
+
+    /// bench-r18: when the first-turn MCP wait started, in `clock.nowMillis`
+    /// terms, and how many ms of it there are. Null until
+    /// `connectUpfrontServers` runs.
+    ///
+    /// The wait is ONE budget for the whole first turn, not one per place
+    /// that happens to block on a server. `system:init`'s own status probe is
+    /// the second such place -- it connects a server that has no session yet,
+    /// so that the line can say "connected"/"failed" instead of "pending" for
+    /// everything -- and with the budget kept only in `connectUpfrontServers`
+    /// locals that probe paid a fresh `MCP_TIMEOUT` of its own. A
+    /// `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=0` run therefore still waited the
+    /// full handshake of every slow server, one line after the phase that
+    /// was told to skip them. `startupWaitRemainingMs` is what both now ask.
+    startup_wait_started_ms: ?i64 = null,
+    startup_wait_budget_ms: i64 = 0,
+    /// True when that budget came from `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`
+    /// rather than from the `MCP_TIMEOUT` default. Only an EXPLICIT wait
+    /// bounds the other first-turn blockers: a run that said nothing about
+    /// the wait keeps every pre-r18 behaviour, including `system:init`'s own
+    /// per-server status probe, which is the one thing that can tell a
+    /// healthy lazily-configured server from an unreachable one and whose
+    /// documented cost is `MCP_TIMEOUT` per unconnected server.
+    startup_wait_explicit: bool = false,
 
     /// The last `tools/list` result per server, kept so a tool call can read
     /// the called tool's `inputSchema` (to marshal its arguments) without
@@ -1154,9 +1490,30 @@ pub const Client = struct {
         };
         defer self.allocator.free(cwd);
         const v = workspace_trust.verdict(self.allocator, cwd);
-        workspace_trust.warnGrant(self.allocator, cwd, v, .mcp_servers, null);
+        // The grant is ANNOUNCED where it is USED (`warnProjectServerGrant`,
+        // after the merge), not here. Resolving the policy is not using it: a
+        // workspace with no `.mcp.json` -- or one whose servers the approval
+        // filter dropped -- resolves this same question on every run, and
+        // announcing it here printed "this headless run is using its project
+        // .mcp.json servers (.mcp.json)" on every headless run in an untrusted
+        // directory, naming a file that need not exist and servers that were
+        // never started. The security behaviour is unchanged (the verdict still
+        // gates the merge); only the claim moved to where it is true.
         self.project_config_trusted_memo = v.trusted;
         return v.trusted;
+    }
+
+    /// Say once, on stderr, that repository-supplied MCP servers are live in
+    /// this run on the strength of a trust grant -- and only then.
+    ///
+    /// `survived` is the number of project-scope servers that came out of the
+    /// merge, i.e. the ones that really will be connected. Zero means the
+    /// `.mcp.json` is absent, empty, or fully filtered, and there is no grant
+    /// to report.
+    fn warnProjectServerGrant(self: *Client, cwd: []const u8, survived: usize) void {
+        if (survived == 0) return;
+        const v = workspace_trust.verdict(self.allocator, cwd);
+        workspace_trust.warnGrant(self.allocator, cwd, v, .mcp_servers, null);
     }
 
     /// mcp-ide-04: install the run's real interactivity before scoped config is
@@ -1243,6 +1600,66 @@ pub const Client = struct {
         self.cli_mcp_strict = strict;
     }
 
+    /// Install the main-session agent file's inline `mcpServers` for this
+    /// process. Takes ownership of `servers`. Call before
+    /// `enableScopedConfig`, so the first scoped-config load already sees them
+    /// and the servers are connected (and their tools advertised) by the time
+    /// the first request is built -- which is the whole content of "connect at
+    /// startup".
+    ///
+    /// `origin` is the merge bucket, which callers get from `agentMcpOrigin`
+    /// (or, with the plugin namespacing applied for them, from
+    /// `setAgentMcpConfigForScope`). An `.none` origin frees the servers here
+    /// and installs nothing.
+    pub fn setAgentMcpConfig(
+        self: *Client,
+        servers: []mcp_config.ServerConfig,
+        origin: AgentMcpOrigin,
+    ) void {
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+        if (origin == .none) {
+            mcp_config.freeServerConfigs(self.allocator, servers);
+            self.agent_mcp_servers = &.{};
+            self.agent_mcp_origin = .none;
+            return;
+        }
+        self.agent_mcp_servers = servers;
+        self.agent_mcp_origin = origin;
+    }
+
+    /// Install a main-session agent file's inline `mcpServers` given the SCOPE
+    /// of the file that declared them, doing whatever that scope's bucket
+    /// requires first. Takes ownership of `servers` unconditionally.
+    ///
+    /// This is the entry point `main.zig` uses, so the scope -> bucket decision
+    /// and the plugin namespacing live together in one place instead of being
+    /// re-derived at the call site. `plugin_name` is `AgentSpec.plugin_name`
+    /// and is only read for a `.plugin`-scope file.
+    pub fn setAgentMcpConfigForScope(
+        self: *Client,
+        servers: []mcp_config.ServerConfig,
+        scope: agents_mod.AgentScope,
+        plugin_name: []const u8,
+    ) void {
+        var origin = agentMcpOrigin(scope);
+        var staged = servers;
+        if (origin == .plugin) {
+            if (plugin_name.len == 0) {
+                // Unattributable: the entries cannot be namespaced, so they
+                // would re-enter the merge under their bare names. Drop them.
+                origin = .none;
+            } else if (plugins_mod.stampPluginContributedServers(self.allocator, servers, plugin_name)) |stamped| {
+                staged = stamped;
+            } else |_| {
+                // `stampPluginContributedServers` consumed `servers` on the
+                // way out, so there is nothing left to install or to free.
+                staged = &.{};
+                origin = .none;
+            }
+        }
+        self.setAgentMcpConfig(staged, origin);
+    }
+
     /// Build and cache the merged scoped-config server set the first time it is
     /// needed, when scoped config is enabled (real runs only). The merge layers,
     /// by precedence plugin < user < project < local (later wins):
@@ -1324,6 +1741,11 @@ pub const Client = struct {
             mcp_config.freeServerConfigs(self.allocator, self.scoped_servers);
             self.scoped_servers = self.cli_mcp_servers;
             self.cli_mcp_servers = &.{};
+            // "ONLY the --mcp-config-supplied servers" includes dropping the
+            // main-session agent file's inline block: it is a configuration
+            // source like any other.
+            mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+            self.agent_mcp_servers = &.{};
             mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
             self.blocked_servers = &.{};
             return;
@@ -1360,10 +1782,32 @@ pub const Client = struct {
         // discovery modules read it.
         const restricted = restricted_mode.active();
 
+        // bench-r13: `--bare` is the same shape, for the same reason. Its two
+        // documented halves are "skipping auto-discovery of ... MCP servers"
+        // AND "MCP servers: only servers supplied on the command line connect,
+        // for example with `--mcp-config`" -- so it silences the discovered
+        // sources and keeps the flag's. zcode used to answer it one level up by
+        // leaving `enableScopedConfig` off, which delivered the first half and
+        // broke the second: `--mcp-config`'s servers are installed into this
+        // merge BY this load, so a `--bare --mcp-config` run connected nothing
+        // at all, and `scopedConfigActive()` stayed false so
+        // `rpcRequestForServer` dropped to the unpoliced legacy registry. Same
+        // trap `--restricted` fell into in round 2, same way out.
+        //
+        // `bare_mode.enabled()` and not `Config.bare` for the reason above: the
+        // `ZCODE_SIMPLE` / `CLAUDE_CODE_SIMPLE` spelling is then covered here
+        // by construction, exactly as it is in every other discovery gate.
+        const bare = bare_mode.enabled();
+
+        // The discovered sources: found by scanning the workspace or the
+        // launching user's home, as opposed to named on this command line.
+        // Both lockdowns silence all of them.
+        const skip_discovered = restricted or bare;
+
         // user scope: the legacy `{name, transport}` registry, imported so an
         // existing `mcp add` server is not lost when scoped config takes over.
         var user_result: mcp_config.ParseResult = .{ .servers = &.{}, .errors = &.{} };
-        if (!restricted) {
+        if (!skip_discovered) {
             if (std.Io.Dir.cwd().readFileAlloc(rt.io, self.registry_path, self.allocator, .limited(512 * 1024))) |bytes| {
                 defer self.allocator.free(bytes);
                 user_result = try mcp_config.importLegacyRegistry(self.allocator, bytes, .user);
@@ -1398,7 +1842,7 @@ pub const Client = struct {
         // within the user scope (concatServerConfigs keeps `b`'s entries
         // last; mergeScopes's within-scope merge keeps the last occurrence
         // of a given name).
-        var claude_json_user: mcp_config.ParseResult = if (restricted)
+        var claude_json_user: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadClaudeDotJsonUserScope(self.allocator, true);
@@ -1411,11 +1855,30 @@ pub const Client = struct {
 
         // project scope: `.mcp.json` parent traversal, closest-wins, with
         // `${VAR}` expansion against the live environment.
-        var project_result: mcp_config.ParseResult = if (restricted)
+        var project_result: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadProjectScope(self.allocator, cwd, true);
         errdefer project_result.deinit(self.allocator);
+
+        // sub-agents docs: "When the agent is the main session, inline server
+        // definitions connect at startup alongside servers from .mcp.json and
+        // settings files." A WORKSPACE-scope agent file is repo-supplied
+        // content naming a command to spawn, so its servers join the project
+        // scope and are subject to the same workspace-trust and per-server
+        // approval filter as `.mcp.json`'s. (`agent_mcp_servers` is parsed at
+        // `.dynamic` scope, which no filter claims, so the scope has to be
+        // restamped or the trust gate would never see them.)
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .project) {
+            restampScope(self.agent_mcp_servers, .project);
+            project_result.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                project_result.servers,
+                self.agent_mcp_servers,
+            );
+            self.agent_mcp_servers = &.{};
+        }
+
         // Counted here because `mergeScopes` takes ownership of the slice below;
         // used only to report how many repo-supplied servers the approval filter
         // withheld.
@@ -1423,7 +1886,7 @@ pub const Client = struct {
 
         // config-layout-12: `~/.claude.json`'s `projects["<cwd>"].mcpServers`
         // is the reference's local (per-project) MCP scope.
-        var claude_json_local: mcp_config.ParseResult = if (restricted)
+        var claude_json_local: mcp_config.ParseResult = if (skip_discovered)
             .{ .servers = &.{}, .errors = &.{} }
         else
             try mcp_config.loadClaudeDotJsonLocalScope(self.allocator, cwd, true);
@@ -1438,6 +1901,28 @@ pub const Client = struct {
         if (self.cli_mcp_servers.len > 0) {
             claude_json_local.servers = try mcp_config.concatServerConfigs(self.allocator, claude_json_local.servers, self.cli_mcp_servers);
             self.cli_mcp_servers = &.{};
+        }
+
+        // A USER-scope agent file (`~/.claude/agents/*.md`), or `--agents` on
+        // this command line, is the developer's own -- not the checkout's and
+        // not a plugin's -- so its inline servers need no repo approval and
+        // join the `local` scope, the same bargain `--mcp-config` strikes just
+        // above. The workspace-scope case was routed into the project scope
+        // earlier, where the trust gate can see it, and the plugin-scope case
+        // into the plugin bucket below; `agentMcpOrigin` enumerates all of
+        // them, so this branch is only ever reached by `.local`. Placed FIRST
+        // in the scope, i.e. ahead of the `--mcp-config` entries appended
+        // above, so the within-scope last-wins merge resolves a same-name
+        // collision in the flag's favour: the flag is this invocation's
+        // instruction, the agent file is a stored preference.
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .local) {
+            restampScope(self.agent_mcp_servers, .local);
+            claude_json_local.servers = try mcp_config.concatServerConfigs(
+                self.allocator,
+                self.agent_mcp_servers,
+                claude_json_local.servers,
+            );
+            self.agent_mcp_servers = &.{};
         }
 
         // enterprise scope: exclusive control when the managed file exists.
@@ -1457,11 +1942,51 @@ pub const Client = struct {
         // (`restricted_mode.skipsWorkspaceExtensions`), so this would come back
         // empty anyway; it is spelled out here so the merge's source list reads
         // the same as the documented row.
+        //
+        // bench-r13: `restricted` and NOT `skip_discovered` on purpose. A bare
+        // run discovers no INSTALLED plugin either -- `core/plugins.zig`'s
+        // `list()` already asks `bare_mode.skipsDiscovery()` -- but it keeps the
+        // `--plugin-dir`/`--plugin-url` carve-out that `core/bare_mode.zig`
+        // documents ("it does not make a flag-loaded extension inert"), and a
+        // plugin the launcher named on the command line is the launcher's own
+        // voice, like `--mcp-config`. Silencing the bucket here would overrule
+        // that narrowing instead of adding to it.
         var plugin_servers: []mcp_config.ServerConfig = if (restricted)
             &.{}
         else
             try plugin_mcp.collect(self.allocator, cwd);
         errdefer mcp_config.freeServerConfigs(self.allocator, plugin_servers);
+
+        // A PLUGIN-supplied agent file (`<plugin root>/agents/*.md`) running as
+        // the main session is plugin-contributed content, so its inline servers
+        // join the plugin bucket next to the manifest-declared ones rather than
+        // the developer's `local` scope: lowest precedence, deduped against
+        // every manual server, and already namespaced
+        // `plugin:<plugin>:<server>` + `plugin_source`-stamped by
+        // `setAgentMcpConfigForScope`. No `restampScope` here on purpose --
+        // `plugin_mcp.collect`'s own servers carry `.dynamic` too, and that is
+        // what makes the plugin bucket the one scope no per-file filter claims.
+        //
+        // Appended after the manifest-declared ones so `dedup_plugins`, which
+        // keeps the first of two matching signatures, suppresses the agent
+        // file's copy rather than the manifest's when a plugin declares the
+        // same server in both places.
+        //
+        // A restricted run discovers no plugins, so it must not honour a
+        // plugin's agent file either; the servers are dropped rather than
+        // demoted.
+        if (self.agent_mcp_servers.len > 0 and self.agent_mcp_origin == .plugin) {
+            if (restricted) {
+                mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
+            } else {
+                plugin_servers = try mcp_config.concatServerConfigs(
+                    self.allocator,
+                    plugin_servers,
+                    self.agent_mcp_servers,
+                );
+            }
+            self.agent_mcp_servers = &.{};
+        }
 
         // Enterprise allow/deny policy + per-project approval/disable filters.
         var policy = try mcp_policy.loadPolicy(self.allocator, cwd);
@@ -1616,16 +2141,28 @@ pub const Client = struct {
         // report them; `merged.errors` is freed by the defer above.
         self.noteConfigSkips(merged.errors);
 
+        // How many of the repo's own servers really came through the merge --
+        // the ones that will be connected. Both diagnostics below key on it:
+        // the grant notice fires only when there is a live repo-supplied
+        // server to report, and the withheld notice only when one was dropped.
+        var project_survived: usize = 0;
+        for (merged.servers) |s| {
+            if (s.scope == .project) project_survived += 1;
+        }
+
+        // The workspace-trust grant notice. Announced here rather than where
+        // the verdict is resolved, so a run in an untrusted directory with no
+        // `.mcp.json` -- or one whose servers were all filtered out -- says
+        // nothing instead of claiming to be using servers that do not exist.
+        self.warnProjectServerGrant(cwd, project_survived);
+
         // Withholding a server the repo declared is not an error, but it IS
         // surprising ("why can't the agent see my MCP server?"), so name the
         // count and the way out. Only the servers the approval filter actually
         // dropped are reported: one explicitly enabled in settings still
         // connects from an untrusted workspace and must not be counted.
         if (!trusted and project_declared > 0) {
-            var survived: usize = 0;
-            for (merged.servers) |s| {
-                if (s.scope == .project) survived += 1;
-            }
+            const survived = project_survived;
             if (project_declared > survived) {
                 std_io.stderrWriter().print(
                     "warning: mcp: {d} project-scope server(s) from .mcp.json were not started: this workspace is not trusted{s}. Run `zcode trust allow` to approve this repo's servers, or `zcode mcp approve <name>` for one of them.\n",
@@ -1741,6 +2278,10 @@ pub const Client = struct {
         // elsewhere, so this only actually frees anything when scoped
         // config was never loaded at all (e.g. `mcp add`/`mcp remove`).
         mcp_config.freeServerConfigs(self.allocator, self.cli_mcp_servers);
+        // Same unconditional-free reasoning as `cli_mcp_servers` above: the
+        // load resets this to `&.{}` once it has moved the servers into a
+        // scope, so this only frees anything when no load ever ran.
+        mcp_config.freeServerConfigs(self.allocator, self.agent_mcp_servers);
         mcp_config.freeDroppedServers(self.allocator, self.blocked_servers);
         if (self.scoped_cwd) |c| self.allocator.free(c);
         self.allocator.free(self.registry_path);
@@ -1791,6 +2332,39 @@ pub const Client = struct {
     pub fn getServerInstructions(self: *Client, server_name: []const u8) ?[]const u8 {
         if (self.server_instructions.get(server_name)) |text| return text;
         return null;
+    }
+
+    /// Fill `names`/`texts` with every server that sent an `instructions`
+    /// block at handshake and still has a live session, and return how many
+    /// were written. Both slices are borrowed from the Client's own cache and
+    /// stay valid until the next `cacheServerInstructions` for that server or
+    /// Client deinit; neither allocates and nothing connects.
+    ///
+    /// This is the set the docs mean by "Only tool names and server
+    /// instructions load at session start": it is keyed on the HANDSHAKE, not
+    /// on whether the server's tools ended up in this turn's tool set, so a
+    /// server whose tools are deferred behind `ToolSearch` still contributes
+    /// its instructions -- that is the whole point of the field under tool
+    /// search ("the server instructions field becomes more useful with tool
+    /// search enabled ... Server instructions help Claude understand when to
+    /// search for your tools").
+    pub fn collectServerInstructions(
+        self: *Client,
+        names: [][]const u8,
+        texts: [][]const u8,
+    ) usize {
+        const cap = @min(names.len, texts.len);
+        var count: usize = 0;
+        var it = self.server_instructions.iterator();
+        while (it.next()) |entry| {
+            if (count >= cap) break;
+            if (entry.value_ptr.*.len == 0) continue;
+            if (!self.isConnected(entry.key_ptr.*)) continue;
+            names[count] = entry.key_ptr.*;
+            texts[count] = entry.value_ptr.*;
+            count += 1;
+        }
+        return count;
     }
 
     /// Remember what `initialize` said this server supports. Called from
@@ -1853,6 +2427,23 @@ pub const Client = struct {
         return self.connect_upfront_by_default and cfg.from_cli_flag;
     }
 
+    /// What this server's own configuration says about deferral, for
+    /// `core/tool_search_policy.Plan.shouldDefer`. A server with no entry at
+    /// all (nothing configured under that name) answers "field absent, not
+    /// an inline server", which leaves the session mode in charge.
+    ///
+    /// `inline_config` is the documented set for which a tool's own
+    /// `anthropic/alwaysLoad: false` is honoured -- a server "passed with
+    /// `--mcp-config`, supplied by an Agent SDK application, or provided by a
+    /// plugin" -- which is `from_cli_flag` plus a plugin-sourced entry.
+    pub fn serverDeferralPolicy(self: *Client, server_name: []const u8) tool_search_policy.ServerPolicy {
+        const cfg = self.serverConfigFor(server_name) orelse return .{};
+        return .{
+            .always_load = cfg.always_load,
+            .inline_config = cfg.from_cli_flag or cfg.plugin_source != null,
+        };
+    }
+
     /// Connect every configured server whose tools must be in the model's
     /// tool set from the first request (see `loadsToolsUpfront`), so the
     /// tool-set builder finds a live session instead of skipping the server.
@@ -1878,7 +2469,19 @@ pub const Client = struct {
         const servers = self.list() catch return;
         defer freeServers(self.allocator, servers);
         const started_ms = clock.nowMillis();
-        const budget_ms: i64 = connectionTimeoutMs();
+        // bench-r18: `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` when the operator set
+        // it, `MCP_TIMEOUT` otherwise -- the variable is documented as the
+        // wait "in place of the default first-turn wait". A budget of 0 makes
+        // the check below break before the first handshake, so the run
+        // reaches its first turn with every still-connecting server pending,
+        // which is what "skip the wait for every other server" means.
+        const explicit = explicitStartupWaitMs();
+        const budget_ms: i64 = explicit orelse connectionTimeoutMs();
+        // Published so every other first-turn blocker spends the SAME budget
+        // (see `startupWaitRemainingMs`), not one of its own.
+        self.startup_wait_started_ms = started_ms;
+        self.startup_wait_budget_ms = budget_ms;
+        self.startup_wait_explicit = explicit != null;
         for (servers) |server| {
             if (self.isConnected(server.name)) continue;
             if (!self.loadsToolsUpfront(server.name)) continue;
@@ -1908,6 +2511,68 @@ pub const Client = struct {
         }
     }
 
+    /// bench-r18: how many ms of this session's first-turn MCP wait are left.
+    ///
+    /// Zero means nothing else may block on a still-connecting server before
+    /// the first turn: "A server that's still connecting when the first turn
+    /// starts shows a `pending` status in the init message. It keeps
+    /// connecting in the background, and Claude can use the server's tools
+    /// once it connects." (agent-sdk/mcp, Connection timing.) That is the
+    /// documented outcome of `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=0`, and the
+    /// init line reporting a status it had to spend 12 seconds to learn is
+    /// not it.
+    ///
+    /// Null when the operator set NO first-turn wait, which is every run that
+    /// does not pass `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, and also any moment
+    /// before `connectUpfrontServers` has run (there is no phase to be
+    /// inside). A null answer means "unbounded, as before": the caller keeps
+    /// its pre-r18 behaviour. Only an explicit wait is a budget other
+    /// first-turn blockers have to live inside, which is the narrowest reading
+    /// of the variable that still makes `0` mean what it says.
+    pub fn startupWaitRemainingMs(self: *Client) ?i64 {
+        if (!self.startup_wait_explicit) return null;
+        const started = self.startup_wait_started_ms orelse return null;
+        const spent = clock.nowMillis() - started;
+        if (spent >= self.startup_wait_budget_ms) return 0;
+        return self.startup_wait_budget_ms - spent;
+    }
+
+    /// bench-r18 fix-up: must a listing that runs on every prompt build leave
+    /// a still-unconnected server out instead of connecting it on demand?
+    ///
+    /// Two conditions, and BOTH are needed, because the thing being protected
+    /// is one specific moment: a `-p`/SDK run whose operator set an explicit
+    /// first-turn wait that is already spent. There, "A server that's still
+    /// connecting when the first turn starts shows a `pending` status in the
+    /// init message" (agent-sdk/mcp, Connection timing) is the documented
+    /// answer, and paying a 12-second handshake inside a listing one line
+    /// after `connectUpfrontServers` was told to skip the wait contradicts
+    /// it.
+    ///
+    ///   * `startupWaitRemainingMs()` is non-null and spent. Null means the
+    ///     operator set no wait at all, which is almost every run, and there
+    ///     is no budget to be outside of.
+    ///   * the run is NON-INTERACTIVE. An interactive REPL is the case this
+    ///     must never fire for: `main` calls `setConnectUpfront(false)` there
+    ///     (the input loop stays off MCP I/O), so `loadsToolsUpfront` answers
+    ///     true only for `alwaysLoad: true`, and a plain `.mcp.json` server
+    ///     never gets a session from `connectUpfrontServers`. Skipping it in
+    ///     a listing would make its prompts invisible for the whole session
+    ///     -- permanently, for a prompts-only server with no tools capability
+    ///     that nothing else ever connects.
+    pub fn firstTurnWaitSpent(self: *Client) bool {
+        if (self.consent.interactive) return false;
+        const remaining = self.startupWaitRemainingMs() orelse return false;
+        return remaining <= 0;
+    }
+
+    /// Did this session's startup connect already try `server_name` and fail?
+    /// Lets a caller report "failed" rather than "pending" without paying a
+    /// second handshake for an answer the startup phase already has.
+    pub fn upfrontConnectFailed(self: *Client, server_name: []const u8) bool {
+        return self.upfront_failed.contains(server_name);
+    }
+
     fn noteUpfrontFailure(self: *Client, server_name: []const u8) void {
         const owned_key = self.allocator.dupe(u8, server_name) catch return;
         if (self.upfront_failed.fetchPut(self.allocator, owned_key, {}) catch {
@@ -1921,6 +2586,28 @@ pub const Client = struct {
     fn rpcTimeoutMsFor(self: *Client, server_name: []const u8, method: []const u8) u32 {
         const limit: ?u32 = if (self.serverConfigFor(server_name)) |cfg| cfg.tool_timeout_ms else null;
         return rpcTimeoutMsForMethodWithServerLimit(method, limit);
+    }
+
+    /// The idle window for one RPC to `server_name`, or null when there is
+    /// none: every method other than `tools/call` (the idle timeout bounds a
+    /// tool call, not the handshake) and a `tools/call` the operator turned the
+    /// check off for with `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`.
+    ///
+    /// A server with no entry in the merged config is reached over the legacy
+    /// stdio transport string, so it gets the stdio default. `.sdk` is a
+    /// server zcode SPAWNS as a child and speaks stdio to -- zcode has no
+    /// in-process transport, so the documented SDK in-process exemption has
+    /// nothing here to exempt. IDE servers never reach this file; they have
+    /// their own client (`mcp/ide_client.zig`).
+    fn toolIdleTimeoutMsFor(self: *Client, server_name: []const u8, method: []const u8) ?u32 {
+        if (!std.mem.eql(u8, method, "tools/call")) return null;
+        const cfg = self.serverConfigFor(server_name);
+        const limit: ?u32 = if (cfg) |c| c.tool_timeout_ms else null;
+        const kind: IdleTransportKind = if (cfg) |c| switch (c.type) {
+            .stdio, .sdk => .stdio,
+            .http, .sse, .ws => .network,
+        } else .stdio;
+        return toolIdleTimeoutMs(kind, limit, rpcTimeoutMsForMethodWithServerLimit(method, limit));
     }
 
     pub fn list(self: *Client) ![]Server {
@@ -2371,6 +3058,23 @@ pub const Client = struct {
             // whereas a successful string output would be fed back to
             // the model as if the MCP server had responded "cancelled".
             if (err == error.UserCancelled) return err;
+            // The idle window ran out. Documented: the call "aborts with an
+            // error instead of waiting for the wall-clock limit" -- an error
+            // RESULT for this one tool call, not an aborted turn, so the model
+            // is told the server went quiet and can say so or do something
+            // else. Reported here rather than left to the generic
+            // "MCP invoke failed: <errorName>" line below, because the name of
+            // the knob is the one thing an operator needs to see.
+            if (err == error.McpToolIdleTimeout) {
+                return .{
+                    .text = try std.fmt.allocPrint(
+                        self.allocator,
+                        "MCP tool call to server '{s}' was aborted: the server sent no response and no progress notification within the idle window. Raise or disable it with {s} (milliseconds; 0 disables the check).",
+                        .{ server_name, MCP_TOOL_IDLE_TIMEOUT_ENV },
+                    ),
+                    .is_error = true,
+                };
+            }
             // mcp-ide-03: a policy/approval refusal is a deliberate
             // configuration decision, not a transport hiccup. Report it
             // plainly and do NOT fall through to the legacy-HTTP retry below,
@@ -2388,8 +3092,21 @@ pub const Client = struct {
                     .is_error = true,
                 };
             }
-            const transport = try self.transportForServer(server_name);
-            defer self.allocator.free(transport);
+            // Whether to try the legacy-HTTP fallback is a question about the
+            // transport, so a server this lookup cannot answer for simply is
+            // not a legacy HTTP server and the real error below stands.
+            //
+            // `transportForServer` reads only the flat `servers.json`
+            // registry, so for a `--mcp-config` / `.mcp.json` server it
+            // raises `error.ServerNotFound` -- and with `try` that escaped
+            // the catch block and BECAME the tool's reported error. Every
+            // failure of every non-registry MCP server was reported as
+            // "ServerNotFound" no matter what had actually gone wrong, which
+            // is both a wrong diagnosis and an actively misleading one (the
+            // server was found; the call failed).
+            const maybe_transport = self.transportForServer(server_name) catch null;
+            defer if (maybe_transport) |t| self.allocator.free(t);
+            const transport = maybe_transport orelse "";
             if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
                 const auth_token = try self.authTokenForServer(server_name);
                 defer if (auth_token) |token| self.allocator.free(token);
@@ -2459,8 +3176,15 @@ pub const Client = struct {
             const params = try buildCursorParams(self.allocator, cursor);
             defer self.allocator.free(params);
             const raw = self.rpcRequestForServer(server_name, "tools/list", params) catch |err| {
-                const transport = try self.transportForServer(server_name);
-                defer self.allocator.free(transport);
+                // Same masking as in `invokeDetailed`: this lookup only
+                // answers for servers in the flat `servers.json` registry, so
+                // a `try` here replaced the REAL listing failure with
+                // `error.ServerNotFound` for every `--mcp-config` /
+                // `.mcp.json` server. A server the lookup cannot answer for
+                // is simply not a legacy HTTP server, and `err` stands.
+                const maybe_transport = self.transportForServer(server_name) catch null;
+                defer if (maybe_transport) |t| self.allocator.free(t);
+                const transport = maybe_transport orelse "";
                 if (isHttpTransport(transport) and (err == error.UnsupportedMcpTransport or err == error.InvalidResponse)) {
                     const auth_token = try self.authTokenForServer(server_name);
                     defer if (auth_token) |token| self.allocator.free(token);
@@ -2531,6 +3255,7 @@ pub const Client = struct {
                 // path and the permission gate ever read.
                 .requires_user_interaction = t.requires_user_interaction,
                 .max_result_size_chars = t.max_result_size_chars,
+                .always_load = t.always_load,
             }) catch {
                 self.allocator.free(name);
                 self.allocator.free(description);
@@ -2605,6 +3330,126 @@ pub const Client = struct {
         return tool.max_result_size_chars;
     }
 
+    /// A canonical `mcp__<server>__<tool>` name resolved back to the RAW
+    /// configured server name and the RAW advertised tool name -- the two
+    /// strings every keyed lookup in this file (`tool_list_cache`,
+    /// `rpcRequestForServer`, `transportForServer`) actually speaks.
+    pub const ResolvedMcpTool = struct {
+        server: []const u8,
+        tool: []const u8,
+    };
+
+    /// Resolve a canonical tool name against the tool lists this process has
+    /// already seen. Borrowed from the cache; valid until the next list of
+    /// that server. No allocation, no connection, no config load -- safe on
+    /// the permission gate's path.
+    ///
+    /// `buildMcpToolName` is one-way: it rewrites `.`, ` ` and every other
+    /// disallowed byte to `_`, and both halves may already contain `__`. So
+    /// splitting a canonical name at its first `__` does not recover the
+    /// server -- `reports__v2` comes back as `reports`, `my.server` as
+    /// `my_server` -- and neither is a key anything here is stored under. The
+    /// resolution has to run the transform FORWARD instead: normalize the
+    /// names we hold and ask which of them built this one.
+    ///
+    /// Both halves are resolved, because both are ambiguous. The longest
+    /// matching server segment wins, which is what makes a `reports` server
+    /// and a `reports__v2` server able to coexist: `mcp__reports__v2__x`
+    /// belongs to whichever of them advertises the matching tool, and when
+    /// both do, to the one that claims more of the name.
+    pub fn resolveCachedMcpToolName(self: *Client, name: []const u8) ?ResolvedMcpTool {
+        var best: ?ResolvedMcpTool = null;
+        // The shortest remaining tool segment is the longest server claim:
+        // both halves are slices of the one canonical name.
+        var best_segment_len: usize = std.math.maxInt(usize);
+        var it = self.tool_list_cache.iterator();
+        while (it.next()) |entry| {
+            const server = entry.key_ptr.*;
+            const segment = mcp_name.toolSegmentForServer(name, server) orelse continue;
+            if (segment.len >= best_segment_len) continue;
+            for (entry.value_ptr.*) |tool| {
+                if (!mcp_name.normalizedEquals(tool.name, segment)) continue;
+                best = .{ .server = server, .tool = tool.name };
+                best_segment_len = segment.len;
+                break;
+            }
+        }
+        return best;
+    }
+
+    /// Resolve a canonical tool name for DISPATCH: the cached tool lists
+    /// first, then the configured server set for a server nothing has listed
+    /// yet (whose tool names are unknown, so the name's tool segment is
+    /// passed through -- exact for every tool name the canonical scheme
+    /// leaves unchanged).
+    ///
+    /// Returns strings owned by the caller; free with
+    /// `freeResolvedMcpTool(client.allocator, resolved)`. Null means no
+    /// configured server claims this name, and the caller keeps whatever it
+    /// had -- a resolver may not make a call that used to dispatch stop
+    /// dispatching.
+    pub fn resolveMcpToolName(self: *Client, name: []const u8) ?ResolvedMcpTool {
+        if (self.resolveCachedMcpToolName(name)) |hit| {
+            const server = self.allocator.dupe(u8, hit.server) catch return null;
+            const tool = self.allocator.dupe(u8, hit.tool) catch {
+                self.allocator.free(server);
+                return null;
+            };
+            return .{ .server = server, .tool = tool };
+        }
+
+        const servers = self.list() catch return null;
+        defer freeServers(self.allocator, servers);
+        var best_server: ?[]const u8 = null;
+        var best_tool: []const u8 = "";
+        for (servers) |server| {
+            const segment = mcp_name.toolSegmentForServer(name, server.name) orelse continue;
+            if (best_server != null and segment.len >= best_tool.len) continue;
+            best_server = server.name;
+            best_tool = segment;
+        }
+        const raw_server = best_server orelse return null;
+        const server = self.allocator.dupe(u8, raw_server) catch return null;
+        const tool = self.allocator.dupe(u8, best_tool) catch {
+            self.allocator.free(server);
+            return null;
+        };
+        return .{ .server = server, .tool = tool };
+    }
+
+    /// The SERVER segment of the canonical name `name`, spelled the way the
+    /// canonical scheme spells it, for the configured server that actually
+    /// provides the tool. A slice of `name`; null when no configured server
+    /// claims it.
+    ///
+    /// This is the one fact the permission gate cannot work out for itself:
+    /// `mcp__<server>` as an allow rule means "any tool provided by the
+    /// `<server>` server", and the one-way canonical name does not say which
+    /// server that was -- `mcp__reports__v2__write_probe` reads as `reports`
+    /// by splitting while its server is configured as `reports__v2`. See
+    /// `core/permission_rules.CallContext.mcp_server`.
+    pub fn canonicalServerSegment(self: *Client, name: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, name, "mcp__")) return null;
+        const rest = name["mcp__".len..];
+        if (self.resolveCachedMcpToolName(name)) |hit| {
+            const seg = mcp_name.normalizedPrefixLen(hit.server, rest) orelse return null;
+            return rest[0..seg];
+        }
+        const servers = self.list() catch return null;
+        defer freeServers(self.allocator, servers);
+        var best: ?usize = null;
+        for (servers) |server| {
+            const segment = mcp_name.toolSegmentForServer(name, server.name) orelse continue;
+            // `segment` is a tail of `rest` past the server's own `__`.
+            const seg_len = rest.len - segment.len - "__".len;
+            if (best) |b| {
+                if (seg_len <= b) continue;
+            }
+            best = seg_len;
+        }
+        return rest[0 .. best orelse return null];
+    }
+
     /// Whether the canonical tool name `name` (`mcp__<server>__<tool>`) refers
     /// to a tool that declared `_meta["anthropic/requiresUserInteraction"]`.
     ///
@@ -2614,10 +3459,14 @@ pub const Client = struct {
     /// server, or an unknown tool all answer false: the annotation is an
     /// opt-in a server has to make, and a tool nobody has listed cannot have
     /// made it.
+    ///
+    /// Resolved through `resolveCachedMcpToolName`, not by splitting the name:
+    /// the annotation is a documented TIGHTENING, so a server whose name
+    /// contains `__` or a rewritten character must not be able to lose it just
+    /// because its canonical names cannot be inverted.
     pub fn toolRequiresUserInteraction(self: *Client, name: []const u8) bool {
-        const info = mcp_name.mcpInfoFromString(name) orelse return false;
-        const tool_name = info.tool orelse return false;
-        const tool = self.cachedTool(info.server, tool_name) orelse return false;
+        const resolved = self.resolveCachedMcpToolName(name) orelse return false;
+        const tool = self.cachedTool(resolved.server, resolved.tool) orelse return false;
         return tool.requires_user_interaction;
     }
 
@@ -2649,11 +3498,22 @@ pub const Client = struct {
         allocator.free(tool.name);
         safe.name = safe_name;
 
-        // Sanitize, then cap the description to the MCP advertise limit (PRD
-        // #534 P5) so an oversized server description can't bloat the prompt.
+        // Sanitize, then cap the description so an oversized server
+        // description can't bloat the cache. The ceiling is the LARGEST
+        // documented advertise limit -- 16,384 characters for a tool loaded
+        // through tool search, or whatever
+        // `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` replaced both limits with
+        // -- so this never cuts below what the advertise path would show.
+        //
+        // bench-r9: it used to be a flat 2,048 here, a second and unrelated
+        // cap that silently won over the documented limits and over the
+        // environment override. The real per-tool cut now happens once, in
+        // `tools/tool_schemas.sanitizeMcpDescription`, against the limit the
+        // tool's own deferral state resolves to.
         const safe_desc = try unicode.stripDangerousUnicode(allocator, tool.description);
         allocator.free(tool.description);
-        const capped_desc = mcp_output_limits.truncateDescription(allocator, safe_desc) catch |e| {
+        const cache_desc_ceiling = tool_search_policy.descriptionLimitFor(true);
+        const capped_desc = mcp_output_limits.truncateDescription(allocator, safe_desc, cache_desc_ceiling) catch |e| {
             allocator.free(safe_desc);
             return e;
         };
@@ -3052,24 +3912,26 @@ pub const Client = struct {
             return error.ServerNotFound;
         }
 
-        // bench-r7 (round 2): and a restricted run never reaches the fallback
-        // at all, whatever left scoped config off.
+        // bench-r7 (round 2) / bench-r13: and a locked-down run never reaches
+        // the fallback at all, whatever left scoped config off.
         //
         // This is the unpoliced path -- no `allowedMcpServers`/
         // `deniedMcpServers`, no approval filter -- and
         // `{zcode_home}/mcp/servers.json` is a user-scope file, one of the
-        // registries the lockdown's documented row says a restricted session
-        // does not read. `loadScopedConfig` already drops it as a SOURCE, so in
-        // an ordinary restricted run the merged set is authoritative and this
-        // line is unreachable. It is here because the gate above is keyed on
-        // something else entirely (`scoped_loaded`), and a future switch that
-        // turns the load off -- `--restricted --bare` is one today -- must not
-        // silently re-open a registry with every policy check skipped.
+        // registries `--restricted`'s documented row says a restricted session
+        // does not read and one `--bare` does not auto-discover either (bare
+        // mode connects "only servers supplied on the command line").
+        // `loadScopedConfig` already drops it as a SOURCE for both, so in an
+        // ordinary restricted or bare run the merged set is authoritative and
+        // this line is unreachable. It is here because the gate above is keyed
+        // on something else entirely (`scoped_loaded`), and a future switch
+        // that turns the load off must not silently re-open a registry with
+        // every policy check skipped.
         //
         // `ServerNotFound` and not a bespoke error: the registry is not a
         // source for this run, so a name only it knows really is not
         // configured here.
-        if (restricted_mode.active()) return error.ServerNotFound;
+        if (restricted_mode.active() or bare_mode.enabled()) return error.ServerNotFound;
 
         // Legacy fallback: the flat `{name, transport}` registry path. Reached
         // only when scoped config is off (`--safe-mode`, and the hermetic unit
@@ -3135,7 +3997,15 @@ pub const Client = struct {
         defer self.allocator.free(request);
         try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-        const response = try readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method));
+        const response = try readRpcResponseById(
+            self,
+            server_name,
+            session.stdout,
+            session.stdin,
+            request_id,
+            self.rpcTimeoutMsFor(server_name, method),
+            self.toolIdleTimeoutMsFor(server_name, method),
+        );
         session.framing = response.mode;
         return response.payload;
     }
@@ -3672,7 +4542,26 @@ pub const Client = struct {
             defer self.allocator.free(request);
             try writeRpcFrame(std_io.fileWriter(session.stdin), request, session.framing);
 
-            const response = readRpcResponseById(self, server_name, session.stdout, session.stdin, request_id, self.rpcTimeoutMsFor(server_name, method)) catch |err| {
+            const response = readRpcResponseById(
+                self,
+                server_name,
+                session.stdout,
+                session.stdin,
+                request_id,
+                self.rpcTimeoutMsFor(server_name, method),
+                self.toolIdleTimeoutMsFor(server_name, method),
+            ) catch |err| {
+                // An idle abort is final for this call. The request is still
+                // outstanding on a stream we can no longer read in order, so
+                // the session has to go -- but the call must NOT be retried:
+                // a server that has already shown it answers nothing would
+                // only spend the idle window a second time, which is the hang
+                // this check exists to end.
+                if (err == error.McpToolIdleTimeout) {
+                    _ = self.noteStdioTerminalError(server_name);
+                    self.clearStdioSession(server_name);
+                    return err;
+                }
                 if (!isTerminalError(err)) return err;
                 // Bump the consecutive-error counter; at the threshold the
                 // session is force-closed (mcp-13). Either way the broken
@@ -4150,6 +5039,15 @@ fn writeAuthEntries(allocator: std.mem.Allocator, auth_path: []const u8, entries
 
 const getString = parsers.getString;
 const getInteger = parsers.getInteger;
+
+/// Free a `Client.resolveMcpToolName` result. Both halves are owned copies, so
+/// the resolution survives a `tools/list` that replaces the cache underneath
+/// it -- which the dispatch path can provoke, since `rebuildMcpArguments` may
+/// list the server before the call goes out.
+pub fn freeResolvedMcpTool(allocator: std.mem.Allocator, resolved: Client.ResolvedMcpTool) void {
+    allocator.free(resolved.server);
+    allocator.free(resolved.tool);
+}
 
 pub fn freeServers(allocator: std.mem.Allocator, servers: []Server) void {
     for (servers) |server| {
@@ -4692,7 +5590,10 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
     defer self.allocator.free(init_req);
     try writeRpcFrame(writer, init_req, request_mode);
 
-    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms);
+    // No idle window on the handshake: the idle timeout is documented as a
+    // bound on a TOOL CALL, and the connect-phase RPCs are already held to the
+    // short `MCP_TIMEOUT` budget rather than the ~27.8h tool budget.
+    const init_resp = try readRpcResponseById(self, server_name, stdout_file, stdin_file, 1, timeout_ms, null);
     errdefer self.allocator.free(init_resp.payload);
 
     const initialized = try encodeRpcNotificationRawParamsAlloc(self.allocator, "notifications/initialized", "{}");
@@ -4705,12 +5606,21 @@ fn sendInitialize(self: *Client, server_name: []const u8, stdin_file: std.Io.Fil
     };
 }
 
-fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32) !RpcFrame {
-    const deadline_ns = clock.nowNanos() + (@as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms);
+/// Read frames off `file` until the reply to `expected_id` arrives.
+///
+/// `idle_timeout_ms` is the idle window for this read, or null when the idle
+/// check is off (every connect-phase RPC, and a `tools/call` whose operator set
+/// `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`). The window is refreshed by ANY byte
+/// the server sends, which is what makes a `notifications/progress` frame count
+/// as progress: such a frame is read, handed to `recordNotification` and
+/// discarded here, and the bytes it was made of have already reset the window
+/// on their way in.
+fn readRpcResponseById(self: *Client, server_name: []const u8, file: std.Io.File, outbound: std.Io.File, expected_id: i64, timeout_ms: u32, idle_timeout_ms: ?u32) !RpcFrame {
+    var budget = RpcReadBudget.init(timeout_ms, idle_timeout_ms);
     var attempts: usize = 0;
     while (attempts < 16) : (attempts += 1) {
         try http_common.checkCancelled();
-        const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, deadline_ns);
+        const frame = try readRpcFrame(self.allocator, file, 2 * 1024 * 1024, &budget);
         errdefer self.allocator.free(frame.payload);
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch {
@@ -4862,18 +5772,61 @@ fn readWebSocketTextMessage(self: *Client, connection: *std.http.Client.Connecti
     }
 }
 
-fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize, deadline_ns: i128) !RpcFrame {
+/// The deadlines one RPC read is bounded by: one wall-clock deadline for the
+/// whole RPC, and one sliding idle window that any byte from the server resets.
+///
+/// Two separate timers, because they answer two different questions and report
+/// two different errors. The wall deadline asks "has this call run too long",
+/// and its default is ~27.8 hours. The idle window asks "has this server gone
+/// quiet", and without it a silent stdio server held the whole run until
+/// something outside zcode killed it.
+const RpcReadBudget = struct {
+    /// Absolute deadline for the whole RPC.
+    wall_ns: i128,
+    /// The idle window, or null when the idle check is off for this read.
+    idle_window_ns: ?i128,
+    /// When the last byte arrived, or when the read started.
+    last_activity_ns: i128,
+
+    fn init(timeout_ms: u32, idle_timeout_ms: ?u32) RpcReadBudget {
+        const now = clock.nowNanos();
+        return .{
+            .wall_ns = now + (@as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms),
+            .idle_window_ns = if (idle_timeout_ms) |ms|
+                @as(i128, @intCast(ms)) * std.time.ns_per_ms
+            else
+                null,
+            .last_activity_ns = now,
+        };
+    }
+
+    /// Bytes arrived, so the server is not idle. Any byte counts, of any
+    /// frame: a progress notification is progress, and so is the first byte of
+    /// a reply that takes a while to finish arriving.
+    fn touch(self: *RpcReadBudget) void {
+        if (self.idle_window_ns != null) self.last_activity_ns = clock.nowNanos();
+    }
+
+    /// When the idle window runs out, or null when there is no idle check.
+    fn idleDeadlineNs(self: *const RpcReadBudget) ?i128 {
+        const window = self.idle_window_ns orelse return null;
+        return self.last_activity_ns + window;
+    }
+};
+
+fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usize, budget: *RpcReadBudget) !RpcFrame {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     var one: [1]u8 = undefined;
 
     const first = blk: while (true) {
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         switch (one[0]) {
             ' ', '\t', '\r', '\n' => continue,
             else => break :blk one[0],
@@ -4886,12 +5839,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
         while (true) {
             if (buf.items().len > max_bytes) return error.BodyTooLarge;
             if (buf.items()[buf.items().len - 1] == '\n') break;
-            try waitReadableWithDeadline(file, deadline_ns);
+            try waitReadableWithBudget(file, budget);
             const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
             };
             if (n == 0) break;
+            budget.touch();
             try buf.append(one[0]);
         }
         return .{
@@ -4903,12 +5857,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     while (true) {
         if (buf.items().len >= 4 and std.mem.eql(u8, buf.items()[buf.items().len - 4 ..], "\r\n\r\n")) break;
         if (buf.items().len > 64 * 1024) return error.HeaderTooLarge;
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{&one}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         try buf.append(one[0]);
     }
 
@@ -4930,12 +5885,13 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     errdefer allocator.free(body);
     var read_total: usize = 0;
     while (read_total < len) {
-        try waitReadableWithDeadline(file, deadline_ns);
+        try waitReadableWithBudget(file, budget);
         const n = file.readStreaming(rt.io, &.{body[read_total..]}) catch |err| switch (err) {
             error.WouldBlock => continue,
             else => return err,
         };
         if (n == 0) return error.EndOfStream;
+        budget.touch();
         read_total += n;
     }
     return .{
@@ -4944,13 +5900,24 @@ fn readRpcFrame(allocator: std.mem.Allocator, file: std.Io.File, max_bytes: usiz
     };
 }
 
-fn waitReadableWithDeadline(file: std.Io.File, deadline_ns: i128) !void {
+/// Wait for `file` to become readable, or for one of `budget`'s two deadlines
+/// to run out.
+///
+/// Which deadline expired decides the error, and the two are not
+/// interchangeable: `McpResponseTimeout` is "this call ran too long" and is a
+/// terminal transport error the caller may retry on a fresh session, while
+/// `McpToolIdleTimeout` is "this server went quiet" and ends the call for good.
+fn waitReadableWithBudget(file: std.Io.File, budget: *const RpcReadBudget) !void {
     // Poll in short slices so ESC during an MCP tool call becomes responsive
     // rather than blocking for up to 30 seconds on a single long poll.
     const slice_ms: i32 = 200;
     while (true) {
         try http_common.checkCancelled();
-        const remaining = remainingTimeoutMs(deadline_ns) orelse return error.McpResponseTimeout;
+        var remaining = remainingTimeoutMs(budget.wall_ns) orelse return error.McpResponseTimeout;
+        if (budget.idleDeadlineNs()) |idle_ns| {
+            const idle_remaining = remainingTimeoutMs(idle_ns) orelse return error.McpToolIdleTimeout;
+            if (idle_remaining < remaining) remaining = idle_remaining;
+        }
         const wait_ms: i32 = if (remaining < slice_ms) remaining else slice_ms;
         var poll_fds = [_]std.posix.pollfd{.{
             .fd = file.handle,
@@ -5032,14 +5999,13 @@ fn buildClientRequestResponseAlloc(self: *Client, server_name: []const u8, obj: 
 
     if (self.activeBridge()) |bridge| {
         if (bridge.handle_request) |handler| {
-            if (try handler(bridge.ctx, self.allocator, method, params_json)) |result_json| {
+            if (try handler(bridge.ctx, self.allocator, server_name, method, params_json)) |result_json| {
                 defer self.allocator.free(result_json);
                 return try buildRpcResultEnvelopeAlloc(self.allocator, id_json, result_json);
             }
         }
     }
 
-    _ = server_name;
     return try buildRpcErrorEnvelopeAlloc(self.allocator, id_json, -32601, method);
 }
 
@@ -5192,6 +6158,34 @@ test "cacheServerInstructions stores and retrieves a single entry" {
     try client.cacheServerInstructions("kali", "Always pass a target to nmap_scan.");
     const cached = client.getServerInstructions("kali").?;
     try testing.expectEqualStrings("Always pass a target to nmap_scan.", cached);
+}
+
+test "bench-r9: collectServerInstructions reports only servers with a live session" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const registry_path = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer allocator.free(registry_path);
+    const full_path = try std.fs.path.join(allocator, &.{ registry_path, "registry.json" });
+    defer allocator.free(full_path);
+
+    var client = try Client.init(allocator, full_path);
+    defer client.deinit();
+
+    var names: [8][]const u8 = undefined;
+    var texts: [8][]const u8 = undefined;
+
+    // Nothing cached at all.
+    try testing.expectEqual(@as(usize, 0), client.collectServerInstructions(&names, &texts));
+
+    // A cached entry whose server has no session is NOT reported: this is the
+    // stale-entry guard the prompt renderer used to duplicate by
+    // cross-checking the advertised tool set, which broke the moment a
+    // connected server's tools were deferred behind tool search.
+    try client.cacheServerInstructions("ghost", "This should not appear.");
+    try testing.expect(!client.isConnected("ghost"));
+    try testing.expectEqual(@as(usize, 0), client.collectServerInstructions(&names, &texts));
 }
 
 test "cacheServerInstructions overwrites existing entry" {
@@ -5597,7 +6591,8 @@ test "client bridge responds to sampling request and records notifications" {
     const BridgeCtx = struct {
         saw_notification: bool = false,
 
-        fn handleRequest(_: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+        fn handleRequest(_: *anyopaque, alloc: std.mem.Allocator, server_name: []const u8, method: []const u8, params_json: []const u8) anyerror!?[]u8 {
+            if (!std.mem.eql(u8, server_name, "demo")) return null;
             if (!std.mem.eql(u8, method, "sampling/createMessage")) return null;
             if (std.mem.indexOf(u8, params_json, "messages") == null) return error.InvalidRequest;
             return try alloc.dupe(u8, "{\"model\":\"mock-model\",\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}");
@@ -5665,6 +6660,72 @@ fn readStdioSessionToEnd(allocator: std.mem.Allocator, session: *StdioSession) !
         try out.appendSlice(buf[0..n]);
     }
     return out.toOwnedSlice();
+}
+
+test "bench-r22 fix-up: a stdio MCP server leads its own group and the exit sweeps can reach it" {
+    // The lane that closed the background-command orphan named MCP stdio
+    // servers in its audit scope and left them exactly as they were: spawned
+    // with no `pgid`, in no signal-safe registry, and touched by none of the
+    // new sweeps. `main.zig`'s own comment said so -- "the MCP/LSP registries
+    // are NOT reachable from here (draining them allocates), so long-lived
+    // stdio servers are still re-parented to init on a hard signal" -- while
+    // the commit subject claimed nothing zcode starts outlives the session.
+    //
+    // What they relied on is stdin EOF, and the server here is the shape that
+    // does not honour it: a wrapper that ignores stdin and a grandchild doing
+    // the real work, i.e. every `npx` / `uvx` / `docker run` MCP server.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    stdio_servers.resetForTest();
+    defer stdio_servers.resetForTest();
+
+    var session = try spawnStdioSession(
+        allocator,
+        "/bin/sh",
+        &[_][]const u8{
+            "-c",
+            "sh -c 'while :; do sleep 0.2; done' & while :; do sleep 0.2; done",
+        },
+        &[_]mcp_config.EnvEntry{},
+        null,
+    );
+    const pgid: i32 = @intCast(session.child.id.?);
+    errdefer std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), std.posix.SIG.KILL) catch {};
+
+    // Its own process group, which is what makes one send reach the
+    // grandchild rather than only the wrapper.
+    try testing.expect(detached_commands.leadsOwnGroup(pgid));
+    // And registered, so the signal handler and the `atexit` backstop have a
+    // handle on it at all.
+    try testing.expectEqual(@as(usize, 1), stdio_servers.trackedCount());
+
+    // All the SIGINT/SIGTERM/SIGHUP/SIGQUIT handler can afford.
+    stdio_servers.killTrackedGroups();
+
+    // Reap the wrapper before measuring the group: it is this process's child,
+    // so until it is waited for it is a zombie, and a zombie is still a member
+    // of its process group -- `kill(-pgid, 0)` would answer "alive" for a
+    // server that was entirely dead. With it reaped, the group id stays valid
+    // only while the grandchild does, which is the claim being made.
+    session.deinit();
+
+    var n: usize = 0;
+    var group_alive = true;
+    while (n < 200) : (n += 1) {
+        std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), @fromBackingInt(@intCast(0))) catch {
+            group_alive = false;
+            break;
+        };
+        clock.sleepNanos(20 * std.time.ns_per_ms);
+    }
+    if (group_alive) {
+        std.debug.print("stdio MCP server group {d} survived the signal-handler sweep\n", .{pgid});
+        std.posix.kill(-@as(std.posix.pid_t, @intCast(pgid)), std.posix.SIG.KILL) catch {};
+        return error.StdioServerOrphaned;
+    }
+
+    try testing.expectEqual(@as(usize, 0), stdio_servers.trackedCount());
 }
 
 test "spawnStdioSession inherits parent env and merges per-server env" {
@@ -5829,6 +6890,154 @@ test "mcp: a server's own timeout field bounds tools/call and nothing else" {
     try testing.expectEqual(@as(u32, 123_456), rpcTimeoutMsForMethodWithServerLimit("tools/call", null));
 }
 
+test "mcp: the tool-call idle window defaults per transport and is 30 minutes on stdio" {
+    _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+
+    // "The idle window defaults to five minutes for HTTP, SSE, WebSocket, and
+    // claude.ai connector servers, and to 30 minutes for stdio servers."
+    try testing.expectEqual(@as(?u32, 1_800_000), toolIdleTimeoutMs(.stdio, null, wall));
+    try testing.expectEqual(@as(?u32, 300_000), toolIdleTimeoutMs(.network, null, wall));
+
+    // And it is a SECOND deadline, far inside the ~27.8h wall clock that was
+    // the only bound before: without it, "no bytes for half an hour" and
+    // "still working" were the same state.
+    try testing.expect(toolIdleTimeoutMs(.stdio, null, wall).? < wall);
+}
+
+test "mcp: CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT replaces the idle window, and 0 disables it" {
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "3000", 1);
+    defer _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, null, wall));
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.network, null, wall));
+
+    // "Set to 0 to disable the idle check." Distinct from unset, which is why
+    // this reader cannot go through `parseTimeoutMs` (that one folds 0 into
+    // the default).
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "0", 1);
+    try testing.expectEqual(@as(?u32, null), toolIdleTimeoutMs(.stdio, null, wall));
+
+    // "Values below 1000 are raised to one second."
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "40", 1);
+    try testing.expectEqual(@as(?u32, 1000), toolIdleTimeoutMs(.stdio, null, wall));
+
+    // "the value is capped at the effective MCP_TOOL_TIMEOUT".
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "90000", 1);
+    try testing.expectEqual(@as(?u32, 20_000), toolIdleTimeoutMs(.stdio, null, 20_000));
+
+    // Unparseable falls back to the documented default rather than off.
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "soon", 1);
+    try testing.expectEqual(@as(?u32, 1_800_000), toolIdleTimeoutMs(.stdio, null, wall));
+}
+
+test "mcp: a per-server timeout of at least 1000 floors that server's idle window" {
+    const wall = DEFAULT_MCP_TOOL_TIMEOUT_MS;
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "3000", 1);
+    defer _ = unsetenv(MCP_TOOL_IDLE_TIMEOUT_ENV);
+
+    // "A per-server `timeout` in `.mcp.json` of at least 1000 raises that
+    // server's idle window to at least the `timeout` value", so a server that
+    // declared a 10-minute hard limit is never aborted for idleness at 3s.
+    // The wall budget for such a server IS its own timeout.
+    try testing.expectEqual(@as(?u32, 600_000), toolIdleTimeoutMs(.stdio, 600_000, 600_000));
+    // A server that declared no timeout of its own gets no floor.
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, null, wall));
+    // Nor does one whose timeout is below the documented 1000 (such a value is
+    // already filtered to null at parse time, so this is belt and braces).
+    try testing.expectEqual(@as(?u32, 3000), toolIdleTimeoutMs(.stdio, 500, wall));
+    // `0` still means "off" even for a server with its own timeout: the floor
+    // raises a window, it does not create one.
+    _ = setenv(MCP_TOOL_IDLE_TIMEOUT_ENV, "0", 1);
+    try testing.expectEqual(@as(?u32, null), toolIdleTimeoutMs(.stdio, 600_000, 600_000));
+}
+
+test "mcp: the read budget reports an idle abort separately from a wall-clock timeout" {
+    // 10s of wall clock, 1ms of idle window: the idle deadline is the one
+    // that has already passed, and it must NOT be reported as
+    // McpResponseTimeout -- that error is terminal-and-retryable, while an
+    // idle abort ends the call.
+    var idle = RpcReadBudget.init(10_000, 1);
+    idle.last_activity_ns = clock.nowNanos() - (5 * std.time.ns_per_s);
+    try testing.expect(idle.idleDeadlineNs().? < clock.nowNanos());
+    try testing.expect(idle.wall_ns > clock.nowNanos());
+
+    // Any byte from the server resets it -- which is what makes a progress
+    // notification count as progress, since its bytes come through this same
+    // reader before the frame is recorded and discarded.
+    var live = RpcReadBudget.init(10_000, 5_000);
+    const before = live.idleDeadlineNs().?;
+    live.last_activity_ns = clock.nowNanos();
+    live.touch();
+    try testing.expect(live.idleDeadlineNs().? >= before);
+
+    // With the check off there is no second deadline at all.
+    var off = RpcReadBudget.init(10_000, null);
+    try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
+    off.touch();
+    try testing.expectEqual(@as(?i128, null), off.idleDeadlineNs());
+}
+
+test "mcp: a quiet pipe aborts on the idle window, and a byte on it buys more time" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.SkipZigTest;
+    defer _ = std.c.close(fds[0]);
+    const read_file = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    var write_open = true;
+    defer if (write_open) {
+        _ = std.c.close(fds[1]);
+    };
+
+    // An hour of wall clock, 120ms of idle window. Nothing is ever written,
+    // so the read must end on the idle window -- in a fraction of a second,
+    // not in an hour -- and say so with its own error.
+    var idle_budget = RpcReadBudget.init(60 * 60 * 1000, 120);
+    const started_ns = clock.nowNanos();
+    try testing.expectError(
+        error.McpToolIdleTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &idle_budget),
+    );
+    try testing.expect(clock.nowNanos() - started_ns < 5 * std.time.ns_per_s);
+
+    // The same pipe with the check off is bounded by the wall clock alone, so
+    // a short wall deadline still reports the wall-clock error and the idle
+    // error can never be mistaken for it.
+    var wall_budget = RpcReadBudget.init(120, null);
+    try testing.expectError(
+        error.McpResponseTimeout,
+        readRpcFrame(testing.allocator, read_file, 1024, &wall_budget),
+    );
+
+    // And a frame that does arrive inside the window is read normally, which
+    // is the same path a `notifications/progress` frame takes: its bytes land
+    // here, reset the window, and the frame is handed back to the caller to
+    // record and discard.
+    const payload = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n";
+    _ = std.c.write(fds[1], payload.ptr, payload.len);
+    _ = std.c.close(fds[1]);
+    write_open = false;
+    var live = RpcReadBudget.init(60 * 60 * 1000, 5_000);
+    const frame = try readRpcFrame(testing.allocator, read_file, 1024, &live);
+    defer testing.allocator.free(frame.payload);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, payload, "\n"), frame.payload);
+    // Reading it counted as activity, so the window now runs from the frame.
+    try testing.expect(live.last_activity_ns > started_ns);
+}
+
+test "mcp: an idle abort is a terminal connection error, so the session is dropped" {
+    // The stream still has an unanswered request on it, so the session cannot
+    // be reused. (That it must not be RETRIED is enforced at the catch site in
+    // `rpcStdioPersistentInner`, which handles this error before consulting
+    // this predicate.)
+    try testing.expect(isTerminalError(error.McpToolIdleTimeout));
+    // And it is not a configuration refusal, so it does not take the
+    // policy/approval wording.
+    try testing.expectEqual(@as(?[]const u8, null), refusalReason(error.McpToolIdleTimeout));
+}
+
 test "mcp: the stdio handshake probes jsonl first, then content-length, then jsonl in full" {
     var buf: [3]StdioHandshakeAttempt = undefined;
 
@@ -5866,6 +7075,121 @@ test "connectionTimeoutMs and toolTimeoutMs read their env vars with sane defaul
     defer _ = unsetenv("MCP_TOOL_TIMEOUT");
     try testing.expectEqual(@as(u32, 5000), connectionTimeoutMs());
     try testing.expectEqual(@as(u32, 120_000), toolTimeoutMs());
+}
+
+test "bench-r18: CLAUDE_CODE_MCP_STARTUP_WAIT_MS replaces the first-turn wait, and 0 means 0" {
+    _ = unsetenv("MCP_TIMEOUT");
+    _ = unsetenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS");
+    // Unset -> the documented default the variable replaces: "up to the
+    // `MCP_TIMEOUT` startup timeout, 30 seconds by default".
+    try testing.expectEqual(@as(u32, 30_000), startupWaitMs());
+
+    // ... and MCP_TIMEOUT itself still sets that default.
+    _ = setenv("MCP_TIMEOUT", "7000", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+
+    // The variable takes over for the startup phase ONLY -- MCP_TIMEOUT keeps
+    // its per-RPC connect job.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "1500", 1);
+    try testing.expectEqual(@as(u32, 1500), startupWaitMs());
+    try testing.expectEqual(@as(u32, 7000), connectionTimeoutMs());
+
+    // "Set to 0 to skip the wait for every other server." Unlike
+    // `MCP_TIMEOUT`, zero must NOT fold into the default -- it is the whole
+    // point of the variable.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "0", 1);
+    try testing.expectEqual(@as(u32, 0), startupWaitMs());
+    try testing.expectEqual(@as(u32, 7000), connectionTimeoutMs());
+
+    // An empty or unparseable value falls back rather than skipping the wait.
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+    _ = setenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "soon", 1);
+    try testing.expectEqual(@as(u32, 7000), startupWaitMs());
+
+    _ = unsetenv("CLAUDE_CODE_MCP_STARTUP_WAIT_MS");
+    _ = unsetenv("MCP_TIMEOUT");
+}
+
+test "bench-r18: a spent startup budget leaves nothing for a second first-turn blocker" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const made = try testClient(testing.allocator, &tmp);
+    defer testing.allocator.free(made.registry_path);
+    var client = made.client;
+    defer client.deinit();
+
+    // No startup phase has run: there is no budget to be inside, so every
+    // caller keeps its pre-r18 behaviour.
+    _ = unsetenv("MCP_TIMEOUT");
+    try testing.expect(client.startupWaitRemainingMs() == null);
+
+    // Neither does a phase that ran without an explicit wait: `MCP_TIMEOUT`
+    // is the per-server connect budget, not a cap on the init status probe.
+    client.startup_wait_started_ms = clock.nowMillis() - 60_000;
+    client.startup_wait_budget_ms = 30_000;
+    client.startup_wait_explicit = false;
+    try testing.expect(client.startupWaitRemainingMs() == null);
+
+    // An explicit zero is spent the instant it starts, so `system:init`'s
+    // status probe may not open a window of its own.
+    client.startup_wait_explicit = true;
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 0;
+    try testing.expectEqual(@as(i64, 0), client.startupWaitRemainingMs().?);
+
+    // An explicit budget that started in the past is spent too.
+    client.startup_wait_started_ms = clock.nowMillis() - 5_000;
+    client.startup_wait_budget_ms = 2_000;
+    try testing.expectEqual(@as(i64, 0), client.startupWaitRemainingMs().?);
+
+    // A live budget reports what is left of it.
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 30_000;
+    try testing.expect(client.startupWaitRemainingMs().? > 20_000);
+}
+
+test "bench-r18-r2: only a non-interactive run with a spent explicit wait skips a pending server" {
+    // `firstTurnWaitSpent` is what keeps the skill-awareness listing from
+    // connecting a server on demand, and bench-r18's first version had no
+    // such predicate at all -- it skipped EVERY unconnected server, which in
+    // the REPL (where `setConnectUpfront(false)` means a `.mcp.json` server
+    // never connects upfront) made that server's prompts permanently
+    // invisible. All four corners are pinned here.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const made = try testClient(testing.allocator, &tmp);
+    defer testing.allocator.free(made.registry_path);
+    var client = made.client;
+    defer client.deinit();
+
+    // Interactive, no wait recorded: connect on demand.
+    client.setRunMode(.interactive);
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Interactive with a spent explicit wait: STILL connect on demand. The
+    // REPL is the session whose prompts would otherwise never be listed.
+    client.startup_wait_explicit = true;
+    client.startup_wait_started_ms = clock.nowMillis() - 5_000;
+    client.startup_wait_budget_ms = 0;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with a spent explicit wait: this one, and only this
+    // one, reports the documented `pending` instead of blocking.
+    client.setRunMode(.non_interactive);
+    try testing.expect(client.firstTurnWaitSpent());
+
+    // Non-interactive with budget left: there is still a wait to spend.
+    client.startup_wait_started_ms = clock.nowMillis();
+    client.startup_wait_budget_ms = 30_000;
+    try testing.expect(!client.firstTurnWaitSpent());
+
+    // Non-interactive with no explicit wait at all (every run that does not
+    // set `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`): pre-r18 behaviour.
+    client.startup_wait_explicit = false;
+    client.startup_wait_started_ms = clock.nowMillis() - 60_000;
+    client.startup_wait_budget_ms = 1;
+    try testing.expect(!client.firstTurnWaitSpent());
 }
 
 // -- mcp-13 reconnect / terminal-error tests --
@@ -5928,6 +7252,120 @@ test "mcp: the cached tool list carries the _meta annotations, keyed by canonica
     try testing.expect(!client.toolRequiresUserInteraction("Bash"));
 }
 
+test "bench-r16: a canonical name resolves to the server that built it, not to its first __" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    const tools = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[
+        \\  {"name":"write_probe","inputSchema":{"type":"object"}},
+        \\  {"name":"guard","inputSchema":{"type":"object"},
+        \\   "_meta":{"anthropic/requiresUserInteraction":true}}
+        \\]}}
+    );
+    defer freeToolInfos(allocator, tools);
+    // Two server names the canonical scheme cannot be inverted back to: one
+    // whose own name contains `__` (the split loses `__v2`), one whose `.` the
+    // scheme rewrote to `_` (the split cannot put it back).
+    client.cacheToolList("reports__v2", tools);
+    client.cacheToolList("my.server", tools);
+
+    {
+        const hit = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe").?;
+        try testing.expectEqualStrings("reports__v2", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    {
+        const hit = client.resolveCachedMcpToolName("mcp__my_server__write_probe").?;
+        try testing.expectEqualStrings("my.server", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    // The server segment the canonical scheme spelled, for the gate.
+    try testing.expectEqualStrings("reports__v2", client.canonicalServerSegment("mcp__reports__v2__write_probe").?);
+    try testing.expectEqualStrings("my_server", client.canonicalServerSegment("mcp__my_server__write_probe").?);
+    try testing.expect(client.canonicalServerSegment("mcp__nobody__write_probe") == null);
+    try testing.expect(client.canonicalServerSegment("Bash") == null);
+
+    // The `_meta` opt-in is a documented TIGHTENING, so a server whose name
+    // cannot be recovered by splitting must not lose it.
+    try testing.expect(client.toolRequiresUserInteraction("mcp__reports__v2__guard"));
+    try testing.expect(client.toolRequiresUserInteraction("mcp__my_server__guard"));
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__reports__v2__write_probe"));
+    // Nothing advertises these, so nothing resolves them.
+    try testing.expect(client.resolveCachedMcpToolName("mcp__reports__guard") == null);
+    try testing.expect(client.resolveCachedMcpToolName("mcp__reports__v2__nope") == null);
+    try testing.expect(!client.toolRequiresUserInteraction("mcp__reports__guard"));
+}
+
+test "bench-r16: the longest server claim wins when two servers' namespaces nest" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    // `reports` advertising `v2__write_probe` and `reports__v2` advertising
+    // `write_probe` build the SAME canonical name. The one that claims more of
+    // the name wins, so a longer server name is never shadowed by a shorter
+    // one that happens to be its prefix.
+    const outer = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[{"name":"v2__write_probe","inputSchema":{"type":"object"}}]}}
+    );
+    defer freeToolInfos(allocator, outer);
+    const inner = try parseToolsResponse(allocator,
+        \\{"result":{"tools":[{"name":"write_probe","inputSchema":{"type":"object"}}]}}
+    );
+    defer freeToolInfos(allocator, inner);
+    client.cacheToolList("reports", outer);
+    client.cacheToolList("reports__v2", inner);
+
+    const hit = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe").?;
+    try testing.expectEqualStrings("reports__v2", hit.server);
+    try testing.expectEqualStrings("write_probe", hit.tool);
+
+    // The shorter server still answers for its own tools.
+    const other = client.resolveCachedMcpToolName("mcp__reports__v2__write_probe_x");
+    try testing.expect(other == null);
+}
+
+test "bench-r16: an unlisted configured server still resolves for dispatch" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var harness = try testClient(allocator, &tmp);
+    defer harness.client.deinit();
+    defer allocator.free(harness.registry_path);
+    var client = &harness.client;
+
+    try client.add("reports__v2", "stdio:python3 server.py");
+    try client.add("my.server", "stdio:python3 server.py");
+
+    // Nothing has listed either server, so only the server half can be
+    // resolved -- which is the half dispatch was getting wrong.
+    {
+        const hit = client.resolveMcpToolName("mcp__reports__v2__write_probe").?;
+        defer freeResolvedMcpTool(client.allocator, hit);
+        try testing.expectEqualStrings("reports__v2", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    {
+        const hit = client.resolveMcpToolName("mcp__my_server__write_probe").?;
+        defer freeResolvedMcpTool(client.allocator, hit);
+        try testing.expectEqualStrings("my.server", hit.server);
+        try testing.expectEqualStrings("write_probe", hit.tool);
+    }
+    try testing.expectEqualStrings("reports__v2", client.canonicalServerSegment("mcp__reports__v2__write_probe").?);
+    // No configured server claims this one, so dispatch keeps whatever it had.
+    try testing.expect(client.resolveMcpToolName("mcp__nobody__write_probe") == null);
+}
+
 test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {
     const allocator = testing.allocator;
 
@@ -5943,6 +7381,112 @@ test "mcp: a stdio server subprocess is marked with CLAUDECODE=1" {
     var custom = try buildStdioEnvMap(allocator, &overridden, null);
     defer custom.deinit();
     try testing.expectEqualStrings("0", custom.get("CLAUDECODE").?);
+}
+
+test "bench-r26: a stdio server subprocess gets CLAUDE_PROJECT_DIR, the same directory hooks receive" {
+    const allocator = testing.allocator;
+    defer project_dir_mod.reset();
+
+    // Pin a session start directory the way `main.zig` does, so the value
+    // under test is the pin and not this test process's cwd. It is not a git
+    // work tree, so `project_dir.resolve` falls back to the directory itself
+    // -- which is the documented "project root" for a session started outside
+    // a repo.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+    project_dir_mod.reset();
+    project_dir_mod.pinStartDir(root);
+
+    // "This is the same directory hooks receive in their CLAUDE_PROJECT_DIR
+    // variable" -- so the assertion is against the one accessor the hook
+    // runner also goes through, not against a second spelling of the rule.
+    const expected = try project_dir_mod.resolve(allocator, root);
+    defer allocator.free(expected);
+
+    var spawned = try buildStdioEnvMap(allocator, &.{}, null);
+    defer spawned.deinit();
+    try testing.expectEqualStrings(expected, spawned.get("CLAUDE_PROJECT_DIR").?);
+
+    // The allowlist environment is "a safe baseline environment plus the
+    // server's configured env" -- the variables zcode itself puts there are
+    // part of that baseline, so a server cannot lose its project root by
+    // opting out of inheriting the user's shell.
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "1");
+    defer env.clearOverrides();
+    var gated = try buildStdioEnvMap(allocator, &.{}, null);
+    defer gated.deinit();
+    try testing.expectEqualStrings(expected, gated.get("CLAUDE_PROJECT_DIR").?);
+
+    // And a per-server `env` entry still overrides it, like CLAUDECODE above.
+    var key = [_]u8{ 'C', 'L', 'A', 'U', 'D', 'E', '_', 'P', 'R', 'O', 'J', 'E', 'C', 'T', '_', 'D', 'I', 'R' };
+    var value = [_]u8{ '/', 'e', 'l', 's', 'e' };
+    const overridden = [_]mcp_config.EnvEntry{.{ .key = &key, .value = &value }};
+    var custom = try buildStdioEnvMap(allocator, &overridden, null);
+    defer custom.deinit();
+    try testing.expectEqualStrings("/else", custom.get("CLAUDE_PROJECT_DIR").?);
+}
+
+test "CLAUDE_CODE_MCP_ALLOWLIST_ENV swaps inheritance for a safe baseline plus the server's env" {
+    const allocator = testing.allocator;
+    defer env.clearOverrides();
+
+    // Pick a real parent variable that is NOT on the baseline list, so the
+    // assertion below cannot pass just because the variable was never set.
+    var parent = try env.parentEnvMap(allocator);
+    defer parent.deinit();
+    var leaky: ?[]const u8 = null;
+    var it = parent.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        var on_list = false;
+        for (env.SAFE_BASELINE_ENV_NAMES) |n| {
+            if (std.mem.eql(u8, n, name)) on_list = true;
+        }
+        if (!on_list) {
+            leaky = name;
+            break;
+        }
+    }
+    try testing.expect(leaky != null);
+
+    // Default: inherit. That is what the env-vars table documents, so the
+    // switch being off has to leave the old behaviour exactly as it was.
+    {
+        var inherited = try buildStdioEnvMap(allocator, &.{}, null);
+        defer inherited.deinit();
+        try testing.expect(inherited.get(leaky.?) != null);
+    }
+
+    // env-vars: "Set to 1 to spawn stdio MCP servers with only a safe
+    // baseline environment plus the server's configured env, instead of
+    // inheriting your shell environment."
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "1");
+    var key = [_]u8{ 'B', 'E', 'N', 'C', 'H', '_', 'C', 'F', 'G' };
+    var value = [_]u8{ 'k', 'e', 'p', 't' };
+    const server_env = [_]mcp_config.EnvEntry{.{ .key = &key, .value = &value }};
+    var gated = try buildStdioEnvMap(allocator, &server_env, "tok");
+    defer gated.deinit();
+
+    // The shell variable is gone...
+    try testing.expect(gated.get(leaky.?) == null);
+    // ...and the three things the docs say must still be there are: the
+    // baseline, the server's OWN env, and the markers zcode layers on. The
+    // middle one is the half that keeps this from being satisfied by handing
+    // the server no environment at all.
+    try testing.expect(gated.get("PATH") != null);
+    try testing.expectEqualStrings("kept", gated.get("BENCH_CFG").?);
+    try testing.expectEqualStrings("1", gated.get("CLAUDECODE").?);
+    try testing.expectEqualStrings("tok", gated.get("MCP_AUTH_TOKEN").?);
+
+    // An unrecognised value is not a request for the allowlist: the
+    // documented default is inheritance, and a typo must not silently change
+    // which environment a server runs with.
+    try env.setOverride("CLAUDE_CODE_MCP_ALLOWLIST_ENV", "banana");
+    var typo = try buildStdioEnvMap(allocator, &.{}, null);
+    defer typo.deinit();
+    try testing.expect(typo.get(leaky.?) != null);
 }
 
 test "three consecutive terminal errors force-close the session" {
@@ -6332,9 +7876,18 @@ test "untrusted-02: a project .mcp.json server stays pending in an untrusted wor
             try testing.expect(!std.mem.eql(u8, s.name, "helper"));
         }
 
-        // And unusable: an RPC for it finds neither a scoped config nor a
-        // legacy registry entry, so nothing is spawned.
-        try testing.expectError(error.ServerNotFound, client.listTools("helper"));
+        // And unusable: an RPC for it is refused and nothing is spawned.
+        //
+        // The refusal is `McpServerPendingApproval`, not `ServerNotFound`:
+        // that is what `rpcRequestForServer` raises for a withheld project
+        // server (and what this file's sibling approval test asserts).
+        // `listTools` used to report `ServerNotFound` only because its catch
+        // block asked the flat-registry `transportForServer` with `try`,
+        // masking whatever had really happened -- so the assertion here was
+        // pinning the masking, not the gate. The gate is what matters, and it
+        // is still closed: a named refusal, with a sentence for the operator.
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("helper"));
+        try testing.expect(refusalReason(error.McpServerPendingApproval) != null);
     }
 
     {
@@ -6396,7 +7949,9 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
-        try testing.expectError(error.ServerNotFound, client.listTools("projsrv"));
+        // The named refusal for a withheld project server -- see untrusted-02
+        // above for why this is no longer the masked `ServerNotFound`.
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("projsrv"));
         // Nothing was granted, so nothing was announced.
         try testing.expect(!workspace_trust.grantWarned());
     }
@@ -6428,7 +7983,7 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
-        try testing.expectError(error.ServerNotFound, client.listTools("projsrv"));
+        try testing.expectError(error.McpServerPendingApproval, client.listTools("projsrv"));
     }
 
     // `--bare` is the one the public docs name for running an untrusted
@@ -6456,6 +8011,71 @@ test "workspace-trust policy decides whether a project .mcp.json server loads" {
         defer client.deinit();
         try client.loadScopedConfigForTest(project_dir);
         try testing.expect(client.serverConfigFor("projsrv") == null);
+    }
+}
+
+test "bench-r10: the workspace-trust grant line is silent when no project .mcp.json contributes a server" {
+    // Live round 9: EVERY headless run in an untrusted directory printed
+    //   "warning: workspace trust: <ws> is not in the trust store; this
+    //    headless run is using its project .mcp.json servers (.mcp.json)"
+    // including in fixture workspaces that contain no `.mcp.json` at all. The
+    // sentence asserts a concrete thing that was not happening, and stderr is
+    // what a CI tier reads to classify a failure.
+    //
+    // The security behaviour is NOT relaxed: the sibling test above still
+    // pins that a `-p` run connects the repo's server and that every opt-out
+    // withholds it. All that changes is that the line is emitted where the
+    // grant is used rather than where the policy is resolved.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer env.clearOverrides();
+    workspace_trust.resetForTest();
+    defer workspace_trust.resetForTest();
+
+    try tmp.dir.createDirPath(rt.io, ".zcode");
+    try tmp.dir.createDirPath(rt.io, "repo");
+    const home = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(home);
+    try env.setOverride("HOME", home);
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "repo");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ home, "registry.json" });
+    defer allocator.free(registry_path);
+
+    // A headless run in a never-trusted workspace with no `.mcp.json`. The
+    // verdict is still the implicit print grant -- that is what makes this
+    // discriminating rather than vacuous -- but nothing is riding on it.
+    workspace_trust.installRunKind(.print);
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(client.projectConfigTrusted());
+        try testing.expect(!workspace_trust.grantWarned());
+    }
+
+    // An empty `mcpServers` object contributes nothing either: the file
+    // existing is not the same as the file handing the run a server.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/.mcp.json", .data = "{ \"mcpServers\": {} }" });
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(!workspace_trust.grantWarned());
+    }
+
+    // One real server, and the line is owed.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.mcp.json",
+        .data = "{ \"mcpServers\": { \"projsrv\": { \"command\": \"true\" } } }",
+    });
+    {
+        var client = try Client.init(allocator, registry_path);
+        defer client.deinit();
+        try client.loadScopedConfigForTest(project_dir);
+        try testing.expect(client.serverConfigFor("projsrv") != null);
+        try testing.expect(workspace_trust.grantWarned());
     }
 }
 
@@ -6620,6 +8240,293 @@ test "mcp-ide-03: an allow-list that omits a legacy server blocks it at connect 
         error.McpServerBlockedByPolicy,
         client.rpcRequestForServer("preexisting", "ping", "{}"),
     );
+}
+
+/// Build a detached server set the way an agent file's inline `mcpServers`
+/// block arrives: parsed by the canonical `.mcp.json` parser at `.dynamic`
+/// scope, with no file on disk behind it.
+fn agentInlineServersForTest(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) ![]mcp_config.ServerConfig {
+    var result = try mcp_config.parseMcpJson(allocator, body, .dynamic, false);
+    defer result.deinitErrorsOnly(allocator);
+    const servers = result.servers;
+    result.servers = &.{};
+    return servers;
+}
+
+test "bench-r10: a user-scope agent file's inline mcpServers join the merge at local scope" {
+    // sub-agents docs: "When the agent is the main session, inline server
+    // definitions connect at startup alongside servers from .mcp.json and
+    // settings files." The block used to be parsed, cloned, freed and never
+    // read by anything, so the session connected no server at all.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    // A user-scope agent file (`~/.claude/agents/*.md`) is the developer's own,
+    // not the checkout's.
+    client.setAgentMcpConfigForScope(servers, .user, "");
+
+    // Interactive, i.e. the untrusted-workspace case: a user-scope agent's
+    // servers are not repo-supplied, so no approval is owed and they connect.
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    const found = client.serverConfigFor("agentinline") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/agent-server", found.command.?);
+    try testing.expectEqual(mcp_config.ConfigScope.local, found.scope);
+    try testing.expect(client.blockReasonFor("agentinline") == null);
+}
+
+test "bench-r10: a workspace-scope agent file's inline mcpServers wait on workspace trust" {
+    // The other half of the rule, and the one that must stay shut: a
+    // `.claude/agents/*.md` in the checkout naming a `command` is repo-supplied
+    // content that gets SPAWNED. It joins the project scope, so the same
+    // approval filter that holds back an unapproved `.mcp.json` server holds
+    // this one back too -- `git clone` must not be enough to run it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"repoagent\":{\"command\":\"/nonexistent/repo-agent-server\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .workspace, "");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("repoagent") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.pending_approval,
+        client.blockReasonFor("repoagent").?,
+    );
+    try testing.expectError(
+        error.McpServerPendingApproval,
+        client.rpcRequestForServer("repoagent", "ping", "{}"),
+    );
+}
+
+test "bench-r10: --strict-mcp-config drops the agent file's inline servers too" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const cli_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"flagserver\":{\"command\":\"/nonexistent/flag-server\"}}}",
+    );
+    client.setCliMcpConfig(cli_servers, true);
+    const agent_servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"agentinline\":{\"command\":\"/nonexistent/agent-server\"}}}",
+    );
+    client.setAgentMcpConfigForScope(agent_servers, .user, "");
+
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // "ONLY the --mcp-config-supplied servers" means exactly that.
+    try testing.expect(client.serverConfigFor("flagserver") != null);
+    try testing.expect(client.serverConfigFor("agentinline") == null);
+}
+
+test "bench-r10-r2: only the developer's own agent scopes reach the ungated local bucket" {
+    // The defect this guards: the bucket used to be chosen with
+    // `spec.scope == .workspace`, so `.workspace` was the ONE gated case and
+    // every other scope -- `.plugin` above all, i.e. third-party content
+    // shipped in `<plugin root>/agents` -- fell into `local`, the
+    // highest-precedence, least-filtered scope in the merge.
+    //
+    // Written as a table over the whole enum rather than as one case per
+    // scope, so adding an `AgentScope` and forgetting it here fails instead of
+    // defaulting to "trusted".
+    const names = @typeInfo(agents_mod.AgentScope).@"enum".field_names;
+    inline for (names) |name| {
+        const scope: agents_mod.AgentScope = @field(agents_mod.AgentScope, name);
+        const origin = agentMcpOrigin(scope);
+        switch (scope) {
+            .user, .cli => try testing.expectEqual(AgentMcpOrigin.local, origin),
+            .workspace => try testing.expectEqual(AgentMcpOrigin.project, origin),
+            .plugin => try testing.expectEqual(AgentMcpOrigin.plugin, origin),
+            .builtin => try testing.expectEqual(AgentMcpOrigin.none, origin),
+        }
+        // The load-bearing half, stated separately from the mapping: nothing
+        // but the two developer-owned scopes may land in `local`.
+        if (origin == .local) {
+            try testing.expect(scope == .user or scope == .cli);
+        }
+    }
+}
+
+test "bench-r10-r2: a plugin agent file's inline servers are namespaced and cannot shadow a manual one" {
+    // A `<plugin root>/agents/*.md` file is third-party content. Its inline
+    // `mcpServers` get the same treatment as the plugin manifest's own:
+    // namespaced `plugin:<plugin>:<server>`, `plugin_source`-stamped, and
+    // merged at the lowest precedence. Before the fix they arrived at `local`
+    // under their bare names, where they outranked -- and replaced -- a
+    // same-named user-registry or `.mcp.json` server.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // The developer's own `mcp add` server, which the plugin's agent file
+    // claims the name of.
+    try client.add("db", "/nonexistent/developers-db");
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"db\":{\"command\":\"/nonexistent/plugins-db\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // The developer's `db` is still the `db` every tool call resolves.
+    const manual = client.serverConfigFor("db") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/developers-db", manual.command.?);
+
+    // The plugin's entry is reachable only under its namespaced id, and is
+    // attributed.
+    const plugin_entry = client.serverConfigFor("plugin:demo:db") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/nonexistent/plugins-db", plugin_entry.command.?);
+    try testing.expectEqualStrings("demo", plugin_entry.plugin_source.?);
+}
+
+test "bench-r10-r2: a plugin agent file's inline server is deduped against a manual one" {
+    // `dedup_plugins` only ever saw servers that came through
+    // `plugin_mcp.collect`; an agent file's block bypassed it entirely by
+    // being merged as `local`. Same command signature as a manual server now
+    // means the plugin copy is suppressed, as it is for a manifest server.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("shared", "/nonexistent/one-and-only");
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"copy\":{\"command\":\"/nonexistent/one-and-only\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("shared") != null);
+    try testing.expect(client.serverConfigFor("plugin:demo:copy") == null);
+    try testing.expect(client.serverConfigFor("copy") == null);
+}
+
+test "bench-r10-r2: an unattributable plugin agent file contributes no servers" {
+    // `plugin_name` empty means the entries cannot be namespaced, so there is
+    // no safe bucket for them: merging them bare is exactly the hole being
+    // closed. Fail closed rather than fall back to `local`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"orphan\":{\"command\":\"/nonexistent/orphan\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "");
+    try testing.expectEqual(AgentMcpOrigin.none, client.agent_mcp_origin);
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("orphan") == null);
+}
+
+test "bench-r10-r2: a plugin agent file's inline server faces the path-traversal guard" {
+    // The plugin bargain includes the guard that a plugin manifest's stdio
+    // `command` may not be a relative path escaping the plugin root. An agent
+    // file inside the same plugin root is the same risk, and used to face none
+    // of it.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+
+    const servers = try agentInlineServersForTest(
+        allocator,
+        "{\"mcpServers\":{\"escape\":{\"command\":\"../../../bin/sh\"}}}",
+    );
+    client.setAgentMcpConfigForScope(servers, .plugin, "demo");
+
+    client.setRunMode(.interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("plugin:demo:escape") == null);
+    try testing.expect(client.serverConfigFor("escape") == null);
 }
 
 test "mcp-ide-04: an interactive run leaves an unapproved .mcp.json server pending, not connected" {
@@ -6852,6 +8759,56 @@ test "mcp-ide-03: a failed scoped-config load disables mcp and says so, with no 
     try testing.expect(std.mem.indexOf(u8, out, "mcp is disabled for this run") != null);
 }
 
+test "a non-registry server's tool failure reports the real error, not ServerNotFound" {
+    // `invokeDetailed`'s catch block asked `transportForServer` whether to try
+    // the legacy-HTTP fallback, with `try`. That lookup reads only the flat
+    // `servers.json` registry, so for a `--mcp-config` / `.mcp.json` server it
+    // raises `error.ServerNotFound` -- which escaped the catch block and
+    // BECAME the tool's reported error. Every failure of every non-registry
+    // MCP server was therefore reported to the model as "ServerNotFound",
+    // whatever had actually gone wrong: a wrong diagnosis, and a misleading
+    // one, since the server was found and it was the call that failed.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"repo\":{\"command\":\"/nonexistent/repo-server\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    client.setRunMode(.non_interactive);
+    client.setConsentContext(.{ .interactive = false, .workspace_trusted = true });
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+    // The server IS configured -- just not in the flat registry, which is the
+    // whole point.
+    try testing.expect(client.serverConfigFor("repo") != null);
+    try testing.expectError(error.ServerNotFound, client.transportForServer("repo"));
+
+    const outcome = try client.invokeDetailed("repo", "tool", "{}");
+    defer allocator.free(outcome.text);
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "MCP invoke failed for server repo") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "ServerNotFound") == null);
+
+    // `listTools` had the identical masking in its own catch block, and it is
+    // the call every prompt build makes -- so the next turn's tool listing
+    // reported the same wrong cause for the same reason.
+    if (client.listTools("repo")) |tools| {
+        freeToolInfos(allocator, tools);
+    } else |err| {
+        try testing.expect(err != error.ServerNotFound);
+    }
+}
+
 test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -6919,7 +8876,9 @@ test "mcp-ide-05: the headersHelper gate options are derived, not hardcoded open
 // The three tests below pin the shape that replaces it, each with the
 // un-restricted control arm that stops it passing vacuously.
 
-/// Shared fixture for the restricted-mode scoped-config tests: a hermetic HOME
+/// Shared fixture for the restricted-mode scoped-config tests -- and, since
+/// `--bare` narrows the same sources in the same load, for the bare-mode ones
+/// below: a hermetic HOME
 /// (so `~/.claude.json` and `{zcode_home}/policy/settings.json` are this test's
 /// own files, not the developer's) with `{HOME}/.zcode` pre-created so
 /// `paths.resolve` picks it over `$XDG_CONFIG_HOME`.
@@ -6942,10 +8901,14 @@ fn leaveRestrictedModeForTest() void {
     settings_sources.installEnabledSources(null);
 }
 
-/// `--mcp-config`-supplied servers, handed to the client the way `main` does.
+/// `--mcp-config`-supplied servers, handed to the client the way `main` does --
+/// including the `from_cli_flag` provenance stamp `loadCliMcpConfig` applies,
+/// without which the fixture would be a `~/.claude.json` local entry wearing
+/// the flag's name.
 fn installCliMcpServerForTest(client: *Client, json: []const u8, strict: bool) !void {
     const parsed = try mcp_config.parseMcpJson(client.allocator, json, .local, false);
     if (parsed.errors.len > 0) client.allocator.free(parsed.errors);
+    for (parsed.servers) |*s| s.from_cli_flag = true;
     client.setCliMcpConfig(parsed.servers, strict);
 }
 
@@ -7087,4 +9050,261 @@ test "bench-r7 restricted r2: a managed deniedMcpServers entry still blocks unde
         error.McpServerBlockedByPolicy,
         client.rpcRequestForServer("launchersrv", "ping", "{}"),
     );
+}
+
+// ── bench-r13 bare mode ────────────────────────────────────────────────
+//
+// `--bare`'s documented contract is a PAIR, and only together do they say
+// anything useful: "skipping auto-discovery of your hooks, skills, custom
+// commands, subagents, installed plugins, MCP servers, auto memory, and
+// CLAUDE.md", and, under what bare mode limits, "MCP servers: only servers
+// supplied on the command line connect, for example with `--mcp-config`".
+//
+// zcode used to answer that by leaving `enableScopedConfig` off, which is the
+// same mistake round 1 made for `--restricted`: the switch gates the whole
+// merge, and the merge is the only installer of `--mcp-config`, the only
+// caller of the enterprise allow/deny policy, and what makes
+// `scopedConfigActive()` true so `rpcRequestForServer` fails closed. So a
+// `--bare --mcp-config` run connected nothing and dropped onto the unpoliced
+// legacy registry. `--bare` now narrows the SOURCES inside the load instead.
+
+/// Latch bare mode the way `src/cli/args.zig` does for `--bare`: the flag
+/// mirrors itself into `ZCODE_SIMPLE`, which is what every discovery gate
+/// (including this one) reads. Must be paired with `env.clearOverrides()`.
+fn enterBareModeForTest() !void {
+    try env.setOverride("ZCODE_SIMPLE", "1");
+}
+
+test "bench-r13 bare: --bare --mcp-config connects the flag's server while the repo's .mcp.json does not" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The auto-discovered half: a committed `.mcp.json` whose `command` would
+    // be SPAWNED with the parent environment on the first MCP call. This is
+    // the half a CI job reaches for `--bare` to be rid of.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // A pre-existing `zcode mcp add` server: the user-scope legacy registry,
+    // which is auto-discovery too.
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    // `--bare` is a headless-run flag, which is also the run mode whose
+    // approval carve-out auto-approves every `.mcp.json` server -- so this is
+    // the arm that has to stay shut.
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // "only servers supplied on the command line connect, for example with
+    // --mcp-config": the flag's server is in the merged set.
+    const cli_srv = client.serverConfigFor("clisrv") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("echo", cli_srv.command.?);
+
+    // "skipping auto-discovery of ... MCP servers": nothing the checkout or
+    // the home directory supplied is.
+    try testing.expect(client.serverConfigFor("projsrv") == null);
+    try testing.expect(client.serverConfigFor("legacysrv") == null);
+
+    // And the merged set is authoritative, so the unpoliced legacy fallback is
+    // never taken: a name only the legacy registry knows is refused rather
+    // than quietly connected with no policy check. This is the half that the
+    // old `enableScopedConfig`-off answer lost.
+    try testing.expectError(
+        error.ServerNotFound,
+        client.rpcRequestForServer("legacysrv", "ping", "{}"),
+    );
+}
+
+test "bench-r13 bare: control -- without ZCODE_SIMPLE both the repo and the legacy registry speak" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try client.add("legacysrv", "/nonexistent/legacy");
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    // Trusted so the project-approval filter is not the thing under test here.
+    client.setConsentContext(.{ .workspace_trusted = true });
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    // Every source speaks without the mode -- which is what makes the
+    // assertions above a statement about `--bare` and not about the fixture.
+    try testing.expect(client.serverConfigFor("clisrv") != null);
+    try testing.expect(client.serverConfigFor("projsrv") != null);
+    try testing.expect(client.serverConfigFor("legacysrv") != null);
+}
+
+test "bench-r13 bare: a managed deniedMcpServers entry still blocks under --bare" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The administrator's own file. `--bare` is set by whoever launches the
+    // CLI, so it may not overrule the policy scope -- the same limit
+    // `core/bare_mode.zig` spells out for hooks.
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "managed-settings.json",
+        .data = "{\"deniedMcpServers\":[{\"serverName\":\"clisrv\"}]}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+    const managed_path = try std.fs.path.join(allocator, &.{ project_dir, "managed-settings.json" });
+    defer allocator.free(managed_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try env.setOverride("ZCODE_MANAGED_SETTINGS_JSON", managed_path);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", false);
+
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("clisrv") == null);
+    try testing.expectEqual(
+        mcp_config.DropReason.policy,
+        client.blockReasonFor("clisrv").?,
+    );
+    try testing.expectError(
+        error.McpServerBlockedByPolicy,
+        client.rpcRequestForServer("clisrv", "ping", "{}"),
+    );
+}
+
+test "bench-r13 bare: --strict-mcp-config under --bare is still only the flag's servers" {
+    // The two narrowings compose rather than fight: `--strict-mcp-config`
+    // short-circuits the merge to the CLI servers alone, and bare mode's
+    // source narrowing must not turn that into an empty set.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".mcp.json",
+        .data = "{\"mcpServers\":{\"projsrv\":{\"command\":\"/nonexistent/proj\"}}}",
+    });
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+    try enterBareModeForTest();
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    try installCliMcpServerForTest(&client, "{\"mcpServers\":{\"clisrv\":{\"command\":\"echo\"}}}", true);
+
+    client.setRunMode(.non_interactive);
+    client.enableScopedConfig();
+    try client.loadScopedConfigForTest(project_dir);
+
+    try testing.expect(client.serverConfigFor("clisrv") != null);
+    try testing.expect(client.serverConfigFor("projsrv") == null);
+}
+
+test "bench-r13 provenance: a --mcp-config server's headersHelper is not trust-gated, a .mcp.json one is" {
+    // The gate's inputs come from the client (`headersHelperOptions`), and the
+    // provenance comes from the merged `ServerConfig` -- so this drives both
+    // ends through the real seam rather than hand-building an `Options`.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const project_dir = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, ".");
+    defer allocator.free(project_dir);
+    const registry_path = try std.fs.path.join(allocator, &.{ project_dir, "registry.json" });
+    defer allocator.free(registry_path);
+
+    defer env.clearOverrides();
+    env.clearOverrides();
+    try restrictedFixtureHome(&tmp, project_dir);
+
+    var client = try Client.init(allocator, registry_path);
+    defer client.deinit();
+    // Never trusted, and nothing can be asked: the arm the documented trust
+    // table keeps a repo-supplied helper off in.
+    client.setRunMode(.non_interactive);
+    const opts = client.headersHelperOptions();
+    try testing.expect(!opts.workspace_trusted);
+    try testing.expect(!opts.interactive);
+    try testing.expect(!opts.allow_untrusted);
+
+    // Same scope, same helper, same options -- only the provenance differs.
+    var flag_cfg = mcp_config.ServerConfig{
+        .name = try allocator.dupe(u8, "clisrv"),
+        .scope = .local,
+        .type = .http,
+        .from_cli_flag = true,
+    };
+    defer flag_cfg.deinit(allocator);
+    flag_cfg.url = try allocator.dupe(u8, "https://x.example/mcp");
+    flag_cfg.headers_helper = try allocator.dupe(u8, "echo '{\"X-Token\":\"abc\"}'");
+
+    var disk_cfg = mcp_config.ServerConfig{
+        .name = try allocator.dupe(u8, "projsrv"),
+        .scope = .local,
+        .type = .http,
+    };
+    defer disk_cfg.deinit(allocator);
+    disk_cfg.url = try allocator.dupe(u8, "https://x.example/mcp");
+    disk_cfg.headers_helper = try allocator.dupe(u8, "echo '{\"X-Token\":\"abc\"}'");
+
+    // The operator named the file on their own command line: the helper runs,
+    // which is the documented "Claude Code runs the helper fresh on each
+    // connection, at session start and on reconnect".
+    const flag_headers = try headers_helper.getMcpServerHeaders(allocator, &flag_cfg, opts);
+    defer headers_helper.freeHeaders(allocator, flag_headers);
+    try testing.expectEqual(@as(usize, 1), flag_headers.len);
+    try testing.expectEqualStrings("abc", flag_headers[0].value);
+
+    // The same shell command line found in an untrusted checkout does not.
+    const disk_headers = try headers_helper.getMcpServerHeaders(allocator, &disk_cfg, opts);
+    defer headers_helper.freeHeaders(allocator, disk_headers);
+    try testing.expectEqual(@as(usize, 0), disk_headers.len);
 }

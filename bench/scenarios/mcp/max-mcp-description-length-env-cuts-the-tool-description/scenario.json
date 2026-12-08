@@ -1,0 +1,85 @@
+{
+  "id": "max-mcp-description-length-env-cuts-the-tool-description",
+  "category": "mcp",
+  "title": "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH cuts an MCP tool description to that many characters",
+  "doc_url": "https://code.claude.com/docs/en/mcp#change-the-description-length-limits",
+  "notes": "Docs, 'Change the description length limits': set CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH 'to a number of characters. Claude Code uses that number for both limits', replacing the 4,096-character limit on 'tool descriptions loaded upfront'; and 'Claude Code cuts a tool description... and Claude sees only the text before the cut'. The fixture's longdesc description is 1,200 characters bracketed by two markers the fixture itself defines, so the head marker arriving and the tail marker being gone is the cut, measured on nothing but the scenario's own text. The length bound is deliberately loose at 400: the reference keeps a short suffix after the cut, so an exact-200 assertion would be a claim about its wording rather than about the limit.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "longdesc",
+                "BENCH_MCP_DESC_CHARS": "1200"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ],
+    "env": {
+      "ENABLE_TOOL_SEARCH": "false",
+      "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "200"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__bench__longdesc"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tool_description",
+      "tool": "mcp__bench__longdesc",
+      "request_index": 0,
+      "contains": "BENCH-MCPDESC-HEAD-6C13",
+      "not_contains": "BENCH-MCPDESC-TAIL-8F42",
+      "max_chars": 400
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

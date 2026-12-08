@@ -533,10 +533,46 @@ fn captureCheckpointWorkspace(allocator: std.mem.Allocator, cwd: []const u8, bun
 
     if (try detectRepoRoot(allocator, cwd)) |repo_root| {
         defer allocator.free(repo_root);
-        try captureGitWorkspace(allocator, cwd, repo_root, workspace_dir);
+        // A repository whose HEAD is UNBORN -- `git init` with nothing
+        // committed yet -- is still a repository, and git mode cannot work in
+        // it: there is no commit to diff against and none to `reset --hard`
+        // back to. `git rev-parse HEAD` exits 128 there ("fatal: ambiguous
+        // argument 'HEAD'"), which used to propagate out of this function
+        // into `writeBundle`'s publish-or-remove and DELETE the checkpoint it
+        // had just written. `auto_checkpoint.beforeTool` swallows the error,
+        // so nothing was reported: the checkpoint list stayed empty and
+        // `/rewind` answered "no checkpoint found to restore code from" for
+        // every edit the model made. A new project is exactly when a user
+        // most wants to undo one.
+        //
+        // The file-snapshot mode is the right fallback rather than a
+        // special-cased empty-tree diff: in a repository with no commits
+        // every file is either staged or untracked, so there is nothing a
+        // patch could express that copying the tree does not, and both the
+        // capture walk and the restore's clear step already skip `.git`, so
+        // the repository itself survives a restore untouched.
+        if (try repoHasCommit(allocator, repo_root)) {
+            try captureGitWorkspace(allocator, cwd, repo_root, workspace_dir);
+        } else {
+            try captureFileWorkspace(allocator, cwd, workspace_dir);
+        }
     } else {
         try captureFileWorkspace(allocator, cwd, workspace_dir);
     }
+}
+
+/// Does `repo_root` have a commit for HEAD to point at? False for an unborn
+/// HEAD, and false when git cannot be asked at all -- both answers route the
+/// caller to the mode that needs no commit, which is the safe direction.
+fn repoHasCommit(allocator: std.mem.Allocator, repo_root: []const u8) !bool {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "HEAD" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return false;
+    defer allocator.free(result.stderr);
+    defer allocator.free(result.stdout);
+    return result.term == .exited and result.term.exited == 0;
 }
 
 /// Roll the working tree back to `bundle_path`'s workspace capture.
@@ -1489,6 +1525,68 @@ test "checkpoint restore resets git workspace and imports new session" {
     var loaded = try store.load(restored.session_id);
     defer loaded.deinit(allocator);
     try testing.expectEqualStrings("summary", loaded.conversation_summary);
+}
+
+// Bench tui `rewind-restores-a-file-the-model-edited`, and a plain bug: a
+// freshly `git init`-ed project has an UNBORN HEAD, where `git rev-parse
+// HEAD` exits 128. That error used to propagate out of the workspace capture
+// into `writeBundle`'s publish-or-remove and delete the checkpoint it had
+// just written, and `auto_checkpoint.beforeTool` swallows the error -- so in
+// a repository with no commits every checkpoint silently vanished and
+// `/rewind` reported "no checkpoint found to restore code from" for every
+// edit the model had made.
+test "a repository with no commits still checkpoints and restores its files" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.createDirPath(rt.io, "state/sessions");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/seed.txt", .data = "original\n" });
+
+    const repo_cwd = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "repo");
+    defer allocator.free(repo_cwd);
+    const sessions_dir = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "state/sessions");
+    defer allocator.free(sessions_dir);
+
+    // `git init` and NOTHING ELSE -- no add, no commit.
+    try initGitRepo(repo_cwd);
+    try testing.expect(!(try repoHasCommit(allocator, repo_cwd)));
+
+    var store = try store_mod.Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const session_id = try store.createSessionId();
+    defer allocator.free(session_id);
+    try store.appendTurn(session_id, .user, "rewrite seed.txt", "");
+    var snapshot = store_mod.emptySnapshot();
+    try store.appendSnapshot(session_id, &snapshot, "summary", "");
+
+    // The checkpoint has to survive being written: this is the step that
+    // used to delete itself.
+    var checkpoint = try saveCheckpoint(allocator, &store, repo_cwd, session_id, "unborn-head");
+    defer checkpoint.deinit(allocator);
+
+    const listed = try listCheckpointsForStore(allocator, &store, session_id);
+    defer freeCheckpointEntries(allocator, listed);
+    try testing.expect(listed.len >= 1);
+
+    // Now clobber the file the way a Write tool call would, and rewind.
+    const seed_abs = try @import("../core/test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "repo/seed.txt");
+    defer allocator.free(seed_abs);
+    try writeFile(seed_abs, "clobbered\n");
+
+    var restored = try undoToCheckpoint(allocator, &store, repo_cwd, session_id, checkpoint.id);
+    defer restored.deinit(allocator);
+
+    const final = try std.Io.Dir.cwd().readFileAlloc(rt.io, seed_abs, allocator, .limited(1024));
+    defer allocator.free(final);
+    try testing.expectEqualStrings("original\n", final);
+
+    // The repository itself is untouched by a file-mode restore.
+    const git_dir = try std.fs.path.join(allocator, &.{ repo_cwd, ".git" });
+    defer allocator.free(git_dir);
+    try testing.expect(fileExists(git_dir));
 }
 
 test "checkpoint restore works for non-git workspace" {

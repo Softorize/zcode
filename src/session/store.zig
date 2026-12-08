@@ -126,6 +126,73 @@ pub const Store = struct {
     /// sessions in OTHER processes come from the registry instead; see
     /// `liveSessionGuard`.
     retention_protected_ids: []const []const u8 = &.{},
+    /// sessions-storage-resume-path: session ids whose `.jsonl` lives OUTSIDE
+    /// this store's directories, mapped to the absolute path it lives at.
+    ///
+    /// `--resume <transcript-path>` "Resumes the session stored in the .jsonl
+    /// transcript file at that absolute path" (sessions, "Resume a session"),
+    /// so that file IS the session: `sessionPath` hands back the registered
+    /// path verbatim for such an id, which is what makes `load` read it and
+    /// the answering turn append to it rather than to a divergent copy in the
+    /// project bucket. Populated only by `adoptExternalTranscript` (see
+    /// `session/transcript.zig`); empty for every other store, so no
+    /// pre-existing path resolution changes. Keys and values are owned and
+    /// freed in `deinit`.
+    ///
+    /// bench-r19 FIX-UP -- the file is the user's, not the store's. Adopting
+    /// it moves the CONVERSATION there and nothing else:
+    ///
+    ///   * `sidecarPath` keeps every `<id>.<suffix>` metadata file in this
+    ///     store's own bucket (`isExternal` is what it asks), so resuming
+    ///     `~/notes/chat.jsonl` does not scatter `.origin`/`.label`/
+    ///     `.firstprompt`/... beside the user's notes, nor `ensureDir` a
+    ///     directory zcode was never given.
+    ///   * `appendTurn` does not chmod it. 0600 is the right mode for a file
+    ///     the store created; silently tightening the permissions of a file
+    ///     the caller merely POINTED AT is not part of resuming it.
+    ///   * nothing deletes it. `removeOwnArtifacts` -- what
+    ///     `--no-session-persistence` reaches -- refuses an external id, so
+    ///     the flag cannot unlink a transcript zcode did not create.
+    external_paths: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Session ids whose transcript is a SUBAGENT's own, rather than a
+    /// resumable conversation of its own.
+    ///
+    /// A spawned subagent mints its own `session_id` and so gets its own
+    /// `.jsonl`, but that file is not a session a user resumes: it is the
+    /// sidechain of the turn that delegated to it, and the hooks contract
+    /// says where it lives -- "`agent_transcript_path` is the subagent's own
+    /// transcript stored in a nested `subagents/` folder" (hooks,
+    /// SubagentStop input). `ownedSessionPath` therefore resolves a marked id
+    /// to `<bucket>/subagents/<id>.jsonl`, which is what keeps the main
+    /// session's bucket a list of real sessions while still giving the
+    /// delegated run a transcript a hook can point an auditor at.
+    ///
+    /// Keys are owned and freed in `deinit`. Empty for every store that never
+    /// spawns a subagent, so no pre-existing path resolution changes.
+    subagent_sessions: std.StringHashMapUnmanaged(void) = .empty,
+    /// Guards `subagent_sessions` ONLY.
+    ///
+    /// It is the one map on this Store that is written mid-session, and the
+    /// Store is shared with every background agent's thread -- each of which
+    /// calls `appendTurn` and so reads this map through `ownedSessionPath`.
+    /// A `getOrPut` that rehashes while another thread is reading is not a
+    /// stale answer, it is a corrupt one, so the insert and the lookup are
+    /// both taken under this. `external_paths` needs no such guard: it is
+    /// populated once from `--resume` before any thread exists.
+    subagent_lock: std.Io.Mutex = .init,
+    /// Whether this run was asked to leave nothing on disk
+    /// (`--no-session-persistence` / `CLAUDE_CODE_SKIP_PROMPT_HISTORY`; set
+    /// once from `main.zig`, default false).
+    ///
+    /// It gates exactly one thing: appending to an ADOPTED transcript. A
+    /// store-owned session keeps being written and then deleted, which is
+    /// what every existing caller expects. But "sessions are not saved to
+    /// disk" cannot be honoured after the fact for a file the user named --
+    /// deleting it is out of the question (it is theirs), and truncating the
+    /// appended turns back off is a rewrite of their file. So the turn is
+    /// simply not written: the named transcript is byte-for-byte what it was,
+    /// and the run is as unrecorded as the flag asks.
+    persistence_disabled: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, sessions_dir: []const u8, encryption_enabled: bool) !Store {
         try paths.ensureDir(sessions_dir);
@@ -171,6 +238,115 @@ pub const Store = struct {
         self.allocator.free(self.sessions_dir);
         self.allocator.free(self.zcode_home);
         if (self.pinned_next_session_id) |p| self.allocator.free(p);
+        var it = self.external_paths.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.external_paths.deinit(self.allocator);
+        var sub_it = self.subagent_sessions.keyIterator();
+        while (sub_it.next()) |key| self.allocator.free(key.*);
+        self.subagent_sessions.deinit(self.allocator);
+    }
+
+    /// Record that `session_id` is a spawned subagent's own session, so its
+    /// transcript resolves into the nested `subagents/` folder the hooks
+    /// contract names. See `subagent_sessions`.
+    ///
+    /// Idempotent: marking an id twice keeps one owned key.
+    pub fn markSubagentSession(self: *Store, session_id: []const u8) !void {
+        try validateSessionId(session_id);
+        try self.subagent_lock.lock(rt.io);
+        defer self.subagent_lock.unlock(rt.io);
+        const gop = try self.subagent_sessions.getOrPut(self.allocator, session_id);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.allocator.dupe(u8, session_id) catch |err| {
+                _ = self.subagent_sessions.remove(session_id);
+                return err;
+            };
+        }
+    }
+
+    /// Is `session_id` a spawned subagent's own session? See
+    /// `subagent_sessions`.
+    ///
+    /// A failed lock answers "no" rather than guessing: the flat path is
+    /// where every subagent transcript lived before this existed, so it is
+    /// the safe answer, and a transcript is not worth failing a turn over.
+    pub fn isSubagentSession(self: *Store, session_id: []const u8) bool {
+        self.subagent_lock.lock(rt.io) catch return false;
+        defer self.subagent_lock.unlock(rt.io);
+        return self.subagent_sessions.contains(session_id);
+    }
+
+    /// Record that `session_id`'s transcript lives at `abs_path`, outside this
+    /// store's own directories -- `--resume <transcript-path>`. See
+    /// `external_paths`. Re-registering an id replaces the path: a run resumes
+    /// one transcript.
+    pub fn adoptExternalTranscript(self: *Store, session_id: []const u8, abs_path: []const u8) !void {
+        try validateSessionId(session_id);
+        const path_copy = try self.allocator.dupe(u8, abs_path);
+        errdefer self.allocator.free(path_copy);
+        const gop = try self.external_paths.getOrPut(self.allocator, session_id);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = self.allocator.dupe(u8, session_id) catch |err| {
+                _ = self.external_paths.remove(session_id);
+                return err;
+            };
+        }
+        gop.value_ptr.* = path_copy;
+    }
+
+    /// Does `session_id` name a transcript this store ADOPTED from a path the
+    /// caller gave it, rather than one it created?
+    ///
+    /// The distinction decides what may be done to the file: an adopted
+    /// transcript is read and (unless persistence is off) appended to, and
+    /// that is all. It is never deleted, never chmod'd, and never has
+    /// sidecars written beside it. See `external_paths`.
+    pub fn isExternal(self: *const Store, session_id: []const u8) bool {
+        return self.external_paths.contains(session_id);
+    }
+
+    /// Delete the on-disk artifacts THIS STORE created for `session_id` --
+    /// what `--no-session-persistence` (and
+    /// `CLAUDE_CODE_SKIP_PROMPT_HISTORY`) reach, via
+    /// `sdk/headless.removeSessionArtifacts`.
+    ///
+    /// "zcode created it" is the whole precondition, which is why the removal
+    /// lives here rather than being re-derived by the caller from
+    /// `sessionPath`. For an ADOPTED transcript (`--resume <path>`)
+    /// `sessionPath` is a file somewhere in the user's own tree, and
+    /// `--no-session-persistence` is not consent to unlink it: the transcript
+    /// is left exactly as it was found. Its store-side sidecars are still
+    /// swept, because those ARE zcode's.
+    ///
+    /// Best-effort throughout: a missing file, or any other filesystem error,
+    /// is ignored. This runs after the turn has already been answered and
+    /// must never fail it.
+    pub fn removeOwnArtifacts(self: *Store, session_id: []const u8) void {
+        // Resolved BEFORE anything is deleted. Both resolvers answer by
+        // looking for the file (project bucket, then the legacy flat dir,
+        // then every other bucket), so asking again after the transcript is
+        // gone can hand back a DIFFERENT directory -- the fresh-session
+        // fallback -- and the `.origin` beside the real transcript would
+        // survive.
+        const origin = self.sidecarPath(session_id, ".origin") catch return;
+        defer self.allocator.free(origin);
+
+        if (!self.isExternal(session_id)) {
+            const path = self.sessionPath(session_id) catch return;
+            defer self.allocator.free(path);
+            std.Io.Dir.cwd().deleteFile(rt.io, path) catch {};
+        }
+
+        // `.origin` is the breadcrumb a picker/resume flow discovers a
+        // session by, so leaving it behind would still advertise a session
+        // that is supposed to have left nothing -- it goes whether or not the
+        // transcript was ours, since the sidecar always is.
+        std.Io.Dir.cwd().deleteFile(rt.io, origin) catch {};
     }
 
     /// Mint a session id. sessions-storage-03: Claude Code session ids are
@@ -206,6 +382,18 @@ pub const Store = struct {
     /// reads the legacy shape transparently (additive migration: existing
     /// session files are never rewritten).
     pub fn appendTurn(self: *Store, session_id: []const u8, role: types.HistoryRole, content: []const u8, turn_uuid: []const u8) !void {
+        const external = self.isExternal(session_id);
+
+        // bench-r19 FIX-UP: a run that was told to leave nothing on disk does
+        // not write into an ADOPTED transcript. For a store-owned session the
+        // write still happens and the file is deleted afterwards (unchanged
+        // behaviour, and the only way the live turn's own replay reads back);
+        // but the file behind `--resume <path>` belongs to the caller, so
+        // there is no after-the-fact way to honour the flag on it -- deleting
+        // it is not ours to do and truncating it is a rewrite. Not appending
+        // is. See `persistence_disabled`.
+        if (external and self.persistence_disabled) return;
+
         const path = try self.sessionPath(session_id);
         defer self.allocator.free(path);
         if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
@@ -220,9 +408,15 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
-        };
+        // 0600 is the right mode for a transcript the store CREATED. An
+        // adopted one is the caller's file: silently tightening its
+        // permissions (irreversibly, as far as this process is concerned) is
+        // no part of "resume the session stored in that file".
+        if (!external) {
+            file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
+                std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
+            };
+        }
         healTornTail(path, file);
 
         var minted: [36]u8 = undefined;
@@ -241,6 +435,12 @@ pub const Store = struct {
         defer if (branch) |b| self.allocator.free(b);
 
         const cc_type = ccRecordTypeForRole(role);
+        // A delegated run's turns ARE the sidechain Claude's own transcript
+        // schema uses the flag for, and `agent_transcript_path` hands a hook
+        // this very file -- so the records say which conversation they
+        // belong to rather than claiming to be the main one. False for every
+        // session nothing marked; see `subagent_sessions`.
+        const is_sidechain = self.isSubagentSession(session_id);
 
         var record_buf = std_io.StringBuilder.init(self.allocator);
         defer record_buf.deinit();
@@ -263,7 +463,7 @@ pub const Store = struct {
                 .version = build_options.app_version,
                 .gitBranch = branch orelse "",
                 .message = .{ .role = "tool", .content = content },
-                .isSidechain = false,
+                .isSidechain = is_sidechain,
                 .userType = "external",
                 .requestId = @as(?[]const u8, null),
                 .toolUseResult = content,
@@ -279,14 +479,19 @@ pub const Store = struct {
                 .version = build_options.app_version,
                 .gitBranch = branch orelse "",
                 .message = .{ .role = cc_type, .content = content },
-                .isSidechain = false,
+                .isSidechain = is_sidechain,
                 .userType = "external",
                 .requestId = @as(?[]const u8, null),
             }, .{})});
         }
 
         try self.appendRecordLine(file, record_buf.items());
-        self.trimIfOversized(path);
+        // zcode's own size cap is a policy for zcode's own storage. Dropping
+        // the oldest records out of a transcript the caller named -- and
+        // splicing a `transcript_trimmed` marker into it -- is a destructive
+        // rewrite of someone else's file, which no part of "resume the
+        // session stored in that file" asks for.
+        if (!external) self.trimIfOversized(path);
     }
 
     /// Append a snapshot record. `origin_cwd` is an optional breadcrumb
@@ -304,6 +509,12 @@ pub const Store = struct {
     /// called, this snapshot is preceded by a `compact_boundary` system
     /// record and marked `isCompactSummary: true`.
     pub fn appendSnapshot(self: *Store, session_id: []const u8, snapshot: *const types.SessionSnapshot, conversation_summary: []const u8, origin_cwd: []const u8) !void {
+        // Same two rules as `appendTurn`, for the same reason: an ADOPTED
+        // transcript is written to only when the run is allowed to persist
+        // anything at all, and its permissions are the caller's business.
+        const external = self.isExternal(session_id);
+        if (external and self.persistence_disabled) return;
+
         const path = try self.sessionPath(session_id);
         defer self.allocator.free(path);
         if (std.fs.path.dirname(path)) |dir| try paths.ensureDir(dir);
@@ -314,9 +525,11 @@ pub const Store = struct {
 
         const file = try openAppendFile(path);
         defer file.close(rt.io);
-        file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
-            std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
-        };
+        if (!external) {
+            file.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o600)) catch |err| {
+                std.log.warn("session: failed to chmod {s}: {s}", .{ path, @errorName(err) });
+            };
+        }
         healTornTail(path, file);
 
         const timestamp = try formatIso8601(self.allocator, clock.nowSeconds());
@@ -404,7 +617,7 @@ pub const Store = struct {
         }, .{})});
 
         try self.appendRecordLine(file, record_buf.items());
-        self.trimIfOversized(path);
+        if (!external) self.trimIfOversized(path);
     }
 
     /// Emit a `{"type":"system","subtype":"compact_boundary",...}` marker
@@ -564,14 +777,20 @@ pub const Store = struct {
                     else => continue,
                 };
                 const role_str = getString(message_obj, "role") orelse kind;
-                const content = getString(message_obj, "content") orelse continue;
+                // `message` is the API message verbatim, so `content` is
+                // either the plain string `appendTurn` writes or the API's
+                // content-BLOCK array -- which is the shape a transcript
+                // written by another CLI, or handed to `--resume` as a file
+                // path, carries. Both flatten to the single string a
+                // `HistoryTurn` holds.
+                const content_value = message_obj.get("content") orelse continue;
+                const owned_content = (try flattenMessageContent(self.allocator, content_value)) orelse continue;
+                errdefer self.allocator.free(owned_content);
                 const ts_iso = getString(obj, "timestamp");
                 const ts = if (ts_iso) |s| (parseIso8601ToEpoch(s) orelse clock.nowSeconds()) else clock.nowSeconds();
                 const turn_uuid = getString(obj, "uuid") orelse "";
 
                 try history.ensureUnusedCapacity(1);
-                const owned_content = try self.allocator.dupe(u8, content);
-                errdefer self.allocator.free(owned_content);
                 const owned_uuid = try self.allocator.dupe(u8, turn_uuid);
                 history.appendAssumeCapacity(.{
                     .role = parseRole(role_str),
@@ -867,8 +1086,18 @@ pub const Store = struct {
     /// actually is (or will be) -- essential once sessions-storage-02
     /// per-project buckets exist, since a session's real directory is no
     /// longer always the flat `sessions_dir`.
+    ///
+    /// bench-r19 FIX-UP: resolved through `ownedSessionPath`, so it is always
+    /// a path in a directory this store owns. An ADOPTED transcript
+    /// (`--resume <path>`) is the one case where that differs from
+    /// `sessionPath`, and the difference is the point: resuming
+    /// `~/notes/chat.jsonl` must not start writing `~/notes/chat.origin`,
+    /// `.label`, `.firstprompt`, `.aititle`, `.parent`, `.branch`, `.mode`,
+    /// `.color` or `.prlinks` beside the user's own file, nor `ensureDir` a
+    /// directory zcode was only ever given one file in. The conversation goes
+    /// where the caller pointed; zcode's bookkeeping stays zcode's.
     fn sidecarPath(self: *Store, session_id: []const u8, suffix: []const u8) ![]u8 {
-        const session_file = try self.sessionPath(session_id);
+        const session_file = try self.ownedSessionPath(session_id);
         defer self.allocator.free(session_file);
         const base = session_file[0 .. session_file.len - ".jsonl".len];
         return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base, suffix });
@@ -1679,6 +1908,14 @@ pub const Store = struct {
         };
     }
 
+    /// The nested folder a spawned subagent's own transcript lives in, inside
+    /// whichever bucket the parent session's transcript lives in. Named by
+    /// the hooks contract (`agent_transcript_path` is "the subagent's own
+    /// transcript stored in a nested `subagents/` folder"), so it is a
+    /// constant rather than a literal spelled at each of the three places
+    /// that need it: `ownedSessionPath`, the retention sweep, and the tests.
+    pub const SUBAGENT_DIR_NAME = "subagents";
+
     /// Every `<id>.<suffix>` metadata file written next to a session's
     /// `.jsonl`. ONE list: the retention sweep has to delete all of them,
     /// and a suffix that is added to `sidecarPath`'s callers but forgotten
@@ -1739,6 +1976,7 @@ pub const Store = struct {
         // Legacy flat layout first: a session sitting there predates
         // sharding (or was written by a caller that never set `active_cwd`).
         try self.cleanupSessionDir(self.sessions_dir, cutoff_ns, &guard, &result);
+        self.cleanupSubagentDir(self.sessions_dir, cutoff_ns, &guard, &result);
 
         const projects_root = try std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" });
         defer self.allocator.free(projects_root);
@@ -1757,8 +1995,32 @@ pub const Store = struct {
             self.cleanupSessionDir(sub_dir, cutoff_ns, &guard, &result) catch {
                 result.errors += 1;
             };
+            self.cleanupSubagentDir(sub_dir, cutoff_ns, &guard, &result);
         }
         return result;
+    }
+
+    /// Sweep a bucket's nested `subagents/` folder with the same rules as the
+    /// bucket itself.
+    ///
+    /// `cleanupSessionDir` skips every non-file entry, so a bucket's
+    /// `subagents/` directory is invisible to it -- which would make a
+    /// delegated run's transcript the one thing retention never removed. It
+    /// is a plain extra directory to sweep, not a recursive walk: the layout
+    /// is exactly one level deep by construction (`ownedSessionPath`).
+    ///
+    /// A missing folder is the common case and an unreadable one is counted,
+    /// never fatal: the parent sweep has already deleted real transcripts by
+    /// the time this runs.
+    fn cleanupSubagentDir(self: *Store, bucket: []const u8, cutoff_ns: i128, guard: *const LiveGuard, result: *CleanupResult) void {
+        const nested = std.fs.path.join(self.allocator, &.{ bucket, SUBAGENT_DIR_NAME }) catch {
+            result.errors += 1;
+            return;
+        };
+        defer self.allocator.free(nested);
+        self.cleanupSessionDir(nested, cutoff_ns, guard, result) catch {
+            result.errors += 1;
+        };
     }
 
     /// Sweep one session directory. Collects the expired ids first and only
@@ -1934,7 +2196,10 @@ pub const Store = struct {
         try file.writeStreamingAll(rt.io, line);
     }
 
-    fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
+    /// Public so `session/transcript.zig` validates an externally-named
+    /// transcript through the same decoder `load` reads one with, rather than
+    /// growing a second idea of what a record line is.
+    pub fn decodeRecordLine(self: *Store, line: []const u8) ![]u8 {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch {
             // Backward compatibility: keep non-JSON lines as-is.
             return self.allocator.dupe(u8, line);
@@ -2135,8 +2400,42 @@ pub const Store = struct {
     pub fn sessionPath(self: *Store, session_id: []const u8) ![]u8 {
         try validateSessionId(session_id);
 
+        // An id adopted from a transcript PATH resolves to that path and
+        // nowhere else -- the file the caller named is the session (see
+        // `external_paths`), so neither the project bucket nor the
+        // cross-project scan below may win over it.
+        if (self.external_paths.get(session_id)) |p| return self.allocator.dupe(u8, p);
+
+        return self.ownedSessionPath(session_id);
+    }
+
+    /// Where `session_id`'s `.jsonl` lives (or would live) in THIS STORE's own
+    /// directories, ignoring any adopted external path.
+    ///
+    /// This is `sessionPath`'s body; the split exists so the store's own
+    /// metadata can be addressed independently of where the conversation is
+    /// being read from. `sidecarPath` is the caller that needs it: an adopted
+    /// transcript's `.origin`/`.label`/`.tags`/... belong in zcode's bucket,
+    /// not scattered next to a file in the user's tree (see
+    /// `external_paths`).
+    fn ownedSessionPath(self: *Store, session_id: []const u8) ![]u8 {
         const filename = try std.fmt.allocPrint(self.allocator, "{s}.jsonl", .{session_id});
         defer self.allocator.free(filename);
+
+        // A subagent's transcript has exactly one home and is never searched
+        // for: it is written by the run that just minted the id, so none of
+        // the "where might this already be?" fallbacks below apply -- and
+        // letting them apply would resolve the nested path to the bucket's
+        // flat one, which is the layout this exists to keep it out of. See
+        // `subagent_sessions`.
+        if (self.isSubagentSession(session_id)) {
+            if (self.active_cwd.len > 0) {
+                const project_dir = try self.projectDirForCwd(self.active_cwd);
+                defer self.allocator.free(project_dir);
+                return std.fs.path.join(self.allocator, &.{ project_dir, SUBAGENT_DIR_NAME, filename });
+            }
+            return std.fs.path.join(self.allocator, &.{ self.sessions_dir, SUBAGENT_DIR_NAME, filename });
+        }
 
         var project_candidate: ?[]u8 = null;
         errdefer if (project_candidate) |p| self.allocator.free(p);
@@ -2217,6 +2516,25 @@ pub const Store = struct {
     /// any error reading `projects/` itself, or a given bucket, is treated
     /// as "not found there" rather than propagated. Caller owns a non-null
     /// result.
+    ///
+    /// The scan resolves the id only when EXACTLY ONE bucket holds a
+    /// transcript with messages for it. sessions, "Resume by session ID or
+    /// name": "The cross-project search resolves the ID only when exactly one
+    /// other project holds a transcript with messages for it, so a
+    /// hand-copied duplicate makes Claude Code report not-found rather than
+    /// resume an arbitrary copy." Returning the first hit instead is how one
+    /// checkout's history silently crosses into another: two buckets holding
+    /// the same id hold two DIFFERENT conversations, and picking whichever
+    /// the directory iterator yielded first answers the prompt from a
+    /// conversation the caller never named. Ambiguity therefore returns null,
+    /// which leaves the resolver on its "this id is not here" path and the
+    /// resume refused.
+    ///
+    /// "With messages" is the qualifier that decides what counts as a holder:
+    /// an empty or metadata-only `<id>.jsonl` -- a bucket that happens to
+    /// carry the name without the conversation -- is not one, so it neither
+    /// resolves on its own nor masks the single bucket that does hold the
+    /// conversation.
     fn findInAnyProject(self: *Store, filename: []const u8) ?[]u8 {
         const projects_root = std.fs.path.join(self.allocator, &.{ self.zcode_home, "projects" }) catch return null;
         defer self.allocator.free(projects_root);
@@ -2224,14 +2542,151 @@ pub const Store = struct {
         var dir = std.Io.Dir.cwd().openDir(rt.io, projects_root, .{ .iterate = true }) catch return null;
         defer dir.close(rt.io);
 
+        var holder: ?[]u8 = null;
+        var holders: usize = 0;
+
         var it = dir.iterate();
         while (it.next(rt.io) catch null) |entry| {
             if (entry.kind != .directory) continue;
             const candidate = std.fs.path.join(self.allocator, &.{ projects_root, entry.name, filename }) catch continue;
-            if (fileExists(candidate)) return candidate;
-            self.allocator.free(candidate);
+            if (!fileExists(candidate) or !self.transcriptHoldsMessages(candidate)) {
+                self.allocator.free(candidate);
+                continue;
+            }
+            holders += 1;
+            if (holder == null) {
+                holder = candidate;
+            } else {
+                self.allocator.free(candidate);
+            }
         }
+
+        if (holders == 1) return holder;
+        if (holder) |p| self.allocator.free(p);
         return null;
+    }
+
+    /// Does the transcript at `path` hold at least one replayable
+    /// conversation row?
+    ///
+    /// This is the "with messages" test `findInAnyProject` counts holders
+    /// with, and it recognises a row exactly as `load` replays one -- the
+    /// legacy `{"type":"turn","role":…,"content":…}` shape, and the
+    /// sessions-storage-01 `{"type":"user"|"assistant"|"system","message":
+    /// {"content":…}}` shape flattened through `flattenMessageContent`, so a
+    /// file of nothing but thinking blocks or `compact_boundary` markers is
+    /// not a holder either. Lines are decoded through `decodeRecordLine`, so
+    /// an encrypted transcript reads the same way `load` reads one.
+    ///
+    /// It reads a bounded PREFIX, never the file: the first replayable row is
+    /// the whole answer and in a real transcript it is line 1, while the
+    /// callers that reach this sit on a hot path. See `holder_scan_cap`.
+    ///
+    /// Best-effort by design, and it fails toward "not a holder": a row that
+    /// cannot be decoded or parsed is skipped rather than counted, so an
+    /// unreadable file never resolves an id. That direction is the safe one
+    /// -- it ends in the resume being refused, not in a wrong conversation
+    /// being answered from. A holder row that sits beyond `holder_scan_cap`
+    /// is the same kind of miss, for the same reason.
+    fn transcriptHoldsMessages(self: *Store, path: []const u8) bool {
+        const file = std.Io.Dir.cwd().openFile(rt.io, path, .{}) catch return false;
+        defer file.close(rt.io);
+        const file_len = file.length(rt.io) catch return false;
+        if (file_len == 0) return false;
+
+        // The budget for this file: all of it, or the cap, whichever is less.
+        const budget: usize = @intCast(@min(file_len, @as(u64, holder_scan_cap)));
+        const budget_is_whole_file = file_len <= @as(u64, holder_scan_cap);
+
+        // Grow the window rather than opening with the whole budget: line 1
+        // is a conversation row in every transcript a real run wrote, so the
+        // common case reads one small chunk and stops there.
+        var window: usize = @min(@as(usize, 64 * 1024), budget);
+        while (true) {
+            const buf = self.allocator.alloc(u8, window) catch return false;
+            defer self.allocator.free(buf);
+
+            const read_len = file.readPositionalAll(rt.io, buf, 0) catch return false;
+            if (read_len == 0) return false;
+            const prefix = buf[0..read_len];
+
+            // The tail of a window that stops short of the file's end is half
+            // a record, so only whole lines are scanned. When the window IS
+            // the whole file, a last line with no trailing newline counts.
+            const reached_eof = budget_is_whole_file and read_len >= budget;
+            const scan = if (reached_eof)
+                prefix
+            else
+                prefix[0 .. std.mem.lastIndexOfScalar(u8, prefix, '\n') orelse 0];
+
+            if (self.prefixHoldsMessage(scan)) return true;
+            if (read_len < window or window >= budget) return false;
+            window = @min(window * 4, budget);
+        }
+    }
+
+    /// How much of a candidate transcript `transcriptHoldsMessages` may read.
+    ///
+    /// The scan only ever needs the FIRST replayable row, which in a real
+    /// transcript is line 1, so reading the whole file is waste paid on a hot
+    /// path: `findInAnyProject` runs from `ownedSessionPath`, which both
+    /// `sessionPath` (every `appendTurn` / `appendSnapshot` / `load` /
+    /// `countTurns`) and `sidecarPath` (`readLabel` / `readMode` /
+    /// `readTags` / `setOriginIfAbsent` / ...) reach -- so a session resumed
+    /// cross-project, the exact case this scan exists for, re-resolves the
+    /// same id several times per turn. A whole-file read would re-slurp, and
+    /// transiently re-allocate, a multi-megabyte transcript on each of them.
+    /// Before the search looked inside candidates at all this probe was an
+    /// `access()`; bounding the read keeps it about that cheap, the way
+    /// `firstUserTurnContent` bounds its prefix scan and `lastRecordField`
+    /// its tail read.
+    ///
+    /// It is a SCAN budget, deliberately unrelated to `max_session_bytes`: a
+    /// transcript past the store's size cap must still RESOLVE -- its
+    /// sidecars are addressed through the same path, and whether the
+    /// conversation then loads is `load`'s business -- so the scan truncates
+    /// its window instead of failing on a big file.
+    const holder_scan_cap: usize = 1024 * 1024;
+
+    /// The row test `transcriptHoldsMessages` applies to each whole line of
+    /// the prefix it read.
+    fn prefixHoldsMessage(self: *Store, bytes: []const u8) bool {
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+
+            const decoded = self.decodeRecordLine(line) catch continue;
+            defer self.allocator.free(decoded);
+
+            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, decoded, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+            const kind = getString(obj, "type") orelse continue;
+
+            if (std.mem.eql(u8, kind, "turn")) {
+                if (getString(obj, "role") == null) continue;
+                const content = getString(obj, "content") orelse continue;
+                if (content.len == 0) continue;
+                return true;
+            }
+
+            if (!(std.mem.eql(u8, kind, "user") or
+                std.mem.eql(u8, kind, "assistant") or
+                std.mem.eql(u8, kind, "system"))) continue;
+            // A `subtype`-bearing row is a structural marker
+            // (`compact_boundary`), not a turn.
+            if (getString(obj, "subtype") != null) continue;
+
+            const message = obj.get("message") orelse continue;
+            if (message != .object) continue;
+            const content = message.object.get("content") orelse continue;
+            const flat = (flattenMessageContent(self.allocator, content) catch continue) orelse continue;
+            self.allocator.free(flat);
+            return true;
+        }
+        return false;
     }
 
     /// Remove the turn record whose `uuid` matches `turn_uuid` from the
@@ -2508,6 +2963,78 @@ pub fn validateSessionId(session_id: []const u8) !void {
 /// opening/reading them.
 fn fileExists(path: []const u8) bool {
     return if (std.Io.Dir.cwd().access(rt.io, path, .{})) |_| true else |_| false;
+}
+
+/// Flatten a transcript row's `message.content` into the single string a
+/// `types.HistoryTurn` carries. Caller owns a non-null result.
+///
+/// A transcript row holds the API message verbatim, so `content` is either a
+/// plain string -- what `appendTurn` writes -- or the API's content-block
+/// array. The array shape is what a `--resume <transcript-path>` file carries,
+/// and dropping it was what made such a session load with no history at all.
+///
+/// What each block becomes follows what a resumed session is documented to
+/// restore -- "Conversation history: the messages, tool calls, and results":
+///
+///   * `text` -> its text.
+///   * `tool_use` -> `[tool_use: <name>] <input json>`, the call itself.
+///   * `tool_result` -> its own content, flattened the same way (a result's
+///     content is a string or a nested block array).
+///   * `thinking` / `redacted_thinking` -> dropped. Extended-thinking text is
+///     not replayable as conversation (`HistoryTurn.thinking` is explicitly a
+///     render-only artifact that reload reconstructs as null), and a
+///     signature-bearing block cannot be reconstructed from flattened text.
+///   * anything else (an image, a document) -> dropped: there is no faithful
+///     text for it, and inventing one would put words in the model's mouth.
+///
+/// Returns null when `content` is neither a string nor an array, which is the
+/// row shape `load` skips and `transcript.inspect` refuses outright.
+pub fn flattenMessageContent(allocator: std.mem.Allocator, content: std.json.Value) !?[]u8 {
+    switch (content) {
+        .string => |s| return try allocator.dupe(u8, s),
+        .array => |blocks| {
+            var out = std_io.StringBuilder.init(allocator);
+            defer out.deinit();
+            for (blocks.items) |block| {
+                if (block != .object) continue;
+                const obj = block.object;
+                const kind = getString(obj, "type") orelse continue;
+                if (std.mem.eql(u8, kind, "text")) {
+                    const text = getString(obj, "text") orelse continue;
+                    try appendBlockText(&out, text);
+                } else if (std.mem.eql(u8, kind, "tool_use")) {
+                    const name = getString(obj, "name") orelse "";
+                    const input = obj.get("input") orelse std.json.Value{ .null = {} };
+                    var rendered = std_io.StringBuilder.init(allocator);
+                    defer rendered.deinit();
+                    try rendered.writer().print("[tool_use: {s}] {f}", .{ name, std.json.fmt(input, .{}) });
+                    try appendBlockText(&out, rendered.items());
+                } else if (std.mem.eql(u8, kind, "tool_result")) {
+                    const inner = obj.get("content") orelse continue;
+                    const nested = (try flattenMessageContent(allocator, inner)) orelse continue;
+                    defer allocator.free(nested);
+                    try appendBlockText(&out, nested);
+                }
+            }
+            // An array that yields nothing replayable -- all thinking, an
+            // image on its own -- is NOT a turn. Reporting it as an empty one
+            // would put a content-free message in the next request, which a
+            // provider rejects outright; `load` skips it exactly as it skips
+            // any other unusable row.
+            if (out.items().len == 0) return null;
+            return try allocator.dupe(u8, out.items());
+        },
+        else => return null,
+    }
+}
+
+/// Join one flattened block onto the turn's text with a blank line between
+/// blocks, the way the assistant's own streamed output separates them. Empty
+/// blocks add nothing (and so never leave a trailing separator).
+fn appendBlockText(out: *std_io.StringBuilder, text: []const u8) !void {
+    if (text.len == 0) return;
+    if (out.items().len > 0) try out.writer().writeAll("\n\n");
+    try out.writer().writeAll(text);
 }
 
 fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -4470,6 +4997,250 @@ test "sessionPath finds a session that lives in a DIFFERENT project's bucket (cr
     try testing.expectEqual(@as(usize, 1), loaded.history.len);
 }
 
+// ── sessions, "Resume by session ID or name": the cross-project search
+// resolves an id only when exactly ONE other project holds a transcript with
+// messages for it. ─────────────────────────────────────────────────────────
+
+/// `<root>/projects/<bucket>/<id>.jsonl`. Caller owns the result.
+fn projectTranscriptPath(root: []const u8, bucket: []const u8, id: []const u8) ![]u8 {
+    const name = try std.fmt.allocPrint(testing.allocator, "{s}.jsonl", .{id});
+    defer testing.allocator.free(name);
+    return std.fs.path.join(testing.allocator, &.{ root, "projects", bucket, name });
+}
+
+/// Plant `<root>/projects/<bucket>/<id>.jsonl` with `body` verbatim, the way a
+/// hand-copied transcript (or another checkout's own run) leaves one.
+fn plantProjectTranscript(root: []const u8, bucket: []const u8, id: []const u8, body: []const u8) !void {
+    const dir = try std.fs.path.join(testing.allocator, &.{ root, "projects", bucket });
+    defer testing.allocator.free(dir);
+    try paths.ensureDir(dir);
+
+    const path = try projectTranscriptPath(root, bucket, id);
+    defer testing.allocator.free(path);
+
+    try std.Io.Dir.cwd().writeFile(rt.io, .{ .sub_path = path, .data = body });
+}
+
+/// One user turn plus one assistant turn, in the on-disk transcript shape.
+/// `marker` is what distinguishes one copy's conversation from another's.
+fn conversationRows(allocator: std.mem.Allocator, id: []const u8, marker: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\{{"type":"user","uuid":"11111111-2222-4333-8444-555555555551","parentUuid":null,"sessionId":"{s}","cwd":"/work","timestamp":"2026-01-01T00:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"{s}"}}]}}}}
+        \\{{"type":"assistant","uuid":"11111111-2222-4333-8444-555555555552","parentUuid":"11111111-2222-4333-8444-555555555551","sessionId":"{s}","cwd":"/work","timestamp":"2026-01-01T00:00:01.000Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Noted."}}]}}}}
+        \\
+    , .{ id, marker, id });
+}
+
+test "sessionPath refuses an id two OTHER projects both hold instead of picking one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-dup";
+    const rows_a = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows_a);
+    const rows_b = try conversationRows(testing.allocator, id, "codename TENANT-B");
+    defer testing.allocator.free(rows_b);
+    try plantProjectTranscript(root, "tenant-a", id, rows_a);
+    try plantProjectTranscript(root, "tenant-b", id, rows_b);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    // Neither copy may win: the id is not unique outside this project, so it
+    // resolves to where a NEW session of that id would be written -- a path
+    // that does not exist yet, which is what leaves the resume refused.
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") == null);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-b") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "sessionPath still resolves a cross-project id when only ONE bucket holds messages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-one-holder";
+    const rows = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows);
+    try plantProjectTranscript(root, "tenant-a", id, rows);
+    // A bucket that carries the NAME but no conversation is not a holder, so
+    // it neither resolves on its own nor masks the one that is.
+    try plantProjectTranscript(root, "tenant-empty", id, "");
+    try plantProjectTranscript(root, "tenant-marker-only", id,
+        \\{"type":"system","subtype":"compact_boundary","uuid":"11111111-2222-4333-8444-5555555555ff","sessionId":"sess-one-holder","timestamp":"2026-01-01T00:00:00.000Z"}
+        \\
+    );
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") != null);
+
+    var loaded = try store.load(id);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), loaded.history.len);
+    try testing.expect(std.mem.indexOf(u8, loaded.history[0].content, "TENANT-A") != null);
+}
+
+test "sessionPath refuses a cross-project id whose only copies hold no messages" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-no-messages";
+    try plantProjectTranscript(root, "tenant-empty", id, "");
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-empty") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "the cross-project holder scan reads a bounded prefix, not the whole transcript" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-huge";
+    const rows = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows);
+    try plantProjectTranscript(root, "tenant-a", id, rows);
+
+    // Grow the transcript past any whole-file read budget WITHOUT writing the
+    // bytes: ftruncate leaves a sparse file, so this costs no disk and no
+    // time here, but a scan that slurps the file has to read and allocate
+    // ~300 MiB of it -- and a scan capped at a hardcoded 256 MiB cannot read
+    // it at all (`readFileAlloc` answers `error.StreamTooLong`, which the
+    // holder test swallows into "not a holder"), which would strand the one
+    // bucket that does hold the conversation.
+    const huge_path = try projectTranscriptPath(root, "tenant-a", id);
+    defer testing.allocator.free(huge_path);
+    {
+        const file = try std.Io.Dir.cwd().openFile(rt.io, huge_path, .{ .mode = .read_write });
+        defer file.close(rt.io);
+        try file.setLength(rt.io, 300 * 1024 * 1024);
+    }
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    // The conversation is on line 1, so the first replayable row is reachable
+    // in a few KiB -- the scan must not care how long the file goes on for.
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") != null);
+}
+
+test "a cross-project transcript whose first conversation row sits past the scan cap is not a holder" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    const id = "sess-buried";
+
+    // Pad past `holder_scan_cap` with rows that parse but are not turns, then
+    // put the only conversation row after them. The scan is bounded, so it
+    // never reaches that row -- and the documented direction to fail in is
+    // "not a holder", which ends in the resume being refused rather than in
+    // an unbounded read on a hot path.
+    var body = std_io.StringBuilder.init(testing.allocator);
+    defer body.deinit();
+    while (body.items().len <= Store.holder_scan_cap) {
+        try body.writer().writeAll(
+            \\{"type":"system","subtype":"compact_boundary","uuid":"11111111-2222-4333-8444-5555555555ff","sessionId":"sess-buried","timestamp":"2026-01-01T00:00:00.000Z"}
+            \\
+        );
+    }
+    const rows = try conversationRows(testing.allocator, id, "codename BURIED");
+    defer testing.allocator.free(rows);
+    try body.writer().writeAll(rows);
+    try plantProjectTranscript(root, "tenant-a", id, body.items());
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_c = try std.fs.path.join(testing.allocator, &.{ root, "proj-c" });
+    defer testing.allocator.free(cwd_c);
+    store.active_cwd = cwd_c;
+
+    const resolved = try store.sessionPath(id);
+    defer testing.allocator.free(resolved);
+    try testing.expect(std.mem.indexOf(u8, resolved, "tenant-a") == null);
+    try testing.expect(!fileExists(resolved));
+}
+
+test "the current project's bucket still wins before the cross-project scan runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(root);
+    const sessions_dir = try std.fs.path.join(testing.allocator, &.{ root, "sessions" });
+    defer testing.allocator.free(sessions_dir);
+
+    var store = try Store.init(testing.allocator, sessions_dir, false);
+    defer store.deinit();
+
+    const cwd_here = try std.fs.path.join(testing.allocator, &.{ root, "proj-here" });
+    defer testing.allocator.free(cwd_here);
+    store.active_cwd = cwd_here;
+
+    const id = "sess-both";
+    try store.appendTurn(id, .user, "the current project's copy", "");
+
+    // Two more buckets hold the same id -- ambiguous for the scan, which must
+    // never be consulted: step 1 of the documented order already answered.
+    const rows_a = try conversationRows(testing.allocator, id, "codename TENANT-A");
+    defer testing.allocator.free(rows_a);
+    const rows_b = try conversationRows(testing.allocator, id, "codename TENANT-B");
+    defer testing.allocator.free(rows_b);
+    try plantProjectTranscript(root, "tenant-a", id, rows_a);
+    try plantProjectTranscript(root, "tenant-b", id, rows_b);
+
+    var loaded = try store.load(id);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), loaded.history.len);
+    try testing.expectEqualStrings("the current project's copy", loaded.history[0].content);
+}
+
 test "no active_cwd keeps writing to the pre-migration flat sessions_dir" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4909,4 +5680,311 @@ test "projectDirForCwd resolves a worktree checkout to the SAME bucket as its ma
     defer allocator.free(dir_from_worktree);
 
     try testing.expectEqualStrings(dir_from_main, dir_from_worktree);
+}
+
+test "bench-r19 fix-up: --no-session-persistence never deletes an ADOPTED transcript" {
+    // The blocker this test exists for: `sessionPath` answers an adopted id
+    // with the file the caller named (`--resume <transcript-path>`), and the
+    // `--no-session-persistence` cleanup deleted whatever `sessionPath`
+    // returned. So `--resume ~/notes/chat.jsonl --print ...
+    // --no-session-persistence` unlinked the user's own transcript -- and its
+    // `.origin` neighbour -- outside any zcode-owned directory.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const notes = try std.fs.path.join(allocator, &.{ root, "notes" });
+    defer allocator.free(notes);
+    try paths.ensureDir(notes);
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555551\",\"parentUuid\":null," ++
+        "\"sessionId\":\"adopted-keepme\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"keep me\"}}\n";
+    const transcript = try std.fs.path.join(allocator, &.{ notes, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, rows);
+
+    // A sibling the user owns, named exactly the way the cleanup derived its
+    // `.origin` path: it must survive too.
+    const neighbour = try std.fs.path.join(allocator, &.{ notes, "chat.origin" });
+    defer allocator.free(neighbour);
+    try writeFileForTest(neighbour, "the user's own file\n");
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    try store.adoptExternalTranscript("adopted-keepme", transcript);
+    try testing.expect(store.isExternal("adopted-keepme"));
+
+    store.removeOwnArtifacts("adopted-keepme");
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, transcript, allocator, .limited(4096));
+    defer allocator.free(after);
+    try testing.expectEqualStrings(rows, after);
+
+    const neighbour_after = try std.Io.Dir.cwd().readFileAlloc(rt.io, neighbour, allocator, .limited(4096));
+    defer allocator.free(neighbour_after);
+    try testing.expectEqualStrings("the user's own file\n", neighbour_after);
+
+    // A session the store DID create is still removed, transcript and
+    // `.origin` both -- the flag has to keep working for everything that is
+    // actually ours.
+    try store.appendTurn("ours-0001", .user, "hi", "");
+    const ours = try store.sessionPath("ours-0001");
+    defer allocator.free(ours);
+    try testing.expect(fileExists(ours));
+    const ours_origin = try store.sidecarPath("ours-0001", ".origin");
+    defer allocator.free(ours_origin);
+    try testing.expect(fileExists(ours_origin));
+
+    store.removeOwnArtifacts("ours-0001");
+    try testing.expect(!fileExists(ours));
+    try testing.expect(!fileExists(ours_origin));
+
+    // ... including one in the pre-migration flat layout while `active_cwd`
+    // names a project. Both paths are resolved by LOOKING for the file, so
+    // deleting the transcript first and then asking again would answer with
+    // the project bucket and leave this `.origin` behind.
+    {
+        const legacy_jsonl = try std.fs.path.join(allocator, &.{ sessions_dir, "ours-0003.jsonl" });
+        defer allocator.free(legacy_jsonl);
+        const legacy_origin = try std.fs.path.join(allocator, &.{ sessions_dir, "ours-0003.origin" });
+        defer allocator.free(legacy_origin);
+        try writeFileForTest(legacy_jsonl, "{\"type\":\"user\"}\n");
+        try writeFileForTest(legacy_origin, root);
+        try testing.expect(fileExists(legacy_origin));
+
+        store.removeOwnArtifacts("ours-0003");
+        try testing.expect(!fileExists(legacy_jsonl));
+        try testing.expect(!fileExists(legacy_origin));
+    }
+}
+
+test "bench-r19 fix-up: an adopted transcript gets no sidecars beside it and no chmod" {
+    // Resuming a file is not permission to colonise its directory. Every
+    // `<id>.<suffix>` metadata file is derived from `sessionPath`, so before
+    // this the first answering turn wrote `~/notes/chat.origin` next to the
+    // user's transcript (and `.label`/`.firstprompt`/... as those features
+    // fired), `ensureDir`'d that directory, and chmod'd the transcript 0600.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const notes = try std.fs.path.join(allocator, &.{ root, "notes" });
+    defer allocator.free(notes);
+    try paths.ensureDir(notes);
+    const transcript = try std.fs.path.join(allocator, &.{ notes, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, "");
+    {
+        const f = try std.Io.Dir.cwd().openFile(rt.io, transcript, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        f.setPermissions(rt.io, std.Io.File.Permissions.fromMode(0o644)) catch return error.SkipZigTest;
+    }
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    try store.adoptExternalTranscript("adopted-sidecars", transcript);
+
+    try store.appendTurn("adopted-sidecars", .user, "a question", "");
+    try store.setLabel("adopted-sidecars", "a label");
+
+    // The conversation went where the caller pointed.
+    {
+        var loaded = try store.load("adopted-sidecars");
+        defer loaded.deinit(allocator);
+        try testing.expectEqual(@as(usize, 1), loaded.history.len);
+        try testing.expectEqualStrings("a question", loaded.history[0].content);
+    }
+
+    // The bookkeeping did not.
+    const stray_origin = try std.fs.path.join(allocator, &.{ notes, "chat.origin" });
+    defer allocator.free(stray_origin);
+    try testing.expect(!fileExists(stray_origin));
+    const stray_label = try std.fs.path.join(allocator, &.{ notes, "chat.label" });
+    defer allocator.free(stray_label);
+    try testing.expect(!fileExists(stray_label));
+
+    // ... it went to the store's own bucket, where it is still readable.
+    const own_origin = try store.sidecarPath("adopted-sidecars", ".origin");
+    defer allocator.free(own_origin);
+    try testing.expect(std.mem.startsWith(u8, own_origin, store.zcode_home));
+    try testing.expect(fileExists(own_origin));
+    const label = (try store.readLabel("adopted-sidecars")) orelse return error.TestUnexpectedResult;
+    defer allocator.free(label);
+    try testing.expectEqualStrings("a label", label);
+
+    // And the user's file keeps the mode the user gave it.
+    const stat = std.Io.Dir.cwd().statFile(rt.io, transcript, .{}) catch return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+}
+
+test "bench-r19 fix-up: with persistence disabled an adopted transcript is not written at all" {
+    // "Disable session persistence so sessions are not saved to disk"
+    // (cli-reference, --no-session-persistence). For a store-owned session
+    // that is honoured by deleting the file afterwards; for a file the CALLER
+    // named there is no after-the-fact way to honour it -- deleting it is not
+    // ours to do and truncating it is a rewrite -- so the turn is never
+    // appended and the named transcript stays byte-for-byte what it was.
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(root);
+
+    const rows =
+        "{\"type\":\"user\",\"uuid\":\"11111111-2222-4333-8444-555555555552\",\"parentUuid\":null," ++
+        "\"sessionId\":\"adopted-ephemeral\",\"cwd\":\"/work\"," ++
+        "\"message\":{\"role\":\"user\",\"content\":\"prior\"}}\n";
+    const transcript = try std.fs.path.join(allocator, &.{ root, "chat.jsonl" });
+    defer allocator.free(transcript);
+    try writeFileForTest(transcript, rows);
+
+    const sessions_dir = try std.fs.path.join(allocator, &.{ root, "home", "sessions" });
+    defer allocator.free(sessions_dir);
+    var store = try Store.init(allocator, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    store.persistence_disabled = true;
+    try store.adoptExternalTranscript("adopted-ephemeral", transcript);
+
+    try store.appendTurn("adopted-ephemeral", .user, "a question", "");
+    try store.appendTurn("adopted-ephemeral", .assistant, "an answer", "");
+    store.removeOwnArtifacts("adopted-ephemeral");
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(rt.io, transcript, allocator, .limited(4096));
+    defer allocator.free(after);
+    try testing.expectEqualStrings(rows, after);
+
+    // The gate is external-only: a store-owned session still writes (and is
+    // still deleted afterwards), which is what every other caller expects.
+    try store.appendTurn("ours-0002", .user, "hi", "");
+    const ours = try store.sessionPath("ours-0002");
+    defer allocator.free(ours);
+    try testing.expect(fileExists(ours));
+}
+
+fn writeFileForTest(path: []const u8, data: []const u8) !void {
+    const f = try std.Io.Dir.cwd().createFile(rt.io, path, .{ .truncate = true });
+    defer f.close(rt.io);
+    try f.writeStreamingAll(rt.io, data);
+}
+
+test "bench-r23: a marked subagent session's transcript lives in a nested subagents/ folder" {
+    // hooks, SubagentStop input: "`agent_transcript_path` is the subagent's
+    // own transcript stored in a nested `subagents/` folder". Before the
+    // field could be reported honestly there had to BE such a folder: a
+    // spawned child minted its own session id and wrote a flat `.jsonl` in
+    // the project bucket, indistinguishable from a resumable session.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+    // This test reads a record's `isSidechain` field out of the file, so the
+    // records have to be on disk in the clear. `encryption_enabled = false`
+    // is not enough: `loadSessionKey` still adopts a `ZCODE_SESSION_KEY` or
+    // an OS-keychain key when it finds one, so whether the transcript is
+    // encrypted depends on the developer's machine. Dropping the key here
+    // makes the assertion about the record shape and nothing else.
+    store.encryption_key = null;
+
+    const slug = try paths.projectSlug(alloc, root);
+    defer alloc.free(slug);
+    const bucket = try std.fs.path.join(alloc, &.{ root, "projects", slug });
+    defer alloc.free(bucket);
+
+    // The parent: an ordinary session, flat in the bucket.
+    try store.appendTurn("parent-0001", .user, "delegate this", "");
+    const parent_path = try store.sessionPath("parent-0001");
+    defer alloc.free(parent_path);
+    const expected_parent = try std.fs.path.join(alloc, &.{ bucket, "parent-0001.jsonl" });
+    defer alloc.free(expected_parent);
+    try testing.expectEqualStrings(expected_parent, parent_path);
+
+    // The child, once marked.
+    try store.markSubagentSession("child-0001");
+    try testing.expect(store.isSubagentSession("child-0001"));
+    const child_path = try store.sessionPath("child-0001");
+    defer alloc.free(child_path);
+    const expected_child = try std.fs.path.join(alloc, &.{ bucket, Store.SUBAGENT_DIR_NAME, "child-0001.jsonl" });
+    defer alloc.free(expected_child);
+    try testing.expectEqualStrings(expected_child, child_path);
+
+    // Marking is idempotent, and resolution is stable across calls.
+    try store.markSubagentSession("child-0001");
+    const again = try store.sessionPath("child-0001");
+    defer alloc.free(again);
+    try testing.expectEqualStrings(expected_child, again);
+
+    // Writing a turn actually creates the nested folder and the file in it,
+    // and leaves no flat twin behind for a session picker to offer.
+    try store.appendTurn("child-0001", .assistant, "BENCH-SUBREPORT", "");
+    try testing.expect(fileExists(expected_child));
+    const flat_twin = try std.fs.path.join(alloc, &.{ bucket, "child-0001.jsonl" });
+    defer alloc.free(flat_twin);
+    try testing.expect(!fileExists(flat_twin));
+
+    // A delegated run's turns are the sidechain the flag names.
+    const rows = try std.Io.Dir.cwd().readFileAlloc(rt.io, expected_child, alloc, .limited(64 * 1024));
+    defer alloc.free(rows);
+    try testing.expect(std.mem.indexOf(u8, rows, "\"isSidechain\":true") != null);
+
+    // ...and the parent's are not.
+    const parent_rows = try std.Io.Dir.cwd().readFileAlloc(rt.io, expected_parent, alloc, .limited(64 * 1024));
+    defer alloc.free(parent_rows);
+    try testing.expect(std.mem.indexOf(u8, parent_rows, "\"isSidechain\":false") != null);
+}
+
+test "bench-r23: retention sweeps a bucket's nested subagents/ folder too" {
+    // `cleanupSessionDir` skips every non-file entry, so without the nested
+    // sweep a delegated run's transcript would be the one thing retention
+    // never removed -- a transcript that outlives its own session forever.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    const sessions_dir = try std.fs.path.join(alloc, &.{ root, "sessions" });
+    defer alloc.free(sessions_dir);
+
+    var store = try Store.init(alloc, sessions_dir, false);
+    defer store.deinit();
+    store.active_cwd = root;
+
+    try store.markSubagentSession("child-0002");
+    try store.appendTurn("child-0002", .user, "hi", "");
+    const child_path = try store.sessionPath("child-0002");
+    defer alloc.free(child_path);
+    try testing.expect(fileExists(child_path));
+
+    // Backdate it well past any retention window and sweep.
+    {
+        const sixty_days_ago_ns: i128 = clock.nowNanos() - 60 * std.time.ns_per_s * 24 * 60 * 60;
+        const f = try std.Io.Dir.cwd().openFile(rt.io, child_path, .{ .mode = .read_write });
+        defer f.close(rt.io);
+        try f.setTimestamps(rt.io, .{
+            .access_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+            .modify_timestamp = .{ .new = .{ .nanoseconds = @intCast(sixty_days_ago_ns) } },
+        });
+    }
+    const result = try store.cleanupOldSessions(30);
+    try testing.expect(result.deleted >= 1);
+    try testing.expect(!fileExists(child_path));
 }

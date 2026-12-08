@@ -60,6 +60,17 @@ fn skillifyEnabled() bool {
     return env.isEnvTruthy("ZCODE_ENABLE_SKILLIFY");
 }
 
+/// `CLAUDE_CODE_DISABLE_CRON`: "The `/loop` skill and `CronCreate` become
+/// unavailable" (env-vars reference). `/loop`'s whole body is instructions for
+/// arming a `CronCreate` job, so a session where that tool is gone
+/// (`agent_tools.ToolRemoval`) must not be offered the skill that calls it --
+/// the skills-15 `enabled` gate is read both by the listing the model sees and
+/// by the registry `/loop` resolves through (`core/skills.zig`), so one gate
+/// closes both.
+fn loopEnabled() bool {
+    return !@import("cron.zig").cronDisabled();
+}
+
 /// All bundled skills available out of the box.
 pub const skills = [_]BundledSkill{
     .{
@@ -293,6 +304,7 @@ pub const skills = [_]BundledSkill{
     },
     .{
         .name = "loop",
+        .enabled = loopEnabled,
         .description = "Run a prompt or slash command on a recurring interval",
         .argument_hint = "[interval] <prompt or /command>",
         .when_to_use = "the user wants a recurring task, wants to poll for status repeatedly, or asks for a delayed one-time run (\"check the deploy every 5 minutes\", \"remind me to check X in an hour\") -- not for a single one-off task",

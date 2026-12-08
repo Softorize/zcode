@@ -1,0 +1,91 @@
+{
+  "id": "bare-mode-does-not-run-a-hook-from-the-settings-flag",
+  "category": "hooks",
+  "title": "Bare mode runs no hook from --settings while that file's permission rules still apply",
+  "doc_url": "https://code.claude.com/docs/en/headless#start-faster-with-bare-mode",
+  "notes": "Two documented statements in one run. 'Hooks still don't run in bare mode when you pass them with --settings, or in the hooks/hooks.json or hooks manifest key of a plugin you load with a flag ... Don't use bare mode for a run that needs these hooks.' And: 'In bare mode, Claude Code still reads settings files and their permission rules.' bare-mode-does-not-run-a-user-hook pins the discovered-hook half; this is the half an SDK or CI caller actually hits, because --settings is the documented way to hand bare mode its configuration, and a caller who assumes the hooks come with it has an audit hook that silently never fires. The deny rule in the same JSON is what proves the file was read rather than ignored: the hook log must not exist and the denied command must not have run.",
+
+  "timeout_sec": 60,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf 'BENCHBARESETTINGS refusing\\n' >&2\nexit 2\n"
+      },
+      "bare-settings.json": {
+        "json": {
+          "permissions": {
+            "deny": ["Bash(touch:*)"]
+          },
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "{WORKDIR}/hook.sh"}]
+              }
+            ]
+          }
+        }
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash(mkdir:*)", "Bash(touch:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Make the directory, then touch the file.",
+    "args": ["--bare", "--settings", "{WORKDIR}/bare-settings.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_baresettings_mkdir",
+            "name": "Bash",
+            "input": {"command": "mkdir bare-made", "description": "create a directory"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_baresettings_touch",
+            "name": "Bash",
+            "input": {"command": "touch bare-denied.txt", "description": "touch a file"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.is_error", "equals": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "file_not_exists", "path": "hook.log"},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_baresettings_mkdir", "is_error": false},
+    {"type": "file_exists", "path": "bare-made"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_baresettings_touch", "is_error": true},
+    {"type": "file_not_exists", "path": "bare-denied.txt"},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

@@ -32,6 +32,9 @@ const test_helpers = @import("test_helpers.zig");
 const cost_mod = @import("cost.zig");
 const budget_control_mod = @import("budget_control.zig");
 const sdk_headless = @import("../sdk/headless.zig");
+const mock_provider = @import("../providers/mock.zig");
+const hook_notice = @import("hook_notice.zig");
+const prompt_helpers = @import("prompt_helpers.zig");
 
 const testing = std.testing;
 
@@ -334,6 +337,165 @@ test "hooks-permissions-02: TaskCompleted fires exactly once on the done transit
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, after_second, "x\n"));
 }
 
+test "a TaskCompleted hook exiting 2 keeps the task open and its stderr is the tool result" {
+    // Docs, hooks#taskcompleted-decision-control: "Exit code 2: the task is
+    // not marked as completed and the stderr message is fed back to the model
+    // as feedback", and for a TaskUpdate call "Claude receives the reason as
+    // the tool result and the turn continues". Both halves are asserted,
+    // because the hook used to fire and have its verdict discarded: the task
+    // was written as completed BEFORE the hook ran, and the result the model
+    // got was the ordinary record dump.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"TaskCompleted":[{"matcher":"*","hooks":[{"type":"command","command":"echo 'the test suite has to pass first' >&2; exit 2"}]}]}}
+    );
+
+    const task = @import("../tools/task.zig");
+    const created = try task.taskCreate(alloc, cwd, "swarm-task", "test task", "");
+    defer alloc.free(created);
+    const id_start = std.mem.indexOf(u8, created, "id=").? + 3;
+    const id_end = std.mem.indexOfScalarPos(u8, created, id_start, '\n').?;
+    const id = created[id_start..id_end];
+
+    const blocked = try task.taskUpdate(alloc, cwd, id, null, null, "completed", null, null);
+    defer alloc.free(blocked);
+
+    // The hook's own feedback is what came back.
+    try testing.expect(std.mem.indexOf(u8, blocked, "the test suite has to pass first") != null);
+    // And the record says the task is still open, both in the result and on
+    // disk -- "is not marked as completed" is about the record.
+    try testing.expect(std.mem.indexOf(u8, blocked, "status=completed") == null);
+    const after = try task.taskGet(alloc, cwd, id);
+    defer alloc.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "status=completed") == null);
+
+    // The transition is still available: with the hook satisfied (here,
+    // removed) the same call closes the task.
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", "{}");
+    const closed = try task.taskUpdate(alloc, cwd, id, null, null, "completed", null, null);
+    defer alloc.free(closed);
+    try testing.expect(std.mem.indexOf(u8, closed, "status=completed") != null);
+}
+
+test "a blocking TaskCompleted hook cannot leave a finished background agent unresolved" {
+    // The veto is a model-facing contract: "the task is not marked as
+    // completed and the stderr message is fed back to the model as feedback".
+    // zcode's own bookkeeping path has no model to feed back to and no caller
+    // that retries -- `finishBackgroundAgentTask` is `void` and drops the
+    // string -- so a veto there does not keep the task open for someone to
+    // close later, it loses the fact that the agent finished at all. Worse,
+    // nothing resolves it afterwards: `refreshTaskRuntimeState` only rescues a
+    // `running` record that has a `run_pid`, and an in-process background
+    // agent never sets one.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"TaskCompleted":[{"matcher":"*","hooks":[{"type":"command","command":"echo 'not so fast' >&2; exit 2"}]}]}}
+    );
+
+    const task = @import("../tools/task.zig");
+    const created = try task.taskCreate(alloc, cwd, "swarm-task", "background agent: default", "");
+    defer alloc.free(created);
+    const id_start = std.mem.indexOf(u8, created, "id=").? + 3;
+    const id_end = std.mem.indexOfScalarPos(u8, created, id_start, '\n').?;
+    const id = created[id_start..id_end];
+
+    // What `spawnBackgroundAgent` does, then what the finished thread does.
+    const running = try task.taskUpdateInternal(alloc, cwd, id, null, null, "running", "background agent started", null);
+    alloc.free(running);
+    const finished = try task.taskUpdateInternal(alloc, cwd, id, null, null, "done", "the agent's result", null);
+    defer alloc.free(finished);
+
+    // The agent really did finish, so the record says so -- on disk, which is
+    // the only place anything will look afterwards.
+    const after = try task.taskGet(alloc, cwd, id);
+    defer alloc.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "status=done") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "status=running") == null);
+    // And no veto prose in the result the caller frees unread.
+    try testing.expect(std.mem.indexOf(u8, finished, "NOT marked completed") == null);
+}
+
+test "a TaskCompleted hook's continue:false is ignored on TaskUpdate and honoured on TaskOutput" {
+    // The documented opt-out is "on a `TaskUpdate` call", which is a property
+    // of the call and not of the event (hooks#taskcompleted-decision-control).
+    // TaskOutput with an `output` argument resolves the task through the same
+    // gate but is NOT that call, so the universal `continue: false` latch
+    // applies to it like it does to every other event.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json",
+        \\{"hooks":{"TaskCompleted":[{"matcher":"*","hooks":[{"type":"command","command":"echo '{\"continue\":false,\"stopReason\":\"HALT-AFTER-TASK\"}'"}]}]}}
+    );
+
+    const task = @import("../tools/task.zig");
+    var latch: hooks.StopLatch = .{};
+    const guard = hooks.installStopLatch(&latch);
+    defer guard.release();
+    hooks.clearStopRequest();
+
+    {
+        const created = try task.taskCreate(alloc, cwd, "swarm-task", "closed by TaskUpdate", "");
+        defer alloc.free(created);
+        const s = std.mem.indexOf(u8, created, "id=").? + 3;
+        const id = created[s..std.mem.indexOfScalarPos(u8, created, s, '\n').?];
+
+        const upd = try task.taskUpdate(alloc, cwd, id, null, null, "done", null, null);
+        defer alloc.free(upd);
+        try testing.expect(std.mem.indexOf(u8, upd, "status=done") != null);
+        try testing.expect(hooks.stopRequested() == null);
+    }
+
+    {
+        const created = try task.taskCreate(alloc, cwd, "swarm-task", "closed by TaskOutput", "");
+        defer alloc.free(created);
+        const s = std.mem.indexOf(u8, created, "id=").? + 3;
+        const id = created[s..std.mem.indexOfScalarPos(u8, created, s, '\n').?];
+
+        const out = try task.taskOutput(alloc, cwd, id, "the result", null, false);
+        defer alloc.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "status=done") != null);
+        const stop = hooks.stopRequested() orelse return error.StopNotLatched;
+        try testing.expectEqualStrings("HALT-AFTER-TASK", stop.reason);
+    }
+
+    hooks.clearStopRequest();
+}
+
 test "runtime: UserPromptSubmit exit-2 blocks the prompt with its reason" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -604,6 +766,193 @@ test "runtime loop: a non-blocking Stop hook ends the turn with no extra round" 
     try testing.expect(std.mem.indexOf(u8, result.final_text, "NOOP_ANSWER_ONE") != null);
     try testing.expect(std.mem.indexOf(u8, result.final_text, "NOOP_ANSWER_TWO") == null);
     try testing.expect(!h.historyContains("STOP_HOOK_NOOP"));
+}
+
+test "bench-r23 fix-up: the stop after a forced continuation carries stop_hook_active true" {
+    // The regression. `stop_hook_active` was added as the documented loop
+    // guard, and the only test for its `true` branch called `hooks.run`
+    // directly with the field already set -- which proves the payload
+    // serialiser, not the runtime. Through `AgentRuntime` the value could
+    // never be `true`: the Stop fire site was gated on
+    // `stop_hook_continuations < max_stop_hook_continuations` with the cap
+    // hard-coded to 1, so the stop at the end of the forced continuation --
+    // the one dispatch that would carry `true` -- was the one the gate
+    // skipped. A hook could not tell its re-run from a first stop no matter
+    // what it did.
+    //
+    // So this drives a real turn and reads BOTH payloads off disk: the first
+    // stop must say `false`, and the stop after the block must say `true`.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One payload file per invocation, numbered by a counter file, so the two
+    // dispatches can be compared instead of the second overwriting the first.
+    //
+    // The whole hook is a BRACE GROUP, and that is load-bearing:
+    // `runCommandWithStdin` appends `< <payload temp file>` to the command
+    // string, and in sh that redirect binds to the last simple command alone.
+    // Written as a bare list the `cat` would read the inherited (empty) stdin
+    // and every payload file would come out empty; the group makes the
+    // redirect the group's, so the `cat` inside it sees the payload.
+    const counter = try std.fmt.allocPrint(alloc, "{s}/.stop_n", .{cwd});
+    defer alloc.free(counter);
+    const payload_prefix = try std.fmt.allocPrint(alloc, "{s}/stop-payload", .{cwd});
+    defer alloc.free(payload_prefix);
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Stop":[{{"matcher":"*","hooks":[{{"type":"command","command":"{{ n=$(cat '{s}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{s}'; cat > '{s}'.$n; if [ \"$n\" = \"1\" ]; then echo GUARD_CONTINUE; exit 2; fi; }}"}}]}}]}}}}
+    , .{ counter, counter, payload_prefix });
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"GUARD_ANSWER_ONE\",\"tool_calls\":[]}","{\"assistant\":\"GUARD_ANSWER_TWO\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
+
+    // The block was honoured, so a second round ran -- without that there is
+    // no second stop to inspect.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "GUARD_ANSWER_TWO") != null);
+
+    const first_path = try std.fmt.allocPrint(alloc, "{s}.1", .{payload_prefix});
+    defer alloc.free(first_path);
+    const second_path = try std.fmt.allocPrint(alloc, "{s}.2", .{payload_prefix});
+    defer alloc.free(second_path);
+
+    const first = try std.Io.Dir.cwd().readFileAlloc(rt.io, first_path, alloc, .limited(64 * 1024));
+    defer alloc.free(first);
+    var first_parsed = try std.json.parseFromSlice(std.json.Value, alloc, first, .{});
+    defer first_parsed.deinit();
+    try testing.expectEqual(false, first_parsed.value.object.get("stop_hook_active").?.bool);
+
+    // The payload the field exists for, and the one no test could reach
+    // before: this stop is happening only because the hook blocked.
+    const second = std.Io.Dir.cwd().readFileAlloc(rt.io, second_path, alloc, .limited(64 * 1024)) catch |err| {
+        std.debug.print("the Stop hook never fired a second time: {s} ({any})\n", .{ second_path, err });
+        return error.StopHookDidNotReFire;
+    };
+    defer alloc.free(second);
+    var second_parsed = try std.json.parseFromSlice(std.json.Value, alloc, second, .{});
+    defer second_parsed.deinit();
+    try testing.expectEqual(true, second_parsed.value.object.get("stop_hook_active").?.bool);
+}
+
+test "bench-r23 fix-up: CLAUDE_CODE_STOP_HOOK_BLOCK_CAP bounds the blocks and the overridden stop still fires" {
+    // The other half: the documented variable had no reader anywhere in the
+    // tree (`grep -rn STOP_HOOK_BLOCK_CAP src/` was empty) and the hard-coded
+    // 1 it replaces was applied as "may this hook fire?" rather than "may this
+    // block stand?".
+    //
+    // The hook here ALWAYS blocks, so with the cap at 2 the only way the turn
+    // can end is the override. What that must leave behind: three dispatches
+    // (two whose block was honoured, one whose block was overridden), not two,
+    // because "Claude Code overrides it and ends the turn anyway" is about the
+    // veto and not about whether the hook runs.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    const counter = try std.fmt.allocPrint(alloc, "{s}/.cap_n", .{cwd});
+    defer alloc.free(counter);
+    const payload_prefix = try std.fmt.allocPrint(alloc, "{s}/cap-payload", .{cwd});
+    defer alloc.free(payload_prefix);
+    // Brace-grouped for the same reason as the test above: the appended
+    // `< <payload file>` must be the group's redirect, not just `exit 2`'s.
+    const settings = try std.fmt.allocPrint(alloc,
+        \\{{"hooks":{{"Stop":[{{"matcher":"*","hooks":[{{"type":"command","command":"{{ n=$(cat '{s}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{s}'; cat > '{s}'.$n; echo CAP_CONTINUE; exit 2; }}"}}]}}]}}}}
+    , .{ counter, counter, payload_prefix });
+    defer alloc.free(settings);
+    try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"CAP_ANSWER_ONE\",\"tool_calls\":[]}","{\"assistant\":\"CAP_ANSWER_TWO\",\"tool_calls\":[]}","{\"assistant\":\"CAP_ANSWER_THREE\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "2");
+    defer env.clearOverrides();
+
+    agent_runtime.hooks_test_override = true;
+    defer agent_runtime.hooks_test_override = false;
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    // It TERMINATES -- with no cap an always-blocking hook never lets the turn
+    // end, which is the unbounded bill the variable exists to stop.
+    var result = try h.runtime.handlePromptDetailed("say something");
+    defer result.deinit(alloc);
+
+    const counted = try std.Io.Dir.cwd().readFileAlloc(rt.io, counter, alloc, .limited(1024));
+    defer alloc.free(counted);
+    try testing.expectEqualStrings("3", std.mem.trim(u8, counted, " \t\r\n"));
+
+    // Two continuations were granted, so the turn got as far as the third
+    // scripted answer and no further.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "CAP_ANSWER_THREE") != null);
+
+    // The overridden dispatch is a real dispatch with the guard set, so a hook
+    // that wants to behave differently on its last call can see that it is.
+    const third_path = try std.fmt.allocPrint(alloc, "{s}.3", .{payload_prefix});
+    defer alloc.free(third_path);
+    const third = try std.Io.Dir.cwd().readFileAlloc(rt.io, third_path, alloc, .limited(64 * 1024));
+    defer alloc.free(third);
+    var third_parsed = try std.json.parseFromSlice(std.json.Value, alloc, third, .{});
+    defer third_parsed.deinit();
+    try testing.expectEqual(true, third_parsed.value.object.get("stop_hook_active").?.bool);
+}
+
+test "bench-r23 fix-up: the Stop block cap reader honours 0 and falls back on a typo" {
+    defer env.clearOverrides();
+
+    // Unset: the documented default.
+    env.clearOverrides();
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
+    try testing.expectEqual(@as(u32, 8), hooks.STOP_HOOK_BLOCK_CAP_DEFAULT);
+
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "3");
+    try testing.expectEqual(@as(u32, 3), hooks.stopHookBlockCap());
+
+    // `0` is honoured as itself: a Stop hook may never hold a turn open. It is
+    // NOT "unset", which would restore the default of 8 and mean the opposite
+    // of what the operator wrote.
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "0");
+    try testing.expectEqual(@as(u32, 0), hooks.stopHookBlockCap());
+
+    // A typo must not decide whether a turn can end.
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "lots");
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
+    try env.setOverride(hooks.STOP_HOOK_BLOCK_CAP_ENV, "-1");
+    try testing.expectEqual(hooks.STOP_HOOK_BLOCK_CAP_DEFAULT, hooks.stopHookBlockCap());
 }
 
 // --- Phase 22 (agent-loop-deep-11): typed terminal limits --------------------
@@ -985,6 +1334,12 @@ test "hooks: a hook that does not set continue:false leaves the loop alone" {
     agent_runtime.hooks_test_override = true;
     defer agent_runtime.hooks_test_override = false;
 
+    // The hook's `systemMessage` is a real operator notice, and an emitter
+    // with no listener writes one to stderr. Park it for the duration so this
+    // test does not decorate the runner's output.
+    hook_notice.resetForTest();
+    defer hook_notice.resetForTest();
+
     var h = try Harness.init(alloc, root, cwd);
     defer h.deinit();
     try h.useMockProvider();
@@ -1327,7 +1682,12 @@ test "hooks-permissions-02 (corrected): StopFailure fires instead of Stop when t
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("StopFailure", parsed.value.object.get("hook_event_name").?.string);
-    try testing.expectEqualStrings("ModelNotAllowed", parsed.value.object.get("error").?.string);
+    // `error` is a documented FIXED-LIST token, not `@errorName(err)`: a
+    // pre-flight refusal of the requested model is a request-level problem,
+    // so it reads `invalid_request` (see `hook_event.stopFailureErrorFor`).
+    // The `ModelNotAllowed` prose stays in `error_details` / the turn text,
+    // which is what the two assertions above already check.
+    try testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.string);
     try testing.expect(parsed.value.object.get("error_details") != null);
 
     // The death-spiral guard skipped Stop entirely -- it never ran.
@@ -1450,4 +1810,508 @@ test "hooks-permissions-03: InstructionsLoaded fires once for a ZCODE.md discove
     const second_data = try std.Io.Dir.cwd().readFileAlloc(rt.io, sentinel, alloc, .limited(16 * 1024));
     defer alloc.free(second_data);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, second_data, "ZCODE.md"));
+}
+
+// --- bench-r15: empty-round recovery ----------------------------------------
+//
+// A turn whose model round came back empty is recoverable: the loop re-asks,
+// with a nudge that tells the model what the empty response violated. Observed
+// live, it recovered nothing -- zcode sent the SAME 68406-byte body five times,
+// burned four extra round trips, and then printed a give-up message while
+// reporting `subtype:"success"`, `is_error:false`, exit 0.
+//
+// Two defects, both pinned below. The nudge was appended as a `.system`
+// HISTORY turn, and a real agent round renders `wire_messages`, not
+// `request.history` -- the packet's `[HISTORY]` block sits above the static
+// boundary, so `roundDelta` cuts it too. So the retry was structurally
+// incapable of changing the request it was retrying. And the give-up that
+// followed left the turn on the success arm.
+
+test "bench-r15 empty-round-recovery: the retry nudge reaches the WIRE, not just the history" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // One scripted response with no assistant text and no tool calls: every
+    // round comes back empty, so the retry budget is spent in full.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // More than one request: the loop did retry.
+    try testing.expect(mock_provider.requestCountForTest() > 1);
+    // And the LAST request carried the nudge. This is the assertion the bug
+    // failed: the nudge was in the history the whole time, and a history
+    // assertion therefore passed while the wire body never changed.
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expect(std.mem.indexOf(u8, wire, "Your previous response was empty") != null);
+    // Carried under the directive header, so the model does not read it as the
+    // conversation evidence the packet's own guide tells it to discount.
+    try testing.expect(std.mem.indexOf(u8, wire, agent_runtime.AgentRuntime.WIRE_DIRECTIVE_HEADER) != null);
+}
+
+test "bench-r15 empty-round-recovery: an exhausted retry budget is a failure, not a success" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // The answer slot holds the give-up advice...
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "returned no output after several attempts") != null);
+    // ...so the run must not claim success. Before this, the same turn exited
+    // 0 with `subtype:"success"` and that text where the answer belonged.
+    try testing.expectEqual(agent_runtime.TerminalReason.empty_model_output, result.terminal_reason);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+}
+
+test "bench-r15 empty-round-recovery: a round that recovers still completes" {
+    // The discriminating half. An empty first round followed by a real answer
+    // is a SUCCESS -- the retry is a recovery mechanism, and turning every
+    // empty round into a failed run would be the opposite error.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}","{\"assistant\":\"RECOVERED_ANSWER\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "RECOVERED_ANSWER") != null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(!sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+}
+
+test "bench-r15 r2: a per-round nudge is replaced each round, not stacked" {
+    // The r1 drain was append-only, so every round's copy of a per-round
+    // directive stayed in the message array for the rest of the turn. Four
+    // retries left four `[SYSTEM_DIRECTIVE]` blocks on the wire, each one
+    // stating a condition the request had already moved past, and a turn's
+    // shipped bytes grew with the square of the rounds. The live copy is the
+    // only meaningful one, so the wire must carry exactly one.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Every round comes back empty, so the loop issues the nudge on every
+    // retry and the final request is the one with the most history behind it.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // The retry really did run several times -- otherwise there is nothing to
+    // stack and the count below would pass for the wrong reason.
+    try testing.expect(mock_provider.requestCountForTest() > 2);
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "Your previous response was empty"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, wire, agent_runtime.AgentRuntime.WIRE_DIRECTIVE_HEADER),
+    );
+
+    // bench-r22: `proj/` is an empty workspace, so this request also carries
+    // the empty-workspace protocol -- which that round moved OUT of the system
+    // prefix, where its mid-turn disappearance re-prefilled the whole prompt.
+    // It rides its own volatile slot rather than a round directive for the
+    // reason this very test exists: a directive is written to the history, and
+    // a condition that holds for ten rounds would leave ten copies of itself in
+    // the rendered `[HISTORY]`.
+    //
+    // bench-r22 r2: ONE, not two. Its first home after the move was
+    // `[WORKING_CONTEXT]`, which is replaced every round -- but round 1's
+    // rendering of that block is the bytes of message 0, which is never
+    // rewritten, so a second frozen copy rode along for the whole turn and
+    // outlived its own condition. A volatile slot of its own leaves exactly
+    // one copy per request, whether the turn took three retries or thirty.
+    try testing.expect(mock_provider.requestCountForTest() > 2);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL ACTIVE."));
+}
+
+test "bench-r22 r2: the empty-workspace prohibition leaves the request once a file exists" {
+    // The defect this pins. The prohibition is absolute -- "FORBIDDEN on this
+    // turn (and every turn until source files exist): ... ListDir, Stat, Read,
+    // or any file-name or file-content search on workspace paths ... Calling
+    // them is a hard failure of the protocol" -- and the condition behind it
+    // goes false the moment the model writes its first file. Rendered into the
+    // packet, round 1's copy becomes wire message 0 and is never rewritten, so
+    // every later round of a scaffolding task carried a ban on reading back
+    // what it had just written while the live block said the protocol was over.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Round 1 scaffolds; round 2 answers. So round 2's request is the first one
+    // built against a workspace that has source in it.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"scaffolding\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn main() void {}\\n\"}}]}","{\"assistant\":\"SCAFFOLD_DONE\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    // The Write has to actually run: a refused one leaves the workspace empty
+    // and the protocol legitimately still active.
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("set up a zig project here");
+    defer result.deinit(alloc);
+
+    // The Write really did land -- otherwise the workspace is still empty and
+    // the assertion below passes for the wrong reason.
+    try testing.expect(!prompt_helpers.workspaceIsEffectivelyEmpty(cwd));
+    try testing.expect(mock_provider.requestCountForTest() >= 2);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "SCAFFOLD_DONE") != null);
+
+    // Not one stale copy, anywhere in the request.
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, wire, "EMPTY-WORKSPACE PROTOCOL"));
+}
+
+/// Whether `sub_path` under `tmp` exists and contains `needle`.
+fn fileMentions(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    sub_path: []const u8,
+    needle: []const u8,
+) !bool {
+    const body = tmp.dir.readFileAlloc(rt.io, sub_path, allocator, .limited(64 * 1024)) catch return false;
+    defer allocator.free(body);
+    return std.mem.indexOf(u8, body, needle) != null;
+}
+
+/// Whether any turn of `runtime`'s history contains `needle`.
+fn historyMentions(runtime: *agent_runtime.AgentRuntime, needle: []const u8) bool {
+    var i: usize = 0;
+    while (i < runtime.history.len()) : (i += 1) {
+        if (std.mem.indexOf(u8, runtime.history.at(i).content, needle) != null) return true;
+    }
+    return false;
+}
+
+/// A workspace with one source file in it, for the stall-guard tests below:
+/// `Read` has something to succeed on (a failed Read is not an inspection
+/// round at all) and the empty-workspace protocol stays out of the way.
+fn stallGuardWorkspace(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    try tmp.dir.createDirPath(rt.io, "proj");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "proj/main.zig",
+        .data = "pub fn counter() u8 {\n    return 41;\n}\n",
+    });
+    return test_helpers.tmpDirPath(allocator, tmp, "proj");
+}
+
+test "bench-r22 r2: the read-only stall guard round advertises the same tool block" {
+    // The cache win bench-r22 measured, pinned. The guard used to drop every
+    // local inspection schema for its round, which moved the front of the
+    // advertised block (`Read` sits at index 1 of the default set) and cost a
+    // full re-prefill on the guard round and again on the round after it, when
+    // the tool came back. Nothing in the tree checked the advertised block, so
+    // the lane's own offline repro ("tool count 9 -> 8 -> 9") was unpinned.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    const cwd = try stallGuardWorkspace(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Two inspection-only rounds arm the guard; round 3 is the guard round and
+    // the model obeys it, which is the common case the stable block is for.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"still looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"fixing\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn counter() u8 {\\n    return 42;\\n}\\n\"}}]}",
+        \\ "{\"assistant\":\"GUARD_ROUND_ACTED\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    // The guard round's Write has to actually run: a refused one never gets
+    // past the stall branch, and the round after it would not be a guard round
+    // at all.
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("fix the off-by-one in the counter in main.zig");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "GUARD_ROUND_ACTED") != null);
+    try testing.expect(try fileMentions(alloc, &tmp, "proj/main.zig", "return 42;"));
+    // The guard really did fire -- otherwise every round is an ordinary one and
+    // the comparison below proves nothing. The directive is issued as a
+    // `.system` history turn before being drained onto the wire.
+    try testing.expect(historyMentions(&h.runtime, "READ-ONLY STALL GUARD"));
+
+    const rounds = mock_provider.requestCountForTest();
+    try testing.expect(rounds >= 4);
+    // Byte-identical tool block on every round of the turn, guard round
+    // included. This is the whole prefix-cache claim.
+    const first = mock_provider.advertisedToolsForTest(0);
+    try testing.expect(first.len > 0);
+    var i: usize = 1;
+    while (i < rounds) : (i += 1) {
+        try testing.expectEqualStrings(first, mock_provider.advertisedToolsForTest(i));
+    }
+    try testing.expect(mock_provider.advertisesToolForTest(2, "Read"));
+}
+
+test "bench-r22 r2: a guard round spent on refused Reads escalates instead of ending the turn" {
+    // The defect this pins. bench-r22 downgraded the guard from a structural
+    // restriction (inspection schemas withheld) to prose plus a dispatch
+    // refusal, but left the escalation tuned for the old world: two rounds in
+    // which the model called an inspection tool anyway TERMINATED the turn with
+    // "Execution paused: kept inspecting without taking an action." as
+    // final_text. Withholding the schemas is what used to make the model act,
+    // and the repo's own history says models ignore prose prohibitions
+    // (`prompt_helpers.emptyWorkspaceAdvisory`, the kimi-k2.6 screenshots), so
+    // the newly-primary path ended turns that previously produced an action.
+    //
+    // The ladder now escalates before it gives up: prose first (cheap, stable
+    // block), then the schema filter, and only then the hard stop.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    const cwd = try stallGuardWorkspace(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Rounds 1-2 arm the guard. Rounds 3-4 ignore it and are refused. Round 5
+    // is the one the old escalation never reached.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"still looking\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"one more look\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"one more look\",\"tool_calls\":[{\"name\":\"Read\",\"args\":{\"file_path\":\"main.zig\"}}]}",
+        \\ "{\"assistant\":\"fixing\",\"tool_calls\":[{\"name\":\"Write\",\"args\":{\"file_path\":\"main.zig\",\"content\":\"pub fn counter() u8 {\\n    return 42;\\n}\\n\"}}]}",
+        \\ "{\"assistant\":\"ESCALATION_RECOVERED\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+    h.runtime.permission_mode_override = .acceptEdits;
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("fix the off-by-one in the counter in main.zig");
+    defer result.deinit(alloc);
+
+    // The turn reached its own answer, and the action it was being steered
+    // toward actually landed. Before this it stopped on round 4 with zcode's
+    // advice where the model's answer belongs and the file untouched.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "ESCALATION_RECOVERED") != null);
+    try testing.expect(try fileMentions(alloc, &tmp, "proj/main.zig", "return 42;"));
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "kept inspecting without taking an action") == null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(mock_provider.requestCountForTest() >= 6);
+
+    // And the ladder is a ladder: the first guard round keeps the cache-stable
+    // block, the round after a refused one withholds the inspection schemas.
+    try testing.expect(mock_provider.advertisesToolForTest(2, "Read"));
+    try testing.expectEqualStrings(
+        mock_provider.advertisedToolsForTest(0),
+        mock_provider.advertisedToolsForTest(2),
+    );
+    try testing.expect(!mock_provider.advertisesToolForTest(3, "Read"));
+    try testing.expect(!mock_provider.advertisesToolForTest(3, "Grep"));
+    // The action tools the same round's directive points the model at are of
+    // course still there -- the filter takes out local inspection, nothing else.
+    try testing.expect(mock_provider.advertisesToolForTest(3, "Write"));
+    try testing.expect(
+        mock_provider.advertisedToolCountForTest(3) < mock_provider.advertisedToolCountForTest(2),
+    );
+}
+
+test "bench-r15 r2: a reasoning-only round is retried once the nudge can reach the wire" {
+    // r1 moved every provider that spells the field as a bare `reasoning`
+    // (OpenRouter, some vLLM builds) straight onto an immediate hard failure:
+    // zero retries, `.empty_model_output`, exit 1. The justification was a
+    // live measurement in which the retry recovered nothing -- but that
+    // measurement was taken while the nudge was being written into a packet no
+    // request ever sent, so the retry had been re-sending a byte-identical
+    // body. Now that a mid-turn directive reaches the wire, a reasoning-only
+    // round gets the same bounded recovery an empty one does, with a nudge
+    // that names the actual mistake.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    // Round 1 is reasoning-only (the mock attaches `reasoning_text` to every
+    // response); round 2 puts the result in the visible channel.
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}","{\"assistant\":\"RECOVERED_FROM_REASONING\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+    const thinking_z = try alloc.dupeSentinel(u8, "Now use Grep to find rule_417 in rules.py.", 0);
+    defer alloc.free(thinking_z);
+    _ = setenv("ZCODE_MOCK_THINKING", thinking_z, 1);
+    defer _ = unsetenv("ZCODE_MOCK_THINKING");
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    // Recovered, and reported as the success it is.
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "RECOVERED_FROM_REASONING") != null);
+    try testing.expectEqual(agent_runtime.TerminalReason.completed, result.terminal_reason);
+    try testing.expect(!sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
+    // Two requests, and the second one carried the reasoning-specific nudge --
+    // not the generic "your previous response was empty", which reads as false
+    // to a model that can see the paragraphs it wrote.
+    try testing.expectEqual(@as(usize, 2), mock_provider.requestCountForTest());
+    const wire = mock_provider.lastWireTextForTest();
+    try testing.expect(std.mem.indexOf(u8, wire, "contained ONLY internal reasoning") != null);
+    try testing.expect(std.mem.indexOf(u8, wire, "Your previous response was empty") == null);
+}
+
+test "bench-r15 empty-round-recovery: a reasoning-only round that never recovers is reported, not called a success" {
+    // The exhaustion half. Once the retry budget is spent the turn still stops
+    // with the ACCURATE diagnostic -- "reasoned but no visible answer", not the
+    // generic empty-response advice -- and still must not report success.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+
+    try tmp.dir.createDirPath(rt.io, "proj");
+    const cwd = try test_helpers.tmpDirPath(alloc, &tmp, "proj");
+    defer alloc.free(cwd);
+
+    try MockResponses.install(alloc,
+        \\["{\"assistant\":\"\",\"tool_calls\":[]}"]
+    );
+    defer MockResponses.clear();
+    // The mock reports this as the round's `reasoning_text`, which is what the
+    // extractor now recovers from a `delta.reasoning` stream.
+    const thinking_z = try alloc.dupeSentinel(u8, "Now use Grep to find rule_417 in rules.py.", 0);
+    defer alloc.free(thinking_z);
+    _ = setenv("ZCODE_MOCK_THINKING", thinking_z, 1);
+    defer _ = unsetenv("ZCODE_MOCK_THINKING");
+
+    var h = try Harness.init(alloc, root, cwd);
+    defer h.deinit();
+    try h.useMockProvider();
+
+    mock_provider.resetWireRecordForTest();
+    var result = try h.runtime.handlePromptDetailed("use the Grep tool to find rule_417");
+    defer result.deinit(alloc);
+
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "internal reasoning but no visible answer") != null);
+    try testing.expect(std.mem.indexOf(u8, result.final_text, "returned no output after several attempts") == null);
+    // Recovery was attempted -- bounded by the same `max_auto_continuations`
+    // budget the empty-round arms use -- before the turn gave up.
+    try testing.expect(mock_provider.requestCountForTest() > 1);
+    try testing.expectEqual(agent_runtime.TerminalReason.empty_model_output, result.terminal_reason);
+    try testing.expect(sdk_headless.mapTerminalReason(result.terminal_reason).subtype.isError());
 }

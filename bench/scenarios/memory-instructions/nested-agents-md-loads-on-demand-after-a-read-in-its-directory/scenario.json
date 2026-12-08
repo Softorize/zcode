@@ -1,0 +1,88 @@
+{
+  "id": "nested-agents-md-loads-on-demand-after-a-read-in-its-directory",
+  "category": "memory-instructions",
+  "title": "A subdirectory's AGENTS.md arrives only after a Read in that subdirectory",
+  "doc_url": "https://code.claude.com/docs/en/memory#when-claude-code-reads-agents-md",
+  "notes": "memory, 'When Claude Code reads AGENTS.md', as Claude works in subdirectories: 'a subdirectory's AGENTS.md, when Claude opens a file there with the Read tool and that subdirectory has none of the three CLAUDE.md files of its own'. nested-claude-md-on-demand pins the same lifecycle for CLAUDE.md. The paired present/absent assertions are what make this a lifecycle test rather than a loading test: the nested file must be missing from the first request and present in the second, so neither preloading every nested file nor never loading one can pass.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "AGENTS.md": "# Bench repo\n\nRoot codename ROOTAGENTS-1B24.\n",
+      "pkg/AGENTS.md": "Nested codename NESTEDAGENTS-9C46.\n",
+      "pkg/app.txt": "payload\n"
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read pkg/app.txt, then answer in one line."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_nestagents_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/pkg/app.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "ROOTAGENTS-1B24",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "NESTEDAGENTS-9C46",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "NESTEDAGENTS-9C46",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

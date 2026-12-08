@@ -31,6 +31,8 @@ const protocol = @import("protocol.zig");
 const registry_mod = @import("registry.zig");
 const config_mod = @import("config.zig");
 const backoff = @import("../backoff.zig");
+const stdio_servers = @import("../stdio_servers.zig");
+const detached_commands = @import("../detached_commands.zig");
 
 /// 30s handshake / request timeout, mirroring the MCP client's
 /// MCP_STDIO_TIMEOUT_MS. lsp-05 lets a config inject a shorter timeout; lsp-02
@@ -297,6 +299,11 @@ pub const ServerInstance = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
+            // Its own process group, so the one handle a signal handler or an
+            // `atexit` sweep has on this server -- its pid -- is enough to
+            // reach the whole server and not just a launcher wrapper. See
+            // `core/stdio_servers.zig`.
+            .pgid = 0,
         }) catch |err| {
             self.state = .error_state;
             self.last_error = err;
@@ -309,6 +316,11 @@ pub const ServerInstance = struct {
             return error.MissingPipe;
         }
         self.child = child;
+        // Register for the sweeps that have no other handle on it. `stop()`
+        // (closing stdin, then `killChild`) is still the shutdown path; this
+        // is the backstop for `std.process.exit` and for a hard signal, both
+        // of which skip every `defer` and every `deinit`.
+        stdio_servers.track(child.id);
 
         // Start the reader BEFORE the handshake so the initialize response is
         // captured by the same inbox path everything else uses.
@@ -698,6 +710,18 @@ pub const ServerInstance = struct {
 
     fn killChild(self: *ServerInstance) void {
         if (self.child) |*c| {
+            // Release the sweep registry's slot before the pid becomes a
+            // number somebody else may be given, and take the server's whole
+            // process group rather than only the direct child -- a language
+            // server started through a wrapper script is the grandchild.
+            stdio_servers.forget(c.id);
+            if (c.id) |raw| {
+                if (std.math.cast(i32, raw)) |child_pid| {
+                    if (detached_commands.mayBeSignalled(child_pid)) {
+                        std.posix.kill(-@as(std.posix.pid_t, @intCast(child_pid)), std.posix.SIG.TERM) catch {};
+                    }
+                }
+            }
             // 0.16 footgun: kill reaps internally; do NOT call wait() after.
             c.kill(self.io);
             self.child = null;

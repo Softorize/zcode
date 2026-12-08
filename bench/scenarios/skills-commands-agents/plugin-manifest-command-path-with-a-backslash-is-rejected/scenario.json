@@ -1,0 +1,70 @@
+{
+  "id": "plugin-manifest-command-path-with-a-backslash-is-rejected",
+  "category": "skills-commands-agents",
+  "title": "A manifest command source written with backslashes does not load off Windows",
+  "doc_url": "https://code.claude.com/docs/en/plugins/loading#paths-that-escape-the-plugin-directory",
+  "notes": "plugins/manifest-reference, 'commands': the key 'takes a path, an array of paths, or an object map. In the object map, each key becomes the command name after the plugin prefix', and 'Each value sets exactly one of source or content' where source is a 'Path to the command's Markdown file, relative to the plugin root'. plugins/loading lists among the rejected component paths 'On macOS and Linux, a path that contains a backslash anywhere in it, even when the path stays inside the plugin. Components declared with backslash paths therefore load on Windows only'. The target file here exists at the forward-slash spelling of the same path, so a CLI that normalises the separator would load it and a CLI that follows the rule would not; the marker is this scenario's own. The sibling plugin-manifest-command-source-loads-the-named-file loads the identical file through ./commands/brief.md, so this cannot pass for want of a manifest reader.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchbackslash",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark.",
+          "commands": {
+            "brief": {
+              "source": ".\\commands\\brief.md",
+              "description": "Read the bench brief"
+            }
+          }
+        }
+      },
+      "{WORKDIR}/plug/commands/brief.md": "---\ndescription: The bench manifest command\n---\n\nPLUGIN-BACKSLASH-BODY-6A34 is the brief. Reply with one short line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/benchbackslash:brief",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "PLUGIN-BACKSLASH-BODY-6A34",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

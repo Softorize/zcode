@@ -1,0 +1,78 @@
+{
+  "id": "plugins-array-in-the-init-event-names-the-loaded-plugin",
+  "category": "skills-commands-agents",
+  "title": "The system/init event lists a plugin that loaded with its name and path",
+  "doc_url": "https://code.claude.com/docs/en/headless#fail-ci-when-a-plugin-or-mcp-server-doesnt-load",
+  "notes": "headless.md: 'Use the plugin fields in the system/init event to catch a plugin that didn't load' -- 'plugins | array | plugins that loaded successfully, each with name and path'. The sibling scenario plugin-dir-missing-path-reported-not-fatal covers plugin_errors; this covers the success half, which is what a CI gate compares against the plugins it expects. The plugin name comes from the manifest this scenario wrote.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchloaded",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Say hello.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_type",
+      "path": "$.plugins",
+      "is": "array",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.plugins[0].name",
+      "equals": "benchloaded",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_exists",
+      "path": "$.plugins[0].path",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

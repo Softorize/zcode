@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
 
 pub const Kind = enum {
@@ -302,6 +303,47 @@ fn appendCompiledAttachment(out: *std_io.StringBuilder, entry: *const Entry) !vo
 }
 
 pub fn compilePrompt(allocator: std.mem.Allocator, input_text: []const u8, store: *const Store) ![]u8 {
+    return compilePromptInner(allocator, input_text, store, false);
+}
+
+/// The largest spooled paste `compilePromptForSubmit` puts back inline. A
+/// paste bigger than this keeps its file mention, which is all a prompt that
+/// size can usefully carry anyway.
+pub const max_inlined_paste_bytes: usize = 2 * 1024 * 1024;
+
+/// `compilePrompt`, except that a `.pasted_text` attachment is replaced by the
+/// text the user actually pasted rather than by a mention of the spool file.
+///
+/// This is the shape the submit path needs, and the bug it fixes is a hole
+/// between two individually defensible decisions. A paste of eight or more
+/// lines is spooled to `$TMPDIR/zcode-pasted-text/paste-<ms>.txt` and shown as
+/// a chip, so the composer is not flooded (`repl.shouldExternalizePastedText`,
+/// `repl_text_paste.storePastedTextToTempFile`). `@`-mentions are then
+/// resolved against the workspace, and "files outside the workspace are
+/// silently dropped" (`core/at_file_refs.zig`) -- a security boundary, since an
+/// `@` token is model- and paste-influenced text that must not be able to read
+/// `~/.ssh/id_rsa`. $TMPDIR is outside every workspace, so the two rules met
+/// and a thirty-line paste reached the model as nothing at all.
+///
+/// The fix belongs here rather than in `at_file_refs`: the paste is not a file
+/// the user referenced, it is text the user typed, and this store is the one
+/// place that knows which path is a spool file zcode itself wrote. Widening
+/// the workspace rule to let the mention through would have made every
+/// `@/private/tmp/...` token readable, which is the boundary, not the bug.
+///
+/// A read failure (the spool file cleaned up under us, a permission error)
+/// falls back to the file mention, which is exactly today's behaviour -- never
+/// to dropping the token silently.
+pub fn compilePromptInliningPastes(allocator: std.mem.Allocator, input_text: []const u8, store: *const Store) ![]u8 {
+    return compilePromptInner(allocator, input_text, store, true);
+}
+
+fn compilePromptInner(
+    allocator: std.mem.Allocator,
+    input_text: []const u8,
+    store: *const Store,
+    inline_pastes: bool,
+) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
 
@@ -310,6 +352,12 @@ pub fn compilePrompt(allocator: std.mem.Allocator, input_text: []const u8, store
         if (tokenAt(input_text, idx)) |token| {
             if (token.start == idx and token.id != null) {
                 if (store.get(token.id.?)) |entry| {
+                    if (inline_pastes and entry.kind == .pasted_text and
+                        try appendInlinedPastedText(allocator, &out, entry))
+                    {
+                        idx = token.end;
+                        continue;
+                    }
                     try appendCompiledAttachment(&out, entry);
                     idx = token.end;
                     continue;
@@ -321,6 +369,25 @@ pub fn compilePrompt(allocator: std.mem.Allocator, input_text: []const u8, store
     }
 
     return out.toOwnedSlice();
+}
+
+/// Append the spooled paste's contents. False (nothing appended) when the file
+/// cannot be read or is larger than `max_inlined_paste_bytes`, so the caller
+/// falls back to the file mention.
+fn appendInlinedPastedText(
+    allocator: std.mem.Allocator,
+    out: *std_io.StringBuilder,
+    entry: *const Entry,
+) !bool {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        rt.io,
+        entry.path,
+        allocator,
+        .limited(max_inlined_paste_bytes),
+    ) catch return false;
+    defer allocator.free(bytes);
+    try out.appendSlice(bytes);
+    return true;
 }
 
 pub fn materializePrompt(allocator: std.mem.Allocator, input_text: []const u8, store: *Store) ![]u8 {
@@ -395,6 +462,84 @@ test "compilePrompt expands structured attachment tokens to file mentions" {
     defer testing.allocator.free(compiled);
 
     try testing.expectEqualStrings("@\"/tmp/zcode-pasted-images/clip 1.png\"", compiled);
+}
+
+test "bench-r14: a submitted prompt carries the pasted text, not a mention of its spool file" {
+    // A paste of eight or more lines is spooled outside the workspace and
+    // replaced by a chip; `core/at_file_refs.zig` then drops a mention of a
+    // file outside the workspace, by design. The two rules met and the whole
+    // paste reached the model as nothing at all, so the submit path has to put
+    // the text back.
+    rt.installForTest();
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+
+    const spool = try std.fs.path.join(allocator, &.{ dir, "zcode-pasted-text", "paste-1.txt" });
+    defer allocator.free(spool);
+    try tmp.dir.createDirPath(rt.io, "zcode-pasted-text");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "zcode-pasted-text/paste-1.txt",
+        .data = "HEAD-01 keep this\nfiller\nTAIL-03 keep this too\n",
+    });
+
+    var store = Store.init(allocator);
+    defer store.deinit(allocator);
+    const id = try store.add(allocator, .pasted_text, spool);
+    var token_buf: [32]u8 = undefined;
+    const token = buildStructuredToken(token_buf[0..], .pasted_text, id);
+
+    const input = try std.fmt.allocPrint(allocator, "look at {s} please", .{token});
+    defer allocator.free(input);
+
+    const compiled = try compilePromptInliningPastes(allocator, input, &store);
+    defer allocator.free(compiled);
+
+    try testing.expectEqualStrings(
+        "look at HEAD-01 keep this\nfiller\nTAIL-03 keep this too\n please",
+        compiled,
+    );
+
+    // The non-inlining form still emits the mention: the external-editor
+    // round-trip depends on it so `materializePrompt` can rebuild the chip.
+    const mentioned = try compilePrompt(allocator, input, &store);
+    defer allocator.free(mentioned);
+    try testing.expect(std.mem.indexOf(u8, mentioned, spool) != null);
+}
+
+test "bench-r14: an unreadable spool file falls back to the mention, never to nothing" {
+    rt.installForTest();
+    const allocator = testing.allocator;
+
+    var store = Store.init(allocator);
+    defer store.deinit(allocator);
+    const id = try store.add(allocator, .pasted_text, "/nonexistent/zcode-pasted-text/gone.txt");
+    var token_buf: [32]u8 = undefined;
+    const token = buildStructuredToken(token_buf[0..], .pasted_text, id);
+
+    const compiled = try compilePromptInliningPastes(allocator, token, &store);
+    defer allocator.free(compiled);
+    try testing.expectEqualStrings("@/nonexistent/zcode-pasted-text/gone.txt", compiled);
+}
+
+test "bench-r14: an image attachment still compiles to a mention when pastes are inlined" {
+    // Only the pasted-text kind is inlined. An image is resolved by the image
+    // pipeline from its path, so turning it into text would break it.
+    rt.installForTest();
+    const allocator = testing.allocator;
+
+    var store = Store.init(allocator);
+    defer store.deinit(allocator);
+    const id = try store.add(allocator, .image, "/tmp/zcode-pasted-images/clip.png");
+    var token_buf: [32]u8 = undefined;
+    const token = buildStructuredToken(token_buf[0..], .image, id);
+
+    const compiled = try compilePromptInliningPastes(allocator, token, &store);
+    defer allocator.free(compiled);
+    try testing.expectEqualStrings("@/tmp/zcode-pasted-images/clip.png", compiled);
 }
 
 test "materializePrompt converts legacy pasted paths into structured tokens" {

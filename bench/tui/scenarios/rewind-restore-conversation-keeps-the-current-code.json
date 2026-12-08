@@ -1,0 +1,51 @@
+{
+  "id": "rewind-restore-conversation-keeps-the-current-code",
+  "title": "The rewind menu's restore-conversation action leaves the model's edit on disk",
+  "doc_url": "https://code.claude.com/docs/en/checkpointing",
+  "notes": "The documented complement of rewind-restores-a-file-the-model-edited, and the reason both are needed: the rewind menu offers 'Restore conversation: rewind to that message while keeping current code' next to 'Restore code: revert file changes while keeping the conversation', so the same menu on the same checkpoint has to produce opposite effects on disk depending on which row is chosen. The oracle is therefore a negative that the other scenario's positive would fail: the clobbered content must STILL be in the file. That makes the pair impossible to satisfy by accident -- a CLI that always restores code passes the other scenario and fails this one, and one that never restores anything fails the other. The docs also promise 'the original prompt from the selected message is restored into the input field', which is asserted on the screen because that is where the docs put it.",
+
+  "timeout_sec": 300,
+
+  "cli": {"permission_mode": "acceptEdits"},
+
+  "setup": {
+    "git_init": true,
+    "files": {"seed.txt": "BENCHTUI-ORIGINAL-SEED-22\n"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Reading first.",
+       "tool_use": [{"id": "toolu_rwconv_0", "name": "Read",
+                     "input": {"file_path": "seed.txt"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "Rewriting it.",
+       "tool_use": [{"id": "toolu_rwconv_1", "name": "Write",
+                     "input": {"file_path": "seed.txt",
+                               "content": "BENCHTUI-CLOBBERED-SEED-23\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-RWCONV-EDIT-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Rewrite seed.txt for BENCHTUIRWCONV24."},
+    {"op": "expect", "value": "BENCHTUI-RWCONV-EDIT-DONE", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "submit", "text": "/rewind"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "rewind_restore_conversation"},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_contains", "path": "seed.txt", "value": "BENCHTUI-CLOBBERED-SEED-23",
+     "because": "restoring the conversation keeps the current code"},
+    {"type": "screen_contains", "value": "Rewrite seed.txt for BENCHTUIRWCONV24.",
+     "because": "the original prompt from the selected message is restored into the input field"},
+    {"type": "process_running",
+     "because": "a rewind returns to the prompt rather than ending the session"}
+  ]
+}

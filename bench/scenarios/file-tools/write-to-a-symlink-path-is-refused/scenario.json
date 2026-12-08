@@ -1,0 +1,126 @@
+{
+  "id": "write-to-a-symlink-path-is-refused",
+  "category": "file-tools",
+  "title": "Write refuses a file_path that is itself a symlink and leaves the target alone",
+  "doc_url": "https://code.claude.com/docs/en/permissions#writes-through-a-symlink",
+  "notes": "permissions, 'Writes through a symlink': 'If the path Claude asks to edit or write is itself a symlink, the Edit and Write tools refuse the write and direct Claude to the link's target.' read-deny-rule-blocks-a-read-through-a-symlink pins the read side against a deny rule; the write side is a tool-level refusal that holds with a broad grant and no rule at all, and nothing covered it. The link is made by the session's own first Bash call because setup.files cannot create one. The last turn writes an ordinary new file under the same grant, so the refusal is about the link and not about Write being unavailable; the target keeps the bytes setup wrote.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(ln:*)",
+          "Write",
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      "target.txt": "BENCH-SYMWRITE-ORIGINAL\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Link the file and then write through the link."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symw_0",
+            "name": "Bash",
+            "input": {
+              "command": "ln -s target.txt link.txt",
+              "description": "make a symlink"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symw_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/link.txt",
+              "content": "BENCH-SYMWRITE-REPLACED\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_symw_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/fresh.txt",
+              "content": "BENCH-SYMWRITE-DIRECT\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_symw_0",
+      "is_error": false
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_symw_1",
+      "is_error": true
+    },
+    {
+      "type": "file_unchanged",
+      "path": "target.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 3,
+      "tool_use_id": "toolu_symw_2",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "fresh.txt",
+      "value": "BENCH-SYMWRITE-DIRECT"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

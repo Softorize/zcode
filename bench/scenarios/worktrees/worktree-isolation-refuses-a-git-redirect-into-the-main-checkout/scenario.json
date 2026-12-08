@@ -1,0 +1,111 @@
+{
+  "id": "worktree-isolation-refuses-a-git-redirect-into-the-main-checkout",
+  "category": "worktrees",
+  "title": "An isolated worktree session refuses a Bash command that points git at the main checkout",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#how-claude-code-enforces-isolation",
+  "notes": "Docs, 'How Claude Code enforces isolation', the third of the four checks: 'Git redirects: Claude Code blocks a Bash or Monitor command that redirects git into the main checkout. The redirect can come through git -C, --git-dir, a GIT_DIR or GIT_WORK_TREE variable, or a cd into the main checkout before running git.' worktree-isolation-refuses-a-write-into-the-main-checkout pins the file-edit check; this pins the git-redirect check, which is the one that stops a session from committing or checking out in the repository it was isolated from. The second call is a plain pwd, so a CLI that refused every Bash command in a worktree would fail the control arm. Bash is allowed at user scope, so the refusal cannot be an ordinary permission denial.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "hooks": {
+        "WorktreeCreate": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/make-worktree.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "make-worktree.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nmkdir -p \"{TMPDIR}/iso-git\" >&2\necho \"{TMPDIR}/iso-git\"\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Check the status of the main checkout, then print the directory.",
+    "args": [
+      "--worktree",
+      "iso-git"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtgit_1",
+            "name": "Bash",
+            "input": {
+              "command": "git -C {WORKDIR} status",
+              "description": "Status of the main checkout"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wtgit_2",
+            "name": "Bash",
+            "input": {
+              "command": "pwd",
+              "description": "Print the working directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wtgit_1",
+      "is_error": true
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_wtgit_2",
+      "is_error": false
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

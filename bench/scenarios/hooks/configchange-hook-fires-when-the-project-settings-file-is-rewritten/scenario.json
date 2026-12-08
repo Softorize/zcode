@@ -1,0 +1,61 @@
+{
+  "id": "configchange-hook-fires-when-the-project-settings-file-is-rewritten",
+  "category": "hooks",
+  "title": "A ConfigChange hook fires when a tool call rewrites the project settings file mid-session",
+  "doc_url": "https://code.claude.com/docs/en/hooks#configchange",
+  "notes": "hooks: ConfigChange 'Runs when a configuration file changes during a session. Use this to audit settings changes, enforce security policies, or block unauthorized modifications to configuration files', with the project_settings matcher firing when '.claude/settings.json changes'. 'ConfigChange hooks receive source and optionally file_path.' A tool call that rewrites the file is the deterministic headless form of a mid-session change; the second tool call gives the watcher room before the run ends. The payload assertion reads the documented field names and the matcher this scenario selected, so a CLI that fires the event with the wrong source fails. This is the only event that sees configuration being changed under a running session, and nothing covered it.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/configchange.sh": {
+        "text": "#!/bin/sh\ncat > '{WORKDIR}/configchange.json'\nprintf 'ConfigChange\\n' >> '{WORKDIR}/configchange.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "ConfigChange": [
+        {"matcher": "project_settings", "hooks": [{"type": "command", "command": "{WORKDIR}/configchange.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Rewrite the project settings, wait, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_cfg_1", "name": "Bash",
+           "input": {"command": "cp {PROJECT_SETTINGS_FILE} {WORKDIR}/settings-before.json && printf '%s' \"$(cat {PROJECT_SETTINGS_FILE})\" | sed 's/\"hooks\"/\"hooks\"/' > {WORKDIR}/tmp-settings.json && printf '\\n' >> {WORKDIR}/tmp-settings.json && cp {WORKDIR}/tmp-settings.json {PROJECT_SETTINGS_FILE}", "description": "Rewrite the project settings file"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_cfg_2", "name": "Bash",
+           "input": {"command": "sleep 3", "description": "Give the watcher room"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Settings rewritten.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "hook_fired", "path": "{WORKDIR}/configchange.log", "contains": "ConfigChange"},
+    {"type": "file_contains", "path": "{WORKDIR}/configchange.json", "value": "\"hook_event_name\":\"ConfigChange\""},
+    {"type": "file_contains", "path": "{WORKDIR}/configchange.json", "value": "\"source\":\"project_settings\""},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

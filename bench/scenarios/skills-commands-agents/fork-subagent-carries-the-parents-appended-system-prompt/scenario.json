@@ -1,0 +1,87 @@
+{
+  "id": "fork-subagent-carries-the-parents-appended-system-prompt",
+  "category": "skills-commands-agents",
+  "title": "--append-system-prompt text reaches a fork, which reuses the parent's system prompt",
+  "doc_url": "https://code.claude.com/docs/en/sub-agents#fork-the-current-conversation",
+  "notes": "sub-agents, 'How forks differ from other subagents': 'System prompt and tools | Fork: Same as the parent conversation | Non-fork subagent: From the subagent's definition file'. --append-system-prompt appends to the main conversation's system prompt, which append-system-prompt-flag already pins for request 0; the documented consequence for a fork is that the same text is in the fork's request too, because the fork does not build a system prompt of its own. A definition-file subagent would not carry it, so this is the arm that distinguishes 'the fork reuses the parent's prompt' from 'the fork builds one like any other subagent'.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation to draft the summary.",
+    "args": [
+      "--append-system-prompt",
+      "APPEND-MAIN-4D71 keep answers to one line."
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_sys_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-6E22 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-REPLY-1B58",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "APPEND-MAIN-4D71",
+      "where": "system",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "APPEND-MAIN-4D71",
+      "where": "system",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_fork_sys_1",
+      "is_error": false,
+      "content_contains": "FORK-REPLY-1B58"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

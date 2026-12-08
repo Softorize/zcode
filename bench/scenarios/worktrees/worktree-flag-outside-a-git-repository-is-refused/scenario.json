@@ -1,0 +1,48 @@
+{
+  "id": "worktree-flag-outside-a-git-repository-is-refused",
+  "category": "worktrees",
+  "title": "--worktree in a directory that is not a git checkout fails before any model request",
+  "doc_url": "https://code.claude.com/docs/en/worktrees#can-only-use-worktree-in-a-git-repository",
+  "notes": "worktrees.md, 'Can only use --worktree in a git repository': 'This error means you passed --worktree in a directory that isn't a git checkout, and no WorktreeCreate hook is active.' There is no git_init here and no hook, so the launch has nowhere to put a worktree and must stop: the run exits non-zero and spends nothing, which is what request_count 0 pins. A CLI that ignored the flag would run the prompt in the plain directory and exit 0.",
+  "setup": {
+    "files": {
+      "keep.txt": "BENCH-WTNOGIT-7E24\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--worktree",
+      "benchnogit"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Should not run.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "not_equals": 0
+    },
+    {
+      "type": "request_count",
+      "kind": "any",
+      "equals": 0
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".claude/worktrees/benchnogit"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

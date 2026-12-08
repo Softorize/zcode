@@ -1,0 +1,89 @@
+{
+  "id": "output-style-instructions-reach-a-fork",
+  "category": "memory-instructions",
+  "title": "A selected output style's instructions are in a forked subagent's request",
+  "doc_url": "https://code.claude.com/docs/en/output-styles#how-output-styles-work",
+  "notes": "output-styles, 'How output styles work': 'Output styles apply to the main conversation and to a fork, which inherits the parent's whole conversation and system prompt. Other subagents run their own system prompt, so styles don't change how they respond.' This is the fork half of that sentence; output-style-instructions-do-not-reach-a-subagent is the other half, and the two together are what make the sentence a boundary rather than a blanket. Same style fixture as output-style-instructions-sent, with the marker required in the nested request this time.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "outputStyle": "BenchForkStyle"
+    },
+    "files": {
+      ".claude/output-styles/bench-fork-style.md": "---\nname: BenchForkStyle\ndescription: A bench harness style for the fork boundary\nkeep-coding-instructions: true\n---\n\nFollow the bench house style, codename MI-OUTSTYLE-FORK-7B35.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fork the conversation to draft the summary."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_fork_style_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "fork",
+              "description": "Fork the conversation",
+              "prompt": "FORK-PROMPT-STYLE-9C04 draft the summary and stop.",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "FORK-REPLY-STYLE-2D88",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Top-level finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-OUTSTYLE-FORK-7B35",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-OUTSTYLE-FORK-7B35",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_fork_style_1",
+      "is_error": false,
+      "content_contains": "FORK-REPLY-STYLE-2D88"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 75
+    }
+  ]
+}

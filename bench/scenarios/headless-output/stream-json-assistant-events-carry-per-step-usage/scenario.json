@@ -1,0 +1,87 @@
+{
+  "id": "stream-json-assistant-events-carry-per-step-usage",
+  "category": "headless-output",
+  "title": "Every assistant event reports its own step's usage, not the run total",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/cost-tracking",
+  "notes": "Documented twice over: 'each step produces assistant messages ... with an id and a usage object with token counts', and separately 'the result message provides the cumulative estimate'. The two are different quantities, so the stream has to carry both -- per-step on each assistant event, cumulative on the result envelope. A CLI that attaches usage only to the last assistant event, or attaches the running total there, gives a host no way to attribute spend to a step. Each turn's mock usage is distinct and input tokens are the only count asserted per step, because the docs call per-step output_tokens a placeholder read at message_start. The id is asserted present but never matched, since it is the CLI's own.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "allow": ["Bash(echo:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Echo the marker and report it."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_perstep_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo per-step-usage-marker-B41C",
+              "description": "Echo the marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 1201,
+          "output_tokens": 17,
+          "cache_creation_input_tokens": 64,
+          "cache_read_input_tokens": 0
+        }
+      },
+      {
+        "type": "assistant",
+        "text": "Echoed per-step-usage-marker-B41C.",
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 1450,
+          "output_tokens": 9,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 1265
+        }
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_jsonl"},
+    {"type": "request_count", "equals": 2},
+
+    {"type": "json_path", "path": "$.type", "equals": "assistant", "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.content[0].type", "equals": "tool_use", "jsonl_line": -4},
+    {"type": "json_path_type", "path": "$.message.id", "is": "string", "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.usage.input_tokens", "equals": 1201, "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.usage.cache_creation_input_tokens", "equals": 64, "jsonl_line": -4},
+    {"type": "json_path", "path": "$.message.usage.cache_read_input_tokens", "equals": 0, "jsonl_line": -4},
+
+    {"type": "json_path", "path": "$.type", "equals": "assistant", "jsonl_line": -2},
+    {"type": "json_path", "path": "$.message.content[0].type", "equals": "text", "jsonl_line": -2},
+    {"type": "json_path_type", "path": "$.message.id", "is": "string", "jsonl_line": -2},
+    {"type": "json_path", "path": "$.message.usage.input_tokens", "equals": 1450, "jsonl_line": -2},
+    {"type": "json_path", "path": "$.message.usage.cache_read_input_tokens", "equals": 1265, "jsonl_line": -2},
+
+    {"type": "json_path", "path": "$.type", "equals": "result", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.subtype", "equals": "success", "jsonl_line": -1},
+    {"type": "json_path", "path": "$.usage.input_tokens", "equals": 2651, "jsonl_line": -1},
+    {"type": "json_path", "path": "$.usage.cache_creation_input_tokens", "equals": 64, "jsonl_line": -1},
+    {"type": "json_path", "path": "$.usage.cache_read_input_tokens", "equals": 1265, "jsonl_line": -1},
+
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

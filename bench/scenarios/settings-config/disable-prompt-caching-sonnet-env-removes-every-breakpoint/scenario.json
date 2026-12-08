@@ -1,0 +1,66 @@
+{
+  "id": "disable-prompt-caching-sonnet-env-removes-every-breakpoint",
+  "category": "settings-config",
+  "title": "DISABLE_PROMPT_CACHING_SONNET removes the cache breakpoints on a Sonnet run",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Environment variable reference: 'DISABLE_PROMPT_CACHING_SONNET | Set to 1 to disable prompt caching for the default Sonnet model'. disable-prompt-caching-env-removes-every-breakpoint pins the blanket switch; the per-model arms are what an operator reaches for when one model's cache behaviour is the problem, and a CLI that only reads the blanket name silently keeps paying for cache writes. The run is on the sonnet alias pinned with ANTHROPIC_DEFAULT_SONNET_MODEL, which is how sonnet-alias-resolves-to-pinned-model-env fixes the id the mock answers for.",
+  "model": "sonnet",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-5-20250929",
+      "DISABLE_PROMPT_CACHING_SONNET": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "equals": "claude-sonnet-4-5-20250929"
+    },
+    {
+      "type": "request_cache_control",
+      "where": "system",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "request_cache_control",
+      "where": "messages",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "request_cache_control",
+      "where": "tools",
+      "request_index": 0,
+      "max": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

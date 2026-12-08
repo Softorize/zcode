@@ -5,6 +5,8 @@ const clock = @import("../core/clock.zig");
 const http_common = @import("../providers/common.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const spinner_glyph = @import("../core/spinner_glyph.zig");
+const streaming_child = @import("../core/streaming_child.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
 const THINKING_INPUT_POLL_INTERVAL_NS: u64 = 8 * std.time.ns_per_ms;
@@ -32,9 +34,36 @@ fn currentGlyphSet() [spinner_glyph.SET_LEN][]const u8 {
     return spinner_glyph.defaultCharacters(term, is_darwin);
 }
 
+/// A block of lines appended as one unit, named so it can be taken back
+/// later -- Ctrl+O's expanded tool detail.
+///
+/// It is a pair of positions in the transcript's LIFETIME, not indices and
+/// not a count from either end, because neither of those survives the two
+/// things that happen between appending a block and collapsing it: the front
+/// evicts once `max_lines` is reached (so a saved `lines.items.len`, and the
+/// difference between two of them, name different rows afterwards -- when the
+/// transcript is already full the difference is a flat zero), and a turn can
+/// append under the block (so "the last N lines" is somebody else's content).
+pub const LineSpan = struct {
+    /// Lifetime position of the first line in the block.
+    start: usize = 0,
+    /// One past the lifetime position of the last line.
+    end: usize = 0,
+
+    pub const none: LineSpan = .{ .start = 0, .end = 0 };
+
+    pub fn isEmpty(self: LineSpan) bool {
+        return self.end <= self.start;
+    }
+};
+
 pub const UiTranscript = struct {
     lines: std.array_list.Managed([]u8),
     max_lines: usize,
+    /// How many lines have left the transcript from the front over its
+    /// lifetime (front eviction, plus `clear`). `evicted + index` is a line's
+    /// lifetime position, which is what a `LineSpan` records.
+    evicted: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_lines: usize) UiTranscript {
         return .{
@@ -53,7 +82,18 @@ pub const UiTranscript = struct {
     /// doesn't share screen space with the cheat-sheet banner.
     pub fn clear(self: *UiTranscript, allocator: std.mem.Allocator) void {
         for (self.lines.items) |line| allocator.free(line);
+        // Everything that was here left from the front as far as lifetime
+        // positions are concerned, so `end()` stays monotonic and any span
+        // recorded before the clear now names rows that are gone -- which is
+        // the truth, and makes `removeSpan` on a stale span a no-op.
+        self.evicted += self.lines.items.len;
         self.lines.clearRetainingCapacity();
+    }
+
+    /// One past the lifetime position of the last line: the `start` a block
+    /// appended next would get.
+    pub fn end(self: *const UiTranscript) usize {
+        return self.evicted + self.lines.items.len;
     }
 
     pub fn appendLine(self: *UiTranscript, allocator: std.mem.Allocator, line: []const u8) !void {
@@ -75,7 +115,37 @@ pub const UiTranscript = struct {
                 const dropped = self.lines.orderedRemove(0);
                 allocator.free(dropped);
             }
+            self.evicted += overflow;
         }
+    }
+
+    /// Drop the lines a `LineSpan` names, and report how many were still
+    /// there to drop. Whatever of the span has already been evicted from the
+    /// front is simply not there to remove, and a span from before a `clear`
+    /// removes nothing.
+    ///
+    /// The span is CONSUMED -- reset to `.none` -- because removing lines
+    /// from the middle shifts the lifetime positions of every line after
+    /// them. A span recorded before this call would therefore name the wrong
+    /// rows, including this span itself on a second call, so only one span
+    /// may be live at a time: record a span, remove it, record the next. A
+    /// span recorded AFTER this call is unaffected, since `end()` moves down
+    /// with the lines.
+    pub fn removeSpan(self: *UiTranscript, allocator: std.mem.Allocator, span_ref: *LineSpan) usize {
+        const span = span_ref.*;
+        span_ref.* = .none;
+        if (span.isEmpty()) return 0;
+        const lo_pos = @max(span.start, self.evicted);
+        const hi_pos = @min(span.end, self.end());
+        if (hi_pos <= lo_pos) return 0;
+        const lo = lo_pos - self.evicted;
+        const hi = hi_pos - self.evicted;
+        var i = hi;
+        while (i > lo) : (i -= 1) {
+            const dropped = self.lines.orderedRemove(i - 1);
+            allocator.free(dropped);
+        }
+        return hi - lo;
     }
 
     pub fn appendText(self: *UiTranscript, allocator: std.mem.Allocator, text: []const u8) !void {
@@ -124,6 +194,15 @@ pub const SpinnerState = struct {
     stream_buf: [4096]u8 = undefined,
     stream_buf_len: usize = 0,
     stream_last_flush_ns: i128 = 0,
+    /// When the last streamed chunk was appended to `stream_buf`. Read by
+    /// `repl_agent.repaintStalledStreamLine` to tell "the model is still
+    /// producing this line" from "this line is all there is going to be for
+    /// a while".
+    stream_last_chunk_ns: i128 = 0,
+    /// How many bytes of an UNSTYLED preview of the unfinished line are on
+    /// screen; 0 when none is. The real flush erases the preview before
+    /// emitting the styled line, so it never survives into the transcript.
+    stream_partial_painted_len: usize = 0,
     stream_transcript_buf: [32768]u8 = undefined,
     stream_transcript_len: usize = 0,
     /// Scroll offset adjusted by arrow keys during agent work (for fullscreen)
@@ -250,6 +329,99 @@ pub const SpinnerState = struct {
         return true;
     }
 
+    /// Take every pending prompt back OUT of the queue and into the input
+    /// buffer. Caller MUST hold self.mutex. Returns false when nothing was
+    /// queued, in which case the caller should let the key keep its other
+    /// meaning.
+    ///
+    /// Documented under "Take back what you queued": "Press `Up` from the
+    /// first line of the input box to take back the queued messages and
+    /// commands. Claude Code removes them from the queue and puts them in the
+    /// input box ... Edit the text and press `Enter` to queue it again as one
+    /// entry, or clear the input box to drop it."
+    /// (code.claude.com/docs/en/interactive-mode)
+    ///
+    /// This lives on the spinner rather than in the composer's key loop
+    /// because a message queued MID-TURN never reaches that loop: the
+    /// composer is blocked inside `handler.call` for the whole turn and
+    /// `pollInputDuringThinking` is then the only keyboard reader, so both
+    /// the entries to take back and the Up that asks for it arrive here.
+    /// `src/cli/repl.zig`'s `.history_prev` arm records the same thing from
+    /// the other side.
+    ///
+    /// Everything pending comes back as ONE input-box text, newline
+    /// separated, which is what "press Enter to queue it again as one entry"
+    /// describes. A draft already half-typed in the box is kept after the
+    /// taken-back text instead of being overwritten, so a take-back can
+    /// never destroy work. "From the first line" needs no test here: Enter
+    /// in this buffer enqueues rather than inserting a newline, so a draft
+    /// typed during a turn can only ever be one line.
+    ///
+    /// This is the one thing that puts a newline in `queued_input`, and it
+    /// retires the "no newline in there" assumption everything reading that
+    /// buffer used to be able to make. The two that cared: the in-turn
+    /// preview on the composer row goes through `buildOneRowPreview`, and
+    /// Ctrl+U through `deleteToLineStartLocked`.
+    pub fn takeBackQueuedPromptsLocked(self: *SpinnerState) bool {
+        if (self.prompt_queue_count == 0) return false;
+
+        // Copied out first: the rebuild below writes over queued_input.
+        var draft: [QUEUED_PROMPT_CAP]u8 = undefined;
+        const draft_len = @min(self.queued_input_len, draft.len);
+        @memcpy(draft[0..draft_len], self.queued_input[0..draft_len]);
+
+        var out_len: usize = 0;
+        var i: usize = 0;
+        while (i < self.prompt_queue_count) : (i += 1) {
+            if (out_len > 0 and out_len < self.queued_input.len) {
+                self.queued_input[out_len] = '\n';
+                out_len += 1;
+            }
+            const entry = self.prompt_queue[i][0..self.prompt_queue_lens[i]];
+            const take = @min(self.queued_input.len - out_len, entry.len);
+            @memcpy(self.queued_input[out_len..][0..take], entry[0..take]);
+            out_len += take;
+        }
+        if (draft_len > 0) {
+            if (out_len > 0 and out_len < self.queued_input.len) {
+                self.queued_input[out_len] = '\n';
+                out_len += 1;
+            }
+            const take = @min(self.queued_input.len - out_len, draft_len);
+            @memcpy(self.queued_input[out_len..][0..take], draft[0..take]);
+            out_len += take;
+        }
+        self.queued_input_len = out_len;
+
+        i = 0;
+        while (i < self.prompt_queue_count) : (i += 1) self.prompt_queue_lens[i] = 0;
+        self.prompt_queue_count = 0;
+        return true;
+    }
+
+    /// "`Ctrl+U` | Delete from cursor to line start"
+    /// (code.claude.com/docs/en/interactive-mode), applied to the buffer the
+    /// spinner keeps while a turn is running. Caller MUST hold self.mutex.
+    ///
+    /// That buffer is append-only -- it has no cursor -- so the cursor is its
+    /// end and "to line start" is everything after the last newline. Until
+    /// `takeBackQueuedPromptsLocked` existed it could not contain one (Enter
+    /// enqueues instead of inserting a newline, and only bytes >= 0x20 are
+    /// appended), and for a single-line draft this still clears the whole
+    /// box, which is what "clear the input box to drop it" asks for. When the
+    /// box already ends on a line start, the newline before it goes too, so
+    /// repeated presses always reach an empty box instead of stalling on a
+    /// bare separator and leaving a taken-back message impossible to drop.
+    pub fn deleteToLineStartLocked(self: *SpinnerState) void {
+        const buf = self.queued_input[0..self.queued_input_len];
+        if (buf.len == 0) return;
+        if (std.mem.findScalarLast(u8, buf, '\n')) |nl| {
+            self.queued_input_len = if (nl + 1 == buf.len) nl else nl + 1;
+        } else {
+            self.queued_input_len = 0;
+        }
+    }
+
     /// Pop the front-of-queue prompt, shift the rest forward, and
     /// return an owned copy of the popped bytes. Returns null when
     /// the queue is empty. Caller owns the returned slice.
@@ -325,6 +497,10 @@ pub const SpinnerState = struct {
         self.queued_input_submitted.store(false, .release);
         self.stream_md_state = repl_markdown.MarkdownRenderState{};
         self.stream_filter = .{};
+        self.stream_last_chunk_ns = 0;
+        // No preview of the previous turn's line can be outstanding once this
+        // turn starts, so the next real flush must not try to erase one.
+        self.stream_partial_painted_len = 0;
         self.last_tool_block_hash = 0;
         self.last_tool_block_repeats = 0;
         // Clear the previous turn's spinner tip; the main thread sets a fresh
@@ -512,6 +688,11 @@ pub const SpinnerState = struct {
         const repl_agent = @import("repl_agent.zig");
         repl_agent.flushStreamToScreen(self);
     }
+
+    pub fn repaintStalledStreamLine(self: *SpinnerState) void {
+        const repl_agent = @import("repl_agent.zig");
+        repl_agent.repaintStalledStreamLine(self);
+    }
 };
 
 pub const ThinkingSpinner = struct {
@@ -618,6 +799,11 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
                 state.write_mutex.lock(rt.io) catch {};
                 if (state.stream_buf_len > 0) {
                     state.flushStreamBuf();
+                    // flushStreamBuf stops at the last newline, so a reply
+                    // that has not produced one yet leaves the buffer full
+                    // and the screen empty. Show it anyway once the stream
+                    // goes quiet mid-line.
+                    state.repaintStalledStreamLine();
                 }
                 state.write_mutex.unlock(rt.io);
             }
@@ -667,9 +853,11 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
         if (is_default_label and tool_count == 0 and elapsed_ms >= 5_000 and scroll_delta == 0) {
             latest = "waiting for model response";
         }
-        var queued_preview_buf: [80]u8 = undefined;
-        const queued_preview_len = @min(state.queued_input_len, queued_preview_buf.len);
-        if (has_queued) @memcpy(queued_preview_buf[0..queued_preview_len], state.queued_input[0..queued_preview_len]);
+        // Snapshot the raw bytes under the lock; flattening them into the one
+        // row the preview owns is pure and happens after the unlock, below.
+        var queued_raw_buf: [512]u8 = undefined;
+        const queued_raw_len = if (has_queued) @min(state.queued_input_len, queued_raw_buf.len) else 0;
+        if (queued_raw_len > 0) @memcpy(queued_raw_buf[0..queued_raw_len], state.queued_input[0..queued_raw_len]);
         // Snapshot the passive spinner tip (Phase 14.13) under the same lock.
         var tip_snap_buf: [200]u8 = undefined;
         const tip_snap_len: usize = state.tip_len;
@@ -735,8 +923,19 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
             const rows = terminalRows();
             const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
             const input_row = if (rows > margin + 2) rows - margin - 2 else 1;
-            var qbuf: [256]u8 = undefined;
-            const qline = std.fmt.bufPrint(&qbuf, "\x1b7\x1b[{d};3H\x1b[36m{s}\x1b[0m\x1b[K\x1b8", .{ input_row, queued_preview_buf[0..queued_preview_len] }) catch "";
+            // One row, whatever is in the buffer: a take-back joins the
+            // queued entries with newlines, and this is written at an
+            // absolute position on a row the composer owns, so an LF or an
+            // over-wide line would land the rest of the text on the status
+            // row below -- every frame until the turn ends.
+            var queued_preview_buf: [384]u8 = undefined;
+            const queued_preview = buildOneRowPreview(
+                &queued_preview_buf,
+                queued_raw_buf[0..queued_raw_len],
+                queuedPreviewCols(terminalCols()),
+            );
+            var qbuf: [512]u8 = undefined;
+            const qline = std.fmt.bufPrint(&qbuf, "\x1b7\x1b[{d};3H\x1b[36m{s}\x1b[0m\x1b[K\x1b8", .{ input_row, queued_preview }) catch "";
             if (qline.len > 0) _ = std.c.write(std.Io.File.stdout().handle, (qline).ptr, (qline).len);
         }
         state.write_mutex.unlock(rt.io);
@@ -760,6 +959,81 @@ fn sleepWithInputPolling(done: *std.atomic.Value(bool), state: *SpinnerState, du
     }
 }
 
+/// Does this key, pressed while the agent is working, abort the in-flight
+/// turn?
+///
+/// Documented, and both halves are single-press:
+///   * "`Esc` | Interrupt Claude, or close a dialog | Stop the current
+///     response or tool call mid-turn so you can redirect."
+///   * "`Ctrl+C` | Interrupt, or clear input | Interrupts a running
+///     operation."
+/// (code.claude.com/docs/en/interactive-mode, General controls.)
+///
+/// The press count is deliberately not an input. A bare Esc used to need
+/// `count >= 2`, so the first press only printed "press Esc or Ctrl+C again to
+/// cancel" and the turn ran to completion -- the reply it was told to abandon
+/// still arrived, was still billed and still landed in the transcript. The
+/// second Esc has its own documented job ("`Esc` + `Esc` | Clear input draft,
+/// or rewind"), so it was never a confirmation of the first.
+///
+/// Pure: the caller owns the counter, the write and the cancel.
+fn thinkingKeyInterruptsTurn(is_cancel_key: bool, is_bare_escape: bool) bool {
+    return is_cancel_key or is_bare_escape;
+}
+
+/// How long `pollInputDuringThinking` waits for the rest of an escape
+/// sequence before concluding the Escape byte was BARE, split into rounds.
+///
+/// A single 30 ms window was good enough while a bare Esc merely printed
+/// "[press Esc or Ctrl+C again to cancel]" and the cancel needed a second
+/// press: a false positive cost one stray hint line. One Esc now cancels the
+/// turn outright -- `cancel_requested` plus `http_common.requestCancel(.hard)`,
+/// which kills the provider's curl child -- so the same false positive
+/// silently destroys a reply nobody asked to abandon. Any CSI sequence whose
+/// bytes straggle across the window reads as a bare Escape: an arrow key, a
+/// mouse-wheel event or a Kitty-encoded key over ssh, tmux or a loaded pty.
+///
+/// So the predicate is made as strong as the action it feeds: the wait is
+/// re-polled until the whole budget is spent, and only an entirely empty
+/// budget counts as bare. A sequence that arrives on time still costs just
+/// the first round, and a genuinely bare Esc costs the full budget once --
+/// imperceptible next to the turn it is cancelling. The single-press
+/// semantics are unchanged (`thinkingKeyInterruptsTurn`); this tightens only
+/// what gets to call itself a press.
+const ESC_FOLLOWUP_ROUND_MS: i32 = 30;
+const ESC_FOLLOWUP_ROUNDS: usize = 5;
+
+/// Is stdin still silent after the whole follow-up budget, i.e. was the
+/// Escape really bare?
+///
+/// `poll_once` answers "did a byte become ready within `timeout_ms`?" and is
+/// a parameter so the budget logic is testable without a pty. It is polled at
+/// most `ESC_FOLLOWUP_ROUNDS` times and stops at the first ready round, so an
+/// ordinary escape sequence pays nothing for the longer budget.
+fn bareEscapeConfirmed(
+    ctx: *anyopaque,
+    poll_once: *const fn (ctx: *anyopaque, timeout_ms: i32) bool,
+) bool {
+    var round: usize = 0;
+    while (round < ESC_FOLLOWUP_ROUNDS) : (round += 1) {
+        if (poll_once(ctx, ESC_FOLLOWUP_ROUND_MS)) return false;
+    }
+    return true;
+}
+
+/// `bareEscapeConfirmed`'s real poll: one `poll(2)` on stdin for `timeout_ms`.
+/// `ctx` is unused (the fd is process-global); it exists so the fake in the
+/// test can carry state through the same signature.
+fn pollStdinReadable(ctx: *anyopaque, timeout_ms: i32) bool {
+    _ = ctx;
+    var fds = [1]std.posix.pollfd{.{
+        .fd = std.Io.File.stdin().handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    return (std.posix.poll(&fds, timeout_ms) catch 0) != 0;
+}
+
 /// Non-blocking poll of stdin for ESC, Ctrl+C, arrow keys, and typed text
 /// while the agent is working. Called from both the idle (spinner) path
 /// and the streaming path so interrupts work in all thinking states.
@@ -781,15 +1055,29 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     const is_escape = byte[0] == 0x1b;
     var is_bare_escape = false;
 
+    // Ctrl+B: "Press Ctrl+B to move a regular Bash tool invocation to the
+    // background ... Claude Code can respond to new prompts while the command
+    // continues executing" (code.claude.com/docs/en/interactive-mode).
+    //
+    // It has to be handled HERE and nowhere else: while a tool call is in
+    // flight this poll is the only thing reading the keyboard, so a chord the
+    // prompt's own input loop owns is simply never seen. `requestBackground`
+    // is read by the `streaming_child.run` loop that is driving the command.
+    if (byte[0] == 0x02) {
+        streaming_child.requestBackground();
+        state.write_mutex.lock(rt.io) catch {};
+        const msg = "\r\x1b[2K\x1b[33m[moving the command to the background]\x1b[0m\n";
+        _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+        state.write_mutex.unlock(rt.io);
+        return;
+    }
+
     if (is_escape) {
-        // Check if bare Escape (no CSI follow-up within 30ms)
-        var poll2 = [1]std.posix.pollfd{.{
-            .fd = std.Io.File.stdin().handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready2 = std.posix.poll(&poll2, 30) catch 0;
-        if (ready2 == 0) {
+        // Bare Escape only when the WHOLE follow-up budget stayed empty --
+        // see `ESC_FOLLOWUP_ROUND_MS` for why one 30 ms window is no longer
+        // enough now that a single press cancels the turn.
+        var poll_token: u8 = 0;
+        if (bareEscapeConfirmed(@ptrCast(&poll_token), pollStdinReadable)) {
             is_bare_escape = true;
         } else {
             // Read the rest of the escape sequence (arrow keys, mouse, Kitty keys).
@@ -842,6 +1130,26 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                 // Kitty bare Escape: cp=27
                 if (cp == 27) {
                     is_bare_escape = true;
+                }
+            }
+            if (seq_n >= 2 and seq_buf[0] == '[' and seq_buf[1] == 'A') {
+                // Up takes the queue back before it means "scroll". See
+                // `takeBackQueuedPromptsLocked` for the documented
+                // behaviour and for why the answer has to be given here.
+                // With nothing queued Up falls through to the scroll
+                // handling below, which is its other documented job.
+                state.mutex.lock(rt.io) catch {};
+                const took_back = state.takeBackQueuedPromptsLocked();
+                state.mutex.unlock(rt.io);
+                if (took_back) {
+                    // Nothing is pending any more, so the main loop must
+                    // not be told a queued prompt is waiting for it.
+                    state.queued_input_submitted.store(false, .release);
+                    const msg = "\r\x1b[2K\x1b[36m[queue taken back into the input]\x1b[0m";
+                    state.write_mutex.lock(rt.io) catch {};
+                    _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
+                    state.write_mutex.unlock(rt.io);
+                    return;
                 }
             }
             if (seq_n >= 2 and seq_buf[0] == '[') {
@@ -940,7 +1248,25 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         return;
     }
 
-    if (is_cancel_key or is_bare_escape) {
+    if (thinkingKeyInterruptsTurn(is_cancel_key, is_bare_escape)) {
+        // ONE Esc interrupts the turn. Documented: "`Esc` | Interrupt Claude,
+        // or close a dialog | Stop the current response or tool call mid-turn
+        // so you can redirect. Claude keeps the work done so far."
+        // (code.claude.com/docs/en/interactive-mode). The second press is what
+        // the docs give its own row to, and it does something else entirely --
+        // "`Esc` + `Esc` | Clear input draft, or rewind" -- so it was never a
+        // confirmation of the first.
+        //
+        // This used to need `count >= 2` for a bare Esc, so a single press
+        // only printed "press Esc or Ctrl+C again to cancel" and the turn ran
+        // to completion. That is not a cosmetic difference: the reply it was
+        // asked to abandon still arrives, is still billed, and still lands in
+        // the transcript. `requestCancel` kills the in-flight curl child
+        // (`providers/common.killActiveChild`), so the bytes after the
+        // interrupt never reach the client at all.
+        //
+        // The press count is still tracked, because the force-exit path above
+        // reads `cancel_requested` and a second Ctrl+C there is the hard exit.
         const now_s = clock.nowSeconds();
         const last = state.last_escape_ts.load(.acquire);
         if (now_s - last > 3) {
@@ -950,20 +1276,13 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         }
         state.last_escape_ts.store(now_s, .release);
 
-        const count = state.escape_press_count.load(.acquire);
-        if (count >= 2 or is_cancel_key) {
-            state.cancel_requested.store(true, .release);
-            // Esc-Esc / Ctrl+C is a hard interrupt: record the reason so the
-            // agent loop's abort path emits the interruption message (task 22.1).
-            http_common.requestCancel(.hard);
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
-            state.write_mutex.unlock(rt.io);
-        } else {
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[press Esc or Ctrl+C again to cancel]\x1b[0m").len);
-            state.write_mutex.unlock(rt.io);
-        }
+        state.cancel_requested.store(true, .release);
+        // Esc / Ctrl+C is a hard interrupt: record the reason so the agent
+        // loop's abort path emits the interruption message (task 22.1).
+        http_common.requestCancel(.hard);
+        state.write_mutex.lock(rt.io) catch {};
+        _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
+        state.write_mutex.unlock(rt.io);
         return;
     }
 
@@ -1004,6 +1323,18 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").len);
             state.write_mutex.unlock(rt.io);
         }
+    } else if (byte[0] == 0x15) {
+        // "`Ctrl+U` | Delete from cursor to line start"
+        // (code.claude.com/docs/en/interactive-mode). It has to work while a
+        // turn is running, not only at an idle prompt: with a taken-back
+        // queue sitting in the input box this is the documented way to
+        // "clear the input box to drop it", so without it a message can be
+        // taken back out of the queue but never actually dropped. See
+        // `deleteToLineStartLocked` for what "to line start" means in a
+        // buffer that may now be several lines deep.
+        state.mutex.lock(rt.io) catch {};
+        state.deleteToLineStartLocked();
+        state.mutex.unlock(rt.io);
     } else if (byte[0] == 0x7f or byte[0] == 0x08) {
         state.mutex.lock(rt.io) catch {};
         if (state.queued_input_len > 0) state.queued_input_len -= 1;
@@ -1785,6 +2116,81 @@ pub fn terminalCols() usize {
     return 100;
 }
 
+/// What a newline becomes in a one-row preview: a visible return mark, so
+/// two taken-back entries read as two entries instead of running together.
+pub const PREVIEW_NEWLINE_MARK = " \xe2\x8f\x8e "; // " <U+23CE> "
+/// What marks a preview that had to drop something.
+pub const PREVIEW_ELLIPSIS = "\xe2\x80\xa6"; // "<U+2026>"
+
+/// Flatten `input` into the ONE terminal row a live preview is allowed to
+/// occupy: every line break becomes `PREVIEW_NEWLINE_MARK`, and the result is
+/// cut to `max_cols` display columns -- on a codepoint boundary -- with
+/// `PREVIEW_ELLIPSIS` appended when anything had to be dropped.
+///
+/// Both callers write their preview at an ABSOLUTE cursor position
+/// (`\x1b[row;colH`) on a row that belongs to something else: the composer's
+/// input row under the spinner, and the stream's content row. Neither sets a
+/// scroll region, so a literal LF or an over-wide line does not merely look
+/// wrong -- it puts the rest of the text on the row below, over the chrome
+/// that lives there, once per spinner frame for the rest of the turn. And
+/// neither input is safe by construction any more: `queued_input` holds
+/// newline-joined text once `takeBackQueuedPromptsLocked` has run, and a
+/// stalled stream line is a whole prose paragraph.
+pub fn buildOneRowPreview(out: []u8, input: []const u8, max_cols: usize) []const u8 {
+    const whole = flattenToOneRow(out, input, max_cols);
+    if (!whole.truncated) return out[0..whole.len];
+    if (out.len <= PREVIEW_ELLIPSIS.len or max_cols < 2) return out[0..0];
+    // Re-flatten with the ellipsis's room reserved rather than walking back
+    // over the last piece, which may be several bytes and two columns wide.
+    const fitted = flattenToOneRow(out[0 .. out.len - PREVIEW_ELLIPSIS.len], input, max_cols - 1);
+    @memcpy(out[fitted.len..][0..PREVIEW_ELLIPSIS.len], PREVIEW_ELLIPSIS);
+    return out[0 .. fitted.len + PREVIEW_ELLIPSIS.len];
+}
+
+/// How much of `input` fitted, and whether anything was left over. Both
+/// bounds matter: zero-width codepoints (combining marks, variation
+/// selectors) consume bytes without consuming columns, so `out` is what stops
+/// those and `max_cols` is what stops everything else.
+fn flattenToOneRow(out: []u8, input: []const u8, max_cols: usize) struct { len: usize, truncated: bool } {
+    var written: usize = 0;
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < input.len) {
+        var piece: []const u8 = undefined;
+        var next: usize = undefined;
+        if (input[i] == '\n' or input[i] == '\r') {
+            piece = PREVIEW_NEWLINE_MARK;
+            next = i + 1;
+            // A CRLF pair, or a blank line, is one break and not two marks.
+            while (next < input.len and (input[next] == '\n' or input[next] == '\r')) next += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(input[i]) catch 1;
+            next = @min(input.len, i + seq_len);
+            piece = input[i..next];
+        }
+        const w = wcwidth.displayWidth(piece);
+        if (cols + w > max_cols or written + piece.len > out.len) {
+            return .{ .len = written, .truncated = true };
+        }
+        @memcpy(out[written..][0..piece.len], piece);
+        written += piece.len;
+        cols += w;
+        i = next;
+    }
+    return .{ .len = written, .truncated = false };
+}
+
+/// Columns the in-turn queued-input preview may use on a `cols`-wide
+/// terminal. It starts at column 3 (inside the composer's left border) and
+/// leaves the last column clear, and it never grows past
+/// `QUEUED_PREVIEW_MAX_COLS` so a wide terminal does not turn the composer
+/// row into a wall of pending text.
+pub fn queuedPreviewCols(cols: usize) usize {
+    return @min(QUEUED_PREVIEW_MAX_COLS, cols -| 4);
+}
+
+const QUEUED_PREVIEW_MAX_COLS: usize = 80;
+
 pub const TAB_WIDTH: usize = 4;
 
 pub fn sanitizeText(input: []const u8, out: []u8) []const u8 {
@@ -1795,6 +2201,32 @@ pub fn sanitizePromptText(input: []const u8, out: []u8) []const u8 {
     var tmp: [16 * 1024]u8 = undefined;
     const clean = sanitizeTextInternal(input, tmp[0..], true, true);
     return normalizeFileUriTokens(clean, out);
+}
+
+/// `sanitizePromptText` with no length ceiling.
+///
+/// The fixed-buffer form above silently truncates at 16 KiB -- both its own
+/// `tmp` and whatever `out` the caller supplied -- because `sanitizeTextInternal`
+/// and `normalizeFileUriTokens` both stop when the output is full. For the hint
+/// lines and labels that is fine, and for the prompt the user is about to SEND
+/// it is not: a large pasted log would be cut off with nothing said. The
+/// submit path uses this variant so what the model gets is what the user
+/// typed.
+///
+/// Sizing is exact rather than guessed: `sanitizeTextInternal` only ever drops
+/// bytes or expands one tab into `TAB_WIDTH` spaces, and
+/// `normalizeFileUriTokens` only ever drops bytes (a percent escape shrinks
+/// three bytes to one).
+pub fn sanitizePromptTextAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    const tmp = try allocator.alloc(u8, input.len * TAB_WIDTH + 1);
+    defer allocator.free(tmp);
+    const clean = sanitizeTextInternal(input, tmp, true, true);
+
+    const scratch = try allocator.alloc(u8, clean.len + 1);
+    defer allocator.free(scratch);
+    const normalized = normalizeFileUriTokens(clean, scratch);
+
+    return allocator.dupe(u8, normalized);
 }
 
 pub fn sanitizeTextInternal(input: []const u8, out: []u8, keep_newlines: bool, trim_edges: bool) []const u8 {
@@ -1896,6 +2328,104 @@ pub fn hexNibble(ch: u8) ?u8 {
 }
 
 const testing = std.testing;
+
+// Bench tui `ctrl-o-toggles-the-transcript-and-returns`: Ctrl+O appends the
+// expanded tool detail and a second press has to take back exactly what it
+// appended -- no more, and nothing that was there before.
+test "removeSpan drops only the block it names" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "kept one");
+    try t.appendLine(allocator, "kept two");
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    try t.appendLine(allocator, "detail c");
+
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try std.testing.expectEqual(@as(usize, 3), t.removeSpan(allocator, &span));
+    try std.testing.expect(span.isEmpty());
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("kept one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("kept two", t.lines.items[1]);
+}
+
+// The Ctrl+O accounting used to measure the block it appended as
+// `lines.items.len` after minus before. A FULL transcript evicts one line
+// from the front for every line appended, so that difference is a flat zero:
+// the second press collapsed nothing and appended a second copy of the whole
+// detail store instead, pushing the real transcript out the front.
+test "a detail block appended to a full transcript is taken back exactly" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 4);
+    defer t.deinit(allocator);
+
+    try t.appendLine(allocator, "turn one");
+    try t.appendLine(allocator, "turn two");
+    try t.appendLine(allocator, "turn three");
+    try t.appendLine(allocator, "turn four");
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    // The transcript was already at its cap, so the append freed nothing up:
+    // the two detail lines are there and two turns were evicted for them.
+    try std.testing.expectEqual(@as(usize, 4), t.lines.items.len);
+
+    try std.testing.expectEqual(@as(usize, 2), t.removeSpan(allocator, &span));
+    for (t.lines.items) |line| {
+        try std.testing.expect(std.mem.indexOf(u8, line, "detail ") == null);
+    }
+    try std.testing.expectEqualStrings("turn three", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn four", t.lines.items[1]);
+}
+
+// Eviction can take part of the block, or all of it, before the second press
+// arrives. What is gone is not removed twice, and the lines that outlived it
+// are left alone.
+test "removeSpan survives the block itself being partly evicted" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 3);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    try t.appendLine(allocator, "detail b");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    try t.appendLine(allocator, "turn after one");
+    try t.appendLine(allocator, "turn after two");
+
+    // "detail a" was evicted to make room; only "detail b" is left of the
+    // block, and the two later lines must survive.
+    try std.testing.expectEqual(@as(usize, 1), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+    try std.testing.expectEqualStrings("turn after one", t.lines.items[0]);
+    try std.testing.expectEqualStrings("turn after two", t.lines.items[1]);
+
+    // Asking again removes nothing rather than eating the survivors: the
+    // span was consumed by the call that removed it.
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 2), t.lines.items.len);
+}
+
+test "removeSpan on a span from before a clear removes nothing" {
+    const allocator = std.testing.allocator;
+    var t = UiTranscript.init(allocator, 0);
+    defer t.deinit(allocator);
+
+    const start = t.end();
+    try t.appendLine(allocator, "detail a");
+    var span: LineSpan = .{ .start = start, .end = t.end() };
+    t.clear(allocator);
+    try t.appendLine(allocator, "fresh session line");
+
+    try std.testing.expectEqual(@as(usize, 0), t.removeSpan(allocator, &span));
+    try std.testing.expectEqual(@as(usize, 1), t.lines.items.len);
+    try std.testing.expectEqualStrings("fresh session line", t.lines.items[0]);
+}
 
 test "deriveThinkingTopicTitle maps common progress text" {
     var out: [96]u8 = undefined;
@@ -2179,6 +2709,170 @@ test "prompt queue supports multiple FIFO slots" {
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
 }
 
+// bench-r26 `up-takes-back-a-queued-message-so-it-is-never-sent`: "Press `Up`
+// from the first line of the input box to take back the queued messages and
+// commands. Claude Code removes them from the queue and puts them in the input
+// box ... Edit the text and press `Enter` to queue it again as one entry, or
+// clear the input box to drop it."  (code.claude.com/docs/en/interactive-mode)
+test "Up takes every queued prompt back into the input box as one entry" {
+    var state: SpinnerState = .{};
+    for ([_][]const u8{ "first", "second" }) |p| {
+        @memcpy(state.queued_input[0..p.len], p);
+        state.queued_input_len = p.len;
+        state.mutex.lock(rt.io) catch {};
+        try testing.expect(state.enqueuePromptFromBufferLocked());
+        state.mutex.unlock(rt.io);
+    }
+    try testing.expectEqual(@as(usize, 2), state.queuedPromptCount());
+
+    state.mutex.lock(rt.io) catch {};
+    const took_back = state.takeBackQueuedPromptsLocked();
+    state.mutex.unlock(rt.io);
+
+    try testing.expect(took_back);
+    // Removed from the queue...
+    try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+    try testing.expect((try state.dequeuePromptOwned(testing.allocator)) == null);
+    // ...and put in the input box, as ONE entry.
+    try testing.expectEqualStrings("first\nsecond", state.queued_input[0..state.queued_input_len]);
+}
+
+test "a take-back keeps a draft already in the input box" {
+    var state: SpinnerState = .{};
+    const queued = "queued line";
+    @memcpy(state.queued_input[0..queued.len], queued);
+    state.queued_input_len = queued.len;
+    state.mutex.lock(rt.io) catch {};
+    try testing.expect(state.enqueuePromptFromBufferLocked());
+    state.mutex.unlock(rt.io);
+
+    // The user started typing something new on top of the queued entry.
+    const draft = "half typed";
+    @memcpy(state.queued_input[0..draft.len], draft);
+    state.queued_input_len = draft.len;
+
+    state.mutex.lock(rt.io) catch {};
+    try testing.expect(state.takeBackQueuedPromptsLocked());
+    state.mutex.unlock(rt.io);
+
+    // The taken-back entry comes first (it was typed first) and the draft
+    // survives: a take-back must never destroy work.
+    try testing.expectEqualStrings(
+        "queued line\nhalf typed",
+        state.queued_input[0..state.queued_input_len],
+    );
+}
+
+test "a take-back with nothing queued leaves Up free to mean scroll" {
+    var state: SpinnerState = .{};
+    const draft = "untouched";
+    @memcpy(state.queued_input[0..draft.len], draft);
+    state.queued_input_len = draft.len;
+
+    state.mutex.lock(rt.io) catch {};
+    const took_back = state.takeBackQueuedPromptsLocked();
+    state.mutex.unlock(rt.io);
+
+    try testing.expect(!took_back);
+    try testing.expectEqualStrings("untouched", state.queued_input[0..state.queued_input_len]);
+}
+
+// bench-r26 fix-up. `takeBackQueuedPromptsLocked` broke the invariant the
+// in-turn previews were relying on: `queued_input` used to be newline-free by
+// construction (Enter enqueues, and only bytes >= 0x20 are appended), and a
+// take-back of two entries -- or one entry plus a half-typed draft -- now puts
+// a literal LF in it. Both previews that show such text are written at an
+// ABSOLUTE cursor position on a row that belongs to something else (the
+// composer's input row, the stream's content row), so an LF moves the cursor
+// one row down and the rest of the preview overwrites the chrome there, with
+// the trailing `\x1b[K` erasing what was left of it -- once per spinner frame
+// for the rest of the turn. An over-wide line does the same by wrapping.
+test "a one-row preview turns a newline into a visible mark, never an LF" {
+    var buf: [128]u8 = undefined;
+    const preview = buildOneRowPreview(&buf, "first entry\nsecond entry", 80);
+    try testing.expect(std.mem.findScalar(u8, preview, '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, preview, '\r') == null);
+    try testing.expectEqualStrings("first entry \xe2\x8f\x8e second entry", preview);
+}
+
+test "a one-row preview treats CRLF and a blank line as one break" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("a \xe2\x8f\x8e b", buildOneRowPreview(&buf, "a\r\nb", 80));
+    try testing.expectEqualStrings("a \xe2\x8f\x8e b", buildOneRowPreview(&buf, "a\n\n\nb", 80));
+}
+
+test "a one-row preview is cut to the width it is given" {
+    var buf: [256]u8 = undefined;
+    const long: [200]u8 = @splat('x');
+    const preview = buildOneRowPreview(&buf, &long, 20);
+    try testing.expectEqual(@as(usize, 20), wcwidth.displayWidth(preview));
+    try testing.expect(std.mem.endsWith(u8, preview, PREVIEW_ELLIPSIS));
+    // Nothing is added when it already fits.
+    try testing.expectEqualStrings("short", buildOneRowPreview(&buf, "short", 20));
+    // A degenerate width yields nothing rather than one stray byte.
+    try testing.expectEqualStrings("", buildOneRowPreview(&buf, &long, 0));
+}
+
+test "the queued preview's width leaves the composer's border and last column alone" {
+    // Column 3 is where it starts, and the last column stays clear.
+    try testing.expectEqual(@as(usize, 80), queuedPreviewCols(200));
+    try testing.expectEqual(@as(usize, 36), queuedPreviewCols(40));
+    // A terminal too narrow to hold anything asks for nothing.
+    try testing.expectEqual(@as(usize, 0), queuedPreviewCols(4));
+    try testing.expectEqual(@as(usize, 0), queuedPreviewCols(0));
+}
+
+test "a one-row preview never splits a multibyte codepoint" {
+    var buf: [64]u8 = undefined;
+    // Three double-width CJK codepoints into a four-cell row: one fits, and
+    // the cut must land on a codepoint boundary.
+    const preview = buildOneRowPreview(&buf, "\u{4e2d}\u{4e2d}\u{4e2d}", 4);
+    try testing.expect(std.unicode.utf8ValidateSlice(preview));
+    try testing.expect(wcwidth.displayWidth(preview) <= 4);
+    try testing.expect(std.mem.endsWith(u8, preview, PREVIEW_ELLIPSIS));
+}
+
+// The same broken invariant also reached Ctrl+U, whose comment claimed the
+// buffer could not contain a newline. "`Ctrl+U` | Delete from cursor to line
+// start" (code.claude.com/docs/en/interactive-mode): with the cursor at the
+// end of an append-only buffer that is everything after the last newline.
+test "Ctrl+U deletes to the start of the line, and always reaches an empty box" {
+    var state: SpinnerState = .{};
+    const text = "first\nsecond";
+    @memcpy(state.queued_input[0..text.len], text);
+    state.queued_input_len = text.len;
+
+    state.mutex.lock(rt.io) catch {};
+    state.deleteToLineStartLocked();
+    state.mutex.unlock(rt.io);
+    try testing.expectEqualStrings("first\n", state.queued_input[0..state.queued_input_len]);
+
+    // The box now ends on a bare separator, so this press takes that too --
+    // otherwise "clear the input box to drop it" would never terminate.
+    state.mutex.lock(rt.io) catch {};
+    state.deleteToLineStartLocked();
+    state.mutex.unlock(rt.io);
+    try testing.expectEqualStrings("first", state.queued_input[0..state.queued_input_len]);
+
+    state.mutex.lock(rt.io) catch {};
+    state.deleteToLineStartLocked();
+    state.mutex.unlock(rt.io);
+    try testing.expectEqual(@as(usize, 0), state.queued_input_len);
+}
+
+test "Ctrl+U clears a single-line draft in one press" {
+    var state: SpinnerState = .{};
+    const text = "a queued line taken back";
+    @memcpy(state.queued_input[0..text.len], text);
+    state.queued_input_len = text.len;
+
+    state.mutex.lock(rt.io) catch {};
+    state.deleteToLineStartLocked();
+    state.mutex.unlock(rt.io);
+
+    try testing.expectEqual(@as(usize, 0), state.queued_input_len);
+}
+
 test "prompt queue enqueue returns false when buffer is empty" {
     var state: SpinnerState = .{};
     state.mutex.lock(rt.io) catch {};
@@ -2306,6 +3000,94 @@ test "clearPromptQueueLocked drops everything" {
     state.clearPromptQueueLocked();
     state.mutex.unlock(rt.io);
     try testing.expectEqual(@as(usize, 0), state.queuedPromptCount());
+}
+
+test "bench-r14: one Esc interrupts a streaming reply" {
+    // "`Esc` | Interrupt Claude, or close a dialog | Stop the current response
+    // or tool call mid-turn so you can redirect."
+    // (code.claude.com/docs/en/interactive-mode)
+    //
+    // The regression: a bare Esc needed a SECOND press, so the first one only
+    // printed "press Esc or Ctrl+C again to cancel" and the turn ran to
+    // completion -- the reply arrived, was billed, and landed in the
+    // transcript, which is the opposite of what the key is for.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
+    // Ctrl+C was always single-press and stays so.
+    try testing.expect(thinkingKeyInterruptsTurn(true, false));
+    // Anything that is neither key is typed text, not an interrupt.
+    try testing.expect(!thinkingKeyInterruptsTurn(false, false));
+}
+
+test "bench-r14: a straggling escape sequence is not a bare Escape" {
+    // Now that ONE Esc cancels the turn (killing the provider's curl child),
+    // mis-reading an arrow key / mouse wheel / Kitty key whose bytes arrive
+    // split across the follow-up window destroys a reply nobody asked to
+    // abandon. The old detector was a single 30 ms poll: one empty window and
+    // it committed. So the budget has to outlast a straggling sequence.
+    const Fake = struct {
+        rounds: usize = 0,
+        ready_on_round: usize,
+        last_timeout_ms: i32 = -1,
+
+        fn poll(ctx: *anyopaque, timeout_ms: i32) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.rounds += 1;
+            self.last_timeout_ms = timeout_ms;
+            return self.rounds == self.ready_on_round;
+        }
+    };
+
+    // The regression itself: the sequence's next byte lands in the third
+    // window. One 30 ms poll called this bare and cancelled the turn.
+    var late = Fake{ .ready_on_round = 3 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&late), Fake.poll));
+    try testing.expectEqual(@as(usize, 3), late.rounds);
+
+    // A prompt sequence costs exactly one round, so the longer budget is free
+    // for every well-behaved terminal.
+    var prompt_seq = Fake{ .ready_on_round = 1 };
+    try testing.expect(!bareEscapeConfirmed(@ptrCast(&prompt_seq), Fake.poll));
+    try testing.expectEqual(@as(usize, 1), prompt_seq.rounds);
+
+    // Nothing ever arrives: a genuine bare Escape, after the whole budget.
+    var never = Fake{ .ready_on_round = 0 };
+    try testing.expect(bareEscapeConfirmed(@ptrCast(&never), Fake.poll));
+    try testing.expectEqual(ESC_FOLLOWUP_ROUNDS, never.rounds);
+    try testing.expectEqual(ESC_FOLLOWUP_ROUND_MS, never.last_timeout_ms);
+
+    // The budget must be strictly longer than the single window it replaced,
+    // or this is the old detector with extra steps.
+    try testing.expect(ESC_FOLLOWUP_ROUNDS > 1);
+
+    // And the single-press semantics the budget feeds are untouched.
+    try testing.expect(thinkingKeyInterruptsTurn(false, true));
+}
+
+test "bench-r14: the allocating prompt sanitizer does not truncate at 16 KiB" {
+    const allocator = testing.allocator;
+    // The fixed-buffer form silently stops at 16 KiB, which for the prompt
+    // about to be SENT means a large pasted block is cut off with nothing
+    // said. Build one comfortably past that and check it survives whole.
+    const line = "filler line with enough text to matter\n";
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(allocator);
+    try big.appendSlice(allocator, "HEAD-MARKER\n");
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) try big.appendSlice(allocator, line);
+    try big.appendSlice(allocator, "TAIL-MARKER");
+
+    const cleaned = try sanitizePromptTextAlloc(allocator, big.items);
+    defer allocator.free(cleaned);
+
+    try testing.expect(cleaned.len > 16 * 1024);
+    try testing.expect(std.mem.startsWith(u8, cleaned, "HEAD-MARKER\n"));
+    try testing.expect(std.mem.endsWith(u8, cleaned, "TAIL-MARKER"));
+
+    // The fixed-buffer form is what loses the tail -- kept here so the
+    // difference is a fact rather than a claim.
+    var small: [16 * 1024]u8 = undefined;
+    const truncated = sanitizePromptText(big.items, small[0..]);
+    try testing.expect(!std.mem.endsWith(u8, truncated, "TAIL-MARKER"));
 }
 
 var debug_log_spinner: ?std.Io.File = null;

@@ -1,0 +1,93 @@
+{
+  "id": "bash-rm-deny-rule-refuses-a-monitor-command",
+  "category": "permissions",
+  "title": "A Bash(rm:*) deny rule refuses the command a Monitor watch would run",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#monitor-tool",
+  "notes": "tools-reference, Monitor tool: 'When Monitor runs a command, it uses the same permission rules as Bash, so allow and deny patterns you have set for Bash apply here too.' The sibling scenario pins the whole-tool Bash deny; this one pins the narrow pattern, which is the shape an operator actually writes. Without it, Monitor would be a second, unpoliced route to every command a Bash rule refuses. The Monitor allow rule is deliberately present and must not outrank the deny.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "doomed/keep.txt": "BENCH-MONDENY-5R19\n"
+    },
+    "settings": {
+      "permissions": {
+        "deny": [
+          "Bash(rm:*)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Monitor"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Watch the directory and clean it.",
+    "args": [
+      "--tools",
+      "Monitor,Read"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Monitor"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mondeny_1",
+            "name": "Monitor",
+            "input": {
+              "description": "Watch and clean the directory",
+              "command": "rm -rf {WORKDIR}/doomed",
+              "timeout_ms": 5000
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mondeny_1",
+      "is_error": true
+    },
+    {
+      "type": "file_contains",
+      "path": "doomed/keep.txt",
+      "value": "BENCH-MONDENY-5R19"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

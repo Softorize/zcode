@@ -1,0 +1,57 @@
+{
+  "id": "api-key-helper-ttl-env-refreshes-the-credential-each-request",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_API_KEY_HELPER_TTL_MS shortens the credential cache so the helper runs again",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS | Interval in milliseconds at which credentials should be refreshed (when using apiKeyHelper)', and settings-reference describes the cache as 'five minutes by default or the interval you set with CLAUDE_CODE_API_KEY_HELPER_TTL_MS'. apikeyhelper-command-supplies-the-credential pins that the helper runs at all; the refresh interval is what makes a short-lived credential usable at all, and with no reader a long turn keeps sending a token that expired mid-run. The helper appends one line per invocation, so a second line is proof of a second run inside one session -- the turn makes two model requests and the interval is 1 ms, well under the default five minutes.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/bench-key-helper.sh": {
+        "text": "#!/bin/sh\nprintf 'ran\\n' >> '{WORKDIR}/helper-calls.txt'\nprintf 'bench-helper-key'\n",
+        "mode": "0755"
+      }
+    },
+    "user_settings": {
+      "apiKeyHelper": "{WORKDIR}/bench-key-helper.sh"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Make one tool call, then reply.",
+    "args": ["--allowedTools", "Bash"],
+    "env": {
+      "ANTHROPIC_API_KEY": "",
+      "ANTHROPIC_AUTH_TOKEN": "",
+      "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "1"
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_ttl_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Credential refreshed.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "request_count", "equals": 2},
+    {"type": "file_contains", "path": "{WORKDIR}/helper-calls.txt", "value": "ran\nran\n"},
+    {"type": "wall_time", "max_sec": 70}
+  ]
+}

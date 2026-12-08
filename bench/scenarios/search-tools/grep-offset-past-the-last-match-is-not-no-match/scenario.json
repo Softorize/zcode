@@ -1,0 +1,71 @@
+{
+  "id": "grep-offset-past-the-last-match-is-not-no-match",
+  "category": "search-tools",
+  "title": "Grep tells Claude the offset ran past the matches instead of reporting no match",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#grep-tool-behavior",
+  "notes": "Documented verbatim for content mode: 'When the tool's offset parameter points past the last match for a pattern that has matches, Grep returns No entries at this offset, so Claude widens or resets the offset instead of concluding the pattern doesn't match.' The distinction is the whole point: a CLI that answers an over-large offset with its empty-result text teaches the model that the string is absent, and the model stops looking. The needle exists exactly once and the offset is 50.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "src/one.txt": "NEEDLE here\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Search the repository.",
+    "args": [
+      "--allowedTools",
+      "Glob,Grep"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Grep"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_grep_off_1",
+            "name": "Grep",
+            "input": {
+              "pattern": "NEEDLE",
+              "output_mode": "content",
+              "offset": 50
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Search finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_grep_off_1",
+      "is_error": false,
+      "content_contains": "No entries at this offset"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

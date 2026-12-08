@@ -1,0 +1,74 @@
+{
+  "id": "http-hook-allowed-env-vars-setting-blocks-an-unlisted-variable",
+  "category": "hooks",
+  "title": "httpHookAllowedEnvVars withholds a variable the hook asked to interpolate",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#httphookallowedenvvars",
+  "notes": "Docs, httpHookAllowedEnvVars: 'A covered hook can use a variable only if both its own allowedEnvVars and this key's list, merged across settings files, name it', scope 'Any file'; and the http fields table: 'References to unlisted variables are replaced with empty strings.' The hook's own allowedEnvVars names BENCH_HOOK_VALUE, so only the settings key can withhold it. The POST still has to arrive -- the key narrows what a header may carry, it does not cancel the hook -- which is why both halves are asserted on the same record.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "httpHookAllowedEnvVars": [
+        "BENCH_OTHER_VALUE"
+      ],
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "http",
+                "url": "{BASE_URL}/bench-envhook",
+                "timeout": 20,
+                "headers": {
+                  "X-Bench-Marker": "$BENCH_HOOK_VALUE"
+                },
+                "allowedEnvVars": [
+                  "BENCH_HOOK_VALUE"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello.",
+    "env": {
+      "BENCH_HOOK_VALUE": "BENCH-ENVHOOK-6B48"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_to",
+      "path_contains": "/bench-envhook",
+      "min": 1
+    },
+    {
+      "type": "request_to",
+      "path_contains": "/bench-envhook",
+      "header_name": "x-bench-marker",
+      "header_not_contains": "BENCH-ENVHOOK-6B48"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

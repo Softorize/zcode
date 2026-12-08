@@ -1,0 +1,63 @@
+{
+  "id": "allowed-http-hook-urls-blocks-a-url-that-is-not-listed",
+  "category": "hooks",
+  "title": "allowedHttpHookUrls stops an HTTP hook whose URL is not on the list",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#allowedhttphookurls",
+  "notes": "Docs, allowedHttpHookUrls: 'Limit which URLs HTTP hooks can target... Claude Code runs a covered hook only if its URL matches a pattern in the list merged across settings files', scope 'Any file'. The hook here points at the loopback mock while the list names a different host, so the mock must never see the path -- and the run must still finish, because the key withholds the hook rather than failing the session. A CLI with no HTTP hook support at all would pass this vacuously, which is what its sibling http-hook-posts-the-event-to-its-url is for: that one has to show the same mock seeing the same kind of POST.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "allowedHttpHookUrls": [
+        "https://hooks.bench-example.invalid/*"
+      ],
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "http",
+                "url": "{BASE_URL}/bench-blocked-hook",
+                "timeout": 20
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "no_request_to",
+      "path_contains": "/bench-blocked-hook"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

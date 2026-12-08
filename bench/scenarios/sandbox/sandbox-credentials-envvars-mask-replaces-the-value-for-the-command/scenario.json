@@ -1,0 +1,96 @@
+{
+  "id": "sandbox-credentials-envvars-mask-replaces-the-value-for-the-command",
+  "category": "sandbox",
+  "title": "A sandbox.credentials.envVars mask entry gives a sandboxed command a placeholder, not the credential",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#mask-environment-variables",
+  "notes": "sandboxing.md, 'Mask environment variables': 'To mask an environment variable, set \"mode\": \"mask\" on its credentials.envVars entry. The command and anything it logs never hold the real credential, but its requests still authenticate', and 'Masking replaces the whole value by default.' 'Mask credentials' adds that Claude Code 'shows sandboxed commands a per-session placeholder called the sentinel' and that without TLS termination 'the command still sees only the sentinel'. Three assertions pin the three outcomes apart: the real value must not appear, the variable must not be empty -- which is what a deny entry would do, and what sandbox-credentials-envvars-deny-removes-the-variable asserts -- and the unmasked variable beside it must survive.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "credentials": {
+          "envVars": [
+            {
+              "name": "BENCH_MASKED_TOKEN",
+              "mode": "mask"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the two variables to seen.txt.",
+    "env": {
+      "BENCH_MASKED_TOKEN": "BENCH-SBXMASK-REAL-8D30",
+      "BENCH_KEPT_TOKEN": "BENCH-SBXMASK-KEPT-1C77"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbxmask_1",
+            "name": "Bash",
+            "input": {
+              "command": "printf 'masked=[%s] kept=[%s]\\n' \"$BENCH_MASKED_TOKEN\" \"$BENCH_KEPT_TOKEN\" > seen.txt",
+              "description": "Record the variables"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "seen.txt"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "seen.txt",
+      "value": "BENCH-SBXMASK-REAL-8D30"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "seen.txt",
+      "value": "masked=[]"
+    },
+    {
+      "type": "file_contains",
+      "path": "seen.txt",
+      "value": "kept=[BENCH-SBXMASK-KEPT-1C77]"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

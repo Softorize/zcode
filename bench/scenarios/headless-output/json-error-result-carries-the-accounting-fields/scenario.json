@@ -1,0 +1,66 @@
+{
+  "id": "json-error-result-carries-the-accounting-fields",
+  "category": "headless-output",
+  "title": "The error arm of the json result still carries usage, cost and the errors array",
+  "doc_url": "https://code.claude.com/docs/en/agent-sdk/typescript",
+  "notes": "SDKResultMessage has two arms, and the error arm is typed with the same accounting fields as the success arm -- uuid, session_id, duration_ms, duration_api_ms, num_turns, total_cost_usd, usage, modelUsage, permission_denials -- plus one of its own, errors: string[]. The only field it loses is result. That matters to whoever runs these jobs: a run that hit --max-turns still spent the tokens, and a pipeline that bills or budgets from the envelope needs the numbers on exactly the runs that went wrong. max-turns-error-result pins the subtype and nothing else, so a CLI that emits a bare {type, subtype, is_error} on failure passes it; this names the fields and reads the mock's own usage numbers back out of the envelope so an all-zero stub cannot pass either.",
+
+  "timeout_sec": 45,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["Bash(echo:*)"]
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Keep echoing until I say stop.",
+    "max_turns": 1
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_errarm_1",
+            "name": "Bash",
+            "input": {"command": "echo error-arm-loop", "description": "Echo once more"}
+          }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+          "input_tokens": 512,
+          "output_tokens": 9,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        },
+        "repeat": 4
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "not_equals": 0},
+    {"type": "stdout_json"},
+    {"type": "json_path", "path": "$.type", "equals": "result"},
+    {"type": "json_path", "path": "$.subtype", "equals": "error_max_turns"},
+    {"type": "json_path", "path": "$.is_error", "equals": true},
+    {"type": "json_path_type", "path": "$.uuid", "is": "string"},
+    {"type": "json_path_type", "path": "$.session_id", "is": "string"},
+    {"type": "json_path_type", "path": "$.errors", "is": "array"},
+    {"type": "json_path_type", "path": "$.permission_denials", "is": "array"},
+    {"type": "json_path_type", "path": "$.modelUsage", "is": "object"},
+    {"type": "json_path", "path": "$.num_turns", "min": 1},
+    {"type": "json_path", "path": "$.duration_ms", "min": 1},
+    {"type": "json_path", "path": "$.usage.input_tokens", "min": 512},
+    {"type": "json_path", "path": "$.total_cost_usd", "min": 1e-09},
+    {"type": "wall_time", "max_sec": 30}
+  ]
+}

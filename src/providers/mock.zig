@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const types = @import("../core/types.zig");
 const common = @import("common.zig");
+const std_io = @import("../core/std_io.zig");
 const tokenizer = @import("../core/tokenizer.zig");
 
 const MockAdapter = struct {
@@ -21,6 +22,153 @@ const ScriptedState = struct {
 };
 
 var scripted_state = ScriptedState{};
+
+/// Test-only seam: the text of the `wire_messages` the mock was last asked to
+/// answer, as one string with a `\n` between blocks, and how many requests it
+/// has answered since the last `resetWireRecordForTest`.
+///
+/// Mock answers are scripted, so a test can prove what zcode SENDS only by
+/// looking at the request. Nothing else could: `ZCODE_MOCK_RESPONSES` is a
+/// fixed list, the adapter's return value is just text, and the one existing
+/// request-shaped assertion (`usage_input_tokens`) is a token count. The
+/// specific thing this was added for is a retry whose whole mechanism is "ask
+/// again with something the first request did not carry" -- without a record
+/// of the request, a retry that re-sent a byte-identical body passed every
+/// test in the tree while being structurally incapable of a different answer.
+///
+/// A fixed buffer, so recording cannot fail or allocate on the adapter's path.
+/// A request bigger than the buffer keeps its TAIL, not its head: the blocks a
+/// round appends -- the mid-turn directives, the newly selected context, the
+/// per-round guidance -- all sit at the end of the message list, which is the
+/// half a test has anything to assert about. Dropping the tail instead would
+/// make an over-long packet look exactly like a missing block.
+const WireRecord = struct {
+    var buf: [64 * 1024]u8 = undefined;
+    var len: usize = 0;
+    var requests: usize = 0;
+
+    fn push(part: []const u8) void {
+        if (part.len >= buf.len) {
+            @memcpy(&buf, part[part.len - buf.len ..]);
+            len = buf.len;
+            return;
+        }
+        if (len + part.len > buf.len) {
+            const drop = len + part.len - buf.len;
+            std.mem.copyForwards(u8, buf[0 .. len - drop], buf[drop..len]);
+            len -= drop;
+        }
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    }
+
+    fn record(request: types.ModelRequest) void {
+        requests += 1;
+        len = 0;
+        for (request.wire_messages) |message| {
+            for (message.content) |block| {
+                switch (block) {
+                    .text => |t| {
+                        push(t.text);
+                        push("\n");
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+};
+
+/// Test-only seam: the ADVERTISED tool block of every request the mock has
+/// answered since the last reset -- the `tool_schemas` array in the request
+/// body -- recorded per request as `,Name,Name,`.
+///
+/// bench-r22 r2. `WireRecord` covers the message array, which is the other
+/// half of a request; the tool block is not in it, and it is the half whose
+/// byte-stability across the rounds of a turn decides whether the server's
+/// prefix cache can be reused at all. A per-round restriction that quietly
+/// dropped one schema was therefore invisible to every test in the tree.
+///
+/// Fixed buffers, like `WireRecord`: recording cannot fail or allocate on the
+/// adapter's path. A turn with more rounds than `spans.len` stops recording
+/// rather than wrapping, so an index that exists is always the request with
+/// that number.
+const ToolRecord = struct {
+    const Span = struct { from: usize, to: usize };
+
+    var buf: [16 * 1024]u8 = undefined;
+    var len: usize = 0;
+    var spans: [64]Span = undefined;
+    var count: usize = 0;
+
+    fn record(schemas: []const types.ToolSchema) void {
+        if (count >= spans.len) return;
+        const from = len;
+        if (len < buf.len) {
+            buf[len] = ',';
+            len += 1;
+        }
+        for (schemas) |schema| {
+            if (len + schema.name.len + 1 > buf.len) break;
+            @memcpy(buf[len..][0..schema.name.len], schema.name);
+            len += schema.name.len;
+            buf[len] = ',';
+            len += 1;
+        }
+        spans[count] = .{ .from = from, .to = len };
+        count += 1;
+    }
+
+    fn reset() void {
+        len = 0;
+        count = 0;
+    }
+};
+
+/// The advertised tool names of request `request_index` (0-based), as
+/// `,Name,Name,`, or "" when the mock has not answered that many requests.
+pub fn advertisedToolsForTest(request_index: usize) []const u8 {
+    if (request_index >= ToolRecord.count) return "";
+    const span = ToolRecord.spans[request_index];
+    return ToolRecord.buf[span.from..span.to];
+}
+
+/// How many tool schemas request `request_index` advertised.
+pub fn advertisedToolCountForTest(request_index: usize) usize {
+    const names = advertisedToolsForTest(request_index);
+    if (names.len == 0) return 0;
+    return std.mem.count(u8, names, ",") - 1;
+}
+
+/// Whether request `request_index` advertised `name`.
+pub fn advertisesToolForTest(request_index: usize, name: []const u8) bool {
+    const names = advertisedToolsForTest(request_index);
+    if (names.len == 0) return false;
+    var needle_buf: [128]u8 = undefined;
+    if (name.len + 2 > needle_buf.len) return false;
+    needle_buf[0] = ',';
+    @memcpy(needle_buf[1..][0..name.len], name);
+    needle_buf[name.len + 1] = ',';
+    return std.mem.indexOf(u8, names, needle_buf[0 .. name.len + 2]) != null;
+}
+
+/// The recorded text of the mock's most recent request (see `WireRecord`).
+pub fn lastWireTextForTest() []const u8 {
+    return WireRecord.buf[0..WireRecord.len];
+}
+
+/// How many requests the mock has answered since the last reset.
+pub fn requestCountForTest() usize {
+    return WireRecord.requests;
+}
+
+/// Drop the record. Tests call this before driving a turn, because the mock's
+/// state is process-global across the test binary.
+pub fn resetWireRecordForTest() void {
+    WireRecord.len = 0;
+    WireRecord.requests = 0;
+    ToolRecord.reset();
+}
 
 pub fn create(allocator: std.mem.Allocator, cfg: types.ProviderConfig) !types.ProviderAdapter {
     _ = cfg;
@@ -102,6 +250,9 @@ fn injectedProviderError(allocator: std.mem.Allocator) ?anyerror {
 fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest) !types.ModelResponse {
     const self: *MockAdapter = @ptrCast(@alignCast(ctx));
 
+    WireRecord.record(request);
+    ToolRecord.record(request.tool_schemas);
+
     if (injectedProviderError(allocator)) |err| return err;
 
     if (self.scripted_responses.len > 0) {
@@ -159,7 +310,36 @@ fn streamLive(
     request: types.ModelRequest,
     chunk_cb: ?common.StreamChunkCallback,
 ) ![]const u8 {
-    const text = try stream(ctx, allocator, request);
+    const response = try send(ctx, allocator, request);
+    defer allocator.free(response.raw);
+    defer response.freeReasoning(allocator);
+
+    // A streaming turn's reasoning does not travel in the return value -- the
+    // vtable hands back `[]const u8` and nothing else -- so the agent loop
+    // reads it back out of the raw frames the transport stashed
+    // (`common.lastStreamRaw`, run through the same thinking extractors a
+    // live Anthropic stream goes through). A `send`-only mock therefore made
+    // `ZCODE_MOCK_THINKING` invisible on this path, and since a headless run
+    // now streams like an interactive one, that meant no mock-driven test
+    // could observe reasoning at all. Stash the frames a real provider would
+    // have sent instead.
+    //
+    // Only when there IS reasoning: with no thinking to carry, an empty stash
+    // is what tells the agent loop "this adapter never reached the curl
+    // transport", and the canned reply is then read as plain text exactly as
+    // before.
+    if (response.reasoning_text.len > 0) {
+        var frames = std_io.StringBuilder.init(allocator);
+        defer frames.deinit();
+        const w = frames.writer();
+        try w.writeAll("data: {\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"thinking_delta\",\"thinking\":");
+        try w.print("{f}", .{std.json.fmt(response.reasoning_text, .{})});
+        try w.writeAll("}}\n\n");
+        common.setLastStreamRawForTest(frames.items());
+    }
+
+    const text = response.text;
     if (chunk_cb) |cb| {
         if (text.len > 0) {
             const split = text.len / 2;

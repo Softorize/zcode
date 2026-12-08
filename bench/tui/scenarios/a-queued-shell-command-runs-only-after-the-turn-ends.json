@@ -1,0 +1,39 @@
+{
+  "id": "a-queued-shell-command-runs-only-after-the-turn-ends",
+  "title": "A shell command queued mid-turn is held until the turn ends, then run",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented under 'When Claude Code sends what you queued': 'Commands and shell commands: Claude Code holds them until the turn ends, then runs them one at a time, keeping the order you queued them in'. The contract is about WHEN, which no end-of-run assertion can express, so the ordering is said with the two file ops the tier has for exactly this: expect_no_file while the first turn is still streaming (the command has been queued but must not have run), then expect_file after it ends. A CLI that runs a queued '!' line immediately fails the first; one that drops it fails the second. The queue is entered only after the first reply has started appearing, which is the observable proof the turn was running.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true, "files": {"seed.txt": "hello\n"}},
+
+  "mock": {
+    "turns": [
+      {"type": "slow", "delay_ms": 1200, "text": "BENCHTUI-QSHELL-FIRST-TURN",
+       "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "BENCHTUI-QSHELL-AFTER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Take your time on this one."},
+    {"op": "expect", "value": "BENCHTUI-QSHELL-FIRST-TURN", "timeout_sec": 90},
+    {"op": "type", "text": "!"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 20},
+    {"op": "type", "text": "touch benchtui-queued-shell-46.txt"},
+    {"op": "key", "name": "enter"},
+    {"op": "expect_no_file", "path": "benchtui-queued-shell-46.txt"},
+    {"op": "expect_file", "path": "benchtui-queued-shell-46.txt", "timeout_sec": 120},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 60}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-queued-shell-46.txt",
+     "because": "the held command ran once the turn ended"},
+    {"type": "output_contains", "value": "BENCHTUI-QSHELL-FIRST-TURN",
+     "because": "queueing a shell command must not interrupt the running turn"},
+    {"type": "process_running"}
+  ]
+}

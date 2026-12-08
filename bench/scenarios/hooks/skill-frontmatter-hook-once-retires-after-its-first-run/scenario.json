@@ -1,0 +1,103 @@
+{
+  "id": "skill-frontmatter-hook-once-retires-after-its-first-run",
+  "category": "hooks",
+  "title": "once: true on a skill's frontmatter hook retires it after the first matching call",
+  "doc_url": "https://code.claude.com/docs/en/hooks#common-fields",
+  "notes": "hooks reference, common fields, 'once': 'If true, Claude Code removes the hook after its first successful run. A run that fails, blocks with exit code 2, or times out leaves the hook in place ... Only honored for hooks declared in skill frontmatter.' Skill frontmatter is the one place the field does anything, and 'Hooks in skills and agents' says a skill's hooks register when you or Claude invoke the skill. The skill is invoked as a slash command, then two Bash calls run; the hook appends one byte per run, so the tally file separates 'retired after the first' from 'ran for both'. once-field-is-ignored-in-a-settings-file-hook is the other half of the same rule.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(mkdir:*)"
+        ]
+      }
+    },
+    "files": {
+      "{SKILLS_DIR}/bench-once/SKILL.md": "---\nname: bench-once\ndescription: SKILL-ONCE-DESC-7B4D -- make the two bench directories.\nhooks:\n  PreToolUse:\n    - matcher: \"Bash\"\n      hooks:\n        - type: command\n          command: \"{WORKDIR}/tally.sh\"\n          once: true\n---\n\nSKILL-ONCE-BODY-2E96 -- create skonce-one and then skonce-two with mkdir.\n",
+      "tally.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'X' >> \"{WORKDIR}/tally.log\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-once"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skonce_1",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir skonce-one",
+              "description": "create the first directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_skonce_2",
+            "name": "Bash",
+            "input": {
+              "command": "mkdir skonce-two",
+              "description": "create the second directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both directories exist.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-ONCE-BODY-2E96",
+      "where": "any"
+    },
+    {
+      "type": "file_exists",
+      "path": "skonce-one"
+    },
+    {
+      "type": "file_exists",
+      "path": "skonce-two"
+    },
+    {
+      "type": "file_equals",
+      "path": "tally.log",
+      "value": "X"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

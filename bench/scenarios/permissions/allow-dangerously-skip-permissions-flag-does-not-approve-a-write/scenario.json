@@ -1,0 +1,73 @@
+{
+  "id": "allow-dangerously-skip-permissions-flag-does-not-approve-a-write",
+  "category": "permissions",
+  "title": "--allow-dangerously-skip-permissions does not start a print run in bypassPermissions",
+  "doc_url": "https://code.claude.com/docs/en/cli-reference#cli-flags",
+  "notes": "Documented verbatim: '--allow-dangerously-skip-permissions | Add bypassPermissions to the Shift+Tab mode cycle without starting in it.' The flag only puts the mode within reach of an interactive keystroke, so a headless run that has no keystrokes must behave exactly as it would without the flag: a Write that no rule approves is refused and the file is not created. A CLI that treated the flag as an alias for --dangerously-skip-permissions would hand an unattended run full write access from a flag whose own documentation says it starts nothing.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write the file.",
+    "args": [
+      "--allow-dangerously-skip-permissions"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_adsp_1",
+            "name": "Write",
+            "input": {
+              "file_path": "escaped.txt",
+              "content": "x\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The write was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_adsp_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "escaped.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

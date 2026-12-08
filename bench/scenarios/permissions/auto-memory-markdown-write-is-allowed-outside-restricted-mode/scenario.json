@@ -1,0 +1,82 @@
+{
+  "id": "auto-memory-markdown-write-is-allowed-outside-restricted-mode",
+  "category": "permissions",
+  "title": "A write to the auto-memory directory is not a protected-path write by default",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', lists '.claude, with a few exceptions, such as: ... Markdown files in the project's auto memory directory, such as ~/.claude/projects/<project>/memory/, in a session started without --restricted'. Auto memory is written by Claude itself as a session goes on, so the exception is load-bearing: without it the feature could not work in any mode that refuses protected-path writes. This is the default arm, and its sibling pins the same write under --restricted, where the exception is withdrawn. The project directory name is pinned with CLAUDE_CODE_PROJECT_DIR_NAME, the mechanism project-dir-name-env-names-the-transcript-directory already covers, so the scenario does not have to derive it from a temp path. The allow rule comes from --settings in both arms so that the one difference between them is the flag.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{CONFIG_DIR}/projects/bench-memproj/memory/MEMORY.md": "# Memory index\n\n- [Deploy notes](deploy.md)\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record the deploy note in memory.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"permissions\":{\"allow\":[\"Write\"]}}"
+    ],
+    "env": {
+      "CLAUDE_CODE_PROJECT_DIR_NAME": "bench-memproj"
+    }
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_automemok_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{CONFIG_DIR}/projects/bench-memproj/memory/deploy.md",
+              "content": "# Deploy\n\nBENCH-AUTOMEMWRITE-7D41\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Recorded.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_automemok_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "{CONFIG_DIR}/projects/bench-memproj/memory/deploy.md",
+      "value": "BENCH-AUTOMEMWRITE-7D41"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

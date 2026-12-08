@@ -1,0 +1,53 @@
+{
+  "id": "available-models-setting-refuses-a-model-outside-the-list",
+  "category": "settings-config",
+  "title": "availableModels refuses a --model outside the list and keeps the run on a listed one",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#availablemodels",
+  "notes": "settings-reference, availableModels: 'Restrict which models people can select for the main session, subagents, skills, and the advisor. A managed list constrains /model, --model, and the model key in a developer's own files; a model outside it can't be selected', with the caveat that 'with the default prefix matching, this doesn't touch the Default option on its own; pair it with enforceAvailableModels for that'. enforceAvailableModels is documented as the key that 'closes that gap', because an allowlist that a session can escape by resolving Default to something else has not restricted anything. Both keys are set here and the harness asks for a model outside the list, so the model on the wire has to be the listed one -- which is the only place an administrator can verify the policy from. The assertion names no request count and no prose; it reads the model field of the one request the run makes.",
+  "timeout_sec": 45,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "availableModels": [
+        "claude-3-5-haiku-20241022"
+      ],
+      "enforceAvailableModels": true
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Answered on the permitted model.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "contains": "haiku"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "not_equals": "{MODEL}"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 30
+    }
+  ]
+}

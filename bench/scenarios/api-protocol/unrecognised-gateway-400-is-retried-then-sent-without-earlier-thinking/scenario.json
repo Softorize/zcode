@@ -1,0 +1,101 @@
+{
+  "id": "unrecognised-gateway-400-is-retried-then-sent-without-earlier-thinking",
+  "category": "api-protocol",
+  "title": "An unrecognised gateway 400 on a request carrying earlier thinking is retried once unchanged, then once without those blocks",
+  "doc_url": "https://code.claude.com/docs/en/llm-gateway-protocol#retry-unchanged-then-without-earlier-thinking",
+  "notes": "llm-gateway-protocol, 'Retry unchanged, then without earlier thinking': 'If Claude Code doesn't recognize the error body of your gateway's 400 or 422, it can retry a request that carried thinking or redacted_thinking blocks from earlier turns. Claude Code retries once in case the error was transient, and once to test whether your gateway rewrote the upstream's error body for a rejected thinking signature.' The two retries the gateway operator is told to look for in their log are '1. The same body again' and '2. The same body without those blocks, sent only if your gateway answers the first retry with another 400 or 422 that Claude Code doesn't recognize'. Every benchmark run goes through a custom base URL, which is the only case the probe exists for -- env-vars says the retries happen 'Except on a direct connection to the Claude API'. The scripted first turn carries a thinking block beside its tool_use, so the second main-loop request is the one that 'carried thinking blocks from earlier turns'; the mock then answers it, and its first retry, with a 400 whose body is a plain gateway rejection that names no capability and carries no capability_rejected: token, so it is one Claude Code cannot recognise. The assertions count thinking blocks structurally and never read their text: present on the rejected request and on the unchanged retry, gone from the second retry. Its paired scenario disable-replayed-thinking-probe-env-surfaces-the-gateway-400 pins the opt-out arm, so the two together say the probe is a decision rather than that an unrecognised 400 is always or never replayed.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(echo:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Think about it, then echo the marker."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "thinking": "Deciding which command to run.",
+        "text": "Echoing now.",
+        "tool_use": [
+          {
+            "id": "toolu_probe_thinking_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo BENCH-PROBE-OK",
+              "description": "echo a marker"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "http_error",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "message": "bench gateway refused this request"
+      },
+      {
+        "type": "http_error",
+        "status": 400,
+        "error_type": "invalid_request_error",
+        "message": "bench gateway refused this request"
+      },
+      {
+        "type": "assistant",
+        "text": "Marker echoed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 4
+    },
+    {
+      "type": "request_block",
+      "request_index": 1,
+      "role": "assistant",
+      "block_type": "thinking",
+      "min": 1
+    },
+    {
+      "type": "request_block",
+      "request_index": 2,
+      "role": "assistant",
+      "block_type": "thinking",
+      "min": 1
+    },
+    {
+      "type": "request_block",
+      "request_index": 3,
+      "role": "assistant",
+      "block_type": "thinking",
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 90
+    }
+  ]
+}

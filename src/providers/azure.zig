@@ -104,10 +104,17 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         if (retries > 0) try common.checkCancelled();
         if (!self.cb.allowRequest()) return error.CircuitBreakerOpen;
 
-        const raw = common.callHttpJson(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
+        const raw = common.callHttpJsonForGeneration(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms) catch |err| {
             self.cb.recordFailure();
-            if (!common.shouldRetryHttpError(err) or retries >= self.retry_count) return err;
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // The documented contract, not a guess: the failed response's own
+            // `x-should-retry` decides whether to come back at all, and
+            // `retry-after` decides when (`common.adapterRetryDelayMs`).
+            // The error we caught is a plain Zig error and cannot carry
+            // the headers, so they come from the per-request stash the
+            // transport fills on every >= 400 response.
+            const response_headers = common.lastResponseHeaders();
+            if (!common.shouldRetryHttpErrorWithHeaders(err, response_headers) or retries >= self.retry_count) return err;
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -121,7 +128,11 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
         // Retry on 200+error-body responses (engine overloaded etc.)
         const err_kind = common.classifyErrorBody(allocator, raw);
         if (err_kind == .retryable and retries < self.retry_count) {
-            const delay_ms = circuit_breaker.backoffDelayMs(retries, 100, 30_000);
+            // No headers: this branch is a 200 whose BODY carried the error,
+            // so the transport stashed nothing, and a `retry-after`
+            // left over from an earlier failed attempt would be stale.
+            // The shared schedule (and its jitter) still applies.
+            const delay_ms = common.adapterRetryDelayMs(&.{}, retries);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).
@@ -173,7 +184,7 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -186,6 +197,12 @@ fn stream(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReq
 
 fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelRequest, chunk_cb: ?common.StreamChunkCallback) ![]const u8 {
     const self: *AzureAdapter = @ptrCast(@alignCast(ctx));
+
+    // The breaker gate `send` has always had. Streaming has no retry loop
+    // under it, so without this the breaker could neither open on a dead
+    // endpoint nor record the success that closes it again -- and since a
+    // headless run streams, that was every request in `-p` mode.
+    try common.allowStreamRequest(&self.cb);
 
     const key = self.api_key orelse return error.MissingApiKey;
     if (self.resource.len == 0) return error.MissingApiKey;
@@ -201,7 +218,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     try common.writeMultiTurnMessages(w, &request);
     try w.print(",\"max_tokens\":{d}", .{request.max_output_tokens});
     try w.print(",\"temperature\":{d:.3}", .{request.temperature});
-    try w.writeAll(",\"stream\":true}");
+    try w.writeAll(common.openai_stream_body_tail);
 
     common.appendToolsAndChoiceToBody(&body_buf, request.tool_schemas, request.tool_choice);
     common.appendResponseSchemaToBody(&body_buf, request.response_schema, request.response_schema_name);
@@ -209,7 +226,7 @@ fn streamLive(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.Mode
     const endpoint = try buildEndpoint(allocator, self, request.model);
     defer allocator.free(endpoint);
 
-    return common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb);
+    return common.recordStreamOutcome(&self.cb, common.callHttpJsonStreamWithCallback(allocator, endpoint, &.{auth}, body_buf.items(), self.timeout_ms, chunk_cb));
 }
 
 fn healthcheck(ctx: *anyopaque, allocator: std.mem.Allocator) !void {

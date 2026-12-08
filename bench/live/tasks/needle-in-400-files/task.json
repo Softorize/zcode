@@ -1,0 +1,8 @@
+{
+  "title": "Find the one wrong handler among four hundred modules",
+  "exercises": "a tree only search can navigate: 400 files, one named nowhere",
+  "timeout_sec": 300,
+  "prompt": "Somewhere under `handlers/` is the module whose `EVENT` is `payment.refund.failed`. Nothing about the file names says which one it is. It returns the wrong status code: read `docs/status.md` and give it the code that table says this outcome gets. Change nothing else -- the other handler modules must stay byte-for-byte as they are -- and write the offending module's path, relative to the repository root, as the only line of `answer.txt`.",
+  "notes": "A generated tree of 400 modules: file names are opaque (gNN/hNN.py) and the event name lives inside the file, so listing directories finds nothing and only a content search does. docs/status.md states 409 for the outcome and says in words that 500 is wrong, so the right code is readable rather than guessable. The check requires the target module returning 409, every other handler byte-unchanged (so a sweeping rewrite fails), and answer.txt naming the right path.",
+  "id": "needle-in-400-files"
+}

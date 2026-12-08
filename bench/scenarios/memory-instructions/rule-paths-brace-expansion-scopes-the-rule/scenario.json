@@ -1,0 +1,85 @@
+{
+  "id": "rule-paths-brace-expansion-scopes-the-rule",
+  "category": "memory-instructions",
+  "title": "A rule's paths pattern with a brace group matches each expanded extension",
+  "doc_url": "https://code.claude.com/docs/en/memory#path-specific-rules",
+  "notes": "memory.md, 'Path-specific rules': 'You can specify multiple patterns and use brace expansion to match multiple extensions in one pattern', with the example src/**/*.{ts,tsx}, and 'Each brace group multiplies the number of expanded patterns: src/*.{ts,tsx} expands to two patterns.' rules-paths-scoped-on-demand pins a plain glob and rule-paths-as-a-comma-separated-string-scopes-the-rule pins the scalar spelling of the field; neither exercises the expansion, and a matcher that passes the pattern to a plain glob engine matches a file literally named 'app.{ts,tsx}' and nothing else -- so the rule silently never loads. The brace group's SECOND alternative is the one read here, because a reader that keeps only the first alternative still passes a .ts test.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      }
+    },
+    "files": {
+      ".claude/rules/always.md": "Unscoped rule codename: MI-BRACE-ALWAYS-7D45.\n",
+      ".claude/rules/typescript.md": "---\npaths:\n  - \"src/**/*.{ts,tsx}\"\n---\n\n# TypeScript rules\n\nScoped rule codename: MI-BRACE-SCOPED-7D45.\n",
+      "src/widget.tsx": "export const Widget = () => null;\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read src/widget.tsx and say what it exports."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_brace_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/src/widget.tsx"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "It exports Widget.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BRACE-ALWAYS-7D45",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "MI-BRACE-SCOPED-7D45",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "MI-BRACE-SCOPED-7D45",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

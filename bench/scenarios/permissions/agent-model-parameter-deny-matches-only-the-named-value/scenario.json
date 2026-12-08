@@ -1,0 +1,84 @@
+{
+  "id": "agent-model-parameter-deny-matches-only-the-named-value",
+  "category": "permissions",
+  "title": "Agent(model:opus) refuses the opus tier and leaves another tier alone",
+  "doc_url": "https://code.claude.com/docs/en/permissions#tool-specific-permission-rules",
+  "notes": "The documented table gives Agent(model:opus) as 'Agent calls that request the Opus model tier', and the matching rules add that 'Without * the match is exact' and that the value 'is compared against the literal input Claude sends, before any normalization'. Both turns run under the one rule: the opus call is refused and the sonnet call runs, which is what separates a parameter rule from a tool-name rule. A CLI that matched Agent(model:...) on the tool name alone would block the second call too, and one that ignored the parameter clause would run the first.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": ["Agent(model:opus)"]
+      }
+    },
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-param.md": "---\nname: bench-param\ndescription: A subagent the parameter rules are tested against.\nbackground: false\n---\n\nYou are the bench parameter subagent. Reply with one line.\n"
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Try the subagent on both model tiers."
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentmodel_opus",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-param",
+              "description": "Run on the opus tier",
+              "prompt": "Reply with one line and stop.",
+              "model": "opus",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_agentmodel_sonnet",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-param",
+              "description": "Run on the sonnet tier",
+              "prompt": "Reply with one line and stop.",
+              "model": "sonnet",
+              "run_in_background": false
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-PARAM-SONNET-5D41",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "stdout_json"},
+    {"type": "request_count", "equals": 4},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_agentmodel_opus", "is_error": true},
+    {"type": "tool_result", "request_index": 3, "tool_use_id": "toolu_agentmodel_sonnet", "is_error": false, "content_contains": "BENCH-PARAM-SONNET-5D41"},
+    {"type": "wall_time", "max_sec": 80}
+  ]
+}

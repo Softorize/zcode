@@ -1,0 +1,41 @@
+{
+  "id": "ctrl-a-and-ctrl-e-move-within-the-line",
+  "title": "Ctrl-A and Ctrl-E move the cursor to the start and end of the line",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: Ctrl+A 'Move cursor to start of current line', Ctrl+E 'Move cursor to end of current line'. Both are tested in one line because each one alone is unobservable -- the proof that the cursor moved is where the next characters land. The sent line has to read head, middle, tail in that order, which can only happen if Ctrl-A went to the very start and Ctrl-E back to the very end. A CLI where either key is unbound lands the text in the wrong place and the request assertion fails.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-HOMEEND-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIMIDDLE"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-a"},
+    {"op": "quiet", "seconds": 0.6, "timeout_sec": 30},
+    {"op": "type", "text": "BENCHTUIHEAD-"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "ctrl-e"},
+    {"op": "quiet", "seconds": 0.6, "timeout_sec": 30},
+    {"op": "type", "text": "-BENCHTUITAIL"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-HOMEEND-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "BENCHTUIHEAD-BENCHTUIMIDDLE-BENCHTUITAIL",
+     "because": "Ctrl-A reached the start of the line and Ctrl-E the end of it"},
+    {"type": "process_running"}
+  ]
+}

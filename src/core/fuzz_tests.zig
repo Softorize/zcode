@@ -2,10 +2,12 @@ const std = @import("std");
 const testing = std.testing;
 
 const json_normalize = @import("json_normalize.zig");
+const json_text = @import("json_text.zig");
 const parse_helpers = @import("parse_helpers.zig");
 const parse_json = @import("parse_json.zig");
 const parse_xml = @import("parse_xml.zig");
 const parse_blocks = @import("parse_blocks.zig");
+const wire_protocol = @import("wire_protocol.zig");
 
 // -- JSON normalization fuzzing --
 
@@ -157,6 +159,76 @@ test "fuzz parseToolCallsEnvelopeBlocks" {
         "<tool_calls><invoke name=\"test\"><parameter name=\"arg\">val</parameter></invoke></tool_calls>",
         "no envelope",
         "<tool_calls>unclosed",
+        "",
+    } });
+}
+
+// -- Provider request-body validity fuzzing --
+//
+// A tool's output is arbitrary bytes and it reaches the wire twice over: once
+// as the `tool_result` block and again inside the regenerated user packet that
+// quotes it. The body that carries it has to be valid JSON and valid UTF-8 no
+// matter what came back, because the alternative -- what `std.json.fmt` used
+// to do with a slice that is not valid UTF-8 -- is a JSON array of byte
+// integers and an HTTP 400 that kills the turn. See `core/json_text.zig`.
+
+test "fuzz tool output encodes to a valid provider request body" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [4096]u8 = undefined;
+            const fuzz_n = smith.slice(&fuzz_buf);
+            try json_text.assertEncodesToAValidBody(fuzz_buf[0..fuzz_n]);
+        }
+    }.run, .{ .corpus = &.{
+        "A\xe6B",
+        "\x00\x01\x1f\x7f\x80\xff",
+        "\xed\xa0\x80",
+        "\xc0\xaf",
+        "quotes \" commas , semis ; \xe6\x97\xa5\xe6\x9c\xac",
+        "\xf0\x9f\x98",
+        "",
+    } });
+}
+
+test "fuzz an Anthropic-shaped message with arbitrary tool output stays parseable" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var fuzz_buf: [4096]u8 = undefined;
+            const fuzz_n = smith.slice(&fuzz_buf);
+            const input = fuzz_buf[0..fuzz_n];
+
+            // The Anthropic path renders its blocks through
+            // `wire_protocol.ContentBlock.toJson`, not the OpenAI renderer, so
+            // it needs its own coverage of the same guarantee. Both carriers
+            // of the bad bytes are present: the tool_result and the text block
+            // that quotes it back.
+            const msg = wire_protocol.Message{
+                .role = "user",
+                .content = &.{
+                    .{ .tool_result = .{ .tool_use_id = "c1", .content = input, .is_error = false } },
+                    .{ .text = .{ .text = input } },
+                },
+            };
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try msg.toJson(&out.writer);
+            const body = out.written();
+
+            try testing.expect(std.unicode.utf8ValidateSlice(body));
+            var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{}) catch |e| {
+                std.debug.print("unparseable Anthropic message for {any}: {t}\n", .{ input, e });
+                return e;
+            };
+            defer parsed.deinit();
+            const blocks = parsed.value.object.get("content").?.array.items;
+            try testing.expect(blocks[0].object.get("content").? == .string);
+            try testing.expect(blocks[1].object.get("text").? == .string);
+        }
+    }.run, .{ .corpus = &.{
+        "A\xe6B",
+        "\xed\xa0\x80\x00",
+        "\xff",
+        "plain text",
         "",
     } });
 }

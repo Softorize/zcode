@@ -432,6 +432,42 @@ fn parseStyleSource(raw: []const u8) ParsedStyleSource {
 
     if (frontmatter_mod.extract(raw)) |block| {
         prompt = std.mem.trim(u8, block.rest, " \t\r\n");
+
+        // output-styles, "Frontmatter reference": "If the YAML doesn't parse,
+        // the style still loads under its file name with no fields set; run
+        // `claude --debug` to see the parse error."
+        //
+        // Nothing below checks that: `extract` only finds the two `---`
+        // fences, and `getValue` is a lenient per-line scanner. So the
+        // unparseable block
+        //
+        //     name: [unclosed
+        //       : : :
+        //
+        // yielded `name = "[unclosed"`, and the style loaded under that
+        // garbage name instead of its file name -- which means the name the
+        // operator selects it by (`outputStyle: "<file name>"`) resolves to
+        // nothing and the house style silently stops applying. Returning
+        // early with every field at its default makes `loadFile` fall back to
+        // the basename, exactly as documented. The body is not a frontmatter
+        // field, so the instructions still go out.
+        //
+        // Same gate, same reasoning, as the rules-file sibling in
+        // `instructions.parseFrontmatterPaths`.
+        if (!frontmatter_mod.isWellFormed(block.body)) {
+            std.log.debug(
+                "output_styles: frontmatter does not parse; loading the style under its file name with no fields set",
+                .{},
+            );
+            return .{
+                .name = "",
+                .description = "",
+                .prompt = prompt,
+                .keep_coding_instructions = false,
+                .force_for_plugin = false,
+            };
+        }
+
         if (frontmatter_mod.getValue(block.body, "name")) |v| name = v;
         if (frontmatter_mod.getValue(block.body, "description")) |v| description = v;
         keep_coding = parseBool(frontmatter_mod.getValue(block.body, "keep-coding-instructions"), false);
@@ -545,6 +581,95 @@ test "parse style frontmatter extracts metadata" {
     try testing.expectEqualStrings("review-plus", parsed.name);
     try testing.expectEqualStrings("Focus on findings first", parsed.description);
     try testing.expectEqualStrings("Lead with findings.", parsed.prompt);
+}
+
+// ── bench-r23: an output style whose YAML does not parse ───────────────────
+//
+// output-styles, "Frontmatter reference": "If the YAML doesn't parse, the
+// style still loads under its file name with no fields set".
+
+test "bench-r23: unparseable style frontmatter sets no fields and keeps the body" {
+    const parsed = parseStyleSource(
+        "---\n" ++
+            "name: [unclosed\n" ++
+            "  : : :\n" ++
+            "keep-coding-instructions: true\n" ++
+            "---\n\n" ++
+            "Follow the bench house style, codename MI-BROKENSTYLE-4E09.\n",
+    );
+
+    // The lenient line scanner used to salvage `[unclosed` out of the
+    // unterminated flow sequence and load the style under that name, so the
+    // file name the operator selects it by resolved to nothing.
+    try testing.expectEqualStrings("", parsed.name);
+    try testing.expectEqualStrings("", parsed.description);
+    try testing.expect(!parsed.keep_coding_instructions);
+    try testing.expect(!parsed.force_for_plugin);
+    // The instructions are not a frontmatter field, so they still go out.
+    try testing.expectEqualStrings(
+        "Follow the bench house style, codename MI-BROKENSTYLE-4E09.",
+        parsed.prompt,
+    );
+}
+
+test "bench-r23: a style with unparseable frontmatter loads under its file name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.zcode/output-styles");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.zcode/output-styles/bench-broken.md",
+        .data = "---\n" ++
+            "name: [unclosed\n" ++
+            "  : : :\n" ++
+            "keep-coding-instructions: true\n" ++
+            "---\n\n" ++
+            "Follow the bench house style, codename MI-BROKENSTYLE-4E09.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "repo");
+    defer testing.allocator.free(cwd);
+
+    var style = (try findByName(testing.allocator, cwd, "bench-broken")).?;
+    defer style.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("bench-broken", style.name);
+    try testing.expectEqualStrings("Custom output style", style.description);
+    try testing.expect(!style.keep_coding_instructions);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "MI-BROKENSTYLE-4E09") != null);
+
+    // And the garbage the line scanner used to hand back is not a name.
+    try testing.expect(try findByName(testing.allocator, cwd, "[unclosed") == null);
+}
+
+test "bench-r23: a frontmatter name still replaces the file name as the style name" {
+    // The other half of the "unless" in "The file name becomes the style name
+    // unless you set `name` in the frontmatter": a renamed style is reachable
+    // only under its frontmatter name, so the file name legitimately resolves
+    // to nothing. The well-formedness gate above must not relax that into a
+    // basename fallback.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(rt.io, "repo/.zcode/output-styles");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "repo/.zcode/output-styles/bench-named.md",
+        .data = "---\n" ++
+            "name: BenchNamed\n" ++
+            "description: A bench harness style with its own name\n" ++
+            "keep-coding-instructions: true\n" ++
+            "---\n\n" ++
+            "Follow the bench house style, codename MI-NAMEDSTYLE-7B41.\n",
+    });
+
+    const cwd = try @import("test_helpers.zig").tmpDirPath(testing.allocator, &tmp, "repo");
+    defer testing.allocator.free(cwd);
+
+    var style = (try findByName(testing.allocator, cwd, "BenchNamed")).?;
+    defer style.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, style.prompt, "MI-NAMEDSTYLE-7B41") != null);
+
+    try testing.expect(try findByName(testing.allocator, cwd, "bench-named") == null);
 }
 
 test "explanatory builtin style ships the Insight format" {

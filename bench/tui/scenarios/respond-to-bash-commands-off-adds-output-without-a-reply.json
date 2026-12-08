@@ -1,0 +1,36 @@
+{
+  "id": "respond-to-bash-commands-off-adds-output-without-a-reply",
+  "title": "With respondToBashCommands off, a shell-mode command runs but Claude is not asked to reply",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented at the end of the shell-mode section: 'Claude responds to the command output automatically once it lands in the transcript ... To add the output to context without a response instead, set respondToBashCommands to false in settings.json'. This is the setting's own contract and it has a clean three-part oracle: the command ran (its file exists), nothing at all reached the model (request_count any == 0, the tier's strongest negative), and the session is still usable. The complement is already calibrated -- bang-prefix-runs-a-bash-command caps the count at one BECAUSE the default does take a turn -- so the pair pins the setting rather than the prefix.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {"seed.txt": "hello\n"},
+    "settings": {"respondToBashCommands": false}
+  },
+
+  "mock": {"turns": []},
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "!"},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "touch benchtui-noreply-76.txt"},
+    {"op": "quiet", "seconds": 0.8, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect_file", "path": "benchtui-noreply-76.txt", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 60},
+    {"op": "sleep", "seconds": 3.0}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-noreply-76.txt",
+     "because": "the command still runs; only the reply is suppressed"},
+    {"type": "request_count", "kind": "any", "equals": 0,
+     "because": "respondToBashCommands:false adds the output to context without asking the model"},
+    {"type": "process_running"}
+  ]
+}

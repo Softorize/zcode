@@ -1,0 +1,52 @@
+{
+  "id": "auto-memory-enabled-false-in-project-settings-skips-the-memory-index",
+  "category": "memory-instructions",
+  "title": "A project settings autoMemoryEnabled: false turns auto memory off for that project",
+  "doc_url": "https://code.claude.com/docs/en/memory#enable-or-disable-auto-memory",
+  "notes": "memory, 'Enable or disable auto memory': 'To turn it off for a single project, set autoMemoryEnabled in that project's settings', with the paste-ready {\"autoMemoryEnabled\": false}. auto-memory-enabled-false-skips-the-memory-index pins the user-scope arm; the project-scope arm is the one a repository commits so that a shared or regulated checkout never accumulates notes, and a reader wired to one scope only silently keeps writing them. The memory index holds a marker the scenario planted, which must not reach the request.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "autoMemoryDirectory": "{TMPDIR}/automem"
+    },
+    "settings": {
+      "autoMemoryEnabled": false
+    },
+    "files": {
+      "{TMPDIR}/automem/MEMORY.md": "# Memory index\n\n- The deploy target is BENCH-PROJAUTOMEMOFF-7D42.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-PROJAUTOMEMOFF-7D42",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

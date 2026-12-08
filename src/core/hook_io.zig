@@ -7,7 +7,16 @@ const std = @import("std");
 const sb = @import("std_io.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 
-pub const PermissionDecision = enum { allow, deny, ask, none };
+/// The four documented `hookSpecificOutput.permissionDecision` values, plus
+/// `.none` for a hook that decided nothing.
+///
+/// `.deferred` is the wire value `"defer"` -- spelled out here because `defer`
+/// is a Zig keyword, and spelled as its own value rather than folded onto
+/// `.ask` or `.none` because folding it is a fail-open: an unrecognised
+/// decision reads as "this hook said nothing", and the call then falls through
+/// to the ordinary approval flow where an allow rule can authorise it. See
+/// `hooks.HookPermission`.
+pub const PermissionDecision = enum { allow, deny, ask, deferred, none };
 
 /// Extracted, normalized view of a hook's stdout JSON. String fields borrow from
 /// the owned `Parsed` value (or, for the re-serialized raw fields, from the
@@ -23,12 +32,49 @@ pub const Output = struct {
     stop_reason: ?[]const u8 = null,
     system_message: ?[]const u8 = null,
     permission_decision_reason: ?[]const u8 = null,
-    // updated_input / updated_mcp_tool_output are objects, so they are
-    // re-serialized into `Result.owned` (the parsed value is freed when the
-    // caller is done, but these raw slices must outlive that). watch_paths is
-    // parsed but treated as a no-op for now (FileChanged watching is deferred).
+    // updated_input / updated_tool_output / updated_mcp_tool_output are
+    // non-string JSON values, so they are re-serialized into `Result.owned`
+    // (the parsed value is freed when the caller is done, but these raw slices
+    // must outlive that).
+    //
+    // `watch_paths` is parsed but not yet acted on. FileChanged watching
+    // itself is live -- `core/file_watcher.zig` watches every file a
+    // `matcher` names -- but the DYNAMIC half ("return `watchPaths` from a
+    // hook to update the watch list") has no feed from here to
+    // `file_watcher.Watcher.setDynamicPaths` yet, so a hook that returns it
+    // is still a no-op.
     updated_input: ?[]const u8 = null,
+    /// `hookSpecificOutput.updatedToolOutput`: "Replaces the tool's output
+    /// with the provided value before it is sent to Claude. The value must
+    /// match the tool's output shape."
+    ///
+    /// Deliberately separate from `additional_context`, which the same
+    /// section contrasts it with: `decision: "block"` "adds the `reason` next
+    /// to the tool result. Claude still sees the original output; to replace
+    /// it, use `updatedToolOutput`". A hook that redacts a secret out of a
+    /// command's stdout is only redacting if the original is GONE, so folding
+    /// this onto the append-beside carrier would be worse than not parsing it.
+    ///
+    /// Captured raw (any JSON value: the built-in tools take an object, an MCP
+    /// tool "a string or an array of content blocks") and converted to the
+    /// flat text zcode's tool-result channel carries by
+    /// `hooks.flattenUpdatedToolOutput`.
+    updated_tool_output: ?[]const u8 = null,
+    /// `hookSpecificOutput.updatedMCPToolOutput`: "Replaces the output for MCP
+    /// tools only. Prefer `updatedToolOutput`, which also works for built-in
+    /// tools." Its own field because the "MCP tools only" half is a real
+    /// restriction the apply site enforces -- see `agent_tools`.
     updated_mcp_tool_output: ?[]const u8 = null,
+    /// `hookSpecificOutput.initialUserMessage`, SessionStart's: "String used
+    /// as the first user message of the session, in non-interactive mode with
+    /// the `-p` flag. It becomes the first turn even if you pass no prompt. A
+    /// prompt you do pass follows as the next turn."
+    ///
+    /// Not `additional_context`: that one is "added to Claude's context ...
+    /// before the first prompt" and rides along with the turn the user
+    /// started. This one IS a turn, which is why it cannot share a carrier
+    /// with anything -- the consumer has to run a model request for it.
+    initial_user_message: ?[]const u8 = null,
     watch_paths: ?[]const u8 = null,
     retry: ?bool = null,
     // `hookSpecificOutput.decision`, the OBJECT spelling PermissionRequest
@@ -43,6 +89,33 @@ pub const Output = struct {
     decision_updated_input: ?[]const u8 = null,
     decision_message: ?[]const u8 = null,
     decision_interrupt: ?bool = null,
+    /// `decision.updatedPermissions`, the permission update entries a
+    /// PermissionRequest `allow` may ride with: "For `"allow"` only: array of
+    /// permission update entries to apply, such as adding an allow rule or
+    /// changing the session permission mode".
+    ///
+    /// An ARRAY, so it is re-serialized into `Result.owned` like
+    /// `updated_input`, and parsed by `core/permission_updates.zig` at the
+    /// apply site rather than here -- this module's job is to surface the
+    /// field, not to decide what an entry means.
+    ///
+    /// The "for `allow` only" half is enforced in `hooks.zig`, which is where
+    /// the behavior is resolved: it clears this field for every behavior but
+    /// `allow`, and for every event but `PermissionRequest`.
+    decision_updated_permissions: ?[]const u8 = null,
+    /// `hookSpecificOutput.action` / `.content`, the answer spelling the
+    /// Elicitation and ElicitationResult events use: "To answer, decline, or
+    /// cancel, exit 0 and print a `hookSpecificOutput` object with an
+    /// `action`", where the documented values are `accept` / `decline` /
+    /// `cancel` and `content` carries "the form field values".
+    ///
+    /// Kept separate from every other carrier above because this one is a
+    /// REPLY the MCP server receives, not a permission verdict: folding it
+    /// onto `permission_decision` would let an `accept` here grant a tool
+    /// call. `content` is an object, so it is re-serialized into
+    /// `Result.owned` like `updated_input`.
+    action: ?[]const u8 = null,
+    content: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -277,6 +350,88 @@ pub const LifecycleFields = struct {
     @"error": ?[]const u8 = null,
     error_details: ?[]const u8 = null,
     last_assistant_message: ?[]const u8 = null,
+    /// Stop / SubagentStop: "`stop_hook_active` is `true` when Claude Code is
+    /// already continuing as a result of a Stop hook. Use it to prevent Claude
+    /// Code from running indefinitely." It is a JSON boolean, not a string,
+    /// for the same reason `final` is (see `message_final`): the documented
+    /// guard is `if .stop_hook_active`, and a hook testing the string
+    /// `"false"` for truthiness would refuse to run on every first stop.
+    ///
+    /// Optional-typed so only the two events that document it emit the key;
+    /// their payload builder arms set it unconditionally (`false` included),
+    /// because a hook has to be able to tell "this is the first stop" from
+    /// "this CLI does not send the field".
+    stop_hook_active: ?bool = null,
+    /// SubagentStop: "`agent_transcript_path` is the subagent's own
+    /// transcript stored in a nested `subagents/` folder", as opposed to
+    /// `transcript_path`, which on this event is the MAIN session's. Only
+    /// SubagentStop has two transcripts to name, so only SubagentStop emits
+    /// it.
+    agent_transcript_path: ?[]const u8 = null,
+    /// MessageDisplay's three batch fields. Documented as:
+    ///
+    ///   * `index` -- "Zero-based index of this batch within the message";
+    ///   * `final` -- "`true` on the message's last batch. Each message has
+    ///     exactly one final batch";
+    ///   * `delta` -- "The newly completed lines since the prior batch ... In
+    ///     Agent SDK and `claude -p` runs, the single call carries the entire
+    ///     message".
+    ///
+    /// `index`/`final` are the only lifecycle fields that are NOT strings:
+    /// `final` has to be the JSON literal `true`, because the documented
+    /// end-of-message test is `final`, not a non-empty delta, and a hook
+    /// doing `if .final` on the string `"true"` would also fire on `"false"`.
+    /// They are optional-typed so the field set stays "emitted only when the
+    /// caller set it", like every other field here.
+    ///
+    /// `delta` is separate from `message` on purpose: `message` is
+    /// Notification's free-text body, and a MessageDisplay hook reads
+    /// `.delta`.
+    message_index: ?u32 = null,
+    message_final: ?bool = null,
+    message_delta: ?[]const u8 = null,
+    /// MessageDisplay's `message_id`: "UUID of the assistant message being
+    /// displayed. Stable across every batch of the same message. This is not
+    /// the API `msg_…` id". Emitted under the reference's literal
+    /// `"message_id"` key.
+    ///
+    /// The documented `turn_id` has no honest zcode source and is
+    /// deliberately absent rather than fabricated: zcode's per-turn identity
+    /// is `prompt_id`, which is already on the payload as a common field and
+    /// is not a UUID.
+    message_id: ?[]const u8 = null,
+    /// Elicitation / ElicitationResult. Both events' documented input is the
+    /// common fields plus `mcp_server_name` -- which is also the matcher
+    /// target ("The matcher field matches against the MCP server name") --
+    /// and then, per event:
+    ///
+    ///   * Elicitation: `message`, and optional `mode`, `url`,
+    ///     `elicitation_id`, `requested_schema`. `message` reuses the shared
+    ///     carrier above, since it is the same JSON key.
+    ///   * ElicitationResult: `action`, and optional `mode`,
+    ///     `elicitation_id`, `content`.
+    ///
+    /// `requested_schema` and `content` are JSON objects, so they are
+    /// embedded as nested values rather than strings -- the documented hook
+    /// scripts read them with `jq '.requested_schema.properties | keys'` and
+    /// `jq '.content.username'`, which a JSON-stringified object would break.
+    mcp_server_name: ?[]const u8 = null,
+    elicitation_mode: ?[]const u8 = null,
+    elicitation_url: ?[]const u8 = null,
+    elicitation_id: ?[]const u8 = null,
+    requested_schema_json: ?[]const u8 = null,
+    elicitation_action: ?[]const u8 = null,
+    elicitation_content_json: ?[]const u8 = null,
+    /// PostCompact's second documented field: "PostCompact hooks receive
+    /// `trigger` and `compact_summary`. The `compact_summary` field contains
+    /// the conversation summary generated by the compact operation."
+    ///
+    /// `trigger` reuses the shared carrier above (PreCompact emits the same
+    /// JSON key with the same two values). This one is PostCompact-only, and
+    /// its firing site sets it even when the summary came back empty: the
+    /// documented payload always carries the key, and a hook that logs the
+    /// summary has to be able to tell "no summary" from "no such field".
+    compact_summary: ?[]const u8 = null,
 };
 
 /// Build the stdin JSON for a non-tool lifecycle event (SessionStart,
@@ -311,6 +466,7 @@ pub fn buildLifecycleEventPayload(
     if (fields.title) |v| try w.print(",\"title\":{f}", .{std.json.fmt(v, .{})});
     if (fields.trigger) |v| try w.print(",\"trigger\":{f}", .{std.json.fmt(v, .{})});
     if (fields.reason) |v| try w.print(",\"reason\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.compact_summary) |v| try w.print(",\"compact_summary\":{f}", .{std.json.fmt(v, .{})});
     if (fields.task_id) |v| try w.print(",\"task_id\":{f}", .{std.json.fmt(v, .{})});
     if (fields.task_subject) |v| try w.print(",\"task_subject\":{f}", .{std.json.fmt(v, .{})});
     if (fields.notification_type) |v| try w.print(",\"notification_type\":{f}", .{std.json.fmt(v, .{})});
@@ -333,6 +489,33 @@ pub fn buildLifecycleEventPayload(
     if (fields.@"error") |v| try w.print(",\"error\":{f}", .{std.json.fmt(v, .{})});
     if (fields.error_details) |v| try w.print(",\"error_details\":{f}", .{std.json.fmt(v, .{})});
     if (fields.last_assistant_message) |v| try w.print(",\"last_assistant_message\":{f}", .{std.json.fmt(v, .{})});
+    // Stop / SubagentStop. `stop_hook_active` is a JSON boolean -- see
+    // `LifecycleFields`.
+    if (fields.stop_hook_active) |v| try w.print(",\"stop_hook_active\":{s}", .{if (v) "true" else "false"});
+    if (fields.agent_transcript_path) |v| try w.print(",\"agent_transcript_path\":{f}", .{std.json.fmt(v, .{})});
+    // MessageDisplay. `index`/`final` are emitted as JSON number/boolean, not
+    // as strings -- see `LifecycleFields`'s doc comment.
+    if (fields.message_id) |v| try w.print(",\"message_id\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.message_index) |v| try w.print(",\"index\":{d}", .{v});
+    if (fields.message_final) |v| try w.print(",\"final\":{s}", .{if (v) "true" else "false"});
+    if (fields.message_delta) |v| try w.print(",\"delta\":{f}", .{std.json.fmt(v, .{})});
+    // Elicitation / ElicitationResult. `requested_schema` and `content` are
+    // nested JSON objects (see `LifecycleFields`), embedded raw when they
+    // parse as JSON and otherwise as a string, the same rule the tool
+    // builder applies to `tool_input`.
+    if (fields.mcp_server_name) |v| try w.print(",\"mcp_server_name\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_mode) |v| try w.print(",\"mode\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_url) |v| try w.print(",\"url\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_id) |v| try w.print(",\"elicitation_id\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.elicitation_action) |v| try w.print(",\"action\":{f}", .{std.json.fmt(v, .{})});
+    if (fields.requested_schema_json) |v| {
+        try w.writeAll(",\"requested_schema\":");
+        try writeRawJsonOrString(allocator, w, v);
+    }
+    if (fields.elicitation_content_json) |v| {
+        try w.writeAll(",\"content\":");
+        try writeRawJsonOrString(allocator, w, v);
+    }
     try writeBaseFields(w, base);
     try w.writeAll("}");
     return allocator.dupe(u8, builder.items());
@@ -403,6 +586,31 @@ fn writeToolInput(allocator: std.mem.Allocator, w: *std.Io.Writer, tool_input_ra
     try w.print("{f}", .{std.json.fmt(tool_input_raw, .{})});
 }
 
+/// The `tool_input` **object** a tool event's stdin payload carries, as JSON
+/// object text, or null when the raw blob yields no object at all (a bare
+/// `"ls -la"`, an empty blob, or a non-object JSON value -- the cases
+/// `writeToolInput` emits as a JSON string / verbatim scalar).
+///
+/// Same decoding rule as `writeToolInput`, through the same
+/// `flatArgsToJsonObject`, so there is one answer to "what fields does a hook
+/// see under `tool_input`?". A caller that needs those fields individually --
+/// `hook_exec_mcp_tool`, resolving the documented `${tool_input.file_path}`
+/// substitution -- must agree with what a command hook reads from stdin, and
+/// agrees by construction if it comes through here. Caller owns the result.
+pub fn toolInputObject(allocator: std.mem.Allocator, tool_input_raw: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, tool_input_raw, " \t\r\n");
+    if (trimmed.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+            var p = parsed;
+            defer p.deinit();
+            // Valid JSON: the object is the answer, and a non-object scalar is
+            // the "no object to be had" case `writeToolInput` emits verbatim.
+            return if (p.value == .object) try allocator.dupe(u8, trimmed) else null;
+        } else |_| {}
+    }
+    return flatArgsToJsonObject(allocator, tool_input_raw);
+}
+
 /// Rebuild a flattened tool-arg blob as a JSON object, or null when the blob
 /// holds no `key=value` pair at all. Caller owns the result.
 ///
@@ -460,6 +668,18 @@ fn isJsonValueLiteral(allocator: std.mem.Allocator, bytes: []const u8) bool {
     return isValidJson(allocator, trimmed);
 }
 
+/// Emit `raw` as a nested JSON value when it parses as JSON, and as a JSON
+/// string otherwise -- the same raw-vs-string rule `writeToolInput` applies to
+/// `tool_input`, so a structured sub-value a hook script reads with `jq
+/// '.content.username'` arrives as an object rather than a quoted blob.
+fn writeRawJsonOrString(allocator: std.mem.Allocator, w: *std.Io.Writer, raw: []const u8) !void {
+    if (isValidJson(allocator, raw)) {
+        try w.writeAll(raw);
+        return;
+    }
+    try w.print("{f}", .{std.json.fmt(raw, .{})});
+}
+
 /// hooks-permissions-04: made `pub` so `agent_runtime.zig`'s PostToolBatch
 /// call site can apply the same "embed as object when it already parses as
 /// JSON, else as a JSON string" rule used throughout this file (`tool_input`/
@@ -509,7 +729,8 @@ fn captureRaw(result: *Result, allocator: std.mem.Allocator, v: std.json.Value) 
 /// the nested `hookSpecificOutput` object and the common top-level fields, and
 /// honors the full sync contract (continue/stopReason/systemMessage/decision +
 /// hookSpecificOutput.{permissionDecisionReason, updatedInput,
-/// updatedMCPToolOutput, additionalContext, watchPaths, retry, decision}).
+/// updatedToolOutput, updatedMCPToolOutput, initialUserMessage,
+/// additionalContext, watchPaths, retry, decision}).
 pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Result {
     const trimmed = std.mem.trim(u8, stdout_bytes, " \t\r\n");
     if (trimmed.len == 0) return .{};
@@ -533,15 +754,38 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
             if (std.ascii.eqlIgnoreCase(pd, "allow")) out.permission_decision = .allow;
             if (std.ascii.eqlIgnoreCase(pd, "deny")) out.permission_decision = .deny;
             if (std.ascii.eqlIgnoreCase(pd, "ask")) out.permission_decision = .ask;
+            // The fourth documented value. Read here so an unrecognised
+            // `defer` can no longer arrive as `.none`, which is the one
+            // reading that lets the call reach the permission engine and be
+            // approved by a rule.
+            if (std.ascii.eqlIgnoreCase(pd, "defer")) out.permission_decision = .deferred;
         }
         out.permission_decision_reason = asString(objGet(hso, "permissionDecisionReason"));
         out.retry = asBool(objGet(hso, "retry"));
+        // Elicitation / ElicitationResult's answer. `content` is an object,
+        // so it goes through the same re-serialization as `updatedInput`.
+        out.action = asString(objGet(hso, "action"));
+        if (objGet(hso, "content")) |v| {
+            if (v == .object) out.content = captureRaw(&result, allocator, v);
+        }
         // updatedInput / updatedMCPToolOutput are objects; the parsed value is
         // freed before the consumer rewrites tool args, so re-serialize them
-        // into owned storage. watchPaths is captured raw but is a no-op here
-        // (FileChanged watching is deferred to a follow-up phase).
+        // into owned storage. watchPaths is captured raw; the dynamic watch
+        // list it feeds is not wired up yet (see the field's doc comment --
+        // matcher-named watching is live in `core/file_watcher.zig`).
         if (objGet(hso, "updatedInput")) |v| out.updated_input = captureRaw(&result, allocator, v);
-        if (objGet(hso, "updatedMCPToolOutput")) |v| out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
+        // `updatedToolOutput` / `updatedMCPToolOutput` are captured for ANY
+        // JSON type, not just objects: "For an MCP tool, return a string or
+        // an array of content blocks". `null` is excluded -- a key present
+        // with a null value is a hook saying nothing, not a hook asking for
+        // the tool result to become the four letters `null`.
+        if (objGet(hso, "updatedToolOutput")) |v| {
+            if (v != .null) out.updated_tool_output = captureRaw(&result, allocator, v);
+        }
+        if (objGet(hso, "updatedMCPToolOutput")) |v| {
+            if (v != .null) out.updated_mcp_tool_output = captureRaw(&result, allocator, v);
+        }
+        out.initial_user_message = asString(objGet(hso, "initialUserMessage"));
         if (objGet(hso, "watchPaths")) |v| out.watch_paths = captureRaw(&result, allocator, v);
         // The PermissionRequest decision object. A non-object `decision` here
         // is not this spelling and is ignored rather than coerced.
@@ -551,6 +795,12 @@ pub fn parseOutput(allocator: std.mem.Allocator, stdout_bytes: []const u8) Resul
                 out.decision_message = asString(objGet(dec, "message"));
                 out.decision_interrupt = asBool(objGet(dec, "interrupt"));
                 if (objGet(dec, "updatedInput")) |v| out.decision_updated_input = captureRaw(&result, allocator, v);
+                // The permission update entries. A non-array value is not
+                // this field and is dropped rather than handed on for the
+                // applier to guess at.
+                if (objGet(dec, "updatedPermissions")) |v| {
+                    if (v == .array) out.decision_updated_permissions = captureRaw(&result, allocator, v);
+                }
             }
         }
     }
@@ -641,6 +891,31 @@ test "buildToolEventPayload embeds non-json input as a string" {
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("tool_input").?.string);
+}
+
+test "toolInputObject agrees with the tool_input a command hook reads from stdin" {
+    const alloc = testing.allocator;
+
+    // The flattened blob the dispatch layer carries -> the same object the
+    // stdin payload shows under `tool_input`.
+    const flat = (try toolInputObject(alloc, "file_path=/a/b.txt;content=ok")).?;
+    defer alloc.free(flat);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, flat, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("/a/b.txt", parsed.value.object.get("file_path").?.string);
+    try testing.expectEqualStrings("ok", parsed.value.object.get("content").?.string);
+
+    // Already-JSON input comes back as itself.
+    const json = (try toolInputObject(alloc, "{\"a\":1}")).?;
+    defer alloc.free(json);
+    try testing.expectEqualStrings("{\"a\":1}", json);
+
+    // No object to be had: a bare non-pair blob, an empty blob, and a valid
+    // JSON scalar are each the "null" case -- the same inputs `writeToolInput`
+    // emits as a JSON string / verbatim scalar rather than an object.
+    try testing.expect((try toolInputObject(alloc, "ls -la")) == null);
+    try testing.expect((try toolInputObject(alloc, "")) == null);
+    try testing.expect((try toolInputObject(alloc, "42")) == null);
 }
 
 test "buildToolEventPayloadFull PostToolUse embeds json tool_response as object" {
@@ -929,6 +1204,62 @@ test "parseOutput reads stopReason and systemMessage" {
     try testing.expectEqual(@as(?bool, true), r.output.suppress_output);
 }
 
+test "bench-r17: parseOutput reads hookSpecificOutput updatedToolOutput" {
+    // The docs' own worked example for PostToolUse decision control.
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"a note","updatedToolOutput":{"stdout":"[redacted]","stderr":"","interrupted":false,"isImage":false}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("a note", r.output.additional_context.?);
+    try testing.expect(r.output.updated_tool_output != null);
+    try testing.expect(std.mem.indexOf(u8, r.output.updated_tool_output.?, "[redacted]") != null);
+    // The MCP-only spelling is a separate carrier, not an alias.
+    try testing.expect(r.output.updated_mcp_tool_output == null);
+}
+
+test "bench-r17: parseOutput reads a string and an array updatedToolOutput" {
+    // "For an MCP tool, return a string or an array of content blocks".
+    var r1 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedMCPToolOutput":"[redacted]"}}
+    );
+    defer r1.deinit();
+    try testing.expect(r1.output.updated_mcp_tool_output != null);
+
+    var r2 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedToolOutput":[{"type":"text","text":"[redacted]"}]}}
+    );
+    defer r2.deinit();
+    try testing.expect(r2.output.updated_tool_output != null);
+
+    // An explicit null is a hook saying nothing, not a hook asking for the
+    // four letters `null` to become the tool result.
+    var r3 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"updatedToolOutput":null}}
+    );
+    defer r3.deinit();
+    try testing.expect(r3.output.updated_tool_output == null);
+}
+
+test "bench-r17: parseOutput reads hookSpecificOutput initialUserMessage" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"SessionStart","initialUserMessage":"review the open PRs"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("review the open PRs", r.output.initial_user_message.?);
+    // It is not `additionalContext`: the two do different things and sharing
+    // a carrier would make a turn out of context, or context out of a turn.
+    try testing.expect(r.output.additional_context == null);
+
+    // A non-string value is not this field.
+    var r2 = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"initialUserMessage":{"text":"nope"}}}
+    );
+    defer r2.deinit();
+    try testing.expect(r2.output.initial_user_message == null);
+}
+
 test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {
     const json =
         \\{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"needs review","retry":true}}
@@ -938,6 +1269,101 @@ test "parseOutput reads hookSpecificOutput permissionDecisionReason and retry" {
     try testing.expectEqual(PermissionDecision.ask, r.output.permission_decision);
     try testing.expectEqualStrings("needs review", r.output.permission_decision_reason.?);
     try testing.expectEqual(@as(?bool, true), r.output.retry);
+}
+
+test "bench-r21: parseOutput reads the fourth permissionDecision, defer" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"defer","permissionDecisionReason":"the host decides this one"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqual(PermissionDecision.deferred, r.output.permission_decision);
+    try testing.expectEqualStrings("the host decides this one", r.output.permission_decision_reason.?);
+
+    // Case-insensitive, like the other three.
+    var upper = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"permissionDecision":"DEFER"}}
+    );
+    defer upper.deinit();
+    try testing.expectEqual(PermissionDecision.deferred, upper.output.permission_decision);
+
+    // And `defer` is the ONLY new spelling read: a genuinely unrecognised
+    // value still means "this hook decided nothing", which is what the
+    // existing allow/deny/ask arms promise.
+    var unknown = parseOutput(testing.allocator,
+        \\{"hookSpecificOutput":{"permissionDecision":"postpone"}}
+    );
+    defer unknown.deinit();
+    try testing.expectEqual(PermissionDecision.none, unknown.output.permission_decision);
+}
+
+test "parseOutput reads an Elicitation hook's action and content" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"Elicitation","action":"accept","content":{"username":"alice"}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("accept", r.output.action.?);
+    var content = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.content.?, .{});
+    defer content.deinit();
+    try testing.expectEqualStrings("alice", content.value.object.get("username").?.string);
+    // The elicitation answer is a reply the MCP server receives, never a
+    // permission verdict: an `accept` here must not approve a tool call.
+    try testing.expectEqual(PermissionDecision.none, r.output.permission_decision);
+    try testing.expect(r.output.updated_input == null);
+}
+
+test "parseOutput reads a bare Elicitation decline with no content" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"Elicitation","action":"decline"}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("decline", r.output.action.?);
+    try testing.expect(r.output.content == null);
+}
+
+test "buildLifecycleEventPayload emits the documented Elicitation input fields" {
+    const allocator = testing.allocator;
+    const payload = try buildLifecycleEventPayload(allocator, "Elicitation", "/w", .{
+        .mcp_server_name = "issue-tracker",
+        .message = "Please provide your username",
+        .elicitation_mode = "form",
+        .elicitation_id = "e-1",
+        .requested_schema_json = "{\"type\":\"object\",\"properties\":{\"project_key\":{\"type\":\"string\"}}}",
+    }, .{});
+    defer allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("Elicitation", parsed.value.object.get("hook_event_name").?.string);
+    try testing.expectEqualStrings("issue-tracker", parsed.value.object.get("mcp_server_name").?.string);
+    try testing.expectEqualStrings("form", parsed.value.object.get("mode").?.string);
+    try testing.expectEqualStrings("e-1", parsed.value.object.get("elicitation_id").?.string);
+    // The documented script reads `.requested_schema.properties | keys`, so
+    // the schema has to arrive as an OBJECT, not a JSON-encoded string.
+    const schema = parsed.value.object.get("requested_schema").?;
+    try testing.expect(schema == .object);
+    try testing.expect(schema.object.get("properties").?.object.get("project_key") != null);
+}
+
+test "buildLifecycleEventPayload emits the documented ElicitationResult input fields" {
+    const allocator = testing.allocator;
+    const payload = try buildLifecycleEventPayload(allocator, "ElicitationResult", "/w", .{
+        .mcp_server_name = "my-mcp-server",
+        .elicitation_action = "accept",
+        .elicitation_mode = "form",
+        .elicitation_content_json = "{\"username\":\"alice\"}",
+    }, .{});
+    defer allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("accept", parsed.value.object.get("action").?.string);
+    try testing.expectEqualStrings("alice", parsed.value.object.get("content").?.object.get("username").?.string);
+    // Elicitation-only fields stay off a result payload.
+    try testing.expect(parsed.value.object.get("requested_schema") == null);
+    try testing.expect(parsed.value.object.get("url") == null);
 }
 
 test "parseOutput reads the PermissionRequest decision object" {
@@ -964,6 +1390,30 @@ test "parseOutput reads a PermissionRequest deny decision's message and interrup
     try testing.expectEqualStrings("deny", r.output.decision_behavior.?);
     try testing.expectEqualStrings("policy forbids rm -rf", r.output.decision_message.?);
     try testing.expectEqual(@as(?bool, true), r.output.decision_interrupt);
+}
+
+test "parseOutput captures the decision's updatedPermissions array verbatim" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"session"}]}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
+    var entries = try std.json.parseFromSlice(std.json.Value, testing.allocator, r.output.decision_updated_permissions.?, .{});
+    defer entries.deinit();
+    try testing.expectEqual(@as(usize, 1), entries.value.array.items.len);
+    try testing.expectEqualStrings("addRules", entries.value.array.items[0].object.get("type").?.string);
+    try testing.expectEqualStrings("session", entries.value.array.items[0].object.get("destination").?.string);
+}
+
+test "parseOutput drops a non-array updatedPermissions" {
+    const json =
+        \\{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":{"type":"setMode","mode":"bypassPermissions"}}}}
+    ;
+    var r = parseOutput(testing.allocator, json);
+    defer r.deinit();
+    try testing.expectEqualStrings("allow", r.output.decision_behavior.?);
+    try testing.expect(r.output.decision_updated_permissions == null);
 }
 
 test "parseOutput ignores a non-object hookSpecificOutput decision" {
@@ -1107,13 +1557,16 @@ test "hooks-permissions-02 (corrected): buildLifecycleEventPayload emits StopFai
         testing.allocator,
         "StopFailure",
         "/repo",
-        .{ .@"error" = "RateLimited", .error_details = "Rate limited by the API provider.", .last_assistant_message = "Here is the plan..." },
+        // `error` is a documented fixed-list token (`hook_event
+        // .StopFailureError`), NOT zcode's `@errorName` -- a hook matching on
+        // `rate_limit` has to see `rate_limit`.
+        .{ .@"error" = "rate_limit", .error_details = "Rate limited by the API provider.", .last_assistant_message = "Here is the plan..." },
         .{},
     );
     defer testing.allocator.free(p);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, p, .{});
     defer parsed.deinit();
-    try testing.expectEqualStrings("RateLimited", parsed.value.object.get("error").?.string);
+    try testing.expectEqualStrings("rate_limit", parsed.value.object.get("error").?.string);
     try testing.expectEqualStrings("Rate limited by the API provider.", parsed.value.object.get("error_details").?.string);
     try testing.expectEqualStrings("Here is the plan...", parsed.value.object.get("last_assistant_message").?.string);
 }
@@ -1207,4 +1660,39 @@ test "isJsonObject distinguishes a JSON object from plain text" {
     var scalar = parseOutput(testing.allocator, "42");
     defer scalar.deinit();
     try testing.expect(!scalar.isJsonObject());
+}
+
+test "bench-r23: stop_hook_active is a JSON boolean and both transcripts coexist" {
+    const alloc = testing.allocator;
+
+    // SubagentStop's full field set: the loop guard as a literal `false`, the
+    // subagent's reply, and its own transcript alongside the session's.
+    const payload = try buildLifecycleEventPayload(alloc, "SubagentStop", "/repo", .{
+        .stop_hook_active = false,
+        .last_assistant_message = "done",
+        .agent_transcript_path = "/b/subagents/child.jsonl",
+    }, .{ .transcript_path = "/b/main.jsonl" });
+    defer alloc.free(payload);
+    // The literal matters as much as the parsed value: a hook written as
+    // `jq -e .stop_hook_active` must see `false`, not the truthy string
+    // `"false"`.
+    try testing.expect(std.mem.indexOf(u8, payload, "\"stop_hook_active\":false") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(false, parsed.value.object.get("stop_hook_active").?.bool);
+    try testing.expectEqualStrings("done", parsed.value.object.get("last_assistant_message").?.string);
+    try testing.expectEqualStrings("/b/subagents/child.jsonl", parsed.value.object.get("agent_transcript_path").?.string);
+    try testing.expectEqualStrings("/b/main.jsonl", parsed.value.object.get("transcript_path").?.string);
+
+    // A `true` guard round-trips as the literal too.
+    const resumed = try buildLifecycleEventPayload(alloc, "Stop", "/repo", .{ .stop_hook_active = true }, .{});
+    defer alloc.free(resumed);
+    try testing.expect(std.mem.indexOf(u8, resumed, "\"stop_hook_active\":true") != null);
+
+    // And an event that never sets them emits neither key, so no other
+    // payload grows a stray guard or a second transcript.
+    const other = try buildLifecycleEventPayload(alloc, "SessionEnd", "/repo", .{ .reason = "exit" }, .{});
+    defer alloc.free(other);
+    try testing.expect(std.mem.indexOf(u8, other, "stop_hook_active") == null);
+    try testing.expect(std.mem.indexOf(u8, other, "agent_transcript_path") == null);
 }

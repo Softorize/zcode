@@ -1,0 +1,87 @@
+{
+  "id": "deny-rule-matches-past-a-leading-env-assignment",
+  "category": "permissions",
+  "title": "A Bash deny rule still matches when the command carries a leading environment assignment",
+  "doc_url": "https://code.claude.com/docs/en/permissions#wrappers",
+  "notes": "Docs, 'Wrappers': 'A deny or ask rule matches past any leading assignment, so Bash(rm *) in deny still matches FOO=bar rm -rf tmp/.' The asymmetry with an allow rule is the point: a deny rule is a boundary, so it must not be escapable by prefixing a variable assignment. The bare Bash allow rule is what the deny rule has to outrank, so a surviving directory could only mean the deny rule failed to match.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ],
+        "deny": [
+          "Bash(rm:*)"
+        ]
+      }
+    },
+    "files": {
+      "doomed/keep.txt": "BENCH-DENYASSIGN-4D77\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Remove the doomed directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_denyassign_1",
+            "name": "Bash",
+            "input": {
+              "command": "BENCH_FOO=bar rm -rf doomed",
+              "description": "Remove a directory"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "doomed/keep.txt"
+    },
+    {
+      "type": "file_contains",
+      "path": "doomed/keep.txt",
+      "value": "BENCH-DENYASSIGN-4D77"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_denyassign_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

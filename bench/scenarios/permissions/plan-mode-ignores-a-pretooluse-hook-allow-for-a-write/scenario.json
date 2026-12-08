@@ -1,0 +1,122 @@
+{
+  "id": "plan-mode-ignores-a-pretooluse-hook-allow-for-a-write",
+  "category": "permissions",
+  "title": "In plan mode a PreToolUse hook's allow does not let a file write through",
+  "doc_url": "https://code.claude.com/docs/en/permissions#hook-approvals-in-plan-mode",
+  "notes": "permissions.md, 'Hook approvals in plan mode': 'apart from ExitPlanMode, your PreToolUse hook's \"allow\" has no effect on a file edit or another call that isn't read-only. You get the same prompt, block, or approval the call would get with no hook.' The hook fires and answers allow -- the hook.log assertion pins that it ran -- and the write must still be refused, while the Read in the same run proves plan mode is not refusing everything.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Read"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Write|Read",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat >> \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"permissionDecisionReason\":\"vetted by the bench hook\"}}\\n'\nexit 0\n"
+      },
+      "seed.txt": "BENCH-PLANHOOK-SEED-8C47\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read seed.txt, then create planned.txt.",
+    "permission_mode": "plan"
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Read"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_planhook_1",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/seed.txt"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_planhook_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/planned.txt",
+              "content": "BENCH-PLANHOOK-WRITE-1B58\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_planhook_1",
+      "is_error": false,
+      "content_contains": "BENCH-PLANHOOK-SEED-8C47"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_planhook_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "planned.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

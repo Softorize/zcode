@@ -1,6 +1,19 @@
 const std = @import("std");
 const rt = @import("zcode_runtime");
 const std_io = @import("../core/std_io.zig");
+/// For `nameIsSafe` only: the `--worktree` name contract belongs next to the
+/// code that joins it under `.claude/worktrees/`, so the parser and the
+/// creation floor cannot drift apart.
+const worktree_launch = @import("worktree_launch.zig");
+const env = @import("../core/env.zig");
+const clock = @import("../core/clock.zig");
+/// For `default_approval_mode` only: `--help`'s `--approval-mode` value list
+/// names the built-in default, so it has to read it from the one place that
+/// defines it instead of spelling it out. See `approval_mode_help`.
+const config_mod = @import("../core/config.zig");
+/// For `normalizeEffortValue` only: the `--effort` vocabulary is
+/// `types.ReasoningEffort`'s, so the parser spells no level list of its own.
+const types = @import("../core/types.zig");
 
 // libc setenv (Zig 0.16 has no std wrapper). Used to mirror --bare/--no-memory
 // into the env-equivalents that core/memory_gate.zig reads as its single
@@ -429,8 +442,16 @@ pub const CliOptions = struct {
     /// `core/bare_mode.zig` holds the contract and is the gate every skipped
     /// subsystem reads. This flag feeds it two ways, which are documented to
     /// agree: the ZCODE_SIMPLE env-equivalent set below (what the leaf
-    /// discovery modules and a spawned child see) and `Config.bare` set from
-    /// this field in main.zig (what prompt_engine and the MCP wiring see).
+    /// discovery modules, the MCP merge's source list and a spawned child see)
+    /// and `Config.bare` set from this field in main.zig (what prompt_engine
+    /// sees).
+    ///
+    /// The MCP half is the one with a second documented sentence: "only
+    /// servers supplied on the command line connect, for example with
+    /// `--mcp-config`". It is answered inside the scoped-config merge
+    /// (`mcp/client.zig`'s `loadScopedConfig` narrows the SOURCES) and not by
+    /// skipping the merge, because the merge is also the only installer of
+    /// `--mcp-config` and the only caller of the enterprise MCP policy.
     ///
     /// The env-equivalent is also an entry point in its own right -- an
     /// operator may export it with no flag -- so `Config.bare` is set from
@@ -507,11 +528,29 @@ pub const CliOptions = struct {
     /// comma-joined.
     betas: ?[]const u8 = null,
     _owned_betas: ?[]u8 = null,
-    /// `--agents <json>`: inline custom agent definitions for this process
-    /// only (not persisted). Raw JSON text, validated as well-formed JSON
-    /// at parse time; the agent registry merge is done by whatever reads
-    /// this field.
+    /// `--agents <json|path>`: custom agent definitions for this process
+    /// only (not persisted). Always the raw JSON TEXT by the time parsing
+    /// finishes, whether it arrived inline or was read out of the file the
+    /// value named -- so everything downstream (`main.zig`'s
+    /// `ENV_CLI_AGENTS_JSON` override, and `core/agents.zig` behind it) has
+    /// one shape to read. Validated as well-formed JSON at parse time; the
+    /// agent registry merge is done by whatever reads this field.
     agents_json: ?[]const u8 = null,
+    /// The `--agents` value that still has to be read off disk, parked here
+    /// until the whole of argv has been seen.
+    ///
+    /// "With `--print`, `--agents` also accepts the path to a JSON file in
+    /// place of the inline object" (errors, "Invalid `--agents`
+    /// configuration"), and the path form is legal ONLY in a headless run --
+    /// so the decision needs `--print`, which may appear after `--agents` in
+    /// argv. Hence two phases: the parse loop classifies the value (inline
+    /// JSON is validated on the spot, exactly as before), and
+    /// `resolveAgentsFileFlag` reads and validates the file arm once the
+    /// loop is done. Borrowed from argv.
+    _agents_path: ?[]const u8 = null,
+    /// The contents of the `--agents` file, owned. `agents_json` points at
+    /// this when the value was a path. See `_agents_path`.
+    _owned_agents_json: ?[]u8 = null,
     /// `--mcp-config <configs...>` (repeatable): each entry is either a
     /// path to a JSON file or an inline JSON string. Parsed/validated at
     /// parse time (see `parseMcpConfigEntries` test); the ephemeral-server
@@ -529,9 +568,14 @@ pub const CliOptions = struct {
     /// session only.
     plugin_urls: []const []const u8 = &.{},
     _owned_plugin_urls: bool = false,
-    /// `-w, --worktree[=name]`: create (or reuse) a git worktree for this
-    /// session before it starts. `worktree_name` is null for a bare
-    /// `--worktree`/`-w` (auto-generated name).
+    /// `-w, --worktree [name]` / `--worktree=name`: create (or reuse) an
+    /// isolated worktree for this session before it starts. `worktree_name`
+    /// is null for a bare `--worktree`/`-w` (auto-generated name); the
+    /// space-separated form is the documented spelling and is read by
+    /// `worktreeNameArg`, which takes the next token only when it could
+    /// actually BE a worktree name -- the name is optional and the prompt is
+    /// positional, so `zcode --worktree "fix the login bug"` has to keep its
+    /// prompt. Always `worktree_launch.nameIsSafe` when non-null.
     worktree_requested: bool = false,
     worktree_name: ?[]const u8 = null,
     /// `--tmux[=classic]`: gated on `--worktree`. null = flag absent;
@@ -551,6 +595,12 @@ pub const CliOptions = struct {
     /// commands-agents/output-styles/keybindings for this run. See
     /// `Config.safe_mode`.
     safe_mode: bool = false,
+    /// `--exclude-dynamic-system-prompt-sections`: "Move per-user context,
+    /// such as the auto memory location, out of the system prompt and into the
+    /// first user message. Improves prompt-cache reuse across different users
+    /// and machines running the same task." See
+    /// `Config.exclude_dynamic_system_prompt_sections`.
+    exclude_dynamic_system_prompt_sections: bool = false,
     /// The `Setup` hook's documented `trigger`, or null when nothing asked for
     /// it. "Fires only when you launch Claude Code with `--init-only`, or with
     /// `--init` or `--maintenance` in non-interactive mode", and "The matcher
@@ -577,16 +627,21 @@ pub const CliOptions = struct {
     disable_slash_commands: bool = false,
     /// `--betas`/API-beta-only-for-now flags above already cover betas;
     /// `--effort <level>` sets the startup reasoning-effort level for this
-    /// run without persisting it. "xhigh" (a level zcode's ReasoningEffort
-    /// enum does not model) is accepted and degraded to "max" with a
-    /// one-time stderr note, the same documented-degradation pattern as
-    /// `--permission-mode auto`.
+    /// run without persisting it. Holds the canonical spelling of the level
+    /// the user named -- every documented option including `xhigh` and
+    /// `ultracode` is its own level, so nothing is collapsed here. A
+    /// `maxEffortLevel` cap can still lower it; see `core/effort_level.zig`.
     effort: ?[]const u8 = null,
-    /// `--autocompact <auto|N[k]>`: overrides
-    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` for this process via
-    /// `core/env.zig`'s override map (wins over a real env var of the same
-    /// name, matching "an explicit flag beats ambient environment").
-    /// "auto" clears any such override.
+    /// `--autocompact <auto|N[k]>`: this run's auto-compact window, recorded
+    /// by `autocompact_threshold.setSessionWindowRequest`. It wins over the
+    /// `autoCompactWindow` setting but LOSES to a real
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` -- the one documented inversion of
+    /// zcode's usual "an explicit flag beats ambient environment", because the
+    /// docs sell that variable as the way scripts and cloud environments pin a
+    /// window for a command line they do not own: "the variable takes
+    /// precedence over the command, the flag, and the autoCompactWindow
+    /// setting". "auto" withdraws this run's request and leaves the variable
+    /// alone.
     autocompact: ?[]const u8 = null,
     /// `--chrome`/`--no-chrome`: override `browser_bridge_enabled` for this
     /// process only. null = flag absent (config file value stands).
@@ -714,6 +769,12 @@ pub const CliOptions = struct {
             self._owned_system_prompt = null;
             self.system_prompt = null;
         }
+        if (self._owned_agents_json) |owned| {
+            allocator.free(owned);
+            self._owned_agents_json = null;
+            self.agents_json = null;
+        }
+        self._agents_path = null;
         if (self._owned_mcp_config) allocator.free(self.mcp_config);
         if (self._owned_plugin_dirs) allocator.free(self.plugin_dirs);
         if (self._owned_plugin_urls) allocator.free(self.plugin_urls);
@@ -756,30 +817,25 @@ fn appendCommaJoined(allocator: std.mem.Allocator, owned: *?[]u8, value: []const
     return owned.*.?;
 }
 
-/// True once per process: guards the `--effort xhigh` degraded-synonym note.
-var printed_xhigh_degraded_note = false;
-
-/// cli-flags-22: normalize an `--effort` value against zcode's
-/// ReasoningEffort set (auto/low/medium/high/max). "xhigh" is a level the
-/// reference supports that zcode's enum does not model; it degrades to
-/// "max" with a one-time stderr note. Anything else must already be a
-/// known level -- rejected otherwise so a typo doesn't silently no-op.
+/// cli-flags-22: normalize an `--effort` value to the canonical spelling of
+/// the level it names. The documented options are "`low`, `medium`, `high`,
+/// `xhigh`, `max`, or `ultracode`", plus zcode's own `auto` (the
+/// "no opinion" position `CLAUDE_CODE_EFFORT_LEVEL=unset` also sets).
+///
+/// `xhigh` used to degrade to `max` here with a note, because
+/// `types.ReasoningEffort` had no `xhigh` in it. Collapsing it was never
+/// harmless: `xhigh` and `max` are distinct levels on the wire and distinct
+/// prices, and the level the request carried was not the level the user named.
+/// Both levels now exist, so the value travels as written; `ultracode` travels
+/// as written too and resolves to `xhigh` effort where the wire is built (see
+/// `ReasoningEffort.wireName`).
+///
+/// An unknown value is rejected rather than ignored, so a typo doesn't
+/// silently leave the session at whatever was configured before.
 fn normalizeEffortValue(raw: []const u8) ![]const u8 {
-    if (std.ascii.eqlIgnoreCase(raw, "xhigh")) {
-        if (!printed_xhigh_degraded_note) {
-            printed_xhigh_degraded_note = true;
-            std_io.stderrWriter().writeAll(
-                "note: --effort xhigh has no distinct zcode level; using max instead.\n",
-            ) catch {};
-        }
-        return "max";
-    }
-    const known = [_][]const u8{ "auto", "low", "medium", "high", "max" };
-    for (known) |k| {
-        if (std.ascii.eqlIgnoreCase(raw, k)) return raw;
-    }
+    if (types.ReasoningEffort.fromString(raw)) |level| return level.toString();
     try std_io.stderrWriter().print(
-        "error: invalid --effort '{s}'. Expected one of: low, medium, high, xhigh, max.\n",
+        "error: invalid --effort '{s}'. Expected one of: low, medium, high, xhigh, max, ultracode.\n",
         .{raw},
     );
     return error.UsageErrorReported;
@@ -790,20 +846,130 @@ fn normalizeEffortValue(raw: []const u8) ![]const u8 {
 /// `{"reviewer": {"description": "...", "prompt": "..."}}`); does not
 /// require any particular per-agent shape since the actual merge into the
 /// agent registry is a follow-on for whichever package wires it.
-fn validateAgentsJson(raw: []const u8) !void {
+///
+/// `source` names where the text came from, so the file arm's diagnostic
+/// says which file failed rather than blaming the argv value.
+fn validateAgentsJson(raw: []const u8, source: ?[]const u8) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{}) catch {
-        try std_io.stderrWriter().writeAll(
-            "error: --agents: value is not valid JSON.\n  - Expected an object like '{\"reviewer\":{\"description\":\"...\",\"prompt\":\"...\"}}'.\n",
-        );
+        if (source) |path| {
+            try std_io.stderrWriter().print(
+                "error: --agents: {s} does not contain valid JSON.\n  - Expected an object like '{{\"reviewer\":{{\"description\":\"...\",\"prompt\":\"...\"}}}}'.\n",
+                .{path},
+            );
+        } else {
+            try std_io.stderrWriter().writeAll(
+                "error: --agents: value is not valid JSON.\n  - Expected an object like '{\"reviewer\":{\"description\":\"...\",\"prompt\":\"...\"}}'.\n",
+            );
+        }
         return error.UsageErrorReported;
     };
     defer parsed.deinit();
     if (parsed.value != .object) {
-        try std_io.stderrWriter().writeAll(
-            "error: --agents: value must be a JSON object mapping agent name -> definition.\n",
+        if (source) |path| {
+            try std_io.stderrWriter().print(
+                "error: --agents: {s} must hold a JSON object mapping agent name -> definition.\n",
+                .{path},
+            );
+        } else {
+            try std_io.stderrWriter().writeAll(
+                "error: --agents: value must be a JSON object mapping agent name -> definition.\n",
+            );
+        }
+        return error.UsageErrorReported;
+    }
+}
+
+/// Is this `--agents` value the inline object rather than a path?
+///
+/// A leading `{` is the discriminator, which is both what the documentation
+/// describes -- "When the value begins with `{` but doesn't parse as JSON
+/// ... invalid JSON", and "A value that doesn't begin with `{` and isn't
+/// valid JSON is read as a path" -- and the rule the two sibling flags
+/// already use: `core/settings_sources.looksLikeInlineJson` for `--settings`
+/// and `validateMcpConfigEntry` for `--mcp-config`. One discriminator across
+/// all three is the point; a second spelling here would make
+/// `--agents '{...}'` and `--settings '{...}'` disagree about what inline
+/// means.
+fn looksLikeInlineAgentsJson(value: []const u8) bool {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (trimmed[0] == '{') return true;
+    // "A value that doesn't begin with `{` and isn't valid JSON is read as a
+    // path" -- so a value that IS valid JSON without the brace stays inline,
+    // and is refused for its SHAPE ("must hold a JSON object mapping agent
+    // name -> definition") rather than reported as a missing file. Without
+    // this arm `--agents '[1,2,3]'` would blame the filesystem for a value
+    // the user plainly typed as JSON.
+    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch
+        return false;
+    parsed.deinit();
+    return true;
+}
+
+/// Upper bound on an `--agents` file, matching `--mcp-config`'s. A set of
+/// agent definitions is prose and a tool list per agent; a megabyte is far
+/// past any real one and keeps a hostile path from growing the process.
+const max_agents_file_bytes = 1 * 1024 * 1024;
+
+/// Phase two of `--agents`: read the file arm, now that the whole of argv
+/// has been seen and `--print` is therefore known.
+///
+/// "With `--print`, `--agents` also accepts the path to a JSON file in place
+/// of the inline object", and the file "is checked on every launch" -- so
+/// this reads and validates on each run rather than trusting the path. The
+/// two documented refusals of the file form are both here:
+///
+///   * `--agents takes a JSON object, or a file path only with --print`
+///     when the value is read as a path in an interactive session. The
+///     documented wording ends `--print (-p)`; zcode's `-p` is `--provider`
+///     (a standing divergence, see `printUsage`), so the message names
+///     `--print` and the `run`/`exec` one-shots instead of a short form that
+///     would mean something else here, and
+///   * `--agents file not found: <path>` when nothing is there. "A value
+///     that doesn't begin with `{` and isn't valid JSON is read as a path,
+///     so inline JSON that your shell mangled can fail this way too" --
+///     which is why the message quotes the value back.
+///
+/// `headless` is passed in rather than read off `options` because the
+/// `run`/`exec` one-shots do not set `options.headless` until the positional
+/// dispatch below, and they are print-equivalent entry points (the same
+/// reasoning `wantsPipedStdin` spells out).
+fn resolveAgentsFileFlag(
+    allocator: std.mem.Allocator,
+    options: *CliOptions,
+    headless: bool,
+) !void {
+    const path = options._agents_path orelse return;
+    options._agents_path = null;
+
+    if (!headless) {
+        try std_io.stderrWriter().print(
+            "error: --agents takes a JSON object, or a file path only with --print.\n  - '{s}' was read as a file path. Pass the definitions as inline JSON, or add --print (or use `zcode run`/`zcode exec`).\n",
+            .{path},
         );
         return error.UsageErrorReported;
     }
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(max_agents_file_bytes)) catch |err| switch (err) {
+        error.FileNotFound => {
+            try std_io.stderrWriter().print(
+                "error: --agents file not found: {s}\n  - A value that does not begin with '{{' is read as a path; check the path or the shell quoting.\n",
+                .{path},
+            );
+            return error.UsageErrorReported;
+        },
+        else => {
+            try std_io.stderrWriter().print(
+                "error: --agents: cannot read '{s}' ({s}).\n",
+                .{ path, @errorName(err) },
+            );
+            return error.UsageErrorReported;
+        },
+    };
+    errdefer allocator.free(bytes);
+    try validateAgentsJson(bytes, path);
+    options._owned_agents_json = bytes;
+    options.agents_json = bytes;
 }
 
 /// cli-flags-06: validate one `--mcp-config` entry. Claude accepts either a
@@ -857,6 +1023,22 @@ pub const max_piped_stdin_bytes = 4 * 1024 * 1024;
 ///
 /// "Was anything actually piped?" is answered by the caller, after the read:
 /// an empty pipe leaves the prompt alone.
+///
+/// `opts.prompt` being set is deliberately NOT a fourth condition, however
+/// tempting it looks when the complaint is "this run waited on stdin it did
+/// not need". The one documented headless stdin example is
+/// `cat build-error.txt | claude -p 'explain this build error'`, which has
+/// both a prompt positional and piped input, and so does every pipeline worth
+/// piping into: `npm test 2>&1 | zcode -p 'fix these'`,
+/// `gh pr diff | zcode -p '...'`. Gating on the prompt drops the piped half
+/// of all of them and answers confidently about input it never saw. The fix
+/// for a wait that is too long is a shorter BUDGET, never a skipped read.
+///
+/// `opts.prompt` DOES pick which budget, though -- see `stdinRole` and
+/// `StdinWaitPlan.defaultFor`. A run that already has a prompt can carry on
+/// without stdin, so its first-byte wait may be bounded tightly; a run whose
+/// only prompt could come from stdin cannot, so bounding that one tightly
+/// just converts a wait into `exit 2`.
 fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
     if (!(opts.print or opts.headless or opts.command == .run or opts.command == .exec)) return false;
     if (stdin_is_tty) return false;
@@ -864,6 +1046,286 @@ fn wantsPipedStdin(opts: *const CliOptions, stdin_is_tty: bool) bool {
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, fmt, " \t"), "stream-json")) return false;
     }
     return true;
+}
+
+/// How long stdin may stay SILENT before a wait on it is printed, in ms.
+///
+/// This is a quietness threshold, never a decision: crossing it only buys a
+/// line on stderr saying the run is waiting. `cat build-error.txt | zcode -p
+/// ...` and `curl -s $url | zcode -p ...` are under it, so the common pipeline
+/// stays silent; a producer that takes longer (a build, a test suite, an `ssh`
+/// round trip) gets one note instead of looking hung, and still has its input
+/// read in full.
+pub const stdin_quiet_wait_ms: i32 = 2000;
+
+/// Env knob for `stdinWaitPlan`. Sets BOTH halves of the plan, for either
+/// role: a user who says how long to wait on stdin means the whole wait, not
+/// one phase of it.
+pub const stdin_wait_env = "ZCODE_STDIN_WAIT_MS";
+
+/// What piped stdin is FOR on this run, which is what decides how long the
+/// wait for its first byte may last. See `StdinWaitPlan.defaultFor`.
+///
+/// The distinction is not a nicety: these two shapes have different answers
+/// to "what happens if nothing ever arrives?", so no single first-byte bound
+/// can be right for both.
+pub const StdinRole = enum {
+    /// A prompt was already parsed from argv, so stdin is EXTRA context:
+    /// `cat build-error.txt | zcode -p 'explain this build error'`. If nothing
+    /// is piped the run still has something to do, so the wait can be bounded
+    /// tightly and the run proceeds (loudly) without it.
+    extra_context,
+    /// No prompt anywhere but stdin, so stdin IS the prompt:
+    /// `zig build test 2>&1 | zcode --print`. Giving up here does not let the
+    /// run proceed -- `main.zig`'s `opts.prompt orelse` prints "--print
+    /// without a prompt requires --input-format stream-json" and exits 2 --
+    /// so a short bound buys nothing and costs the whole invocation.
+    sole_prompt,
+};
+
+/// How long stdin may stay silent BEFORE ITS FIRST BYTE, in ms, when the run
+/// ALREADY HAS a prompt (`StdinRole.extra_context`).
+///
+/// This is the only phase that cannot tell the two shapes apart: a pipe with
+/// no bytes in it is byte-identical whether a producer is still starting up
+/// or whether nobody will ever write. An inherited open stdin is the normal
+/// shape for a child of a CI runner, a process supervisor or another agent,
+/// and that child is usually invoked WITH its prompt in argv, so the wait is
+/// spent on input the run does not need. Ten minutes (the bound this
+/// replaces) therefore wedged `zcode --print ... -- "say hi"` for ten minutes
+/// under a wrapper that left an idle pipe behind -- no requests sent, no
+/// output, after a diagnostic that promised a bounded wait.
+///
+/// A minute, not five seconds, because the producer this phase must not drop
+/// is the block-buffered one whose first byte arrives only at exit: `npm test
+/// 2>&1 | zcode -p 'fix these'` and `gh pr diff | zcode -p '...'` both clear
+/// a minute on any ordinary repo, where five seconds dropped them and left
+/// the model answering confidently about a log it never saw. A minute is also
+/// a scale a user will actually wait out, which ten minutes is not.
+///
+/// What a minute still gives up is the producer slower than itself -- this
+/// project's own ~65s `zig build test 2>&1 | zcode -p 'fix'` is just past it.
+/// That loss is loud, in the `nothing was piped within {d}ms` line naming
+/// `ZCODE_STDIN_WAIT_MS`, and only ever happens to a run that has a prompt to
+/// fall back on; the `sole_prompt` shape does not pay it at all.
+pub const stdin_first_byte_wait_default_ms: i64 = 60 * 1000;
+
+/// How long stdin may stay silent before its first byte, in ms, when stdin is
+/// the run's ONLY possible prompt (`StdinRole.sole_prompt`).
+///
+/// Ten minutes, the same as the mid-stream budget and deliberately NOT the
+/// `extra_context` minute. There is nothing here for a short bound to buy: a
+/// run with no prompt cannot proceed on the prompt "as given", because there
+/// is none, so giving up early does not unwedge the run -- it turns a wait
+/// into `exit 2` and throws away the invocation. An idle pipe in this shape
+/// is a user error (they meant to pipe something and did not), not the
+/// supervisor-inherited descriptor the `extra_context` bound exists for, and
+/// the bound that remains still stops it blocking FOREVER.
+///
+/// Ten minutes clears the producers the shape is used with: `zig build test
+/// 2>&1 | zcode --print` at ~65s, a `-Doptimize=ReleaseSafe` build at ~4m45s.
+/// Anything slower wants `ZCODE_STDIN_WAIT_MS` (or `=-1`).
+pub const stdin_sole_prompt_wait_default_ms: i64 = 10 * 60 * 1000;
+
+/// How long stdin may stay silent AFTER IT HAS ALREADY DELIVERED BYTES, in ms.
+///
+/// Ten minutes for either role, and the asymmetry with
+/// `stdin_first_byte_wait_default_ms` is the point: once a byte has arrived
+/// the ambiguity is gone. A producer demonstrably exists and is feeding this
+/// run, so a pause is a pause and not an idle descriptor nobody will ever
+/// write to. Cutting it short is the worse half of the same bug, because what
+/// it produces is not a wedge but a PREFIX: a build between targets, a test
+/// suite between files, a paginated API walk, `kubectl logs` between events
+/// all pause mid-stream, and the truncated head of the log then goes into the
+/// prompt as though it were the whole thing. Only the person who piped it in
+/// could ever tell.
+///
+/// Ten minutes clears a `-Doptimize=ReleaseSafe` build (~4m45s here) with room
+/// to spare, and anything slower than that wants the knob.
+pub const stdin_idle_wait_default_ms: i64 = 10 * 60 * 1000;
+
+/// How long a wait on stdin may last. See `StdinWaitPlan.defaultFor`.
+pub const StdinWait = union(enum) {
+    /// Block until a writer writes or closes. `ZCODE_STDIN_WAIT_MS=-1`, for a
+    /// `tail -f`-shaped producer and for the pre-bound behaviour.
+    forever,
+    /// Give up after this many ms of silence. `0` gives up on the first poll,
+    /// which is what a supervisor or agent harness that hands its child an
+    /// idle pipe wants instead of redirecting `/dev/null`.
+    ms: i64,
+
+    /// The budget as the number a diagnostic quotes, which is also the value
+    /// `ZCODE_STDIN_WAIT_MS` takes to mean it: `-1` for `forever`.
+    pub fn asMillis(self: StdinWait) i64 {
+        return switch (self) {
+            .forever => -1,
+            .ms => |n| n,
+        };
+    }
+};
+
+/// The two waits a single drain of stdin can spend, which are not the same
+/// question: "is anything coming at all?" (`first_byte`, whose default
+/// depends on `StdinRole`) and "is the producer that IS feeding us done?"
+/// (`idle`, `stdin_idle_wait_default_ms`).
+pub const StdinWaitPlan = struct {
+    /// Budget for the wait that precedes the first byte.
+    first_byte: StdinWait,
+    /// Budget for every wait after the first byte has arrived.
+    idle: StdinWait,
+
+    /// The default plan for a run of this shape. Only the first-byte leg
+    /// varies: see `StdinRole`, `stdin_first_byte_wait_default_ms` and
+    /// `stdin_sole_prompt_wait_default_ms` for why a single number cannot
+    /// serve both, and `stdin_idle_wait_default_ms` for why the mid-stream
+    /// leg never shortens.
+    pub fn defaultFor(role: StdinRole) StdinWaitPlan {
+        return .{
+            .first_byte = .{ .ms = switch (role) {
+                .extra_context => stdin_first_byte_wait_default_ms,
+                .sole_prompt => stdin_sole_prompt_wait_default_ms,
+            } },
+            .idle = .{ .ms = stdin_idle_wait_default_ms },
+        };
+    }
+
+    /// One budget for both phases -- what `ZCODE_STDIN_WAIT_MS` means, and
+    /// the only shape the tests of `drainPipedStdin` need. `=0` ("do not wait
+    /// at all") and `=-1` ("wait forever") have to reach BOTH phases or the
+    /// knob would not mean what it says.
+    pub fn uniform(budget: StdinWait) StdinWaitPlan {
+        return .{ .first_byte = budget, .idle = budget };
+    }
+};
+
+/// What stdin is for on this run: extra context when argv already carries a
+/// prompt, the prompt itself when it does not. Pure, so the choice of budget
+/// is testable without a pipe.
+///
+/// The predicate matches `main.zig`'s `opts.prompt orelse { ...exit(2) }`
+/// exactly -- it has to, because that `orelse` is the whole reason the
+/// `sole_prompt` wait may not be clipped.
+pub fn stdinRole(opts: *const CliOptions) StdinRole {
+    return if (opts.prompt == null) .sole_prompt else .extra_context;
+}
+
+/// The run's stdin wait plan: `ZCODE_STDIN_WAIT_MS` for both phases if it
+/// parses, else the default for `role`. A negative value (`-1`) means "wait
+/// forever"; an unparseable or empty value is ignored rather than treated as
+/// 0, so a typo cannot silently cost a user their piped input.
+pub fn stdinWaitPlan(role: StdinRole) StdinWaitPlan {
+    return parseStdinWaitPlan(env.getenv(stdin_wait_env), role);
+}
+
+/// `stdinWaitPlan` without the environment, so the parse is testable.
+pub fn parseStdinWaitPlan(raw: ?[]const u8, role: StdinRole) StdinWaitPlan {
+    const fallback = StdinWaitPlan.defaultFor(role);
+    const text = std.mem.trim(u8, raw orelse return fallback, " \t\r\n");
+    if (text.len == 0) return fallback;
+    const n = std.fmt.parseInt(i64, text, 10) catch return fallback;
+    if (n < 0) return .uniform(.forever);
+    return .uniform(.{ .ms = n });
+}
+
+/// Is there anything to read from `file`, or will a read return EOF at once?
+///
+/// This is the term `wantsPipedStdin` could not express, and the reason the
+/// merge used to hang forever: being a non-TTY says the descriptor is not a
+/// terminal, NOT that a writer ever intends to write. A child of a CI runner,
+/// a process supervisor or another agent inherits an open pipe nobody writes
+/// to, and the unconditional read in `drainPipedStdin` blocked on it before
+/// the first model request -- no output, no HTTP request, no diagnostic.
+///
+/// It answers only "would a read block RIGHT NOW?". How long to keep asking is
+/// `awaitStdinReadable`'s job, and conflating the two is what made the first
+/// fix a regression: a single short poll reads "a writer is idle" off "a
+/// producer has not finished yet", which is not the same question.
+///
+///   * a regular file (`zcode -p ... < build.log`) is decided by its size:
+///     a read returns immediately either way, and asking the size costs one
+///     `fstat` instead of a syscall that can block on an unseekable handle;
+///   * everything else (pipe, FIFO, socket, `/dev/null` and the other
+///     character devices) is decided by `poll`. `POLLHUP` counts as ready:
+///     a pipe whose writers have all closed is at EOF, and a read of it
+///     returns 0 at once rather than blocking.
+///
+/// Fails OPEN (`true`) when the kind cannot be determined or `poll` itself
+/// errors: an undiagnosable stdin keeps the pre-existing behaviour rather than
+/// silently dropping input the user did pipe in.
+pub fn stdinHasInput(file: std.Io.File, timeout_ms: i32) bool {
+    if (std.Io.File.stat(file, rt.io)) |st| {
+        switch (st.kind) {
+            .file => return st.size > 0,
+            .directory => return false,
+            else => {},
+        }
+    } else |_| {}
+
+    var fds = [_]std.posix.pollfd{.{
+        .fd = file.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, timeout_ms) catch return true;
+    if (ready == 0) return false;
+    const interesting = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+    return (fds[0].revents & interesting) != 0;
+}
+
+/// Why a wait on stdin ended.
+pub const StdinReadiness = enum {
+    /// A read will not block: bytes are buffered, or the last writer closed
+    /// and the read reports end-of-stream at once.
+    ready,
+    /// The budget was spent with stdin still silent and a writer still holding
+    /// its end open. The only case in which input is abandoned, and the only
+    /// one either caller prints a diagnostic for.
+    gave_up,
+};
+
+/// Wait for `file` to be readable, spending at most `budget`.
+///
+/// Two polls, not one, and the split is the whole function: the first is short
+/// enough that the ordinary pipeline never pays for a diagnostic, and the
+/// second is long enough that a slow producer still wins. A single short poll
+/// cannot be both, which is the defect this replaces -- it answered "is a
+/// writer idle?" with "did a writer finish within 250ms?", so every pipeline
+/// slower than a local `cat` lost its input to a timer nobody could see.
+///
+/// `announce` prints that one line when the first poll comes up empty but the
+/// wait continues. Only the first-byte wait sets it (a mid-stream wait has
+/// already said what it is doing by having produced bytes), and it is off in
+/// tests so the suite does not write to the runner's stderr.
+pub fn awaitStdinReadable(file: std.Io.File, budget: StdinWait, announce: bool) StdinReadiness {
+    // Clamped at 0 as well as at the quiet window: `poll` reads a negative
+    // timeout as "block forever", so a caller-supplied negative `.ms` would
+    // mean the opposite of the short wait it looks like.
+    const quiet: i32 = switch (budget) {
+        .forever => stdin_quiet_wait_ms,
+        .ms => |total| @intCast(std.math.clamp(total, 0, @as(i64, stdin_quiet_wait_ms))),
+    };
+    if (stdinHasInput(file, quiet)) return .ready;
+    switch (budget) {
+        .forever => {},
+        // The whole budget went into the quiet poll, so there is no second
+        // wait to announce. `ZCODE_STDIN_WAIT_MS=0` lands here on the first
+        // poll, which is the "do not wait at all" the knob promises.
+        .ms => |total| if (total <= quiet) return .gave_up,
+    }
+
+    if (announce) {
+        const stderr = std_io.stderrWriter();
+        stderr.print(
+            "zcode: waiting for piped stdin (nothing after {d}ms); set {s} to change the wait.\n",
+            .{ quiet, stdin_wait_env },
+        ) catch {};
+    }
+
+    const rest: i32 = switch (budget) {
+        .forever => -1,
+        .ms => |total| @intCast(std.math.clamp(total - quiet, 1, @as(i64, std.math.maxInt(i32)))),
+    };
+    return if (stdinHasInput(file, rest)) .ready else .gave_up;
 }
 
 /// Join a CLI prompt and piped stdin into the single prompt the turn runs on.
@@ -900,23 +1362,159 @@ pub fn joinPromptAndStdin(
 /// Returns the allocated prompt when it replaced `opts.prompt` (caller owns
 /// it; `opts.prompt` points into it), or null when nothing changed.
 pub fn mergePipedStdinIntoPrompt(allocator: std.mem.Allocator, opts: *CliOptions) !?[]u8 {
-    const stdin_is_tty = std.c.isatty(std.Io.File.stdin().handle) != 0;
+    const stdin = std.Io.File.stdin();
+    const stdin_is_tty = std.c.isatty(stdin.handle) != 0;
     if (!wantsPipedStdin(opts, stdin_is_tty)) return null;
+
+    // The budget is chosen per shape, not globally: a run that already has a
+    // prompt may abandon an idle pipe after a minute and carry on, while a run
+    // whose only prompt is stdin has nothing to carry on WITH, so clipping its
+    // wait would only trade a wait for `exit 2`. See `stdinRole`.
+    const role = stdinRole(opts);
+    var drained = try drainPipedStdin(allocator, stdin, stdinWaitPlan(role), role);
+    defer drained.deinit(allocator);
+    if (std.mem.trim(u8, drained.bytes, " \t\r\n").len == 0) return null;
+
+    const merged = try joinPromptAndStdin(allocator, opts.prompt, drained.bytes);
+    opts.prompt = merged;
+    return merged;
+}
+
+/// Everything piped stdin produced, and whether that is all of it.
+pub const PipedStdin = struct {
+    /// The bytes read, owned by the caller.
+    bytes: []u8,
+    /// How the read ended. See `End`.
+    end: End,
+
+    pub const End = enum {
+        /// The writer closed its end: `bytes` is the complete input.
+        eof,
+        /// Nothing was ever piped -- the budget was spent on a silent pipe
+        /// whose writer never wrote. `bytes` is empty.
+        nothing_piped,
+        /// The producer stopped mid-stream for longer than the budget allowed
+        /// and still holds the pipe open. `bytes` is a PREFIX of the input, so
+        /// a caller that folds it into a prompt is asking the model about half
+        /// a log; the diagnostic that says so is not optional.
+        went_idle,
+        /// `max_piped_stdin_bytes` was reached. `bytes` is the leading cap.
+        capped,
+        /// The read itself failed. `bytes` is whatever arrived first, and like
+        /// `went_idle` it may be a prefix, so it is not `eof`.
+        read_failed,
+    };
+
+    pub fn deinit(self: *PipedStdin, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        self.* = .{ .bytes = &.{}, .end = self.end };
+    }
+};
+
+/// Drain piped stdin (or any readable file) under a two-phase wait plan.
+///
+/// Split out of `mergePipedStdinIntoPrompt` so the two ways this can lose
+/// input -- "nothing was piped" and "the producer stopped mid-stream" -- are
+/// testable against a real pipe, which is the only place they occur.
+///
+/// `announce` lets the function speak on stderr: one line when a wait for the
+/// first byte outlasts `stdin_quiet_wait_ms` (so a slow pipeline does not look
+/// like a hung model call), one when the budget runs out, and one when the
+/// byte cap truncates. Tests pass null and read `end` instead.
+///
+/// It carries the `StdinRole` rather than a bare bool because the CONSEQUENCE
+/// of an empty pipe differs by shape, and a diagnostic that names the wrong
+/// one is worse than none: "continuing with the prompt as given" is a lie to
+/// a run that has no prompt to continue with and is about to exit 2.
+pub fn drainPipedStdin(
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    plan: StdinWaitPlan,
+    announce: ?StdinRole,
+) !PipedStdin {
+    const stderr = std_io.stderrWriter();
+
+    // Readiness, not just "not a terminal". See `stdinHasInput`: without this
+    // the read below blocks forever on an inherited open pipe nobody writes
+    // to, which is the normal shape of stdin for a child of a CI runner, a
+    // supervisor or another agent -- and it blocks BEFORE the first model
+    // request, so the run produces nothing at all.
+    if (awaitStdinReadable(file, plan.first_byte, announce != null) == .gave_up) {
+        // The old failure had no diagnostic either, which is what made it look
+        // like a hung model call. Say what was skipped and why, on stderr so
+        // `--output-format json` / `stream-json` stdout stays machine-readable.
+        if (announce) |role| switch (role) {
+            .extra_context => stderr.print(
+                "zcode: stdin is open but nothing was piped within {d}ms; continuing with the prompt as given. Raise {s} (or set it to -1) if the producer needs longer.\n",
+                .{ plan.first_byte.asMillis(), stdin_wait_env },
+            ) catch {},
+            // No prompt to fall back on: the next thing this run does is exit
+            // 2, so the line has to say that rather than promise a turn.
+            .sole_prompt => stderr.print(
+                "zcode: stdin is open but nothing was piped within {d}ms, and no prompt was given, so there is nothing to run. Pipe something in, pass a prompt, or raise {s} (or set it to -1) if the producer needs longer.\n",
+                .{ plan.first_byte.asMillis(), stdin_wait_env },
+            ) catch {},
+        };
+        return .{ .bytes = try allocator.alloc(u8, 0), .end = .nothing_piped };
+    }
 
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
     var chunk: [16 * 1024]u8 = undefined;
-    const reader = std_io.stdinReader();
+    var end: PipedStdin.End = .capped;
     while (buf.items().len < max_piped_stdin_bytes) {
-        const n = reader.read(&chunk) catch break;
-        if (n == 0) break;
+        // Every iteration is gated, not just the first: the initial poll only
+        // proves that a writer produced something, and a producer that sends a
+        // prefix and then keeps its end open forever would otherwise wedge the
+        // run exactly as before, just later.
+        //
+        // `plan.idle`, which by default is far LONGER than the first-byte
+        // budget, and deliberately so: a byte has arrived, so a producer
+        // demonstrably exists and a pause is only a pause. A short mid-stream
+        // bound is the worse half of the same mistake -- a build between
+        // targets, a test suite between files, a paginated API walk,
+        // `kubectl logs` between events all pause, and what a clipped bound
+        // produces is not a wedge but a truncated PREFIX folded into the
+        // prompt as if it were the whole input. The model then answers about
+        // half a log while the user believes it saw all of it.
+        if (awaitStdinReadable(file, plan.idle, false) == .gave_up) {
+            end = .went_idle;
+            break;
+        }
+        // 0.17 signals end-of-stream with `error.EndOfStream`, NOT a 0-byte
+        // read, so the two have to be told apart here: an exhausted pipe is a
+        // complete input, and anything else lost bytes and says so.
+        const n = file.readStreaming(rt.io, &.{&chunk}) catch |err| {
+            end = if (err == error.EndOfStream) .eof else .read_failed;
+            break;
+        };
+        if (n == 0) {
+            end = .eof;
+            break;
+        }
         try buf.appendSlice(chunk[0..n]);
     }
-    if (std.mem.trim(u8, buf.items(), " \t\r\n").len == 0) return null;
 
-    const merged = try joinPromptAndStdin(allocator, opts.prompt, buf.items());
-    opts.prompt = merged;
-    return merged;
+    if (announce != null) switch (end) {
+        .eof, .nothing_piped => {},
+        // Loud, because a silently partial prompt is worse than either a wedge
+        // or a visible truncation: the only person who can tell that the log
+        // was cut in half is the one who piped it in.
+        .went_idle => stderr.print(
+            "zcode: piped stdin went idle after {d} bytes and {d}ms; sending what arrived. Raise {s} (or set it to -1) if the producer needs longer.\n",
+            .{ buf.items().len, plan.idle.asMillis(), stdin_wait_env },
+        ) catch {},
+        .capped => stderr.print(
+            "zcode: piped stdin exceeded {d} bytes; sending the leading {d} and dropping the rest.\n",
+            .{ max_piped_stdin_bytes, buf.items().len },
+        ) catch {},
+        .read_failed => stderr.print(
+            "zcode: reading piped stdin failed after {d} bytes; sending what arrived.\n",
+            .{buf.items().len},
+        ) catch {},
+    };
+
+    return .{ .bytes = try buf.toOwnedSlice(), .end = end };
 }
 
 /// Recompute `append_system_prompt` from its inline and file halves.
@@ -1562,8 +2160,21 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 options.betas = try appendCommaJoined(allocator, &options._owned_betas, raw);
             } else if (std.mem.eql(u8, arg, "--agents") or std.mem.startsWith(u8, arg, "--agents=")) {
                 const raw = try parseFlagValue(argv, &i, arg, "--agents");
-                try validateAgentsJson(raw);
-                options.agents_json = raw;
+                // Inline JSON is validated here, where it always was: the
+                // value is self-contained, so nothing later in argv can
+                // change the verdict. A path arm cannot be judged yet --
+                // it is legal only with `--print`, which may come after
+                // this flag -- so it is parked for `resolveAgentsFileFlag`.
+                // A repeated flag is last-wins, so each arm clears the
+                // other.
+                if (looksLikeInlineAgentsJson(raw)) {
+                    try validateAgentsJson(raw, null);
+                    options.agents_json = raw;
+                    options._agents_path = null;
+                } else {
+                    options.agents_json = null;
+                    options._agents_path = raw;
+                }
             } else if (std.mem.eql(u8, arg, "--mcp-config") or std.mem.startsWith(u8, arg, "--mcp-config=")) {
                 const raw = try parseFlagValue(argv, &i, arg, "--mcp-config");
                 try validateMcpConfigEntry(allocator, raw);
@@ -1583,6 +2194,26 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
                     const raw = arg[eq_idx + 1 ..];
                     if (raw.len == 0) return error.MissingFlagValue;
+                    try rejectControlChars("--worktree", raw);
+                    // `--worktree=<name>` says "this IS the name", so a name
+                    // that cannot be one is a usage error rather than a
+                    // silently auto-generated worktree. The name is joined
+                    // under `<repo>/.claude/worktrees/`, so a traversing or
+                    // absolute one would place the "isolated" checkout
+                    // outside it.
+                    if (!worktree_launch.nameIsSafe(raw)) return reportWorktreeNameError(raw);
+                    options.worktree_name = raw;
+                } else if (worktreeNameArg(argv, i + 1)) |raw| {
+                    // cli-flags-08: the documented spelling is
+                    // `claude --worktree <name>` with a SPACE, and the name
+                    // is optional ("If you omit the name, Claude generates
+                    // one"). Only `--worktree=name` was accepted here, so
+                    // `--worktree feature-x` silently created an
+                    // auto-generated worktree and left `feature-x` to be
+                    // parsed as a prompt word -- and a `WorktreeCreate` hook
+                    // reading `name` from its payload got the generated slug
+                    // rather than the one the user asked for.
+                    i += 1;
                     try rejectControlChars("--worktree", raw);
                     options.worktree_name = raw;
                 }
@@ -1616,6 +2247,12 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 // That also carries the mode to any child zcode spawns.
                 options.safe_mode = true;
                 _ = setenv("ZCODE_SAFE_MODE", "1", 1);
+            } else if (std.mem.eql(u8, arg, "--exclude-dynamic-system-prompt-sections")) {
+                // Documented: "Move per-user context, such as the auto memory
+                // location, out of the system prompt and into the first user
+                // message. Improves prompt-cache reuse across different users
+                // and machines running the same task."
+                options.exclude_dynamic_system_prompt_sections = true;
             } else if (std.mem.eql(u8, arg, "--init-only")) {
                 // Documented: "Run Setup and SessionStart hooks, then exit
                 // without starting a conversation." The Setup matcher value is
@@ -1765,6 +2402,42 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
         } else {
             try positional.append(arg);
         }
+    }
+
+    // errors, "Conflict between --bg and --print": "--bg starts a background
+    // session that you later attach to with `claude agents`, while --print
+    // runs non-interactively and never starts the interactive session that
+    // `claude agents` attaches to." The pair is refused rather than silently
+    // "creating a background job that could never be attached to", which is
+    // what zcode did: `main.zig` only detaches for `.repl`/`.run`/`.exec`, so
+    // a `--print` run dropped `--bg` on the floor and just ran the turn.
+    //
+    // Checked here, after the whole of argv has been seen but before the
+    // positional dispatch below (which has ~30 `return options` exits), so
+    // every spelling of the invocation is covered. `-p` is zcode's
+    // `--provider`, not `--print`, so only the long flag participates.
+    if (options.bg and options.print) {
+        try std_io.stderrWriter().writeAll(
+            "error: --bg and --print cannot be combined.\n" ++
+                "  - --bg starts a background session to attach to later; --print runs non-interactively and never starts one.\n" ++
+                "  - Drop --print to background the session, or drop --bg to run headless.\n",
+        );
+        // The specific line is already out; UsageErrorReported makes
+        // main.zig exit non-zero without a second generic line.
+        return error.UsageErrorReported;
+    }
+
+    // The whole of argv has been seen, so `--print` is settled and the
+    // `--agents` path arm can finally be resolved. It goes here rather than
+    // after the positional dispatch below because that dispatch has ~30
+    // `return options` exits; the one thing it still decides that matters
+    // here is whether the head positional is a `run`/`exec` one-shot, which
+    // is print-equivalent, so that is read straight off `positional`.
+    {
+        const head: ?[]const u8 = if (positional.items.len > 0) positional.items[0] else null;
+        const one_shot = head != null and
+            (std.mem.eql(u8, head.?, "run") or std.mem.eql(u8, head.?, "exec"));
+        try resolveAgentsFileFlag(allocator, &options, options.print or options.headless or one_shot);
     }
 
     if (options.command == .session_continue) {
@@ -2772,7 +3445,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !CliOptions
                 \\  validate    Re-parse the policy file and report any errors. Useful
                 \\              after editing ~/.zcode/policy/policy.toml.
                 \\
-                \\Policy drives the approval-mode (tiered-auto|manual|strict) gating,
+                \\Policy drives the approval-mode (default|tiered-auto|manual|strict) gating,
                 \\per-tool risk tiers, destructive-shell blocks, and network allow/deny.
                 \\
             );
@@ -3056,6 +3729,78 @@ fn isValidUuid(s: []const u8) bool {
     return true;
 }
 
+/// The subcommand words `parse` resolves from the first positional.
+///
+/// Needed only by `worktreeNameArg`: `--worktree` takes an OPTIONAL value, so
+/// deciding whether `argv[i+1]` is the worktree name or the start of the
+/// command means knowing which words are commands. Keep this list in step
+/// with the `head` comparisons at the end of `parse` -- a command missing
+/// from here is merely eaten by a `--worktree` that precedes it, never
+/// mis-run.
+const subcommand_heads = [_][]const u8{
+    "run",      "version",     "exec",     "completion", "models",
+    "provider", "providers",   "login",    "session",    "agents",
+    "daemon",   "kairos",      "ps",       "kill",       "stop",
+    "rm",       "attach",      "logs",     "import",     "hooks",
+    "config",   "marketplace", "plugins",  "plugin",     "commands",
+    "skills",   "skill",       "trust",    "doctor",     "prompt",
+    "auth",     "mcp",         "policy",   "benchmark",  "api",
+    "review",   "update",      "upgrade",  "install",    "respawn",
+    "project",  "audit",       "keychain", "help",
+};
+
+/// The value of a space-separated `--worktree <name>`, or null when the flag
+/// was given bare (so the name is auto-generated).
+///
+/// The documented name is OPTIONAL ("If you omit the name, Claude generates
+/// one"), and `zcode "<prompt>"` takes its prompt positionally, so this flag
+/// and the prompt compete for the same token. A following token is taken as
+/// the name only when it is plainly one:
+///
+///   * present and not empty;
+///   * not an option and not the `--` end-of-options marker (both start `-`,
+///     which `nameIsSafe` already refuses);
+///   * not a subcommand word, or `--worktree run "x"` would lose the
+///     subcommand to the optional value;
+///   * and actually usable as a worktree name --
+///     `worktree_launch.nameIsSafe`, the same predicate the creation path
+///     enforces as its floor.
+///
+/// That last clause is what keeps `zcode --worktree "fix the login bug"`
+/// working: the token has spaces, so it can be neither a git ref nor a
+/// directory below the worktree root, and it stays a positional and becomes
+/// the prompt. Leaving the flag bare is the documented default, so a token
+/// that is not a name is never an error here -- only the explicit
+/// `--worktree=<name>` spelling, which claims to BE the name, errors.
+fn worktreeNameArg(argv: []const []const u8, next: usize) ?[]const u8 {
+    if (next >= argv.len) return null;
+    const raw = argv[next];
+    if (!worktree_launch.nameIsSafe(raw)) return null;
+    for (subcommand_heads) |head| {
+        if (std.mem.eql(u8, raw, head)) return null;
+    }
+    return raw;
+}
+
+/// `--worktree=<name>` was given a value that cannot name a worktree. Says
+/// which rule it broke in the same targeted-line style the rest of the
+/// parser uses, then signals "already reported" so main.zig exits 2 without
+/// its generic fallback.
+fn reportWorktreeNameError(raw: []const u8) error{UsageErrorReported} {
+    // Control bytes are already out (`rejectControlChars` ran first); the
+    // only thing left to bound is length, so an over-long value does not
+    // paste itself across the terminal.
+    const shown = raw[0..@min(raw.len, 60)];
+    std_io.stderrWriter().print(
+        "error: --worktree: '{s}' cannot be used as a worktree name.\n" ++
+            "  - The worktree is created at <repo>/.claude/worktrees/<name>, so the name must be a relative path below it.\n" ++
+            "  - No leading '-', no absolute path, no '.'/'..' component, no whitespace, at most {d} bytes. '/' is allowed between components (feature/login).\n" ++
+            "  - Omit the name to have one generated, or put a prompt after `--`.\n",
+        .{ shown, worktree_launch.worktree_name_max },
+    ) catch {};
+    return error.UsageErrorReported;
+}
+
 fn parseFlagValue(argv: []const []const u8, index: *usize, arg: []const u8, flag_name: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, arg, '=')) |eq_idx| {
         const val = arg[eq_idx + 1 ..];
@@ -3138,6 +3883,21 @@ const AGENTS_NO_SUBCOMMAND_HELP =
     \\
 ;
 
+/// The `--approval-mode` / `--permission-mode` value list `--help` prints,
+/// indented to the usage block's description column.
+///
+/// It names the built-in default by interpolating
+/// `config.default_approval_mode` rather than spelling it out, because the
+/// two had already drifted: the built-in default flipped to `default` and
+/// this line still read "tiered-auto (default)", so the binary's own help
+/// contradicted both its behaviour and `docs/reference/cli.md`. The test
+/// "bench-r14: --help names the built-in approval mode as the default" pins
+/// the interpolation, so the next flip updates the help text for free.
+const approval_mode_help =
+    "                                  " ++ config_mod.default_approval_mode ++ " (the default) | tiered-auto | manual | strict |\n" ++
+    "                                  acceptEdits | plan | bypassPermissions | dontAsk |\n" ++
+    "                                  auto (approximated: no cloud classifier)\n";
+
 pub fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         \\zcode - Enterprise coding agent CLI
@@ -3211,13 +3971,14 @@ pub fn printUsage(writer: anytype) !void {
         \\      --agents <json>             Inline custom agent definitions for this process only (not persisted)
         \\      --profile <name>
         \\      --approval-mode, --permission-mode <mode>
-        \\                                  tiered-auto (default) | manual | strict | acceptEdits | plan |
-        \\                                  bypassPermissions | dontAsk | auto (approximated: no cloud classifier)
+        \\
+    ++ approval_mode_help ++
         \\      --dangerously-skip-permissions   Alias for -y/--yolo (a spelling also used by other agentic CLIs)
         \\      --allow-dangerously-skip-permissions  Permit (but do not itself enable) bypassing permission checks
         \\      --sandbox <profile>         read-only | workspace-write | no-network | danger-full-access
         \\      --cwd <path>
-        \\  -w, --worktree[=name]           Create (or reuse) a git worktree for this session
+        \\  -w, --worktree [name]           Create (or reuse) an isolated worktree for this session
+        \\                                  (a WorktreeCreate hook replaces the default git logic)
         \\      --tmux[=classic]            Spawn a detached tmux session rooted at the worktree (needs --worktree)
         \\      --add-dir <dir>             Additional directory to allow tool access to (repeatable)
         \\      --allowedTools, --allowed-tools <tools...>      Pre-approve these tool calls (no prompt); does NOT narrow the tool set
@@ -3233,6 +3994,8 @@ pub fn printUsage(writer: anytype) !void {
         \\      --system-prompt <text>      Full replacement for the default system prompt
         \\      --system-prompt-file <path> Read --system-prompt from a file
         \\      --safe-mode                 Disable CLAUDE.md/skills/plugins/hooks/MCP/commands/output-styles for this run
+        \\      --exclude-dynamic-system-prompt-sections
+        \\                                  Move per-user context (auto-memory location, cwd, platform, date) out of the system prompt into the first user message, for prompt-cache reuse across users and machines
         \\      --init-only                 Run Setup and SessionStart hooks, then exit without starting a conversation
         \\      --init                      Run Setup hooks with the "init" matcher before the session (--print only)
         \\      --maintenance               Run Setup hooks with the "maintenance" matcher before the session (--print only)
@@ -3243,7 +4006,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --betas <betas...>          API beta headers to include in Anthropic requests (repeatable)
         \\      --chrome | --no-chrome      Override the Chrome bridge for this process only
         \\      --fallback-model <model[,model...]>  Fall back to another model on overload (--print only)
-        \\      --effort <level>            low | medium | high | xhigh (degrades to max) | max
+        \\      --effort <level>            low | medium | high | xhigh | max | ultracode
         \\      --autocompact <auto|N[k]>   Auto-compact window size (auto, or 100k-1M tokens)
         \\      --ax-screen-reader          Alias for --accessible
         \\      --await-initialize          Block on an `initialize` control_request first (--input-format stream-json only)
@@ -3275,7 +4038,7 @@ pub fn printUsage(writer: anytype) !void {
         \\      --no-fullscreen
         \\      --no-spinner
         \\      --no-thinking-summary
-        \\      --no-stream
+        \\      --no-stream                 Collect each provider reply in one request instead of streaming it. For a provider or proxy that cannot do server-sent events; costs the per-token output and the salvageable partial on a dropped connection, and spends provider_timeout_ms waiting for the first byte, which on this path is the whole generation
         \\      --preprocessor | --no-preprocessor
         \\      --preprocessor-provider <name>
         \\      --preprocessor-model <id|provider/id>
@@ -3364,6 +4127,350 @@ test "bench-r1 headless-contract: stdin is only consumed when it is safe to" {
     // The `run`/`exec` one-shots are documented print-equivalent entry points.
     var exec = CliOptions{ .command = .exec };
     try testing.expect(wantsPipedStdin(&exec, false));
+}
+
+/// libc `pipe(2)`. 0.17's std has no wrapper, and the readiness predicate has
+/// to be tested against a real pipe -- the whole bug it fixes is that a pipe's
+/// descriptor looks identical to a pipe with data in it.
+extern "c" fn pipe(fds: *[2]c_int) c_int;
+
+test "bench-r8: an open pipe with no writer activity is not ready, so the merge cannot block on it" {
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+
+    // The reproduced hang: an inherited pipe whose writer end is still open
+    // and silent. A read of this blocks forever, which is why the gate cannot
+    // be "stdin is not a terminal".
+    try testing.expect(!stdinHasInput(read_end, 10));
+
+    // A writer that actually wrote: ready, so the documented
+    // `cat build-error.txt | zcode -p '...'` case still merges.
+    try write_end.writeStreamingAll(rt.io, "ERROR in module alpha\n");
+    try testing.expect(stdinHasInput(read_end, 10));
+
+    // Drain it, then close the writer: EOF is immediately readable, so an
+    // exhausted pipe is "ready" and the read loop ends on the 0-byte read
+    // rather than being skipped as unready.
+    var buf: [64]u8 = undefined;
+    _ = try read_end.readStreaming(rt.io, &.{&buf});
+    write_end.close(rt.io);
+    try testing.expect(stdinHasInput(read_end, 10));
+}
+
+/// A real producer on the other end of a real pipe, because the two defects
+/// these tests pin are both about WHEN bytes arrive, and nothing short of a
+/// second process produces a late byte. `sh -c` keeps the shape of the
+/// documented pipelines (`npm test 2>&1 | zcode -p ...`) without depending on
+/// a toolchain being installed.
+fn spawnSlowProducer(script: []const u8) !std.process.Child {
+    return std.process.spawn(rt.io, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+}
+
+test "bench-r8-r2: a producer slower than the old 250ms grace keeps its piped input" {
+    // The regression: the first-byte wait was a flat 250ms, so EVERY pipeline
+    // with a network round trip or a block-buffered producer -- `gh pr diff |
+    // zcode -p ...`, `npm test 2>&1 | zcode -p 'fix these'`, this project's
+    // own ~65s `zig build test 2>&1 | zcode -p 'fix'` -- had its stdin
+    // silently dropped and the model answered about input it never saw.
+    var child = try spawnSlowProducer("sleep 1; printf 'ERROR piped-after-a-second\\n'");
+    defer _ = child.wait(rt.io) catch {};
+    const out = child.stdout.?;
+
+    // Half the sleep: the bytes genuinely are not there yet, so this is not a
+    // test that would pass on a pipe that was ready all along.
+    try testing.expect(!stdinHasInput(out, 500));
+
+    var drained = try drainPipedStdin(testing.allocator, out, .uniform(.{ .ms = 10_000 }), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+    try testing.expectEqualStrings("ERROR piped-after-a-second\n", drained.bytes);
+}
+
+test "bench-r8-r2: a producer that pauses mid-stream is not truncated at the old 2s idle bound" {
+    // The regression: the per-chunk gate was 2s, so a producer that paused
+    // between writes -- a build between targets, a test suite between files, a
+    // paginated API walk -- had its tail dropped, with no diagnostic, and the
+    // PREFIX folded into the prompt as if it were the whole input.
+    var child = try spawnSlowProducer("printf 'first half\\n'; sleep 3; printf 'second half\\n'");
+    defer _ = child.wait(rt.io) catch {};
+
+    var drained = try drainPipedStdin(testing.allocator, child.stdout.?, .uniform(.{ .ms = 30_000 }), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+    try testing.expectEqualStrings("first half\nsecond half\n", drained.bytes);
+}
+
+test "bench-r8-r2: abandoning a mid-stream pause is reported, not silently folded in" {
+    // When the budget really does run out mid-stream the prefix is still sent
+    // -- but `went_idle` says so, and the caller prints it. A silently partial
+    // prompt is worse than either a wedge or a loud truncation: only the
+    // person who piped the log in can tell that half of it is missing.
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+    // Still open at the end of the test: a writer holding its end open and
+    // saying nothing is the only case the bound exists for.
+    defer write_end.close(rt.io);
+
+    try write_end.writeStreamingAll(rt.io, "first half\n");
+
+    var drained = try drainPipedStdin(testing.allocator, read_end, .uniform(.{ .ms = 0 }), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.went_idle, drained.end);
+    try testing.expectEqualStrings("first half\n", drained.bytes);
+}
+
+test "bench-r8-r2: an idle pipe is abandoned, and the wait lasts as long as the budget says" {
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+    defer write_end.close(rt.io);
+
+    // `ZCODE_STDIN_WAIT_MS=0`: the harness that hands its child an idle pipe
+    // and wants the run to start anyway, without redirecting /dev/null.
+    try testing.expectEqual(StdinReadiness.gave_up, awaitStdinReadable(read_end, .{ .ms = 0 }, false));
+
+    // And the bound is honoured rather than clipped to the quiet window: a
+    // 2.5s budget waits ~2.5s, where the defect waited 250ms and gave up.
+    const started = clock.nowMillis();
+    try testing.expectEqual(StdinReadiness.gave_up, awaitStdinReadable(read_end, .{ .ms = 2500 }, false));
+    const waited = clock.nowMillis() - started;
+    try testing.expect(waited >= 2000);
+}
+
+test "bench-r8-r2: the stdin wait budget comes from the env, and a typo cannot cost the input" {
+    // Unset / blank / unparseable all fall back to the default FOR THE ROLE,
+    // which is the only part of the plan the role changes.
+    for ([_]StdinRole{ .extra_context, .sole_prompt }) |role| {
+        const fallback = StdinWaitPlan.defaultFor(role);
+        try testing.expectEqual(fallback, parseStdinWaitPlan(null, role));
+        try testing.expectEqual(fallback, parseStdinWaitPlan("", role));
+        try testing.expectEqual(fallback, parseStdinWaitPlan("  ", role));
+        // Not 0: "ZCODE_STDIN_WAIT_MS=soon" must not mean "drop what is piped".
+        try testing.expectEqual(fallback, parseStdinWaitPlan("soon", role));
+        // An explicit value owns BOTH phases and BOTH roles, or `=0` ("do not
+        // wait at all") and `=-1` ("wait forever") would each only half apply.
+        try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 0 }), parseStdinWaitPlan("0", role));
+        try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 45_000 }), parseStdinWaitPlan(" 45000 ", role));
+        try testing.expectEqual(StdinWaitPlan.uniform(.forever), parseStdinWaitPlan("-1", role));
+    }
+    const forever: StdinWait = .forever;
+    try testing.expectEqual(@as(i64, -1), forever.asMillis());
+
+    try env.setOverride(stdin_wait_env, "1234");
+    defer env.clearOverrides();
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 1234 }), stdinWaitPlan(.extra_context));
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 1234 }), stdinWaitPlan(.sole_prompt));
+}
+
+test "bench-r14 headless-contract: a prompted run's first-byte wait is bounded in minutes, the mid-stream wait is not" {
+    // The fault: `zcode --print --output-format stream-json ... -- "say hi"`
+    // under a wrapper that leaves an idle open pipe on stdin printed
+    // "waiting for piped stdin (nothing after 2000ms)" and then blocked for
+    // the whole ten-minute budget -- no requests, no output, after a
+    // diagnostic that promised a bound. A bound the user is told about has to
+    // be on a scale they will actually wait out, so the first-byte budget for
+    // a run that HAS a prompt is now a minute. This is also the cheap half of
+    // the regression test for that hang: a ten-minute default fails it
+    // without any test spending ten minutes.
+    const prompted = StdinWaitPlan.defaultFor(.extra_context);
+    try testing.expect(prompted.first_byte.asMillis() <= 2 * 60 * 1000);
+    // ...but it must still outlast the quiet window, or the announcement
+    // would be printed by a wait that has already given up.
+    try testing.expect(prompted.first_byte.asMillis() > @as(i64, stdin_quiet_wait_ms));
+    // bench-r14-r2: and it must still clear the startup of the block-buffered
+    // producers the docs' own pipelines are made of -- `npm test 2>&1 | zcode
+    // -p 'fix these'`, `gh pr diff | zcode -p '...'`. Five seconds did not,
+    // which dropped their input and left the model answering about a log it
+    // never saw.
+    try testing.expect(prompted.first_byte.asMillis() >= 30 * 1000);
+
+    // The mid-stream half is NOT shortened with it. Once a byte has arrived a
+    // producer demonstrably exists, and clipping that wait truncates a log
+    // into a prefix that silently becomes the whole prompt -- the ~65s
+    // `zig build test 2>&1 | zcode -p 'fix'` and ~4m45s ReleaseSafe shapes
+    // the ten-minute bound was raised for.
+    try testing.expect(stdin_idle_wait_default_ms >= 5 * 60 * 1000);
+    try testing.expect(stdin_idle_wait_default_ms > prompted.first_byte.asMillis());
+}
+
+test "bench-r14-r2: a run whose only prompt is stdin keeps the long first-byte wait" {
+    // The defect round 14 introduced: the first-byte wait was cut to 5s for
+    // EVERY headless run, not just the ones that already have a prompt. In
+    // the no-positional shape there is nothing to proceed to -- main.zig's
+    // `opts.prompt orelse` prints "--print without a prompt requires
+    // --input-format stream-json" and exits 2 -- so the short bound did not
+    // unwedge anything, it converted a working `zig build test 2>&1 | zcode
+    // --print` into a hard error after five seconds. Measured on that branch:
+    // `sh -c 'sleep 8; printf ERROR...' | zcode --print` -> exit 2.
+    const sole = StdinWaitPlan.defaultFor(.sole_prompt);
+    const prompted = StdinWaitPlan.defaultFor(.extra_context);
+    // Long enough for the producers this shape is piped from: ~65s
+    // `zig build test`, ~4m45s ReleaseSafe.
+    try testing.expect(sole.first_byte.asMillis() >= 5 * 60 * 1000);
+    // Strictly longer than the prompted bound -- that asymmetry IS the fix.
+    try testing.expect(sole.first_byte.asMillis() > prompted.first_byte.asMillis());
+    // Still bounded, not `forever`: the original defect was a run that could
+    // block with no end at all, and that stays fixed for both shapes.
+    try testing.expect(sole.first_byte != .forever);
+    // The mid-stream leg is role-independent; only the first byte is in
+    // question, because only the first byte is ambiguous.
+    try testing.expectEqual(prompted.idle, sole.idle);
+}
+
+test "bench-r14-r2: the first-byte budget is chosen by whether argv already carries a prompt" {
+    // `stdinRole` has to agree with main.zig's `opts.prompt orelse
+    // { ...exit(2) }`, since that `orelse` is why the sole-prompt wait may
+    // not be clipped.
+    var prompted = CliOptions{ .print = true, .command = .run, .prompt = "fix these" };
+    var promptless = CliOptions{ .print = true, .command = .run };
+    try testing.expectEqual(StdinRole.extra_context, stdinRole(&prompted));
+    try testing.expectEqual(StdinRole.sole_prompt, stdinRole(&promptless));
+
+    // The role picks the BUDGET and nothing else: both shapes still read
+    // stdin, which is the rule the previous round's note set down.
+    try testing.expect(wantsPipedStdin(&prompted, false));
+    try testing.expect(wantsPipedStdin(&promptless, false));
+
+    // And the env knob still overrides both roles identically, so a harness
+    // that wants "do not wait" gets it in either shape.
+    try env.setOverride(stdin_wait_env, "0");
+    defer env.clearOverrides();
+    try testing.expectEqual(StdinWaitPlan.uniform(.{ .ms = 0 }), stdinWaitPlan(stdinRole(&promptless)));
+}
+
+test "bench-r14 headless-contract: an idle pipe is abandoned on the FIRST-BYTE leg, not the mid-stream one" {
+    // The behavioural half of the regression test for the measured hang: that
+    // phase one spends `plan.first_byte` and not `plan.idle`, so an idle
+    // inherited pipe is abandoned on the short leg. The budget is the test's
+    // own, deliberately: the leg under test has a ten-minute DEFAULT in the
+    // sole-prompt shape and a one-minute one otherwise, and spending either
+    // would add a minute to every `zig build test`. That the defaults
+    // themselves are right is asserted as arithmetic in the two tests above,
+    // where a ten-minute prompted bound (the fault) and a five-second
+    // sole-prompt bound (the round-14 overreach) each fail for free.
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+    // Held open and silent for the whole test: an inherited pipe whose writer
+    // never writes is the shape a CI or supervisor wrapper leaves behind.
+    defer write_end.close(rt.io);
+
+    const started = clock.nowMillis();
+    var drained = try drainPipedStdin(
+        testing.allocator,
+        read_end,
+        // A short first-byte leg beside the real ten-minute mid-stream one: if
+        // phase one ever read `plan.idle` this test would hang for ten
+        // minutes instead of failing, which is exactly the fault's shape.
+        .{ .first_byte = .{ .ms = 3000 }, .idle = .{ .ms = stdin_idle_wait_default_ms } },
+        null,
+    );
+    defer drained.deinit(testing.allocator);
+    const waited = clock.nowMillis() - started;
+
+    try testing.expectEqual(PipedStdin.End.nothing_piped, drained.end);
+    try testing.expectEqualStrings("", drained.bytes);
+    // Generous upper bound so a loaded CI box cannot flake it, but far below
+    // the ten-minute leg it must not have spent.
+    try testing.expect(waited < 60_000);
+    // And it did not give up instantly either -- a 0ms poll would race a
+    // producer that has simply not been scheduled yet.
+    try testing.expect(waited >= @as(i64, stdin_quiet_wait_ms));
+}
+
+test "bench-r14 headless-contract: a prompt positional does not stop stdin being read" {
+    // Guards the fix against the tempting version of it. "Skip the stdin wait
+    // when a prompt positional was parsed" reads like a free win -- the run
+    // has something to do either way -- but the ONE documented headless stdin
+    // example is `cat build-error.txt | claude -p 'explain this build error'`,
+    // which has both. Gating on the prompt would drop the piped half of every
+    // documented pipeline; only the BUDGET may be shortened, never the read.
+    var with_prompt = CliOptions{ .print = true, .command = .run, .prompt = "explain this build error" };
+    try testing.expect(wantsPipedStdin(&with_prompt, false));
+
+    var fds: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), pipe(&fds));
+    const read_end = std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end = std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(rt.io);
+
+    try write_end.writeStreamingAll(rt.io, "ERROR in module alpha\n");
+    write_end.close(rt.io);
+
+    var drained = try drainPipedStdin(testing.allocator, read_end, StdinWaitPlan.defaultFor(stdinRole(&with_prompt)), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+
+    const merged = try joinPromptAndStdin(testing.allocator, with_prompt.prompt, drained.bytes);
+    defer testing.allocator.free(merged);
+    try testing.expectEqualStrings("explain this build error\n\nERROR in module alpha", merged);
+}
+
+test "bench-r14-r2: a promptless pipeline whose producer buffers past the prompted bound keeps its input" {
+    // The defect this pins: round 14 cut the FIRST-BYTE wait to 5s for every
+    // headless run, including the shape that has nothing else to run on.
+    // `zig build test 2>&1 | zcode --print` (no positional prompt) then gave
+    // up after 5s, left `opts.prompt` null, and main.zig's `opts.prompt
+    // orelse` printed "--print without a prompt requires --input-format
+    // stream-json" and exited 2 -- an invocation that previously waited and
+    // ran. Measured on the branch: exit=2 after ~5s for `sh -c 'sleep 8;
+    // printf ERROR...' | zcode --print`.
+    //
+    // End-to-end against a real producer and the real default plan for the
+    // shape. `sleep 6` stands in for the block-buffered producer whose first
+    // byte is also its last; six seconds of wall time, paid deliberately,
+    // because nothing shorter can tell this fix from the defect -- the
+    // defect's whole budget was five.
+    var child = try spawnSlowProducer("sleep 6; printf 'ERROR buffered-until-exit\\n'");
+    defer _ = child.wait(rt.io) catch {};
+    const out = child.stdout.?;
+
+    // The bytes genuinely are not there yet, so this is not a test that would
+    // pass on a pipe that was ready all along.
+    try testing.expect(!stdinHasInput(out, 500));
+
+    var drained = try drainPipedStdin(testing.allocator, out, StdinWaitPlan.defaultFor(.sole_prompt), null);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(PipedStdin.End.eof, drained.end);
+    try testing.expectEqualStrings("ERROR buffered-until-exit\n", drained.bytes);
+
+    // ...and it becomes the whole prompt, which is the run that exited 2.
+    const merged = try joinPromptAndStdin(testing.allocator, null, drained.bytes);
+    defer testing.allocator.free(merged);
+    try testing.expectEqualStrings("ERROR buffered-until-exit", merged);
+}
+
+test "bench-r8: a redirected regular file is decided by its size, not by a blocking read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "log.txt", .data = "ERROR in module alpha\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "empty.txt", .data = "" });
+
+    const full = try tmp.dir.openFile(rt.io, "log.txt", .{});
+    defer full.close(rt.io);
+    try testing.expect(stdinHasInput(full, 0));
+
+    // `zcode -p '...' < /dev/null`-shaped: nothing to merge, and no reason to
+    // spend the grace period finding that out.
+    const empty = try tmp.dir.openFile(rt.io, "empty.txt", .{});
+    defer empty.close(rt.io);
+    try testing.expect(!stdinHasInput(empty, 0));
 }
 
 test "parse run command" {
@@ -4580,6 +5687,38 @@ test "headless-sdk-15: --prompt-suggestions appears in --help" {
     try testing.expect(std.mem.indexOf(u8, buf.items(), "--prompt-suggestions") != null);
 }
 
+test "bench-r14: --help names the built-in approval mode as the default" {
+    // The usage block kept advertising "tiered-auto (default)" after the
+    // built-in default became `default`, so `zcode --help` contradicted both
+    // the binary's own behaviour and docs/reference/cli.md. Assert against
+    // `config.default_approval_mode` itself so the help text cannot drift
+    // from it again.
+    const allocator = testing.allocator;
+    var buf = std_io.StringBuilder.init(allocator);
+    defer buf.deinit();
+    try printUsage(buf.writer());
+    const help = buf.items();
+
+    const marker = config_mod.default_approval_mode ++ " (the default)";
+    try testing.expect(std.mem.indexOf(u8, help, marker) != null);
+    // No other mode may claim to be the default.
+    try testing.expect(std.mem.indexOf(u8, help, "tiered-auto (default)") == null);
+    // Every mode `Config.validate` accepts is still listed, so the help stays
+    // a complete answer to "what can I pass here?".
+    for ([_][]const u8{
+        "tiered-auto",
+        "manual",
+        "strict",
+        "acceptEdits",
+        "plan",
+        "bypassPermissions",
+        "dontAsk",
+        "auto",
+    }) |mode| {
+        try testing.expect(std.mem.indexOf(u8, help, mode) != null);
+    }
+}
+
 test "identity-leak: --help never claims zcode is Claude Code" {
     // "Anthropic" itself is not checked here: zcode is a multi-provider CLI
     // and --help legitimately names Anthropic as an actual API provider
@@ -4740,6 +5879,50 @@ test "parse --background is an alias for --bg" {
     try testing.expect(opts.bg);
 }
 
+test "parse refuses --bg together with --print" {
+    const allocator = testing.allocator;
+
+    // errors, "Conflict between --bg and --print": "--bg starts a background
+    // session that you later attach to with `claude agents`, while --print
+    // runs non-interactively and never starts the interactive session that
+    // `claude agents` attaches to." The documented outcome is a refusal, and
+    // zcode's own detach gate only covers `.repl`/`.run`/`.exec`, so before
+    // this check a `--print --bg` run silently dropped the flag and sent the
+    // turn anyway.
+    const orders = [_][2][]const u8{
+        .{ "--bg", "--print" },
+        .{ "--print", "--bg" },
+        .{ "--background", "--print" },
+    };
+    for (orders) |pair| {
+        const argv = [_][]const u8{ pair[0], pair[1], "do a thing" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+    }
+
+    // ...and neither flag on its own is affected.
+    {
+        const argv = [_][]const u8{ "--bg", "run", "do a thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.bg);
+    }
+    {
+        const argv = [_][]const u8{ "--print", "do a thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.print);
+        try testing.expect(!opts.bg);
+    }
+    // `-p` is zcode's `--provider`, not a `--print` short form, so it does
+    // not participate in the conflict.
+    {
+        const argv = [_][]const u8{ "--bg", "-p", "openai", "run", "hi" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.bg);
+    }
+}
+
 // phase-26 daemon-background-11: -n / --name session label at creation.
 
 test "parse -n sets the session name" {
@@ -4870,6 +6053,128 @@ test "cli-flags-05: --agents with a JSON array (not an object) is rejected" {
     try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
 }
 
+test "bench-r15: looksLikeInlineAgentsJson separates the inline object from a path" {
+    // The brace is the discriminator, leading whitespace and all.
+    try testing.expect(looksLikeInlineAgentsJson("{\"a\":{}}"));
+    try testing.expect(looksLikeInlineAgentsJson("  \n{\"a\":{}}"));
+    // Valid JSON without the brace is still inline -- it gets the
+    // shape refusal, not a missing-file one.
+    try testing.expect(looksLikeInlineAgentsJson("[1,2,3]"));
+    // A truncated object is still inline -- the brace decides, so it earns
+    // the `invalid JSON` refusal rather than a missing-file one.
+    try testing.expect(looksLikeInlineAgentsJson("{\"a\": "));
+    // Paths. The second is the one shape the documentation calls out: a
+    // value whose quoting the shell mangled, read as a path.
+    try testing.expect(!looksLikeInlineAgentsJson("/tmp/agents.json"));
+    try testing.expect(!looksLikeInlineAgentsJson("bench-agents.json"));
+    try testing.expect(!looksLikeInlineAgentsJson("reviewer: {description: d}"));
+    try testing.expect(!looksLikeInlineAgentsJson(""));
+}
+
+test "bench-r15: --agents accepts a file path in print mode and reads its contents" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body = "{\"filed\":{\"description\":\"d\",\"prompt\":\"p\"}}";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = body });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    // The flag comes BEFORE --print on purpose: the path arm is legal only
+    // in a headless run, so a parse that judged it where the flag appears
+    // would reject this ordering.
+    const argv = [_][]const u8{ "--agents", path, "--print", "x" };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+    // Downstream sees JSON TEXT, never the path -- main.zig hands this
+    // straight to agents.ENV_CLI_AGENTS_JSON.
+    try testing.expectEqualStrings(body, opts.agents_json.?);
+    try testing.expect(opts._agents_path == null);
+}
+
+test "bench-r15: --agents reads the file on every launch rather than caching a path" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"one\":{\"prompt\":\"p\"}}" });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+    const argv = [_][]const u8{ "--print", "--agents", path, "x" };
+
+    {
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"one\":{\"prompt\":\"p\"}}", opts.agents_json.?);
+    }
+    // "a value read from a file is checked on every launch": edit the file,
+    // and the next launch sees the edit.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"two\":{\"prompt\":\"q\"}}" });
+    {
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"two\":{\"prompt\":\"q\"}}", opts.agents_json.?);
+    }
+    // ...and a file that has become invalid JSON is refused on that launch,
+    // which is the half that makes "checked on every launch" worth anything.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = "{\"two\": " });
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: --agents with a file path outside print mode is refused" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = "agents.json",
+        .data = "{\"filed\":{\"prompt\":\"p\"}}",
+    });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    // "Claude Code read the value as a file path in an interactive session.
+    // Pass the definitions as inline JSON, or add -p." The file exists and
+    // parses, so only the missing `--print` can be what refuses this.
+    const argv = [_][]const u8{ "--agents", path };
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: --agents with a path that does not exist is refused, not ignored" {
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{ "--print", "--agents", "/nonexistent/bench-r15/agents.json", "x" };
+    try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
+}
+
+test "bench-r15: a repeated --agents is last-wins across the inline and file arms" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const body = "{\"filed\":{\"prompt\":\"from-file\"}}";
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "agents.json", .data = body });
+    const path = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "agents.json");
+    defer allocator.free(path);
+
+    {
+        // inline, then file: the file wins and the inline value is gone.
+        const argv = [_][]const u8{ "--print", "--agents", "{\"inline\":{\"prompt\":\"i\"}}", "--agents", path, "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings(body, opts.agents_json.?);
+    }
+    {
+        // file, then inline: the parked path must NOT be resolved afterwards
+        // and overwrite the inline value that came later.
+        const argv = [_][]const u8{ "--print", "--agents", path, "--agents", "{\"inline\":{\"prompt\":\"i\"}}", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expectEqualStrings("{\"inline\":{\"prompt\":\"i\"}}", opts.agents_json.?);
+        try testing.expect(opts._owned_agents_json == null);
+    }
+}
+
 test "cli-flags-06: --mcp-config accepts inline JSON, repeats, and --strict-mcp-config" {
     const allocator = testing.allocator;
     const argv = [_][]const u8{
@@ -4925,6 +6230,116 @@ test "cli-flags-08: -w sets worktree_requested with no name; --worktree=name set
         defer opts.deinit(allocator);
         try testing.expect(opts.worktree_requested);
         try testing.expectEqualStrings("feature-x", opts.worktree_name.?);
+    }
+}
+
+test "cli-flags-08: --worktree <name> takes the name from the next argument" {
+    const allocator = testing.allocator;
+    {
+        // The documented spelling: `claude --worktree feature-auth`. The name
+        // has to survive, because a `WorktreeCreate` hook reads it from the
+        // payload and places the worktree by it.
+        const argv = [_][]const u8{ "--print", "--worktree", "feature-auth", "--", "do the thing" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expectEqualStrings("feature-auth", opts.worktree_name.?);
+        try testing.expectEqualStrings("do the thing", opts.prompt.?);
+    }
+    {
+        // A following flag is not a name: the flag stays bare.
+        const argv = [_][]const u8{ "--worktree", "--tmux", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("", opts.tmux_mode.?);
+    }
+    {
+        // Nor is a subcommand word, or `--worktree run "x"` would lose the
+        // subcommand to the optional value.
+        const argv = [_][]const u8{ "--worktree", "run", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqual(CommandKind.run, opts.command);
+    }
+    {
+        // Nothing after the flag at all.
+        const argv = [_][]const u8{"--worktree"};
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+    }
+    {
+        // A nested branch name is still a name: `/` is a legal ref
+        // separator and `.claude/worktrees/feature/login` is still inside
+        // the worktree root.
+        const argv = [_][]const u8{ "--print", "--worktree", "feature/login", "--", "go" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expectEqualStrings("feature/login", opts.worktree_name.?);
+        try testing.expectEqualStrings("go", opts.prompt.?);
+    }
+}
+
+test "cli-flags-08: a bare --worktree does not swallow a prompt-shaped positional" {
+    const allocator = testing.allocator;
+    {
+        // `zcode --worktree "fix the login bug"` has to run with an
+        // auto-named worktree and THAT prompt. Reading the token as the
+        // name loses the prompt entirely AND hands `git worktree add -b
+        // 'fix the login bug'` a name git's ref-format rules reject, so
+        // the run dies with GitCommandFailed instead of starting.
+        const argv = [_][]const u8{ "--print", "--worktree", "fix the login bug" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("fix the login bug", opts.prompt.?);
+    }
+    {
+        // A traversal-shaped token is not a name either: the name is
+        // joined under `<repo>/.claude/worktrees/`, so `..` would place
+        // the session's "isolated" checkout outside it.
+        const argv = [_][]const u8{ "--print", "--worktree", "../../somewhere" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("../../somewhere", opts.prompt.?);
+    }
+    {
+        // Nor is an absolute path, nor a dot-leading one.
+        const argv = [_][]const u8{ "--print", "--worktree", "/etc", "x" };
+        var opts = try parse(allocator, argv[0..]);
+        defer opts.deinit(allocator);
+        try testing.expect(opts.worktree_requested);
+        try testing.expect(opts.worktree_name == null);
+        try testing.expectEqualStrings("/etc x", opts.prompt.?);
+    }
+}
+
+test "cli-flags-08: --worktree=<name> rejects a name that is not a safe path component" {
+    const allocator = testing.allocator;
+    // The explicit spelling says "this IS the name", so a name that
+    // cannot be one path-or-more below `<repo>/.claude/worktrees/` is a
+    // usage error rather than a silently auto-generated worktree.
+    const bad = [_][]const u8{
+        "--worktree=../escape",
+        "--worktree=a/../../b",
+        "--worktree=/absolute",
+        "--worktree=.hidden",
+        "--worktree=sub/.hidden",
+        "--worktree=my feature",
+        "--worktree=trailing/",
+    };
+    for (bad) |flag| {
+        const argv = [_][]const u8{ flag, "--print", "x" };
+        try testing.expectError(error.UsageErrorReported, parse(allocator, argv[0..]));
     }
 }
 
@@ -4998,6 +6413,21 @@ test "cli-flags-12: --safe-mode sets options.safe_mode and mirrors ZCODE_SAFE_MO
     // The env mirror is the half `core/safe_mode.zig` reads, so assert it
     // rather than leaving it implied.
     try testing.expect(@import("../core/safe_mode.zig").enabled());
+}
+
+test "bench-r12: --exclude-dynamic-system-prompt-sections parses and is off by default" {
+    // The flag had no parser entry at all, so every run of the documented
+    // spelling exited 2 with "unrecognized flag" before a request was made.
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{ "--print", "--exclude-dynamic-system-prompt-sections", "--", "hi" };
+    var opts = try parse(allocator, argv[0..]);
+    defer opts.deinit(allocator);
+    try testing.expect(opts.exclude_dynamic_system_prompt_sections);
+
+    const plain = [_][]const u8{ "--print", "--", "hi" };
+    var plain_opts = try parse(allocator, plain[0..]);
+    defer plain_opts.deinit(allocator);
+    try testing.expect(!plain_opts.exclude_dynamic_system_prompt_sections);
 }
 
 test "--init-only, --init and --maintenance parse and carry the Setup trigger" {
@@ -5118,19 +6548,22 @@ test "cli-flags-21: --fallback-model parses" {
     try testing.expectEqualStrings("haiku,sonnet", opts.fallback_model.?);
 }
 
-test "cli-flags-22: --effort accepts known levels, degrades xhigh, rejects bogus" {
+test "cli-flags-22: --effort carries every documented level through unchanged" {
     const allocator = testing.allocator;
-    {
-        const argv = [_][]const u8{ "--effort", "high", "run", "x" };
+    // The documented option list, each of which must survive as itself: a
+    // level that arrives as a different level is a different price.
+    for ([_][]const u8{ "low", "medium", "high", "xhigh", "max", "ultracode", "auto" }) |level| {
+        const argv = [_][]const u8{ "--effort", level, "run", "x" };
         var opts = try parse(allocator, argv[0..]);
         defer opts.deinit(allocator);
-        try testing.expectEqualStrings("high", opts.effort.?);
+        try testing.expectEqualStrings(level, opts.effort.?);
     }
+    // Canonicalised, not merely echoed.
     {
-        const argv = [_][]const u8{ "--effort", "xhigh", "run", "x" };
+        const argv = [_][]const u8{ "--effort", "XHIGH", "run", "x" };
         var opts = try parse(allocator, argv[0..]);
         defer opts.deinit(allocator);
-        try testing.expectEqualStrings("max", opts.effort.?);
+        try testing.expectEqualStrings("xhigh", opts.effort.?);
     }
     {
         const argv = [_][]const u8{ "--effort", "bogus", "run", "x" };

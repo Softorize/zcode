@@ -65,7 +65,13 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
     const cols = repl_spinner.terminalCols();
     var display_path_buf: [256]u8 = undefined;
     const display_path = clipPathForCard(&display_path_buf, path, cols);
-    const is_write = old_text.len == 0 and new_text.len == 0;
+    // A write replaces nothing, so it has no removed side. It used to be
+    // recognised only when BOTH sides were empty, which meant a Write the
+    // model made could not show what it had written -- the card said "new
+    // file created" and the content never appeared on screen at all, so the
+    // only way to see what a tool call had put in a file was to open the
+    // file. An edit shows its new lines; a write has to as well.
+    const is_write = old_text.len == 0;
     const tone: Tone = if (success) .success else .failure;
     const label = if (is_write) "WRITE" else "EDIT";
 
@@ -77,7 +83,7 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
         return out[0..fbs.end];
     }
 
-    if (is_write) {
+    if (is_write and new_text.len == 0) {
         writeCardLine(w, "new file created", .success) catch return out[0..fbs.end];
         writeCardFooter(w, "written", .success) catch return out[0..fbs.end];
         return out[0..fbs.end];
@@ -124,7 +130,7 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
         writeCardLine(w, trunc, .warning) catch return out[0..fbs.end];
     }
 
-    writeCardFooter(w, "edited successfully", .success) catch return out[0..fbs.end];
+    writeCardFooter(w, if (is_write) "written" else "edited successfully", .success) catch return out[0..fbs.end];
     return out[0..fbs.end];
 }
 
@@ -183,8 +189,12 @@ pub fn formatToolOutputBlock(out: *[8192]u8, tool_name: []const u8, tool_detail:
     var fbs = std.Io.Writer.fixed(out);
     const w = &fbs;
 
-    const sections = parseToolSections(output);
     const display_name = canonicalToolDisplayName(tool_name);
+    // Only Bash's `tool_detail` IS a command. Every other tool's detail is a
+    // path or a pattern, and handing it to `parseToolSections` would make the
+    // generic card draw a `command:` line for a `Read`.
+    const bash_command = if (std.mem.eql(u8, display_name, "Bash")) tool_detail else "";
+    const sections = parseToolSections(output, bash_command);
     var detail_buf: [160]u8 = undefined;
     const detail = if (tool_detail.len > 0) clipMiddleInto(&detail_buf, tool_detail, 96) else "";
     const tone: Tone = if (sections.is_error) .failure else .neutral;
@@ -1064,8 +1074,21 @@ fn writeLineNumberCell(writer: anytype, value: ?usize) !void {
     try writer.writeAll("    ");
 }
 
-fn parseToolSections(output: []const u8) ToolSections {
+/// Split a tool result into the parts the card renderer draws.
+///
+/// `command` is the Bash call's own command text, which the CALLER has and the
+/// output no longer carries. The Bash tool result used to open with a `$
+/// <command>` echo and does not any more -- the reference's result is the
+/// command's output alone, and the echo made the command's own text part of
+/// what the model read back, so a command mentioning a string could satisfy
+/// an assertion about its output. The echo is still STRIPPED when it is there,
+/// because a resumed session's transcript holds results written by an older
+/// build, and `command` supplies what it used to carry otherwise. The command
+/// matters here beyond display: `command_semantics.interpret` is what stops a
+/// `grep` that found nothing rendering as a red failure card.
+fn parseToolSections(output: []const u8, command: []const u8) ToolSections {
     var sections: ToolSections = .{};
+    if (command.len > 0) sections.command = command;
     var body = std.mem.trim(u8, output, " \t\r\n");
     if (body.len == 0) return sections;
 
@@ -1358,6 +1381,7 @@ test "extractDiffPath prefers b path" {
 test "parseToolSections splits command stderr and footer" {
     const sections = parseToolSections(
         "$ rg foo src\nhit\n[stderr]\nwarning\n[exit_code=1]\n",
+        "",
     );
     try testing.expectEqualStrings("rg foo src", sections.command.?);
     try testing.expectEqualStrings("hit", sections.stdout);
@@ -1372,6 +1396,7 @@ test "parseToolSections rg exit 1 with no stderr is not an error" {
     // overrides the classification when stderr is empty.
     const sections = parseToolSections(
         "$ rg nonexistent src\n[exit_code=1]\n",
+        "",
     );
     try testing.expectEqualStrings("rg nonexistent src", sections.command.?);
     try testing.expect(!sections.is_error);
@@ -1380,6 +1405,7 @@ test "parseToolSections rg exit 1 with no stderr is not an error" {
 test "parseToolSections grep exit 1 with no stderr is not an error" {
     const sections = parseToolSections(
         "$ grep foo *.zig\n[exit_code=1]\n",
+        "",
     );
     try testing.expect(!sections.is_error);
 }
@@ -1387,6 +1413,7 @@ test "parseToolSections grep exit 1 with no stderr is not an error" {
 test "parseToolSections diff exit 1 (files differ) is not an error" {
     const sections = parseToolSections(
         "$ diff a.txt b.txt\n< old\n---\n> new\n[exit_code=1]\n",
+        "",
     );
     try testing.expect(!sections.is_error);
 }
@@ -1394,8 +1421,38 @@ test "parseToolSections diff exit 1 (files differ) is not an error" {
 test "parseToolSections grep exit 2 IS an error even with no stderr" {
     const sections = parseToolSections(
         "$ grep foo missing.txt\n[exit_code=2]\n",
+        "",
     );
     try testing.expect(sections.is_error);
+}
+
+test "bench-r26: the caller's command drives the semantics with no echo in the output" {
+    // The Bash tool result no longer opens with `$ <command>`, so the only
+    // place the command can come from is the caller. Without this the
+    // `grep`-found-nothing override had nothing to interpret and every such
+    // call rendered as a red failure card again.
+    const sections = parseToolSections("[exit_code=1]\n", "grep nonexistent src");
+    try testing.expectEqualStrings("grep nonexistent src", sections.command.?);
+    try testing.expect(!sections.is_error);
+}
+
+test "bench-r26: an echo in an older transcript still outranks the caller's command" {
+    // A resumed session's transcript holds results an older build wrote. The
+    // strip has to keep working, and the echoed text is the command that
+    // result really belongs to -- not whatever the current call carries.
+    const sections = parseToolSections("$ grep foo src\n[exit_code=1]\n", "ls");
+    try testing.expectEqualStrings("grep foo src", sections.command.?);
+    try testing.expect(!sections.is_error);
+}
+
+test "bench-r26: only Bash's tool_detail becomes a command line on the card" {
+    var buf: [8192]u8 = undefined;
+    // A non-Bash tool's detail is a path, a pattern or a URL -- not a command
+    // -- so the GENERIC card must not grow a `command` line now that
+    // `parseToolSections` takes one from the caller.
+    const generic = formatToolOutputBlock(&buf, "WebFetch", "https://example.com/doc", "fetched 3 KiB\n");
+    try testing.expect(std.mem.indexOf(u8, generic, "command") == null);
+    try testing.expect(std.mem.indexOf(u8, generic, "fetched 3 KiB") != null);
 }
 
 test "sanitizeTextInto strips CSI colour and OSC title" {
@@ -1424,6 +1481,32 @@ test "clipMiddleInto sanitizes then clips middle" {
     try testing.expectEqual(@as(usize, 10), clipped.len);
     try testing.expect(std.mem.indexOf(u8, clipped, "\x1b") == null);
     try testing.expect(std.mem.indexOf(u8, clipped, "...") != null);
+}
+
+// Bench tui `rewind-restores-a-file-the-model-edited`: a Write was the one
+// file-changing tool whose effect never reached the screen. The card said
+// "new file created" and the content the model had written appeared nowhere,
+// so the only way to see what a tool call had put in a file was to open it.
+test "formatEditBlock shows the content a write added" {
+    var out: [8192]u8 = undefined;
+    const block = formatEditBlock(&out, "seed.txt", "", "BENCHTUI-CLOBBERED-SEED-13\n", 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "BENCHTUI-CLOBBERED-SEED-13") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "written") != null);
+}
+
+test "formatEditBlock still reports an empty write as a created file" {
+    var out: [8192]u8 = undefined;
+    const block = formatEditBlock(&out, "empty.txt", "", "", 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "new file created") != null);
+}
+
+test "formatEditBlock caps how many lines a large write prints" {
+    var out: [8192]u8 = undefined;
+    const many = @import("../core/comptime_str.zig").repeat("line\n", 200);
+    const block = formatEditBlock(&out, "big.txt", "", many, 1, true);
+    try testing.expect(std.mem.indexOf(u8, block, "more changed lines omitted") != null);
 }
 
 test "formatDiffBlock word-highlights a small-change -/+ pair" {

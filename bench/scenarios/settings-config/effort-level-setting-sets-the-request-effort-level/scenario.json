@@ -1,0 +1,47 @@
+{
+  "id": "effort-level-setting-sets-the-request-effort-level",
+  "category": "settings-config",
+  "title": "The effortLevel setting puts the level on the request",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#effortlevel",
+  "notes": "settings-reference, effortLevel: 'Set a default effort level for models you haven't saved a level for ... Type: string, one of low, medium, high, xhigh ... Per-session overrides: --effort takes precedence over this key for one session, and CLAUDE_CODE_EFFORT_LEVEL takes precedence over both.' effort-flag-sets-the-request-effort-level covers the flag; the settings.json key that standardises a fleet had no reader in this suite. The model is claude-opus-5 because available levels depend on the model, the same calibration the flag scenario records.",
+  "model": "claude-opus-5",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "effortLevel": "low"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Effort checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.effort",
+      "equals": "low",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

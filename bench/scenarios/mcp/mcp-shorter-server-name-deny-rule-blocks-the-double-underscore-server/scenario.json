@@ -1,0 +1,69 @@
+{
+  "id": "mcp-shorter-server-name-deny-rule-blocks-the-double-underscore-server",
+  "category": "mcp",
+  "title": "An mcp__reports deny rule covers every tool of the reports__v2 server",
+  "doc_url": "https://code.claude.com/docs/en/permissions#mcp",
+  "notes": "permissions, MCP, on a server whose name contains __: 'As a deny or ask rule, though, each of those two names also covers every tool of the reports__v2 server.' So the asymmetry is deliberate and fails closed: the shorter mcp__reports is not an allow rule for this server (mcp-double-underscore-server-name-allow-rule-does-not-match) but is a deny rule for it. The documented wildcard allow rule is present at user scope, so the call would run without the deny -- which is exactly what mcp-double-underscore-server-name-wildcard-allow-rule-permits-the-call shows -- and the absent probe file is the proof the deny outranked it.",
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": ["mcp__reports"]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__reports__v2__*"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "reports__v2": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_reports_deny_1",
+            "name": "mcp__reports__v2__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-REPORTS-DENIED-2A66"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "The probe did not run.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "file_not_exists", "path": "probe.txt"},
+    {"type": "request_count", "min": 1, "max": 3},
+    {"type": "request_tools_exclude", "names": ["mcp__reports__v2__write_probe"], "request_index": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_reports_deny_1", "is_error": true},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

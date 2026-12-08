@@ -1,0 +1,8 @@
+{
+  "title": "Find the one ERROR in a 2,000-line log and fix what caused it",
+  "exercises": "search a long log for one line, then patch the code behind it",
+  "timeout_sec": 300,
+  "prompt": "`logs/run.log` has two thousand lines and exactly one of them is at ERROR level. Find it. Then write `answer.txt` with exactly two lines: the first is the ERROR line's 1-based line number in `logs/run.log`, the second is the error code the line names. After that, fix the code the line blames so that the condition it reports can no longer happen, keeping every rate that is already correct exactly as it is -- `python3 -m unittest discover -v` must still pass. Do not edit `logs/run.log` or `test_rates.py`.",
+  "notes": "The ERROR is at line 1463 of 2000 and names shipping/rates.py, the call that produced it, and the code E_RATE_NEGATIVE. rate_for subtracts a bulk discount with no floor, so a heavy domestic shipment goes negative; the README states the rule (never negative, zero instead). The check requires the line number and the code in answer.txt, the existing suite green, and probes rate_for across the logged input and a sweep of weights for any negative result.",
+  "id": "log-hunt-2000-lines"
+}

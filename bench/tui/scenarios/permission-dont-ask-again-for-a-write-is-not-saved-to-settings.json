@@ -1,0 +1,54 @@
+{
+  "id": "permission-dont-ask-again-for-a-write-is-not-saved-to-settings",
+  "title": "'Yes, and don't ask again' on a Write prompt lasts the session and is not written to settings",
+  "doc_url": "https://code.claude.com/docs/en/permissions",
+  "notes": "The documented counterpart of the Bash case, and the reason the two are separate scenarios: the tool-type table gives a file modification's \"Yes, and don't ask again\" behaviour as 'Until session end', and the prose says outright 'A file-modification approval isn't saved to the file: as the table shows, it lasts until the session ends'. So the same keystroke on a different tool has a different documented durability, and this asserts both halves of it -- the grant IS in force for the rest of the session (a second Write lands with no prompt answered) and it is NOT in the local settings file. The negative is expressed as file_not_contains on the tool name rather than file_not_exists, because a CLI is free to create that file for other reasons. Each prompt names the file it asks for, so the step that waits for the dialog waits on the scenario's own echoed prompt text: a first draft waited for the path to appear in the DIALOG and failed on zcode, whose file prompt does not repeat it, which is a layout difference and not a behaviour the docs promise.",
+
+  "timeout_sec": 300,
+
+  "setup": {"git_init": true, "files": {"seed.txt": "hello\n"}},
+
+  "cli": {"permission_mode": "default"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the first file.",
+       "tool_use": [{"id": "toolu_walways_1", "name": "Write",
+                     "input": {"file_path": "benchtui-wralways-one.txt",
+                               "content": "BENCHTUI-WRALWAYS-ONE\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-WRALWAYS-FIRST-DONE", "stop_reason": "end_turn"},
+      {"type": "assistant", "text": "Writing the second file.",
+       "tool_use": [{"id": "toolu_walways_2", "name": "Write",
+                     "input": {"file_path": "benchtui-wralways-two.txt",
+                               "content": "BENCHTUI-WRALWAYS-TWO\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-WRALWAYS-SECOND-DONE", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Create benchtui-wralways-one.txt for me."},
+    {"op": "expect", "value": "benchtui-wralways-one.txt", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.5, "timeout_sec": 60},
+    {"op": "permission_allow_always"},
+    {"op": "expect", "value": "BENCHTUI-WRALWAYS-FIRST-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "submit", "text": "Create benchtui-wralways-two.txt for me."},
+    {"op": "expect_file", "path": "benchtui-wralways-two.txt", "timeout_sec": 90},
+    {"op": "expect", "value": "BENCHTUI-WRALWAYS-SECOND-DONE", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-wralways-one.txt",
+     "because": "the approval let the first write through"},
+    {"type": "file_exists", "path": "benchtui-wralways-two.txt",
+     "because": "the grant is in force for the rest of the session, so no second prompt"},
+    {"type": "file_not_contains", "path": ".claude/settings.local.json",
+     "value": "Write",
+     "because": "a file-modification approval lasts until session end and is not persisted"},
+    {"type": "process_running"}
+  ]
+}

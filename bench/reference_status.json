@@ -1,7 +1,23 @@
 {
-  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing.",
-  "reference_version": "2.1.333",
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it. Round 26's completeness pass added 24 ids and ran them on the same reference (claude 2.1.337), 24/24, so this file is still one generation of evidence; no whole-suite re-run was owed because the reference version did not move. Round 27's completeness pass added 18 scenarios, run against the same reference (claude 2.1.337) the 819 before them were last calibrated on, so the file stays one generation: all 18 pass.",
+  "reference_version": "2.1.337",
   "scenarios": {
+    "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "a-fork-cannot-spawn-another-fork": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "a-skill-outranks-a-command-file-of-the-same-name": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "accept-edits-mode-writes-file": {
       "category": "permissions",
       "status": "pass"
@@ -10,27 +26,123 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "add-dir-flag-does-not-fire-the-directoryadded-hook": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "add-dir-flag-extends-working-dirs": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "add-dir-settings-file-permission-rule-does-not-apply": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "add-dir-skill-is-listed-to-the-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "add-dir-subagent-loads-from-the-added-directory": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "additional-directories-claude-md-env-loads-the-added-memory": {
       "category": "memory-instructions",
       "status": "pass"
     },
+    "additional-directories-setting-does-not-load-a-skill-from-that-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "additional-directories-setting-extends-file-access": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "agent-disallowed-tools-with-a-specifier-removes-the-whole-tool": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-experimental-cache-ttl-asks-for-the-one-hour-cache": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-file-inline-mcp-server-connects-as-the-main-session": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "agent-flag-main-session-still-loads-claude-md-with-omit-claude-md": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-flag-runs-the-named-agent-as-the-main-session": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-flag-session-starts-without-the-git-status-snapshot": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "agent-fork-deny-rule-refuses-the-fork": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "agent-frontmatter-hook-fires-for-the-main-session-agent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-hook-on-permissionrequest-is-skipped": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "agent-initial-prompt-is-prepended-to-the-user-prompt": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-isolation-worktree-frontmatter-runs-the-subagent-in-its-own-worktree": {
+      "category": "worktrees",
       "status": "pass"
     },
     "agent-model-override": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-model-parameter-deny-matches-only-the-named-value": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "agent-nested-loop-returns-tool-result": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agent-omit-claude-md-starts-the-subagent-without-the-project-instructions": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-setting-runs-the-named-agent-as-the-main-session": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "agent-skills-field-does-not-preload-a-skill-hidden-from-the-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-skills-field-preloads-the-skill-body-into-the-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "agent-tools-allowlist-narrows-nested": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-whose-tools-list-matches-nothing-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agent-without-omit-claude-md-passes-the-project-instructions-to-the-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "agents-flag-accepts-a-file-path-in-print-mode": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -42,6 +154,14 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "agents-local-md-is-not-loaded": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "agents-md-loads-when-there-is-no-claude-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "allow-bash-colon-star-prefix-rule": {
       "category": "permissions",
       "status": "pass"
@@ -50,12 +170,56 @@
       "category": "permissions",
       "status": "pass"
     },
+    "allow-dangerously-skip-permissions-flag-does-not-approve-a-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allow-managed-hooks-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-managed-mcp-servers-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-managed-permission-rules-only-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "allow-rule-with-one-directory-before-double-star-does-not-match-a-nested-copy": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-http-hook-urls-blocks-a-url-that-is-not-listed": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "allowed-mcp-servers-blocks-a-server-not-on-the-list": {
       "category": "mcp",
       "status": "pass"
     },
+    "allowed-providers-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "allowed-tools-flag-permits-bash": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-tools-flag-with-a-bare-star-starts-the-run-and-grants-nothing": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "allowed-tools-glob-restores-both-search-tools": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "allowed-tools-kebab-alias-permits-bash": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "always-thinking-enabled-false-omits-the-thinking-parameter": {
+      "category": "settings-config",
       "status": "pass"
     },
     "anthropic-betas-env-adds-the-beta-header": {
@@ -66,6 +230,10 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "api-key-helper-ttl-env-refreshes-the-credential-each-request": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "api-retry-event-announces-the-retry": {
       "category": "api-protocol",
       "status": "pass"
@@ -74,8 +242,16 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "api-retry-event-names-the-error-category-and-status": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
     "apikeyhelper-command-supplies-the-credential": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "append-subagent-system-prompt-does-not-reach-a-fork": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "append-subagent-system-prompt-file-reaches-the-subagent": {
@@ -102,12 +278,96 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "ask-rule-outranks-a-pretooluse-hook-allow-in-an-unattended-run": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "ask-rule-outranks-an-allow-rule-in-an-unattended-run": {
       "category": "permissions",
       "status": "pass"
     },
+    "async-posttooluse-hook-additional-context-reaches-a-later-turn": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "async-posttooluse-hook-does-not-feed-its-exit-2-stderr-to-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "asyncrewake-hook-exit-2-reaches-the-model": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "at-path-mention-in-the-prompt-loads-the-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-compact-enabled-false-skips-the-automatic-compaction": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "auto-compact-window-env-outranks-the-autocompact-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "auto-memory-directory-setting-loads-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-enabled-false-in-project-settings-skips-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-enabled-false-skips-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-index-over-its-line-limit-is-cut": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "auto-memory-markdown-write-is-allowed-outside-restricted-mode": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "autocompact-flag-outranks-the-auto-compact-window-setting": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "autocompact-pct-override-env-compacts-earlier-in-the-window": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "available-models-match-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "available-models-setting-refuses-a-model-outside-the-list": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "backticked-at-path-in-claude-md-is-not-imported": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "bare-filename-deny-rule-does-not-reach-a-parent-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bare-mode-does-not-run-a-hook-from-the-settings-flag": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "bare-mode-does-not-run-a-user-hook": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "bare-mode-sends-no-skill-listing": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "bare-mode-skips-a-project-mcp-json-server": {
+      "category": "mcp",
       "status": "pass"
     },
     "bare-mode-skips-claude-md": {
@@ -119,6 +379,18 @@
       "status": "pass"
     },
     "bare-webfetch-deny-removes-the-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bare-write-allow-rule-reaches-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-allow-glob-with-a-space-does-not-match-a-longer-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-allow-glob-with-no-space-matches-a-longer-command": {
       "category": "permissions",
       "status": "pass"
     },
@@ -134,6 +406,14 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-cd-in-a-backgrounded-command-does-not-carry-over": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-command-over-ten-thousand-characters-is-denied": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "bash-cwd-carries-over": {
       "category": "bash-tool",
       "status": "pass"
@@ -144,6 +424,10 @@
     },
     "bash-default-timeout-env-stops-a-command-with-no-timeout": {
       "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-deny-rule-removes-the-monitor-tool": {
+      "category": "permissions",
       "status": "pass"
     },
     "bash-diff-exit1-is-not-an-error": {
@@ -167,6 +451,10 @@
       "status": "pass"
     },
     "bash-failed-output-keeps-head-and-tail": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "bash-heredoc-body-is-not-a-command": {
       "category": "bash-tool",
       "status": "pass"
     },
@@ -198,6 +486,14 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "bash-rm-deny-rule-refuses-a-monitor-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "bash-sleep-command-stops-at-its-timeout-instead-of-moving-to-the-background": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
     "bash-stdout-and-stderr-both-reach-the-model": {
       "category": "bash-tool",
       "status": "pass"
@@ -210,12 +506,40 @@
       "category": "permissions",
       "status": "pass"
     },
+    "bash-wrapper-is-stripped-before-an-allow-rule-matches": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "betas-flag-adds-the-beta-header": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "bg-flag-with-print-is-refused": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "block-reads-outside-working-directories-refuses-the-read": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "block-reads-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "block-writes-outside-working-directories-refuses-a-write-to-a-settings-file": {
       "category": "permissions",
       "status": "pass"
     },
     "block-writes-outside-working-directories-refuses-the-write": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "block-writes-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "built-in-explore-subagent-runs-as-a-nested-loop": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "bypass-permissions-mode-runs-bash": {
@@ -230,6 +554,18 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "cd-into-another-directory-with-git-leaves-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "cd-with-a-dev-null-redirect-stays-in-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "child-session-env-still-persists-a-print-run-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
     "claude-env-file-exports-reach-every-bash-command": {
       "category": "bash-tool",
       "status": "pass"
@@ -238,8 +574,40 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "claude-local-md-stops-the-agents-md-from-loading": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "claude-md-excludes-skips-a-file": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-html-comments-are-stripped": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-import-depth-stops-after-four-hops": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-import-with-escaped-spaces-loads-the-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-outranks-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-md-setting-is-ignored-in-user-settings": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "claude-pid-env-reaches-a-hook-subprocess": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "claude-pid-env-reaches-the-bash-subprocess": {
+      "category": "bash-tool",
       "status": "pass"
     },
     "claudecode-env-marks-a-hook-command": {
@@ -250,12 +618,20 @@
       "category": "bash-tool",
       "status": "pass"
     },
+    "claudeignore-file-does-not-block-a-read": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "command-allowed-tools-grant": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
     "command-arguments-placeholder": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "command-builtin-is-stripped-but-its-query-form-is-not": {
+      "category": "permissions",
       "status": "pass"
     },
     "command-namespace-subdirectory": {
@@ -278,12 +654,40 @@
       "category": "permissions",
       "status": "pass"
     },
+    "configchange-hook-fires-when-the-project-settings-file-is-rewritten": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "continue-short-flag-behaves-like-the-long-one": {
       "category": "sessions",
       "status": "pass"
     },
     "continue-with-no-prior-session-starts-a-fresh-one": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "critical-path-rm-inside-an-inline-shell-script-is-denied": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "critical-path-rm-is-not-approved-by-a-bash-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "critical-path-rm-of-a-glob-under-a-shell-variable-is-denied": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "critical-path-rm-of-the-working-directory-is-denied-in-a-print-run": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "cron-disabled-env-removes-the-croncreate-tool": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "custom-base-url-sends-no-gateway-hint-headers-by-default": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "custom-headers-forwarded": {
@@ -318,8 +722,16 @@
       "category": "permissions",
       "status": "pass"
     },
+    "default-model-env-is-outranked-by-the-model-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "denied-mcp-servers-blocks-the-named-server": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "denied-models-is-ignored-in-user-settings": {
+      "category": "settings-config",
       "status": "pass"
     },
     "deny-agent-rule-blocks-that-subagent": {
@@ -327,6 +739,10 @@
       "status": "pass"
     },
     "deny-bash-input-parameter-rule-blocks-a-background-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-bash-star-rule-removes-the-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -338,7 +754,23 @@
       "category": "permissions",
       "status": "pass"
     },
+    "deny-rule-matches-past-a-bare-xargs-wrapper": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-matches-past-a-leading-env-assignment": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "deny-rule-on-the-bash-command-parameter-is-ignored": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-outranks-a-pretooluse-hook-allow-decision": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "deny-rule-with-one-directory-before-double-star-matches-at-any-depth": {
       "category": "permissions",
       "status": "pass"
     },
@@ -346,8 +778,36 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "disable-all-hooks-false-in-project-settings-overrides-the-user-setting": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-all-hooks-setting-stops-a-blocking-hook": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-attachments-env-leaves-the-at-path-unexpanded": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-attachments-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-auto-compact-env-skips-the-automatic-compaction": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-auto-memory-env-skips-the-memory-index": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-bundled-skills-env-removes-the-bundled-skills": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-bundled-skills-setting-removes-the-bundled-skills": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "disable-bypass-permissions-mode-refuses-the-mode": {
@@ -358,7 +818,39 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "disable-compact-env-skips-the-automatic-compaction": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-doctor-command-env-hides-the-doctor-skill": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-experimental-betas-env-loads-mcp-tools-upfront": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-explore-plan-agents-env-leaves-an-agent-call-with-no-subagent-type-alone": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-explore-plan-agents-env-refuses-the-explore-subagent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-file-mentions-env-leaves-the-at-path-unexpanded": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "disable-git-instructions-env-removes-the-git-status-snapshot": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "disable-interleaved-thinking-env-drops-the-beta-value": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-legacy-model-remap-env-sends-the-retired-id-verbatim": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -370,8 +862,32 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "disable-prompt-caching-opus-env-removes-every-breakpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-prompt-caching-sonnet-env-removes-every-breakpoint": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-replayed-thinking-probe-env-surfaces-the-gateway-400": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "disable-sideload-flags-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-skill-shell-execution-does-not-run-the-command": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "disable-slash-commands-does-not-expand-a-command": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "disable-structured-outputs-env-omits-the-output-config-format": {
+      "category": "settings-config",
       "status": "pass"
     },
     "disable-thinking-env-omits-the-thinking-parameter": {
@@ -379,6 +895,10 @@
       "status": "pass"
     },
     "disable-web-fetch-env-removes-the-tool": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "disable-workflows-setting-removes-the-workflow-tool": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -390,7 +910,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "disallowed-tools-bash-restores-the-search-tools": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "disallowed-tools-beats-allowed-tools": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-flag-accepts-an-mcp-parameter-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "disallowed-tools-kebab-alias-removes-the-tool": {
       "category": "permissions",
       "status": "pass"
     },
@@ -402,11 +934,39 @@
       "category": "permissions",
       "status": "pass"
     },
+    "dot-claude-agents-md-loads": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "edit-after-file-changed-on-disk": {
       "category": "file-tools",
       "status": "pass"
     },
+    "edit-allow-glob-does-not-reach-a-nested-copy-of-the-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-allow-rule-covers-a-tee-target-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-glob-reaches-a-nested-copy-of-the-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "edit-deny-path-blocks-write-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-bash-output-redirect": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-notebook-edit": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "edit-deny-rule-blocks-a-tee-target": {
       "category": "permissions",
       "status": "pass"
     },
@@ -430,6 +990,38 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "effort-above-high-is-lowered-when-thinking-is-off": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-flag-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-env-auto-sends-no-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-env-outranks-the-effort-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "effort-level-setting-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "elicitation-hook-answers-a-form-request": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "elicitation-hook-exit-2-declines-the-request": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "elicitationresult-hook-stays-quiet-when-an-elicitation-hook-answered": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "enable-all-project-mcp-servers-approves-the-project-config": {
       "category": "mcp",
       "status": "pass"
@@ -442,11 +1034,67 @@
       "category": "tools",
       "status": "pass"
     },
+    "enable-todo-tools-env-restores-the-task-tools-on-an-unrecognised-model": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "enable-tool-search-auto-threshold-loads-a-small-tool-set-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "enable-tool-search-auto-zero-threshold-defers-every-mcp-tool": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "enable-tool-search-true-does-not-override-disable-experimental-betas": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "enable-workflows-false-removes-the-workflow-tool": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "enabled-mcpjson-servers-approves-the-named-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "enabled-plugins-false-turns-off-an-inline-plugin": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "enforce-anthropic-sign-in-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "enterworktree-creates-the-worktree-under-dot-claude-worktrees": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "enterworktree-outside-the-worktrees-directory-is-refused-despite-an-allow-rule": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "env-block-adds-custom-request-header": {
       "category": "settings-config",
       "status": "pass"
     },
+    "even-more-dangerously-skip-permissions-is-ignored-from-a-settings-env-block": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "exclude-dynamic-system-prompt-sections-moves-per-user-context": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "extra-body-env-merges-into-the-request-body": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "fallback-model-chain-falls-through-to-the-second-entry": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "fallback-model-flag-beats-the-fallback-model-setting": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -458,12 +1106,60 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "file-read-max-output-tokens-env-cuts-a-large-read": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "filechanged-hook-fires-when-a-bash-command-rewrites-a-watched-file": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "filesystem-root-double-star-deny-rule-blocks-a-dotenv-anywhere": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "find-prefix-rule-does-not-approve-a-find-with-a-delete-action": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "force-login-method-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "force-prompt-caching-5m-env-outranks-the-one-hour-request": {
       "category": "settings-config",
       "status": "pass"
     },
+    "force-remote-settings-refresh-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "fork-isolation-worktree-parameter-writes-outside-the-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "fork-session-flag-is-accepted-in-print-mode": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "fork-session-leaves-the-original-transcript-untouched": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "fork-session-on-a-resumed-transcript-gets-a-new-session-id": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "fork-subagent-carries-the-parents-appended-system-prompt": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "fork-subagent-env-zero-refuses-a-fork": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "fork-subagent-inherits-the-parent-conversation-history": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "forward-subagent-text-env-tags-messages-with-parent-tool-use-id": {
@@ -472,6 +1168,14 @@
     },
     "forward-subagent-text-tags-messages-with-parent-tool-use-id": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "gateway-hint-headers-env-adds-the-request-class-header": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "git-status-snapshot-reaches-the-first-request": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "glob-brace-alternation": {
@@ -490,7 +1194,15 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "glob-pattern-with-a-null-byte-is-a-tool-error": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "glob-recursive-double-star": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "glob-results-are-capped-at-one-hundred-files": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -538,11 +1250,27 @@
       "category": "search-tools",
       "status": "pass"
     },
+    "grep-offset-past-the-last-match-is-not-no-match": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-path-deny-rule-does-not-block-a-search": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-permission-is-decided-before-the-path-is-checked": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "grep-rejected-pattern-is-an-error": {
       "category": "search-tools",
       "status": "pass"
     },
     "grep-respects-gitignore": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "grep-type-parameter-filters-by-language": {
       "category": "search-tools",
       "status": "pass"
     },
@@ -566,12 +1294,52 @@
       "category": "hooks",
       "status": "pass"
     },
+    "hook-cwd-follows-the-worktree-while-claude-project-dir-stays": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "hook-exec-form-args-passes-each-argument-verbatim": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-if-field-matches-a-subcommand-of-a-compound-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-if-field-skips-a-tool-call-it-does-not-match": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-if-pattern-matches-a-command-inside-command-substitution": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "hook-stdin-payload-fields": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "hook-system-message-reaches-the-stream-json-output": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "http-hook-allowed-env-vars-setting-blocks-an-unlisted-variable": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "http-hook-posts-the-event-to-its-url": {
       "category": "hooks",
       "status": "pass"
     },
     "http-proxy-env-is-honoured-for-the-api-host": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "if-field-directory-glob-does-not-reach-a-nested-copy-of-the-path": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "if-field-on-an-event-that-does-not-support-it-stops-the-hook": {
+      "category": "hooks",
       "status": "pass"
     },
     "import-missing-file-tolerated": {
@@ -582,11 +1350,27 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "include-git-instructions-false-removes-the-git-status-snapshot": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "include-hook-events-emits-hook-lifecycle-events": {
       "category": "headless-output",
       "status": "pass"
     },
+    "include-hook-events-emits-no-hook-started-for-sessionend": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "include-partial-messages-stream-events": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "init-event-capabilities-array-names-the-protocol-behaviours": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "init-event-names-the-credential-source-and-the-command-inventory": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -596,6 +1380,22 @@
     },
     "input-format-stream-json-stdin": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "input-redirect-from-a-glob-target-needs-approval": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "instruction-files-option-claude-md-only-skips-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "instruction-files-option-loads-claude-md-and-agents-md": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "instruction-files-option-managed-only-skips-the-project-claude-md": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "instructionsloaded-hook-fires-for-the-project-claude-md": {
@@ -610,11 +1410,35 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "json-error-result-carries-the-accounting-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-num-turns-counts-rounds": {
       "category": "headless-output",
       "status": "pass"
     },
+    "json-output-prints-only-the-last-turn-result-after-background-work": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-durations-are-measured": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "json-result-envelope-fields": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-event-carries-a-uuid": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-model-usage-breakdown-reports-per-model-tokens": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "json-result-total-cost-is-estimated-from-the-usage": {
       "category": "headless-output",
       "status": "pass"
     },
@@ -638,6 +1462,14 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "known-safe-env-assignment-is-stripped-before-an-allow-rule-matches": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "legacy-model-remap-rewrites-a-retired-opus-id": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "local-settings-env-beats-project-settings-env": {
       "category": "settings-config",
       "status": "pass"
@@ -650,12 +1482,36 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "managed-mcp-servers-is-ignored-in-user-settings": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "matcher-on-an-event-without-matcher-support-is-ignored": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "max-budget-usd-stops-the-run": {
       "category": "headless-output",
       "status": "pass"
     },
     "max-concurrent-subagents-env-refuses-the-second-spawn": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "max-context-tokens-env-brings-the-auto-compact-window-forward": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "max-effort-level-caps-a-higher-effort-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "max-mcp-description-length-env-cuts-the-tool-description": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "max-mcp-output-tokens-env-persists-a-smaller-result": {
+      "category": "mcp",
       "status": "pass"
     },
     "max-output-tokens-env-sets-the-request-max-tokens": {
@@ -668,6 +1524,10 @@
     },
     "max-structured-output-retries-env-bounds-the-attempts": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "max-subagents-per-session-env-is-a-no-op": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "max-thinking-tokens-env-sets-the-thinking-budget": {
@@ -686,7 +1546,43 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "max-turns-error-survives-a-pending-background-command": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "mcp-allow-wildcard-permits-tool": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entries-outrank-a-name-match-for-a-stdio-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-expands-an-environment-variable": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-ignores-the-server-env-block": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-command-entry-must-match-every-argument": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-allowlist-env-keeps-the-shell-environment-out-of-a-stdio-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-always-load-server-advertises-its-tools-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-auto-background-ms-moves-a-slow-tool-call-off-the-turn": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-auto-background-ms-zero-turns-automatic-backgrounding-off": {
       "category": "mcp",
       "status": "pass"
     },
@@ -698,6 +1594,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-credential-variable-in-a-remote-server-header-reads-as-empty": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-deny-rule-blocks-server": {
       "category": "mcp",
       "status": "pass"
@@ -706,7 +1606,51 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-denylist-name-blocks-a-server-the-allowlist-admits-by-command": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-dotted-server-name-allow-rule-is-written-with-underscores": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-double-underscore-server-name-allow-rule-does-not-match": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-double-underscore-server-name-wildcard-allow-rule-permits-the-call": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-elicitation-capability-declares-form-and-url": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-empty-allowlist-array-admits-no-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-env-expansion-default-and-unset-forms": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-env-expansion-empty-value-is-not-the-default": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-env-expansion-in-config": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-error-result-keeps-head-and-tail": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-headers-helper-runs-with-the-server-name-and-url-in-its-environment": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-http-server-that-never-connects-does-not-stop-the-run": {
       "category": "mcp",
       "status": "pass"
     },
@@ -726,11 +1670,31 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-per-server-timeout-below-one-second-is-ignored": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-server-timeout-field-bounds-a-slow-tool-call": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-tool-always-load-false-stays-deferred": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-per-tool-always-load-true-loads-upfront": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-project-config-loads": {
       "category": "mcp",
       "status": "pass"
     },
     "mcp-prompt-slash-command": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-reserved-server-name-is-skipped": {
       "category": "mcp",
       "status": "pass"
     },
@@ -742,7 +1706,71 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-root-level-allof-schema-tool-stays-callable": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-root-level-anyof-schema-tool-stays-callable": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-rule-with-parentheses-is-skipped-in-a-settings-file": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-sdk-type-server-is-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-server-errors-names-the-skipped-entry-and-its-category": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-server-instructions-reach-the-model": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-server-matcher-without-the-tool-glob-matches-no-tool": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "mcp-shorter-server-name-deny-rule-blocks-the-double-underscore-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-skip-warning-stays-off-captured-stderr": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-sse-server-that-never-connects-does-not-stop-the-run": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-startup-wait-zero-does-not-wait-for-a-slow-server": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-stdio-server-environment-carries-claude-project-dir": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-streamable-http-type-is-an-alias-for-http": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-strict-config-ignores-project": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-hook-calls-the-tool-on-the-configured-server": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "mcp-tool-hook-on-sessionstart-is-skipped-without-calling-the-tool": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "mcp-tool-idle-timeout-env-aborts-a-silent-tool-call": {
       "category": "mcp",
       "status": "pass"
     },
@@ -758,12 +1786,44 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-tool-name-over-128-characters-is-left-out": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-tool-roundtrip": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-search-defers-a-connected-servers-tools": {
       "category": "mcp",
       "status": "pass"
     },
     "mcp-tool-timeout-no-hang": {
       "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-tool-with-an-over-long-property-name-is-excluded": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-url-without-a-type-is-skipped": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "mcp-websocket-server-that-never-connects-does-not-stop-the-run": {
+      "category": "mcp",
+      "status": "pass"
+    },
+    "messagedisplay-hook-sees-the-whole-message-in-a-print-run": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "messagedisplay-hook-timeout-raises-the-ten-second-default": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "messagedisplay-hook-with-no-timeout-is-cut-off-at-the-ten-second-default": {
+      "category": "hooks",
       "status": "pass"
     },
     "mid-stream-disconnect-recovers": {
@@ -786,8 +1846,60 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "model-pricing-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "model-settings-effort-level-sets-the-request-effort-level": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "model-settings-max-effort-level-caps-the-effort-flag": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "monitor-websocket-duplicate-subprotocol-is-refused": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "monitor-websocket-to-a-cloud-metadata-address-is-denied": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "monitor-websocket-url-with-embedded-credentials-is-refused": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "negation-anchored-at-the-home-directory-carves-nothing-out": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "nested-agents-md-loads-on-demand-after-a-read-in-its-directory": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "nested-claude-md-on-demand": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "nested-claude-md-over-the-per-file-limit-arrives-only-as-its-start": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "nested-project-skill-loads-on-demand-after-a-read-in-its-directory": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "net-path-glob-is-not-pre-approved-by-an-allow-rule": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "net-path-read-is-not-approved-by-a-pretooluse-hook": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "net-path-read-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
       "status": "pass"
     },
     "no-proxy-keeps-the-run-off-a-dead-http-proxy": {
@@ -810,16 +1922,64 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "notebook-insert-without-a-cell-type-is-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "notebook-replace-clears-outputs": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "oauth-token-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "once-field-is-ignored-in-a-settings-file-hook": {
+      "category": "hooks",
       "status": "pass"
     },
     "opus-alias-resolves-to-pinned-model-env": {
       "category": "settings-config",
       "status": "pass"
     },
+    "output-redirect-to-a-glob-target-needs-approval": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "output-redirect-to-a-home-relative-target-needs-approval": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "output-style-command-in-print-mode-saves-the-style-locally": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-frontmatter-name-replaces-the-file-name-as-the-style-name": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-instructions-do-not-reach-a-subagent": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-instructions-reach-a-fork": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "output-style-instructions-sent": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-with-unparseable-frontmatter-loads-under-its-file-name": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "overloaded-retry-base-delay-env-lengthens-the-first-backoff": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "overloaded-retry-base-delay-env-with-a-non-numeric-value-reads-as-unset": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "overloaded-then-success": {
@@ -830,11 +1990,31 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "parameter-wildcard-deny-does-not-match-an-omitted-parameter": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "parent-settings-behavior-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "partial-messages-needs-stream-json": {
       "category": "headless-output",
       "status": "pass"
     },
+    "perforce-mode-refuses-a-write-to-a-read-only-file": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "permission-denials-in-stream-json-result": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-denied-system-message-in-the-stream": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "permission-mode-manual-is-an-alias-for-default": {
       "category": "permissions",
       "status": "pass"
     },
@@ -858,7 +2038,23 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permission-request-hook-added-directory-extends-the-accept-edits-boundary": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "permission-request-hook-allows-a-call-nobody-could-approve": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-session-allow-rule-approves-the-next-call": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-set-mode-accept-edits-approves-the-next-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "permission-request-hook-set-mode-bypass-is-a-no-op-without-launch-bypass": {
       "category": "permissions",
       "status": "pass"
     },
@@ -866,8 +2062,36 @@
       "category": "permissions",
       "status": "pass"
     },
+    "permissiondenied-hook-does-not-fire-for-a-deny-rule": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "personal-skill-outranks-a-project-skill-of-the-same-name": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "plan-mode-blocks-file-write": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "plan-mode-ignores-a-pretooluse-hook-allow-for-a-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "plugin-dir-agent-runs-as-the-main-session-agent": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dir-command-namespaced": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dir-folder-of-plugins-loads-each-subfolder": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-dir-hook-fires-with-the-plugin-root": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "plugin-dir-missing-path-reported-not-fatal": {
@@ -880,6 +2104,62 @@
     },
     "plugin-dirs-env-loads-the-plugin": {
       "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-errors-entry-names-the-resolved-plugin-dir-path": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-hook-receives-the-plugin-data-directory": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "plugin-manifest-command-path-outside-the-plugin-directory-is-rejected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-command-path-with-a-backslash-is-rejected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-command-source-loads-the-named-file": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-inline-command-content-runs": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "plugin-manifest-unknown-key-in-a-user-config-option-does-not-load-the-plugin": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "plugin-manifest-unrecognised-top-level-key-is-stripped-and-the-plugin-still-loads": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "plugin-path-variables-are-not-in-the-bash-tool-environment": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "plugin-shell-form-hook-referencing-a-user-config-value-does-not-run": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "plugins-array-in-the-init-event-names-the-loaded-plugin": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "policy-helper-is-not-run-from-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "postcompact-auto-hook-receives-the-compact-summary": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "postmodelswitch-hook-stays-quiet-for-a-fallback-chain-turn": {
+      "category": "hooks",
       "status": "pass"
     },
     "posttoolbatch-hook-fires-once-for-a-parallel-batch": {
@@ -914,11 +2194,39 @@
       "category": "hooks",
       "status": "pass"
     },
+    "posttooluse-updated-tool-output-replaces-the-bash-result": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "precompact-auto-hook-fires-when-the-auto-compact-window-is-reached": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "precompact-exit-2-skips-the-automatic-compaction": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "premodelswitch-hook-stays-quiet-on-an-automatic-fallback": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "preskillshellcommand-hook-fires-for-a-skill-injected-command": {
       "category": "hooks",
       "status": "pass"
     },
     "pretooluse-allow-json-decision": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-defer-decision-ends-the-turn-with-the-pending-call": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-defer-decision-outranks-a-deny-rule": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-defer-decision-outranks-an-allow-rule": {
       "category": "hooks",
       "status": "pass"
     },
@@ -934,6 +2242,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "pretooluse-hook-does-not-fire-for-a-skill-injected-command": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "pretooluse-hook-failure-without-onfailure-lets-the-call-through": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "pretooluse-invalid-json-exit-zero-does-not-block": {
       "category": "hooks",
       "status": "pass"
@@ -946,12 +2262,20 @@
       "category": "hooks",
       "status": "pass"
     },
+    "pretooluse-onfailure-block-blocks-the-call-when-the-hook-fails": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "pretooluse-timeout-does-not-block": {
       "category": "hooks",
       "status": "pass"
     },
     "pretooluse-updated-input": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "print-bg-wait-ceiling-env-still-waits-for-a-running-background-command": {
+      "category": "headless-output",
       "status": "pass"
     },
     "print-run-makes-no-title-generation-request": {
@@ -962,7 +2286,15 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "project-command-outranks-an-add-dir-command-of-the-same-name": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "project-dir-name-env-names-the-transcript-directory": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "project-dir-name-env-with-an-invalid-value-falls-back-to-the-derived-name": {
       "category": "sessions",
       "status": "pass"
     },
@@ -974,6 +2306,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "project-settings-single-slash-rule-anchors-at-the-working-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
@@ -982,12 +2318,116 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "prompt-hook-asks-the-model-with-the-hook-input": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "prompt-hook-ok-false-with-continueonblock-returns-the-reason-as-a-tool-error": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "propagate-traceparent-env-adds-the-traceparent-header": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "propagate-traceparent-env-exports-traceparent-to-a-bash-command": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "protected-claude-directory-write-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-directory-write-into-devcontainer-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-envrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-gitconfig-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-the-pre-commit-config-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-the-project-mcp-json-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-git-directory-write-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-write-to-the-settings-file-the-session-was-started-with-is-refused": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "ps-with-an-e-option-is-not-a-read-only-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "rate-limit-honours-retry-after": {
       "category": "api-protocol",
       "status": "pass"
     },
+    "read-allow-large-reads-a-file-over-256-kb": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-allow-rule-does-not-cover-a-symlink-that-leaves-the-allowed-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "read-binary-extension-refused": {
       "category": "file-tools",
+      "status": "pass"
+    },
+    "read-deny-negation-cannot-reopen-a-file-inside-a-blocked-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-negation-carves-out-a-named-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-negation-does-not-cancel-a-deny-from-another-settings-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-negation-listed-first-carves-nothing-out": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-anchored-at-the-filesystem-root-blocks-an-absolute-path": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-anchored-at-the-home-directory-blocks-that-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-a-bash-input-redirect": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-a-cat-of-that-file": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-a-read-through-a-symlink": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-deny-rule-blocks-an-at-path-mention-in-the-prompt": {
+      "category": "permissions",
       "status": "pass"
     },
     "read-deny-rule-blocks-grep": {
@@ -1014,12 +2454,36 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "read-offset-past-the-last-line-is-not-an-error": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "read-only-bash-command-runs-with-no-permission-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "read-path-with-a-null-byte-is-a-tool-error": {
+      "category": "file-tools",
+      "status": "pass"
+    },
     "read-refuses-a-file-over-256-kb": {
       "category": "file-tools",
       "status": "pass"
     },
     "replay-user-messages-echoes-the-input-message": {
       "category": "headless-output",
+      "status": "pass"
+    },
+    "required-maximum-version-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "required-minimum-version-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "requires-user-interaction-mcp-tool-is-denied-even-when-the-permission-prompt-tool-allows-it": {
+      "category": "mcp",
       "status": "pass"
     },
     "requires-user-interaction-mcp-tool-is-denied-in-a-print-run": {
@@ -1050,8 +2514,28 @@
       "category": "permissions",
       "status": "pass"
     },
+    "restricted-mode-refuses-a-write-to-the-auto-memory-directory": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "restricted-mode-refuses-bypass-permissions": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "resume-a-transcript-path-replays-the-prior-conversation": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-by-session-id-prefers-the-current-projects-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-by-session-id-replays-the-project-transcript": {
+      "category": "sessions",
+      "status": "pass"
+    },
+    "resume-by-session-id-two-other-projects-hold-is-refused": {
+      "category": "sessions",
       "status": "pass"
     },
     "resume-missing-transcript-path-errors-cleanly": {
@@ -1064,6 +2548,34 @@
     },
     "resume-unknown-session-id-errors-cleanly": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "rule-paths-as-a-comma-separated-string-scopes-the-rule": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-brace-expansion-scopes-the-rule": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-escaped-bracket-pattern-matches-the-literal-bracket": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-invalid-bracket-pattern-keeps-the-other-patterns-working": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-leading-slash-pattern-does-not-match-a-subfolder": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-paths-scoped-rule-loads-after-a-bash-cat-of-a-matching-file": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "rule-with-unparseable-frontmatter-loads-at-launch": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "rules-frontmatter-stripped": {
@@ -1088,6 +2600,98 @@
     },
     "safe-mode-skips-claude-md-and-user-hooks": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "same-hook-handler-in-two-settings-files-runs-once": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sandbox-admin-required-ignores-a-repository-excluded-command": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-allow-managed-read-paths-only-is-ignored-in-user-settings": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-allowwrite-opens-one-path-outside-the-working-directory": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-runs-a-bash-command-without-a-prompt": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-skips-a-bare-bash-ask-rule": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-auto-allow-still-applies-a-content-scoped-ask-rule": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-envvars-deny-removes-the-variable": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-envvars-mask-replaces-the-value-for-the-command": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-credentials-files-deny-blocks-a-sandboxed-read": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-denyread-blocks-a-read-of-the-named-file": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-denyread-from-the-settings-flag-outranks-a-repository-allowread": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-denywrite-blocks-a-write-inside-the-working-directory": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-excluded-command-runs-outside-the-sandbox": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-filesystem-disabled-lets-a-denied-read-through": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-network-denieddomains-blocks-a-websocket-watch": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-is-denied-in-bypass-permissions-mode": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-to-a-git-hook-is-denied-in-bypass-permissions-mode": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-to-the-user-settings-file-is-denied-in-bypass-permissions-mode": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "script-caps-env-bounds-a-repeated-script-invocation": {
+      "category": "bash-tool",
+      "status": "pass"
+    },
+    "sdk-disable-builtin-agents-env-refuses-an-agent-call-that-names-no-subagent-type": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "sdk-disable-builtin-agents-env-refuses-the-explore-subagent": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "server-error-500-retried": {
@@ -1118,7 +2722,35 @@
       "category": "sessions",
       "status": "pass"
     },
+    "session-start-hook-events-stream-without-the-include-flag": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "session-state-events-env-adds-the-idle-state-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "sessionend-hook-fires": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hook-timeout-raises-the-default-budget": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hook-with-no-timeout-is-cut-off-at-the-default-budget": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hooks-timeout-env-outranks-a-per-hook-timeout": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-hooks-timeout-env-zero-is-ignored": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionend-plugin-hook-timeout-does-not-raise-the-budget": {
       "category": "hooks",
       "status": "pass"
     },
@@ -1126,16 +2758,52 @@
       "category": "hooks",
       "status": "pass"
     },
+    "sessionstart-hook-persists-an-environment-variable-for-later-bash-commands": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-initial-user-message-becomes-the-first-turn": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "sessionstart-reload-skills-loads-a-skill-the-hook-installed": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "sessionstart-resume-matcher-stays-quiet-at-startup": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "setting-sources-excluded-scope-drops-its-sandbox-filesystem-entries": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "setting-sources-project-skips-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "setting-sources-user-does-not-load-an-add-dir-skill": {
+      "category": "skills-commands-agents",
       "status": "pass"
     },
     "setting-sources-user-skips-project-settings": {
       "category": "settings-config",
       "status": "pass"
     },
+    "settings-allow-rule-does-not-restore-the-search-tools": {
+      "category": "search-tools",
+      "status": "pass"
+    },
     "settings-flag-inline-json-beats-local-settings": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "settings-flag-pointing-at-a-device-file-is-refused": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "settings-flag-single-slash-rule-anchors-at-the-settings-files-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "setup-hook-fires-with-init-only": {
@@ -1162,7 +2830,15 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "sigterm-exits-143-and-still-runs-the-sessionend-hook": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "simple-env-skips-claude-md": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "simple-system-prompt-env-keeps-the-project-claude-md": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -1182,11 +2858,55 @@
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skill-dir-variable-expands-in-the-allowed-tools-rule": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "skill-disallowed-tools-refuses-the-call": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "skill-effort-variable-expands-in-the-skill-body": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-folder-name-with-an-angle-bracket-is-refused": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-frontmatter-hook-once-retires-after-its-first-run": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "skill-injected-command-exit-1-from-a-search-is-injected": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-injected-command-failure-aborts-the-invocation": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "skill-injected-command-output-reaches-the-request": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-listing-budget-fraction-drops-descriptions-and-keeps-names": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "skill-listing-max-desc-chars-cuts-a-long-skill-description": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "skill-listing-max-desc-chars-cuts-the-description": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-named-arguments-from-frontmatter-expand-by-position": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
+    "skill-overrides-hidden-skill-refuses-a-model-invoked-run": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
@@ -1210,6 +2930,14 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "special-shell-variable-assignment-leaves-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "startup-failure-results-env-reports-the-refusal-as-a-result-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "stdin-piped-text-reaches-model": {
       "category": "headless-output",
       "status": "pass"
@@ -1220,6 +2948,18 @@
     },
     "stop-hook-blocks-then-allows": {
       "category": "hooks",
+      "status": "pass"
+    },
+    "stop-hook-payload-carries-the-last-assistant-message": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "stopfailure-hook-fires-instead-of-stop-on-an-api-error": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "stream-json-assistant-events-carry-per-step-usage": {
+      "category": "headless-output",
       "status": "pass"
     },
     "stream-json-assistant-message-event": {
@@ -1238,11 +2978,43 @@
       "category": "headless-output",
       "status": "pass"
     },
+    "stream-json-tool-result-is-error-for-a-failed-tool": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "strict-plugin-only-customization-is-ignored-in-user-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "strict-plugin-only-customization-skills-is-ignored-in-project-settings": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "strict-sandbox-ignores-the-unsandboxed-retry-parameter": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "subagent-effort-env-sets-the-subagent-effort-only": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "subagent-model-env-does-not-change-a-forks-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "subagent-model-env-sets-the-subagent-model": {
       "category": "skills-commands-agents",
       "status": "pass"
     },
+    "subagent-model-force-env-overrides-the-agent-files-model": {
+      "category": "skills-commands-agents",
+      "status": "pass"
+    },
     "subagent-prompt-cache-ttl-env-asks-for-the-one-hour-cache": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "subagent-prompt-cache-ttl-setting-asks-for-the-one-hour-cache": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -1262,8 +3034,16 @@
       "category": "hooks",
       "status": "pass"
     },
+    "subagentstop-payload-carries-the-subagents-final-message": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "subprocess-env-scrub-strips-credentials-from-a-bash-command": {
       "category": "settings-config",
+      "status": "pass"
+    },
+    "system-prompt-dynamic-boundary-caches-the-static-half": {
+      "category": "memory-instructions",
       "status": "pass"
     },
     "system-prompt-dynamic-boundary-line-is-removed": {
@@ -1271,6 +3051,10 @@
       "status": "pass"
     },
     "system-prompt-file-replaces": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "system-prompt-flag-replaces-the-system-prompt": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -1282,12 +3066,40 @@
       "category": "tools",
       "status": "pass"
     },
+    "task-tracking-tools-left-out-on-an-unrecognised-model": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "taskcompleted-hook-exit2-keeps-the-task-open": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "taskcompleted-hook-fires-when-a-task-is-marked-completed": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "taskcreated-hook-exit2-blocks-the-task": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "tee-allow-rule-does-not-cover-a-target-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "telemetry-exporter-is-ignored-from-a-project-settings-env-block": {
+      "category": "settings-config",
+      "status": "pass"
+    },
     "text-mode-prints-plain-text": {
       "category": "headless-output",
       "status": "pass"
     },
     "text-mode-run-persists-its-transcript": {
       "category": "sessions",
+      "status": "pass"
+    },
+    "text-output-prints-each-turn-result-when-background-work-starts-another-turn": {
+      "category": "headless-output",
       "status": "pass"
     },
     "text-reply-json": {
@@ -1306,8 +3118,32 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "tools-flag-default-keeps-the-default-tool-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "tools-flag-empty-string-disables-every-built-in-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "tools-flag-glob-does-not-restore-grep": {
+      "category": "search-tools",
+      "status": "pass"
+    },
+    "tools-flag-naming-a-task-tool-opts-the-session-in": {
+      "category": "tools",
+      "status": "pass"
+    },
     "tools-flag-restricts-the-built-in-tool-set": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "tools-flag-with-an-unrecognised-tool-name-still-starts-the-run": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "traceparent-header-is-absent-on-a-custom-base-url-by-default": {
+      "category": "api-protocol",
       "status": "pass"
     },
     "transcript-jsonl-named-after-the-session-id": {
@@ -1322,7 +3158,27 @@
       "category": "permissions",
       "status": "pass"
     },
+    "unknown-env-assignment-is-not-stripped-for-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "unknown-slash-command-is-sent-to-the-model-as-a-message": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "unknown-tool-name-error-result": {
+      "category": "api-protocol",
+      "status": "pass"
+    },
+    "unquoted-glob-with-a-read-only-command-stays-in-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "unquoted-glob-with-a-write-capable-command-leaves-the-read-only-set": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "unrecognised-gateway-400-is-retried-then-sent-without-earlier-thinking": {
       "category": "api-protocol",
       "status": "pass"
     },
@@ -1332,6 +3188,10 @@
     },
     "user-rules-load": {
       "category": "memory-instructions",
+      "status": "pass"
+    },
+    "user-settings-single-slash-rule-anchors-at-the-user-settings-directory": {
+      "category": "permissions",
       "status": "pass"
     },
     "userpromptexpansion-block-stops-the-command-from-expanding": {
@@ -1350,6 +3210,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "userpromptsubmit-suppress-original-prompt-leaves-the-prompt-out": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "version-flag-exits-zero-without-an-api-call": {
       "category": "settings-config",
       "status": "pass"
@@ -1358,8 +3222,92 @@
       "category": "permissions",
       "status": "pass"
     },
+    "webfetch-domain-deny-rule-matches-a-trailing-dot-hostname": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "webfetch-domain-deny-rule-matches-an-uppercase-hostname": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "webfetch-domain-wildcard-matches-a-single-label": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "which-with-a-read-alias-flag-is-not-a-read-only-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "which-without-flags-runs-as-a-read-only-command": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "whitespace-only-prompt-is-refused-without-a-model-request": {
+      "category": "headless-output",
+      "status": "pass"
+    },
+    "workflows-disabled-env-removes-the-workflow-tool": {
+      "category": "tools",
+      "status": "pass"
+    },
+    "worktree-baseref-default-leaves-an-unpushed-commit-out-of-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-baseref-head-carries-an-unpushed-commit-into-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-flag-outside-a-git-repository-is-refused": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-isolation-refuses-a-command-whose-program-is-computed": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-isolation-refuses-a-git-redirect-into-the-main-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-isolation-refuses-a-write-into-the-main-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-location-setting-is-ignored-by-the-enterworktree-tool": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-sparsepaths-leaves-an-unlisted-directory-out-of-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-symlink-directories-links-the-named-directory-into-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-tools-are-gated-when-writes-outside-the-working-directories-are-blocked": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-path-inside-the-main-checkout-is-refused": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-replaces-the-default-git-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreecreate-hook-with-no-path-fails-the-run": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreeinclude-copies-the-matching-ignored-file-into-a-new-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktreeremove-hook-fires-when-the-model-exits-the-worktree": {
+      "category": "worktrees",
       "status": "pass"
     },
     "write-blocked-by-read-deny-rule": {
@@ -1374,10 +3322,34 @@
       "category": "file-tools",
       "status": "pass"
     },
+    "write-path-deny-rule-does-not-block-the-write-tool": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "write-refuses-to-overwrite-a-non-utf-8-file": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "write-star-allow-rule-does-not-reach-outside-the-working-directories": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "write-to-a-symlink-path-is-refused": {
+      "category": "file-tools",
+      "status": "pass"
+    },
+    "write-to-the-settings-flag-file-is-refused": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "write-unread-file-refused": {
       "category": "file-tools",
       "status": "pass"
+    },
+    "xargs-with-a-flag-is-not-stripped-for-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
     }
   },
-  "updated_at": "2026-12-02T00:45:42Z"
+  "updated_at": "2026-12-08"
 }

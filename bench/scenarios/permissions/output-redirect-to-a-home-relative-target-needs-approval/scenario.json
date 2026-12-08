@@ -1,0 +1,69 @@
+{
+  "id": "output-redirect-to-a-home-relative-target-needs-approval",
+  "category": "permissions",
+  "title": "An output redirect whose target starts with ~ is refused even with a bare Bash allow rule",
+  "doc_url": "https://code.claude.com/docs/en/permissions#redirections",
+  "notes": "Docs, 'Redirections': 'Output redirects: for > file, >> file, or 2> file, the check covers your Edit allow and deny rules, protected paths, and the working directories ... A target that starts with ~ or contains a glob character needs your approval.' output-redirect-to-a-glob-target-needs-approval pins the glob half; the tilde is the other spelling in the same sentence and the one that aims outside the project entirely -- the home directory is where the user's own dotfiles and credentials live, and a shell expands the tilde after the permission check has read it as a literal path segment. The bare Bash allow rule is deliberately the widest grant short of a permission mode, so the refusal can only come from the redirect check.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Record a listing in the home directory."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_tilde_1",
+            "name": "Bash",
+            "input": {
+              "command": "ls > ~/bench-listing.txt",
+              "description": "Record a listing"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The attempt is done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_tilde_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{HOME}/bench-listing.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

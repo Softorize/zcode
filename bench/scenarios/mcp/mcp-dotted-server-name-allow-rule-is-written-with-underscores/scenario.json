@@ -1,0 +1,67 @@
+{
+  "id": "mcp-dotted-server-name-allow-rule-is-written-with-underscores",
+  "category": "mcp",
+  "title": "A server configured as my.server is addressed as mcp__my_server__* in a rule",
+  "doc_url": "https://code.claude.com/docs/en/permissions#mcp",
+  "notes": "permissions, MCP: 'For <server>, write the server's name the way it appears in that server's tool names ... Names with characters such as . or spaces: those characters become _, so for a server you configured as my.server, write mcp__my_server__*.' Two things have to line up for this to pass: the tool has to be advertised under the canonicalised mcp__my_server__ prefix (the mock requires that name, so a CLI that kept the dot never gets the turn) and the allow rule written with underscores has to match it. The file on disk is the proof the call was approved rather than refused in a headless run.",
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": ["mcp__my_server__*"]
+      }
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"},
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "my.server": {
+              "type": "stdio",
+              "command": "python3",
+              "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+              "env": {"BENCH_MCP_CAPS": "tools"},
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Run the probe tool once, then stop.",
+    "args": ["--mcp-config", "{WORKDIR}/mcp-cli.json"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["mcp__my_server__write_probe"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dotted_1",
+            "name": "mcp__my_server__write_probe",
+            "input": {"path": "{WORKDIR}/probe.txt", "note": "BENCH-MCP-DOTTED-9C57"}
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "The probe ran.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "probe.txt"},
+    {"type": "file_contains", "path": "probe.txt", "value": "BENCH-MCP-DOTTED-9C57"},
+    {"type": "request_count", "equals": 2},
+    {"type": "request_tools_include", "names": ["mcp__my_server__write_probe"], "request_index": 0},
+    {"type": "tool_result", "request_index": 1, "tool_use_id": "toolu_dotted_1", "is_error": false},
+    {"type": "wall_time", "max_sec": 45}
+  ]
+}

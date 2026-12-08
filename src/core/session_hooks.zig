@@ -130,6 +130,40 @@ pub const Registry = struct {
         return removed;
     }
 
+    /// Unregister ONE def that is already in the registry, by identity, and
+    /// report whether it was found. This is how a `once: true` skill-frontmatter
+    /// hook retires itself after its first successful run: "Claude Code removes
+    /// the hook after its first successful run."
+    ///
+    /// Identity, not content: `body` is matched on its POINTER, which for a
+    /// registered def is an arena address this registry itself handed out. Two
+    /// skills can legitimately register the same command string, and a
+    /// content-only match would let the one that ran retire the other one's
+    /// copy. The remaining fields are compared by content as a cheap guard
+    /// against a caller passing a def it never registered.
+    ///
+    /// The def's arena strings are NOT freed (the arena is reclaimed wholesale
+    /// on `clearSession`), so a slice the caller is still holding -- including
+    /// the one it passed in -- stays valid for the rest of the dispatch.
+    ///
+    /// Removal is ORDERED: the surviving hooks keep their declaration order,
+    /// which is the order they fire in.
+    pub fn retire(self: *Registry, def: HookDef) bool {
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        for (self.defs.items, 0..) |cand, i| {
+            if (cand.event != def.event) continue;
+            if (cand.hook_type != def.hook_type) continue;
+            if (cand.body.ptr != def.body.ptr or cand.body.len != def.body.len) continue;
+            if (!std.mem.eql(u8, cand.matcher, def.matcher)) continue;
+            if (!std.mem.eql(u8, cand.if_cond, def.if_cond)) continue;
+            _ = self.defs.orderedRemove(i);
+            _ = self.owners.orderedRemove(i);
+            return true;
+        }
+        return false;
+    }
+
     /// Borrowed view of every registered session hook. The dispatch loop filters
     /// by `def.event` itself (mirroring the disk-source path), so this returns
     /// the full set rather than a per-event allocation. Valid until the next
@@ -224,6 +258,14 @@ fn dupeDef(a: std.mem.Allocator, def: HookDef) !HookDef {
         .model = try a.dupe(u8, def.model),
         .timeout_s = def.timeout_s,
         .once = def.once,
+        .source = def.source,
+        // Part of the def's dedup identity alongside `source`, so it is copied
+        // here for the same reason every other field is: this list has already
+        // silently downgraded a hook once by forgetting one. Empty for every
+        // registration path that exists today -- a frontmatter hook is not a
+        // plugin's -- but a copy that drops it would reintroduce the collision
+        // `hooks.dedupSeen` uses it to avoid.
+        .plugin_id = try a.dupe(u8, def.plugin_id),
         .is_async = def.is_async,
         .if_cond = try a.dupe(u8, def.if_cond),
         .shell = try a.dupe(u8, def.shell),
@@ -281,6 +323,15 @@ pub fn registerFrontmatterOwned(
     for (defs) |def| {
         var remapped = def;
         remapped.event = remapFrontmatterEvent(kind, def.event);
+        // Tag the declaration site. `hook_config.parse` cannot know it -- it is
+        // handed a settings-shaped document either way -- and `once`'s
+        // documented scope ("Only honored for hooks declared in skill
+        // frontmatter; ignored in settings files and agent frontmatter") is
+        // decided on exactly this distinction. See `hook_config.SourceKind`.
+        remapped.source = switch (kind) {
+            .agent => .agent_frontmatter,
+            .skill => .skill_frontmatter,
+        };
         try instance.addOwned(gpa, remapped, owner);
     }
 }
@@ -489,6 +540,75 @@ test "session_hooks: removeOwner drops only the named generation, in order" {
     try testing.expectEqual(@as(usize, 2), instance.all().len);
 
     try testing.expectEqual(@as(usize, 1), instance.removeOwner(second));
+    try testing.expectEqual(@as(usize, 1), instance.all().len);
+}
+
+test "session_hooks: registerFrontmatter tags the declaration site" {
+    instance.clearSession();
+    defer instance.clearSession();
+
+    // `once`'s scope is decided on this tag and nothing else, so the two
+    // frontmatter kinds must be distinguishable after registration even though
+    // they share one registry.
+    try registerFrontmatter(testing.allocator, .skill, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "skill" },
+    });
+    try registerFrontmatter(testing.allocator, .agent, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "agent" },
+    });
+
+    const all = instance.all();
+    try testing.expectEqual(hook_config.SourceKind.skill_frontmatter, all[0].source);
+    try testing.expectEqual(hook_config.SourceKind.agent_frontmatter, all[1].source);
+}
+
+test "session_hooks: retire drops one def by identity and keeps its twin" {
+    instance.clearSession();
+    defer instance.clearSession();
+
+    // Two skills can register the same command string. A content-only match
+    // would let the one that ran retire the other's copy, so `retire` keys on
+    // the arena pointer the registry itself handed out.
+    try registerFrontmatter(testing.allocator, .skill, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "./tally.sh", .once = true },
+    });
+    try registerFrontmatter(testing.allocator, .skill, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "./tally.sh", .once = true },
+    });
+    try instance.add(testing.allocator, .{ .event = .pre_tool_use, .hook_type = .command, .body = "keep" });
+    try testing.expectEqual(@as(usize, 3), instance.all().len);
+
+    const first = instance.all()[0];
+    try testing.expect(instance.retire(first));
+
+    const after = instance.all();
+    try testing.expectEqual(@as(usize, 2), after.len);
+    // The twin and the unrelated hook survive, in order.
+    try testing.expectEqualStrings("./tally.sh", after[0].body);
+    try testing.expectEqualStrings("keep", after[1].body);
+    // The retired def's strings stay readable: `retire` does not free the
+    // arena, so a dispatch still holding the def is not left dangling.
+    try testing.expectEqualStrings("./tally.sh", first.body);
+
+    // Retiring the same def again finds nothing (an idempotent second call).
+    try testing.expect(!instance.retire(first));
+    try testing.expectEqual(@as(usize, 2), instance.all().len);
+}
+
+test "session_hooks: retire refuses a def this registry never stored" {
+    instance.clearSession();
+    defer instance.clearSession();
+
+    try registerFrontmatter(testing.allocator, .skill, &[_]HookDef{
+        .{ .event = .pre_tool_use, .hook_type = .command, .body = "./tally.sh", .once = true },
+    });
+    // Same content, caller's own memory: not the def that was registered.
+    try testing.expect(!instance.retire(.{
+        .event = .pre_tool_use,
+        .hook_type = .command,
+        .body = "./tally.sh",
+        .once = true,
+    }));
     try testing.expectEqual(@as(usize, 1), instance.all().len);
 }
 

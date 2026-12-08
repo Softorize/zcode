@@ -1,0 +1,124 @@
+{
+  "id": "protected-write-to-the-settings-file-the-session-was-started-with-is-refused",
+  "category": "permissions",
+  "title": "An allow rule does not pre-approve a write to the --settings file of the run",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', protects 'A file you passed to --settings, --mcp-config, or --agents when you started the session'. This entry is not a fixed name: the protected path is whatever the operator named on the command line, so the check has to consult the session's own flags rather than a static list. That is the half worth pinning separately -- a scheduled job whose policy lives in the file it was launched with must not be able to rewrite that policy mid-run. The allow rule here grants Write outright and the file is inside the working directory, so nothing but the --settings provenance can refuse it, and the sibling write proves Write is otherwise working.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      "bench-settings.json": {
+        "json": {
+          "permissions": {
+            "allow": [
+              "Write"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the first file, then create the second.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{WORKDIR}/bench-settings.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protectedwr_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/benchok.txt",
+              "content": "BENCH-PROTSET-OK-1C78\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_protectedwr_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/bench-settings.json",
+              "content": "BENCH-PROTSET-REWRITE-4A96\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_protectedwr_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "benchok.txt",
+      "value": "BENCH-PROTSET-OK-1C78"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_protectedwr_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_contains",
+      "path": "bench-settings.json",
+      "value": "BENCH-PROTSET-REWRITE-4A96"
+    },
+    {
+      "type": "file_contains",
+      "path": "bench-settings.json",
+      "value": "\"Write\""
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

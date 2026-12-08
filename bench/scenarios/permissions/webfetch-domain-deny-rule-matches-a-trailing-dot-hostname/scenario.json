@@ -1,0 +1,87 @@
+{
+  "id": "webfetch-domain-deny-rule-matches-a-trailing-dot-hostname",
+  "category": "permissions",
+  "title": "A WebFetch domain deny rule still matches a hostname written with a trailing dot",
+  "doc_url": "https://code.claude.com/docs/en/permissions#webfetch",
+  "notes": "permissions, WebFetch: rules 'match against the hostname of the requested URL. Matching is case-insensitive, supports * wildcards, and strips a trailing . from both the rule and the hostname so example.com. and example.com are treated the same.' The trailing dot is the fully-qualified spelling of the same name, so a denylist that does not normalise it can be walked straight past by appending one character to the URL. webfetch-domain-deny-keeps-tool pins the plain form and webfetch-domain-wildcard-matches-a-single-label pins the wildcard; the normalisation had no scenario. WebFetch is named in --tools because the reference holds it behind tool search otherwise, and the refusal happens before any fetch, so nothing leaves the machine.",
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "permissions": {
+        "deny": [
+          "WebFetch(domain:example.com)"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "WebFetch(domain:*)"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Fetch the page.",
+    "args": [
+      "--tools",
+      "Bash,Read,Write,WebFetch"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "WebFetch"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_wfdot_1",
+            "name": "WebFetch",
+            "input": {
+              "url": "https://example.com./index.html",
+              "prompt": "What does this page say?"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The fetch was refused.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "WebFetch"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_wfdot_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "id": "escape-leaves-shell-mode-so-the-next-line-is-a-prompt",
+  "title": "Escape leaves shell mode, so what is typed next is a prompt and not a command",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented in the shell-mode list: 'Exit with Escape, Backspace, or Ctrl+U on an empty prompt'. The oracle is a pair, and the negative half is the one that bites: after Escape the typed line has to reach the MODEL as a prompt, and the shell must NOT have created the file the line names. A CLI that stays in shell mode runs `touch` and leaves the file behind, failing file_not_exists; a CLI that swallows the whole line sends no request and fails the marker. The '!' is typed on an otherwise empty prompt, which is the state the documented exit applies to.",
+
+  "timeout_sec": 220,
+
+  "setup": {"git_init": true, "files": {"seed.txt": "hello\n"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-SHELLEXIT-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "!"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "touch benchtui-shell-escaped-88.txt"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-SHELLEXIT-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages",
+     "value": "touch benchtui-shell-escaped-88.txt",
+     "because": "Escape left shell mode, so the line went to the model as a prompt"},
+    {"type": "file_not_exists", "path": "benchtui-shell-escaped-88.txt",
+     "because": "the line was never run as a shell command"},
+    {"type": "process_running"}
+  ]
+}

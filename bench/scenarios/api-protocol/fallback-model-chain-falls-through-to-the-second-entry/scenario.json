@@ -1,0 +1,61 @@
+{
+  "id": "fallback-model-chain-falls-through-to-the-second-entry",
+  "category": "api-protocol",
+  "title": "A comma-separated --fallback-model chain tries its entries in order",
+  "doc_url": "https://code.claude.com/docs/en/model-config#fallback-model-chains",
+  "notes": "Docs, 'Fallback model chains': 'Configure one or more fallback models and Claude Code tries them in order' and 'Set a chain for one session with the --fallback-model flag, which accepts a comma-separated list: claude --fallback-model sonnet,haiku'. fallback-model-flag-switches-after-an-overload pins a single-entry chain; a chain is a different thing to parse, and a CLI that treats 'opus,haiku' as one model id sends a model nothing resolves. The mock stays overloaded for every attempt until the turns run out, so the request that finally succeeds has to be on the last entry of the chain. Every 529 carries retry-after 0 so the scenario stays fast.",
+  "timeout_sec": 180,
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say something once a model is available.",
+    "args": [
+      "--fallback-model",
+      "opus,haiku"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "overloaded",
+        "retry_after": "0",
+        "repeat": 12
+      },
+      {
+        "type": "assistant",
+        "text": "Answered by the last entry.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_model",
+      "request_index": 0,
+      "contains": "sonnet"
+    },
+    {
+      "type": "request_model",
+      "request_index": -1,
+      "contains": "haiku"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 170
+    }
+  ]
+}

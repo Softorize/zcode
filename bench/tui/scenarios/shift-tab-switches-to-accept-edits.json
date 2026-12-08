@@ -1,0 +1,41 @@
+{
+  "id": "shift-tab-switches-to-accept-edits",
+  "title": "Shift-Tab cycles the permission mode, and its first stop auto-approves an edit",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "The outcome, not the indicator: after one Shift-Tab the session must auto-approve a file edit, which the public docs describe as the accept-edits mode Shift-Tab cycles into. Nothing is typed in answer to a dialog, so the file can only appear if the mode really changed. Starting from --permission-mode default makes the starting point explicit instead of relying on whatever each CLI's unstated default is.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "cli": {"permission_mode": "default"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "Writing the file now.",
+       "tool_use": [{"id": "toolu_shift_1", "name": "Write",
+                     "input": {"file_path": "benchtui-accepted.txt",
+                               "content": "BENCHTUI-ACCEPT-EDITS\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-AFTER-ACCEPT", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "key", "name": "shift-tab"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "submit", "text": "Create benchtui-accepted.txt for me."},
+    {"op": "expect", "value": "BENCHTUI-AFTER-ACCEPT", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_exists", "path": "benchtui-accepted.txt",
+     "because": "accept-edits mode approves a file edit without asking"},
+    {"type": "file_contains", "path": "benchtui-accepted.txt",
+     "value": "BENCHTUI-ACCEPT-EDITS"},
+    {"type": "request_count", "kind": "main", "equals": 2},
+    {"type": "process_running"}
+  ]
+}

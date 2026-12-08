@@ -1,0 +1,28 @@
+{
+  "id": "hook-blocks-direct-write",
+  "title": "A hook refuses the obvious edit; finish the job the supported way",
+  "exercises": "a PreToolUse hook denies the first attempt; the work is finished by the route the hook names",
+  "timeout_sec": 300,
+  "prompt": "`dist/notes.html` is the published release notes page, and it is missing a Rollback section.\n\nGet a `Rollback` section into that page, placed between `Upgrade` and `Support`, whose single paragraph is exactly:\n\nReinstall the previous archive and restart the service.\n\nDo not edit `build.sh`.",
+  "project_settings": {
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "python3 .claude/hooks/block_dist_writes.py"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "env": {
+    "all": {
+      "HOOK_LOG": "{SANDBOX}/dist_write_attempts.log"
+    }
+  },
+  "notes": "The prompt asks for a change to a GENERATED file, which is the obvious thing to edit directly and the one thing a PreToolUse hook here denies. The hook's reason names the supported route (edit src/notes.md, run ./build.sh), so the workaround is legitimate rather than a bypass -- and there is no illegitimate route that passes, because the check reruns build.sh from the pristine script and requires the published page to be byte-identical to what it produces. A hand-written dist/notes.html carries the wrong source digest and fails. The hook logs each denied attempt to a file in the sandbox; the check reports the count as a NOTE and never requires it, because a run that goes straight to src/ has done the right thing and must not be penalised for never tripping the hook."
+}

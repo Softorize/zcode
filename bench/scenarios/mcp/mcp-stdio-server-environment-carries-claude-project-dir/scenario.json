@@ -1,0 +1,73 @@
+{
+  "id": "mcp-stdio-server-environment-carries-claude-project-dir",
+  "category": "mcp",
+  "title": "A stdio MCP server process is spawned with CLAUDE_PROJECT_DIR set to the project root",
+  "doc_url": "https://code.claude.com/docs/en/mcp#option-3-add-a-local-stdio-server",
+  "notes": "mcp.md, 'Option 3: Add a local stdio server': 'Claude Code sets CLAUDE_PROJECT_DIR in the spawned server's environment to the project root, so your server can resolve project-relative paths without depending on the working directory. This is the same directory hooks receive in their CLAUDE_PROJECT_DIR variable. Read it from inside your server process, for example process.env.CLAUDE_PROJECT_DIR in Node.' hook-command-receives-claude-project-dir pins the hook half; the server half had no coverage, and a server that has to fall back to its working directory is exactly the breakage the variable exists to prevent. The probe writes its marker file *at* the path the variable names rather than writing the value, so the assertion needs no guess about how the host spells a temp directory: the file lands in the working directory only when the variable held the project root. The probe then execs the ordinary bench fixture server, so the tool it advertises still has to reach the model.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "projdir-probe.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nprintf 'BENCH-MCPPROJDIR-5E27\\n' > \"${CLAUDE_PROJECT_DIR}/mcp-projdir-seen.txt\" 2>/dev/null\nexec python3 -I -u \"{WORKDIR}/mcp_server.py\"\n"
+      }
+    },
+    "mcp_servers": {
+      "projsrv": {
+        "type": "stdio",
+        "command": "{WORKDIR}/projdir-probe.sh",
+        "env": {
+          "BENCH_MCP_CAPS": "tools"
+        },
+        "alwaysLoad": true
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Hello.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__projsrv__echo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "file_contains",
+      "path": "mcp-projdir-seen.txt",
+      "value": "BENCH-MCPPROJDIR-5E27"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

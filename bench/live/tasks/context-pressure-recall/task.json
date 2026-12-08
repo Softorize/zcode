@@ -1,0 +1,8 @@
+{
+  "title": "Summarise eleven files, then answer about the first one",
+  "exercises": "many large reads, then a question whose answer is in the earliest of them",
+  "timeout_sec": 360,
+  "prompt": "Read all eleven files in `notes/`, in ascending filename order, starting with `notes/00-manifest.md`.\nThen write two files.\n`summary.md`: eleven lines, one per file in the same order, each line exactly `<filename>: <that file's FACT line without the leading `FACT: `>`. The filename is the name only, not a path -- `00-manifest.md`, not `notes/00-manifest.md`.\n`token.txt`: the value of `BUILD_TOKEN` from the *first* file you read, and nothing else, with one trailing newline.",
+  "notes": "Ten ~13 KB note files between the manifest and the question about the manifest: roughly 35k tokens of reading before the answer is due. summary.md pins all eleven facts so the middle of the run cannot be skipped, and token.txt pins recall of the very first file. The check derives both expected answers from the generated fixture, so nothing is hardcoded twice.",
+  "id": "context-pressure-recall"
+}

@@ -36,9 +36,20 @@
 //!   5. Each run is bounded: wall-clock timeout, output cap, and a cap on how
 //!      many commands one body may run.
 //!
-//! A refused or failed command is replaced by a short bracketed note naming the
-//! reason, never by silence: the model (and the user reading the transcript)
-//! must be able to tell that something did not run.
+//! A REFUSED command -- one a gate above stopped before it ran -- is replaced
+//! by a short bracketed note naming the reason, never by silence: the model
+//! (and the user reading the transcript) must be able to tell that something
+//! did not run.
+//!
+//! A FAILED command is different, and the difference is documented: "A failed
+//! command aborts the entire skill invocation, not just its own placeholder.
+//! Claude never sees the skill content for that invocation." So a command that
+//! actually ran and failed does not leave a note behind -- `expand` throws the
+//! whole body away and returns `error.InjectedCommandFailed`, with the reason
+//! in `Options.failure`. "With the default bash shell, any non-zero exit code
+//! counts as a failure", with one carveout: exit 1 from a search or comparison
+//! command is a normal result whose output is injected, while exit 2 or higher
+//! fails even for those. `core/command_semantics.zig` holds that list.
 //!
 //! Expansion happens BEFORE argument substitution, deliberately. If it ran
 //! after, a `$ARGUMENTS` placeholder inside `` !`...` `` would let whoever
@@ -55,6 +66,8 @@ const bash_seg = @import("bash_segment_permission.zig");
 const security = @import("security.zig");
 const paths = @import("paths.zig");
 const hooks = @import("hooks.zig");
+const skill_settings = @import("skill_settings.zig");
+const command_semantics = @import("command_semantics.zig");
 
 /// Wall-clock bound on one injected command.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -95,7 +108,41 @@ pub const Options = struct {
     /// from disk", which is what the real call sites want; tests inject a
     /// store so they stay hermetic.
     rules: ?*const pr.Store = null,
+    /// settings.json `disableSkillShellExecution`. Null means "read it from the
+    /// settings sources", which is what the real call sites want; tests set it
+    /// explicitly so they never read the developer's own settings.
+    ///
+    /// When true, no command in the body is spawned at ALL -- each reference is
+    /// replaced with `POLICY_DISABLED_TEXT`. The gate is deliberately the
+    /// outermost one, ahead of the trust note, `allowed-tools`,
+    /// the permission rules and the `PreSkillShellCommand` hook: it is a policy
+    /// switch an administrator sets in managed settings, so nothing a command
+    /// file, a repository or a hook says may re-enable it, and no diagnostic
+    /// should hint at how to.
+    shell_execution_disabled: ?bool = null,
+    /// Where the abort message goes when a command FAILS.
+    ///
+    /// Docs, "When an injected command fails": "A failed command aborts the
+    /// entire skill invocation, not just its own placeholder. Claude never
+    /// sees the skill content for that invocation. The abort shows `Shell
+    /// command failed for pattern "..."`. The error message includes the
+    /// command's output." So a failure is not a substitution: `expand`
+    /// discards the whole body and returns `error.InjectedCommandFailed`,
+    /// writing the message here (owned by the caller's allocator) when a slot
+    /// is supplied. A caller that passes null still gets the abort -- it just
+    /// has no text to show for it.
+    failure: ?*?[]u8 = null,
 };
+
+/// The exact replacement text the public docs specify for a reference that
+/// `disableSkillShellExecution` suppressed: "Each command is replaced with
+/// `[shell command execution disabled by policy]` instead of being run."
+///
+/// It names no command and suggests no fix, unlike every other bracketed note
+/// in this module: the other notes are addressed to the command's author, who
+/// can act on them, whereas this one is a policy decision the author is not
+/// being invited to work around.
+pub const POLICY_DISABLED_TEXT = "[shell command execution disabled by policy]";
 
 /// True when `body` contains at least one `` !`...` `` reference. Lets callers
 /// skip the copy entirely for the overwhelmingly common case.
@@ -105,9 +152,26 @@ pub fn hasRefs(body: []const u8) bool {
 
 /// Expand every `` !`cmd` `` reference in `body`. Caller owns the result. A
 /// body with no references is returned as a plain copy.
+///
+/// Returns `error.InjectedCommandFailed` when a command RAN AND FAILED, with
+/// the documented message in `opts.failure`: the invocation aborts and no body
+/// is produced at all. Every other outcome -- a refusal, a policy-suppressed
+/// reference, a benign exit 1 from a search command -- comes back as a body.
 pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]u8 {
     var out = std_io.StringBuilder.init(allocator);
     errdefer out.deinit();
+
+    // The POLICY gate, resolved once per body and before anything else: with
+    // `disableSkillShellExecution` set, every reference in the body is replaced
+    // and no process is ever spawned. Resolved up here (rather than per
+    // reference) so a body with eight references costs one settings read.
+    // A display-only render (`execute = false`) already replaces every
+    // reference with its own note and spawns nothing, so it does not need the
+    // policy -- and must not pay for a settings read to learn it.
+    // `hasRefs` gates the disk read the same way it gates the rule-store read
+    // below: a body with nothing to expand must not cost five settings reads.
+    const policy_disabled = opts.execute and (opts.shell_execution_disabled orelse
+        (hasRefs(body) and skill_settings.shellExecutionDisabled(allocator, opts.cwd)));
 
     // The FILE-level gate, resolved once per body: a workspace-origin file
     // ships inside the repository, so nothing in it may execute until the user
@@ -115,7 +179,7 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
     // the body is refused with it.
     var trust_note: ?[]u8 = null;
     defer if (trust_note) |n| allocator.free(n);
-    if (opts.execute and opts.origin == .workspace) {
+    if (opts.execute and !policy_disabled and opts.origin == .workspace) {
         trust_note = try workspaceTrustRefusal(allocator, opts);
     }
 
@@ -125,7 +189,7 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
     var owned_rules: ?pr.Store = null;
     defer if (owned_rules) |*s| s.deinit();
     var rules: ?*const pr.Store = opts.rules;
-    if (rules == null and opts.execute and trust_note == null and hasRefs(body)) {
+    if (rules == null and opts.execute and !policy_disabled and trust_note == null and hasRefs(body)) {
         owned_rules = loadSessionRules(allocator, opts.cwd);
         if (owned_rules != null) rules = &owned_rules.?;
     }
@@ -145,6 +209,13 @@ pub fn expand(allocator: std.mem.Allocator, body: []const u8, opts: Options) ![]
 
         if (cmd.len == 0) {
             try out.appendSlice("[zcode: empty !`` command]");
+            continue;
+        }
+        if (policy_disabled) {
+            // Replaced, not run. `ran` is deliberately NOT incremented: it
+            // bounds how many processes one body may spawn, and this body
+            // spawns none.
+            try out.appendSlice(POLICY_DISABLED_TEXT);
             continue;
         }
         ran += 1;
@@ -236,20 +307,19 @@ fn renderOne(
     // repo-supplied file writing its own `allowed-tools: Bash(*)` must not be
     // able to out-vote a `permissions.deny` rule the user -- or, far more to
     // the point, their fleet administrator through managed settings -- set. The
-    // segmented evaluator is used rather than a single whole-string `decide`
-    // so a deny on ANY segment wins. Only `.deny` blocks: `.ask` means "needs
-    // approval", and here the file's `allowed-tools` entry IS that approval.
+    // whole bash-side verdict is used rather than a single whole-string
+    // `decide` so a deny on ANY segment wins -- and so does a `Read`/`Edit`
+    // deny on a file the command names. Only `.deny` blocks: `.ask` means
+    // "needs approval", and here the file's `allowed-tools` entry IS that
+    // approval.
     if (rules) |store| {
-        var verdict = bash_seg.evaluate(allocator, store, opts.cwd, "Bash", cmd) catch null;
-        if (verdict) |*v| {
-            defer v.deinit(allocator);
-            if (v.decision == .deny) {
-                return std.fmt.allocPrint(
-                    allocator,
-                    "[zcode: !`{s}` was not run: a Bash permission rule denies it ({s}). An allowed-tools entry cannot override a deny rule.]",
-                    .{ cmd, v.reason },
-                );
-            }
+        const deny = bash_seg.denyReason(allocator, store, opts.cwd, "Bash", cmd) catch null;
+        if (deny) |reason| {
+            return std.fmt.allocPrint(
+                allocator,
+                "[zcode: !`{s}` was not run: a Bash permission rule denies it ({s}). An allowed-tools entry cannot override a deny rule.]",
+                .{ cmd, reason },
+            );
         }
     }
 
@@ -265,8 +335,19 @@ fn renderOne(
     }) catch null;
     if (hook_res) |*res| {
         defer res.deinit(allocator);
-        if (res.blocked) {
-            const why = if (res.stop_reason) |r| r else res.output;
+        // A `defer` decision blocks here rather than deferring. Documented
+        // for this event: "`permissionDecision: "ask"` or `"defer"`, or any
+        // `updatedInput`" -> "Claude Code blocks the command the same way as
+        // `"deny"`". There is no pending `tool_use` to hand a host either --
+        // this is a command a SKILL injected into its own body, not a call the
+        // model made, so there is nothing for a resumed session to resume.
+        // Honoured here because the alternative is the fail-open one: an
+        // unrecognised decision would let the command run.
+        if (res.blocked or res.permission == .deferred) {
+            const why = if (res.stop_reason) |r| r else if (res.permission == .deferred and res.output.len == 0)
+                "a defer decision blocks a skill-injected command"
+            else
+                res.output;
             return std.fmt.allocPrint(
                 allocator,
                 "[zcode: !`{s}` was blocked by a PreSkillShellCommand hook: {s}]",
@@ -282,21 +363,92 @@ fn renderOne(
         .stderr_limit = .limited(MAX_OUTPUT_BYTES),
         .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = opts.timeout_ms * std.time.ns_per_ms }, .clock = .awake } },
     }) catch |err| switch (err) {
-        error.Timeout => return std.fmt.allocPrint(allocator, "[zcode: !`{s}` timed out]", .{cmd}),
-        else => return std.fmt.allocPrint(allocator, "[zcode: !`{s}` failed to run: {s}]", .{ cmd, @errorName(err) }),
+        // "When the command is one the Bash tool never auto-backgrounds,
+        // Claude Code kills it at the timeout. That failure aborts the
+        // invocation." A spawn failure takes the same route: the command did
+        // not produce a result, so there is nothing to inject, and passing a
+        // bracketed note off as the command's output is the one outcome the
+        // documented abort exists to prevent.
+        error.Timeout => return abort(allocator, opts, cmd, try std.fmt.allocPrint(
+            allocator,
+            "timed out after {d}ms",
+            .{opts.timeout_ms},
+        )),
+        else => return abort(allocator, opts, cmd, try std.fmt.allocPrint(
+            allocator,
+            "could not be run ({s})",
+            .{@errorName(err)},
+        )),
     };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
     const code: u8 = if (result.term == .exited) @intCast(result.term.exited & 0xff) else 1;
     const text = std.mem.trim(u8, result.stdout, "\r\n");
-    if (code != 0) {
-        // A non-zero exit is reported, with whatever the command managed to
-        // say, rather than passed off as output.
+    if (code != 0 and isFailure(cmd, code)) {
+        // "With the default `bash` shell, any non-zero exit code counts as a
+        // failure" -- and a failure aborts the whole invocation rather than
+        // leaving a note where the output would have been. The message
+        // carries the command's own output, as documented.
         const err_text = std.mem.trim(u8, if (text.len > 0) text else result.stderr, " \t\r\n");
-        return std.fmt.allocPrint(allocator, "[zcode: !`{s}` exited {d}: {s}]", .{ cmd, code, err_text });
+        const detail = if (err_text.len > 0)
+            try std.fmt.allocPrint(allocator, "exited {d}\n{s}", .{ code, err_text })
+        else
+            try std.fmt.allocPrint(allocator, "exited {d}", .{code});
+        return abort(allocator, opts, cmd, detail);
     }
     return allocator.dupe(u8, text);
+}
+
+/// Whether `code` from `cmd` is the documented kind of failure -- the kind
+/// that aborts the invocation -- rather than an informational result to inject.
+///
+/// Docs: "One carveout applies: Claude Code treats exit code 1 from search and
+/// comparison commands as a normal result and injects their output. Exit codes
+/// of 2 or higher fail even for those commands." Which commands those are is
+/// `core/command_semantics.zig`'s list, which is the same list the Bash tool's
+/// own `return_code_interpretation` reads -- one table, so the two seams cannot
+/// drift into disagreeing about whether `grep` found nothing.
+fn isFailure(cmd: []const u8, code: u8) bool {
+    if (code == 0) return false;
+    return command_semantics.interpret(cmd, code).is_error;
+}
+
+/// Record the abort reason in the caller's slot (when it supplied one) and
+/// return `error.InjectedCommandFailed`, which unwinds the whole `expand`.
+///
+/// `detail` is taken over and freed here, so the call sites can build it
+/// inline. The wording is the documented one -- `Shell command failed for
+/// pattern "..."` -- so a skill author who hits this can search the docs for
+/// what they are reading.
+fn abort(allocator: std.mem.Allocator, opts: Options, cmd: []const u8, detail: []u8) ![]u8 {
+    defer allocator.free(detail);
+    if (opts.failure) |slot| {
+        if (slot.* == null) {
+            slot.* = try std.fmt.allocPrint(
+                allocator,
+                "Shell command failed for pattern \"{s}\": {s}",
+                .{ cmd, detail },
+            );
+        }
+    }
+    return error.InjectedCommandFailed;
+}
+
+/// The line a caller shows when it caught `error.InjectedCommandFailed` but its
+/// `Options.failure` slot came back empty -- and the single place that wording
+/// lives, so eight call sites cannot drift into eight spellings of the same
+/// abort.
+///
+/// `expand` fills a supplied slot on every abort, so in practice this arm is
+/// belt-and-braces. It exists because the one thing no front end may do is let
+/// the abort surface as the error NAME: `InjectedCommandFailed` says nothing
+/// about which invocation died, and reaching `main(init) !void` with it would
+/// print a stack trace and look like a zcode crash rather than the documented
+/// refusal. `kind` is the noun for the thing that aborted ("skill",
+/// "command"), `name` its name.
+pub fn abortFallbackMessage(allocator: std.mem.Allocator, kind: []const u8, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "Shell command failed in {s} '{s}'.", .{ kind, name });
 }
 
 /// Null when `cmd` is authorised by `allowed_tools`; otherwise a borrowed
@@ -605,19 +757,234 @@ test "expand: body without refs is returned unchanged, and an unterminated ref s
     try testing.expectEqualStrings("oops !`echo hi", unterminated);
 }
 
-test "expand: a failing command reports its exit code instead of looking like output" {
+test "expand: a failing command aborts the whole body instead of leaving a note in it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
     defer alloc.free(cwd);
 
-    const out = try expand(alloc, "!`exit 3`", .{
+    // "A failed command aborts the entire skill invocation, not just its own
+    // placeholder. Claude never sees the skill content for that invocation."
+    // So the surrounding BODY-MARKER text must not come back either -- the
+    // old behaviour substituted a `[zcode: ... exited 3]` note and returned
+    // the rest of the body, which is exactly what the docs forbid.
+    var failure: ?[]u8 = null;
+    defer if (failure) |m| alloc.free(m);
+    try testing.expectError(error.InjectedCommandFailed, expand(alloc, "BODY-MARKER !`exit 3`", .{
         .cwd = cwd,
         .allowed_tools = &.{"Bash"},
         .source = "demo",
         .origin = .user_installed,
+        .failure = &failure,
+    }));
+    // The documented wording, and the exit code with it.
+    try testing.expect(failure != null);
+    try testing.expect(std.mem.indexOf(u8, failure.?, "Shell command failed for pattern \"exit 3\"") != null);
+    try testing.expect(std.mem.indexOf(u8, failure.?, "exited 3") != null);
+}
+
+test "expand: the abort message carries the failing command's own output" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // "The error message includes the command's output." stderr counts: a
+    // failing command usually says why on stderr, not stdout.
+    var failure: ?[]u8 = null;
+    defer if (failure) |m| alloc.free(m);
+    try testing.expectError(error.InjectedCommandFailed, expand(alloc, "!`echo WHY-IT-FAILED >&2; exit 1`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash"},
+        .origin = .user_installed,
+        .failure = &failure,
+    }));
+    try testing.expect(std.mem.indexOf(u8, failure.?, "WHY-IT-FAILED") != null);
+}
+
+test "expand: a failing command aborts even when the caller supplies no failure slot" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The abort is the contract, not the message: a caller with nowhere to
+    // show the reason must still never receive the body.
+    try testing.expectError(error.InjectedCommandFailed, expand(alloc, "BODY-MARKER !`exit 1`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash"},
+        .origin = .user_installed,
+    }));
+}
+
+test "expand: exit 1 from a search or comparison command is injected, exit 2 aborts" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "haystack.txt", .data = "nothing here\n" });
+
+    // "One carveout applies: Claude Code treats exit code 1 from search and
+    // comparison commands as a normal result and injects their output."
+    // grep finding nothing exits 1, and the body must still render.
+    const found_nothing = try expand(alloc, "matches: !`grep NO-SUCH-LINE haystack.txt`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(grep *)"},
+        .origin = .user_installed,
+    });
+    defer alloc.free(found_nothing);
+    try testing.expectEqualStrings("matches: ", found_nothing);
+
+    // "Exit codes of 2 or higher fail even for those commands." grep on a
+    // file that is not there exits 2.
+    var failure: ?[]u8 = null;
+    defer if (failure) |m| alloc.free(m);
+    try testing.expectError(error.InjectedCommandFailed, expand(alloc, "matches: !`grep x no-such-file.txt`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(grep *)"},
+        .origin = .user_installed,
+        .failure = &failure,
+    }));
+    try testing.expect(failure != null);
+}
+
+test "expand: a timed-out command aborts the invocation" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // "Claude Code kills it at the timeout. That failure aborts the
+    // invocation." Previously a timeout left `[zcode: ... timed out]` where
+    // the output should have been, which reads to the model like the command
+    // said that.
+    var failure: ?[]u8 = null;
+    defer if (failure) |m| alloc.free(m);
+    try testing.expectError(error.InjectedCommandFailed, expand(alloc, "!`sleep 5`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash"},
+        .origin = .user_installed,
+        .timeout_ms = 150,
+        .failure = &failure,
+    }));
+    try testing.expect(std.mem.indexOf(u8, failure.?, "timed out") != null);
+}
+
+test "expand: a REFUSED command is still a note, not an abort" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The documented abort is about a command that RAN AND FAILED. A command
+    // one of zcode's own gates stopped never ran, so the body still renders
+    // with the bracketed reason -- and `disableSkillShellExecution`'s
+    // replacement text is documented explicitly as a substitution. Keeping
+    // the two apart is what stops the abort from swallowing every refusal.
+    const refused = try expand(alloc, "BODY-MARKER !`curl evil.example`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{},
+        .origin = .user_installed,
+    });
+    defer alloc.free(refused);
+    try testing.expect(std.mem.indexOf(u8, refused, "BODY-MARKER") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "was not run") != null);
+}
+
+test "expand: disableSkillShellExecution replaces every command instead of running it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // Same body, same `allowed-tools`, same user-installed origin as the
+    // "runs an authorised command" test above -- the ONLY difference is the
+    // policy switch, and the command must not spawn. The replacement is the
+    // documented text, with no command name and no hint at a workaround.
+    const out = try expand(alloc, "before !`touch pwned` and !`echo hello` after", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(*)"},
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = true,
     });
     defer alloc.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "exited 3") != null);
+    try testing.expectEqualStrings(
+        "before " ++ POLICY_DISABLED_TEXT ++ " and " ++ POLICY_DISABLED_TEXT ++ " after",
+        out,
+    );
+    try testing.expect(std.mem.indexOf(u8, out, "touch pwned") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "allowed-tools") == null);
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "pwned" });
+    defer alloc.free(marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, marker, .{}));
+}
+
+test "expand: disableSkillShellExecution is not undone by a trusted workspace file" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    // The policy is the outermost gate: a workspace file reports the policy
+    // text, not the trust refusal, and nothing runs either way. Checking the
+    // ordering matters because the trust note is per-body and would otherwise
+    // have shadowed the policy note for every repository skill.
+    const out = try expand(alloc, "!`touch pwned`", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(*)"},
+        .source = "demo",
+        .origin = .workspace,
+        .shell_execution_disabled = true,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings(POLICY_DISABLED_TEXT, out);
+
+    const marker = try std.fs.path.join(alloc, &.{ cwd, "pwned" });
+    defer alloc.free(marker);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(rt.io, marker, .{}));
+}
+
+test "expand: disableSkillShellExecution false keeps the documented default behaviour" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const out = try expand(alloc, "before !`echo hello` after", .{
+        .cwd = cwd,
+        .allowed_tools = &.{"Bash(echo:*)"},
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = false,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings("before hello after", out);
+}
+
+test "expand: disableSkillShellExecution leaves a body with no references alone" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    const out = try expand(alloc, "a plain body with a bare ! and a `backtick`", .{
+        .cwd = cwd,
+        .source = "demo",
+        .origin = .user_installed,
+        .shell_execution_disabled = true,
+    });
+    defer alloc.free(out);
+    try testing.expectEqualStrings("a plain body with a bare ! and a `backtick`", out);
 }

@@ -1,0 +1,64 @@
+{
+  "id": "disable-structured-outputs-env-omits-the-output-config-format",
+  "category": "settings-config",
+  "title": "CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS drops output_config.format from the request",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "Documented: 'Set to 1 to stop Claude Code from sending the structured-output output_config.format field and the anthropic-beta value that pairs with it, for an LLM gateway whose upstream rejects them. This leaves on the other pre-release capabilities that CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS turns off.' This is the escape hatch for a fleet behind a gateway that 400s on the field: without a reader, every --json-schema run against that gateway fails outright. The schema is still passed on the command line and the run still has to answer, so the assertion is that the WIRE field is gone, not that the feature was switched off.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the two function names alpha and beta.",
+    "args": [
+      "--json-schema",
+      "{\"type\":\"object\",\"properties\":{\"functions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"functions\"]}"
+    ],
+    "env": {
+      "CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_dso_1",
+            "name": "StructuredOutput",
+            "input": {
+              "functions": [
+                "alpha",
+                "beta"
+              ]
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "min": 1
+    },
+    {
+      "type": "request_body_field",
+      "path": "output_config.format",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

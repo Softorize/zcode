@@ -1,0 +1,43 @@
+{
+  "id": "vim-mode-x-deletes-a-character-and-u-restores-it",
+  "title": "With vim mode on, x deletes a character and u undoes the deletion",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Two documented NORMAL-mode editing rows, 'x Delete character' and 'u Undo', in one contract. Neither can be asserted alone with a wire oracle: x alone leaves a shorter string whose absence is also what a CLI that ignores the key produces for the undo, so the scenario pins the intermediate state as well -- the full marker has to LEAVE the screen after x and COME BACK after u. That pair is what stops a CLI where both keys do nothing from passing: it would never lose the marker, and expect_gone fails.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {"autoMemoryEnabled": false, "editorMode": "vim"}
+  },
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-VIMXU-REPLY", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "BENCHTUIVIMXUNDO66"},
+    {"op": "quiet", "seconds": 1.2, "timeout_sec": 30},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "type", "text": "x"},
+    {"op": "expect_gone", "value": "BENCHTUIVIMXUNDO66", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "type", "text": "u"},
+    {"op": "expect", "value": "BENCHTUIVIMXUNDO66", "where": "screen", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUI-VIMXU-REPLY", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIVIMXUNDO66",
+     "because": "u restored the character x had deleted, so the whole line went out"},
+    {"type": "process_running"}
+  ]
+}

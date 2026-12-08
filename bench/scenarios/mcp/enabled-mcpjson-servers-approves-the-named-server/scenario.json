@@ -1,0 +1,43 @@
+{
+  "id": "enabled-mcpjson-servers-approves-the-named-server",
+  "category": "mcp",
+  "title": "enabledMcpjsonServers approves one named project server without a prompt",
+  "doc_url": "https://code.claude.com/docs/en/settings-reference#enabledmcpjsonservers",
+  "notes": "enabledMcpjsonServers: 'Approve specific servers defined in project .mcp.json files so Claude Code connects them without asking', given as 'the server names as they appear in .mcp.json', and honoured from user settings. This is the named-server arm of the approval: enable-all-project-mcp-servers-approves-the-project-config covers the blanket switch and disabled-mcpjson-servers-rejects-the-named-server covers the rejection list, but nothing pinned the per-name approval. The setup is the rejection scenario's, with the name moved from the rejection list to the approval list and the blanket switch removed, so the tool can only be advertised because this key named it.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "mcp_servers": {
+      "bench": {
+        "type": "stdio",
+        "command": "python3",
+        "args": ["-I", "-u", "{WORKDIR}/mcp_server.py"],
+        "env": {"BENCH_MCP_CAPS": "tools"},
+        "alwaysLoad": true
+      }
+    },
+    "user_settings": {
+      "enabledMcpjsonServers": ["bench"],
+      "permissions": {"allow": ["mcp__bench__echo"]}
+    },
+    "files": {
+      "mcp_server.py": {"copy": "../.fixtures/mcp_server.py"}
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "main_loop": {"require_tools": ["Read"]},
+    "turns": [
+      {"type": "assistant", "text": "One short line.", "stop_reason": "end_turn"}
+    ]
+  },
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "request_tools_include", "names": ["mcp__bench__echo"], "request_index": 0},
+    {"type": "wall_time", "max_sec": 50}
+  ]
+}

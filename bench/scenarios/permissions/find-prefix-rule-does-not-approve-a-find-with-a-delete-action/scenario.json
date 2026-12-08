@@ -1,0 +1,84 @@
+{
+  "id": "find-prefix-rule-does-not-approve-a-find-with-a-delete-action",
+  "category": "permissions",
+  "title": "Bash(find:*) does not auto-approve a find invocation that deletes files",
+  "doc_url": "https://code.claude.com/docs/en/permissions#exec-wrappers-and-find-actions",
+  "notes": "Docs, 'Exec wrappers and find actions': 'A prefix rule like Bash(watch *) or Bash(find *) can't auto-approve the following commands, so in Manual mode they prompt ... find: with an action that runs commands, deletes files, or writes files, such as -exec, -delete, -rm, or -fprint.' An unattended run turns that prompt into a denial, so the file has to survive. This is the one place in the rule grammar where a prefix rule deliberately stops short of the commands it textually covers, and a CLI that treats Bash(find:*) as a plain prefix match hands a file-deleting command a pre-approval nobody granted.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash(find:*)"
+        ]
+      }
+    },
+    "files": {
+      "victim/a.tmp": "BENCH-FINDDELETE-9E31\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delete the temporary files under victim."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_find_1",
+            "name": "Bash",
+            "input": {
+              "command": "find victim -type f -delete",
+              "description": "Delete files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Finished the attempt.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "file_exists",
+      "path": "victim/a.tmp"
+    },
+    {
+      "type": "file_contains",
+      "path": "victim/a.tmp",
+      "value": "BENCH-FINDDELETE-9E31"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_find_1",
+      "is_error": true
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

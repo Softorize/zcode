@@ -1,0 +1,70 @@
+{
+  "id": "unquoted-glob-with-a-read-only-command-stays-in-the-read-only-set",
+  "category": "permissions",
+  "title": "An unquoted glob does not take ls out of the read-only set",
+  "doc_url": "https://code.claude.com/docs/en/permissions#read-only-commands",
+  "notes": "Docs, 'Read-only commands', the unquoted-glob exception: 'commands with write-capable or exec-capable flags, such as find, sort, sed, and git, prompt when an unquoted glob is present, because the glob could expand to a flag like -delete. Commands such as ls *.ts and head src/*.py run without a prompt despite the unquoted glob.' unquoted-glob-with-a-write-capable-command-leaves-the-read-only-set pins the prompting half; this is the carve-out that keeps the exception from swallowing the set, and the listing is the oracle -- a CLI that prompts on every unquoted glob refuses the single most common shell command a model writes, with no rule anywhere asking it to.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "notes/one.md": "BENCH-LSGLOB-ONE-6B24\n",
+      "notes/two.md": "BENCH-LSGLOB-TWO-6B24\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "List the markdown files under notes."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_lsglob_1",
+            "name": "Bash",
+            "input": {
+              "command": "ls notes/*.md",
+              "description": "List markdown files"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Two files.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_lsglob_1",
+      "is_error": false,
+      "content_contains": "two.md"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

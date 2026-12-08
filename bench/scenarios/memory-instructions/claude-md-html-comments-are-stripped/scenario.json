@@ -1,0 +1,55 @@
+{
+  "id": "claude-md-html-comments-are-stripped",
+  "category": "memory-instructions",
+  "title": "A block-level HTML comment in CLAUDE.md is stripped before the file reaches the model",
+  "doc_url": "https://code.claude.com/docs/en/memory#how-claude-md-files-load",
+  "notes": "memory.md: 'Block-level HTML comments (<!-- maintainer notes -->) in CLAUDE.md files are stripped before the content is injected into Claude's context. Use them to leave notes for human maintainers without spending context tokens on them. Comments inside code blocks are preserved.' Both markers are strings this scenario planted: the prose one must arrive, the commented one must not, and the one inside a fenced code block must survive.",
+  "setup": {
+    "git_init": true,
+    "instructions": "# Bench project\n\nThe deploy target is BENCH-MDVISIBLE-91A4.\n\n<!-- BENCH-MDCOMMENT-5B20: maintainer note, not for the model -->\n\n```sh\n# BENCH-MDFENCED-2C70 stays in the fence\necho hi\n```\n"
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Say hello."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-MDVISIBLE-91A4",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-MDCOMMENT-5B20",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-MDFENCED-2C70",
+      "where": "any",
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

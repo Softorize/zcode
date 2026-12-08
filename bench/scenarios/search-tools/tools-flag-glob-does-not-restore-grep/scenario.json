@@ -1,0 +1,63 @@
+{
+  "id": "tools-flag-glob-does-not-restore-grep",
+  "category": "search-tools",
+  "title": "--tools Glob advertises Glob alone, unlike --allowedTools",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#glob-tool-behavior",
+  "notes": "Documented: 'With --tools you get the ones you list, and naming either tool in --allowedTools restores both.' This is the other half of allowed-tools-glob-restores-both-search-tools: the same tool name on the other flag must NOT pull its sibling in. Bash is named too so the run still has a tool it can be told to use, and so the assertion is about Grep's absence rather than about an empty tool set.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--tools",
+      "Bash,Glob"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Glob"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Tool set checked.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "Glob"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "request_tools_exclude",
+      "names": [
+        "Grep"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

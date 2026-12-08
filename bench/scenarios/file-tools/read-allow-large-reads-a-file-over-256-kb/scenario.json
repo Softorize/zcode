@@ -1,0 +1,88 @@
+{
+  "id": "read-allow-large-reads-a-file-over-256-kb",
+  "category": "file-tools",
+  "title": "allow_large lets one Read return a whole file over the 256 KB refusal",
+  "doc_url": "https://code.claude.com/docs/en/tools-reference#large-files",
+  "notes": "Documented: Read 'refuses a whole file over 256 KB ... On Claude Code v2.1.296 or later it can instead read the whole file, or a long line range, in one call by setting allow_large: true when it needs to, for example because you asked for the entire file. That read is sized against the room left in the session's context window instead of the default limits.' read-refuses-a-file-over-256-kb pins the refusal; its documented escape hatch was uncovered, and without it a user who asks for a whole file gets a paging loop instead of an answer. The marker is the file's LAST line, so a CLI that silently clamped to the first page would fail.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash",
+          "Read"
+        ]
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Build the big file, then read all of it."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_al_make",
+            "name": "Bash",
+            "input": {
+              "command": "/usr/bin/awk 'BEGIN{for(i=0;i<9000;i++) printf \"line %d padding padding padding padding padding\\n\", i; print \"BIG-TAIL-MARKER\"}' > big.txt",
+              "description": "Generate a file larger than 256 KB"
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_al_read",
+            "name": "Read",
+            "input": {
+              "file_path": "{WORKDIR}/big.txt",
+              "allow_large": true
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "Read the whole file.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "file_exists",
+      "path": "big.txt"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_al_read",
+      "is_error": false,
+      "content_contains": "BIG-TAIL-MARKER"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 80
+    }
+  ]
+}

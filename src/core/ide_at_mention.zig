@@ -24,6 +24,7 @@
 const std = @import("std");
 const at_file_refs = @import("at_file_refs.zig");
 const metrics = @import("metrics.zig");
+const permission_rules = @import("permission_rules.zig");
 
 /// Metric name for the at-mention analytics event. zcode models analytics as
 /// Prometheus-style counters (core/metrics.zig); this mirrors the reference's
@@ -88,10 +89,19 @@ pub fn parseAtMentioned(
 /// absolute path the IDE sends, we hand the path to `expand` after the `@`
 /// and let `expand`'s inside-workspace resolution decide -- absolute paths
 /// outside `cwd` are dropped there, matching the typed-`@file` policy.
+///
+/// `read_rules` is the run's permission-rule store, threaded through to
+/// `expand` so the same `Read` deny gate a typed `@path` passes applies to
+/// "the selection and open-file context that a connected IDE shares with
+/// Claude" (permissions). `CLAUDE_CODE_DISABLE_FILE_MENTIONS` and
+/// `CLAUDE_CODE_DISABLE_ATTACHMENTS` reach this path through `expand` as
+/// well, and with either set there is no fragment at all -- the caller falls
+/// back to the raw mention text, which is the mentioned path.
 pub fn buildPromptFragment(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     mention: AtMention,
+    read_rules: ?*const permission_rules.Store,
 ) !?[]u8 {
     // Prefix the mentioned path with `@` so it flows through the identical
     // collection + expansion logic the locally-typed `@file` uses. This is the
@@ -100,7 +110,7 @@ pub fn buildPromptFragment(
     const prompt = try std.mem.concat(allocator, u8, &.{ "@", mention.file_path });
     defer allocator.free(prompt);
 
-    var exp = try at_file_refs.expand(allocator, cwd, prompt);
+    var exp = try at_file_refs.expand(allocator, cwd, prompt, read_rules);
     defer exp.deinit(allocator);
 
     if (exp.rewritten == null or exp.expanded_count == 0) return null;
@@ -206,11 +216,11 @@ test "buildPromptFragment matches at_file_refs expansion for the same @path" {
         .line_end = null,
     };
     defer mention.deinit(testing.allocator);
-    const frag = (try buildPromptFragment(testing.allocator, cwd, mention)).?;
+    const frag = (try buildPromptFragment(testing.allocator, cwd, mention, null)).?;
     defer testing.allocator.free(frag);
 
     // ...must equal what the locally-typed `@mention.zig` produces.
-    var exp = try at_file_refs.expand(testing.allocator, cwd, "@mention.zig");
+    var exp = try at_file_refs.expand(testing.allocator, cwd, "@mention.zig", null);
     defer exp.deinit(testing.allocator);
     try testing.expectEqualStrings(exp.rewritten.?, frag);
     // And it must actually inline the file contents.
@@ -230,7 +240,74 @@ test "buildPromptFragment returns null for a file outside the workspace" {
         .line_end = null,
     };
     defer mention.deinit(testing.allocator);
-    const frag = try buildPromptFragment(testing.allocator, cwd, mention);
+    const frag = try buildPromptFragment(testing.allocator, cwd, mention, null);
+    try testing.expect(frag == null);
+}
+
+test "bench-r21: a Read deny rule keeps an IDE-pushed selection out of the fragment" {
+    // Documented in the same sentence as a typed mention: "the same attempt
+    // to apply `Read(path)` deny rules to `@file` mentions in your prompts
+    // and to the selection and open-file context that a connected IDE shares
+    // with Claude". Both arms reach `at_file_refs.expand`, so this test is
+    // what pins the gate to the shared function rather than to one caller.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rt = @import("zcode_runtime");
+    const env_mod = @import("env.zig");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "secret.zig", .data = "const KEY = \"PAYLOAD-IDE\";\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+
+    var mention = AtMention{
+        .file_path = try testing.allocator.dupe(u8, "secret.zig"),
+        .line_start = null,
+        .line_end = null,
+    };
+    defer mention.deinit(testing.allocator);
+
+    // With no rule against it the selection inlines as before.
+    {
+        const frag = (try buildPromptFragment(testing.allocator, cwd, mention, null)).?;
+        defer testing.allocator.free(frag);
+        try testing.expect(std.mem.indexOf(u8, frag, "PAYLOAD-IDE") != null);
+    }
+
+    var store = permission_rules.Store.init(testing.allocator);
+    defer store.deinit();
+    try store.addRule(.deny, .global, "Read", "./secret.zig", "", 0, "test");
+
+    const denied = try buildPromptFragment(testing.allocator, cwd, mention, &store);
+    try testing.expect(denied == null);
+}
+
+test "bench-r21: CLAUDE_CODE_DISABLE_FILE_MENTIONS builds no IDE fragment" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rt = @import("zcode_runtime");
+    const env_mod = @import("env.zig");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "sel.zig", .data = "const X = \"PAYLOAD-OFF\";\n" });
+    const cwd = try @import("test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+
+    env_mod.clearOverrides();
+    defer env_mod.clearOverrides();
+    try env_mod.setOverride(at_file_refs.DISABLE_FILE_MENTIONS_ENV, "1");
+
+    var mention = AtMention{
+        .file_path = try testing.allocator.dupe(u8, "sel.zig"),
+        .line_start = null,
+        .line_end = null,
+    };
+    defer mention.deinit(testing.allocator);
+
+    // No fragment at all: the caller falls back to the raw mention text,
+    // which names the path without attaching it.
+    const frag = try buildPromptFragment(testing.allocator, cwd, mention, null);
     try testing.expect(frag == null);
 }
 

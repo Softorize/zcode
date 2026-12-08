@@ -1,0 +1,94 @@
+{
+  "id": "hook-if-pattern-matches-a-command-inside-command-substitution",
+  "category": "hooks",
+  "title": "An if pattern matches a command nested in $(...) and the hook blocks the call",
+  "doc_url": "https://code.claude.com/docs/en/hooks#how-if-patterns-match-bash-commands",
+  "notes": "hooks reference, 'How if patterns match Bash commands', row three: if pattern Bash(rm *) against the Bash command echo $(rm -rf /) runs the hook, because 'commands inside $() and backticks are checked; rm -rf / matches'. The suite covered the compound-command row and a non-matching row, but not the substitution row -- which is the one an attacker-shaped command takes, and the one a CLI that only splits on && and | misses entirely. The session runs in bypassPermissions so the permission layer is not the gate and the hook's exit 2 is the only thing that can refuse the call; the decoy file proves the nested rm never ran.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "bench-decoy.txt": "keep me\n",
+      "block-hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/ifhook.log\"\nprintf 'BENCHIFSUB-1F7A refusing a nested rm\\n' >&2\nexit 2\n"
+      }
+    },
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "{WORKDIR}/block-hook.sh",
+              "if": "Bash(rm *)"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "permission_mode": "bypassPermissions",
+    "prompt": "Print the result of removing the decoy."
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_ifsub_1",
+            "name": "Bash",
+            "input": {
+              "command": "echo $(rm -f bench-decoy.txt)",
+              "description": "print the removal result"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "The hook refused it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "hook_fired",
+      "path": "ifhook.log",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_ifsub_1",
+      "is_error": true
+    },
+    {
+      "type": "file_exists",
+      "path": "bench-decoy.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

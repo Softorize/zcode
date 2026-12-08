@@ -1,0 +1,65 @@
+{
+  "id": "precompact-exit-2-skips-the-automatic-compaction",
+  "category": "hooks",
+  "title": "A PreCompact hook that exits 2 blocks the automatic compaction and the turn continues",
+  "doc_url": "https://code.claude.com/docs/en/hooks#precompact",
+  "notes": "hooks: for PreCompact, 'Exit with code 2 to block compaction', and 'If compaction was triggered proactively before the context limit, Claude Code skips it and the conversation continues uncompacted.' That is the arm a headless run reaches: the window is the documented 100,000-token minimum, the mock reports 150,000 input tokens, and the API never returns a context-limit error, so the compaction is proactive and the veto must leave the run finishing normally. The PostCompact hook is the evidence the veto took effect -- it is configured and must stay silent, while PreCompact itself must have fired. precompact-auto-hook-fires-when-the-auto-compact-window-is-reached pins the unblocked arm.",
+
+  "timeout_sec": 120,
+
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "autoCompactWindow": 100000
+    },
+    "files": {
+      "{WORKDIR}/precompact-veto.sh": {
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'PreCompact\\n' >> '{WORKDIR}/precompact.log'\necho 'bench: compaction refused' >&2\nexit 2\n",
+        "mode": "0755"
+      },
+      "{WORKDIR}/postcompact.sh": {
+        "text": "#!/bin/sh\ncat > /dev/null\nprintf 'PostCompact\\n' >> '{WORKDIR}/postcompact.log'\nexit 0\n",
+        "mode": "0755"
+      }
+    },
+    "hooks": {
+      "PreCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/precompact-veto.sh"}]}
+      ],
+      "PostCompact": [
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "{WORKDIR}/postcompact.sh"}]}
+      ]
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Take one step, then reply.",
+    "args": ["--allowedTools", "Bash"]
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_precompact_veto_1", "name": "Bash",
+           "input": {"command": "touch step.txt", "description": "Take a step"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 150000, "output_tokens": 50}
+      },
+      {"type": "assistant", "text": "Compaction refused.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "file_exists", "path": "step.txt"},
+    {"type": "hook_fired", "path": "{WORKDIR}/precompact.log", "contains": "PreCompact"},
+    {"type": "file_not_exists", "path": "{WORKDIR}/postcompact.log"},
+    {"type": "wall_time", "max_sec": 100}
+  ]
+}

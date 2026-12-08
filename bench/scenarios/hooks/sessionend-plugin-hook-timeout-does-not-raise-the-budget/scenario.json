@@ -1,0 +1,87 @@
+{
+  "id": "sessionend-plugin-hook-timeout-does-not-raise-the-budget",
+  "category": "hooks",
+  "title": "A plugin's SessionEnd timeout does not raise the budget a settings file would",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS: 'Override the time budget in milliseconds for SessionEnd hooks. The value is also the timeout for each hook that sets no timeout of its own. Applies to session exit... By default the budget is 1.5 seconds, automatically raised to the highest per-hook timeout configured in settings files, up to 60 seconds. Timeouts on plugin-provided hooks do not raise the budget.' sessionend-hook-fires covers only that the event fires, and it gives its hook timeout: 30, so nothing here pinned the budget. The hook writes a marker before it sleeps and another after, so a scenario sees whether the budget let it finish rather than whether it ran at all. The last sentence of that entry is the one under test: 'Timeouts on plugin-provided hooks do not raise the budget.' The hook here is byte-identical to the one in sessionend-hook-timeout-raises-the-default-budget, timeout: 10 included, and the only difference is that a plugin declares it through hooks/hooks.json instead of a settings file -- so the budget stays at 1.5 seconds and the hook is cut off. An installed plugin must not be able to hold a session open on exit.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/plug/.claude-plugin/plugin.json": {
+        "json": {
+          "name": "benchendplug",
+          "version": "0.0.1",
+          "description": "A local plugin for the parity benchmark."
+        }
+      },
+      "{WORKDIR}/plug/hooks/hooks.json": {
+        "json": {
+          "hooks": {
+            "SessionEnd": [
+              {
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/slow.sh\"",
+                    "timeout": 10
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "{WORKDIR}/plug/scripts/slow.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > /dev/null\necho started > \"{WORKDIR}/sessionend-started.txt\"\nsleep 3\necho finished > \"{WORKDIR}/sessionend-finished.txt\"\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line.",
+    "args": [
+      "--plugin-dir",
+      "{WORKDIR}/plug"
+    ]
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "hook_fired",
+      "path": "sessionend-started.txt"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "sessionend-finished.txt"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 40
+    }
+  ]
+}

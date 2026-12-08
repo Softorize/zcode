@@ -1,0 +1,86 @@
+{
+  "id": "sessionstart-initial-user-message-becomes-the-first-turn",
+  "category": "hooks",
+  "title": "A SessionStart hook's initialUserMessage is the first turn and the prompt follows",
+  "doc_url": "https://code.claude.com/docs/en/hooks#sessionstart-decision-control",
+  "notes": "Docs, SessionStart decision control: 'initialUserMessage | String used as the first user message of the session, in non-interactive mode with the -p flag. It becomes the first turn even if you pass no prompt. A prompt you do pass follows as the next turn.' That is two turns, in a stated order, which is exactly what a scripted run can see: the hook's marker in the first request and the typed prompt only in the second. sessionstart-additional-context covers the field that adds context to the turn the user started; this is the field that starts a turn of its own.",
+  "timeout_sec": 60,
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/hook.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/hook.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"initialUserMessage\":\"BENCH-INITMSG-7C40 reply with one short line\"}}\\n'\nexit 0\n"
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "BENCH-TYPEDPROMPT-1B92 reply again."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "First answer.",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Second answer.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "hook_fired",
+      "path": "hook.log",
+      "contains": "SessionStart"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-INITMSG-7C40",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-TYPEDPROMPT-1B92",
+      "where": "messages",
+      "request_index": 0
+    },
+    {
+      "type": "request_marker",
+      "value": "BENCH-TYPEDPROMPT-1B92",
+      "where": "messages",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

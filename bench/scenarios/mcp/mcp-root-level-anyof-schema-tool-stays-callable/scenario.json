@@ -1,0 +1,106 @@
+{
+  "id": "mcp-root-level-anyof-schema-tool-stays-callable",
+  "category": "mcp",
+  "title": "An MCP tool with a root-level anyOf schema is flattened and stays callable",
+  "doc_url": "https://code.claude.com/docs/en/mcp#tool-input-schemas-with-a-root-level-combinator",
+  "notes": "Docs, 'Tool input schemas with a root-level combinator': 'The Claude API doesn't accept those keywords at the schema root ... Tools with a root-level combinator stay available. Before sending the tool to the API, Claude Code flattens the schema into a single object', and for anyOf 'properties from every branch are merged'. The scenario asserts the observable half: the tool is still advertised and a call to it round-trips, which only works if the flattened schema reached the API. The fixture's `combo` tool declares two anyOf branches, {text} and {other}, and answers like `echo`.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__combo"
+        ]
+      }
+    },
+    "files": {
+      "mcp_server.py": {
+        "copy": "../.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools",
+                "BENCH_MCP_EXTRA_TOOLS": "combo"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Call the combo tool once, then stop.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__combo"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_combo_1",
+            "name": "mcp__bench__combo",
+            "input": {
+              "text": "BENCH-COMBO-9C21"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Called it.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_tools_include",
+      "names": [
+        "mcp__bench__combo"
+      ],
+      "request_index": 0
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_combo_1",
+      "is_error": false,
+      "content_contains": "echo:BENCH-COMBO-9C21"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 50
+    }
+  ]
+}

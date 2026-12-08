@@ -1,0 +1,59 @@
+{
+  "id": "a-skill-outranks-a-command-file-of-the-same-name",
+  "category": "skills-commands-agents",
+  "title": "With a skill and a .claude/commands file of the same name, /name runs the skill",
+  "doc_url": "https://code.claude.com/docs/en/skills#resolve-skills-that-share-a-name",
+  "notes": "skills.md, 'Resolve skills that share a name': 'A skill and a file in .claude/commands/ | The skill'. Both surfaces are expanded by the same slash-command dispatcher, so which one a CLI reaches for is a real fork in the code and nothing pinned it. Both files are at project scope with the same name and each carries its own marker, so the assertion names the winner and the loser.",
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/skills/bench-release/SKILL.md": "---\nname: bench-release\ndescription: SKILL-VS-CMD-DESC -- release from the skill.\n---\n\nSKILL-VS-CMD-SKILLBODY-5B38 is the skill release brief. Reply with one line.\n",
+      "{WORKDIR}/.claude/commands/bench-release.md": "SKILL-VS-CMD-CMDBODY-9A21 is the command release brief. Reply with one line.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "/bench-release"
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Released.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "request_marker",
+      "value": "SKILL-VS-CMD-SKILLBODY-5B38",
+      "where": "any"
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "SKILL-VS-CMD-CMDBODY-9A21",
+      "where": "any"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "id": "disable-doctor-command-env-hides-the-doctor-skill",
+  "category": "skills-commands-agents",
+  "title": "DISABLE_DOCTOR_COMMAND=1 takes /doctor out of the published inventory",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, DISABLE_DOCTOR_COMMAND: 'Set to 1 to hide the /doctor setup checkup skill and its /checkup alias. Useful for managed deployments where users shouldn't run setup diagnostics from a session.' skills.md says the same from the other side: /doctor 'stays typable when disableBundledSkills is on. To hide it, set the DISABLE_DOCTOR_COMMAND environment variable'. So this variable and that setting take away disjoint things, which is why the bundled-skills pair asserts doctor survives and this one asserts a documented bundled skill survives. Both halves are read off the init event's own inventory arrays.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-stream-json",
+    "prompt": "Reply with one short line.",
+    "env": {
+      "DISABLE_DOCTOR_COMMAND": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_jsonl"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "init",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_not_contains",
+      "path": "$.skills",
+      "value": "doctor",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path_not_contains",
+      "path": "$.slash_commands",
+      "value": "doctor",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.skills",
+      "contains": "claude-api",
+      "jsonl_line": 0
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success",
+      "jsonl_line": -1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

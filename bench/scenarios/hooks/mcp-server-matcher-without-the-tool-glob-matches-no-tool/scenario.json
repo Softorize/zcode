@@ -1,0 +1,135 @@
+{
+  "id": "mcp-server-matcher-without-the-tool-glob-matches-no-tool",
+  "category": "hooks",
+  "title": "A hook matcher of mcp__<server> with no trailing glob fires for none of that server's tools",
+  "doc_url": "https://code.claude.com/docs/en/hooks#match-mcp-tools",
+  "notes": "hooks.md, 'Match MCP tools': 'To match every tool from a server, append .* to the server prefix. The .* is required: a matcher like mcp__memory or mcp__brave-search contains only exact-match characters, so it is compared as an exact string and matches no tool.' Both spellings are registered against the same call to mcp__bench__echo: the glob form must fire and the bare form must not, so a CLI that treated the bare prefix as a prefix match and one that fired neither both fail. The bare form is the spelling an operator reaches for first, and silently matching nothing is how an MCP audit hook ends up watching nothing.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "mcp__bench__echo"
+        ]
+      },
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "mcp__bench",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/bare.sh"
+              }
+            ]
+          },
+          {
+            "matcher": "mcp__bench__.*",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "{WORKDIR}/glob.sh"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "files": {
+      "bare.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/bare-hook.json\"\nexit 0\n"
+      },
+      "glob.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\ncat > \"{WORKDIR}/glob-hook.json\"\nexit 0\n"
+      },
+      "mcp_server.py": {
+        "copy": "../../mcp/.fixtures/mcp_server.py"
+      },
+      "mcp-cli.json": {
+        "json": {
+          "mcpServers": {
+            "bench": {
+              "type": "stdio",
+              "command": "python3",
+              "args": [
+                "-I",
+                "-u",
+                "{WORKDIR}/mcp_server.py"
+              ],
+              "env": {
+                "BENCH_MCP_CAPS": "tools"
+              },
+              "alwaysLoad": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Echo the marker through the bench server.",
+    "args": [
+      "--mcp-config",
+      "{WORKDIR}/mcp-cli.json"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "mcp__bench__echo"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_mcpmatch_1",
+            "name": "mcp__bench__echo",
+            "input": {
+              "text": "BENCH-MCPMATCH-4F82"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Echoed.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_mcpmatch_1",
+      "is_error": false,
+      "content_contains": "BENCH-MCPMATCH-4F82"
+    },
+    {
+      "type": "hook_fired",
+      "path": "glob-hook.json",
+      "contains": "PreToolUse"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "bare-hook.json"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

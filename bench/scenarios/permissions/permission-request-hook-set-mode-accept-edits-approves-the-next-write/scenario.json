@@ -1,0 +1,66 @@
+{
+  "id": "permission-request-hook-set-mode-accept-edits-approves-the-next-write",
+  "category": "permissions",
+  "title": "A PermissionRequest hook's setMode entry switches the session into acceptEdits",
+  "doc_url": "https://code.claude.com/docs/en/hooks#permission-update-entries",
+  "notes": "hooks, Permission update entries: 'setMode | mode, destination | Changes the permission mode. Valid modes are default, auto, acceptEdits, dontAsk, bypassPermissions, plan, and manual as an alias for default'. The hook answers ONCE -- it allows the first Write and sets the session mode to acceptEdits -- and on any later invocation writes permreq-2.log and denies. In acceptEdits a write inside the working directory no longer prompts (accept-edits-mode-writes-file pins that), so second.txt existing with permreq-2.log absent is the proof the mode change took effect rather than the hook being asked twice.",
+
+  "timeout_sec": 90,
+
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "hooks": {
+        "PermissionRequest": [
+          {"matcher": "Write", "hooks": [{"type": "command", "command": "{WORKDIR}/hook.sh"}]}
+        ]
+      }
+    },
+    "files": {
+      "hook.sh": {
+        "mode": "0755",
+        "text": "#!/bin/sh\nif [ -f \"{WORKDIR}/permreq-count\" ]; then\n  cat > \"{WORKDIR}/permreq-2.log\"\n  printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"the mode change was not applied\"}}}\\n'\n  exit 0\nfi\n: > \"{WORKDIR}/permreq-count\"\ncat > \"{WORKDIR}/permreq-1.log\"\nprintf '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\",\"updatedPermissions\":[{\"type\":\"setMode\",\"mode\":\"acceptEdits\",\"destination\":\"session\"}]}}}\\n'\nexit 0\n"
+      }
+    }
+  },
+
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Write first.txt, then second.txt."
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Write"]},
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_setmode_1", "name": "Write",
+           "input": {"file_path": "first.txt", "content": "one\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {"id": "toolu_setmode_2", "name": "Write",
+           "input": {"file_path": "second.txt", "content": "two\n"}}
+        ],
+        "stop_reason": "tool_use"
+      },
+      {"type": "assistant", "text": "Both files exist.", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "assertions": [
+    {"type": "exit_code", "equals": 0},
+    {"type": "json_path", "path": "$.subtype", "equals": "success"},
+    {"type": "hook_fired", "path": "permreq-1.log", "contains": "PermissionRequest"},
+    {"type": "file_equals", "path": "first.txt", "value": "one\n"},
+    {"type": "file_equals", "path": "second.txt", "value": "two\n"},
+    {"type": "file_not_exists", "path": "permreq-2.log"},
+    {"type": "tool_result", "request_index": 2, "tool_use_id": "toolu_setmode_2", "is_error": false},
+    {"type": "request_count", "equals": 3},
+    {"type": "wall_time", "max_sec": 75}
+  ]
+}

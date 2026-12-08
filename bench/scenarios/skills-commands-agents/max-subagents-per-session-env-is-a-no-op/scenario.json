@@ -1,0 +1,91 @@
+{
+  "id": "max-subagents-per-session-env-is-a-no-op",
+  "category": "skills-commands-agents",
+  "title": "CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION is a no-op and does not cap sequential spawns",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars: 'CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION | Removed in v2.1.224 and now a no-op. Previously capped the total number of subagents Claude could spawn with the Agent tool in one session (default: 200); spawning past the cap failed with Subagent spawn limit reached. The concurrent subagent limit and the depth limit still apply.' The variable is set to 1 and two subagents are spawned one after the other, so neither the concurrency limit nor the depth limit is in play: both spawns must succeed. A retired knob that a CLI still honours is a behavioural divergence an operator cannot see any other way, and max-concurrent-subagents-env-refuses-the-second-spawn pins the limit that is still live.",
+  "timeout_sec": 120,
+  "setup": {
+    "git_init": true,
+    "files": {
+      "{WORKDIR}/.claude/agents/bench-seq.md": "---\nname: bench-seq\ndescription: A subagent used to check the retired session cap.\nbackground: false\n---\n\nYou are the bench sequential subagent. Reply with one line and stop.\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Delegate the two halves to the bench seq agent, one after the other.",
+    "env": {
+      "CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION": "1"
+    }
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_seq_1",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-seq",
+              "description": "First half",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SEQ-REPLY-ONE-3A58",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "stop_reason": "tool_use",
+        "tool_use": [
+          {
+            "id": "toolu_seq_2",
+            "name": "Agent",
+            "input": {
+              "subagent_type": "bench-seq",
+              "description": "Second half",
+              "prompt": "Reply with one line and stop.",
+              "run_in_background": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "assistant",
+        "text": "BENCH-SEQ-REPLY-TWO-9D16",
+        "stop_reason": "end_turn"
+      },
+      {
+        "type": "assistant",
+        "text": "Both halves finished.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "tool_result_error_count",
+      "request_index": "any",
+      "tool_use_ids": [
+        "toolu_seq_1",
+        "toolu_seq_2"
+      ],
+      "equals": 0
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 110
+    }
+  ]
+}

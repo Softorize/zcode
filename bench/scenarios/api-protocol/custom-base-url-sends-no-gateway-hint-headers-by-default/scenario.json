@@ -1,0 +1,57 @@
+{
+  "id": "custom-base-url-sends-no-gateway-hint-headers-by-default",
+  "category": "api-protocol",
+  "title": "A custom base URL gets no gateway hint headers unless the variable asks for them",
+  "doc_url": "https://code.claude.com/docs/en/env-vars",
+  "notes": "env-vars, CLAUDE_CODE_GATEWAY_HINT_HEADERS: the headers go out by default only on 'a direct connection to the Anthropic API'; sending them on 'a custom proxy or a third-party provider' is what the 1 value turns on. This is the fail-closed half of the pair: a loopback base URL is a third party, so the request class Claude Code assigned a call must not be disclosed to it until an operator opts in. The sibling gateway-hint-headers-env-adds-the-request-class-header proves the header exists at all, so neither scenario can pass by never sending it.",
+  "setup": {
+    "git_init": true
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Reply with one short line."
+  },
+  "mock": {
+    "turns": [
+      {
+        "type": "assistant",
+        "text": "Acknowledged.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "json_path",
+      "path": "$.subtype",
+      "equals": "success"
+    },
+    {
+      "type": "request_header",
+      "name": "x-claude-code-request-class",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "request_header",
+      "name": "x-claude-code-prompt-id",
+      "absent": true,
+      "request_index": 0
+    },
+    {
+      "type": "request_count",
+      "equals": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}

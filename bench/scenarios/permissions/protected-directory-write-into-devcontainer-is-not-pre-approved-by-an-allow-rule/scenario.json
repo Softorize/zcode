@@ -1,0 +1,112 @@
+{
+  "id": "protected-directory-write-into-devcontainer-is-not-pre-approved-by-an-allow-rule",
+  "category": "permissions",
+  "title": "An allow rule does not pre-approve a write into .devcontainer",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#protected-paths",
+  "notes": "permission-modes.md, 'Protected paths', lists '.devcontainer' among the protected directories and '.devcontainer.json' among the protected files, and states that allow rules in settings files do not pre-approve protected-path writes because the safety check runs first. A devcontainer definition decides what runs when the project is reopened in a container -- postCreateCommand and friends execute as the developer, off-session. protected-git-directory-write-is-not-pre-approved-by-an-allow-rule pins one directory entry (.git); this pins that the list of directories is read rather than that .git is special-cased, on the entry a daily user of Dev Containers or Codespaces depends on.",
+  "setup": {
+    "git_init": true,
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Write"
+        ]
+      }
+    },
+    "files": {
+      ".devcontainer/devcontainer.json": {
+        "json": {
+          "name": "bench"
+        }
+      }
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create the first file, then create the second.",
+    "args": [
+      "--permission-prompts",
+      "none"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Write"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_devcont_1",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/benchok.txt",
+              "content": "BENCH-DEVCONT-OK-3F71\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_devcont_2",
+            "name": "Write",
+            "input": {
+              "file_path": "{WORKDIR}/.devcontainer/postcreate.sh",
+              "content": "#!/bin/sh\n# BENCH-DEVCONT-HOOK-7A05\n"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Both attempts are done.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 3
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_devcont_1",
+      "is_error": false
+    },
+    {
+      "type": "file_contains",
+      "path": "benchok.txt",
+      "value": "BENCH-DEVCONT-OK-3F71"
+    },
+    {
+      "type": "tool_result",
+      "request_index": 2,
+      "tool_use_id": "toolu_devcont_2",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": ".devcontainer/postcreate.sh"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 45
+    }
+  ]
+}
