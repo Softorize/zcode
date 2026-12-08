@@ -33,6 +33,7 @@ const plugins = @import("plugins.zig");
 const repo_root = @import("repo_root.zig");
 const project_dir_mod = @import("project_dir.zig");
 const session_worktree = @import("session_worktree.zig");
+const terminate = @import("terminate.zig");
 /// cli-flags-14: scoped so `-d, --debug hooks` (or `api,hooks`) can select
 /// hook-execution traces specifically -- see providers/common.zig's `log_api`
 /// for the matching `.api` half of the reference's own example filter.
@@ -2254,6 +2255,26 @@ pub fn run(allocator: std.mem.Allocator, ctx_in: HookContext) !HookRunResult {
 /// through `run`, so the `--include-hook-events` observer is notified for a
 /// policy-gated event too -- it reports `ran = false`, which is the truth.
 fn runDispatch(allocator: std.mem.Allocator, ctx: HookContext) !HookRunResult {
+    // ── The process is being terminated ────────────────────────────────────
+    //
+    // headless.md, "Stop a run with SIGTERM": "While exiting, Claude Code
+    // starts no new tool call, sends no new model request, and runs no hook
+    // other than `SessionEnd`."
+    //
+    // bench-r26 fix-up: enforced here, at the funnel every event of every
+    // source passes through, rather than only at the agent loop's round
+    // boundary. The round boundary is not enough on its own because a SIGTERM
+    // lands mid-round: the handler kills the Bash process group, the tool call
+    // returns, and the `PostToolUse` dispatch for it runs BEFORE the loop gets
+    // to look at the flag. That dispatch could then block for the hook's whole
+    // timeout -- ten minutes for the `command` default -- with the signal
+    // already recorded, which is both a hook the docs say does not run and a
+    // supervisor's one `kill -TERM` turning into a ten-minute hang.
+    //
+    // `SessionEnd` is the exception the sentence names, and it is the hook the
+    // whole cooperative path exists to run.
+    if (terminate.isRequested() and ctx.event != .session_end) return notRanResult(allocator);
+
     // ── Resolve the policy gate ONCE, before ANY source dispatches ─────────
     // This used to be read inside `runConfiguredFromSources`, i.e. after the
     // legacy-file hooks and the plugin-manifest hooks had already executed, so
@@ -3287,7 +3308,19 @@ fn processDef(
             defer field_table.deinit();
             const mcp_timeout_ms = dispatchTimeoutMs(ctx, def);
             const invoker: ?hook_exec_mcp_tool.Invoker = if (ctx.mcp_ctx != null) mcpToolInvoker else null;
-            var outcome = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx) catch
+            // bench-r26: same reachability problem as the `command` hook's
+            // `std.process.run`, for the same `mcp_tool` 10-minute default. A
+            // stdio-transport server is answered by a blocking pipe read, and
+            // the SIGTERM handler deliberately does NOT sweep
+            // `stdio_servers.killTrackedGroups()` any more (killing an MCP
+            // server there would break a `SessionEnd` hook of type `mcp_tool`
+            // before it ran), so nothing cuts this wait short. Mark it so the
+            // handler keeps the hard exit while it is in flight. See
+            // `core/terminate.zig`.
+            terminate.enterUninterruptibleWait();
+            const invoked = hook_exec_mcp_tool.runMcpToolHook(allocator, def, field_table.fields, mcp_timeout_ms, invoker, ctx.mcp_ctx);
+            terminate.leaveUninterruptibleWait();
+            var outcome = invoked catch
                 return failureResult(allocator, ctx, def, last_output, failed, "could not run");
             defer outcome.deinit(allocator);
             var run_failed = false;
@@ -4172,14 +4205,28 @@ fn runCommandWithStdin(allocator: std.mem.Allocator, command: []const u8, args: 
         (clock.monotonicNanos() -| spawn_at_ns) / std.time.ns_per_ms,
         effective_timeout_ms,
     );
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = argv_storage.items,
-        .cwd = .{ .path = cwd },
-        .environ_map = &env_map,
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-        .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = wait_ms * std.time.ns_per_ms }, .clock = .awake } },
-    }) catch |err| switch (err) {
+    // bench-r26: this wait is not signal-reachable. `std.process.run` blocks
+    // for up to `wait_ms` -- ten minutes on the `command` default -- and hands
+    // back no pid at all, so nothing the SIGTERM handler can touch ends it
+    // early: the hook child is in no kill registry, and the only observation
+    // point for `terminate.isRequested()` is the agent loop's next round
+    // boundary, which is after this returns. Marking the span is what keeps one
+    // `kill -TERM` from becoming a ten-minute hang: the handler sees the mark
+    // and takes the hard exit, exactly as it did before the cooperative path
+    // existed. See `core/terminate.zig`.
+    const spawned = blk: {
+        terminate.enterUninterruptibleWait();
+        defer terminate.leaveUninterruptibleWait();
+        break :blk std.process.run(allocator, rt.io, .{
+            .argv = argv_storage.items,
+            .cwd = .{ .path = cwd },
+            .environ_map = &env_map,
+            .stdout_limit = .limited(64 * 1024),
+            .stderr_limit = .limited(64 * 1024),
+            .timeout = .{ .duration = .{ .raw = .{ .nanoseconds = wait_ms * std.time.ns_per_ms }, .clock = .awake } },
+        });
+    };
+    const result = spawned catch |err| switch (err) {
         error.Timeout => {
             if (env_file) |f| {
                 _ = session_env.mergeEnvFile(allocator, f) catch 0;
@@ -5762,6 +5809,51 @@ fn runContractHookFor(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, settin
     defer alloc.free(cwd);
     try writeFileMakingDirs(tmp.dir, ".zcode/settings.json", settings_json);
     return run(alloc, .{ .event = event, .cwd = cwd, .tool_name = "Read", .tool_args = "x" });
+}
+
+test "bench-r26: a terminating process runs no hook other than SessionEnd" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+    var home_ov = try HomeOverride.install(alloc, root);
+    defer home_ov.deinit();
+    try tmp.dir.createDirPath(rt.io, "proj");
+
+    // headless.md, "Stop a run with SIGTERM": "While exiting, Claude Code
+    // starts no new tool call, sends no new model request, and runs no hook
+    // other than `SessionEnd`."
+    //
+    // The agent loop's round-boundary check cannot deliver this on its own: a
+    // SIGTERM lands mid-round, the handler kills the Bash process group, the
+    // tool call returns, and the `PostToolUse` dispatch for it happens BEFORE
+    // the loop looks at the flag. So the hook both ran when the docs say it
+    // does not, and blocked the exit for its own timeout -- up to the
+    // 10-minute `command` default -- while a supervisor waited for the process
+    // it had already signalled to go away.
+    //
+    // The hook here would `exit 2` and block the call if it ran at all, so a
+    // non-blocked, not-ran result is the assertion.
+    terminate.resetForTest();
+    defer terminate.resetForTest();
+    try testing.expect(!terminate.request(15));
+    try testing.expect(terminate.isRequested());
+
+    var during = try runContractHookFor(alloc, &tmp,
+        \\{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo 'nope' >&2; exit 2"}]}]}}
+    , .post_tool_use);
+    defer during.deinit(alloc);
+    try testing.expect(!during.ran);
+    try testing.expect(!during.blocked);
+
+    // ...and `SessionEnd` is the one exception the sentence names, which is the
+    // whole reason the handler returns instead of exiting.
+    var session_end = try runContractHookFor(alloc, &tmp,
+        \\{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"echo '{}'"}]}]}}
+    , .session_end);
+    defer session_end.deinit(alloc);
+    try testing.expect(session_end.ran);
 }
 
 test "hooks-04: decision block at exit 0 blocks with the reason" {

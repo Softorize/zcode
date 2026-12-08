@@ -2694,18 +2694,29 @@ pub fn runOutput(
     // the legacy text path alone, so a plain `--print --output-format json`
     // run told the model its command was "still running and this session
     // stays open for it until it exits" and then exited immediately.
-    defer detached_commands.awaitBeforeExit();
+    //
+    // ...and NOT for a run a SIGTERM stopped: "Claude Code then runs
+    // `SessionEnd` hooks and exits", with no clause that keeps it open for
+    // background work it was told to stop. The handler has already killed
+    // those process groups, so the wait would return anyway -- the condition
+    // states the contract rather than relying on that.
+    defer if (!terminate.isRequested()) detached_commands.awaitBeforeExit();
 
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
     // headless.md, "Stop a run with SIGTERM": "Claude Code leaves the turn
     // that was in progress unfinished and records no result for it. ... Claude
     // Code then runs `SessionEnd` hooks and exits." `runTurn` has returned, so
-    // its `defer runtime.deinit()` has already fired `SessionEnd`; exiting
+    // its `defer runtime.deinit()` has already fired `SessionEnd`; returning
     // here is what keeps the unfinished turn from being serialized as a
-    // result, and it deliberately skips the exit wait for background work --
-    // a stopped run does not stay open for it.
-    terminate.exitIfRequested();
+    // result.
+    //
+    // bench-r26 fix-up: returning, not `std.process.exit`. Everything between
+    // this frame and `main` still has teardown to do -- `mcp.deinit()`, the
+    // OTLP exporter's final flush, the audit logger -- and `main`'s
+    // first-registered defer is the single place the 143 leaves from. See
+    // `main.resolvedExitCode`.
+    if (terminate.isRequested()) return .error_during_execution;
     const result = &outcome.result;
 
     const denials = try buildPermissionDenials(allocator, outcome.tool_events);

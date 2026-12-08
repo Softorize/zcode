@@ -5480,7 +5480,21 @@ pub const AgentRuntime = struct {
                         // supplies context); a hard interrupt still records the
                         // standard INTERRUPT_MESSAGE the model is trained to
                         // recognise instead of a generic error blob.
-                        if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
+                        //
+                        // bench-r26: ...and a SIGTERM suppresses it too, which is
+                        // THE common way a stopped run gets here rather than the
+                        // round-boundary check above: the handler's
+                        // `killActiveChild` latches the provider cancel flag, so a
+                        // request in flight when the signal lands is guaranteed to
+                        // fail into this branch. headless.md: a stopped run
+                        // "records no result for it", and an appended
+                        // `[Request interrupted...]` assistant turn is a result --
+                        // one the `SessionEnd` hook reads back out of the
+                        // transcript. See `cancel_reason.recordsInterruption`.
+                        if (cancel_reason_mod.recordsInterruption(
+                            reporterCancelReason(reporter),
+                            terminate_mod.isRequested(),
+                        )) {
                             const cancelled_msg = try self.allocator.dupe(u8, messages_mod.INTERRUPT_MESSAGE);
                             try self.appendHistoryTurn(.assistant, cancelled_msg);
                             self.allocator.free(final_text);

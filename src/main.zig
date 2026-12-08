@@ -415,6 +415,25 @@ fn requestExitCode(code: u8) void {
     if (code != 0 and requested_exit_code == 0) requested_exit_code = code;
 }
 
+/// The status the process leaves with, resolved in `main`'s single exit defer.
+/// Zero means "exit normally", i.e. do not call `std.process.exit` at all.
+///
+/// bench-r26: a cooperative SIGTERM outranks whatever status the command
+/// recorded on its way out. headless.md, "Stop a run with SIGTERM": "Claude
+/// Code exits with code 143" -- not 1, and a stopped turn reports
+/// `error_during_execution`, which is exactly the terminal reason that makes
+/// the headless paths `requestExitCode(1)` first. `requestExitCode` cannot
+/// resolve this for itself: it never lowers OR raises, so the 1 that lands
+/// first would simply win. Decided here instead, where both inputs are known.
+///
+/// This also keeps `core/terminate.zig` out of the exit business entirely: the
+/// signal's whole point is to let the run unwind to the teardown that fires
+/// `SessionEnd`, and any exit nearer the command than this defer jumps over it.
+fn resolvedExitCode(terminated: bool, signal_code: u8, recorded: u8) u8 {
+    if (terminated) return signal_code;
+    return recorded;
+}
+
 const RETENTION_SUMMARY_FMT = "session retention: deleted={d} spared_live={d} errors={d} dirs_scanned={d} retention_days={d}";
 
 const RetentionLogLevel = enum { info, warn };
@@ -506,9 +525,23 @@ fn restoreTermAndExit(signo: std.posix.SIG) callconv(.c) void {
     // The two registries the hard path below also sweeps -- in-flight async
     // hooks and the long-lived stdio/MCP/LSP servers -- are deliberately NOT
     // swept here. The teardown this returns into shuts both down properly
-    // (`finalizeAsyncHooks`, `lsp_manager.shutdown`, the MCP client's own
-    // deinit), and killing an MCP server from here would break a `SessionEnd`
-    // hook of type `mcp_tool` before it ran.
+    // (`finalizeAsyncHooks`, `lsp_manager.shutdown`, and the MCP client's own
+    // deinit, which `main` -- not this function and not `dispatch` -- runs),
+    // and killing an MCP server from here would break a `SessionEnd` hook of
+    // type `mcp_tool` before it ran.
+    //
+    // What makes "return and let the loop notice" an honest trade is that the
+    // only waits it can land in are ones the three kills above actually end:
+    // a provider request and an `http`/`prompt`/`agent` hook are curl children
+    // `killActiveChild` reaches, and a Bash call is a process group
+    // `killActiveGroup` reaches. The two waits that are NOT reachable -- a
+    // synchronous `command` hook's `std.process.run` and an `mcp_tool` hook
+    // answered by a stdio server, both on the 10-minute default -- mark
+    // themselves with `terminate.enterUninterruptibleWait`, and `request`
+    // returns false for their duration so this falls through to the hard exit
+    // rather than ignoring a supervisor's `kill` for ten minutes. A hook
+    // dispatch that has not started yet is refused outright by
+    // `core/hooks.runDispatch`: "runs no hook other than `SessionEnd`".
     if (@backingInt(signo) == @backingInt(std.posix.SIG.TERM) and
         terminate.request(@intCast(@backingInt(signo) & 0xff)))
     {
@@ -1566,7 +1599,17 @@ pub fn main(init: std.process.Init) !void {
     // spawned stdio MCP servers), the audit logger, the browser bridge -- has
     // finished before the process carries the status out. See
     // `requested_exit_code`.
-    defer if (requested_exit_code != 0) std.process.exit(requested_exit_code);
+    //
+    // bench-r26: and the cooperative SIGTERM's 143 leaves from here too, for
+    // the same reason and the stronger one. `SessionEnd` fires from
+    // `AgentRuntime.deinit`, which is unwound by the defers BELOW this line, so
+    // an exit any nearer the command than this one skips the very hook the
+    // signal path exists to run. See `resolvedExitCode` and
+    // `core/terminate.zig`.
+    defer {
+        const code = resolvedExitCode(terminate.isRequested(), terminate.exitCode(), requested_exit_code);
+        if (code != 0) std.process.exit(code);
+    }
 
     defer tool_dispatch.deinitCronStore();
     // regression fix: core/env.zig's in-process override map (populated by
@@ -3077,16 +3120,15 @@ fn dispatch(
     const yolo_mode = opts.yolo;
     const auto_approve_high = opts.approve_high or yolo_mode;
 
-    // The exit half of the cooperative SIGTERM path, for every command at
-    // once. headless.md, "Stop a run with SIGTERM": "Claude Code exits with
-    // code 143 ... Claude Code then runs `SessionEnd` hooks and exits."
-    //
-    // Registered first, so it runs LAST: by the time it fires, every `defer`
-    // of every run path below has unwound -- the `AgentRuntime.deinit` that
-    // fires `SessionEnd` included -- which is the whole reason the signal
-    // handler returns instead of exiting. A run that was never terminated
-    // leaves this a no-op. See `core/terminate.zig`.
-    defer terminate.exitIfRequested();
+    // NOTE: the cooperative SIGTERM's exit does NOT happen in this function.
+    // headless.md, "Stop a run with SIGTERM": "Claude Code then runs
+    // `SessionEnd` hooks and exits" -- and `SessionEnd` fires from
+    // `AgentRuntime.deinit`, unwound by defers that `main` registered BEFORE it
+    // called `dispatch`, so an exit from here (even from a first-registered
+    // `defer`) skips the hook plus `mcp.deinit()`, the OTLP flush and the audit
+    // teardown. The branches below record the status by returning early; the
+    // one `std.process.exit` lives in `main`'s own first defer. See
+    // `resolvedExitCode` and `core/terminate.zig`.
 
     // phase-26 daemon-background-01: `--bg`/`--background` detaches a
     // session-running command instead of executing it in this process. Only
@@ -3163,9 +3205,11 @@ fn dispatch(
             defer one_shot.deinit(allocator);
             // A SIGTERM stopped the run. `runOneShot` has returned, so its
             // `defer runtime.deinit()` has already fired `SessionEnd`, and
-            // exiting before the body is written is the "records no result for
-            // it" half of headless.md's SIGTERM contract.
-            terminate.exitIfRequested();
+            // returning before the body is written is the "records no result
+            // for it" half of headless.md's SIGTERM contract. Returning rather
+            // than exiting: `main`'s teardown defers still have to run, and
+            // `main`'s first defer is what carries the 143 out.
+            if (terminate.isRequested()) return;
             // headless-sdk-02: `--no-session-persistence` used to be a silent
             // no-op here -- this LEGACY plain-text `--print` path (no
             // --output-format json|stream-json) never routed through
@@ -3214,8 +3258,8 @@ fn dispatch(
             };
             var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, exec_prompt, true, auto_approve_high, opts.strict, yolo_mode, opts.agent);
             defer one_shot.deinit(allocator);
-            // See the identical call in the .run branch above.
-            terminate.exitIfRequested();
+            // See the identical check in the .run branch above.
+            if (terminate.isRequested()) return;
             // headless-sdk-02: see the identical comment in the .run branch above.
             if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
             try stdout.writeAll(one_shot.body);
@@ -3592,8 +3636,8 @@ fn dispatch(
                 };
                 var one_shot = try session_mgmt.runOneShot(allocator, cwd, cfg, policy, audit, store, mcp, browser, prompt, false, auto_approve_high, opts.strict, yolo_mode, opts.agent);
                 defer one_shot.deinit(allocator);
-                // See the identical call in the .run branch above.
-                terminate.exitIfRequested();
+                // See the identical check in the .run branch above.
+                if (terminate.isRequested()) return;
                 if (opts.no_session_persistence) sdk_headless.removeSessionArtifacts(allocator, store, one_shot.session_id);
                 // See the `.run` branch: each turn's result with text output.
                 for (one_shot.prior_bodies) |prior| try renderOneShotText(allocator, stdout, prior);
@@ -5393,6 +5437,33 @@ test "cli-repl-sessions-02: a non-zero status is recorded, not exited on" {
     try testing.expect(sdk_headless.mapTerminalReason(.max_turns).subtype.isError());
     try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
     try testing.expect(!sdk_headless.mapTerminalReason(.completed).subtype.isError());
+}
+
+test "bench-r26: a cooperative SIGTERM exits 143 from main's defer, not from dispatch" {
+    // The regression this guards is the one `requested_exit_code` above was
+    // introduced to undo, re-entered through the SIGTERM path: an
+    // `exitIfRequested()` helper called from inside `dispatch` (and from
+    // `sdk/headless.runOutput`) skipped every teardown defer `main` registered
+    // before it -- `mcp.deinit()`, the OTLP exporter's final flush, the audit
+    // logger -- and, worse for this path, the `AgentRuntime.deinit` that fires
+    // the `SessionEnd` hook the cooperative handler exists to reach. There is
+    // one `std.process.exit` for a terminated run and it is `main`'s
+    // first-registered defer, which resolves the status with this function.
+    //
+    // A stopped turn reports `.aborted`, whose subtype IS an error, so the
+    // headless paths call `requestExitCode(1)` on the way out. 143 has to
+    // outrank it: headless.md says "Claude Code exits with code 143", and
+    // `requestExitCode` cannot decide this for itself because it neither lowers
+    // nor raises -- whichever status landed first would simply win.
+    try testing.expect(sdk_headless.mapTerminalReason(.aborted).subtype.isError());
+    try testing.expectEqual(@as(u8, 143), resolvedExitCode(true, 143, 1));
+    try testing.expectEqual(@as(u8, 143), resolvedExitCode(true, 143, 0));
+    // SIGHUP is 129, not a hard-coded 143.
+    try testing.expectEqual(@as(u8, 129), resolvedExitCode(true, 129, 2));
+    // A run nothing terminated is unchanged: the recorded status, and zero
+    // means "return from `main` normally" rather than `exit(0)`.
+    try testing.expectEqual(@as(u8, 1), resolvedExitCode(false, 143, 1));
+    try testing.expectEqual(@as(u8, 0), resolvedExitCode(false, 143, 0));
 }
 
 test "bench-r2: a refused bypass lands in the mode its warning names" {

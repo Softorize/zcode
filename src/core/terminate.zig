@@ -22,9 +22,20 @@
 //! The split this module encodes: the handler RECORDS the request (two atomic
 //! stores) and the agent loop OBSERVES it at a round boundary, unwinding
 //! through the ordinary `AgentRuntime.deinit` that already fires `SessionEnd`,
-//! after which the top-level caller exits 143. Same shape as the SDK
+//! after which `main`'s first-registered defer exits 143. Same shape as the SDK
 //! `interrupt` control request and the Escape-key cancel, and the same safe
 //! point.
+//!
+//! Note what this module deliberately does NOT own: the exit itself. There is
+//! exactly one `std.process.exit` for a terminated run, and it lives in
+//! `main`'s first-registered (therefore last-to-run) defer alongside
+//! `requested_exit_code`. An `exitIfRequested()` helper called from inside
+//! `dispatch` is the one shape that cannot work here: it would skip every
+//! teardown defer `main` registered before the call -- `mcp.deinit()` (the only
+//! non-error path that kills a spawned stdio MCP server), the OTLP exporter's
+//! final flush, the audit logger -- which is exactly the regression
+//! `requested_exit_code` was introduced to undo, and it would jump over the
+//! `SessionEnd` the whole mechanism exists to run.
 //!
 //! `arm`/`disarm` exist because "return from the handler and let the loop
 //! notice" is only safe while a loop is in fact looking. A SIGTERM that lands
@@ -34,12 +45,29 @@
 //! span it polls and the handler falls back to the hard exit everywhere else.
 //! A SECOND SIGTERM also takes the hard exit: a supervisor that escalates has
 //! to be able to.
+//!
+//! `enterUninterruptibleWait`/`leaveUninterruptibleWait` are the second half of
+//! that honesty. An armed span is not uniformly pollable: inside it the agent
+//! can be parked in a blocking wait that nothing the handler can reach will
+//! end, and the next poll is only after the wait returns. A synchronous
+//! `command` hook is the worst case -- `std.process.run` with the 10-minute
+//! `command` default and no pid the handler can see -- and an `mcp_tool` hook
+//! served by a stdio server is the same shape. Deferring the exit there turns
+//! one `kill -TERM` into a ten-minute hang for a supervisor that sends one
+//! signal and waits, where the old handler exited at once. So those waits
+//! declare themselves and the handler keeps the hard exit for their duration.
+//! (The other blocking waits inside an armed span ARE reachable: a provider
+//! request, an `http`/`prompt`/`agent` hook and an HTTP MCP server all run
+//! through `providers/common`'s curl child, which `killActiveChild` ends, and a
+//! Bash tool call runs in a process group `killActiveGroup` ends.)
 
 const std = @import("std");
 
 /// Set once, by the signal handler, when termination has been requested.
 /// Loaded at every round boundary of the agent loop (see
-/// `agent_runtime.handlePromptDetailedWithReporter`) and by `exitIfRequested`.
+/// `agent_runtime.handlePromptDetailedWithReporter`), by the hook funnel that
+/// refuses every hook but `SessionEnd` while exiting, and by `main`'s single
+/// exit defer.
 var requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// The signal number that asked for the exit, so the status is
@@ -66,19 +94,49 @@ pub fn isArmed() bool {
     return armed.load(.acquire) > 0;
 }
 
+/// How many nested blocking waits are in flight that no signal-reachable kill
+/// can unblock, so the next `isRequested` poll is an unbounded time away. A
+/// counter for the same reason `armed` is one: hook dispatches nest (a
+/// `SessionEnd` hook runs while a turn's span is still armed).
+var uninterruptible: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+/// Declare that the caller is about to block for up to its own timeout with no
+/// handle the signal handler can use to cut the wait short. Pair with
+/// `leaveUninterruptibleWait`. While one of these is in flight the handler
+/// takes the hard exit, because the cooperative path's promise -- "the loop
+/// notices promptly" -- is not true here. See this file's header.
+pub fn enterUninterruptibleWait() void {
+    _ = uninterruptible.fetchAdd(1, .acq_rel);
+}
+
+pub fn leaveUninterruptibleWait() void {
+    _ = uninterruptible.fetchSub(1, .acq_rel);
+}
+
+/// True while at least one such wait is in flight.
+pub fn inUninterruptibleWait() bool {
+    return uninterruptible.load(.acquire) > 0;
+}
+
 /// Record a termination request from a signal handler, and say whether the
 /// handler may RETURN and leave the exit to the agent loop.
 ///
-/// Async-signal-safe: two atomic stores and one atomic load, no allocation, no
-/// locks, no reentrant library calls. False means "exit from the handler, as
-/// before" -- either nothing is watching the flag, or this is the second
-/// signal and the first was not acted on fast enough.
+/// Async-signal-safe: two atomic stores and three atomic loads, no allocation,
+/// no locks, no reentrant library calls. False means "exit from the handler, as
+/// before" -- nothing is watching the flag, or the watcher is parked in a wait
+/// the handler cannot cut short, or this is the second signal and the first was
+/// not acted on fast enough.
 pub fn request(signo: u8) bool {
     // Store the signal number before the flag so an observer that sees the
     // flag set also sees the status it should exit with.
     exit_signo.store(signo, .release);
     const was_already_requested = requested.swap(true, .acq_rel);
     if (was_already_requested) return false;
+    // An armed span that is parked in a wait nothing here can end would not
+    // notice for up to that wait's whole timeout -- ten minutes for a
+    // synchronous `command` hook. A supervisor that sends one SIGTERM and waits
+    // has to see the process go away, so that case keeps the hard exit.
+    if (inUninterruptibleWait()) return false;
     return isArmed();
 }
 
@@ -94,25 +152,14 @@ pub fn exitCode() u8 {
     return 128 +% exit_signo.load(.acquire);
 }
 
-/// Exit with the recorded status if a cooperative termination was requested,
-/// and return otherwise.
-///
-/// Called from the top-level dispatch, once every `defer` of the run has run
-/// -- which is what makes this the line AFTER `SessionEnd`, not instead of it.
-/// It must not be called while a runtime is still alive, or the hook the whole
-/// mechanism exists for is the thing that gets skipped.
-pub fn exitIfRequested() void {
-    if (!isRequested()) return;
-    std.process.exit(exitCode());
-}
-
-/// Tests only: put the module back to its start-of-process state. The three
+/// Tests only: put the module back to its start-of-process state. The four
 /// cells are process-global, so a test that sets them has to clear them or the
 /// next test in the same binary inherits a terminating process.
 pub fn resetForTest() void {
     requested.store(false, .release);
     exit_signo.store(0, .release);
     armed.store(0, .release);
+    uninterruptible.store(0, .release);
 }
 
 const testing = std.testing;
@@ -160,6 +207,51 @@ test "the exit status is 128 + signo, not a hard-coded 143" {
 
     try testing.expect(!request(1)); // SIGHUP
     try testing.expectEqual(@as(u8, 129), exitCode());
+}
+
+test "a SIGTERM inside an uninterruptible wait takes the hard exit" {
+    resetForTest();
+    defer resetForTest();
+
+    arm();
+    defer disarm();
+    // A synchronous `command` hook is in flight: `std.process.run` with the
+    // 10-minute `command` default and no pid the handler can reach. Deferring
+    // the exit here would make one `kill -TERM` a ten-minute hang for a
+    // supervisor that sends one signal and waits, where the old handler exited
+    // at once.
+    enterUninterruptibleWait();
+    try testing.expect(inUninterruptibleWait());
+    try testing.expect(!request(15));
+    leaveUninterruptibleWait();
+    try testing.expect(!inUninterruptibleWait());
+}
+
+test "an uninterruptible wait that has finished is back on the cooperative path" {
+    resetForTest();
+    defer resetForTest();
+
+    arm();
+    defer disarm();
+    enterUninterruptibleWait();
+    leaveUninterruptibleWait();
+    try testing.expect(request(15));
+}
+
+test "uninterruptible waits nest: an inner leave does not clear the outer one" {
+    resetForTest();
+    defer resetForTest();
+
+    // A `SessionEnd` hook dispatch runs while the turn's own span is still
+    // marked, so these have to count rather than latch.
+    enterUninterruptibleWait();
+    {
+        enterUninterruptibleWait();
+        leaveUninterruptibleWait();
+    }
+    try testing.expect(inUninterruptibleWait());
+    leaveUninterruptibleWait();
+    try testing.expect(!inUninterruptibleWait());
 }
 
 test "arming nests: an inner span's disarm does not disarm the outer one" {

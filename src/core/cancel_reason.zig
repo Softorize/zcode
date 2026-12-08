@@ -43,6 +43,42 @@ pub fn suppressInterruptionMessage(r: CancelReason) bool {
     return r == .submit_interrupt;
 }
 
+/// Whether a cancelled turn records the standalone interruption turn at all --
+/// the `[Request interrupted...]` assistant message appended to the history and
+/// handed out as the turn's final text.
+///
+/// bench-r26: the cancel reason is not the only input. headless.md, "Stop a run
+/// with SIGTERM": "Claude Code leaves the turn that was in progress unfinished
+/// and **records no result for it**." A SIGTERM'd run reaches the cancel path
+/// almost every time rather than the agent loop's round-boundary check, because
+/// the signal handler calls `killActiveChild`, which latches the provider cancel
+/// flag -- so a request in flight is guaranteed to fail into this branch. With
+/// the reason alone deciding, a stopped process synthesized an assistant turn
+/// that the `SessionEnd` hook then read out of the transcript as the turn's
+/// result: precisely the "no result" the docs rule out.
+///
+/// `process_terminating` is `terminate.isRequested()` at the call site. It wins
+/// over the reason, which for a headless run (no reporter) is always `.hard`.
+pub fn recordsInterruption(r: CancelReason, process_terminating: bool) bool {
+    if (process_terminating) return false;
+    return !suppressInterruptionMessage(r);
+}
+
+test "bench-r26: a terminating process records no interruption turn, whatever the reason" {
+    // A headless run has no reporter, so `reporterCancelReason` is `.hard` --
+    // the one reason that otherwise always records the message.
+    try std.testing.expect(!recordsInterruption(.hard, true));
+    try std.testing.expect(!recordsInterruption(.submit_interrupt, true));
+    try std.testing.expect(!recordsInterruption(.none, true));
+
+    // An ordinary cancel is unchanged: Esc-Esc / Ctrl+C still records the turn
+    // the model is trained to recognise, and a submit-interrupt still suppresses
+    // it because the queued message supplies the context.
+    try std.testing.expect(recordsInterruption(.hard, false));
+    try std.testing.expect(recordsInterruption(.none, false));
+    try std.testing.expect(!recordsInterruption(.submit_interrupt, false));
+}
+
 test "suppressInterruptionMessage only true for submit_interrupt" {
     try std.testing.expect(suppressInterruptionMessage(.submit_interrupt));
     try std.testing.expect(!suppressInterruptionMessage(.hard));
