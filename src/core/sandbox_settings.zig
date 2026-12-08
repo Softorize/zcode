@@ -277,6 +277,15 @@ pub const Policy = struct {
     /// settings file, so `isEmpty` ignores it -- a session with no `sandbox`
     /// key at all still has protected paths, and counting them would make
     /// "nothing configured" permanently false.
+    ///
+    /// A FLOOR, not the whole deny set. This is collected once, by `load`,
+    /// from the launch working directory, and a session's writable roots move
+    /// after that: `EnterWorktree` repoints the working directory at a
+    /// worktree, and `--add-dir` /`permissions.additionalDirectories` roots
+    /// are granted write beside it. The backends therefore ADD the groups
+    /// anchored on the roots they are actually granting, per command --
+    /// `tools/shell.zig`'s `protectedWritePathsForCall`. What stays here is
+    /// the part no root implies, above all the config homes.
     protected_write_paths: []const []const u8 = &.{},
     /// `sandbox.filesystem.disabled`, verbatim: "Skip filesystem isolation
     /// while keeping network isolation. Sandboxed commands get unrestricted

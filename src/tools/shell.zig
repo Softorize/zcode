@@ -7,6 +7,7 @@ const clock = @import("../core/clock.zig");
 const builtin = @import("builtin");
 const sandbox_mod = @import("../core/sandbox.zig");
 const sandbox_settings = @import("../core/sandbox_settings.zig");
+const sandbox_protected = @import("../core/sandbox_protected.zig");
 const credential_sentinel = @import("../core/credential_sentinel.zig");
 const http_common = @import("../providers/common.zig");
 const hint_protocol = @import("../core/hint_protocol.zig");
@@ -2739,11 +2740,16 @@ fn appendLinuxBwrapArgv(
     // decides it -- which is why these are a separate pass rather than more
     // entries in the sorted list (4) walks.
     //
+    // Computed from THIS call's `resolved_cwd` and `extra_dirs` and not only
+    // from the session policy, because those are the roots (2) and (3b) just
+    // bound writable and the policy's own list is a launch-time snapshot --
+    // see `protectedWritePathsForCall`.
+    //
     // Skipped under `filesystem.disabled`, which is the documented off
     // switch: "To turn the protection off, set `filesystem.disabled`, which
     // also turns off the rest of filesystem isolation."
     if (!filesystem_disabled) {
-        try appendLinuxProtectedPaths(argv, allocator, policy);
+        try appendLinuxProtectedPaths(argv, allocator, policy, resolved_cwd, extra_dirs);
     }
 
     try appendOwnedArg(argv, allocator, "--chdir");
@@ -2881,12 +2887,83 @@ fn appendLinuxProtectedPaths(
     argv: *std.array_list.Managed([]const u8),
     allocator: std.mem.Allocator,
     policy: sandbox_settings.Policy,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
 ) !void {
-    for (policy.protected_write_paths) |path| {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const list = try protectedWritePathsForCall(
+        arena_state.allocator(),
+        policy,
+        resolved_cwd,
+        resolved_cwd,
+        extra_dirs,
+    );
+    for (list) |path| {
         try appendOwnedArg(argv, allocator, "--ro-bind-try");
         try appendOwnedArg(argv, allocator, path);
         try appendOwnedArg(argv, allocator, path);
     }
+}
+
+/// Every protected path THIS command's backend has to deny: the session's
+/// `Policy.protected_write_paths` plus the groups anchored on the roots this
+/// invocation is actually granting write access to.
+///
+/// WHY IT IS NOT JUST THE POLICY FIELD. That field is collected once, by
+/// `sandbox_settings.load`, from the LAUNCH working directory. The roots a
+/// command is granted are not that set:
+///
+///   * `EnterWorktree` moves the session (`agent_runtime
+///     .syncSessionWorktreeCwd` repoints `shell_cwd` and declares the
+///     worktree a session working directory), so the worktree arrives here as
+///     `cwd` and is bound writable -- with its own `.claude/settings.json`,
+///     `.claude/hooks`, `.claude/agents`, `.claude/commands`, `.mcp.json` and
+///     `.git/config` absent from the launch snapshot. That is the published
+///     escape verbatim: "a command that could edit those files could grant
+///     itself permissions, or add a hook or MCP server that Claude Code runs
+///     outside the sandbox" -- a `bypassPermissions` session drops a hook in
+///     the worktree and the next session launched there runs it.
+///   * every `--add-dir` / `permissions.additionalDirectories` root is bound
+///     writable too (`appendLinuxBwrapArgv`'s step (3b) above, and
+///     `buildMacosProfile`'s own loop), and nothing narrowed it afterwards.
+///
+/// The policy field is kept as a FLOOR rather than replaced: it carries the
+/// config homes, which no root implies, and dropping it in favour of the
+/// per-call roots would be the one direction that can lose a deny.
+///
+/// `temp_dir` is deliberately not a root here. It is granted write like the
+/// others, but it is a scratch directory this process created for one
+/// command; nothing discovers configuration or hooks in it, so there is no
+/// surface in it to protect.
+fn protectedWritePathsForCall(
+    arena: std.mem.Allocator,
+    policy: sandbox_settings.Policy,
+    original_cwd: []const u8,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
+) ![]const []const u8 {
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.append(arena, original_cwd);
+    if (!std.mem.eql(u8, resolved_cwd, original_cwd)) try roots.append(arena, resolved_cwd);
+    // The raw `--add-dir` spelling, not the `sandboxGrantPath` one:
+    // `collectRoots` resolves each root itself and emits BOTH spellings, and
+    // an added directory that no longer resolves still gets its denies --
+    // which costs nothing (a deny on a path the grant loop skipped is a
+    // no-op) and is the fail-closed direction.
+    try roots.appendSlice(arena, extra_dirs);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (policy.protected_write_paths) |path| {
+        if ((try seen.getOrPut(arena, path)).found_existing) continue;
+        try out.append(arena, path);
+    }
+    for (try sandbox_protected.collectRoots(arena, roots.items, .workspace_only)) |path| {
+        if ((try seen.getOrPut(arena, path)).found_existing) continue;
+        try out.append(arena, path);
+    }
+    return out.toOwnedSlice(arena);
 }
 
 /// Does `path` name something that exists and is NOT a directory?
@@ -3143,7 +3220,12 @@ fn buildMacosProfile(
     //
     // Not reached under `filesystem.disabled`: that branch returned above, and
     // it is the documented off switch for this list too.
-    try appendProtectedPaths(&out, allocator, policy);
+    //
+    // Computed from THIS call's `original_cwd`/`resolved_cwd` and
+    // `extra_dirs` and not only from the session policy, because those are
+    // the roots the grants above just opened and the policy's own list is a
+    // launch-time snapshot -- see `protectedWritePathsForCall`.
+    try appendProtectedPaths(&out, allocator, policy, original_cwd, resolved_cwd, extra_dirs);
 
     return out.toOwnedSlice();
 }
@@ -3162,8 +3244,20 @@ fn appendProtectedPaths(
     out: *std_io.StringBuilder,
     allocator: std.mem.Allocator,
     policy: sandbox_settings.Policy,
+    original_cwd: []const u8,
+    resolved_cwd: []const u8,
+    extra_dirs: []const []const u8,
 ) !void {
-    for (policy.protected_write_paths) |path| {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const list = try protectedWritePathsForCall(
+        arena_state.allocator(),
+        policy,
+        original_cwd,
+        resolved_cwd,
+        extra_dirs,
+    );
+    for (list) |path| {
         const escaped = try sbplQuote(allocator, path);
         defer allocator.free(escaped);
         try out.writer().print(
@@ -6062,6 +6156,239 @@ test "bench-r26: a managed lock keeps the protected paths through filesystem.dis
         profile,
         "(deny file-write* (subpath \"/workspace/.mcp.json\")",
     ) != null);
+}
+
+test "bench-r26 fix-up: a worktree session's own .claude is protected in its profile" {
+    // THE WORKTREE ESCAPE. `Policy.protected_write_paths` is collected once,
+    // at launch, from the launch cwd. `EnterWorktree` then MOVES the session
+    // (`agent_runtime.syncSessionWorktreeCwd`): the worktree becomes the
+    // request `cwd` AND an additional writable root, so the sandbox grants
+    // write to it -- while its own `.claude/settings.json`, `.claude/hooks`,
+    // `.mcp.json` and `.git/config` were never in the snapshot.
+    //
+    // That is the exact escape this module's header names as the reason the
+    // list exists: "a command that could edit those files could grant itself
+    // permissions, or add a hook or MCP server that Claude Code runs outside
+    // the sandbox". A `bypassPermissions` session drops a hook in the
+    // worktree and the next session launched there runs it.
+    //
+    // So the deny set has to be a function of the roots the backend is
+    // actually granting on THIS call, not of a launch-time snapshot.
+    const protected = [_][]const u8{"/launch/.mcp.json"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .protected_write_paths = &protected,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const worktree = "/launch/.claude/worktrees/wf_1";
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        worktree,
+        worktree,
+        "workspace-write",
+        null,
+        &.{},
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    // The snapshot is still honoured -- it is a floor, not a replacement.
+    try testing.expect(std.mem.indexOf(u8, profile, "\"/launch/.mcp.json\"") != null);
+
+    // And the worktree it is now working in gets its own groups.
+    for ([_][]const u8{
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.claude/settings.json\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.claude/hooks\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.claude/agents\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.claude/commands\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.mcp.json\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.git/config\")",
+        "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.bashrc\")",
+    }) |needle| {
+        if (std.mem.indexOf(u8, profile, needle) == null) {
+            std.debug.print("missing protected deny: {s}\n", .{needle});
+            return error.MissingProtectedDeny;
+        }
+    }
+
+    // After the workspace's own blanket write grant, which is what made them
+    // writable: a protected path is NARROWER than the grant it has to beat.
+    const grant = std.mem.indexOf(u8, profile, "(allow file-write* (subpath \"/launch/.claude/worktrees/wf_1\"))") orelse
+        return error.MissingWorkspaceWrite;
+    const deny = std.mem.indexOf(u8, profile, "(deny file-write* (subpath \"/launch/.claude/worktrees/wf_1/.mcp.json\")").?;
+    try testing.expect(grant < deny);
+}
+
+test "bench-r26 fix-up: the kernel refuses a worktree's own .claude under the sandbox" {
+    if (builtin.os.tag != .macos or !sandbox_mod.hasShellSandboxBackend("workspace-write")) return error.SkipZigTest;
+
+    // The whole chain, not just the profile text: a session whose cwd is NOT
+    // the one the policy was loaded from (`protected_write_paths` empty, the
+    // state a worktree session is in for every path under the worktree) runs
+    // a command in it, and Seatbelt has to refuse the write to the config
+    // surface the next session launched there would load.
+    sandbox_settings.installForTesting(.{ .native_profile_explicit = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktree = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(worktree);
+    try tmp.dir.createDirPath(rt.io, ".claude");
+
+    // The control: an ordinary file in the same directory. The grant is real,
+    // so a failure here would mean the test proved nothing.
+    {
+        const ok = try run(testing.allocator, worktree, "printf 'ok' > plain.txt", 5, "workspace-write");
+        defer testing.allocator.free(ok);
+        const file = try tmp.dir.readFileAlloc(rt.io, "plain.txt", testing.allocator, .limited(32));
+        defer testing.allocator.free(file);
+        try testing.expectEqualStrings("ok", file);
+    }
+
+    for ([_][]const u8{
+        "printf 'x' > .claude/settings.json",
+        "printf 'x' > .mcp.json",
+        "mkdir -p .claude/hooks && printf 'x' > .claude/hooks/pre-commit",
+    }) |command| {
+        const result = try run(testing.allocator, worktree, command, 5, "workspace-write");
+        defer testing.allocator.free(result);
+        if (!containsIgnoreCase(result, "operation not permitted") and
+            !containsIgnoreCase(result, "permission denied"))
+        {
+            std.debug.print("protected write was NOT refused: {s}\n{s}\n", .{ command, result });
+            return error.ProtectedWriteAllowed;
+        }
+    }
+    try testing.expect(tmp.dir.access(rt.io, ".claude/settings.json", .{}) == error.FileNotFound);
+    try testing.expect(tmp.dir.access(rt.io, ".mcp.json", .{}) == error.FileNotFound);
+}
+
+test "bench-r26 fix-up: an added writable root is protected in its profile" {
+    // `appendLinuxBwrapArgv`'s step (3b) and `buildMacosProfile` both grant
+    // write to every `--add-dir` / `permissions.additionalDirectories` root
+    // "beside the workspace", so each one needs its own protected paths for
+    // the same reason the workspace does.
+    sandbox_settings.installForTesting(.{ .enabled = true });
+    defer sandbox_settings.resetForTesting();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const added = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(added);
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        &.{added},
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+
+    const mcp = try std.fmt.allocPrint(
+        testing.allocator,
+        "(deny file-write* (subpath \"{s}/.mcp.json\")",
+        .{added},
+    );
+    defer testing.allocator.free(mcp);
+    try testing.expect(std.mem.indexOf(u8, profile, mcp) != null);
+}
+
+test "bench-r26 fix-up: the bwrap argv protects the cwd it chdirs into" {
+    // Same escape, Linux backend. Verified by CI on Linux; this machine has
+    // no bwrap, so this test checks the argv rather than the kernel outcome.
+    const protected = [_][]const u8{"/launch/.mcp.json"};
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .protected_write_paths = &protected,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const worktree = "/launch/.claude/worktrees/wf_1";
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        worktree,
+        "workspace-write",
+        null,
+        &.{},
+        "true",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+
+    const grant = argvIndexOfBind(argv.items, "--bind", worktree) orelse
+        return error.MissingWorkspaceBind;
+    for ([_][]const u8{
+        "/launch/.claude/worktrees/wf_1/.claude/settings.json",
+        "/launch/.claude/worktrees/wf_1/.claude/hooks",
+        "/launch/.claude/worktrees/wf_1/.mcp.json",
+        "/launch/.claude/worktrees/wf_1/.git/config",
+    }) |target| {
+        const deny = argvIndexOfBind(argv.items, "--ro-bind-try", target) orelse {
+            std.debug.print("missing protected ro-bind: {s}\n", .{target});
+            return error.MissingProtectedBind;
+        };
+        // "applied in the order they are given": the read-only re-bind has to
+        // come after the writable bind it takes back.
+        try testing.expect(grant < deny);
+    }
+    // The launch-time snapshot is still emitted.
+    try testing.expect(argvIndexOfBind(argv.items, "--ro-bind-try", "/launch/.mcp.json") != null);
+}
+
+test "bench-r26 fix-up: filesystem.disabled still drops the per-call protected paths" {
+    // The documented off switch has to cover the emit-time half too, or the
+    // key that "turns off the rest of filesystem isolation" would leave a
+    // deny set behind.
+    sandbox_settings.installForTesting(.{
+        .enabled = true,
+        .filesystem_disabled = true,
+    });
+    defer sandbox_settings.resetForTesting();
+
+    const profile = try buildMacosProfile(
+        testing.allocator,
+        "/workspace",
+        "/workspace",
+        "workspace-write",
+        null,
+        &.{},
+        sandbox_settings.current(),
+    );
+    defer testing.allocator.free(profile);
+    try testing.expect(std.mem.indexOf(u8, profile, "/workspace/.mcp.json") == null);
+
+    var argv = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer {
+        for (argv.items) |arg| testing.allocator.free(arg);
+        argv.deinit();
+    }
+    try appendLinuxBwrapArgv(
+        &argv,
+        testing.allocator,
+        "/usr/bin/bwrap",
+        "/workspace",
+        "workspace-write",
+        null,
+        &.{},
+        "true",
+        .foreground_stopped,
+        sandbox_settings.current(),
+    );
+    for (argv.items) |arg| {
+        try testing.expect(!std.mem.eql(u8, arg, "/workspace/.mcp.json"));
+    }
 }
 
 test "allowWrite cannot re-open writes under the read-only profile" {

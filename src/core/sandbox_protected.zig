@@ -32,6 +32,19 @@
 //! `.claude` deny, so any ordering that sorted the two together would let the
 //! grant win.
 //!
+//! A FUNCTION OF THE ROOTS, NOT A LAUNCH-TIME SNAPSHOT. Every group but the
+//! config homes is anchored on a directory the sandbox grants write to, and a
+//! session's set of those MOVES: `EnterWorktree` repoints the working
+//! directory at a worktree, and `--add-dir` /
+//! `permissions.additionalDirectories` roots are granted beside it. So
+//! `collectRoots` takes the roots the backend is actually granting and
+//! `tools/shell.zig` calls it per command, with
+//! `sandbox_settings.Policy.protected_write_paths` kept as the floor that
+//! carries the config homes. Collected once from the launch directory
+//! instead, the list would leave a worktree's own `.claude/settings.json` and
+//! `.claude/hooks` writable -- which is this file's own reason for existing,
+//! quoted above, aimed at the next session launched in that worktree.
+//!
 //! THE ONE OFF SWITCH is the documented one: "To turn the protection off, set
 //! `filesystem.disabled`, which also turns off the rest of filesystem
 //! isolation." So these entries share the lifetime of the `sandbox.filesystem`
@@ -118,48 +131,113 @@ const workdir_bare_repo_always = [_][]const u8{
     "refs",
 };
 
-/// Collect every protected path for a session rooted at `cwd`, as absolute
-/// paths with no trailing separator, allocated from `arena`.
+/// `collectRoots` for a session with ONE writable root, every group included.
+///
+/// This is `sandbox_settings.load`'s call: the launch workspace and the config
+/// homes, which become `Policy.protected_write_paths` -- the floor the
+/// backends then add this command's own roots to. See `collectRoots` for why
+/// one root is not the whole answer.
+pub fn collect(arena: std.mem.Allocator, cwd: []const u8) ![]const []const u8 {
+    return collectRoots(arena, &.{cwd}, .all);
+}
+
+/// Which of the published groups `collectRoots` emits.
+pub const Groups = enum {
+    /// All four: the config homes plus the three workspace-anchored groups
+    /// for every root.
+    all,
+    /// The three workspace-anchored groups only. For a caller that already
+    /// carries the config homes and is adding roots to a list that has them
+    /// -- `tools/shell.zig`, which emits `Policy.protected_write_paths` and
+    /// then the roots THIS command is granting.
+    workspace_only,
+};
+
+/// Collect every protected path for a session whose WRITABLE ROOTS are
+/// `roots`, as absolute paths with no trailing separator, allocated from
+/// `arena`.
+///
+/// WHY A LIST OF ROOTS AND NOT ONE WORKING DIRECTORY. A session grants write
+/// to more than one place, and the set moves during the session:
+///
+///   * `EnterWorktree` repoints the session at its worktree
+///     (`agent_runtime.syncSessionWorktreeCwd`), which becomes both the new
+///     request `cwd` and an additional writable root;
+///   * every `--add-dir` / `permissions.additionalDirectories` root is
+///     granted write "beside the workspace" by both backends.
+///
+/// A list collected once from the launch working directory protects exactly
+/// one of those, which leaves the worktree's own `.claude/settings.json`,
+/// `.claude/hooks` and `.mcp.json` writable by a sandboxed command -- the
+/// escape this module's header names as the reason the list exists. So the
+/// backends ask for the roots they are actually granting, at emit time.
 ///
 /// The list needs no ordering discipline of its own, unlike
-/// `sandbox_settings.broaderFirst`: every entry is a WRITE DENY, and two denies
-/// cannot disagree however they overlap. What matters is where the whole list
-/// goes -- after the configured policy -- which is the backends' job. There is
-/// no read half and no allow direction here.
+/// `sandbox_settings.broaderFirst`: every entry is a WRITE DENY, and two
+/// denies cannot disagree however they overlap. What matters is where the
+/// whole list goes -- after the configured policy -- which is the backends'
+/// job. There is no read half and no allow direction here.
 ///
-/// A path may appear twice (the config home is also an ancestor of a workspace
-/// inside it; a symlinked workspace is emitted at both spellings). A duplicate
-/// deny costs one line and changes nothing, so it is not worth de-duplicating.
-pub fn collect(arena: std.mem.Allocator, cwd: []const u8) ![]const []const u8 {
+/// A path can be produced twice (the config home is also an ancestor of a
+/// workspace inside it; a symlinked root is emitted at both spellings; two
+/// roots in the same repository share every ancestor above them). The
+/// returned list carries each distinct path once, in first-appearance order.
+pub fn collectRoots(
+    arena: std.mem.Allocator,
+    roots: []const []const u8,
+    groups: Groups,
+) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
 
-    // Group four: the config homes. Broadest and least cwd-dependent, so it
+    // Group four: the config homes. Broadest and least root-dependent, so it
     // goes first.
-    try appendConfigHomes(arena, &out);
+    if (groups == .all) try appendConfigHomes(arena, &out);
 
-    // Every other group is anchored on the workspace, and a relative `cwd`
-    // would make each entry a path the kernel resolves against the CHILD's
-    // working directory rather than the one the session meant. Callers hand
-    // this function a resolved absolute workspace; one that is not gets the
-    // config homes and nothing else, rather than a list of denies aimed at
-    // whatever `repo/.bashrc` happens to mean at exec time.
-    if (!std.fs.path.isAbsolute(cwd)) return out.toOwnedSlice(arena);
+    for (roots) |cwd| {
+        // Every other group is anchored on a root, and a relative one would
+        // make each entry a path the kernel resolves against the CHILD's
+        // working directory rather than the one the session meant. Callers
+        // hand this function resolved absolute roots; one that is not
+        // contributes nothing, rather than a list of denies aimed at whatever
+        // `repo/.bashrc` happens to mean at exec time.
+        if (!std.fs.path.isAbsolute(cwd)) continue;
 
-    try appendWorkspaceGroups(arena, &out, cwd);
+        try appendWorkspaceGroups(arena, &out, cwd);
 
-    // And again at the path the KERNEL resolves the workspace to, when the two
-    // spellings differ. Both backends match the resolved path -- the same
-    // reason `--add-dir /tmp/scratch` is granted as `/private/tmp/scratch` on
-    // macOS -- so a deny written only at the caller's spelling would match
-    // nothing when the workspace is reached through a symlink. Emitting both
-    // is the cheap, fail-closed answer: a duplicate deny costs a line.
-    var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (sandbox_mod.sandboxGrantPath(cwd, &resolve_buf)) |resolved| {
-        if (!std.mem.eql(u8, resolved, cwd)) {
-            try appendWorkspaceGroups(arena, &out, try arena.dupe(u8, resolved));
+        // And again at the path the KERNEL resolves the root to, when the two
+        // spellings differ. Both backends match the resolved path -- the same
+        // reason `--add-dir /tmp/scratch` is granted as
+        // `/private/tmp/scratch` on macOS -- so a deny written only at the
+        // caller's spelling would match nothing when the root is reached
+        // through a symlink. Emitting both is the cheap, fail-closed answer.
+        var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (sandbox_mod.sandboxGrantPath(cwd, &resolve_buf)) |resolved| {
+            if (!std.mem.eql(u8, resolved, cwd)) {
+                try appendWorkspaceGroups(arena, &out, try arena.dupe(u8, resolved));
+            }
         }
     }
 
+    return dedupe(arena, out.items);
+}
+
+/// Drop repeated entries, keeping first-appearance order.
+///
+/// One duplicate deny costs one line and changes nothing, which is why the
+/// single-root version of this list never bothered. With several roots it is
+/// no longer one line: two roots in the same repository walk the same
+/// ancestors to `/`, so every ancestor entry would be emitted once per root
+/// -- eight `.claude` members and `.mcp.json` per directory, per root, in an
+/// argv bwrap has to parse and a Seatbelt profile the kernel has to compile.
+fn dedupe(arena: std.mem.Allocator, items: []const []const u8) ![]const []const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.ensureTotalCapacity(arena, items.len);
+    for (items) |path| {
+        if ((try seen.getOrPut(arena, path)).found_existing) continue;
+        out.appendAssumeCapacity(path);
+    }
     return out.toOwnedSlice(arena);
 }
 
@@ -258,12 +336,15 @@ fn appendConfigHomes(arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) 
 /// -- or a `config` that is a plain FILE -- is what makes the pair look like a
 /// bare repository instead.
 ///
-/// The stat happens ONCE, when the policy is installed, not before every
-/// command. A `HEAD` that appears mid-session therefore does not protect
-/// `config`/`hooks` until the next one -- which on macOS cannot happen, since
-/// `HEAD` itself is in the unconditional group and Seatbelt denies creating
-/// it, and on Linux is the carve-out the published text already names ("On
-/// Linux and WSL2, a sandboxed command can create one where none exists").
+/// The stat happens where the caller calls: `sandbox_settings.load` runs it
+/// once for the launch workspace, and the backends re-run it per command for
+/// the roots they are granting, so a `HEAD` that appears mid-session is
+/// picked up by the next command rather than never. That also keeps the one
+/// remaining hole the published text already names: a `HEAD` created DURING a
+/// command is not protected for that command, which on macOS cannot happen at
+/// all (`HEAD` is in the unconditional group and Seatbelt denies creating it)
+/// and on Linux is the documented carve-out -- "On Linux and WSL2, a
+/// sandboxed command can create one where none exists".
 fn appendBareRepoConditionals(
     arena: std.mem.Allocator,
     out: *std.ArrayList([]const u8),
@@ -553,4 +634,60 @@ test "a relative cwd contributes no workspace-anchored entry" {
     for (list) |path| try testing.expect(std.fs.path.isAbsolute(path));
     try testing.expect(!listHas(list, "repo/.mcp.json"));
     try testing.expect(!listHas(list, "repo/.bashrc"));
+}
+
+test "bench-r26 fix-up: every writable root gets its own workspace groups" {
+    // A session has more than one writable root: the working directory, which
+    // MOVES when `EnterWorktree` repoints it, plus every `--add-dir` /
+    // `permissions.additionalDirectories` root. A list collected from one of
+    // them protects only that one, so the backends hand every root they are
+    // granting.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const list = try collectRoots(
+        arena,
+        &.{ "/work/repo", "/work/repo/.claude/worktrees/wf_1", "/srv/added" },
+        .workspace_only,
+    );
+
+    for ([_][]const u8{
+        "/work/repo/.mcp.json",
+        "/work/repo/.claude/settings.json",
+        "/work/repo/.claude/worktrees/wf_1/.mcp.json",
+        "/work/repo/.claude/worktrees/wf_1/.claude/settings.json",
+        "/work/repo/.claude/worktrees/wf_1/.claude/hooks",
+        "/work/repo/.claude/worktrees/wf_1/.git/config",
+        "/work/repo/.claude/worktrees/wf_1/.bashrc",
+        "/srv/added/.mcp.json",
+        "/srv/added/.claude/agents",
+        "/srv/added/.zshrc",
+    }) |path| {
+        if (!listHas(list, path)) {
+            std.debug.print("missing protected path: {s}\n", .{path});
+            return error.MissingProtectedPath;
+        }
+    }
+
+    // `workspace_only` leaves the config homes to the caller that already
+    // carries them, so this list is purely root-derived.
+    if (env_mod.getenv("HOME")) |home| {
+        if (home.len > 0) {
+            const claude_json = try std.fs.path.join(arena, &.{ home, ".claude.json" });
+            try testing.expect(!listHas(list, claude_json));
+        }
+    }
+
+    // Roots that share ancestors would otherwise emit the same ancestor
+    // entry once per root -- the worktree walk passes through `/work/repo`
+    // and `/work` on its way up.
+    for (list, 0..) |path, i| {
+        for (list[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, path, other)) {
+                std.debug.print("duplicate protected path: {s}\n", .{path});
+                return error.DuplicateProtectedPath;
+            }
+        }
+    }
 }
