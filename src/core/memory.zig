@@ -802,12 +802,25 @@ pub fn memoryDirPathPub(allocator: std.mem.Allocator) ![]u8 {
 pub fn memoryDirPathForCwd(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     var resolved = try paths.resolve(allocator);
     defer resolved.deinit(allocator);
-    if (paths.projectDirNameOverride()) |name| {
-        return std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects", name, "memory" });
-    }
-    const slug = try slugifyCwd(allocator, cwd);
-    defer allocator.free(slug);
-    return std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects", slug, "memory" });
+    const segment = try projectDirSegment(allocator, cwd);
+    defer allocator.free(segment);
+    return std.fs.path.join(allocator, &.{ resolved.zcode_home, "projects", segment, "memory" });
+}
+
+/// The ONE `projects/<project>` segment this run's auto memory lives under:
+/// `CLAUDE_CODE_PROJECT_DIR_NAME` when it names a usable directory, otherwise
+/// the cwd slug. Caller owns the returned slice.
+///
+/// Split out of `memoryDirPathForCwd` because it is not only a path-building
+/// detail any more. `core/path_safety_mode.zig` has to answer the same
+/// question to scope the protected-path auto-memory exception to this
+/// session's own project directory, and a second derivation of the segment
+/// there would be a security hole the moment the two drifted: the exception
+/// would be granted over a directory auto memory is not written to, which is
+/// some OTHER project's instruction directory.
+pub fn projectDirSegment(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    if (paths.projectDirNameOverride()) |name| return allocator.dupe(u8, name);
+    return slugifyCwd(allocator, cwd);
 }
 
 /// Sanitize an absolute cwd into the reference's per-project directory slug:

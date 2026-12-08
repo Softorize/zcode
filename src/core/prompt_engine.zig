@@ -444,6 +444,14 @@ pub fn build(
             .{
                 .per_file_cap = cfg.instruction_file_cap_bytes,
                 .total_cap = cfg.instruction_total_cap_bytes,
+                // The documented per-file limit for the instruction files that
+                // load on demand. Scaled off the session's own context window
+                // rather than off `instruction_file_cap_bytes`, which is
+                // zcode's internal byte knob: "Find the limit for your
+                // session's context window: 200K context window: 40,000
+                // characters" (memory, "Claude ignores the end of my
+                // subdirectory CLAUDE.md").
+                .on_demand_char_limit = instructions.onDemandCharLimit(cfg.model_context_window),
                 .imports_enabled = cfg.instruction_imports_enabled,
                 .import_max_depth = cfg.instruction_import_max_depth,
                 .cache = instruction_cache,
