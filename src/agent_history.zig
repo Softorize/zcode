@@ -1224,10 +1224,17 @@ fn callWithAdapter(
             if (err == error.ServerOverloaded) {
                 if (overload_retries >= turn_budget.overload) return err;
                 const headers = common.lastResponseHeaders();
+                // The base this schedule starts from is the one knob an
+                // operator has on a capacity burst
+                // (CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS): raising it
+                // spreads a fleet's retries over a longer window instead of
+                // re-hammering an at-capacity endpoint. Unset, it is the
+                // built-in base and this is the schedule it always was.
+                const base_ms = backoff.overloadBaseDelayMsFromEnv();
                 const computed_ms = backoff.delayMs(
                     overload_retries,
-                    backoff.OVERLOAD_BASE_DELAY_MS,
-                    backoff.OVERLOAD_MAX_DELAY_MS,
+                    base_ms,
+                    backoff.overloadMaxDelayMs(base_ms),
                 );
                 // Same precedence as every other class: the provider's own
                 // `retry-after` / reset header outranks the computed wait, and

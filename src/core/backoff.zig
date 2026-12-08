@@ -1,8 +1,14 @@
 //! P4 (PRD #534) retry backoff schedule. Mirrors Claude Code's persistent
 //! retry: exponential delay from a base, capped at a max, with a separate cap on
-//! consecutive 529 (overloaded) responses. Pure: no allocation, no IO, no clock.
+//! consecutive 529 (overloaded) responses.
+//!
+//! The schedule itself is pure: no allocation, no IO, no clock. The one
+//! exception is `overloadBaseDelayMsFromEnv`, the thin environment layer over
+//! the pure `clampOverloadBaseDelayMs`; the arithmetic and the parse are
+//! unit-testable without a process environment, as in `core/env_budgets.zig`.
 
 const std = @import("std");
+const env = @import("env.zig");
 
 pub const BASE_DELAY_MS: u64 = 500;
 pub const MAX_DELAY_MS: u64 = 5 * 60 * 1000; // 5 minutes
@@ -73,6 +79,73 @@ pub fn withJitter(delay_ms: u64, randomness: u64) u64 {
 pub const OVERLOAD_BASE_DELAY_MS: u64 = 100;
 pub const OVERLOAD_MAX_DELAY_MS: u64 = 30 * 1000;
 
+/// `CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS`: "Starting delay in
+/// milliseconds of the backoff between retries of a request that the API
+/// rejects with a 529 overloaded error (default: 500). Raise it to spread the
+/// retries over a longer window when the API is at capacity. Give whole
+/// milliseconds from 500 to 32000 in plain digits."
+pub const OVERLOAD_BASE_DELAY_ENV: []const u8 = "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS";
+
+/// The documented window an operator value is read in. A value outside it is
+/// pulled to the nearest end rather than dropped: an operator who asked for a
+/// longer window than the variable can express still gets the longest one it
+/// can, which is the unsurprising reading of a too-big number -- the same call
+/// `env_budgets.maxRetriesOverride` makes for a budget beyond `u8`.
+pub const OVERLOAD_BASE_DELAY_MIN_MS: u64 = 500;
+pub const OVERLOAD_BASE_DELAY_MAX_MS: u64 = 32_000;
+
+/// Pure half of `overloadBaseDelayMsFromEnv`: the operator's raw value (or
+/// null when the variable is unset) to the base delay the 529 schedule starts
+/// from.
+///
+/// "Plain digits" is read strictly -- every byte must be an ASCII digit, with
+/// no sign, separator, unit suffix or surrounding whitespace -- because the
+/// documented reading of anything else is "treats any other value as unset",
+/// and the failure this protects is a fleet whose templating emitted
+/// `${BACKOFF}` or `10s` into every pod's environment. Falling back to the
+/// built-in base makes that a fast retry, never a long stall.
+///
+/// A digit string too long to fit a `u64` is still a number an operator wrote,
+/// so it clamps to the top of the window rather than reading as unset.
+///
+/// NOTE: unset returns the built-in `OVERLOAD_BASE_DELAY_MS` (100 ms), which
+/// is BELOW `OVERLOAD_BASE_DELAY_MIN_MS` and below the documented default of
+/// 500 ms. The window bounds what an operator may *pin*; the unpinned default
+/// is still the schedule the two nested retry layers always spent between them
+/// (see the constants above). Raising the unpinned default to 500 ms is a
+/// separate change -- every other retry timing in the tree, and the retry
+/// scenarios that pin them, is measured against 100 ms -- so it is deliberately
+/// NOT folded in here.
+pub fn clampOverloadBaseDelayMs(raw: ?[]const u8) u64 {
+    const text = raw orelse return OVERLOAD_BASE_DELAY_MS;
+    if (text.len == 0) return OVERLOAD_BASE_DELAY_MS;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return OVERLOAD_BASE_DELAY_MS;
+    }
+    const parsed = std.fmt.parseInt(u64, text, 10) catch
+        return OVERLOAD_BASE_DELAY_MAX_MS; // all digits, so only overflow lands here
+    return std.math.clamp(parsed, OVERLOAD_BASE_DELAY_MIN_MS, OVERLOAD_BASE_DELAY_MAX_MS);
+}
+
+/// The base the 529 retry schedule starts from for this run: the operator's
+/// pin when one is set and readable, otherwise `OVERLOAD_BASE_DELAY_MS`.
+pub fn overloadBaseDelayMsFromEnv() u64 {
+    return clampOverloadBaseDelayMs(env.getenv(OVERLOAD_BASE_DELAY_ENV));
+}
+
+/// The cap the 529 schedule doubles toward, given the base it starts from.
+///
+/// Normally `OVERLOAD_MAX_DELAY_MS` (30 s), which bounds the exponential
+/// growth out of a 100 ms base. But the top of the operator window (32 s) is
+/// ABOVE that cap, and a cap below the base would silently hand back a
+/// shorter first wait than the one that was asked for -- `delayMs` returns
+/// `max_ms` as soon as the shifted base exceeds it, including at attempt 0.
+/// The cap is therefore at least the base: a pin is a floor on the first wait,
+/// not a suggestion.
+pub fn overloadMaxDelayMs(base_ms: u64) u64 {
+    return @max(OVERLOAD_MAX_DELAY_MS, base_ms);
+}
+
 /// How many times the turn-level retry loop may retry an overload.
 ///
 /// An overload is the ONE error class the provider adapter hands straight up
@@ -134,6 +207,62 @@ test "overload schedule is the adapter's old exponential one" {
     // ...capped, never linear: the collapsed budget must not also mean a
     // collapsed backoff.
     try testing.expectEqual(OVERLOAD_MAX_DELAY_MS, delayMs(20, OVERLOAD_BASE_DELAY_MS, OVERLOAD_MAX_DELAY_MS));
+}
+
+test "clampOverloadBaseDelayMs reads the documented plain-digit window" {
+    // Unset keeps the built-in base; the window bounds a PIN, not the default.
+    try testing.expectEqual(OVERLOAD_BASE_DELAY_MS, clampOverloadBaseDelayMs(null));
+    try testing.expectEqual(OVERLOAD_BASE_DELAY_MS, clampOverloadBaseDelayMs(""));
+
+    // In-window values pass through verbatim, including both ends.
+    try testing.expectEqual(@as(u64, 10_000), clampOverloadBaseDelayMs("10000"));
+    try testing.expectEqual(@as(u64, 500), clampOverloadBaseDelayMs("500"));
+    try testing.expectEqual(@as(u64, 32_000), clampOverloadBaseDelayMs("32000"));
+
+    // Out-of-window values clamp to the nearest end rather than dropping.
+    try testing.expectEqual(OVERLOAD_BASE_DELAY_MIN_MS, clampOverloadBaseDelayMs("1"));
+    try testing.expectEqual(OVERLOAD_BASE_DELAY_MIN_MS, clampOverloadBaseDelayMs("0"));
+    try testing.expectEqual(OVERLOAD_BASE_DELAY_MAX_MS, clampOverloadBaseDelayMs("600000"));
+    // Still a number an operator wrote, just one no u64 holds.
+    try testing.expectEqual(
+        OVERLOAD_BASE_DELAY_MAX_MS,
+        clampOverloadBaseDelayMs("99999999999999999999999999"),
+    );
+
+    // "Any other value" reads as unset -- a fast retry, never a long stall.
+    for ([_][]const u8{
+        "ten-seconds",
+        "10s",
+        "10 000",
+        "10_000",
+        " 10000",
+        "10000\n",
+        "+10000",
+        "-10000",
+        "1e4",
+        "10000.0",
+        "0x2710",
+        "${BACKOFF_MS}",
+    }) |bad| {
+        try testing.expectEqual(OVERLOAD_BASE_DELAY_MS, clampOverloadBaseDelayMs(bad));
+    }
+}
+
+test "a pinned overload base is the floor on the first 529 wait" {
+    // The point of the variable: attempt 0 waits the pinned base, and the
+    // schedule still doubles out of it toward its cap.
+    const base = clampOverloadBaseDelayMs("10000");
+    const cap = overloadMaxDelayMs(base);
+    try testing.expectEqual(@as(u64, 10_000), delayMs(0, base, cap));
+    try testing.expectEqual(@as(u64, 20_000), delayMs(1, base, cap));
+    try testing.expectEqual(cap, delayMs(2, base, cap));
+
+    // The top of the window is above OVERLOAD_MAX_DELAY_MS, so the cap has to
+    // rise with it or the first wait would come back shorter than the pin.
+    const top = clampOverloadBaseDelayMs("32000");
+    try testing.expectEqual(@as(u64, 32_000), delayMs(0, top, overloadMaxDelayMs(top)));
+    // Unpinned, the cap is unchanged.
+    try testing.expectEqual(OVERLOAD_MAX_DELAY_MS, overloadMaxDelayMs(OVERLOAD_BASE_DELAY_MS));
 }
 
 test "withJitter never shortens a wait and never exceeds +25%" {
