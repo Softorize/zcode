@@ -48,6 +48,7 @@ const compaction_mod = @import("core/compaction.zig");
 const autocompact_threshold = @import("core/autocompact_threshold.zig");
 const messages_mod = @import("core/messages.zig");
 const cancel_reason_mod = @import("core/cancel_reason.zig");
+const terminate_mod = @import("core/terminate.zig");
 const synthetic_tool_result_mod = @import("core/synthetic_tool_result.zig");
 const max_output_escalation = @import("core/max_output_escalation.zig");
 const textual_tool_call = @import("core/textual_tool_call.zig");
@@ -4728,6 +4729,29 @@ pub const AgentRuntime = struct {
         var wire_history_sent: usize = 0;
         stop_retry: while (true) {
             while (!skip_model_loop and rounds < round_budget) : (rounds += 1) {
+                // A SIGTERM arrived. headless.md, "Stop a run with SIGTERM":
+                // "Claude Code leaves the turn that was in progress unfinished
+                // and records no result for it. ... While exiting, Claude Code
+                // starts no new tool call, sends no new model request, and runs
+                // no hook other than `SessionEnd`."
+                //
+                // Honoured at the round boundary, the same safe point the SDK
+                // interrupt below and the Escape-key cancel use, and for a
+                // reason the signal handler cannot work around: a `SessionEnd`
+                // hook spawns and allocates, so it may not run on a signal
+                // stack, and the handler's old `std.process.exit` never
+                // unwound to the teardown that fires it. Breaking here does --
+                // `deinit` runs `fireSessionEnd`, and the top-level dispatch
+                // then exits 143. See `core/terminate.zig`.
+                //
+                // Nothing is appended to the history and no message is
+                // synthesized, unlike the cancel paths below: "records no
+                // result for it" is the whole difference between a turn the
+                // user interrupted and a process that is being stopped.
+                if (terminate_mod.isRequested()) {
+                    terminal_reason = .aborted;
+                    break;
+                }
                 // sdk-headless-06: an SDK `interrupt` control_request sets a
                 // cooperative abort flag. Honor it at this round boundary (the same
                 // safe point the Escape-key cancel uses) so a host-driven session
@@ -5456,7 +5480,21 @@ pub const AgentRuntime = struct {
                         // supplies context); a hard interrupt still records the
                         // standard INTERRUPT_MESSAGE the model is trained to
                         // recognise instead of a generic error blob.
-                        if (!cancel_reason_mod.suppressInterruptionMessage(reporterCancelReason(reporter))) {
+                        //
+                        // bench-r26: ...and a SIGTERM suppresses it too, which is
+                        // THE common way a stopped run gets here rather than the
+                        // round-boundary check above: the handler's
+                        // `killActiveChild` latches the provider cancel flag, so a
+                        // request in flight when the signal lands is guaranteed to
+                        // fail into this branch. headless.md: a stopped run
+                        // "records no result for it", and an appended
+                        // `[Request interrupted...]` assistant turn is a result --
+                        // one the `SessionEnd` hook reads back out of the
+                        // transcript. See `cancel_reason.recordsInterruption`.
+                        if (cancel_reason_mod.recordsInterruption(
+                            reporterCancelReason(reporter),
+                            terminate_mod.isRequested(),
+                        )) {
                             const cancelled_msg = try self.allocator.dupe(u8, messages_mod.INTERRUPT_MESSAGE);
                             try self.appendHistoryTurn(.assistant, cancelled_msg);
                             self.allocator.free(final_text);
@@ -7286,6 +7324,13 @@ pub const AgentRuntime = struct {
             // still runs one final time -- carrying `stop_hook_active`, which
             // for any cap above 0 is true by then, so the hook can tell that
             // this stop is the one it does not get to veto.
+            // ...except while the process is being terminated. headless.md,
+            // "Stop a run with SIGTERM": "While exiting, Claude Code ... runs
+            // no hook other than `SessionEnd`." Stop is a hook other than
+            // SessionEnd, and so is the StopFailure that stands in the same
+            // place below, so a terminating run skips both and goes straight
+            // to the teardown that fires the one hook it is allowed to run.
+            if (terminate_mod.isRequested()) break :stop_retry;
             if (self.depth == 0 and self.pending_plan_markdown == null and
                 !api_error_break and !hook_stop_requested and !deferred_requested)
             {

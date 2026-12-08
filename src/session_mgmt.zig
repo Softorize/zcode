@@ -19,6 +19,7 @@ const mcp_client = @import("mcp/client.zig");
 const browser_bridge_mod = @import("mcp/browser_bridge.zig");
 const agent_runtime = @import("agent_runtime.zig");
 const prompt_sections = @import("core/prompt_sections.zig");
+const terminate = @import("core/terminate.zig");
 const repl_commands = @import("repl_commands.zig");
 const team_tool = @import("tools/team.zig");
 const sdk_output = @import("sdk/output.zig");
@@ -501,6 +502,13 @@ pub fn runOneShot(
     // stay open until it exits (bounded) before this run's caller is allowed
     // to see the process go away.
     defer awaitMovedBackgroundCommands();
+    // Cooperative SIGTERM for the span the agent loop polls -- the legacy
+    // text/`exec --json` twin of the arm in `sdk/headless.runTurn`. This frame
+    // owns the runtime whose `deinit` fires `SessionEnd`, so unwinding here is
+    // what lets a stopped run honour the hook; `main.zig` does the exit once
+    // these `defer`s have run. See `core/terminate.zig`.
+    terminate.arm();
+    defer terminate.disarm();
     var first = try runtime.handlePromptDetailed(prompt);
     defer first.deinit(allocator);
 

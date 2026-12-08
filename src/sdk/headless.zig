@@ -67,6 +67,7 @@ const skills_mod = @import("../core/skills.zig");
 const slash_expansion = @import("../core/slash_expansion.zig");
 const skill_types = @import("../core/skill_types.zig");
 const detached_commands = @import("../core/detached_commands.zig");
+const terminate = @import("../core/terminate.zig");
 
 const agent_runtime = @import("../agent_runtime.zig");
 const AgentRuntime = agent_runtime.AgentRuntime;
@@ -1584,6 +1585,14 @@ fn runTurn(
     var span = metrics_mod.DurationSpan.start();
     var runtime = try buildRuntime(rc);
     defer runtime.deinit();
+    // A SIGTERM from here on is handled cooperatively rather than by exiting
+    // from the signal handler: this frame owns a runtime whose `deinit` fires
+    // `SessionEnd`, and the agent loop below it polls the flag at every round
+    // boundary. `core/terminate.zig` has the argument; `main.zig` does the
+    // actual exit, once this function's `defer`s -- that `deinit` included --
+    // have run. Armed after `buildRuntime`, because nothing polls during it.
+    terminate.arm();
+    defer terminate.disarm();
     prompt_sections.setGlobal(&runtime.prompt_sections_registry);
 
     // Install the host relay (can_use_tool) ahead of the local gate. With it
@@ -2685,10 +2694,29 @@ pub fn runOutput(
     // the legacy text path alone, so a plain `--print --output-format json`
     // run told the model its command was "still running and this session
     // stays open for it until it exits" and then exited immediately.
-    defer detached_commands.awaitBeforeExit();
+    //
+    // ...and NOT for a run a SIGTERM stopped: "Claude Code then runs
+    // `SessionEnd` hooks and exits", with no clause that keeps it open for
+    // background work it was told to stop. The handler has already killed
+    // those process groups, so the wait would return anyway -- the condition
+    // states the contract rather than relying on that.
+    defer if (!terminate.isRequested()) detached_commands.awaitBeforeExit();
 
     var outcome = try runTurn(rc, prompt, relay, if (log_deltas) event_log.reporter() else null);
     defer outcome.deinit(allocator);
+    // headless.md, "Stop a run with SIGTERM": "Claude Code leaves the turn
+    // that was in progress unfinished and records no result for it. ... Claude
+    // Code then runs `SessionEnd` hooks and exits." `runTurn` has returned, so
+    // its `defer runtime.deinit()` has already fired `SessionEnd`; returning
+    // here is what keeps the unfinished turn from being serialized as a
+    // result.
+    //
+    // bench-r26 fix-up: returning, not `std.process.exit`. Everything between
+    // this frame and `main` still has teardown to do -- `mcp.deinit()`, the
+    // OTLP exporter's final flush, the audit logger -- and `main`'s
+    // first-registered defer is the single place the 143 leaves from. See
+    // `main.resolvedExitCode`.
+    if (terminate.isRequested()) return .error_during_execution;
     const result = &outcome.result;
 
     const denials = try buildPermissionDenials(allocator, outcome.tool_events);
@@ -3178,12 +3206,19 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             if (self.rc.cfg.await_initialize) {
                 try self.awaitInitializeFirstLine();
             }
-            try structured_io.runDispatchLoop(self.rc.allocator, self.reader, self.writer, .{
+            structured_io.runDispatchLoop(self.rc.allocator, self.reader, self.writer, .{
                 .ctx = @ptrCast(self),
                 .on_user = onUser,
                 .on_control_request = onControlRequest,
                 .on_update_env = onUpdateEnv,
-            });
+            }) catch |err| switch (err) {
+                // A SIGTERM stopped the pump (see `onUser`). Not a run
+                // failure: the session is closing exactly as asked, so return
+                // normally and let the caller's `deinit` fire `SessionEnd`
+                // before `main.zig` exits 143.
+                error.TerminateRequested => return,
+                else => return err,
+            };
         }
 
         /// headless-sdk-12: read exactly one line from `self.reader` and
@@ -3335,6 +3370,13 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             defer if (self.out_format == .stream_json) uninstallDenialListener();
 
             const result = try self.runTurnOnRuntime(runtime, prompt, if (log_deltas) self.event_log.reporter() else null);
+            // headless.md, "Stop a run with SIGTERM": "Claude Code leaves the
+            // turn that was in progress unfinished and records no result for
+            // it." So this turn emits nothing, and the dispatch loop stops
+            // reading stdin instead of taking the next message. `run` turns
+            // this error back into a normal return, which lets `deinit` fire
+            // `SessionEnd` before `main.zig` exits 143.
+            if (terminate.isRequested()) return error.TerminateRequested;
             const denials = try buildPermissionDenials(allocator, self.last_tool_events);
             defer allocator.free(denials);
 
@@ -3469,6 +3511,13 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // runs many turns on one process, so a process-start epoch would
             // report every turn as lasting since the session opened.
             var span = metrics_mod.DurationSpan.start();
+            // Cooperative SIGTERM, for the span the agent loop is polling --
+            // see the identical arm in `runTurn`. It is scoped to the TURN
+            // here and not to the whole session, because between turns this
+            // transport blocks reading stdin, where nothing can observe the
+            // flag; a SIGTERM there keeps taking the handler's hard exit.
+            terminate.arm();
+            defer terminate.disarm();
             var tr = try runtime.handlePromptDetailedWithReporter(prompt, reporter);
             defer tr.deinit(allocator);
 
