@@ -64,8 +64,8 @@ and SIGHUP. Python 3 stdlib only (`pty`, `termios`, `select`, `struct`),
 deterministic against the same scripted mock, with its own
 `reference_status.json` and `baseline.json` ratchet and its own
 **non-blocking** CI job. 90 scenarios after round 25 grew it from 66; the
-reference passes all 90 and zcode 88, which is 83 of the 85 that are scored
-(five discriminate nothing and declare `scored: false`). See
+reference passes all 90 and so does zcode as of round 26, which is 85 of 85
+scored (five discriminate nothing and declare `scored: false`). See
 `bench/tui/README.md` for the gaps and for
 why a screen model, a behavioural readiness barrier and a process-group kill
 are all load-bearing.
@@ -116,19 +116,38 @@ zcode report also carries:
 reference fails is excluded from the denominator, because such a scenario is
 evidence that the *scenario* is wrong, not that zcode is.
 
-**Current score: 794 / 795 = 99.9%** (zcode 0.12.107, reference `claude` 2.1.337,
-all 795 ids calibrated in one pass). The single miss is
-`worktree-symlink-directories-links-the-named-directory-into-the-worktree`,
-where the worktree behaviour is right and what fails is zcode's own Bash
-tool-result preamble: the result opens with `$ <command>`, so a command
-carrying `else echo NM-NOLINK` trips the scenario's `content_not_contains` on
-the echoed command text whatever the behaviour was, while the reference's
-tool result is the command's output alone. Removing that preamble is a
-`tools/shell` result-format change (eleven format strings, the
-`[shell_result]` contract and `statusFromOutput`'s readers) that no other
-scenario pins either way, so round 25 left it for a lane that owns that
-subsystem rather than taking it as a side-effect. The scenario is not in
-`baseline.json` and was not edited.
+**Current score: 819 / 819 = 100%** (zcode 0.12.109, reference `claude` 2.1.337,
+all 819 ids calibrated in one pass). Round 26 closed all 11 ids its
+completeness pass had left open, across six lanes, so the ratchet went from 807
+to 819 — every scenario in the suite — with nothing removed. Its lanes were
+mostly about a documented guarantee that no code read: `worktree.baseRef` and
+`worktree.sparsePaths` were parsed into a struct nobody consulted, so every
+worktree branched from the developer's local `HEAD` and checked out the whole
+monorepo; the OS sandbox had no protected-path list at all, so
+`allowWrite: ["<workdir>/**"]` left `.mcp.json` and `.git/hooks/pre-commit`
+writable to a sandboxed command; a hook that declared no `timeout` inherited
+its type's ten-minute default on the events the docs lower to ten or thirty
+seconds, and a SIGTERM'd headless run exited from inside its own signal handler
+so the `SessionEnd` hook never ran; the per-file limit on instruction files
+that load on demand was a uniform byte knob of zcode's own invention rather
+than the documented character limit derived from the context window; and the
+protected-path floor was refusing every write the auto-memory feature is made
+of. See the 0.12.109 section of `CHANGELOG.md`.
+
+The round-25 miss,
+`worktree-symlink-directories-links-the-named-directory-into-the-worktree`, was
+the one measurement bug in zcode's own favour, and closing it is worth
+recording: the worktree behaviour was already right and what failed was zcode's
+own Bash tool-result preamble. The result opened with `$ <command>`, so a
+command carrying `else echo NM-NOLINK` tripped the scenario's
+`content_not_contains` on the echoed command text whatever the behaviour was.
+More generally, **the command's own text inside what the model reads back as
+that command's output means a command mentioning a string satisfies any claim
+about its output containing that string, including from a branch that never
+ran.** The preamble is gone from every result shape; the command still appears
+in the `[suggested_action=/! <command>]` line, where it is an instruction
+rather than an echo. The scenario was never edited and was not in
+`baseline.json` until this round.
 
 Round 25 re-ran the **whole** suite on the reference rather than only the
 scenarios a pass had just added, because the calibration had drifted into two
@@ -234,9 +253,12 @@ payload rather than the documented receipt; `--resume <id>` resumed an arbitrary
 copy when two other projects held that id; and a `SessionEnd` hook the user had
 just installed was killed inside the loader before its first line. See the
 0.12.103 section of `CHANGELOG.md`. The interactive tier (`bench/tui/`) scores
-**83 / 85 = 98%** of its scored scenarios separately, over 90 scenarios after
-round 25 grew it from 66 (five are `scored: false`); zcode passes 88 of the 90,
-and `bench/tui/README.md` names the three open failures and why each is left.
+**85 / 85 = 100%** of its scored scenarios separately, over 90 scenarios after
+round 25 grew it from 66 (five are `scored: false`); zcode passes all 90 as of
+round 26, which closed the two that were left — Tab accepting the showing
+completion instead of starting the `tab tab` chord, and Up taking a queued
+message back mid-turn. `bench/tui/README.md` records what each turned out to
+be.
 
 The round before it scored **739 / 739 = 100%** (zcode 0.12.102).
 Round 23 closed all 13 ids left open by the twenty-second completeness pass, and

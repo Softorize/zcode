@@ -4,6 +4,323 @@ All notable changes to `zcode` should be documented in this file.
 
 ## Unreleased
 
+### Parity benchmark, round 26 (0.12.109)
+
+Round 26 of the parity loop, six lanes, all merged. Every item below is a
+zcode behaviour change unless its bullet names a benchmark, CI or
+documentation file.
+
+Scripted suite 819/819 against a reference that passes 819/819, so the parity
+score is 100% for the first time since the suite passed 739 scenarios; the
+interactive tier is 90/90, 85/85 of its scored scenarios. The ratchet in
+`bench/baseline.json` went from 807 to 819 with nothing removed.
+
+Four of this round's lanes are about a documented guarantee that no code read.
+`worktree.baseRef` and `worktree.sparsePaths` were parsed into a struct nobody
+consulted, so every worktree branched from the developer's local `HEAD` and
+checked out the whole monorepo; the OS sandbox had no protected-path list at
+all, so `allowWrite: ["<workdir>/**"]` left `.mcp.json` and
+`.git/hooks/pre-commit` writable; a hook that declared no `timeout` inherited
+its type's ten-minute default on events the docs lower to ten or thirty
+seconds; and the per-file limit on instruction files that load on demand was a
+uniform byte knob of zcode's own invention rather than the documented
+character limit derived from the context window. A fifth lane is a measurement
+bug in zcode's own favour: a Bash tool result opened with `$ <command>`, which
+put the command's text inside what the model reads back as that command's
+output.
+
+#### The OS sandbox's protected paths
+
+- Fixed: the OS sandbox now has the documented **protected paths** -- the
+  writes it refuses even inside a directory a sandboxed command may otherwise
+  write. Four groups: the `.claude` config surfaces and `.mcp.json` in the
+  working directory and every directory above it (plus zcode's own `.zcode`);
+  the shell startup family, `.gitconfig`, `.vscode`, `.idea` and
+  `hooks`/`config` inside `.git` in the working directory only; the
+  bare-repository guard (`HEAD`, `objects`, `refs`, and a top-level
+  `config`/`hooks` when a `HEAD` sits beside them); and the config homes
+  (`~/.zcode`, `~/.claude`, `~/.claude.json`, `$CLAUDE_CONFIG_DIR`). Before
+  this, `sandbox.filesystem.allowWrite: ["<workdir>/**"]` left `.mcp.json` and
+  `.git/hooks/pre-commit` writable, so a `bypassPermissions` session -- where
+  the permission layer is documented to step aside -- could install a hook or
+  an MCP server that zcode then runs outside the sandbox.
+- Fixed: a `sandbox.filesystem.allowWrite` entry no longer stands a protected
+  path down. The denies are emitted after the whole `sandbox.filesystem`
+  policy on both backends, so position rather than breadth decides -- a
+  protected path is usually narrower than the grant it has to beat.
+  `sandbox.filesystem.disabled` is the one documented off switch, and an admin
+  lock on the `sandbox` key refuses that key, so the list survives the lock.
+- Fixed: the protected paths are now collected for the roots the sandbox is
+  actually granting on each command (`original_cwd`/`resolved_cwd` plus every
+  `--add-dir` / `permissions.additionalDirectories` root) instead of once from
+  the launch working directory. A worktree session's own
+  `.claude/settings.json`, `.claude/hooks`, `.claude/agents`,
+  `.claude/commands`, `.mcp.json`, `.git/config` and shell-startup files were
+  writable by a sandboxed command, so a `bypassPermissions` session could
+  leave a hook or MCP server entry that the next session launched in that
+  worktree would run outside the sandbox. `temp_dir` is deliberately not a
+  protected root: it is granted write like the others, but nothing discovers
+  configuration or hooks in a scratch directory created for one command.
+- Fixed: the sandbox is now **admin-required** when
+  `sandbox.allowUnsandboxedCommands` is `false` in managed settings, or with
+  `--settings` unless managed settings set it to `true` (a managed
+  `sandbox.network.allowManagedDomainsOnly: true` is the second trigger).
+  While it is, zcode ignores every `sandbox.excludedCommands` entry and every
+  `sandbox.filesystem.allowWrite` entry a *repository* supplied, and keeps
+  honouring the identical entry from managed settings, `--settings` or the
+  developer's own user settings. A repository's own
+  `allowUnsandboxedCommands: false` is not a trigger: that key is
+  restrictive-wins and a cloned file can set it, so reading it as the lock
+  would let an untrusted file choose which of its own entries the session
+  ignores. Repository deny entries still apply throughout.
+- Note: a top-level `config`/`hooks` pair is protected only when it really
+  looks like a bare repository (a `HEAD` beside them, or a `config` that is a
+  plain file). A project's own `config/` directory stays writable. The
+  bare-repository stat runs per command rather than once per session, so a
+  `HEAD` appearing mid-session is picked up by the next command. And because
+  bwrap expresses a write deny as `--ro-bind-try`, which is a no-op for a path
+  that is not there, a sandboxed command on Linux and WSL2 can still create a
+  protected file that was absent -- the asymmetry the published docs already
+  name. The Linux half is verified by CI only.
+- `core/sandbox_protected.zig`: `collectRoots(arena, roots, groups)` is the
+  entry point; `collect` is a one-root, all-groups call of it. The returned
+  list is de-duplicated, because roots in the same repository walk the same
+  ancestors to `/` and would otherwise repeat every ancestor entry once per
+  root. `tools/shell.zig`'s `protectedWritePathsForCall` unions
+  `Policy.protected_write_paths` (kept as a floor, for group four's config
+  homes) with the workspace groups for this call's roots; both
+  `appendProtectedPaths` (Seatbelt) and `appendLinuxProtectedPaths` (bwrap)
+  emit it, still after the whole `sandbox.filesystem` policy and still inside
+  the `filesystem.disabled` gate.
+
+#### A Bash tool result is the command's output alone
+
+- Changed: a Bash tool result is now the command's output alone. It used to
+  open with `$ <command>`, which put the command's own text inside what the
+  model reads back as that command's output -- so a command mentioning a
+  string satisfied any claim about its output containing that string,
+  including a branch that never ran. The echo is gone from every result shape,
+  the ordinary run and all the refusal and background-start envelopes alike;
+  the command still appears in the `[suggested_action=/! <command>]` line,
+  where it is an instruction rather than an echo. The REPL's Bash card takes
+  the command from the call itself, so a `grep` that found nothing still
+  renders as a success rather than a red failure, and a result written by an
+  older build is still read correctly on resume.
+
+#### Worktree creation
+
+- Added: `worktree.baseRef` is now applied. With the documented default
+  `"fresh"` a new worktree branches from `origin/<default-branch>` instead of
+  your local `HEAD`, so it "starts from a clean tree matching the remote" and
+  an unpushed commit stays out of it; `"head"` keeps the old behaviour and is
+  the value to set when a worktree (or an isolated subagent) has to operate on
+  in-progress work. The ref is kept current the documented way: a fetch only
+  when the repository has not fetched in the last 24 hours, the whole remote
+  step capped at five seconds, never able to prompt for a password, a key
+  passphrase or an unknown SSH host, and a fall back to your local `HEAD` when
+  there is no remote or the ref cannot be fetched -- so `--worktree` still
+  works offline. Isolated subagents use the same base, as documented. A
+  worktree created on a branch that already exists still starts at that
+  branch's own tip.
+- Added: `worktree.sparsePaths` is now applied. Each new worktree checks out
+  the listed directories plus root-level files through `git sparse-checkout` in
+  cone mode instead of the whole tree, which is the documented speed-up for
+  large monorepos (include `.claude` in the list so the worktree also has the
+  repository's `.claude/settings.json` and `.claude/rules/`).
+  `.worktreeinclude` copying and `worktree.symlinkDirectories` still run
+  afterwards over the checked-out tree. If the sparse configuration cannot be
+  applied the worktree falls back to a full checkout; if the checkout itself
+  fails the empty worktree is removed and the creation fails with a message
+  naming the setting, rather than handing the session a working copy that
+  looks like a deleted repository.
+- Fixed: `worktree.sparsePaths` entries now accumulate across settings scopes
+  instead of the last file winning, as documented -- "the lists merge across
+  scopes, so a local file can add paths to the committed list but not remove
+  them". A developer's `.claude/settings.local.json` adding one path used to
+  replace the committed list, leaving every shared path out of the worktree.
+  Duplicate entries are collapsed. `worktree.symlinkDirectories` is unchanged
+  (last-wins), because it is a grant an operator's empty list has to be able
+  to switch off.
+- Fixed: the fresh-base fetch must not send fabricated credentials -- dropped
+  `GIT_ASKPASS=echo` / `SSH_ASKPASS=echo` from the remote-git environment. An
+  askpass helper takes precedence over `GIT_TERMINAL_PROMPT=0`, and git takes
+  the helper's first stdout line as the credential, so `echo` handed git the
+  prompt text as username and password and turned a clean local failure into a
+  real authentication attempt against the remote on a default-on path. Both
+  askpass names are now `swapRemove`d rather than left alone, so an
+  `SSH_ASKPASS` or `GIT_ASKPASS` inherited from the developer's desktop
+  session or credential-manager wrapper cannot hijack the prompt either;
+  `SSH_ASKPASS_REQUIRE=never` does not cover that case because git reads
+  `SSH_ASKPASS` without going through ssh. `SSH_ASKPASS_REQUIRE=never`,
+  `-oBatchMode=yes` and `-oStrictHostKeyChecking=yes` are unchanged, so ssh
+  still fails rather than asking for a passphrase or confirming an unknown
+  host. `denyCredentialPrompts(allocator, map, base_ssh)` is extracted from
+  `remoteGitEnv` so the rule can be tested against a map that already carries
+  a hostile parent environment.
+
+#### Hook lifecycle
+
+- Fixed: a hook that declares no `timeout` now gets the lowered default its
+  *event* imposes -- 10 seconds on MessageDisplay, 30 on UserPromptSubmit,
+  PreModelSwitch and PostModelSwitch -- instead of its type's 10-minute one.
+  An explicit `timeout` still wins, SessionEnd keeps its shared exit budget
+  (which a longer per-hook timeout still raises), and an `async` hook is
+  unaffected, since the documentation does not enforce the field there.
+- Fixed: in a headless run, SIGTERM now runs the SessionEnd hook. The signal
+  handler records the request and returns instead of exiting from inside
+  itself, so the agent loop unwinds through the ordinary session teardown --
+  which is the only place a hook can be spawned -- and the process then exits
+  143. The turn in progress is left unfinished with no result recorded, no
+  further model request or tool call starts, and no hook other than SessionEnd
+  runs: Stop and StopFailure are skipped. A SIGTERM with nothing watching the
+  flag, and any second SIGTERM, still exits straight from the handler.
+- `core/terminate.zig` is the new home of the request flag: `exitIfRequested`
+  is gone entirely (the exit now lives only in `main`), and the module
+  documents why an exit from inside `dispatch` is the one shape it must not
+  offer. `enterUninterruptibleWait`/`leaveUninterruptibleWait`/
+  `inUninterruptibleWait` are a nesting counter, and `request()` returns false
+  while one is in flight, so a SIGTERM during a wait nothing signal-reachable
+  can end keeps the hard exit. `core/hooks.zig` wraps the `command` hook's
+  `std.process.run` and the `mcp_tool` hook's invoke in those marks, and
+  `runDispatch` refuses every event but `session_end` once
+  `terminate.isRequested()`, enforcing "runs no hook other than SessionEnd" at
+  the one funnel all sources pass through.
+- `main.zig`'s new `resolvedExitCode(terminated, signal_code, recorded)` is
+  called from the first-registered defer and is the single
+  `std.process.exit` for a terminated run, so 143 outranks the 1 that
+  `.aborted` records. `core/cancel_reason.zig`'s new pure
+  `recordsInterruption(reason, process_terminating)` is what
+  `agent_runtime.zig`'s `was_cancelled` branch consults, so a SIGTERM that
+  forced the cancel appends no `INTERRUPT_MESSAGE` history turn and does not
+  reassign `final_text`. `sdk/headless.zig`'s `runOutput` returns
+  `.error_during_execution` instead of exiting, and skips
+  `detached_commands.awaitBeforeExit()` by condition.
+
+#### MCP environment and the interaction gate
+
+- Fixed: a spawned stdio MCP server now receives `CLAUDE_PROJECT_DIR`, the
+  same project root hooks get, so a server can resolve project-relative paths
+  without depending on its working directory. An explicit per-server `env`
+  entry still overrides it.
+- Fixed: an `allow` from `--permission-prompt-tool` for an MCP tool flagged
+  `_meta["anthropic/requiresUserInteraction"]` is now converted to a deny with
+  `MCP tool requires user interaction; not supported via
+  --permission-prompt-tool`. The flagged annotation asks for a person's
+  consent, and an unattended authorizer cannot give it; a prompt-tool allow
+  for any other call is unaffected. The conversion runs after the ordinary
+  evaluation and only when the prompt-tool approver was actually asked, so its
+  own `deny` keeps its own refusal message and the request still shows up in
+  whatever the operator pointed the flag at.
+
+#### The per-file size limit on instruction files that load on demand
+
+- Fixed: a subdirectory `CLAUDE.md`, a path-scoped `.claude/rules/` file, or
+  anything either of them imports with `@path` that is over the documented
+  per-file size limit now reaches the model as its *start* only, ending with a
+  note telling it to read the rest with the Read tool. The published memory
+  page fixes the limit at 40,000 characters for a 200K context window and
+  200,000 for a 1M one; both rows are one character per five context tokens,
+  so `instructions.onDemandCharLimit` derives it from the session's own window
+  rather than hard-coding either row (a flat 40,000 is the whole window at
+  32K). zcode applied its own uniform 64 KiB `instruction_file_cap_bytes` knob
+  instead, so a ~48,000-character monorepo subdirectory note was under
+  zcode's cap and over the documented one and arrived whole; and a file that
+  *did* hit the byte knob was cut silently, mid-sentence, with nothing in the
+  request to say more existed. The launch-time stack is deliberately unchanged
+  -- "the limit applies to these files, which load on demand" does not list a
+  project-root `CLAUDE.md` -- so the phase now travels with each file rather
+  than being inferred from its path: the same rules file is in the limited
+  family when its `paths:` frontmatter gated it and not when it loads
+  unconditionally. Counted in characters, not bytes, cut on a codepoint
+  boundary, and folded into the discovery cache key since `/model` can change
+  the window mid-session. The byte knob still bounds an on-demand file when it
+  is the tighter of the two.
+
+#### Writes to the session's own auto memory
+
+- Fixed: a `Write`/`Edit` of a markdown file in the project auto-memory
+  directory (`{config dir}/projects/<project>/memory/`) is no longer refused
+  as a protected-path write. The permission-modes page lists it among the
+  `.claude` exceptions, "in a session started without `--restricted`" -- and
+  the exception is load-bearing rather than a convenience, because auto memory
+  is written *by* the agent as a session goes on: zcode's bypass-immune floor
+  was refusing every write the feature is made of, in default mode, in yolo
+  and in bypassPermissions, with "This guard applies even in bypass/yolo
+  mode". New `core/path_safety_mode.zig` is the one impure place that fills in
+  the two session facts the exception is qualified on; `core/path_safety.zig`
+  keeps its no-IO contract and gained `checkWithMode`. Anchored on the run's
+  *resolved* config dir rather than on a literal `.claude`, because zcode's
+  auto memory lives under its own config dir.
+- Unchanged, and now for a reason rather than by accident: `--restricted`
+  still refuses that write, and so does everything else the floor refuses. The
+  exception is withdrawn with the flag before the config dir is even resolved;
+  the exempt shape is pinned to the one documented directory (markdown only,
+  exactly one project segment, no dot or `..` segments); the remainder below
+  the config dir is run back through `check`, so a nested `LaunchAgents/` or
+  an `authorized_keys` inside the auto-memory tree is not excused along with
+  the config dir that `check` stopped at; and a `dangerous_file` or
+  `suspicious_pattern` verdict is never lifted. `core/bash_write_containment.zig`
+  keeps calling `path_safety.check` directly -- the exception is about markdown
+  the file tools write, not about a shell redirection into the config dir.
+- Fixed: the exception is scoped to *this* run's project. `Mode` gains
+  `project_dir`, and `isAutoMemoryMarkdown` requires the `<project>` segment
+  to equal it exactly (whole-segment, case-sensitive) instead of accepting any
+  ordinary name, failing closed when it is empty; `core/memory.zig`'s new
+  `projectDirSegment` is the single source of that segment, which
+  `memoryDirPathForCwd` now builds from.
+- Fixed: the filesystem floor asks what the gate asks.
+  `tools/tool_dispatch.zig`'s `fsPathSafetyRefusal` now calls
+  `path_safety_mode.check`, matching `approval.pathSafetyVerdicts` and
+  `tools/file.zig`'s `checkPathSafetyResolved`, so a Delete/Move/Copy of an
+  auto-memory note is reachable instead of refused for an approval the user is
+  never asked for.
+
+#### Interactive input (`bench/tui/`)
+
+- Fixed: Tab now accepts the showing autocomplete suggestion instead of
+  starting the `tab tab` chord, and the key pressed after it is no longer
+  swallowed -- Tab-completing a slash command and pressing Enter runs it, and
+  the same fix applies to the `@` file-mention completer. `keybindings.zig`'s
+  `resolveChord` resolves one context at a time in the precedence order the
+  caller already passes, instead of running `hasLongerChordPrefix` across all
+  active contexts before looking for an exact match in any of them; a prefix
+  still beats an exact match *within* a context, so `tab tab` stays typeable
+  at a plain prompt.
+- Fixed: a workspace's own commands, agents, skills and MCP tools are now
+  listed as soon as you type `/`, rather than on a once-a-second refresh that
+  could be skipped entirely while you paused. The gather happened inside the
+  footer tick, and that tick only runs when the input loop iterates -- but the
+  loop blocks in `readOneByte` until a key arrives, so a pause *prevented* the
+  gather instead of enabling it. The lists are query-independent, so the tick
+  now only invalidates the cache and no per-keystroke work was added.
+- Fixed: press Up from the input box during a turn to take back everything you
+  queued -- the messages and commands come back as one entry you can edit,
+  requeue with Enter, or drop with Ctrl+U. Ctrl+U during a turn is now
+  `SpinnerState.deleteToLineStartLocked` (the documented "delete from cursor to
+  line start"): back to the last newline, and a bare trailing separator goes
+  with it so repeated presses always empty the box. That replaces a
+  whole-buffer clear whose comment asserted the buffer could not contain a
+  newline. `takeBackQueuedPromptsLocked` now records that it is the one thing
+  that puts a newline in `queued_input`, and names the two readers that had to
+  change.
+- Fixed: a streamed reply with no line break in it is now shown as it arrives
+  instead of staying hidden behind the spinner until the turn ends.
+  `flushStreamImpl` emits only up to the last `\n`, so a newline-less reply
+  was invisible for the whole turn; `repl_agent.repaintStalledStreamLine` now
+  paints the unfinished line once the stream goes quiet mid-line (250ms),
+  keeping the bytes in the buffer so the real styled flush overwrites the
+  preview, and `eraseStalledStreamLine` removes the preview before that flush
+  so a fullscreen scroll cannot leave it behind as a duplicate.
+- Fixed: a taken-back queue must not spill off the composer row. The in-turn
+  queued-input preview goes through the new `buildOneRowPreview` (line breaks
+  become a visible return mark, cut to the row's real width on a codepoint
+  boundary with an ellipsis) instead of a raw 80-byte memcpy into an
+  absolutely-positioned escape sequence, and `queuedPreviewCols` keeps it
+  inside the composer border and off the last column. The stalled stream
+  preview is clamped to `cols - 1` display columns by the new
+  `buildStalledStreamPreview`, in both fullscreen and inline mode, so it can
+  only paint the one row `eraseStalledStreamLine` clears.
+
 ### Parity benchmark, round 25 (0.12.107)
 
 Round 25 of the parity loop, seven lanes, all merged. Every item below is a

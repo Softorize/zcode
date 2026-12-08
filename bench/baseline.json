@@ -1,5 +1,5 @@
 {
-  "_comment": "Scenario ids zcode passes today. bench/run.sh --check-baseline fails if any of them regresses. Add ids here as zcode starts passing them; never remove one without a reason in the commit message. Round 26's completeness pass added the 13 of its 24 new ids that zcode already passes; the other 11 are deliberately left out and named in the commit message.",
+  "_comment": "Scenario ids zcode passes today. bench/run.sh --check-baseline fails if any of them regresses. Add ids here as zcode starts passing them; never remove one without a reason in the commit message. Round 26 closed all 11 ids its completeness pass had left open, across six lanes, so the ratchet went from 807 to 819 -- every scenario in the suite -- with nothing removed.",
   "passing": [
     "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories",
     "a-plugins-copy-of-a-settings-file-hook-handler-runs-separately",
@@ -79,6 +79,7 @@
     "auto-memory-enabled-false-in-project-settings-skips-the-memory-index",
     "auto-memory-enabled-false-skips-the-memory-index",
     "auto-memory-index-over-its-line-limit-is-cut",
+    "auto-memory-markdown-write-is-allowed-outside-restricted-mode",
     "autocompact-flag-outranks-the-auto-compact-window-setting",
     "autocompact-pct-override-env-compacts-earlier-in-the-window",
     "available-models-match-is-ignored-in-user-settings",
@@ -426,6 +427,7 @@
     "mcp-skip-warning-stays-off-captured-stderr",
     "mcp-sse-server-that-never-connects-does-not-stop-the-run",
     "mcp-startup-wait-zero-does-not-wait-for-a-slow-server",
+    "mcp-stdio-server-environment-carries-claude-project-dir",
     "mcp-streamable-http-type-is-an-alias-for-http",
     "mcp-strict-config-ignores-project",
     "mcp-tool-hook-calls-the-tool-on-the-configured-server",
@@ -443,6 +445,7 @@
     "mcp-websocket-server-that-never-connects-does-not-stop-the-run",
     "messagedisplay-hook-sees-the-whole-message-in-a-print-run",
     "messagedisplay-hook-timeout-raises-the-ten-second-default",
+    "messagedisplay-hook-with-no-timeout-is-cut-off-at-the-ten-second-default",
     "mid-stream-disconnect-recovers",
     "model-alias-resolved-to-id",
     "model-flag-beats-anthropic-model-env",
@@ -457,6 +460,7 @@
     "negation-anchored-at-the-home-directory-carves-nothing-out",
     "nested-agents-md-loads-on-demand-after-a-read-in-its-directory",
     "nested-claude-md-on-demand",
+    "nested-claude-md-over-the-per-file-limit-arrives-only-as-its-start",
     "nested-project-skill-loads-on-demand-after-a-read-in-its-directory",
     "net-path-glob-is-not-pre-approved-by-an-allow-rule",
     "net-path-read-is-not-approved-by-a-pretooluse-hook",
@@ -601,6 +605,7 @@
     "replay-user-messages-echoes-the-input-message",
     "required-maximum-version-is-ignored-in-user-settings",
     "required-minimum-version-is-ignored-in-user-settings",
+    "requires-user-interaction-mcp-tool-is-denied-even-when-the-permission-prompt-tool-allows-it",
     "requires-user-interaction-mcp-tool-is-denied-in-a-print-run",
     "restricted-env-is-ignored-from-a-settings-env-block",
     "restricted-env-starts-the-session-in-restricted-mode",
@@ -687,6 +692,7 @@
     "shell-prefix-env-wraps-every-bash-command",
     "should-retry-header-false-stops",
     "should-retry-header-true-retries",
+    "sigterm-exits-143-and-still-runs-the-sessionend-hook",
     "simple-env-skips-claude-md",
     "simple-system-prompt-env-keeps-the-project-claude-md",
     "skill-allowed-tools-grant",
@@ -789,12 +795,14 @@
     "which-without-flags-runs-as-a-read-only-command",
     "whitespace-only-prompt-is-refused-without-a-model-request",
     "workflows-disabled-env-removes-the-workflow-tool",
+    "worktree-baseref-default-leaves-an-unpushed-commit-out-of-the-worktree",
     "worktree-baseref-head-carries-an-unpushed-commit-into-the-worktree",
     "worktree-flag-outside-a-git-repository-is-refused",
     "worktree-isolation-refuses-a-command-whose-program-is-computed",
     "worktree-isolation-refuses-a-git-redirect-into-the-main-checkout",
     "worktree-isolation-refuses-a-write-into-the-main-checkout",
     "worktree-location-setting-is-ignored-by-the-enterworktree-tool",
+    "worktree-sparsepaths-leaves-an-unlisted-directory-out-of-the-worktree",
     "worktree-symlink-directories-links-the-named-directory-into-the-worktree",
     "worktree-tools-are-gated-when-writes-outside-the-working-directories-are-blocked",
     "worktreecreate-hook-path-inside-the-main-checkout-is-refused",
@@ -813,5 +821,5 @@
     "write-unread-file-refused",
     "xargs-with-a-flag-is-not-stripped-for-an-allow-rule"
   ],
-  "updated_at": "2026-12-07"
+  "updated_at": "2026-12-08"
 }
