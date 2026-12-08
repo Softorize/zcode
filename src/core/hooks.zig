@@ -49,16 +49,17 @@ pub const HookEvent = hook_event.Event;
 /// 10 minutes. Applied when a command/file hook does not pin its own `timeout`.
 /// The prompt/agent/http defaults live next to their executors
 /// (hook_exec_prompt.PROMPT_TIMEOUT_MS / AGENT_TIMEOUT_MS,
-/// hook_exec_http.HTTP_TIMEOUT_MS); `computeTimeoutMs` selects per type.
+/// hook_exec_http.HTTP_TIMEOUT_MS); `typeDefaultTimeoutMs` selects per type,
+/// and `computeTimeoutMs` then lowers it on the events that lower it.
 pub const COMMAND_HOOK_TIMEOUT_MS: u64 = 600_000;
 
-/// Resolve the effective execution timeout (ms) for a hook. A non-null
-/// `timeout_s` (the parsed `timeout` field, in seconds) always overrides; with
-/// none, the per-type default applies: command/file = 10 min, prompt = 30s,
-/// agent = 60s, http = 10 min. Pure helper so the per-type defaults are
-/// unit-testable without spawning anything.
-pub fn computeTimeoutMs(hook_type: hook_config.HookType, timeout_s: ?u32) u64 {
-    if (timeout_s) |s| return @as(u64, s) * 1000;
+/// The per-TYPE default execution timeout (ms) for a hook that pins no
+/// `timeout` of its own: command/script = 10 min, prompt = 30s, agent = 60s,
+/// http/mcp_tool = 10 min.
+///
+/// Split out of `computeTimeoutMs` so the type half and the event half of the
+/// documented default are each testable on their own.
+fn typeDefaultTimeoutMs(hook_type: hook_config.HookType) u64 {
     return switch (hook_type) {
         .command => COMMAND_HOOK_TIMEOUT_MS,
         .prompt => hook_exec_prompt.PROMPT_TIMEOUT_MS,
@@ -71,6 +72,66 @@ pub fn computeTimeoutMs(hook_type: hook_config.HookType, timeout_s: ?u32) u64 {
         // already-connected server; matches the http hook default.
         .mcp_tool => hook_exec_http.HTTP_TIMEOUT_MS,
     };
+}
+
+/// The lowered default (ms) a few EVENTS impose on a hook that pins no
+/// `timeout`, or null when the event leaves the per-type default alone.
+///
+/// hooks.md, common fields, `timeout`: "Defaults: 600 for `command`, `http`,
+/// and `mcp_tool`; 30 for `prompt`; 60 for `agent`. Claude Code **lowers the
+/// default to 30 on `UserPromptSubmit`, `PreModelSwitch`, and
+/// `PostModelSwitch`, and to 10 on `MessageDisplay`**."
+///
+/// All four are events the user is actively waiting through: the prompt has
+/// been submitted and nothing can start until the hook returns, the model
+/// switch is a keystroke away from feeling stuck, and `MessageDisplay` runs
+/// between the assistant's message being ready and the user seeing it -- which
+/// is why it has the shortest default of any event. The 10-minute `command`
+/// default is a backstop for work inside a turn; here it would be a hang.
+///
+/// `SessionEnd` is deliberately absent. Its budget is not a lowered per-hook
+/// default but a SHARED one across the event's whole hook set, which a longer
+/// per-hook `timeout` raises rather than overrides -- see
+/// `SESSION_END_DEFAULT_BUDGET_MS` and `ExitBudget`.
+fn eventDefaultTimeoutMs(event: HookEvent) ?u64 {
+    return switch (event) {
+        .message_display => 10_000,
+        .user_prompt_submit, .pre_model_switch, .post_model_switch => 30_000,
+        else => null,
+    };
+}
+
+/// Resolve the effective execution timeout (ms) for a hook. A non-null
+/// `timeout_s` (the parsed `timeout` field, in seconds) always overrides; with
+/// none, the per-type default applies, LOWERED by the event's own default where
+/// the event has one. Pure helper so both halves of the default are
+/// unit-testable without spawning anything.
+///
+/// `@min` rather than a plain override because the documentation says the event
+/// "lowers the default": a `prompt` hook already defaults to 30s, so
+/// `UserPromptSubmit` leaves it where it is, while `MessageDisplay` takes it
+/// down to 10s along with every other type. An event default must never be able
+/// to hand a hook MORE time than its type would have given it.
+pub fn computeTimeoutMs(event: HookEvent, hook_type: hook_config.HookType, timeout_s: ?u32) u64 {
+    const base = typeTimeoutMs(hook_type, timeout_s);
+    if (timeout_s != null) return base;
+    const event_default = eventDefaultTimeoutMs(event) orelse return base;
+    return @min(base, event_default);
+}
+
+/// The same resolution WITHOUT the per-event lowering: the declared `timeout`,
+/// or the per-type default.
+///
+/// The one caller is the `async` / `asyncRewake` spawn path, and the reason is
+/// the same `timeout` row: "Claude Code doesn't enforce it on a command hook
+/// you run with `async: true`." Nothing waits on a backgrounded hook, so the
+/// value the async registry holds is a leak backstop rather than a budget the
+/// user is sitting through -- which is the whole justification for the lowered
+/// event defaults. Cutting a backgrounded `MessageDisplay` hook off after ten
+/// seconds would apply an enforcement the documentation says is not applied.
+pub fn typeTimeoutMs(hook_type: hook_config.HookType, timeout_s: ?u32) u64 {
+    if (timeout_s) |s| return @as(u64, s) * 1000;
+    return typeDefaultTimeoutMs(hook_type);
 }
 
 /// The SessionEnd exit budget, in milliseconds, when nothing raises it.
@@ -329,7 +390,7 @@ fn exitBudgetRemainingMs(ctx: HookContext) ?u64 {
 /// the allowlist reads and the payload build to a 1.5-second budget, which is
 /// the same mistake `ExitBudget` documents at the `run` level.
 fn dispatchTimeoutMs(ctx: HookContext, def: hook_config.HookDef) u64 {
-    return clampToExitBudget(computeTimeoutMs(def.hook_type, def.timeout_s), exitBudgetRemainingMs(ctx));
+    return clampToExitBudget(computeTimeoutMs(ctx.event, def.hook_type, def.timeout_s), exitBudgetRemainingMs(ctx));
 }
 
 /// The wall-clock budget this session's SessionEnd hooks share, in ms.
@@ -3370,7 +3431,7 @@ fn processDef(
     // and on a loaded machine they are a material slice of a 1.5-second
     // SessionEnd budget -- charged here, the hook could be killed before its
     // first line for reasons that have nothing to do with the hook.
-    const cmd_timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
+    const cmd_timeout_ms = computeTimeoutMs(engine_event, def.hook_type, def.timeout_s);
     // hooks-permissions-07 / -missed-163: a `script` hook, or a `command` hook
     // carrying exec-form `args`, is spawned directly (no shell) so its args
     // are never re-parsed by a shell -- see runCommandWithStdin's doc comment.
@@ -4266,7 +4327,10 @@ fn spawnAsyncCommand(allocator: std.mem.Allocator, def: hook_config.HookDef, cwd
         .pgid = 0,
     });
 
-    const timeout_ms = computeTimeoutMs(def.hook_type, def.timeout_s);
+    // `typeTimeoutMs`, not `computeTimeoutMs`: the per-event lowering is about
+    // how long a user waits, and nothing waits on this hook. See that
+    // function's doc comment.
+    const timeout_ms = typeTimeoutMs(def.hook_type, def.timeout_s);
     // On a registry-OOM the child cannot be tracked, so kill it (do not leak the
     // OS process). CLAUDE.md: kill reaps internally, no wait() after. `register`
     // owns `stdin_path` from here on, including on its own error paths.
@@ -6213,16 +6277,91 @@ test "PermissionRequest onFailure block denies the request" {
 
 test "hooks-08: computeTimeoutMs applies type defaults and the timeout override" {
     // No timeout_s -> per-type default (command/http = 10 min, prompt = 30s,
-    // agent = 60s).
-    try testing.expectEqual(@as(u64, COMMAND_HOOK_TIMEOUT_MS), computeTimeoutMs(.command, null));
-    try testing.expectEqual(@as(u64, hook_exec_prompt.PROMPT_TIMEOUT_MS), computeTimeoutMs(.prompt, null));
-    try testing.expectEqual(@as(u64, hook_exec_prompt.AGENT_TIMEOUT_MS), computeTimeoutMs(.agent, null));
-    try testing.expectEqual(@as(u64, hook_exec_http.HTTP_TIMEOUT_MS), computeTimeoutMs(.http, null));
+    // agent = 60s). `.pre_tool_use` is an event that lowers nothing.
+    try testing.expectEqual(@as(u64, COMMAND_HOOK_TIMEOUT_MS), computeTimeoutMs(.pre_tool_use, .command, null));
+    try testing.expectEqual(@as(u64, hook_exec_prompt.PROMPT_TIMEOUT_MS), computeTimeoutMs(.pre_tool_use, .prompt, null));
+    try testing.expectEqual(@as(u64, hook_exec_prompt.AGENT_TIMEOUT_MS), computeTimeoutMs(.pre_tool_use, .agent, null));
+    try testing.expectEqual(@as(u64, hook_exec_http.HTTP_TIMEOUT_MS), computeTimeoutMs(.pre_tool_use, .http, null));
 
     // A non-null timeout_s (seconds) always overrides, for every type.
-    try testing.expectEqual(@as(u64, 5_000), computeTimeoutMs(.command, 5));
-    try testing.expectEqual(@as(u64, 2_000), computeTimeoutMs(.prompt, 2));
-    try testing.expectEqual(@as(u64, 0), computeTimeoutMs(.http, 0));
+    try testing.expectEqual(@as(u64, 5_000), computeTimeoutMs(.pre_tool_use, .command, 5));
+    try testing.expectEqual(@as(u64, 2_000), computeTimeoutMs(.pre_tool_use, .prompt, 2));
+    try testing.expectEqual(@as(u64, 0), computeTimeoutMs(.pre_tool_use, .http, 0));
+}
+
+test "bench-r26: the hook-timeout default is lowered on the four events that lower it" {
+    // hooks.md, common fields, `timeout`: "Claude Code lowers the default to 30
+    // on UserPromptSubmit, PreModelSwitch, and PostModelSwitch, and to 10 on
+    // MessageDisplay."
+    //
+    // The defect this pins: `computeTimeoutMs` knew only the hook TYPE, so a
+    // `MessageDisplay` command hook with no `timeout` of its own got the
+    // 10-minute command default and held a `-p` run open for as long as it
+    // cared to run. MessageDisplay is the one event that runs between the
+    // assistant's message being ready and the user seeing it, so it has the
+    // shortest default of any event.
+    const lowered_to_10 = [_]HookEvent{.message_display};
+    const lowered_to_30 = [_]HookEvent{ .user_prompt_submit, .pre_model_switch, .post_model_switch };
+    const all_types = [_]hook_config.HookType{ .command, .script, .prompt, .agent, .http, .mcp_tool };
+    // A new hook type cannot be added without this test being made to name it.
+    try testing.expectEqual(@typeInfo(hook_config.HookType).@"enum".field_names.len, all_types.len);
+
+    for (lowered_to_10) |event| {
+        for (all_types) |hook_type| {
+            // 10s for every type, because no type's default is below it.
+            try testing.expectEqual(@as(u64, 10_000), computeTimeoutMs(event, hook_type, null));
+            // An explicit `timeout` still wins, in both directions: the
+            // sibling benchmark scenario raises this exact default.
+            try testing.expectEqual(@as(u64, 25_000), computeTimeoutMs(event, hook_type, 25));
+            try testing.expectEqual(@as(u64, 2_000), computeTimeoutMs(event, hook_type, 2));
+        }
+    }
+
+    for (lowered_to_30) |event| {
+        for (all_types) |hook_type| {
+            // "lowers the default", never raises it: a `prompt` hook already
+            // defaults to 30s and stays there, an `agent` hook comes down from
+            // 60s, and a `command` hook from ten minutes.
+            const expected = @min(@as(u64, 30_000), computeTimeoutMs(.pre_tool_use, hook_type, null));
+            try testing.expectEqual(expected, computeTimeoutMs(event, hook_type, null));
+            try testing.expect(computeTimeoutMs(event, hook_type, null) <= 30_000);
+        }
+    }
+
+    // Every other event keeps the per-type default untouched. SessionEnd is
+    // included deliberately: its 1.5s limit is a SHARED exit budget applied by
+    // `dispatchTimeoutMs`, not a lowered per-hook default, and folding it in
+    // here would make a longer per-hook `timeout` stop raising the budget.
+    inline for (@typeInfo(HookEvent).@"enum".field_values) |v| {
+        const event: HookEvent = @fromBackingInt(@intCast(v));
+        const lowered = switch (event) {
+            .message_display, .user_prompt_submit, .pre_model_switch, .post_model_switch => true,
+            else => false,
+        };
+        if (lowered) continue;
+        for (all_types) |hook_type| {
+            try testing.expectEqual(
+                computeTimeoutMs(.pre_tool_use, hook_type, null),
+                computeTimeoutMs(event, hook_type, null),
+            );
+        }
+    }
+    try testing.expectEqual(
+        @as(u64, COMMAND_HOOK_TIMEOUT_MS),
+        computeTimeoutMs(.session_end, .command, null),
+    );
+
+    // And an `async` hook is not lowered on ANY event: "Claude Code doesn't
+    // enforce it on a command hook you run with `async: true`", so the
+    // registry's backstop keeps the per-type default that nothing waits on.
+    for (all_types) |hook_type| {
+        try testing.expectEqual(
+            computeTimeoutMs(.pre_tool_use, hook_type, null),
+            typeTimeoutMs(hook_type, null),
+        );
+        try testing.expect(typeTimeoutMs(hook_type, null) > 10_000);
+        try testing.expectEqual(@as(u64, 7_000), typeTimeoutMs(hook_type, 7));
+    }
 }
 
 test "hooks-08: a command hook with timeout_s=1 times out without blocking" {
@@ -10397,7 +10536,7 @@ test "bench-r23 fix-up: the SessionEnd exit budget bounds every hook type, not j
         // No declared `timeout`: the per-type default applies, and every one
         // of them is longer than the budget.
         const default_def: hook_config.HookDef = .{ .event = .session_end, .hook_type = hook_type };
-        try testing.expect(computeTimeoutMs(hook_type, null) > 1_500);
+        try testing.expect(computeTimeoutMs(.session_end, hook_type, null) > 1_500);
         try testing.expect(dispatchTimeoutMs(ctx, default_def) <= 1_500);
 
         // A declared timeout longer than the budget is cut off at the budget.
@@ -10415,7 +10554,7 @@ test "bench-r23 fix-up: the SessionEnd exit budget bounds every hook type, not j
     const unbudgeted: HookContext = .{ .event = .pre_tool_use, .cwd = "." };
     for (types_under_test) |hook_type| {
         const def: hook_config.HookDef = .{ .event = .pre_tool_use, .hook_type = hook_type };
-        try testing.expectEqual(computeTimeoutMs(hook_type, null), dispatchTimeoutMs(unbudgeted, def));
+        try testing.expectEqual(computeTimeoutMs(.pre_tool_use, hook_type, null), dispatchTimeoutMs(unbudgeted, def));
     }
 }
 
