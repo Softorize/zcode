@@ -10,6 +10,7 @@ const format = @import("../core/format.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
 const path_utils = @import("../core/path_utils.zig");
 const path_safety = @import("../core/path_safety.zig");
+const path_safety_mode = @import("../core/path_safety_mode.zig");
 const lsp_manager = @import("../core/lsp/manager.zig");
 const lsp_registry = @import("../core/lsp/registry.zig");
 const unicode_sanitize = @import("../core/unicode_sanitize.zig");
@@ -2077,9 +2078,15 @@ fn pathSafetyRefusal(allocator: std.mem.Allocator, path: []const u8, verdict: pa
 /// original and the symlink-resolved path (filesystem.ts:620-664).
 /// `abs` is the already-normalized absolute path.
 fn checkPathSafetyResolved(path: []const u8, abs: []const u8) path_safety.Verdict {
-    const literal = path_safety.check(path);
+    // `path_safety_mode.check`, not `path_safety.check`: the floor has to see
+    // the protected-path exceptions that are qualified on the session's mode,
+    // or the auto-memory feature's own markdown writes are refused in every
+    // mode (permission-modes, "Protected paths"). All three spellings of the
+    // path go through it, so the exception cannot be reached by one spelling
+    // and the refusal by another.
+    const literal = path_safety_mode.check(path);
     if (!literal.isSafe()) return literal;
-    const on_abs = path_safety.check(abs);
+    const on_abs = path_safety_mode.check(abs);
     if (!on_abs.isSafe()) return on_abs;
 
     // If the target exists and is a symlink, re-check the realpath.
@@ -2088,7 +2095,7 @@ fn checkPathSafetyResolved(path: []const u8, abs: []const u8) path_safety.Verdic
     // the literal-path checks above already covered the requested path.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.realPathFileAbsolute(rt.io, abs, &buf) catch return .safe;
-    return path_safety.check(buf[0..n]);
+    return path_safety_mode.check(buf[0..n]);
 }
 
 pub fn write(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8, content: []const u8, append_mode: bool) ![]u8 {

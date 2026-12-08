@@ -368,6 +368,163 @@ pub fn check(path: []const u8) Verdict {
     return .safe;
 }
 
+// ── the mode-dependent protected-path exceptions ─────────────────
+//
+// `check` above is a verdict over the PATH alone, which is everything the
+// protected-path list needs -- except for the two exceptions the docs qualify
+// with the session's own mode. `permission-modes`, "Protected paths", lists
+// under "`.claude`, with a few exceptions, such as":
+//
+//   - "Markdown files in the project's auto memory directory, such as
+//     `~/.claude/projects/<project>/memory/`, in a session started without
+//     `--restricted`"
+//   - "Markdown files in a subagent memory directory, such as
+//     `.claude/agent-memory/`, in a session started without `--restricted`"
+//
+// The first is implemented here. It is load-bearing for the feature rather
+// than a convenience: auto memory is written BY the agent as a session goes
+// on, so without the exception the floor refuses every write the feature is
+// made of -- which is what zcode did, in every mode.
+//
+// The qualifier is the whole reason this cannot live in `check`: the same path
+// is protected under `--restricted` and exempt without it, and `check` has no
+// way to say so. The mode travels in as a parameter, so this module stays pure
+// (no IO, no env, no process state); `core/path_safety_mode.zig` is the thin
+// impure wrapper that fills a `Mode` in from the run.
+
+/// The session facts the protected-path exceptions are qualified on.
+pub const Mode = struct {
+    /// Whether the session was started with `--restricted` (or the
+    /// `CLAUDE_CODE_RESTRICTED` variable that is documented as the same
+    /// thing). True withdraws every exception below: a restricted session
+    /// exists so a harness can evaluate code it does not trust, and a markdown
+    /// file under the config dir that the NEXT session loads as instructions is
+    /// exactly the configuration such a session may not author.
+    restricted: bool = false,
+    /// This run's resolved config directory -- `~/.zcode`, or wherever
+    /// `XDG_CONFIG_HOME` moved it. Absolute, no trailing separator.
+    ///
+    /// The exception is anchored on this rather than on a literal `.claude`
+    /// segment because zcode's auto memory lives under ITS own config dir
+    /// (`{config_dir}/projects/<project>/memory/`, see
+    /// `core/memory.zig:memoryDirPathForCwd`), which is the `.zcode` entry of
+    /// `dangerous_dirs` and not the `.claude` one.
+    ///
+    /// Empty withdraws the exception too: with no anchor there is no way to
+    /// tell the auto-memory directory from any other subtree of a config dir,
+    /// and the fail-closed answer is to keep refusing.
+    config_dir: []const u8 = "",
+};
+
+/// `check`, plus the protected-path exceptions that depend on the session's
+/// mode rather than on the path alone. Pure, like `check`.
+///
+/// Only a `dangerous_dir` verdict can be lifted. A `dangerous_file` verdict
+/// names a file that is a persistence vector wherever it sits, and a
+/// `suspicious_pattern` verdict means the path cannot be compared to a prefix
+/// in the first place -- neither is a question about the config dir, so
+/// neither is in scope for an exception about one.
+pub fn checkWithMode(path: []const u8, mode: Mode) Verdict {
+    const verdict = check(path);
+    switch (verdict) {
+        .dangerous_dir => {},
+        .safe, .dangerous_file, .suspicious_pattern => return verdict,
+    }
+    if (isAutoMemoryMarkdown(path, mode)) return .safe;
+    return verdict;
+}
+
+/// Is `path` a markdown file in the project auto-memory directory of a session
+/// that is allowed to write there?
+///
+/// The shape is pinned to the documented one -- `<config dir>/projects/<one
+/// project segment>/memory/<...>.md` -- rather than to "anything under the
+/// config dir with `memory` in it", because the point of the exception is one
+/// directory whose contents the agent authors, not a hole in the config dir.
+///
+/// Three things keep it from widening into one:
+///
+///   1. Every segment below the config dir must be an ordinary name. That is
+///      what rules out `..` (which would walk back up into the config dir
+///      proper) and any dot-directory or dotfile.
+///   2. The leaf must end in `.md`. "Markdown files in the project's auto
+///      memory directory" -- a `settings.json` or a `hooks.sh` dropped there
+///      is not one.
+///   3. The remainder below the config dir is run back through `check`. `check`
+///      returns at the FIRST dangerous segment, which here was the config dir
+///      itself, so without this second pass a nested `LaunchAgents/` or an
+///      `authorized_keys` inside the auto-memory tree would be excused along
+///      with it.
+fn isAutoMemoryMarkdown(path: []const u8, mode: Mode) bool {
+    if (mode.restricted) return false;
+
+    const rel = relativeTo(path, mode.config_dir) orelse return false;
+    if (!check(rel).isSafe()) return false;
+
+    var it = SegmentIterator{ .path = rel };
+    if (!nextPlainSegmentEquals(&it, "projects")) return false;
+    // The project directory: one segment, the `<project>` of the documented
+    // path. Its spelling is not checked beyond being an ordinary name -- it is
+    // a cwd slug or whatever `CLAUDE_CODE_PROJECT_DIR_NAME` set.
+    if (nextPlainSegment(&it) == null) return false;
+    if (!nextPlainSegmentEquals(&it, "memory")) return false;
+
+    // At least one more segment, every one of them an ordinary name, and the
+    // last of them a `.md` file. More than one allows a memory note filed in a
+    // subdirectory; none at all is the directory itself, which is not a file.
+    var leaf: ?[]const u8 = null;
+    while (nextPlainSegment(&it)) |seg| leaf = seg;
+    if (it.rejected) return false;
+    const file = leaf orelse return false;
+    return isMarkdownName(file);
+}
+
+/// `path` with `prefix` and the separator after it removed, or null when
+/// `prefix` is empty or does not contain `path`.
+///
+/// Compared case-SENSITIVELY, unlike the dangerous-name lists: those are
+/// deny-side, where a case-insensitive match catches more, while this is
+/// allow-side, where it would excuse more. A path spelled with the config
+/// dir's case changed simply does not get the exception.
+fn relativeTo(path: []const u8, prefix: []const u8) ?[]const u8 {
+    if (prefix.len == 0) return null;
+    const trimmed = std.mem.trimEnd(u8, prefix, "/\\");
+    if (trimmed.len == 0) return null;
+    if (path.len <= trimmed.len + 1) return null;
+    if (!std.mem.eql(u8, path[0..trimmed.len], trimmed)) return null;
+    if (!SegmentIterator.isSep(path[trimmed.len])) return null;
+    return path[trimmed.len + 1 ..];
+}
+
+/// The next ordinary (non-dot) segment, or null both at the end of the path
+/// and at the first segment that is not one. `it.rejected` tells the two apart,
+/// which is what stops a trailing `..` from reading as "the path ended".
+fn nextPlainSegment(it: *SegmentIterator) ?[]const u8 {
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        // `.` and `..` are traversal, and a leading dot is a hidden config
+        // file or directory. The exception covers neither.
+        if (seg[0] == '.') {
+            it.rejected = true;
+            return null;
+        }
+        return seg;
+    }
+    return null;
+}
+
+fn nextPlainSegmentEquals(it: *SegmentIterator, expected: []const u8) bool {
+    const seg = nextPlainSegment(it) orelse return false;
+    return std.mem.eql(u8, seg, expected);
+}
+
+/// A `*.md` filename -- at least one character before the extension, so a bare
+/// `.md` dotfile is not one. Case-insensitive: `NOTES.MD` is markdown.
+fn isMarkdownName(name: []const u8) bool {
+    if (name.len < 4) return false;
+    return std.ascii.eqlIgnoreCase(name[name.len - 3 ..], ".md");
+}
+
 // ── plugin component paths ───────────────────────────────────────
 
 /// Why a plugin manifest's component path was refused, or `.ok`.
@@ -455,6 +612,11 @@ pub fn checkPluginComponentPath(path: []const u8) ComponentPathVerdict {
 const SegmentIterator = struct {
     path: []const u8,
     idx: usize = 0,
+    /// Set by `nextPlainSegment` when it stopped on a segment that is not an
+    /// ordinary name (a `.`, a `..`, or any other dot-prefixed segment), so
+    /// "the path ended" and "the path carried a traversal" are distinguishable
+    /// from a null return. Unused by the plain `next`/`peek` walkers.
+    rejected: bool = false,
 
     fn isSep(c: u8) bool {
         return c == '/' or c == '\\';
@@ -578,6 +740,45 @@ test "check flags .claude directory" {
     const v = check(".claude/settings.json");
     try testing.expect(v == .dangerous_dir);
     try testing.expectEqualStrings(".claude", v.dangerous_dir);
+}
+
+test "bench-r26 checkWithMode: the auto-memory exception, as a pure verdict" {
+    // The pure contract, with no environment in play: `core/path_safety_mode.zig`
+    // tests the same rule end to end against a real resolved config dir.
+    const unrestricted: Mode = .{ .restricted = false, .config_dir = "/h/.zcode" };
+    const restricted: Mode = .{ .restricted = true, .config_dir = "/h/.zcode" };
+    const anchorless: Mode = .{ .restricted = false, .config_dir = "" };
+
+    const note = "/h/.zcode/projects/proj1/memory/deploy.md";
+    try testing.expect(!check(note).isSafe());
+    try testing.expect(checkWithMode(note, unrestricted).isSafe());
+    // "in a session started without `--restricted`".
+    try testing.expect(!checkWithMode(note, restricted).isSafe());
+    // No anchor, no exception.
+    try testing.expect(!checkWithMode(note, anchorless).isSafe());
+
+    // A trailing separator on the anchor is tolerated, and the anchor's case
+    // is not.
+    try testing.expect(checkWithMode(note, .{ .config_dir = "/h/.zcode/" }).isSafe());
+    try testing.expect(!checkWithMode(note, .{ .config_dir = "/h/.ZCODE" }).isSafe());
+
+    // The exception is one directory, not a hole in the config dir.
+    const refused = [_][]const u8{
+        "/h/.zcode/settings.json",
+        "/h/.zcode/projects/proj1/memory/hooks.sh",
+        "/h/.zcode/projects/proj1/CLAUDE.md",
+        "/h/.zcode/projects/proj1/memory/../../CLAUDE.md",
+        "/h/.zcode/projects/proj1/memory/.ssh/key.md",
+        "/h/.zcode/projects/proj1/memory/crontab",
+        // The config dir itself is not under the anchor plus a separator.
+        "/h/.zcode",
+    };
+    for (refused) |p| try testing.expect(!checkWithMode(p, unrestricted).isSafe());
+
+    // And nothing else the floor refuses changes answer under a mode.
+    try testing.expect(!checkWithMode("/h/.ssh/authorized_keys", unrestricted).isSafe());
+    try testing.expect(!checkWithMode("repo/.git/config", unrestricted).isSafe());
+    try testing.expect(checkWithMode("repo/src/main.zig", unrestricted).isSafe());
 }
 
 test "check allows .claude/worktrees structural exception" {

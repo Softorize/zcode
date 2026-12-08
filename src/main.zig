@@ -207,6 +207,7 @@ comptime {
     _ = @import("core/shadow_detection.zig");
     _ = @import("core/denial_tracking.zig");
     _ = @import("core/path_safety.zig");
+    _ = @import("core/path_safety_mode.zig");
     _ = @import("core/critical_paths.zig");
     _ = @import("core/path_utils.zig");
     _ = @import("core/hook_event.zig");

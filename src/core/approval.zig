@@ -3,6 +3,7 @@ const types = @import("types.zig");
 const permission_decision = @import("permission_decision.zig");
 const sandbox = @import("sandbox.zig");
 const path_safety = @import("path_safety.zig");
+const path_safety_mode = @import("path_safety_mode.zig");
 
 pub const Decision = struct {
     approved: bool,
@@ -157,7 +158,11 @@ pub fn pathSafetyVerdicts(
     var n: usize = 0;
     for (sandbox.path_arg_keys) |key| {
         const value = sandbox.pathArg(args, key) orelse continue;
-        const verdict = path_safety.check(value);
+        // `path_safety_mode`, not `path_safety`: the gate has to see the
+        // protected-path exceptions qualified on the session's mode, or the
+        // agent is prompted (and, unattended, refused) for every write the
+        // auto-memory feature is made of. See `core/path_safety_mode.zig`.
+        const verdict = path_safety_mode.check(value);
         if (verdict.isSafe()) continue;
         out[n] = .{ .path = value, .key = key, .verdict = verdict };
         n += 1;
@@ -192,7 +197,10 @@ pub fn pathSafetyVerdicts(
 pub fn callNamesProtectedPath(args: []const u8) bool {
     for (sandbox.path_arg_keys) |key| {
         const value = sandbox.pathArg(args, key) orelse continue;
-        if (!path_safety.check(std.mem.trim(u8, value, " \t\"'")).isSafe()) return true;
+        // Mode-aware for the same reason the floor is: a bare allow rule that
+        // would widen onto this run's own auto-memory markdown is not handing
+        // out a protected path, because that path is not one in this mode.
+        if (!path_safety_mode.check(std.mem.trim(u8, value, " \t\"'")).isSafe()) return true;
     }
     return false;
 }
