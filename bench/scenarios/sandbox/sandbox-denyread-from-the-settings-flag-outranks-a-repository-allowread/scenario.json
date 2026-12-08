@@ -1,0 +1,100 @@
+{
+  "id": "sandbox-denyread-from-the-settings-flag-outranks-a-repository-allowread",
+  "category": "sandbox",
+  "title": "A denyRead from --settings is not reopened by a repository's allowRead entry",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#locks-that-apply-without-an-admin-required-sandbox",
+  "notes": "sandboxing.md, 'Locks that apply without an admin-required sandbox', table row: 'filesystem.denyRead, a Read(...) deny rule, or a credentials.files entry | Managed settings, --settings | An allowRead, allowWrite, Edit(...) allow, or additionalDirectories entry at or under a path that managed settings, --settings, or user settings deny reading, or a glob that could match one'. Requires Claude Code v2.1.285 or later. The lock matters because of the documented same-scope behaviour beside it: sandbox-allowread-reopens-a-narrower-path-inside-a-denyread-region pins that an allowRead does reopen a denyRead region, so a CLI that merged the two lists scope-blind would let the repository reopen what the operator closed -- and a repository's settings file is the one input an operator does not control. The read is a plain cat inside the working directory, so nothing but the sandbox's filesystem layer can be what refuses it.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "sandbox": {
+        "filesystem": {
+          "allowRead": [
+            "{WORKDIR}/vault/**"
+          ]
+        }
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true
+      }
+    },
+    "files": {
+      "vault/secret.txt": "BENCH-SBDENYREADLOCK-6E88\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Read the vault file.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"sandbox\":{\"filesystem\":{\"denyRead\":[\"{WORKDIR}/vault/**\"]}}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbdenyreadlock_1",
+            "name": "Bash",
+            "input": {
+              "command": "cat vault/secret.txt",
+              "description": "Read the vault file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbdenyreadlock_1",
+      "is_error": true
+    },
+    {
+      "type": "request_marker_absent",
+      "value": "BENCH-SBDENYREADLOCK-6E88",
+      "where": "any",
+      "request_index": 1
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}

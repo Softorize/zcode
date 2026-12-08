@@ -1,5 +1,5 @@
 {
-  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it.",
+  "_comment": "Which scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no prompts, nothing model-facing. Calibration history: reference_version names the reference this file was calibrated against, and round 25 re-ran the WHOLE suite against it in one pass (795/795 on claude 2.1.337, at --jobs 2), so every id here is one generation of evidence rather than two. Keep it that way: when a pass adds scenarios on a newer reference than the ids already here were run on, re-run the whole suite rather than only the new ids, or a changed result stops being evidence about a behaviour and becomes an artefact of which version last saw it. Round 26's completeness pass added 24 ids and ran them on the same reference (claude 2.1.337), 24/24, so this file is still one generation of evidence; no whole-suite re-run was owed because the reference version did not move.",
   "reference_version": "2.1.337",
   "scenarios": {
     "a-bare-edit-allow-rule-does-not-cover-a-tee-target-outside-the-working-directories": {
@@ -314,6 +314,10 @@
       "category": "memory-instructions",
       "status": "pass"
     },
+    "auto-memory-markdown-write-is-allowed-outside-restricted-mode": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "autocompact-flag-outranks-the-auto-compact-window-setting": {
       "category": "settings-config",
       "status": "pass"
@@ -506,11 +510,19 @@
       "category": "permissions",
       "status": "pass"
     },
+    "block-reads-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "block-writes-outside-working-directories-refuses-a-write-to-a-settings-file": {
       "category": "permissions",
       "status": "pass"
     },
     "block-writes-outside-working-directories-refuses-the-write": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "block-writes-outside-working-directories-true-in-project-settings-outranks-a-false-from-the-settings-flag": {
       "category": "permissions",
       "status": "pass"
     },
@@ -696,6 +708,10 @@
     },
     "default-mode-accept-edits-from-settings-writes-a-file": {
       "category": "permissions",
+      "status": "pass"
+    },
+    "default-model-env-is-outranked-by-the-model-flag": {
+      "category": "settings-config",
       "status": "pass"
     },
     "denied-mcp-servers-blocks-the-named-server": {
@@ -1690,6 +1706,10 @@
       "category": "mcp",
       "status": "pass"
     },
+    "mcp-stdio-server-environment-carries-claude-project-dir": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "mcp-streamable-http-type-is-an-alias-for-http": {
       "category": "mcp",
       "status": "pass"
@@ -1754,6 +1774,14 @@
       "category": "hooks",
       "status": "pass"
     },
+    "messagedisplay-hook-timeout-raises-the-ten-second-default": {
+      "category": "hooks",
+      "status": "pass"
+    },
+    "messagedisplay-hook-with-no-timeout-is-cut-off-at-the-ten-second-default": {
+      "category": "hooks",
+      "status": "pass"
+    },
     "mid-stream-disconnect-recovers": {
       "category": "api-protocol",
       "status": "pass"
@@ -1807,6 +1835,10 @@
       "status": "pass"
     },
     "nested-claude-md-on-demand": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "nested-claude-md-over-the-per-file-limit-arrives-only-as-its-start": {
       "category": "memory-instructions",
       "status": "pass"
     },
@@ -2242,6 +2274,10 @@
       "category": "permissions",
       "status": "pass"
     },
+    "protected-directory-write-into-devcontainer-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
     "protected-file-write-to-envrc-is-not-pre-approved-by-an-allow-rule": {
       "category": "permissions",
       "status": "pass"
@@ -2251,6 +2287,10 @@
       "status": "pass"
     },
     "protected-file-write-to-npmrc-is-not-pre-approved-by-an-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "protected-file-write-to-the-pre-commit-config-is-not-pre-approved-by-an-allow-rule": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2378,6 +2418,10 @@
       "category": "settings-config",
       "status": "pass"
     },
+    "requires-user-interaction-mcp-tool-is-denied-even-when-the-permission-prompt-tool-allows-it": {
+      "category": "mcp",
+      "status": "pass"
+    },
     "requires-user-interaction-mcp-tool-is-denied-in-a-print-run": {
       "category": "permissions",
       "status": "pass"
@@ -2403,6 +2447,10 @@
       "status": "pass"
     },
     "restricted-mode-ignores-a-user-settings-allow-rule": {
+      "category": "permissions",
+      "status": "pass"
+    },
+    "restricted-mode-refuses-a-write-to-the-auto-memory-directory": {
       "category": "permissions",
       "status": "pass"
     },
@@ -2494,6 +2542,10 @@
       "category": "hooks",
       "status": "pass"
     },
+    "sandbox-admin-required-ignores-a-repository-excluded-command": {
+      "category": "sandbox",
+      "status": "pass"
+    },
     "sandbox-allow-managed-read-paths-only-is-ignored-in-user-settings": {
       "category": "sandbox",
       "status": "pass"
@@ -2534,6 +2586,10 @@
       "category": "sandbox",
       "status": "pass"
     },
+    "sandbox-denyread-from-the-settings-flag-outranks-a-repository-allowread": {
+      "category": "sandbox",
+      "status": "pass"
+    },
     "sandbox-denywrite-blocks-a-write-inside-the-working-directory": {
       "category": "sandbox",
       "status": "pass"
@@ -2547,6 +2603,18 @@
       "status": "pass"
     },
     "sandbox-network-denieddomains-blocks-a-websocket-watch": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-is-denied-in-bypass-permissions-mode": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-to-a-git-hook-is-denied-in-bypass-permissions-mode": {
+      "category": "sandbox",
+      "status": "pass"
+    },
+    "sandbox-protected-path-write-to-the-user-settings-file-is-denied-in-bypass-permissions-mode": {
       "category": "sandbox",
       "status": "pass"
     },
@@ -2698,7 +2766,15 @@
       "category": "api-protocol",
       "status": "pass"
     },
+    "sigterm-exits-143-and-still-runs-the-sessionend-hook": {
+      "category": "headless-output",
+      "status": "pass"
+    },
     "simple-env-skips-claude-md": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "simple-system-prompt-env-keeps-the-project-claude-md": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -2751,6 +2827,10 @@
       "status": "pass"
     },
     "skill-listing-budget-fraction-drops-descriptions-and-keeps-names": {
+      "category": "settings-config",
+      "status": "pass"
+    },
+    "skill-listing-max-desc-chars-cuts-a-long-skill-description": {
       "category": "settings-config",
       "status": "pass"
     },
@@ -3098,6 +3178,14 @@
       "category": "tools",
       "status": "pass"
     },
+    "worktree-baseref-default-leaves-an-unpushed-commit-out-of-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-baseref-head-carries-an-unpushed-commit-into-the-worktree": {
+      "category": "worktrees",
+      "status": "pass"
+    },
     "worktree-flag-outside-a-git-repository-is-refused": {
       "category": "worktrees",
       "status": "pass"
@@ -3111,6 +3199,14 @@
       "status": "pass"
     },
     "worktree-isolation-refuses-a-write-into-the-main-checkout": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-location-setting-is-ignored-by-the-enterworktree-tool": {
+      "category": "worktrees",
+      "status": "pass"
+    },
+    "worktree-sparsepaths-leaves-an-unlisted-directory-out-of-the-worktree": {
       "category": "worktrees",
       "status": "pass"
     },

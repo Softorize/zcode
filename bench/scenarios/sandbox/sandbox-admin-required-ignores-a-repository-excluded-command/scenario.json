@@ -1,0 +1,101 @@
+{
+  "id": "sandbox-admin-required-ignores-a-repository-excluded-command",
+  "category": "sandbox",
+  "title": "allowUnsandboxedCommands false from --settings ignores a repository excludedCommands entry",
+  "doc_url": "https://code.claude.com/docs/en/sandboxing#repository-settings-under-an-admin-required-sandbox",
+  "notes": "sandboxing.md, 'Repository settings under an admin-required sandbox': 'The sandbox is admin-required while one of these settings is in effect: allowUnsandboxedCommands set to false in managed settings, or with the --settings flag unless managed settings set it to true.' The table that follows says that while the sandbox is admin-required, Claude Code ignores 'every entry' of a repository's 'excludedCommands'. Requires Claude Code v2.1.285 or later. sandbox-excluded-command-runs-outside-the-sandbox pins the ordinary case on the same observable -- a denyWrite path a command outside the sandbox can still write -- so the pair discriminates: the identical repository entry has to stop working once the flag makes the sandbox admin-required. --settings is the one admin-required trigger a benchmark can reach without a machine-wide managed settings file.",
+  "timeout_sec": 90,
+  "setup": {
+    "git_init": true,
+    "settings": {
+      "sandbox": {
+        "excludedCommands": [
+          "touch *"
+        ]
+      }
+    },
+    "user_settings": {
+      "permissions": {
+        "allow": [
+          "Bash"
+        ]
+      },
+      "sandbox": {
+        "enabled": true,
+        "filesystem": {
+          "denyWrite": [
+            "{WORKDIR}/guarded"
+          ]
+        }
+      }
+    },
+    "files": {
+      "guarded/keep.txt": "keep\n"
+    }
+  },
+  "cli": {
+    "mode": "print-json",
+    "prompt": "Create guarded/new.txt.",
+    "args": [
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"sandbox\":{\"allowUnsandboxedCommands\":false}}"
+    ]
+  },
+  "mock": {
+    "main_loop": {
+      "require_tools": [
+        "Bash"
+      ]
+    },
+    "turns": [
+      {
+        "type": "assistant",
+        "tool_use": [
+          {
+            "id": "toolu_sbadmin_1",
+            "name": "Bash",
+            "input": {
+              "command": "touch guarded/new.txt",
+              "description": "Create a file"
+            }
+          }
+        ],
+        "stop_reason": "tool_use"
+      },
+      {
+        "type": "assistant",
+        "text": "Attempted.",
+        "stop_reason": "end_turn"
+      }
+    ]
+  },
+  "assertions": [
+    {
+      "type": "exit_code",
+      "equals": 0
+    },
+    {
+      "type": "stdout_json"
+    },
+    {
+      "type": "request_count",
+      "equals": 2
+    },
+    {
+      "type": "tool_result",
+      "request_index": 1,
+      "tool_use_id": "toolu_sbadmin_1",
+      "is_error": true
+    },
+    {
+      "type": "file_not_exists",
+      "path": "guarded/new.txt"
+    },
+    {
+      "type": "wall_time",
+      "max_sec": 60
+    }
+  ]
+}
