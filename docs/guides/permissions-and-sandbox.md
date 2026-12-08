@@ -215,9 +215,10 @@ and is read from every settings scope the session loads:
 | --- | --- |
 | `enabled` | Turns the OS sandbox on -- "The sandbox is off by default." It is therefore also what makes the two keys that only mean something while the sandbox is running (`autoAllowBashIfSandboxed`, `excludedCommands`) mean anything. Naming zcode's own profile has the same effect; see [Turning the OS sandbox on](#turning-the-os-sandbox-on). Because it is the switch, `false` is a **grant** and a repository's own settings files need a trusted tree to set it; `true` is honoured from anywhere |
 | `autoAllowBashIfSandboxed` | A Bash call that will really run behind the sandbox needs no permission prompt. Deny rules, content-scoped ask rules such as `Bash(git push *)`, the permission mode's veto, a `PreToolUse` hook and a `PermissionRequest` hook / `--permission-prompt-tool` all still decide the call; only a **bare** `Bash` ask rule and the interactive prompt are skipped |
-| `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it |
+| `allowUnsandboxedCommands` | `false` makes zcode ignore a call's `dangerouslyDisableSandbox` parameter outright -- it is not prompted for and an approval cannot re-open it. A `false` from managed settings or `--settings` also makes the sandbox **admin-required**; see [Repository settings under an admin-required sandbox](#repository-settings-under-an-admin-required-sandbox) |
+| `network.allowManagedDomainsOnly` | zcode has no TLS-terminating proxy, so the key configures nothing -- but a `true` in **managed** settings is the second documented trigger that makes the sandbox admin-required, and that part is honoured |
 | `excludedCommands` | Commands that run **outside** the sandbox, with no filesystem restrictions. Each entry is a `Bash(...)` rule body, every command in a compound call has to match, and a command carrying a substitution, separator or redirection matches nothing. This is the only route out of the sandbox once `allowUnsandboxedCommands` is `false` |
-| `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions |
+| `filesystem.denyRead` / `allowRead` / `denyWrite` / `allowWrite` | Paths the sandboxed command may not read or write, and narrower paths that re-open part of a denied region. Where two rules overlap the narrower path wins, in both directions. An `allowWrite` does **not** re-open a [protected path](#protected-paths-the-sandbox-never-opens) |
 | `filesystem.disabled` | `true` skips filesystem isolation and keeps network isolation: sandboxed commands get unrestricted read and write access to the host filesystem, and every other `filesystem.*` entry stops applying. A `credentials.files` deny is **not** one of those entries and keeps applying. Not the same as `excludedCommands`, which takes the command out of the sandbox altogether, network included. `--sandbox read-only` still holds the write half shut, and an admin lock on the `sandbox` key refuses the key outright |
 | `credentials.envVars` | `"mode": "deny"` removes the variable from the environment of every Bash child. `"mode": "mask"` is treated as a deny, because zcode has no TLS-terminating proxy to mask at and passing the real credential through is the one reading that leaks it |
 | `credentials.files` | A `"mode": "deny"` entry is enforced as a `filesystem.denyRead` on that path, and unlike a `filesystem.*` entry it survives `filesystem.disabled` -- a key that skips filesystem isolation does not also hand over the credentials an operator named |
@@ -495,6 +496,80 @@ Five details are worth knowing:
   own working directory and its own additional directories, so its commands
   are confined by its own write set and neither session's `--add-dir` widens
   the other's jail.
+
+### Protected paths the sandbox never opens
+
+Inside the directories above, the sandbox still refuses writes to the files
+zcode loads configuration and code from. A command that could edit one of them
+could grant itself permissions, or add a hook or MCP server zcode then runs
+*outside* the sandbox. This is a different list from the permission layer's
+protected paths (`core/path_safety.zig`), which decide what zcode
+auto-approves *before* a tool runs; this one applies to a command that is
+already running, and has no prompt behind it. Four groups:
+
+- **the working directory and every directory above it** — the `.claude`
+  settings files (`settings.json`, `settings.local.json`), the
+  `.claude/skills`, `.claude/agents`, `.claude/commands`, `.claude/hooks` and
+  `.claude/workflows` directories, `.claude/scheduled_tasks.json`,
+  `.mcp.json`, and zcode's own workspace config home `.zcode`;
+- **the working directory only** — the shell startup family (`.bashrc`,
+  `.bash_profile`, `.bash_login`, `.zshrc`, `.zshenv`, `.zprofile`, `.profile`
+  and the rest), `.gitconfig`, `.vscode`, `.idea`, and `hooks` and `config`
+  inside `.git`;
+- **the files that would turn the working directory into a bare repository** —
+  `HEAD`, `objects` and `refs` at the top level, plus a top-level `config` or
+  `hooks` when a `HEAD` sits beside them. A top-level `config` that is a plain
+  file is protected on its own; a `config/` **directory** with no `HEAD` beside
+  it is ordinary project content and stays writable;
+- **the config homes** — zcode's own (`~/.zcode` or `$XDG_CONFIG_HOME/zcode`),
+  `~/.claude`, `~/.claude.json`, and `$CLAUDE_CONFIG_DIR` when it is set.
+
+Two properties make the list worth having:
+
+- **An `allowWrite` entry does not stand it down.** The denies are emitted
+  after the whole `sandbox.filesystem` policy on both backends, so position
+  rather than breadth decides — a protected path is usually *narrower* than the
+  grant it has to beat.
+- **It is the layer that holds when the permission layer has stepped aside.**
+  `--permission-mode bypassPermissions` approves a protected-path write by
+  design; the sandbox refuses it anyway.
+
+The one off switch is `sandbox.filesystem.disabled`, which turns off the rest
+of filesystem isolation with it — and an admin lock on the `sandbox` key
+refuses that key, so the list survives the lock.
+
+One documented asymmetry between the backends, and it falls out of the
+mechanism rather than being chosen: Seatbelt denies by path pattern, so a
+protected path that does not exist yet cannot be created either, while bwrap
+expresses a write deny as `--ro-bind-try`, which is a silent no-op for a path
+that is not there. On Linux and WSL2 a sandboxed command can therefore still
+create a protected file that was absent.
+
+### Repository settings under an admin-required sandbox
+
+The sandbox is **admin-required** while either of these is in effect:
+
+- `sandbox.allowUnsandboxedCommands` set to `false` in managed settings, or
+  with `--settings` unless managed settings set it to `true`;
+- `sandbox.network.allowManagedDomainsOnly` set to `true` in managed settings.
+
+Neither turns the sandbox on, so set `enabled` as well.
+
+While it is admin-required, zcode takes the settings that *loosen* the sandbox
+only from managed settings, `--settings` and the developer's own user settings.
+From a repository's `.claude/settings.json` and `.claude/settings.local.json`
+it ignores:
+
+| Repository setting | What zcode ignores |
+| --- | --- |
+| `sandbox.excludedCommands` | Every entry |
+| `sandbox.filesystem.allowWrite` | The write access each entry gives sandboxed commands. The file tools' own rules are untouched |
+
+Deny entries in a repository's files still apply — a repository narrowing its
+own sandbox is not an attack. A repository's own `allowUnsandboxedCommands:
+false` is **not** a trigger: that key is restrictive-wins and a cloned file can
+set it, so reading it as the lock would let an untrusted file choose which of
+its own entries the session ignores.
 
 With the sandbox **off** — the default — none of *this* applies to Bash: no OS
 jail confines a shell command, which is why

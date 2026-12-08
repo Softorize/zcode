@@ -228,6 +228,9 @@ comptime {
     _ = @import("core/audit_session_events_test.zig");
     _ = @import("core/settings_sources.zig");
     _ = @import("core/sandbox_settings.zig");
+    // The OS sandbox's protected-path list. Reached only through
+    // `sandbox_settings`, so register it for its own tests.
+    _ = @import("core/sandbox_protected.zig");
     // worktree_settings owns the documented `worktree` settings.json object
     // (`baseRef`, `symlinkDirectories`, `sparsePaths`, `bgIsolation`), which
     // like `sandbox` has no home in the flat TOML Config. Register so its

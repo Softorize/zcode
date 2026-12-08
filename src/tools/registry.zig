@@ -69,7 +69,7 @@ pub fn applyExecutionGates(allocator: std.mem.Allocator, req: ToolExecutionReque
         // under danger-full-access (you never meant to run an empty
         // string), so we do NOT bypass this one.
         if (bash_security.validateCommandInput(command)) |reason| {
-            return try shell_tool.formatInvalidCommand(allocator, command, reason);
+            return try shell_tool.formatInvalidCommand(allocator, reason);
         }
 
         // danger-full-access is the explicit user opt-in to unrestricted
