@@ -43,6 +43,24 @@
 //! git-created worktree -- `.worktreeinclude` and
 //! `worktree.symlinkDirectories` -- see `populateFreshWorktree`.
 //!
+//! bench-r26: and the two documented things that shape WHAT git checks out,
+//! both of which `core/worktree_settings.zig` parsed and nobody read:
+//!
+//!   * `worktree.baseRef` -- the documented default is `"fresh"`, "branch
+//!     from the repository's default branch on the remote", and zcode always
+//!     branched from the local `HEAD`, i.e. behaved as `"head"` whatever the
+//!     setting said. `freshStartPoint` resolves `origin/<default-branch>`
+//!     (with the documented 24-hour/five-second-capped refresh) and
+//!     `worktreeAddArgv` passes it to `git worktree add` as the start point.
+//!   * `worktree.sparsePaths` -- "those directories plus root-level files".
+//!     That cannot be bolted onto a finished checkout without deleting files
+//!     git has already written, so the creation splits into `add
+//!     --no-checkout`, `git sparse-checkout set --cone`, `git checkout`, and
+//!     the split lands INSIDE `resolveWorktreePathFor`, before
+//!     `populateFreshWorktree` -- both population steps still see a populated
+//!     tree, which is what `.worktreeinclude`'s "a fresh checkout cannot
+//!     already hold this file" reasoning depends on.
+//!
 //! Scope: creates the worktree under `<repo_root>/.claude/worktrees/<name>`
 //! on a branch named `<name>` (new branch if it doesn't exist yet, checked
 //! out if it does), and reuses an existing worktree directory unchanged on a
@@ -61,6 +79,8 @@ const hooks = @import("../core/hooks.zig");
 const gitignore = @import("../core/gitignore.zig");
 const paths = @import("../core/paths.zig");
 const worktree_settings = @import("../core/worktree_settings.zig");
+const git_fs = @import("../core/git_fs.zig");
+const env = @import("../core/env.zig");
 
 /// The documented default worktree location, relative to the repository root
 /// and split into the components the join takes.
@@ -299,38 +319,353 @@ pub fn resolveWorktreePath(allocator: std.mem.Allocator, cwd: []const u8, name: 
 }
 
 /// The `git worktree add` argv for one creation, as a pure function of the
-/// branch decision so the three shapes are testable without a repository.
+/// branch decision so the shapes are testable without a repository.
 ///
-/// - `branch == null` -> `add --detach <path>`: a worktree with no ref of its
-///   own, so `git worktree remove` leaves nothing behind.
+/// - `branch == null` -> `add --detach <path> [<start-point>]`: a worktree
+///   with no ref of its own, so `git worktree remove` leaves nothing behind.
 /// - the branch already exists -> `add <path> <branch>`: check it out.
-/// - otherwise -> `add -b <branch> <path>`: create it.
+/// - otherwise -> `add [--no-track] -b <branch> <path> [<start-point>]`:
+///   create it.
+///
+/// bench-r26, two additions:
+///
+///   * `start_point` is `worktree.baseRef`'s answer -- the ref the new
+///     worktree branches FROM (see `freshStartPoint`). It is deliberately
+///     absent from the check-out-an-existing-branch shape: that branch's own
+///     tip is where it starts, and naming a start point there is how a caller
+///     would silently reset somebody's branch.
+///   * `no_checkout` is `worktree.sparsePaths` asking for the files NOT to be
+///     written yet, so the sparse-checkout configuration can land between the
+///     `add` and the checkout -- see `applySparseCheckout`.
+///
+/// `--no-track` rides along with a start point, and only there: `git worktree
+/// add -b <new> <path> refs/remotes/origin/<b>` otherwise sets the new
+/// branch's upstream to the remote's default branch, which makes the
+/// worktree's `git status` report it as "up to date with origin/main" / N
+/// commits ahead and points a later `git pull` in the worktree at main. The
+/// worktree's branch is the session's own work, not a second checkout of the
+/// default branch.
 fn worktreeAddArgv(
-    buf: *[8][]const u8,
+    buf: *[11][]const u8,
     root: []const u8,
     path: []const u8,
     branch: ?[]const u8,
     branch_exists: bool,
+    start_point: ?[]const u8,
+    no_checkout: bool,
 ) []const []const u8 {
-    buf[0] = "git";
-    buf[1] = "-C";
-    buf[2] = root;
-    buf[3] = "worktree";
-    buf[4] = "add";
+    var n: usize = 0;
+    for ([_][]const u8{ "git", "-C", root, "worktree", "add" }) |arg| {
+        buf[n] = arg;
+        n += 1;
+    }
+    if (no_checkout) {
+        buf[n] = "--no-checkout";
+        n += 1;
+    }
     const b = branch orelse {
-        buf[5] = "--detach";
-        buf[6] = path;
-        return buf[0..7];
+        buf[n] = "--detach";
+        n += 1;
+        buf[n] = path;
+        n += 1;
+        if (start_point) |sp| {
+            buf[n] = sp;
+            n += 1;
+        }
+        return buf[0..n];
     };
     if (branch_exists) {
-        buf[5] = path;
-        buf[6] = b;
-        return buf[0..7];
+        buf[n] = path;
+        n += 1;
+        buf[n] = b;
+        n += 1;
+        return buf[0..n];
     }
-    buf[5] = "-b";
-    buf[6] = b;
-    buf[7] = path;
-    return buf[0..8];
+    if (start_point) |sp| {
+        buf[n] = "--no-track";
+        n += 1;
+        buf[n] = "-b";
+        n += 1;
+        buf[n] = b;
+        n += 1;
+        buf[n] = path;
+        n += 1;
+        buf[n] = sp;
+        n += 1;
+        return buf[0..n];
+    }
+    buf[n] = "-b";
+    n += 1;
+    buf[n] = b;
+    n += 1;
+    buf[n] = path;
+    n += 1;
+    return buf[0..n];
+}
+
+/// `worktree.baseRef: "fresh"`: how stale the repository's last fetch may be
+/// before the start-point resolution refreshes `origin/HEAD`.
+///
+/// worktrees ("Choose the base branch"): "When the repository hasn't been
+/// fetched in the last 24 hours, it fetches the default branch, capped at five
+/// seconds, and uses the locally cached ref if the fetch fails."
+const fresh_fetch_max_age_s: i64 = 24 * 60 * 60;
+
+/// "capped at five seconds" -- the budget for the whole remote half of the
+/// resolution, not per command, so the at-most-two remote git invocations
+/// below cannot add up to more than the documented cap.
+const fresh_fetch_budget_ms: u64 = 5_000;
+
+/// Does a `"fresh"` base have to contact the remote at all?
+///
+/// Pure, so the two halves of the documented rule are testable without a
+/// repository. `age_s` is the age of the repository's last fetch (null = it
+/// has never fetched); `origin_head_cached` is whether
+/// `refs/remotes/origin/HEAD` already names a branch, because without it
+/// there is no "default branch on the remote" to branch from and the
+/// documented fallback to local `HEAD` would fire on a repository that merely
+/// has not had `git remote set-head` run on it.
+fn freshNeedsRemote(age_s: ?i64, origin_head_cached: bool) bool {
+    if (!origin_head_cached) return true;
+    const age = age_s orelse return true;
+    return age > fresh_fetch_max_age_s;
+}
+
+/// The ref a `"fresh"`-based worktree branches from, or null for "use the
+/// local `HEAD`". Caller frees.
+///
+/// worktrees ("Choose the base branch"): `"fresh"` (the default) is "branch
+/// from the repository's default branch on the remote, usually `main`, so the
+/// worktree starts from a clean tree matching the remote", and
+/// settings-reference spells the ref: "new worktrees branch from
+/// `origin/<default-branch>`".
+///
+/// Every failure answers null, which is the documented fallback rather than a
+/// degradation: "If no remote is configured, or `origin/HEAD` isn't cached
+/// locally and can't be fetched, the worktree falls back to your current local
+/// `HEAD`." A worktree that exists on the local tip is what every zcode
+/// release before this one created; failing the creation because a remote was
+/// unreachable would be a new way for `--worktree` to not work on a plane.
+fn freshStartPoint(allocator: std.mem.Allocator, root: []const u8) ?[]u8 {
+    // "If no remote is configured": asked before anything else, so an
+    // offline-only repository pays no process for a feature it cannot use.
+    if (!gitQuietOk(allocator, &.{ "git", "-C", root, "remote", "get-url", "origin" })) return null;
+
+    var branch: ?[]u8 = originDefaultBranch(allocator, root);
+    defer if (branch) |b| allocator.free(b);
+
+    if (freshNeedsRemote(lastFetchAgeSeconds(allocator, root), branch != null)) {
+        const deadline_ns = clock.monotonicNanos() +| fresh_fetch_budget_ms * std.time.ns_per_ms;
+        // Nothing has cached which branch the remote's `HEAD` is. This is the
+        // one git command that caches it, and it is what "Claude Code keeps
+        // `origin/HEAD` current" has to mean on a clone that never had it.
+        if (branch == null) {
+            _ = runRemoteGit(allocator, &.{ "git", "-C", root, "remote", "set-head", "origin", "--auto" }, deadline_ns);
+            branch = originDefaultBranch(allocator, root);
+        }
+        if (branch) |b| {
+            // An explicit refspec rather than a bare `git fetch origin <b>`:
+            // the point of the fetch is the remote-TRACKING ref this function
+            // returns, and a bare fetch's update of it is opportunistic. `+`
+            // is what the default refspec of a remote carries, so this is not
+            // a stronger force than an ordinary fetch.
+            const spec = std.fmt.allocPrint(
+                allocator,
+                "+refs/heads/{s}:refs/remotes/origin/{s}",
+                .{ b, b },
+            ) catch return null;
+            defer allocator.free(spec);
+            _ = runRemoteGit(allocator, &.{ "git", "-C", root, "fetch", "--quiet", "origin", spec }, deadline_ns);
+        }
+    }
+
+    const b = branch orelse return null;
+
+    // "uses the locally cached ref if the fetch fails" -- and when there is no
+    // cached ref either, the caller's local `HEAD`. Peeled to a commit, so a
+    // ref file that exists but names no object cannot become a start point
+    // `git worktree add` then fails the whole creation on.
+    const peeled = std.fmt.allocPrint(allocator, "refs/remotes/origin/{s}^{{commit}}", .{b}) catch return null;
+    defer allocator.free(peeled);
+    if (!gitQuietOk(allocator, &.{ "git", "-C", root, "rev-parse", "--verify", "--quiet", peeled })) return null;
+
+    return std.fmt.allocPrint(allocator, "refs/remotes/origin/{s}", .{b}) catch null;
+}
+
+/// `refs/remotes/origin/HEAD`'s branch name (`main` for `origin/main`), or
+/// null when nothing has cached it. Caller frees.
+fn originDefaultBranch(allocator: std.mem.Allocator, root: []const u8) ?[]u8 {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = &.{ "git", "-C", root, "symbolic-ref", "refs/remotes/origin/HEAD" },
+        .stdout_limit = .limited(4 * 1024),
+        .stderr_limit = .limited(4 * 1024),
+    }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .exited or result.term.exited != 0) return null;
+
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    // The full ref, not `--short`: `--short` prints `origin/main`, and a
+    // branch name may itself contain `/`, so stripping "the remote name" from
+    // the short form is a guess where this is an exact prefix.
+    const prefix = "refs/remotes/origin/";
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const name = trimmed[prefix.len..];
+    if (name.len == 0) return null;
+    return allocator.dupe(u8, name) catch null;
+}
+
+/// Seconds since the repository last fetched, or null when it never has.
+///
+/// `FETCH_HEAD`'s mtime, read without a subprocess: `core/git_fs.zig` already
+/// owns that reading (for `/doctor`'s repo-freshness note) including the
+/// worktree case, where the per-worktree gitdir has no `FETCH_HEAD` and the
+/// shared one in `commondir` is the answer.
+fn lastFetchAgeSeconds(allocator: std.mem.Allocator, root: []const u8) ?i64 {
+    const git_dir = git_fs.resolveGitDir(allocator, root) orelse return null;
+    defer allocator.free(git_dir);
+    return git_fs.lastFetchAgeSeconds(allocator, git_dir);
+}
+
+/// One remote-contacting git command, bounded by `deadline_ns` and unable to
+/// ask anybody for anything. True on a clean exit.
+///
+/// worktrees ("Choose the base branch"): "The fetch never waits for input in
+/// your terminal. It also counts as failed when git or ssh would ask for a
+/// password, a key passphrase, or confirmation of a new SSH host." A
+/// `--worktree` that stops at a credential prompt it never printed a reason
+/// for is the failure this closes; the caller's fallback makes "failed" cheap.
+fn runRemoteGit(
+    allocator: std.mem.Allocator,
+    argv: []const []const u8,
+    deadline_ns: u64,
+) bool {
+    const now = clock.monotonicNanos();
+    if (now >= deadline_ns) return false;
+
+    var env_map = remoteGitEnv(allocator) catch return false;
+    defer env_map.deinit();
+
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = argv,
+        .environ_map = &env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{
+            .raw = .{ .nanoseconds = deadline_ns - now },
+            .clock = .awake,
+        } },
+    }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    return result.term == .exited and result.term.exited == 0;
+}
+
+/// The parent environment plus the four switches that turn every credential
+/// prompt a fetch could raise into a failure.
+///
+/// The parent environment, not a baseline: a fetch needs the user's real
+/// `PATH`, `HOME`, `SSH_AUTH_SOCK` and proxy variables to work at all, and
+/// this runs no code the repository supplies.
+fn remoteGitEnv(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var map = try env.parentEnvMap(allocator);
+    errdefer map.deinit();
+    // git's own switch: never prompt on the terminal.
+    try map.put("GIT_TERMINAL_PROMPT", "0");
+    // The two helpers git and ssh shell out to for a password when they cannot
+    // use the terminal. `echo` answers with an empty line, so authentication
+    // FAILS instead of blocking on a tty or opening a GUI dialog;
+    // `SSH_ASKPASS_REQUIRE=never` stops ssh reaching for one at all.
+    try map.put("GIT_ASKPASS", "echo");
+    try map.put("SSH_ASKPASS", "echo");
+    try map.put("SSH_ASKPASS_REQUIRE", "never");
+    // `BatchMode=yes` makes ssh fail rather than ask for a password or a key
+    // passphrase; `StrictHostKeyChecking=yes` makes an unknown host a failure
+    // rather than an "are you sure" question. Appended to whatever the user
+    // configured, so a custom identity file or port still applies -- these two
+    // options come last and win.
+    const base_ssh = env.getenv("GIT_SSH_COMMAND") orelse "ssh";
+    const ssh_command = try std.fmt.allocPrint(
+        allocator,
+        "{s} -oBatchMode=yes -oStrictHostKeyChecking=yes",
+        .{base_ssh},
+    );
+    defer allocator.free(ssh_command);
+    try map.put("GIT_SSH_COMMAND", ssh_command);
+    return map;
+}
+
+/// `argv` run for its exit status alone, with git's output discarded.
+fn gitQuietOk(allocator: std.mem.Allocator, argv: []const []const u8) bool {
+    const result = std.process.run(allocator, rt.io, .{
+        .argv = argv,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return false;
+    allocator.free(result.stdout);
+    allocator.free(result.stderr);
+    return result.term == .exited and result.term.exited == 0;
+}
+
+/// `worktree.sparsePaths`: configure the documented sparse checkout on a
+/// worktree `git worktree add --no-checkout` has just created, then write the
+/// files.
+///
+/// settings-reference#worktree-sparsepaths: "Check out the listed directories
+/// in each worktree through git sparse-checkout. Claude Code writes those
+/// directories plus root-level files to disk, which is faster in large
+/// monorepos." large-codebases adds the two halves that make the rule
+/// testable: "Root-level files like `package.json` [...] are always checked
+/// out alongside the directories you list. Root-level directories are not, so
+/// include `.claude` in the list".
+///
+/// "those directories plus root-level files" is exactly git's CONE mode, so
+/// `--cone` is passed rather than reimplemented: the alternative is writing
+/// sparse-checkout patterns by hand, i.e. owning a pattern dialect git already
+/// owns and that the documented sentence is a description of.
+///
+/// Why the `--no-checkout` split instead of configuring sparseness afterwards:
+/// `git sparse-checkout set` on a populated worktree DELETES the files that
+/// fall outside the new set. Bolting it on would make the setting a
+/// delete-what-we-just-wrote step -- slower than no support at all, and
+/// destructive in the one case where something else had already put a file
+/// there.
+///
+/// Both failures lean towards a usable worktree:
+///
+///   * the configuration failing falls back to the documented default ("unset,
+///     so each worktree checks out the whole tree") rather than leaving git's
+///     half-written sparse state in place;
+///   * the checkout failing is an error, because the alternative is handing a
+///     session an EMPTY working copy that reads as "somebody deleted the
+///     repository" -- the one state worse than no worktree.
+fn applySparseCheckout(
+    allocator: std.mem.Allocator,
+    worktree_path: []const u8,
+    sparse_paths: []const []const u8,
+) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    argv.appendSlice(allocator, &.{
+        "git",             "-C",  worktree_path,
+        "sparse-checkout", "set", "--cone",
+        "--",
+    }) catch return error.GitCommandFailed;
+    // Every entry has passed `worktree_settings.dirEntryIsSafe`: a relative
+    // path with no `..`, no `.git` component and nothing that leaves the root.
+    // `--` on top of that, so a settings entry spelled `-x` is a directory
+    // name git cannot read as an option of its own.
+    for (sparse_paths) |rel| argv.append(allocator, rel) catch return error.GitCommandFailed;
+
+    if (!gitQuietOk(allocator, argv.items)) {
+        _ = gitQuietOk(allocator, &.{ "git", "-C", worktree_path, "sparse-checkout", "disable" });
+    }
+    // The checkout git skipped. Run unconditionally, including after the
+    // `disable` above: `--no-checkout` left the working tree empty, and only
+    // this writes it.
+    if (!gitQuietOk(allocator, &.{ "git", "-C", worktree_path, "checkout" })) {
+        return error.GitCommandFailed;
+    }
 }
 
 /// One resolved default-route worktree, and whether THIS call is what put it
@@ -391,13 +726,40 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
         return .{ .path = path, .created = false };
     }
 
-    var argv_buf: [8][]const u8 = undefined;
+    // The two documented settings that shape the checkout itself. Read from
+    // `cwd` -- the directory the session STARTED in -- because that is where
+    // large-codebases says they are read from: "The `sparsePaths` and
+    // `symlinkDirectories` settings are read from your starting directory
+    // before the worktree is created."
+    var loaded = worktree_settings.load(allocator, cwd, null) catch null;
+    defer if (loaded) |*l| l.deinit();
+    const settings: worktree_settings.Settings = if (loaded) |l| l.settings else .{};
+
+    const branch_is_new = if (branch) |b| !branchExists(allocator, root, b) else true;
+
+    // `worktree.baseRef`. Only when this call CREATES the ref: the
+    // check-out-an-existing-branch shape starts from that branch's own tip,
+    // and `"fresh"` is not a licence to reset somebody's branch to the remote.
+    const start_point: ?[]u8 = if (settings.base_ref == .fresh and branch_is_new)
+        freshStartPoint(allocator, root)
+    else
+        null;
+    defer if (start_point) |p| allocator.free(p);
+
+    // `worktree.sparsePaths`: the files are written by `applySparseCheckout`
+    // below instead of by the `add`, so the sparse configuration can land
+    // between the two.
+    const sparse = settings.sparse_paths.len > 0;
+
+    var argv_buf: [11][]const u8 = undefined;
     const argv = worktreeAddArgv(
         &argv_buf,
         root,
         path,
         branch,
-        if (branch) |b| branchExists(allocator, root, b) else false,
+        !branch_is_new,
+        start_point,
+        sparse,
     );
 
     const result = std.process.run(allocator, rt.io, .{
@@ -412,7 +774,32 @@ fn resolveWorktreePathFor(allocator: std.mem.Allocator, cwd: []const u8, req: Cr
         recordGitFailure(allocator, req, root, wt_name, result.stderr);
         return error.GitCommandFailed;
     }
+
+    if (sparse) applySparseCheckout(allocator, path, settings.sparse_paths) catch {
+        // The worktree is registered with git but nothing was written into
+        // it. Handing that back is worse than failing: a session whose
+        // working copy is an empty tree reads the repository as deleted, and
+        // the reuse branch above would hand the same empty directory to every
+        // retry of the same name. So remove what this call created -- a
+        // directory with no content to lose -- and fail.
+        _ = gitQuietOk(allocator, &.{ "git", "-C", root, "worktree", "remove", "--force", path });
+        recordSparseFailure(allocator, req, path);
+        return error.GitCommandFailed;
+    };
     return .{ .path = path, .created = true };
+}
+
+/// Record why a `worktree.sparsePaths` checkout failed, for a caller with
+/// somewhere to put it (`CreateRequest.failure_detail`). Same best-effort
+/// contract as `recordGitFailure`: a failure to build the explanation must not
+/// change which error the caller sees.
+fn recordSparseFailure(allocator: std.mem.Allocator, req: CreateRequest, path: []const u8) void {
+    const slot = req.failure_detail orelse return;
+    slot.* = std.fmt.allocPrint(
+        allocator,
+        "`git checkout` of the `worktree.sparsePaths` directories failed, so the empty worktree at {s} was removed. Check that every path in `worktree.sparsePaths` is a directory in this repository, or remove the setting.",
+        .{path},
+    ) catch null;
 }
 
 /// Where zcode put worktrees before bench-r25 moved them to the documented
@@ -1277,6 +1664,196 @@ test "bench-r25: worktree.symlinkDirectories links the named directory rather th
     try testing.expect(!pathExists(absent) and !isSymlink(absent));
 }
 
+/// The fixture both `worktree.baseRef` arms need: a repository whose local
+/// `main` is one commit AHEAD of the `origin/main` it pushed, with
+/// `refs/remotes/origin/HEAD` cached. That is the only arrangement where
+/// `"fresh"` and `"head"` differ -- with no remote the docs say the worktree
+/// "falls back to your current local `HEAD`" either way.
+///
+/// `tracked.txt` is in the pushed commit; the caller adds the unpushed one.
+fn initRepoWithRemoteForTest(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    origin_path: []const u8,
+) !void {
+    const steps = [_][]const []const u8{
+        &.{ "git", "-C", root, "init", "-q", "-b", "main" },
+        &.{ "git", "-C", root, "config", "user.email", "test@example.com" },
+        &.{ "git", "-C", root, "config", "user.name", "zcode test" },
+        &.{ "git", "-C", root, "add", "-A" },
+        &.{ "git", "-C", root, "commit", "-q", "-m", "pushed" },
+        &.{ "git", "init", "-q", "--bare", origin_path },
+        &.{ "git", "-C", root, "remote", "add", "origin", origin_path },
+        &.{ "git", "-C", root, "push", "-q", "origin", "main" },
+        &.{ "git", "-C", root, "remote", "set-head", "origin", "main" },
+    };
+    for (steps) |argv| {
+        if (!gitQuietOk(allocator, argv)) return error.SkipZigTest;
+    }
+}
+
+test "bench-r26: the default fresh base leaves an unpushed commit out of the worktree" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(base);
+    const root = try std.fs.path.join(alloc, &.{ base, "repo" });
+    defer alloc.free(root);
+    const origin = try std.fs.path.join(alloc, &.{ base, "origin.git" });
+    defer alloc.free(origin);
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/tracked.txt", .data = "TRACKED\n" });
+    try initRepoWithRemoteForTest(alloc, root, origin);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/unpushed.txt", .data = "UNPUSHED\n" });
+    try commitAllForTest(alloc, root);
+
+    // No source sets `worktree.baseRef`, so the documented default applies:
+    // `"fresh"`, "branch from the repository's default branch on the remote,
+    // usually `main`, so the worktree starts from a clean tree matching the
+    // remote".
+    worktree_settings.test_settings = .{};
+    defer worktree_settings.test_settings = null;
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "fresh-wt" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    try testing.expect(resolved.created);
+
+    // The pushed commit's file is there -- so a worktree that simply checked
+    // nothing out would not satisfy this either.
+    const tracked = (try readIfPresent(alloc, resolved.path, "tracked.txt")) orelse
+        return error.TrackedFileMissing;
+    defer alloc.free(tracked);
+    try testing.expectEqualStrings("TRACKED\n", tracked);
+
+    // ...and the commit that was never pushed is not.
+    if (try readIfPresent(alloc, resolved.path, "unpushed.txt")) |leaked| {
+        alloc.free(leaked);
+        return error.FreshBaseCarriedAnUnpushedCommit;
+    }
+}
+
+test "bench-r26: baseRef head branches from the local HEAD on the same repository" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(base);
+    const root = try std.fs.path.join(alloc, &.{ base, "repo" });
+    defer alloc.free(root);
+    const origin = try std.fs.path.join(alloc, &.{ base, "origin.git" });
+    defer alloc.free(origin);
+    try tmp.dir.createDirPath(rt.io, "repo");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/tracked.txt", .data = "TRACKED\n" });
+    try initRepoWithRemoteForTest(alloc, root, origin);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "repo/unpushed.txt", .data = "UNPUSHED\n" });
+    try commitAllForTest(alloc, root);
+
+    // `"head"`: "branch from your current local `HEAD`, so the worktree
+    // carries your unpushed commits and feature-branch state."
+    worktree_settings.test_settings = .{ .base_ref = .head };
+    defer worktree_settings.test_settings = null;
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "head-wt" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+
+    const unpushed = (try readIfPresent(alloc, resolved.path, "unpushed.txt")) orelse
+        return error.HeadBaseLostTheUnpushedCommit;
+    defer alloc.free(unpushed);
+    try testing.expectEqualStrings("UNPUSHED\n", unpushed);
+}
+
+test "bench-r26: a fresh base with no remote falls back to the local HEAD" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "local.txt", .data = "LOCAL\n" });
+    try commitAllForTest(alloc, root);
+
+    // "If no remote is configured [...] the worktree falls back to your
+    // current local `HEAD`" -- the default `"fresh"` must not fail the
+    // creation, and must not produce an empty tree, on the offline-only
+    // repository every `git init` starts as.
+    worktree_settings.test_settings = .{};
+    defer worktree_settings.test_settings = null;
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "no-remote" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    try testing.expect(resolved.created);
+
+    const local = (try readIfPresent(alloc, resolved.path, "local.txt")) orelse
+        return error.NoRemoteFallbackCheckedNothingOut;
+    defer alloc.free(local);
+    try testing.expectEqualStrings("LOCAL\n", local);
+}
+
+test "bench-r26: worktree.sparsePaths checks out the listed directories plus root-level files" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("../core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    initGitRepoForTest(alloc, root) catch return error.SkipZigTest;
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "rootfile.txt", .data = "ROOT\n" });
+    try tmp.dir.createDirPath(rt.io, "pkg/app");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "pkg/app/keep.txt", .data = "KEEP\n" });
+    try tmp.dir.createDirPath(rt.io, "other");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "other/skip.txt", .data = "SKIP\n" });
+    // The two population steps have to still see a POPULATED tree: the
+    // `--no-checkout` split happens inside the creation, not around it.
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".gitignore", .data = ".env\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".worktreeinclude", .data = ".env\n" });
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = ".env", .data = "ENV-BODY\n" });
+    try commitAllForTest(alloc, root);
+
+    var sparse = [_][]const u8{ ".claude", "pkg/app" };
+    worktree_settings.test_settings = .{ .sparse_paths = &sparse };
+    defer worktree_settings.test_settings = null;
+
+    const resolved = resolveWorktreePathFor(alloc, root, .{ .name = "sparse-wt" }) catch
+        return error.SkipZigTest;
+    defer alloc.free(resolved.path);
+    try testing.expect(resolved.created);
+    populateFreshWorktree(alloc, root, root, resolved.path);
+
+    // "Claude Code writes those directories plus root-level files to disk":
+    // the listed directory...
+    const keep = (try readIfPresent(alloc, resolved.path, "pkg/app/keep.txt")) orelse
+        return error.SparsePathNotCheckedOut;
+    defer alloc.free(keep);
+    try testing.expectEqualStrings("KEEP\n", keep);
+
+    // ...a root-level file, which is checked out whether or not anything
+    // listed it ("Root-level files like `package.json` [...] are always
+    // checked out alongside the directories you list")...
+    const root_file = (try readIfPresent(alloc, resolved.path, "rootfile.txt")) orelse
+        return error.RootLevelFileNotCheckedOut;
+    defer alloc.free(root_file);
+    try testing.expectEqualStrings("ROOT\n", root_file);
+
+    // ...and nothing else. "Root-level directories are not", which is the
+    // whole speed-up and the reason the docs tell the reader to include
+    // `.claude` in the list.
+    if (try readIfPresent(alloc, resolved.path, "other/skip.txt")) |leaked| {
+        alloc.free(leaked);
+        return error.UnlistedDirectoryWasCheckedOut;
+    }
+
+    // And `.worktreeinclude` still ran, over the checked-out tree.
+    const env_body = (try readIfPresent(alloc, resolved.path, ".env")) orelse
+        return error.WorktreeIncludeDidNotRunAfterTheSparseCheckout;
+    defer alloc.free(env_body);
+    try testing.expectEqualStrings("ENV-BODY\n", env_body);
+}
+
 test "bench-r25: reusing an existing worktree does not re-populate it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1573,25 +2150,87 @@ test "bench-r21: a detached create leaves no branch behind for the teardown to m
 }
 
 test "bench-r21: worktreeAddArgv picks detach, checkout and create by the branch decision" {
-    var buf: [8][]const u8 = undefined;
+    var buf: [11][]const u8 = undefined;
 
-    const detached = worktreeAddArgv(&buf, "/repo", "/repo/wt", null, false);
+    const detached = worktreeAddArgv(&buf, "/repo", "/repo/wt", null, false, null, false);
     try testing.expectEqual(@as(usize, 7), detached.len);
     try testing.expectEqualStrings("--detach", detached[5]);
     try testing.expectEqualStrings("/repo/wt", detached[6]);
     // `--detach` is the whole point: no `-b` anywhere in the command.
     for (detached) |arg| try testing.expect(!std.mem.eql(u8, arg, "-b"));
 
-    const existing = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", true);
+    const existing = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", true, null, false);
     try testing.expectEqual(@as(usize, 7), existing.len);
     try testing.expectEqualStrings("/repo/wt", existing[5]);
     try testing.expectEqualStrings("feature", existing[6]);
 
-    const created = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false);
+    const created = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false, null, false);
     try testing.expectEqual(@as(usize, 8), created.len);
     try testing.expectEqualStrings("-b", created[5]);
     try testing.expectEqualStrings("feature", created[6]);
     try testing.expectEqualStrings("/repo/wt", created[7]);
+}
+
+test "bench-r26: worktreeAddArgv carries the baseRef start point and the sparse --no-checkout" {
+    var buf: [11][]const u8 = undefined;
+    const origin_main = "refs/remotes/origin/main";
+
+    // `"fresh"`: "new worktrees branch from `origin/<default-branch>`" -- the
+    // start point is the LAST argument of `worktree add -b <branch> <path>`,
+    // which is what makes it the ref the branch is created at.
+    const fresh = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false, origin_main, false);
+    try testing.expectEqualStrings("--no-track", fresh[5]);
+    try testing.expectEqualStrings("-b", fresh[6]);
+    try testing.expectEqualStrings("feature", fresh[7]);
+    try testing.expectEqualStrings("/repo/wt", fresh[8]);
+    try testing.expectEqualStrings(origin_main, fresh[9]);
+    try testing.expectEqual(@as(usize, 10), fresh.len);
+
+    // A detached worktree (the subagent route) gets the same base:
+    // "Subagent worktrees use the same base branch as `--worktree`".
+    const detached = worktreeAddArgv(&buf, "/repo", "/repo/wt", null, false, origin_main, false);
+    try testing.expectEqualStrings("--detach", detached[5]);
+    try testing.expectEqualStrings("/repo/wt", detached[6]);
+    try testing.expectEqualStrings(origin_main, detached[7]);
+    // `--no-track` needs a branch to track with; there is none here.
+    for (detached) |arg| try testing.expect(!std.mem.eql(u8, arg, "--no-track"));
+
+    // Checking out a branch that already exists starts at that branch's own
+    // tip. A start point here would reset the user's branch to the remote, so
+    // the shape must drop it even when one was resolved.
+    const existing = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", true, origin_main, false);
+    try testing.expectEqual(@as(usize, 7), existing.len);
+    for (existing) |arg| try testing.expect(!std.mem.eql(u8, arg, origin_main));
+
+    // `sparsePaths`: the files are not written by the `add`, so the sparse
+    // configuration can land before the checkout.
+    const sparse = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false, null, true);
+    try testing.expectEqualStrings("--no-checkout", sparse[5]);
+    try testing.expectEqualStrings("-b", sparse[6]);
+    try testing.expectEqualStrings("feature", sparse[7]);
+    try testing.expectEqualStrings("/repo/wt", sparse[8]);
+
+    // Both at once still fits the buffer, and the start point stays last.
+    const both = worktreeAddArgv(&buf, "/repo", "/repo/wt", "feature", false, origin_main, true);
+    try testing.expectEqual(@as(usize, 11), both.len);
+    try testing.expectEqualStrings("--no-checkout", both[5]);
+    try testing.expectEqualStrings(origin_main, both[10]);
+}
+
+test "bench-r26: freshNeedsRemote fires on a stale fetch and on a missing origin/HEAD" {
+    // "When the repository hasn't been fetched in the last 24 hours, it
+    // fetches the default branch."
+    try testing.expect(!freshNeedsRemote(0, true));
+    try testing.expect(!freshNeedsRemote(fresh_fetch_max_age_s, true));
+    try testing.expect(freshNeedsRemote(fresh_fetch_max_age_s + 1, true));
+    // Never fetched at all.
+    try testing.expect(freshNeedsRemote(null, true));
+    // A clone nobody ran `git remote set-head` on has no cached
+    // `origin/<default-branch>` to branch from, however recently it fetched --
+    // and without the probe the documented fallback to local `HEAD` would fire
+    // on a repository that has a perfectly good remote.
+    try testing.expect(freshNeedsRemote(0, false));
+    try testing.expect(freshNeedsRemote(null, false));
 }
 
 test "resolveWorktreePath reuses an existing worktree on a second call" {
@@ -1639,7 +2278,6 @@ const WorktreeHomeOverride = struct {
     allocator: std.mem.Allocator,
 
     fn install(allocator: std.mem.Allocator, home: []const u8) !WorktreeHomeOverride {
-        const env = @import("../core/env.zig");
         const prev_home = if (env.getOwned(allocator, "HOME")) |v| v else |_| null;
         const prev_xdg = if (env.getOwned(allocator, "XDG_CONFIG_HOME")) |v| v else |_| null;
 

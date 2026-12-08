@@ -25,14 +25,16 @@
 //! honour it. `core/config_schema.zig` still accepts the enclosing object,
 //! so writing it is not reported as an error.
 //!
-//! What this module's callers act on today is `symlinkDirectories` --
-//! `cli/worktree_launch.zig` links each entry into a freshly git-created
-//! worktree. `baseRef`, `sparsePaths` and `bgIsolation` are parsed,
-//! validated and reported here but NOT yet applied anywhere; each one's
-//! field comment says so, and says what applying it would take. Parsing
-//! them is still worth doing on its own: it is what makes the documented
-//! spellings the only accepted ones, so a `"baseRef": "HEAD~1"` is a value
-//! this layer rejects rather than something a later caller half-honours.
+//! Three of the four members reach `cli/worktree_launch.zig`'s creation path:
+//! `symlinkDirectories` is linked into a freshly git-created worktree,
+//! `baseRef` picks the ref the `git worktree add` branches from, and
+//! `sparsePaths` turns the creation into `add --no-checkout` + `git
+//! sparse-checkout set` + `git checkout`. `bgIsolation` is parsed, validated
+//! and reported here but NOT yet applied anywhere; its field comment says so.
+//! Parsing is worth doing on its own as well as feeding those callers: it is
+//! what makes the documented spellings the only accepted ones, so a
+//! `"baseRef": "HEAD~1"` is a value this layer rejects rather than something a
+//! later caller half-honours.
 
 const std = @import("std");
 const settings_sources = @import("settings_sources.zig");
@@ -73,12 +75,12 @@ pub const BgIsolation = enum {
 pub const Settings = struct {
     /// Which ref a new worktree branches from.
     ///
-    /// NOT APPLIED YET. zcode's `git worktree add -b <name> <path>` branches
-    /// from the current `HEAD`, i.e. it behaves as `"head"` whatever this
-    /// says. Honouring the documented `"fresh"` default means resolving
-    /// `origin/<default-branch>`, keeping it current with the documented
-    /// 24-hour/five-second capped fetch, and falling back to local `HEAD`
-    /// when there is no remote -- a feature of its own, not a line here.
+    /// Applied by `cli/worktree_launch.zig`: `freshStartPoint` resolves
+    /// `origin/<default-branch>` for `.fresh` -- with the documented
+    /// 24-hour/five-second-capped refresh and the documented fall back to the
+    /// local `HEAD` when there is no remote -- and `worktreeAddArgv` passes it
+    /// to `git worktree add` as the start point. `.head` passes none, which is
+    /// what git branching from the current `HEAD` already means.
     base_ref: BaseRef = .fresh,
 
     /// How a background session isolates its edits.
@@ -101,12 +103,12 @@ pub const Settings = struct {
     /// sparse-checkout", "array of strings, directory paths relative to the
     /// repository root".
     ///
-    /// NOT APPLIED YET. A sparse checkout has to be configured BETWEEN
-    /// `git worktree add --no-checkout` and the checkout itself to be the
-    /// documented speed-up; bolting `git sparse-checkout set` on afterwards
-    /// would delete already-written files, which is a different and worse
-    /// behaviour than not supporting the key. Entries have passed
-    /// `dirEntryIsSafe`.
+    /// Applied by `cli/worktree_launch.zig`, which splits the creation into
+    /// `git worktree add --no-checkout`, `git sparse-checkout set --cone` and
+    /// `git checkout` -- a sparse checkout has to be configured BETWEEN the
+    /// `add` and the checkout to be the documented speed-up, because bolting
+    /// `git sparse-checkout set` on afterwards deletes already-written files.
+    /// Entries have passed `dirEntryIsSafe`.
     sparse_paths: []const []const u8 = &.{},
 };
 
@@ -212,7 +214,9 @@ fn scopeMayGrant(gpa: std.mem.Allocator, cwd: []const u8, source: settings_sourc
 /// flag, policy -- applied PER MEMBER, so a project file naming
 /// `symlinkDirectories` does not erase a user file's `baseRef`. That is how
 /// every other settings key merges; the object is a grouping in the file, not
-/// one indivisible value.
+/// one indivisible value. Three members are last-wins; `sparsePaths`
+/// accumulates, which is what it is documented to do -- see the comment at
+/// its branch below.
 ///
 /// A source with no `worktree` key, an unreadable source, a member of the
 /// wrong JSON type and an entry that fails `dirEntryIsSafe` are all skipped
@@ -253,8 +257,18 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
                 try appendDirEntries(arena, &symlink_dirs, arr);
             }
         }
+        // `sparsePaths` is the one member that ACCUMULATES, because that is
+        // what it is documented to do. large-codebases ("Check out only the
+        // directories you need"): "If everyone working in this directory needs
+        // the same paths, commit the setting to `.claude/settings.json`. To add
+        // paths for yourself, use `.claude/settings.local.json`: the lists
+        // merge across scopes, so a local file can add paths to the committed
+        // list but not remove them." Last-wins would make the documented
+        // "add paths for yourself" file silently REPLACE the committed list and
+        // leave the shared paths out of the checkout, and unlike
+        // `symlinkDirectories` the key is not a grant -- a longer list means
+        // more of the repository's own tracked files on disk, nothing more.
         if (settings_sources.getArray(obj, "sparsePaths")) |arr| {
-            sparse.clearRetainingCapacity();
             try appendDirEntries(arena, &sparse, arr);
         }
     }
@@ -264,7 +278,13 @@ pub fn load(gpa: std.mem.Allocator, cwd: []const u8, flag_path: ?[]const u8) !Lo
     return .{ .arena = arena_state, .settings = settings };
 }
 
-/// Append every usable relative directory path in `arr` to `out`, arena-owned.
+/// Append every usable relative directory path in `arr` to `out`, arena-owned,
+/// skipping one `out` already holds.
+///
+/// The de-duplication matters now that `sparsePaths` accumulates across
+/// sources: the same `.claude` in a committed file and in a developer's
+/// `settings.local.json` is one directory, and passing it to `git
+/// sparse-checkout set` twice is noise in the argv of every worktree creation.
 fn appendDirEntries(
     arena: std.mem.Allocator,
     out: *std.ArrayList([]const u8),
@@ -273,8 +293,18 @@ fn appendDirEntries(
     for (arr) |item| {
         if (item != .string) continue;
         const normalized = normalizeDirEntry(item.string) orelse continue;
+        if (containsEntry(out.items, normalized)) continue;
         try out.append(arena, try arena.dupe(u8, normalized));
     }
+}
+
+/// Is `entry` already in `list`? Linear, because these lists are a handful of
+/// directory names and a set would cost more than it saves.
+fn containsEntry(list: []const []const u8, entry: []const u8) bool {
+    for (list) |existing| {
+        if (std.mem.eql(u8, existing, entry)) return true;
+    }
+    return false;
 }
 
 /// Deep-copy a borrowed `Settings` into `arena`. Used by the test seam, so a
@@ -373,6 +403,20 @@ test "appendDirEntries keeps usable entries and drops the rest" {
     try testing.expectEqual(@as(usize, 2), out.items.len);
     try testing.expectEqualStrings("node_modules", out.items[0]);
     try testing.expectEqualStrings(".cache", out.items[1]);
+
+    // A second source (how `sparsePaths` accumulates) contributes only what
+    // the list does not already hold -- in either spelling, since the
+    // comparison is of normalized entries.
+    var again = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        "[\"node_modules/\",\".cache\",\"pkg/app\"]",
+        .{},
+    );
+    defer again.deinit();
+    try appendDirEntries(arena, &out, again.value.array.items);
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqualStrings("pkg/app", out.items[2]);
 }
 
 test "load returns the documented defaults when no source sets the key" {
