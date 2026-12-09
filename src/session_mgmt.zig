@@ -502,6 +502,28 @@ pub fn runOneShot(
     // stay open until it exits (bounded) before this run's caller is allowed
     // to see the process go away.
     defer awaitMovedBackgroundCommands();
+
+    // bench-r27 fix-up: a BUILT-IN slash command this run answers itself, with
+    // no model request -- see `sdk_headless.builtinCommandAnswer`, which owns
+    // the matching and the narrowness (today `/output-style` and nothing else).
+    //
+    // output-styles says `/output-style <style>` "also works in non-interactive
+    // mode", and THIS is non-interactive mode's default shape: plain `--print`
+    // (and `run`/`exec`) with the default `text` output never reaches
+    // `sdk/headless.zig` at all -- `main.runHeadlessDispatch` returns false for
+    // it and the run lands here. A dispatch added only to the SDK transports
+    // left the documented command working on `--output-format json` and
+    // sending its own text to the model everywhere else.
+    //
+    // Gated on `--disable-slash-commands` ("Disable all skills and commands for
+    // this session"), the same gate every other slash path carries; with the
+    // flag set the text is user prose and nothing is written to disk.
+    const local_answer: ?[]u8 = if (cfg.disable_slash_commands)
+        null
+    else
+        try sdk_headless.builtinCommandAnswer(allocator, &runtime, prompt);
+    defer if (local_answer) |a| allocator.free(a);
+
     // Cooperative SIGTERM for the span the agent loop polls -- the legacy
     // text/`exec --json` twin of the arm in `sdk/headless.runTurn`. This frame
     // owns the runtime whose `deinit` fires `SessionEnd`, so unwinding here is
@@ -509,7 +531,10 @@ pub fn runOneShot(
     // these `defer`s have run. See `core/terminate.zig`.
     terminate.arm();
     defer terminate.disarm();
-    var first = try runtime.handlePromptDetailed(prompt);
+    var first = if (local_answer) |text|
+        try sdk_headless.localAnswerTurn(allocator, text)
+    else
+        try runtime.handlePromptDetailed(prompt);
     defer first.deinit(allocator);
 
     // "The run waits until the command exits or reaches its time limit.
@@ -842,7 +867,24 @@ pub fn runHeadlessResumeResult(
     // Same measured pair as runHeadlessResult -- a resumed turn reports its
     // OWN duration, not the duration of the session it continues.
     var span = metrics_mod.DurationSpan.start();
-    var first = try runtime.handlePromptDetailed(prompt);
+
+    // bench-r27 fix-up: the RESUMED twin of the dispatch in `runOneShot` --
+    // same helper, same gate, same reasons. `--print --resume <id>` and
+    // `--print --continue` with the default `text` output reach this runner
+    // (see `main.runResumeOrContinuePrint`: "Only plain text still uses the
+    // single-turn `session_cmds.runResumePrint` runner"), so without it
+    // `/output-style` worked on a fresh plain-text run and not on a resumed
+    // one, which is a harder bug to spot than either.
+    const local_answer: ?[]u8 = if (cfg.disable_slash_commands)
+        null
+    else
+        try sdk_headless.builtinCommandAnswer(allocator, &runtime, prompt);
+    defer if (local_answer) |a| allocator.free(a);
+
+    var first = if (local_answer) |text|
+        try sdk_headless.localAnswerTurn(allocator, text)
+    else
+        try runtime.handlePromptDetailed(prompt);
     defer first.deinit(allocator);
 
     // The turn finished background work starts -- see
@@ -1388,6 +1430,174 @@ test "runHeadlessResumeResult answers one more turn on an EXISTING session witho
     defer loaded.deinit(alloc);
     try testing_alloc.expect(loaded.history.len >= 3); // prior + new user + assistant reply
     try testing_alloc.expectEqualStrings("earlier turn", loaded.history[0].content);
+}
+
+// ── bench-r27 fix-up: /output-style on the LEGACY plain-text headless paths ──
+//
+// output-styles, "Change your output style": "`/output-style <style>` ... also
+// works in non-interactive mode", and "The command and both menus save your
+// choice to `.claude/settings.local.json` at the local project level."
+//
+// "Non-interactive mode" is `--print`, and plain `--print` (no
+// `--output-format`) never reaches `sdk/headless.zig` at all -- it runs here,
+// through `runOneShot` for a fresh run and `runHeadlessResumeResult` for a
+// resumed one. Both handed the prompt straight to the model, so the documented
+// command was answered on exactly one of the three non-interactive shapes.
+
+/// Pin HOME inside the tmp tree so the developer's own `~/.claude` can neither
+/// resolve a same-named style nor receive the write, and give the mock provider
+/// a sentinel reply: its ABSENCE from the run's body is the observable for "the
+/// model was never asked".
+fn pinStyleTestEnv(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(allocator, tmp, "home");
+    defer allocator.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "BENCH-R27-MODEL-WAS-ASKED");
+}
+
+/// The `outputStyle` recorded in `<cwd>/.claude/settings.local.json`, or an
+/// error when the file is absent. Caller owns the returned slice.
+fn readSavedOutputStyle(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const path = try std.fs.path.join(allocator, &.{ cwd, ".claude", "settings.local.json" });
+    defer allocator.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, allocator, .limited(64 * 1024));
+    defer allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const found = parsed.value.object.get("outputStyle") orelse return error.NoOutputStyleKey;
+    return allocator.dupe(u8, found.string);
+}
+
+test "bench-r27 fix-up: a plain-text --print run answers /output-style itself and saves it" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    defer env_mod.clearOverrides();
+    try pinStyleTestEnv(alloc, &tmp);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+
+    // Lower case on the way in -- "The /output-style command ignores case".
+    var one_shot = try runOneShot(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "/output-style concise",
+        false, // json_mode: the documented plain `--print` half
+        true, // auto_approve_high
+        false, // strict
+        true, // yolo_mode
+        null, // initial_agent
+    );
+    defer one_shot.deinit(alloc);
+
+    // The command's own answer is the run's body, and the model was not asked.
+    try testing_alloc.expect(std.mem.indexOf(u8, one_shot.body, "Concise") != null);
+    try testing_alloc.expect(std.mem.indexOf(u8, one_shot.body, "BENCH-R27-MODEL-WAS-ASKED") == null);
+    try testing_alloc.expectEqual(@as(usize, 0), one_shot.prior_bodies.len);
+
+    const saved = try readSavedOutputStyle(alloc, h.cwd);
+    defer alloc.free(saved);
+    try testing_alloc.expectEqualStrings("Concise", saved);
+}
+
+test "bench-r27 fix-up: --disable-slash-commands keeps a plain-text /output-style as user text" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    defer env_mod.clearOverrides();
+    try pinStyleTestEnv(alloc, &tmp);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+    h.cfg.disable_slash_commands = true;
+
+    var one_shot = try runOneShot(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "/output-style concise",
+        false,
+        true,
+        false,
+        true,
+        null,
+    );
+    defer one_shot.deinit(alloc);
+
+    try testing_alloc.expect(std.mem.indexOf(u8, one_shot.body, "BENCH-R27-MODEL-WAS-ASKED") != null);
+    try testing_alloc.expectError(error.FileNotFound, readSavedOutputStyle(alloc, h.cwd));
+}
+
+test "bench-r27 fix-up: a plain-text --print --resume run answers /output-style too" {
+    const test_helpers = @import("core/test_helpers.zig");
+    const env_mod = @import("core/env.zig");
+    const alloc = testing_alloc.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    defer env_mod.clearOverrides();
+    try pinStyleTestEnv(alloc, &tmp);
+
+    var h = try HeadlessCapsHarness.init(alloc, root);
+    defer h.deinit();
+    try h.store.appendTurn("bench-r27-style-resume", .user, "earlier turn", "");
+
+    var result = try runHeadlessResumeResult(
+        alloc,
+        h.cwd,
+        &h.cfg,
+        &h.policy,
+        &h.audit,
+        &h.store,
+        &h.mcp,
+        null,
+        "bench-r27-style-resume",
+        "/output-style concise",
+        true, // auto_approve_high
+        false, // strict
+        true, // yolo_mode
+        null, // prior_texts_out
+    );
+    defer freeHeadlessResult(alloc, &result);
+
+    try testing_alloc.expectEqual(sdk_output.ResultSubtype.success, result.subtype);
+    try testing_alloc.expect(std.mem.indexOf(u8, result.result_text, "Concise") != null);
+    try testing_alloc.expect(std.mem.indexOf(u8, result.result_text, "BENCH-R27-MODEL-WAS-ASKED") == null);
+    try testing_alloc.expectEqual(@as(usize, 0), result.num_turns);
+
+    const saved = try readSavedOutputStyle(alloc, h.cwd);
+    defer alloc.free(saved);
+    try testing_alloc.expectEqualStrings("Concise", saved);
 }
 
 test "bench-r20: a pending run_in_background command starts another turn, and the text path keeps both results" {

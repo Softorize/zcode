@@ -1950,6 +1950,14 @@
       "category": "permissions",
       "status": "pass"
     },
+    "output-style-command-in-an-agent-sdk-session-saves-the-style-locally": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
+    "output-style-command-in-plain-text-print-mode-saves-the-style-locally": {
+      "category": "memory-instructions",
+      "status": "pass"
+    },
     "output-style-command-in-print-mode-saves-the-style-locally": {
       "category": "memory-instructions",
       "status": "pass"

@@ -1687,6 +1687,13 @@ fn runTurn(
     // menu and no REPL, so the command IS the interface, and sending its text
     // to the model instead spends a request to have the style not change.
     //
+    // This is only ONE of the four non-interactive entries, and it serves only
+    // the single-turn SDK transports (`--output-format json|stream-json`).
+    // `builtinCommandAnswer`'s own doc comment lists the other three and why
+    // each has to call it for itself; a dispatch here alone would have fixed
+    // `/output-style` on this transport and left plain `-p` text output and
+    // Agent SDK sessions sending it to the model.
+    //
     // `builtinCommandAnswer` returns the answer for a built-in it owns and
     // null for everything else, so an unmatched `/name` still falls through to
     // the expansion below and then, unresolved, to the model as ordinary text
@@ -1857,14 +1864,10 @@ fn runTurn(
     // one happened, and neither reaches `handlePrompt*`.
     const answered_locally: ?[]const u8 = if (local_answer) |a| a else expansion_blocked;
 
-    var first = if (answered_locally) |reason| agent_runtime.TurnResult{
-        .final_text = try allocator.dupe(u8, reason),
-        .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
-        .rounds = 0,
-        .compaction_applied = false,
-        .strict_violation = false,
-        .preprocessor_summary = try allocator.dupe(u8, ""),
-    } else try runtime.handlePromptDetailedWithReporter(prompt_for_turn, reporter);
+    var first = if (answered_locally) |reason|
+        try localAnswerTurn(allocator, reason)
+    else
+        try runtime.handlePromptDetailedWithReporter(prompt_for_turn, reporter);
     defer first.deinit(allocator);
 
     // ── The turn finished background work starts ──────────────────────────
@@ -2005,6 +2008,31 @@ fn runTurn(
     };
 }
 
+/// bench-r27 fix-up: a `TurnResult` for an answer THIS PROCESS produced rather
+/// than the model -- zero rounds, no tool traces, nothing compacted, no strict
+/// violation. Every non-interactive entry that can answer a built-in command
+/// itself builds its turn through here, so "answered locally" means the same
+/// thing on all of them (including `num_turns` zero, which is the observable a
+/// scripted caller has for "the model was not asked"). Caller owns it and frees
+/// it with `deinit`.
+///
+/// `pub` for the same reason `builtinCommandAnswer` is: the two legacy
+/// plain-text runners live in `session_mgmt`, which imports this module.
+pub fn localAnswerTurn(allocator: std.mem.Allocator, text: []const u8) !agent_runtime.TurnResult {
+    const traces = try allocator.alloc(agent_runtime.ToolTrace, 0);
+    errdefer allocator.free(traces);
+    const summary = try allocator.dupe(u8, "");
+    errdefer allocator.free(summary);
+    return .{
+        .final_text = try allocator.dupe(u8, text),
+        .tool_traces = traces,
+        .rounds = 0,
+        .compaction_applied = false,
+        .strict_violation = false,
+        .preprocessor_summary = summary,
+    };
+}
+
 /// bench-r27: answer a BUILT-IN slash command locally, for a run that has no
 /// REPL to type it into. Returns the text to report as the run's result, or
 /// null when `prompt` is not one of the built-ins this path owns -- in which
@@ -2018,12 +2046,30 @@ fn runTurn(
 /// today that is `/output-style`, which output-styles states "also works in
 /// non-interactive mode and Agent SDK sessions".
 ///
+/// bench-r27 fix-up: and it is called from EVERY non-interactive entry, not
+/// just the one the benchmark drives. There are four, and a fix on one of them
+/// is a fix for one transport:
+///
+///   * `runTurn` -- the single-turn SDK path (`--output-format
+///     json|stream-json`).
+///   * `StreamSession.runTurnOnRuntime` -- an Agent SDK session
+///     (`--input-format stream-json`), which runs many turns on one runtime.
+///   * `session_mgmt.runOneShot` -- plain `--print` / `run` / `exec` with the
+///     default `text` output, which never reaches this module at all.
+///   * `session_mgmt.runHeadlessResumeResult` -- the same, resumed
+///     (`--print --resume`/`--continue` with `text` output).
+///
+/// Hence `pub`: `session_mgmt` imports this module (never the other way
+/// round), so the last two call in. Each call site owns its own
+/// `--disable-slash-commands` gate, because each one also owns the expansion
+/// gate it has to match.
+///
 /// A prompt is treated as a command only when it is a single line: the split in
 /// `slash_expansion.parse` is on the first SPACE, so a multi-line prompt that
 /// merely opens with `/output-style` would otherwise have its whole tail read
 /// as the style name. A prompt can legitimately start with a slash, and that
 /// text belongs to the model.
-fn builtinCommandAnswer(
+pub fn builtinCommandAnswer(
     allocator: std.mem.Allocator,
     runtime: *AgentRuntime,
     prompt: []const u8,
@@ -3643,6 +3689,32 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // runs many turns on one process, so a process-start epoch would
             // report every turn as lasting since the session opened.
             var span = metrics_mod.DurationSpan.start();
+
+            // ── bench-r27 fix-up: a BUILT-IN this session answers itself ───
+            //
+            // output-styles names TWO non-interactive shapes -- "`/output-style
+            // <style>` ... also works in non-interactive mode and Agent SDK
+            // sessions" -- and this is the second one. An Agent SDK host drives
+            // THIS loop, not `runTurn`: it opens one `--input-format
+            // stream-json` session and sends many `user` messages down it. It
+            // has no menu and no REPL either, so the command is as much the
+            // interface here as it is for a scripted `-p` caller, and handing
+            // the text to the model spends a request to have the style not
+            // change.
+            //
+            // Same gate as `runTurn`'s copy ("Disable all skills and commands
+            // for this session"), and the same fallthrough: `null` for every
+            // `/name` this path does not own, which then reaches the model as
+            // ordinary text. The command is NOT recorded in the session's
+            // history -- it never reaches `handlePrompt*` -- which is the same
+            // treatment `runTurn` gives it, and right for a turn the model was
+            // never shown.
+            const local_answer: ?[]u8 = if (self.rc.cfg.disable_slash_commands)
+                null
+            else
+                try builtinCommandAnswer(allocator, runtime, prompt);
+            defer if (local_answer) |a| allocator.free(a);
+
             // Cooperative SIGTERM, for the span the agent loop is polling --
             // see the identical arm in `runTurn`. It is scoped to the TURN
             // here and not to the whole session, because between turns this
@@ -3650,7 +3722,10 @@ pub fn StreamSession(comptime Reader: type, comptime Writer: type) type {
             // flag; a SIGTERM there keeps taking the handler's hard exit.
             terminate.arm();
             defer terminate.disarm();
-            var tr = try runtime.handlePromptDetailedWithReporter(prompt, reporter);
+            var tr = if (local_answer) |text|
+                try localAnswerTurn(allocator, text)
+            else
+                try runtime.handlePromptDetailedWithReporter(prompt, reporter);
             defer tr.deinit(allocator);
 
             // Map the tool traces BEFORE `tr` frees them.
@@ -7167,6 +7242,107 @@ test "LIVE bench-r27: --disable-slash-commands sends /output-style to the model 
     };
 
     _ = try runOutput(h.runContext(), .json, "/output-style concise", Sink{ .sb = &buf });
+
+    const settings_path = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
+    defer alloc.free(settings_path);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(1024)),
+    );
+}
+
+/// Return the `result` line out of a stream-json/json transcript, so an
+/// assertion about the RUN's answer cannot be satisfied by some other line
+/// (`system/init` publishes the command inventory, for one).
+fn resultLineIn(transcript: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, transcript, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "\"type\":\"result\"") != null) return line;
+    }
+    return null;
+}
+
+test "bench-r27 fix-up: an Agent SDK stream-json session answers /output-style itself" {
+    // The second of the two shapes output-styles names: "`/output-style
+    // <style>` ... also works in non-interactive mode and Agent SDK
+    // sessions". An SDK host drives `StreamSession`, whose turns go through
+    // `runTurnOnRuntime` -- a different function from the single-turn
+    // `runTurn`, and one that handed the prompt straight to the model, so the
+    // style did not change and nothing was written to disk.
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    // The sentinel the model WOULD have replied with. Its absence from the
+    // result line is this test's observable for "the model was never asked" --
+    // `num_turns` below is the other half.
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "BENCH-R27-MODEL-WAS-ASKED");
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    var host = ScriptedHost.init(alloc);
+    defer host.deinit();
+    try host.queue("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"/output-style concise\"}}");
+
+    const Session = StreamSession(*ScriptedHost, *ScriptedHost);
+    var session = Session.init(h.runContext(), &host, &host, .json);
+    defer session.deinit();
+    try session.run();
+
+    const result_line = resultLineIn(host.out.items) orelse return error.NoResultLine;
+    try testing.expect(std.mem.indexOf(u8, result_line, "BENCH-R27-MODEL-WAS-ASKED") == null);
+    try testing.expect(std.mem.indexOf(u8, result_line, "Concise") != null);
+    try testing.expect(std.mem.indexOf(u8, result_line, "\"num_turns\":0") != null);
+
+    const settings_path = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
+    defer alloc.free(settings_path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    var settings = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer settings.deinit();
+    try testing.expectEqualStrings("Concise", settings.value.object.get("outputStyle").?.string);
+}
+
+test "bench-r27 fix-up: --disable-slash-commands keeps a stream-json /output-style as user text" {
+    // The gate is the expansion's own -- "Disable all skills and commands for
+    // this session" -- on the same terms in this transport as in `runTurn`:
+    // the text reaches the model and nothing is written to the settings file.
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "BENCH-R27-MODEL-WAS-ASKED");
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+    h.cfg.disable_slash_commands = true;
+
+    var host = ScriptedHost.init(alloc);
+    defer host.deinit();
+    try host.queue("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"/output-style concise\"}}");
+
+    const Session = StreamSession(*ScriptedHost, *ScriptedHost);
+    var session = Session.init(h.runContext(), &host, &host, .json);
+    defer session.deinit();
+    try session.run();
+
+    const result_line = resultLineIn(host.out.items) orelse return error.NoResultLine;
+    try testing.expect(std.mem.indexOf(u8, result_line, "BENCH-R27-MODEL-WAS-ASKED") != null);
 
     const settings_path = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
     defer alloc.free(settings_path);
