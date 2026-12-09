@@ -1011,6 +1011,9 @@ fn writeFileAtomicGeneric(allocator: std.mem.Allocator, target: []const u8, byte
 
 const testing = std.testing;
 const test_helpers = @import("core/test_helpers.zig");
+// The `/style` arm lives in the main dispatcher, not in this module, so the
+// bench-r27 tests below drive the real callback.
+const repl_commands = @import("repl_commands.zig");
 const config_mod = @import("core/config.zig");
 const policy_mod = @import("policy/policy.zig");
 const logger_mod = @import("core/logger.zig");
@@ -1273,6 +1276,74 @@ test "dispatch: /skill-doctor and /reload-skills return non-empty listings" {
         defer alloc.free(out);
         try testing.expect(std.mem.indexOf(u8, out, "reloaded skills from disk") != null);
     }
+}
+
+test "bench-r27: dispatch: /style <name> switches the session AND saves the choice locally" {
+    // output-styles, "Change your output style": "The command and both menus
+    // save your choice to `.claude/settings.local.json` at the local project
+    // level." This arm only ever mutated the in-memory `output_style`, so the
+    // one documented way to switch styles was forgotten at exit and the field
+    // in a settings file was the only thing that stuck.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Pin HOME into the tmp tree so a same-named style in the developer's own
+    // ~/.claude/output-styles cannot shadow the built-in under test.
+    try env_mod.setOverride("HOME", root);
+    defer env_mod.clearOverrides();
+
+    const harness = try DispatchTestHarness.init(alloc, root);
+    defer harness.deinit();
+
+    // Lower case in -- "The /output-style command ignores case".
+    const out = (try repl_commands.replCommandCallback(&harness.runtime, alloc, "/style concise")).?;
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "Concise") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "not saved") == null);
+    try testing.expectEqualStrings("Concise", harness.runtime.output_style);
+
+    // The LOCAL project level is the runtime's workspace, which the harness
+    // puts one level below `root` -- not `root` itself and not HOME.
+    const path = try std.fs.path.join(alloc, &.{ harness.cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    // The style's own spelling, not the argument's.
+    try testing.expectEqualStrings("Concise", parsed.value.object.get("outputStyle").?.string);
+}
+
+test "bench-r27: dispatch: /style with an unknown name reports the miss and saves nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try env_mod.setOverride("HOME", root);
+    defer env_mod.clearOverrides();
+
+    const harness = try DispatchTestHarness.init(alloc, root);
+    defer harness.deinit();
+
+    const before = try alloc.dupe(u8, harness.runtime.output_style);
+    defer alloc.free(before);
+
+    const out = (try repl_commands.replCommandCallback(&harness.runtime, alloc, "/output-style zzz-no-such-style")).?;
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "not found") != null);
+    try testing.expectEqualStrings(before, harness.runtime.output_style);
+
+    const path = try std.fs.path.join(alloc, &.{ harness.cwd, ".claude", "settings.local.json" });
+    defer alloc.free(path);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(rt.io, path, alloc, .limited(1024)),
+    );
 }
 
 test "isCmd matches the bare command and command-plus-args, not a longer name" {

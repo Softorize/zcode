@@ -88,6 +88,8 @@ const hook_notice = @import("../core/hook_notice.zig");
 const repl_mod = @import("../cli/repl.zig");
 const repl_help = @import("../cli/repl_help.zig");
 const command_inventory = @import("../core/command_inventory.zig");
+const command_canonical = @import("../core/command_canonical.zig");
+const output_styles_mod = @import("../core/output_styles.zig");
 const stdout_guard = @import("stdout_guard.zig");
 
 /// The SDK transport selection resolved from CliOptions. Built by `resolve`
@@ -1674,7 +1676,32 @@ fn runTurn(
     // `expansion`. That is the point of the switch: an unattended job over a
     // shared checkout must not have a workspace-supplied `commands/*.md` body
     // (or its tool grant) reach the model.
-    var expansion: slash_expansion.Outcome = if (rc.cfg.disable_slash_commands)
+    // ── bench-r27: a BUILT-IN command this run answers itself ─────────────
+    //
+    // `slash_expansion` resolves custom commands and skills, and its own doc
+    // comment says built-ins are matched by the caller before it runs "so they
+    // always win" -- but this caller matched none, so every built-in was inert
+    // here. output-styles, "Change your output style" is explicit that one of
+    // them is not: "`/output-style <style>` ... also works in non-interactive
+    // mode and Agent SDK sessions". A scripted caller or an SDK host has no
+    // menu and no REPL, so the command IS the interface, and sending its text
+    // to the model instead spends a request to have the style not change.
+    //
+    // `builtinCommandAnswer` returns the answer for a built-in it owns and
+    // null for everything else, so an unmatched `/name` still falls through to
+    // the expansion below and then, unresolved, to the model as ordinary text
+    // (errors, "Unknown command": "In every other session, it sends the prompt
+    // to Claude as a normal message instead"). Gated by
+    // `--disable-slash-commands` on exactly the same terms as the expansion --
+    // "Disable all skills and commands for this session" -- so with the flag
+    // set a `/output-style` is user text and nothing more.
+    const local_answer: ?[]u8 = if (rc.cfg.disable_slash_commands)
+        null
+    else
+        try builtinCommandAnswer(allocator, &runtime, prompt);
+    defer if (local_answer) |a| allocator.free(a);
+
+    var expansion: slash_expansion.Outcome = if (rc.cfg.disable_slash_commands or local_answer != null)
         .none
     else
         try slash_expansion.resolve(allocator, runtime.cwd, prompt, runtime.session_id);
@@ -1796,9 +1823,16 @@ fn runTurn(
             // body (a command that expanded to nothing but frontmatter), so
             // the command's grant has no turn to apply to.
             turn_runs_command_body = false;
-        } else if (expansion_blocked == null) {
+        } else if (expansion_blocked == null and local_answer == null) {
             // Deliberately OUTSIDE the grant below: this turn runs on the
             // session's ordinary permission surface.
+            //
+            // `local_answer` excludes it for the same reason a blocked
+            // expansion does: a run whose prompt is a built-in command the CLI
+            // answered itself sends NOTHING to the model, and a hook's first
+            // message would be the only thing left to spend a request on --
+            // for a turn whose answer this function then throws away, since
+            // what it reports is the command's own result.
             var first_turn = try runtime.handlePromptDetailedWithReporter(msg, reporter);
             first_turn.deinit(allocator);
         }
@@ -1816,7 +1850,14 @@ fn runTurn(
         }
     }
 
-    var first = if (expansion_blocked) |reason| agent_runtime.TurnResult{
+    // The turn's answer, when it came from this process rather than from the
+    // model: a built-in command the CLI answered itself, or an expansion a
+    // hook refused. Both report their text as the run's result with zero
+    // requests and `num_turns` zero; the difference between them is only which
+    // one happened, and neither reaches `handlePrompt*`.
+    const answered_locally: ?[]const u8 = if (local_answer) |a| a else expansion_blocked;
+
+    var first = if (answered_locally) |reason| agent_runtime.TurnResult{
         .final_text = try allocator.dupe(u8, reason),
         .tool_traces = try allocator.alloc(agent_runtime.ToolTrace, 0),
         .rounds = 0,
@@ -1962,6 +2003,88 @@ fn runTurn(
         },
         .tool_events = tool_events,
     };
+}
+
+/// bench-r27: answer a BUILT-IN slash command locally, for a run that has no
+/// REPL to type it into. Returns the text to report as the run's result, or
+/// null when `prompt` is not one of the built-ins this path owns -- in which
+/// case the caller carries on to the custom-command/skill resolver and then to
+/// the model, so an unmatched `/name` keeps going out as ordinary text.
+///
+/// Deliberately NARROW. Most built-ins are interactive affordances (a picker, a
+/// pane, a confirmation) with nothing to mean in a `-p` run, and a run that
+/// swallowed every `/name` would break the documented fallthrough. Only the
+/// commands the public documentation says work non-interactively belong here;
+/// today that is `/output-style`, which output-styles states "also works in
+/// non-interactive mode and Agent SDK sessions".
+///
+/// A prompt is treated as a command only when it is a single line: the split in
+/// `slash_expansion.parse` is on the first SPACE, so a multi-line prompt that
+/// merely opens with `/output-style` would otherwise have its whole tail read
+/// as the style name. A prompt can legitimately start with a slash, and that
+/// text belongs to the model.
+fn builtinCommandAnswer(
+    allocator: std.mem.Allocator,
+    runtime: *AgentRuntime,
+    prompt: []const u8,
+) !?[]u8 {
+    const line = std.mem.trim(u8, prompt, " \t\r\n");
+    if (std.mem.indexOfAny(u8, line, "\r\n") != null) return null;
+
+    const inv = slash_expansion.parse(line) orelse return null;
+
+    // Normalize the leading word through the same table the REPL's dispatch
+    // goes through, so `/style` and `/styles` -- zcode's own spellings, which
+    // `toCanonical` maps onto the reference name -- reach the same arm as
+    // `/output-style` without a second list of aliases here.
+    var name_buf: [64]u8 = undefined;
+    if (inv.name.len + 1 > name_buf.len) return null;
+    name_buf[0] = '/';
+    @memcpy(name_buf[1..][0..inv.name.len], inv.name);
+    const canonical = command_canonical.toCanonical(name_buf[0 .. inv.name.len + 1]);
+
+    if (std.ascii.eqlIgnoreCase(canonical, "/output-style")) {
+        return try outputStyleCommand(allocator, runtime, inv.args);
+    }
+    return null;
+}
+
+/// bench-r27: `/output-style [<style>]`, answered without a model request.
+///
+/// With no argument: "With no argument, the command lists the styles you can
+/// pick and marks the current one", which is what `renderList` renders.
+///
+/// With one: resolve it ("The `/output-style` command ignores case"), apply it
+/// to this session, and save it -- "The command and both menus save your choice
+/// to `.claude/settings.local.json`". A name that matches nothing is reported
+/// as a miss rather than handed to the model: the command ran, its argument was
+/// wrong, and sending the text on would quietly spend a request on a style
+/// change that did not happen.
+fn outputStyleCommand(
+    allocator: std.mem.Allocator,
+    runtime: *AgentRuntime,
+    args: []const u8,
+) ![]u8 {
+    const requested = std.mem.trim(u8, args, " \t\r\n");
+    if (requested.len == 0) {
+        return try output_styles_mod.renderList(allocator, runtime.cwd, runtime.output_style);
+    }
+
+    var selection = (try output_styles_mod.select(allocator, runtime.cwd, requested)) orelse {
+        return try std.fmt.allocPrint(allocator, "output style not found: {s}", .{requested});
+    };
+    defer selection.deinit(allocator);
+
+    const applied = try runtime.switchOutputStyle(selection.style.name);
+    if (selection.save_error) |err| {
+        defer allocator.free(applied);
+        return try std.fmt.allocPrint(
+            allocator,
+            "{s} (not saved to .claude/settings.local.json: {s})",
+            .{ applied, @errorName(err) },
+        );
+    }
+    return applied;
 }
 
 /// Free the allocator-owned fields of a result returned by runTurn.
@@ -6875,6 +6998,182 @@ test "LIVE headless-sdk-11: rewind_files with no checkpoint falls back to a real
         try testing.expect(std.mem.indexOf(u8, resp.get("response").?.object.get("message").?.string, "no checkpoint found") != null);
     }
     try testing.expect(found);
+}
+
+// ── bench-r27: /output-style answered by a non-interactive run ─────────────
+//
+// output-styles, "Change your output style": "`/output-style <style>` ... also
+// works in non-interactive mode and Agent SDK sessions", and "The command and
+// both menus save your choice to `.claude/settings.local.json` at the local
+// project level."
+//
+// Before this, `runTurn` resolved custom commands and skills only, so the text
+// `/output-style concise` was sent to the model: one request spent to have the
+// style not change, and nothing written to disk.
+
+test "LIVE bench-r27: a headless /output-style selects the style, saves it, and sends nothing" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    // Pin HOME into the tmp tree so the developer's own ~/.claude cannot
+    // resolve a same-named style, or receive the write.
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    // Lower case on the way in -- "The /output-style command ignores case".
+    _ = try runOutput(h.runContext(), .json, "/output-style concise", Sink{ .sb = &buf });
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, buf.items(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("success", parsed.value.object.get("subtype").?.string);
+    // The command's own answer is the run's result...
+    try testing.expect(std.mem.indexOf(
+        u8,
+        parsed.value.object.get("result").?.string,
+        "Concise",
+    ) != null);
+    // ...and it cost no conversation turn at all. `num_turns` is the
+    // observable a scripted caller has for "the model was not asked".
+    try testing.expectEqual(@as(i64, 0), parsed.value.object.get("num_turns").?.integer);
+
+    // Canonical capitalisation in the local settings file, which is where the
+    // docs say the choice is saved and where `config_parse` reads it back.
+    const settings_path = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
+    defer alloc.free(settings_path);
+    const body = try std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(64 * 1024));
+    defer alloc.free(body);
+    var settings = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer settings.deinit();
+    try testing.expectEqualStrings("Concise", settings.value.object.get("outputStyle").?.string);
+}
+
+test "bench-r27: builtinCommandAnswer owns /output-style and nothing else" {
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+    var runtime = try buildRuntime(h.runContext());
+    defer runtime.deinit();
+
+    // zcode's own spellings reach the same arm as the reference name, via the
+    // table the REPL dispatch already goes through.
+    for ([_][]const u8{ "/output-style learning", "/style learning", "/STYLE learning" }) |cmd| {
+        const answer = (try builtinCommandAnswer(alloc, &runtime, cmd)).?;
+        defer alloc.free(answer);
+        try testing.expect(std.mem.indexOf(u8, answer, "Learning") != null);
+        // The session itself switched, not just the file.
+        try testing.expectEqualStrings("Learning", runtime.output_style);
+    }
+
+    // No argument: "the command lists the styles you can pick and marks the
+    // current one".
+    {
+        const listing = (try builtinCommandAnswer(alloc, &runtime, "/output-style")).?;
+        defer alloc.free(listing);
+        try testing.expect(std.mem.indexOf(u8, listing, "Concise") != null);
+        try testing.expect(std.mem.indexOf(u8, listing, "Proactive") != null);
+        try testing.expect(std.mem.indexOf(u8, listing, "* Learning") != null);
+    }
+
+    // A name that matches nothing is reported, not forwarded: the command ran
+    // and its argument was wrong.
+    {
+        const miss = (try builtinCommandAnswer(alloc, &runtime, "/output-style zzz-nope")).?;
+        defer alloc.free(miss);
+        try testing.expect(std.mem.indexOf(u8, miss, "not found") != null);
+        // And the session kept the style it had.
+        try testing.expectEqualStrings("Learning", runtime.output_style);
+    }
+
+    // Everything else falls through, so an unmatched `/name` keeps reaching
+    // the expansion resolver and then the model as ordinary text.
+    for ([_][]const u8{
+        "/bench-no-such-command-7f31 summarise the repository",
+        "/model opus",
+        "/usr/bin/env is missing -- why?",
+        "not a command at all",
+        "",
+    }) |text| {
+        try testing.expect((try builtinCommandAnswer(alloc, &runtime, text)) == null);
+    }
+
+    // A MULTI-LINE prompt that merely opens with the command is prose, not an
+    // invocation: `parse` splits on the first space, so the whole tail would
+    // otherwise be read as the style name.
+    try testing.expect((try builtinCommandAnswer(
+        alloc,
+        &runtime,
+        "/output-style concise\nand then explain the build graph",
+    )) == null);
+}
+
+test "LIVE bench-r27: --disable-slash-commands sends /output-style to the model instead" {
+    // cli-flags-15: "Disable all skills and commands for this session." The
+    // built-in dispatch is gated on exactly the same terms as the custom
+    // command expansion, so with the flag set the text is user prose -- and,
+    // critically, nothing is written to the settings file.
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try test_helpers.tmpDirCwd(alloc, &tmp);
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(rt.io, "home");
+    const home = try test_helpers.tmpDirPath(alloc, &tmp, "home");
+    defer alloc.free(home);
+    try env_mod.setOverride("HOME", home);
+    try env_mod.setOverride("ZCODE_MOCK_RESPONSE", "ok");
+    defer env_mod.clearOverrides();
+
+    var h = try LiveHarness.init(alloc, root);
+    defer h.deinit();
+    h.cfg.disable_slash_commands = true;
+
+    var buf = std_io.StringBuilder.init(alloc);
+    defer buf.deinit();
+    const Sink = struct {
+        sb: *std_io.StringBuilder,
+        fn writeAll(self: @This(), bytes: []const u8) !void {
+            try self.sb.appendSlice(bytes);
+        }
+    };
+
+    _ = try runOutput(h.runContext(), .json, "/output-style concise", Sink{ .sb = &buf });
+
+    const settings_path = try std.fs.path.join(alloc, &.{ root, ".claude", "settings.local.json" });
+    defer alloc.free(settings_path);
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().readFileAlloc(rt.io, settings_path, alloc, .limited(1024)),
+    );
 }
 
 test "bench-r22: a --max-budget-usd cap reaches the agent loop, not only the result builder" {

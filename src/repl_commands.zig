@@ -673,7 +673,38 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         if (requested_style.len == 0) {
             return @as(?[]u8, try allocator.dupe(u8, "usage: /style <name>"));
         }
-        return @as(?[]u8, try runtime.switchOutputStyle(requested_style));
+        // bench-r27: the switch has to OUTLIVE the session. output-styles,
+        // "Change your output style": "The command and both menus save your
+        // choice to `.claude/settings.local.json` at the local project
+        // level." This arm only ever mutated `runtime.output_style`, so a
+        // `/output-style concise` was forgotten the moment the REPL exited --
+        // and the documented way to make a style stick (the field in a
+        // settings file) was the only way that worked.
+        //
+        // `select` resolves the name case-insensitively, records the style's
+        // own canonical spelling, and reports a persistence failure rather
+        // than throwing it: the in-session switch below has already happened
+        // by then, so a read-only checkout must not read as "the style did
+        // not change".
+        var selection = (try output_styles_mod.select(allocator, runtime.cwd, requested_style)) orelse {
+            return @as(?[]u8, try std.fmt.allocPrint(
+                allocator,
+                "output style not found: {s}",
+                .{requested_style},
+            ));
+        };
+        defer selection.deinit(allocator);
+
+        const applied = try runtime.switchOutputStyle(selection.style.name);
+        if (selection.save_error) |err| {
+            defer allocator.free(applied);
+            return @as(?[]u8, try std.fmt.allocPrint(
+                allocator,
+                "{s} (not saved to .claude/settings.local.json: {s})",
+                .{ applied, @errorName(err) },
+            ));
+        }
+        return @as(?[]u8, applied);
     }
 
     // commands-04: 2.1.261 lists "marketplace" as a bare alias of /plugin
