@@ -60,20 +60,30 @@ pub const MIN_THINKING_BUDGET: u32 = 1024;
 /// stray `e9`) from going out as `max_tokens`.
 pub const UNRESOLVED_MODEL_OUTPUT_CAP: u32 = 128_000;
 
-/// Parse a token count out of an environment variable.
+/// The documented number format for numeric Claude Code env vars, read as a
+/// plain magnitude.
 ///
-/// The documented number format for numeric Claude Code env vars accepts
-/// "scientific notation and digit separators (for example, `2e3` or
-/// `64_000`)", so plain digits are tried first and anything else goes through
-/// a float parse. A fractional result is floored: there is no such thing as
-/// half a token. Returns null for anything unparseable, negative, or beyond
-/// `u32`, which every caller reads as "the operator has no opinion" -- a
-/// typo'd value must not silently become a cap of 0.
-pub fn parseTokenCount(raw: []const u8) ?u32 {
+/// The format accepts "scientific notation and digit separators (for example,
+/// `2e3` or `64_000`)", and an environment variable arrives with whatever
+/// whitespace the thing that set it left on -- a trailing newline from
+/// `$(cat …)`, a stray space from a configmap -- so the text is trimmed and
+/// the separators stripped before the parse. Returns null for anything
+/// unparseable, non-finite or negative, which every caller reads as "the
+/// operator has no opinion".
+///
+/// The magnitude is deliberately NOT narrowed to an integer type here. A
+/// caller whose window is smaller than the value's needs to tell "a number
+/// larger than my window" from "not a number at all", because the two have
+/// opposite readings: the first clamps (the operator asked for more than the
+/// variable can express), the second is no opinion at all. This is the ONE
+/// number parser for these variables -- a second, stricter one in a single
+/// variable's reader is how a value an operator plausibly set ends up
+/// silently discarded.
+pub fn parseEnvMagnitude(raw: []const u8) ?f64 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
 
-    // Strip the documented digit separators before either parse; neither
+    // Strip the documented digit separators before the parse; neither
     // std.fmt parser accepts `_` in this position.
     var buf: [64]u8 = undefined;
     var n: usize = 0;
@@ -86,13 +96,21 @@ pub fn parseTokenCount(raw: []const u8) ?u32 {
     const clean = buf[0..n];
     if (clean.len == 0) return null;
 
-    if (std.fmt.parseInt(u32, clean, 10)) |v| {
-        return v;
-    } else |_| {}
-
     const f = std.fmt.parseFloat(f64, clean) catch return null;
     if (!std.math.isFinite(f)) return null;
     if (f < 0) return null;
+    return f;
+}
+
+/// Parse a token count out of an environment variable.
+///
+/// `parseEnvMagnitude` for the format; a fractional result is floored, since
+/// there is no such thing as half a token. Returns null for anything
+/// unparseable, negative, or beyond `u32`, which every caller reads as "the
+/// operator has no opinion" -- a typo'd value must not silently become a cap
+/// of 0.
+pub fn parseTokenCount(raw: []const u8) ?u32 {
+    const f = parseEnvMagnitude(raw) orelse return null;
     if (f > @as(f64, @floatFromInt(std.math.maxInt(u32)))) return null;
     return @intFromFloat(@floor(f));
 }

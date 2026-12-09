@@ -1170,7 +1170,16 @@ fn callWithAdapter(
             if (unattendedRetryEnabled() and isPersistentRetriableError(err)) {
                 // Separate counter so the normal `attempt` cap is not the gate.
                 const headers = common.lastResponseHeaders();
-                const computed_ms = backoff.delayMs(persistent_attempt, backoff.BASE_DELAY_MS, backoff.PERSISTENT_MAX_BACKOFF_MS);
+                // This branch is checked BEFORE the overload branch below, so
+                // in an AFK run it is the layer that actually rides out a 529
+                // -- and therefore the layer an operator's
+                // CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS has to reach.
+                // Unpinned, and for the rate-limit class either way, the base
+                // is `BASE_DELAY_MS` and this is the schedule it always was.
+                // `PERSISTENT_MAX_BACKOFF_MS` (5 min) is already far above the
+                // top of the operator window, so the cap needs no raising.
+                const base_ms = backoff.baseDelayMsFor(err, backoff.BASE_DELAY_MS);
+                const computed_ms = backoff.delayMs(persistent_attempt, base_ms, backoff.PERSISTENT_MAX_BACKOFF_MS);
                 // Prefer a provider-supplied wait (reset / retry-after header);
                 // the parsers already clamp the reset header to 6 hr. An
                 // unattended run riding out a capacity cascade is the case
@@ -5299,6 +5308,112 @@ test "callWithAdapter: persistent mode keeps retrying ServerOverloaded with no f
     try testing.expect(fb_out == null); // no swap: none configured
     try testing.expectEqualStrings("ok", response.text);
     try testing.expectEqual(@as(usize, 5), fake.call_count); // 4 failures + 1 success
+}
+
+// CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS has to reach the branch that
+// actually waits. The persistent branch is checked BEFORE the overload branch,
+// so in an AFK run it is the layer that rides out a 529 -- and a pin wired
+// only into the overload branch was silently ignored for exactly the runs
+// (unattended fleets) the variable exists for.
+test "callWithAdapter: persistent mode starts a 529 from the operator's pinned base" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 1;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    setUnattendedRetryForTest(true);
+    try env_mod.setOverride(backoff.OVERLOAD_BASE_DELAY_ENV, "10000");
+    defer env_mod.clearOverrides();
+
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    // The pin is the base of a schedule, not a flat wait: 10s then 20s. Both
+    // are under HEARTBEAT_INTERVAL_MS (30s), so the chunker never splits
+    // them and there is one recorded sleep per retry.
+    try testing.expectEqual(@as(usize, 2), test_recorded_sleeps.items.len);
+    try testing.expectEqual(@as(u64, 10_000), test_recorded_sleeps.items[0]);
+    try testing.expectEqual(@as(u64, 20_000), test_recorded_sleeps.items[1]);
+}
+
+test "callWithAdapter: the 529 pin leaves persistent mode's rate-limit schedule alone" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+    cfg.provider_retry_count = 1;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    setUnattendedRetryForTest(true);
+    try env_mod.setOverride(backoff.OVERLOAD_BASE_DELAY_ENV, "10000");
+    defer env_mod.clearOverrides();
+
+    // The variable is named for the 529. A rate limit comes with its own
+    // `retry-after` and is not what the operator slowed down, so this class
+    // keeps the persistent schedule's own 500ms base.
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.RateLimited,
+        error.RateLimited,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    try testing.expectEqual(@as(usize, 2), test_recorded_sleeps.items.len);
+    try testing.expectEqual(backoff.BASE_DELAY_MS, test_recorded_sleeps.items[0]);
+    try testing.expectEqual(@as(u64, 2) * backoff.BASE_DELAY_MS, test_recorded_sleeps.items[1]);
+}
+
+test "callWithAdapter: the turn-level 529 schedule starts from the operator's pinned base" {
+    const alloc = testing.allocator;
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    cfg.interactive_streaming = false;
+
+    installSleepRecorder();
+    defer resetSleepRecorder();
+    try env_mod.setOverride(backoff.OVERLOAD_BASE_DELAY_ENV, "10000");
+    defer env_mod.clearOverrides();
+
+    var fake = FallbackTestAdapter{ .script = &.{
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+        error.ServerOverloaded,
+    } };
+    var adapter = fake.make();
+
+    var fb_out: ?[]const u8 = null;
+    const response = try callWithAdapter(alloc, &cfg, "anthropic", "opus", false, null, &adapter, fallbackTestRequest(), &fb_out, null);
+    defer {
+        alloc.free(response.raw);
+        alloc.free(response.text);
+    }
+    try testing.expectEqualStrings("ok", response.text);
+    // 10s, 20s, then the schedule's own 30s cap -- not the 100ms/200ms/400ms
+    // the unpinned burst above rides out.
+    try testing.expectEqual(@as(usize, 3), test_recorded_sleeps.items.len);
+    try testing.expectEqual(@as(u64, 10_000), test_recorded_sleeps.items[0]);
+    try testing.expectEqual(@as(u64, 20_000), test_recorded_sleeps.items[1]);
+    try testing.expectEqual(backoff.OVERLOAD_MAX_DELAY_MS, test_recorded_sleeps.items[2]);
 }
 
 // bench-r4/wire-env-knobs: CLAUDE_CODE_MAX_RETRIES has to be ONE effective

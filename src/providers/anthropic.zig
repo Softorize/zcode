@@ -480,7 +480,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // clients that failed on the same hiccup no longer comes back in
             // lockstep. The class decision above stays this adapter's, because
             // only Anthropic's loop hands an overload straight up.
-            const delay_ms: u64 = common.adapterRetryDelayMs(response_headers, retries);
+            const delay_ms: u64 = common.adapterRetryDelayMs(response_headers, retries, err);
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
             // headless/background calls).

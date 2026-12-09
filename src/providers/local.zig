@@ -221,7 +221,7 @@ fn send(ctx: *anyopaque, allocator: std.mem.Allocator, request: types.ModelReque
             // all and the only one on a different base. Both facts are now in
             // the one shared helper, so an operator's `retry-after` and the
             // jitter apply to every provider alike.
-            const delay_ms = common.adapterRetryDelayMs(response_headers, retries);
+            const delay_ms = common.adapterRetryDelayMs(response_headers, retries, err);
             std.log.warn("local: request failed ({s}), retry {d}/{d} after {d}ms", .{ @errorName(err), retries + 1, self.retry_count, delay_ms });
             // repl-ux-04: drive the interactive spinner's escalating retry
             // status line (no-op when no turn reporter is registered, e.g.
