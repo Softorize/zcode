@@ -208,3 +208,63 @@ test "StrictFreeAllocator stays quiet for correctly sized frees" {
     list.deinit();
     try std.testing.expectEqual(@as(usize, 0), strict.mismatches);
 }
+
+/// Write a stdio MCP server fixture that handshakes normally and then sits on
+/// every `tools/call` for `nap_seconds` before answering with the text
+/// `napped`.
+///
+/// Shared by the MCP client's and the dispatch layer's tests for automatic
+/// backgrounding, which both need the same shape: a server that is working
+/// rather than broken, so the only thing that can end the call is the
+/// auto-background deadline. A `nap_seconds` longer than the test is how a
+/// server that never answers at all is modelled.
+///
+/// `nap_seconds` goes into the script as a literal, so it must be digits.
+pub fn writeMcpNapServer(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    sub_path: []const u8,
+    nap_seconds: []const u8,
+) !void {
+    for (nap_seconds) |c| if (!std.ascii.isDigit(c)) return error.InvalidNapSeconds;
+    const head =
+        \\import json, sys, time
+        \\def write_frame(obj):
+        \\    body = json.dumps(obj).encode("utf-8")
+        \\    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8"))
+        \\    sys.stdout.buffer.write(body)
+        \\    sys.stdout.buffer.flush()
+        \\def read_frame():
+        \\    header = b""
+        \\    while b"\r\n\r\n" not in header:
+        \\        c = sys.stdin.buffer.read(1)
+        \\        if not c:
+        \\            return None
+        \\        header += c
+        \\    length = 0
+        \\    for line in header.decode("utf-8", errors="replace").split("\r\n"):
+        \\        if line.lower().startswith("content-length:"):
+        \\            length = int(line.split(":",1)[1].strip())
+        \\            break
+        \\    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+        \\while True:
+        \\    msg = read_frame()
+        \\    if msg is None:
+        \\        break
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"nap","version":"0.1"}}})
+        \\    elif method == "tools/list":
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"tools":[{"name":"nap","description":"naps","inputSchema":{"type":"object","properties":{}}}]}})
+        \\    elif method == "tools/call":
+        \\        time.sleep(
+    ;
+    const tail =
+        \\)
+        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"content":[{"type":"text","text":"napped"}]}})
+        \\
+    ;
+    const script = try std.mem.concat(allocator, u8, &.{ head, nap_seconds, tail });
+    defer allocator.free(script);
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = sub_path, .data = script });
+}

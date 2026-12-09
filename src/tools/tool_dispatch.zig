@@ -406,6 +406,14 @@ pub fn dispatchDetailed(
     mcp: ?*mcp_client.Client,
     req: ToolExecutionRequest,
 ) !DispatchOutcome {
+    // Before this tool runs, hand over any answer that has arrived for an MCP
+    // call automatic backgrounding moved off an earlier turn. This is the
+    // delivery half of "moved to a background task": every tool call is a
+    // chance for the abandoned pipe to be read, and the answer is recorded on
+    // the task the model was told to poll. Costs one `poll` syscall per
+    // detached session, and nothing at all when there are none.
+    if (mcp) |client| deliverMovedMcpCallAnswers(allocator, client, req.cwd);
+
     for (dispatch_table) |entry| {
         if (matchesName(req.name, entry.names)) {
             if (entry.outcome_handler) |run| {
@@ -2381,12 +2389,67 @@ fn invokeMcpDynamic(
     if (outcome.moved_to_background) {
         defer mcp.?.allocator.free(outcome.text);
         return .{
-            .text = try registerMovedMcpCallTask(allocator, req.cwd, server, tool, outcome.text),
+            .text = try registerMovedMcpCallTask(allocator, mcp.?, req.cwd, server, tool, outcome.text),
             .is_error = false,
             .moved_to_background = true,
         };
     }
     return outcome;
+}
+
+/// Record the answer to an MCP tool call that automatic backgrounding moved
+/// off an earlier turn as the result of the background task that move created.
+///
+/// This is what keeps "moved to a background task" from meaning "destroyed".
+/// The turn the call belonged to is over, so the answer cannot go back as that
+/// call's result -- it goes where the model was told to look for it, and
+/// `TaskGet` / `/tasks` shows it like any other finished task's output.
+///
+/// Best-effort throughout: the answer arriving is good news, and nothing here
+/// may fail the tool call that happened to trigger the delivery. An answer
+/// whose move never managed to register a task has nowhere to go and is
+/// dropped, which is the case the client's notice calls lost.
+fn deliverMovedMcpCallAnswers(
+    allocator: std.mem.Allocator,
+    mcp: *mcp_client.Client,
+    cwd: []const u8,
+) void {
+    const answers = mcp.collectMovedCallAnswers() catch return;
+    defer mcp_client.freeMovedCallAnswers(mcp.allocator, answers);
+    for (answers) |answer| {
+        const task_id = answer.task_id orelse {
+            // No task was ever registered for the move, so there is nowhere to
+            // put this. Said out loud rather than dropped silently, because
+            // the answer did arrive.
+            std.log.warn(
+                "mcp: the backgrounded '{s}' call on server '{s}' answered, but no background task was registered for it, so the answer is discarded",
+                .{ answer.tool, answer.server },
+            );
+            continue;
+        };
+        const output = std.fmt.allocPrint(
+            allocator,
+            "MCP server '{s}' answered the '{s}' tool call this task stands for, after the call had been moved off its turn.{s}\n\n{s}",
+            .{
+                answer.server,
+                answer.tool,
+                if (answer.is_error) " The server reported it as an ERROR result." else "",
+                answer.text,
+            },
+        ) catch continue;
+        defer allocator.free(output);
+        const recorded = ext_tool.taskUpdateInternal(
+            allocator,
+            cwd,
+            task_id,
+            null,
+            null,
+            "done",
+            output,
+            null,
+        ) catch continue;
+        allocator.free(recorded);
+    }
 }
 
 /// The notice an abandoned MCP call's background task writes to its own log.
@@ -2397,9 +2460,10 @@ fn invokeMcpDynamic(
 /// title and summary), where it is data rather than a shell word.
 const MOVED_MCP_CALL_LOG_LINE =
     "This task stands for an MCP tool call that zcode moved off its turn when the call " ++
-    "reached CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS. The in-flight JSON-RPC request was abandoned, " ++
-    "not cancelled and not waited on, so the server may still be working on it -- but its result " ++
-    "is lost and cannot be recovered from here.";
+    "reached CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS. The in-flight JSON-RPC request was abandoned " ++
+    "but not cancelled: the server is still working on it, zcode is still reading its reply, and " ++
+    "if the answer arrives while this session is running it is recorded as this task's result. " ++
+    "If the session ends first, the answer is lost.";
 
 /// Turn an abandoned MCP tool call into a real background task, and replace
 /// the client's notice with one that names the task.
@@ -2409,17 +2473,18 @@ const MOVED_MCP_CALL_LOG_LINE =
 /// `/tasks`, `TaskGet` and `TaskStop` exactly like every other background task
 /// instead of inventing a second bookkeeping scheme for one case.
 ///
-/// Two deliberate differences from `renderManagedBackgroundShellStart`:
+/// One deliberate difference from `renderManagedBackgroundShellStart`: the pid
+/// is NOT adopted into `detached_commands`. Adoption is what makes a
+/// non-interactive run hold itself open and spend one more turn collecting a
+/// command's outcome, and this task's command is a one-line notice with no
+/// outcome worth waiting for -- the server's answer, if it comes, is delivered
+/// by `deliverMovedMcpCallAnswers` on a later tool call rather than by this
+/// pid. A run that held a turn open for it would be back to paying the wait
+/// this deadline exists to end.
 ///
-///   * the pid is NOT adopted into `detached_commands`. Adoption is what makes
-///     a non-interactive run hold itself open and spend one more turn
-///     collecting the command's outcome, and there is no outcome to collect
-///     here: the documented contract is that "the call's result is lost". A
-///     run that held a turn open for it would be waiting for an answer that
-///     cannot arrive, which is the 20-second wait this whole deadline exists
-///     to end.
-///   * the result says nothing about reading an output file for the tool's
-///     answer, because the file does not contain it.
+/// The task is also told to the CLIENT (`attachMovedCallTask`), which is what
+/// gives the still-open session somewhere to put the answer when it arrives.
+/// Without that the move really would destroy the result.
 ///
 /// A failure to register the task is not a failure of the call: the wait was
 /// already abandoned and the model still has to be told. In that case `notice`
@@ -2428,6 +2493,7 @@ const MOVED_MCP_CALL_LOG_LINE =
 /// `notice` is borrowed, and the returned text is the caller's to free.
 fn registerMovedMcpCallTask(
     allocator: std.mem.Allocator,
+    mcp: *mcp_client.Client,
     cwd: []const u8,
     server: []const u8,
     tool: []const u8,
@@ -2437,7 +2503,7 @@ fn registerMovedMcpCallTask(
     defer allocator.free(title);
     const summary = try std.fmt.allocPrint(
         allocator,
-        "MCP tool call '{s}' on server '{s}', moved off its turn at the automatic-backgrounding deadline; its result is lost.",
+        "MCP tool call '{s}' on server '{s}', moved off its turn at the automatic-backgrounding deadline; its result is recorded here if the server answers before the session ends.",
         .{ tool, server },
     );
     defer allocator.free(summary);
@@ -2453,6 +2519,10 @@ fn registerMovedMcpCallTask(
     defer allocator.free(raw);
 
     const task_id = fieldValue(raw, "id") orelse return allocator.dupe(u8, notice);
+    // The session that was abandoned mid-call now knows where its answer
+    // belongs. Done here rather than in the client because the task is this
+    // layer's to create.
+    mcp.attachMovedCallTask(server, task_id);
 
     return std.fmt.allocPrint(
         allocator,
@@ -4110,8 +4180,13 @@ test "a moved MCP call is registered as a real background task and keeps its not
     const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
     defer testing.allocator.free(cwd);
 
-    const notice = "The 'nap' tool call was moved to a background task. Its result is LOST.";
-    const out = try registerMovedMcpCallTask(testing.allocator, cwd, "bench", "nap", notice);
+    const registry = try std.fmt.allocPrint(testing.allocator, "{s}/servers.json", .{cwd});
+    defer testing.allocator.free(registry);
+    var client = try mcp_client.Client.init(testing.allocator, registry);
+    defer client.deinit();
+
+    const notice = "The 'nap' tool call was moved to a background task.";
+    const out = try registerMovedMcpCallTask(testing.allocator, &client, cwd, "bench", "nap", notice);
     defer testing.allocator.free(out);
 
     // "Moved to a background task" has to mean a task that exists, or the
@@ -4120,7 +4195,7 @@ test "a moved MCP call is registered as a real background task and keeps its not
     try testing.expect(std.mem.indexOf(u8, out, "[mcp_call_moved_to_background=true]") != null);
     try testing.expect(std.mem.indexOf(u8, out, "[background_task_id=") != null);
     // The client's own notice survives intact: the task lines are a prefix,
-    // not a replacement for the one sentence that says the answer is lost.
+    // not a replacement for the sentence that says where the answer goes.
     try testing.expect(std.mem.indexOf(u8, out, notice) != null);
 
     // And the envelope says nothing about reading an output file for the
@@ -4132,6 +4207,67 @@ test "a moved MCP call is registered as a real background task and keeps its not
     const listed = try ext_tool.taskList(testing.allocator, cwd, null);
     defer testing.allocator.free(listed);
     try testing.expect(std.mem.indexOf(u8, listed, "bench__nap") != null);
+}
+
+test "a moved MCP call's answer is recorded on its background task when it arrives" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(cwd);
+
+    // Moved at 200ms, answered a second later.
+    const mcp_config = @import("../core/mcp_config.zig");
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "200", 1);
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    try @import("../core/test_helpers.zig").writeMcpNapServer(allocator, &tmp, "nap_server.py", "1");
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "nap_server.py");
+    defer allocator.free(script);
+
+    const registry = try std.fmt.allocPrint(allocator, "{s}/servers.json", .{cwd});
+    defer allocator.free(registry);
+    var client = try mcp_client.Client.init(allocator, registry);
+    defer client.deinit();
+    const transport = try std.fmt.allocPrint(allocator, "python3 '{s}'", .{script});
+    defer allocator.free(transport);
+    try client.add("napper", transport);
+
+    // The call the deadline moves off the turn.
+    const moved = try dispatch(allocator, &client, .{
+        .name = "mcp__napper__nap",
+        .args = "",
+        .cwd = cwd,
+    });
+    defer allocator.free(moved);
+    try testing.expect(std.mem.indexOf(u8, moved, "[mcp_call_moved_to_background=true]") != null);
+    try testing.expect(std.mem.indexOf(u8, moved, "napped") == null);
+    const marker = "[background_task_id=";
+    const id_start = (std.mem.indexOf(u8, moved, marker) orelse return error.NoTaskId) + marker.len;
+    const id_len = std.mem.indexOfScalar(u8, moved[id_start..], ']') orelse return error.NoTaskId;
+    const task_id = moved[id_start..][0..id_len];
+
+    const poll_args = try std.fmt.allocPrint(allocator, "\"id\":\"{s}\"", .{task_id});
+    defer allocator.free(poll_args);
+
+    // Every later tool call is a chance for the abandoned pipe to be read, so
+    // polling the task is itself what delivers the answer onto it. This is the
+    // defect: before delivery existed, this answer was destroyed at the
+    // deadline and no poll could ever produce it.
+    var found = false;
+    const deadline_ns = clock.nowNanos() + 30 * std.time.ns_per_s;
+    while (!found and clock.nowNanos() < deadline_ns) {
+        const polled = try dispatch(allocator, &client, .{ .name = "TaskGet", .args = poll_args, .cwd = cwd });
+        defer allocator.free(polled);
+        found = std.mem.indexOf(u8, polled, "napped") != null;
+        if (!found) clock.sleepNanos(50 * std.time.ns_per_ms);
+    }
+    try testing.expect(found);
 }
 
 test "bench-r19: the background envelope says the run collects the outcome and warns off the pid" {

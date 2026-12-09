@@ -716,9 +716,141 @@ const StdioSession = struct {
     terminal_error_count: u8 = 0,
 
     fn deinit(self: *StdioSession) void {
+        // `Child.kill` reaps the child AND closes the pipes it owns
+        // (`child.stdin`/`child.stdout`, which are the same handles this
+        // session reads and writes), so there is nothing left to close here.
         terminateChild(&self.child);
     }
 };
+
+/// How many stdio sessions abandoned by automatic backgrounding may be kept
+/// alive at once, each still working on a call this process walked away from.
+///
+/// A moved call frees its server's NAME, so the next call to the same server
+/// spawns a fresh copy of it -- which means a server that stalls past the
+/// deadline on every call would otherwise leave one live process (and two pipe
+/// fds, and a copy of the inherited environment) behind per call, for the rest
+/// of the process. A repo-supplied `.mcp.json` server could multiply itself
+/// just by napping. Past this bound the OLDEST is stopped: it is the one whose
+/// answer is least likely to still be wanted, and the only alternative to
+/// stopping something is unbounded growth.
+const MAX_DETACHED_STDIO_SESSIONS = 4;
+
+/// How many delivered answers may wait to be collected. Drained on every tool
+/// dispatch, so the queue is normally empty or holds one; the cap is what
+/// bounds it in a caller that never collects at all.
+const MAX_MOVED_CALL_ANSWERS = 8;
+
+/// How long one pump may spend reading a detached session that has bytes
+/// waiting. Short on purpose: this runs on the turn, before an unrelated tool,
+/// and a frame whose first bytes have already arrived either completes in that
+/// window or is looked at again on the next pump.
+const DETACHED_POLL_TIMEOUT_MS = 150;
+
+/// A stdio session whose `tools/call` was moved to a background task, kept
+/// open because the answer is still owed.
+///
+/// The child is deliberately still ALIVE and still working on the call this
+/// process stopped waiting for -- that is what "moved to a background task"
+/// means -- but it is no longer reachable under its server's name, because one
+/// pipe can only be read in order: the next RPC on that session would queue
+/// behind the abandoned request and pay the whole wait the deadline just
+/// avoided. So the session is retired under this struct instead, and the
+/// server's name is free for a fresh spawn.
+///
+/// Retired, not abandoned: `Client.pumpDetachedStdioSessions` keeps looking at
+/// this pipe, and when the answer finally arrives it is delivered to the
+/// background task the move created. That is what makes the move a move rather
+/// than a silent destruction of the result.
+const DetachedStdioSession = struct {
+    session: StdioSession,
+    /// The server this was spawned for. Owned.
+    server: []u8,
+    /// The tool whose call was moved, for the delivered answer's label. Owned.
+    tool: []u8,
+    /// Id of the abandoned `tools/call` request: the one frame still worth
+    /// waiting for on this pipe.
+    request_id: i64,
+    /// The background task the dispatch layer registered for the moved call,
+    /// which is where the answer is recorded. Null until it says so -- and it
+    /// stays null when the registration failed, in which case an arriving
+    /// answer has nowhere to go and is dropped.
+    task_id: ?[]u8 = null,
+    /// Absolute deadline after which the child is stopped even though it never
+    /// answered, so a server that will never answer is not kept forever.
+    give_up_ns: i128,
+
+    fn deinit(self: *DetachedStdioSession, allocator: std.mem.Allocator) void {
+        self.session.deinit();
+        allocator.free(self.server);
+        allocator.free(self.tool);
+        if (self.task_id) |id| allocator.free(id);
+        self.* = undefined;
+    }
+};
+
+/// An answer that arrived for a tool call automatic backgrounding had already
+/// moved off its turn.
+///
+/// The turn it belonged to is long over, so this does not go back to the model
+/// as that call's result. It goes to the background task the move created
+/// (`task_id`), which is what the model was told to poll.
+pub const MovedCallAnswer = struct {
+    server: []u8,
+    tool: []u8,
+    /// The background task to record this on, or null when the move never
+    /// managed to register one.
+    task_id: ?[]u8,
+    /// The answer as a model would see it: extracted, blob-spilled and
+    /// Unicode-sanitised exactly like a result delivered on its own turn.
+    text: []u8,
+    /// Whether the server marked its own answer an error.
+    is_error: bool,
+};
+
+fn freeMovedCallAnswer(allocator: std.mem.Allocator, answer: MovedCallAnswer) void {
+    allocator.free(answer.server);
+    allocator.free(answer.tool);
+    if (answer.task_id) |id| allocator.free(id);
+    allocator.free(answer.text);
+}
+
+/// Free a slice returned by `Client.collectMovedCallAnswers`.
+pub fn freeMovedCallAnswers(allocator: std.mem.Allocator, answers: []MovedCallAnswer) void {
+    for (answers) |answer| freeMovedCallAnswer(allocator, answer);
+    allocator.free(answers);
+}
+
+/// The `name` a `tools/call`'s params carry, duped, or null when they carry
+/// none. Used only to label a moved call; `buildToolCallParams` always writes
+/// the field, so null means the params were not built here.
+fn callToolNameAlloc(allocator: std.mem.Allocator, params_json: []const u8) ?[]u8 {
+    const Params = struct { name: []const u8 = "" };
+    var parsed = std.json.parseFromSlice(
+        Params,
+        allocator,
+        params_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return null;
+    defer parsed.deinit();
+    if (parsed.value.name.len == 0) return null;
+    return allocator.dupe(u8, parsed.value.name) catch null;
+}
+
+/// True when `file` has something to read (or has hung up), without waiting.
+/// A zero timeout is what makes the detached-session pump safe to run on the
+/// turn: a session with nothing to say costs one `poll` syscall.
+fn fileHasPendingBytes(file: std.Io.File) bool {
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = file.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&poll_fds, 0) catch return false;
+    if (ready == 0) return false;
+    const interesting = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR;
+    return (poll_fds[0].revents & interesting) != 0;
+}
 
 fn terminateChild(child: *std.process.Child) void {
     // Drop the sweep registry's slot FIRST: once this returns the pid is a
@@ -1173,19 +1305,21 @@ pub const Client = struct {
     registry_path: []u8,
     http_sessions: std.StringHashMapUnmanaged(HttpSession) = .{},
     stdio_sessions: std.StringHashMapUnmanaged(StdioSession) = .{},
-    /// Stdio sessions whose current tool call was moved to a background task.
+    /// Stdio sessions whose current tool call was moved to a background task,
+    /// still running and still owed an answer. See `DetachedStdioSession`.
     ///
-    /// The child is deliberately still ALIVE and still working on the call this
-    /// process stopped waiting for -- that is what "moved to a background task"
-    /// means -- but it is no longer reachable under its server's name, because
-    /// one pipe can only be read in order: the next RPC on that session would
-    /// queue behind the abandoned request and pay the whole wait the deadline
-    /// just avoided. So the session is retired here and the server's name is
-    /// free for a fresh one.
-    ///
-    /// Retired, not forgotten: these are owned and terminated by `deinit`, so a
+    /// Bounded three ways, because an append-only list of live subprocesses is
+    /// a resource leak a stalling server controls: a session is retired as soon
+    /// as it answers, as soon as its pipe closes, and at
+    /// `DetachedStdioSession.give_up_ns`; past `MAX_DETACHED_STDIO_SESSIONS`
+    /// the oldest is stopped outright. `deinit` stops whatever is left, so a
     /// moved call cannot outlive the process that abandoned it.
-    detached_stdio_sessions: std.array_list.Managed(StdioSession),
+    detached_stdio_sessions: std.array_list.Managed(DetachedStdioSession),
+    /// Answers that arrived for already-moved calls and have not been collected
+    /// yet. Capped at `MAX_MOVED_CALL_ANSWERS`, oldest dropped.
+    moved_call_answers: std.array_list.Managed(MovedCallAnswer),
+    /// Re-entrancy guard for `pumpDetachedStdioSessions`.
+    pumping_detached: bool = false,
     websocket_sessions: std.StringHashMapUnmanaged(PersistentWebSocketSession) = .{},
     /// Cached InitializeResult.instructions blocks, keyed by server
     /// name. MCP servers can send a markdown string at handshake
@@ -1383,7 +1517,8 @@ pub const Client = struct {
             .registry_path = try allocator.dupe(u8, registry_path),
             .notifications = std.array_list.Managed(NotificationEvent).init(allocator),
             .bridge_stack = std.array_list.Managed(ClientBridge).init(allocator),
-            .detached_stdio_sessions = std.array_list.Managed(StdioSession).init(allocator),
+            .detached_stdio_sessions = std.array_list.Managed(DetachedStdioSession).init(allocator),
+            .moved_call_answers = std.array_list.Managed(MovedCallAnswer).init(allocator),
             .config_skips = std.array_list.Managed(SkippedServer).init(allocator),
         };
     }
@@ -2275,10 +2410,14 @@ pub const Client = struct {
         self.stdio_sessions.deinit(self.allocator);
         // A session retired by automatic backgrounding: its child is still
         // running the call this process walked away from, and this is where
-        // that child is stopped. Nothing is owed to the call -- its result is
-        // documented as lost -- but the process is still ours to reap.
-        for (self.detached_stdio_sessions.items) |*detached| detached.deinit();
+        // that child is stopped. An answer that has not arrived by now is the
+        // one the headless docs call lost ("MCP calls that automatic
+        // backgrounding moved: the call's result is lost") -- but the process
+        // is still ours to reap.
+        for (self.detached_stdio_sessions.items) |*detached| detached.deinit(self.allocator);
         self.detached_stdio_sessions.deinit();
+        for (self.moved_call_answers.items) |answer| freeMovedCallAnswer(self.allocator, answer);
+        self.moved_call_answers.deinit();
         var ws_it = self.websocket_sessions.iterator();
         while (ws_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -2651,6 +2790,19 @@ pub const Client = struct {
             .http, .sse, .ws => .network,
         } else .stdio;
         return toolIdleTimeoutMs(kind, limit, rpcTimeoutMsForMethodWithServerLimit(method, limit));
+    }
+
+    /// How long a moved call's server is kept alive waiting to answer.
+    ///
+    /// The idle window, by the same reasoning it already carries for a call on
+    /// the turn: a server that has said nothing for that long has gone quiet,
+    /// and the established policy for a quiet server is to stop waiting on it.
+    /// A run that switched the idle window off falls back to the call's own
+    /// wall budget, which is the longest it was ever entitled to run.
+    fn detachedDeliveryWindowNs(self: *Client, server_name: []const u8) i128 {
+        const ms = self.toolIdleTimeoutMsFor(server_name, "tools/call") orelse
+            self.rpcTimeoutMsFor(server_name, "tools/call");
+        return @as(i128, @intCast(ms)) * std.time.ns_per_ms;
     }
 
     /// The auto-background soft deadline for one RPC, or null when there is
@@ -3123,20 +3275,27 @@ pub const Client = struct {
             // the model as if the MCP server had responded "cancelled".
             if (err == error.UserCancelled) return err;
             // The call outran the auto-background deadline and was abandoned
-            // mid-flight. Documented (headless, "MCP work when a
-            // non-interactive run ends"): for "MCP calls that automatic
-            // backgrounding moved: the call's result is lost" -- so this is not
-            // an error result, and it must not carry a result either. It says,
-            // in the one place the model can act on, that the answer is not
-            // coming, and the dispatch layer turns the flag into a real
-            // background task.
+            // mid-flight: moved to a background task, which is not a failure,
+            // so this is not an error result -- and not the server's answer
+            // either, because there isn't one yet.
+            //
+            // What the notice must NOT say is that the answer is gone. That
+            // sentence belongs to the headless docs ("MCP work when a
+            // non-interactive run ends": "MCP calls that automatic
+            // backgrounding moved: the call's result is lost"), and it is true
+            // of a run that ENDS -- not of an interactive session that carries
+            // on, where the deadline is on by default and the abandoned call is
+            // still being read (`pumpDetachedStdioSessions`). Telling the model
+            // the result was destroyed when it is on its way to a task it was
+            // just handed is how a two-minute call became a thrown-away one.
             if (err == error.McpToolMovedToBackground) {
                 return .{
                     .text = try std.fmt.allocPrint(
                         self.allocator,
                         "The '{s}' tool call to MCP server '{s}' was still running when it reached the automatic-backgrounding deadline, so it was moved to a background task and this turn stopped waiting for it. " ++
-                            "Its result is LOST: nothing will deliver the server's answer to this conversation, so do not wait for it and do not report what it might have said. " ++
-                            "Carry on with other work, and call the tool again if you really do need the answer. Raise or disable the deadline with {s} (milliseconds; 0 turns automatic backgrounding off).",
+                            "This result carries none of the server's answer, so do not report what it might have said. Carry on with other work: if the server answers while this session is still running, " ++
+                            "zcode records the answer as that background task's result, so poll the task to pick it up. If the session ends first the answer is lost, and calling the tool again starts the work over. " ++
+                            "Raise or disable the deadline with {s} (milliseconds; 0 turns automatic backgrounding off).",
                         .{ tool_name, server_name, mcp_config.MCP_AUTO_BACKGROUND_MS_ENV },
                     ),
                     .is_error = false,
@@ -3210,6 +3369,22 @@ pub const Client = struct {
             };
         };
         defer self.allocator.free(raw);
+        return self.renderToolCallResult(server_name, tool_name, raw);
+    }
+
+    /// Turn a raw `tools/call` response into the result a model sees: extract
+    /// the content, spill blobs, strip dangerous Unicode.
+    ///
+    /// Shared by `invokeDetailed` and by the delivery of an answer that only
+    /// arrived after its call had been moved to a background task, so a late
+    /// answer is rendered and sanitised exactly like a punctual one instead of
+    /// reaching the task's record as raw JSON-RPC.
+    fn renderToolCallResult(
+        self: *Client,
+        server_name: []const u8,
+        tool_name: []const u8,
+        raw: []const u8,
+    ) !parsers.ToolCallResult {
         // Resolve the blob spill dir best-effort. A failure to resolve it just
         // means binary blobs fall back to inline markers (the transform
         // degrades gracefully on a null spill dir) - it never aborts the tool
@@ -4648,10 +4823,12 @@ pub const Client = struct {
                 //
                 // No retry either. Re-sending the call would start the same
                 // slow work a second time, and the contract is that the turn
-                // goes on WITHOUT the result ("the call's result is lost"), not
-                // that it is fetched some other way.
+                // goes on without waiting -- not that the call is reissued.
+                // The answer is not given up on: the detached session keeps
+                // being read, and when it arrives it is delivered to the
+                // background task the move created.
                 if (err == error.McpToolMovedToBackground) {
-                    self.detachStdioSession(server_name);
+                    self.detachStdioSession(server_name, params_json, request_id);
                     return err;
                 }
                 // An idle abort is final for this call. The request is still
@@ -4755,11 +4932,211 @@ pub const Client = struct {
     /// On an allocation failure the session is stopped outright rather than
     /// left in the cache. Losing the background work is a far smaller harm than
     /// leaving a poisoned session under a live name.
-    fn detachStdioSession(self: *Client, server_name: []const u8) void {
+    ///
+    /// `params_json` is the abandoned request's params (for the tool's name)
+    /// and `request_id` is the frame the pump will be watching that pipe for.
+    fn detachStdioSession(
+        self: *Client,
+        server_name: []const u8,
+        params_json: []const u8,
+        request_id: i64,
+    ) void {
+        // Prune BEFORE adding: one pump retires every detached session that
+        // has answered, hung up or run out of time, so a server stalling on
+        // call after call reuses slots instead of stacking live copies of
+        // itself. Without this the list only ever grew.
+        self.pumpDetachedStdioSessions();
+
         const entry = self.stdio_sessions.fetchRemove(server_name) orelse return;
         self.allocator.free(entry.key);
         var session = entry.value;
-        self.detached_stdio_sessions.append(session) catch session.deinit();
+
+        const detached = self.buildDetachedStdioSession(
+            server_name,
+            params_json,
+            request_id,
+            session,
+        ) catch {
+            session.deinit();
+            return;
+        };
+        self.detached_stdio_sessions.append(detached) catch {
+            var orphan = detached;
+            orphan.deinit(self.allocator);
+            return;
+        };
+
+        // The cap. Past it the oldest waiting call is given up on and its
+        // server stopped, because the alternative is letting a napping server
+        // grow one process and two fds per call for the life of the session.
+        while (self.detached_stdio_sessions.items.len > MAX_DETACHED_STDIO_SESSIONS) {
+            var oldest = self.detached_stdio_sessions.orderedRemove(0);
+            std.log.warn(
+                "mcp: {d} backgrounded tool calls are still unanswered; stopping the oldest ('{s}' on server '{s}') and giving up on its result",
+                .{ MAX_DETACHED_STDIO_SESSIONS + 1, oldest.tool, oldest.server },
+            );
+            oldest.deinit(self.allocator);
+        }
+    }
+
+    fn buildDetachedStdioSession(
+        self: *Client,
+        server_name: []const u8,
+        params_json: []const u8,
+        request_id: i64,
+        session: StdioSession,
+    ) !DetachedStdioSession {
+        const server = try self.allocator.dupe(u8, server_name);
+        errdefer self.allocator.free(server);
+        const tool = callToolNameAlloc(self.allocator, params_json) orelse
+            try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(tool);
+        return .{
+            .session = session,
+            .server = server,
+            .tool = tool,
+            .request_id = request_id,
+            .give_up_ns = clock.nowNanos() + detachedDeliveryWindowNs(self, server_name),
+        };
+    }
+
+    /// Hand the background task the dispatch layer just registered to the
+    /// session that is still waiting for that call's answer, so the answer has
+    /// somewhere to be delivered.
+    ///
+    /// Matches the newest detached session for `server_name` that has no task
+    /// yet, which is the one the caller has just created: nothing pumps the
+    /// list between the move and this call.
+    pub fn attachMovedCallTask(self: *Client, server_name: []const u8, task_id: []const u8) void {
+        var i: usize = self.detached_stdio_sessions.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = &self.detached_stdio_sessions.items[i];
+            if (entry.task_id != null) continue;
+            if (!std.mem.eql(u8, entry.server, server_name)) continue;
+            entry.task_id = self.allocator.dupe(u8, task_id) catch return;
+            return;
+        }
+    }
+
+    /// Collect the answers that have arrived for calls automatic backgrounding
+    /// moved off an earlier turn, and keep the detached sessions in order on
+    /// the way through.
+    ///
+    /// Non-blocking in the normal case: a session with nothing to say costs a
+    /// `poll` with a zero timeout, and only a session whose answer is already
+    /// arriving is read (for at most `DETACHED_POLL_TIMEOUT_MS`). Safe to call
+    /// before any tool runs, which is where the dispatch layer calls it.
+    ///
+    /// The caller owns the slice: `freeMovedCallAnswers`.
+    pub fn collectMovedCallAnswers(self: *Client) ![]MovedCallAnswer {
+        self.pumpDetachedStdioSessions();
+        return self.moved_call_answers.toOwnedSlice();
+    }
+
+    /// Look once at every detached session: deliver the answers that have
+    /// arrived, and retire every session that is finished with -- answered,
+    /// hung up, or out of time.
+    ///
+    /// This is both halves of the bookkeeping on purpose. Delivery is what
+    /// makes "moved to a background task" mean the result is still reachable,
+    /// and the same pass is what prunes the list, so there is no state where a
+    /// finished child is kept because nobody looked.
+    /// Not re-entrant, and says so with a flag rather than by hoping: reading
+    /// one of these pipes can record a notification, which can reach a bridge
+    /// callback, which can do anything -- including another tool call. A nested
+    /// pump would retire and free the very entry this one is reading.
+    fn pumpDetachedStdioSessions(self: *Client) void {
+        if (self.detached_stdio_sessions.items.len == 0) return;
+        if (self.pumping_detached) return;
+        self.pumping_detached = true;
+        defer self.pumping_detached = false;
+
+        const now_ns = clock.nowNanos();
+        // Descending, so a removal cannot skip the next entry -- and so the
+        // entries a nested detach may append during a read (past the length
+        // this started at) are simply left for the next pump.
+        var i: usize = self.detached_stdio_sessions.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.pollDetachedStdioSession(i, now_ns) == .keep) continue;
+            var finished = self.detached_stdio_sessions.orderedRemove(i);
+            finished.deinit(self.allocator);
+        }
+    }
+
+    const DetachedVerdict = enum { keep, retire };
+
+    /// By index, not by pointer: the read below can grow the list (which moves
+    /// every element) while the guard above guarantees nothing removes one, so
+    /// the index outlives the read where a pointer would not.
+    fn pollDetachedStdioSession(
+        self: *Client,
+        index: usize,
+        now_ns: i128,
+    ) DetachedVerdict {
+        const entry = &self.detached_stdio_sessions.items[index];
+        if (now_ns >= entry.give_up_ns) {
+            std.log.warn(
+                "mcp: the backgrounded '{s}' tool call on server '{s}' never answered; stopping it and giving up on its result",
+                .{ entry.tool, entry.server },
+            );
+            return .retire;
+        }
+        if (!fileHasPendingBytes(entry.session.stdout)) return .keep;
+
+        // The same reader a call on the turn uses, so a progress notification
+        // is still recorded and a client-side request is still answered -- the
+        // server has not stopped being a server just because one of its calls
+        // was moved.
+        const frame = readRpcResponseById(
+            self,
+            entry.server,
+            entry.session.stdout,
+            entry.session.stdin,
+            entry.request_id,
+            DETACHED_POLL_TIMEOUT_MS,
+            null,
+            null,
+        ) catch |err| switch (err) {
+            // Nothing complete yet, or the user is cancelling: look again on
+            // the next pump rather than stopping a server that is working.
+            error.McpResponseTimeout, error.UserCancelled => return .keep,
+            // Anything else means this pipe will not produce the answer: the
+            // child has gone, or the stream is no longer parseable in order.
+            else => return .retire,
+        };
+        defer self.allocator.free(frame.payload);
+        // `entry` may have been moved by a reallocation during the read; the
+        // index has not.
+        self.recordMovedCallAnswer(&self.detached_stdio_sessions.items[index], frame.payload) catch {};
+        return .retire;
+    }
+
+    fn recordMovedCallAnswer(
+        self: *Client,
+        entry: *DetachedStdioSession,
+        raw: []const u8,
+    ) !void {
+        const rendered = try self.renderToolCallResult(entry.server, entry.tool, raw);
+        errdefer self.allocator.free(rendered.text);
+        const server = try self.allocator.dupe(u8, entry.server);
+        errdefer self.allocator.free(server);
+        const tool = try self.allocator.dupe(u8, entry.tool);
+        errdefer self.allocator.free(tool);
+        const task_id: ?[]u8 = if (entry.task_id) |id| try self.allocator.dupe(u8, id) else null;
+        errdefer if (task_id) |id| self.allocator.free(id);
+
+        try self.moved_call_answers.append(.{
+            .server = server,
+            .tool = tool,
+            .task_id = task_id,
+            .text = rendered.text,
+            .is_error = rendered.is_error,
+        });
+        while (self.moved_call_answers.items.len > MAX_MOVED_CALL_ANSWERS) {
+            freeMovedCallAnswer(self.allocator, self.moved_call_answers.orderedRemove(0));
+        }
     }
 
     fn ensureWebSocketSession(self: *Client, server_name: []const u8, transport: []const u8, auth_token: ?[]const u8) !*PersistentWebSocketSession {
@@ -7352,37 +7729,7 @@ test "mcp: a napping server's call is moved off the turn and its session retired
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
     // Handshakes normally, then naps for a minute on `tools/call` without so
     // much as a progress notification -- the shape the parity fixture has.
-    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/nap_server.py", .data =
-        \\import json, sys, time
-        \\def write_frame(obj):
-        \\    body = json.dumps(obj).encode("utf-8")
-        \\    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8"))
-        \\    sys.stdout.buffer.write(body)
-        \\    sys.stdout.buffer.flush()
-        \\def read_frame():
-        \\    header = b""
-        \\    while b"\r\n\r\n" not in header:
-        \\        c = sys.stdin.buffer.read(1)
-        \\        if not c:
-        \\            return None
-        \\        header += c
-        \\    length = 0
-        \\    for line in header.decode("utf-8", errors="replace").split("\r\n"):
-        \\        if line.lower().startswith("content-length:"):
-        \\            length = int(line.split(":",1)[1].strip())
-        \\            break
-        \\    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
-        \\while True:
-        \\    msg = read_frame()
-        \\    if msg is None:
-        \\        break
-        \\    method = msg.get("method")
-        \\    if method == "initialize":
-        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"nap","version":"0.1"}}})
-        \\    elif method == "tools/call":
-        \\        time.sleep(60)
-        \\        write_frame({"jsonrpc":"2.0","id":msg.get("id"),"result":{"content":[{"type":"text","text":"napped"}]}})
-    });
+    try @import("../core/test_helpers.zig").writeMcpNapServer(allocator, &tmp, "mcp/nap_server.py", "60");
 
     const script = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/nap_server.py");
     defer allocator.free(script);
@@ -7406,11 +7753,11 @@ test "mcp: a napping server's call is moved off the turn and its session retired
     try testing.expect(outcome.moved_to_background);
     // Not an error result: the server did not fail, the turn stopped waiting.
     try testing.expect(!outcome.is_error);
-    // And emphatically NOT the server's answer, which is documented as lost.
+    // And emphatically NOT the server's answer: this turn goes on without it.
     try testing.expect(std.mem.indexOf(u8, outcome.text, "napped") == null);
-    // The notice has to say the answer is not coming, or the model ends its
-    // turn waiting for a result nothing will ever deliver.
-    try testing.expect(std.mem.indexOf(u8, outcome.text, "LOST") != null);
+    // The notice has to say where the answer goes instead, or the model ends
+    // its turn waiting for a result it believes is coming back here.
+    try testing.expect(std.mem.indexOf(u8, outcome.text, "background task") != null);
     // And it names the knob, which is the one thing an operator needs.
     try testing.expect(std.mem.indexOf(u8, outcome.text, mcp_config.MCP_AUTO_BACKGROUND_MS_ENV) != null);
 
@@ -7420,7 +7767,120 @@ test "mcp: a napping server's call is moved off the turn and its session retired
     try testing.expect(!client.stdio_sessions.contains("napper"));
     try testing.expectEqual(@as(usize, 1), client.detached_stdio_sessions.items.len);
     // Retired, not leaked: the child is still ours and `deinit` stops it.
-    try testing.expect(client.detached_stdio_sessions.items[0].child.id != null);
+    try testing.expect(client.detached_stdio_sessions.items[0].session.child.id != null);
+}
+
+test "mcp: a moved call's answer is delivered when it arrives, not thrown away" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Moved almost immediately, answered a second later. That second is the
+    // whole point: an interactive session that moves a two-minute call off the
+    // turn must still be able to pick the answer up, or "moved to a background
+    // task" means "destroyed".
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "200", 1);
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    try @import("../core/test_helpers.zig").writeMcpNapServer(allocator, &tmp, "mcp/nap_server.py", "1");
+
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/nap_server.py");
+    defer allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/servers.json");
+    defer allocator.free(registry);
+
+    var client = try Client.init(allocator, registry);
+    defer client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "python3 '{s}'", .{script});
+    defer allocator.free(transport);
+    try client.add("napper", transport);
+
+    var outcome = try client.invokeDetailed("napper", "nap", "{}");
+    defer outcome.deinit(allocator);
+    try testing.expect(outcome.moved_to_background);
+
+    // What the dispatch layer does next: register the background task and tell
+    // the client where the answer belongs.
+    client.attachMovedCallTask("napper", "task-42");
+
+    // Nothing blocks: each collect is a non-blocking look at the abandoned
+    // pipe, and the answer turns up on one of them.
+    var answers: []MovedCallAnswer = &.{};
+    defer freeMovedCallAnswers(allocator, answers);
+    const deadline_ns = clock.nowNanos() + 30 * std.time.ns_per_s;
+    while (clock.nowNanos() < deadline_ns) {
+        freeMovedCallAnswers(allocator, answers);
+        answers = try client.collectMovedCallAnswers();
+        if (answers.len > 0) break;
+        clock.sleepNanos(25 * std.time.ns_per_ms);
+    }
+
+    try testing.expectEqual(@as(usize, 1), answers.len);
+    try testing.expectEqualStrings("napper", answers[0].server);
+    try testing.expectEqualStrings("nap", answers[0].tool);
+    try testing.expectEqualStrings("task-42", answers[0].task_id.?);
+    try testing.expect(!answers[0].is_error);
+    // The server's own answer, which the first attempt at this feature threw
+    // away with nothing able to recover it.
+    try testing.expect(std.mem.indexOf(u8, answers[0].text, "napped") != null);
+
+    // Delivered means finished: the slot is released and the child stopped,
+    // rather than held for the rest of the process.
+    try testing.expectEqual(@as(usize, 0), client.detached_stdio_sessions.items.len);
+    // And collected means consumed -- the answer is handed over once.
+    const again = try client.collectMovedCallAnswers();
+    defer freeMovedCallAnswers(allocator, again);
+    try testing.expectEqual(@as(usize, 0), again.len);
+}
+
+test "mcp: moved calls cannot pile up live servers without bound" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    _ = setenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV, "150", 1);
+    _ = setenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV, "1", 1);
+    defer {
+        _ = unsetenv(mcp_config.MCP_AUTO_BACKGROUND_MS_ENV);
+        _ = unsetenv(mcp_config.AUTO_BACKGROUND_TASKS_ENV);
+    }
+
+    try tmp.dir.createDirPath(rt.io, "mcp");
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "mcp/servers.json", .data = "[]" });
+    // Never answers within the test: every call stalls past the deadline, so
+    // every call is moved and leaves a live child behind.
+    try @import("../core/test_helpers.zig").writeMcpNapServer(allocator, &tmp, "mcp/nap_server.py", "600");
+
+    const script = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/nap_server.py");
+    defer allocator.free(script);
+    const registry = try @import("../core/test_helpers.zig").tmpDirPath(allocator, &tmp, "mcp/servers.json");
+    defer allocator.free(registry);
+
+    var client = try Client.init(allocator, registry);
+    defer client.deinit();
+
+    const transport = try std.fmt.allocPrint(allocator, "python3 '{s}'", .{script});
+    defer allocator.free(transport);
+    try client.add("napper", transport);
+
+    // A repo-supplied server that naps on every call must not be able to
+    // multiply itself: each moved call frees the server's name, so the next
+    // call spawns a fresh copy, and nothing but this cap stops the pair from
+    // growing one live process (and two pipe fds) per call.
+    var calls: usize = 0;
+    while (calls < MAX_DETACHED_STDIO_SESSIONS + 2) : (calls += 1) {
+        var moved = try client.invokeDetailed("napper", "nap", "{}");
+        defer moved.deinit(allocator);
+        try testing.expect(moved.moved_to_background);
+    }
+    try testing.expect(client.detached_stdio_sessions.items.len <= MAX_DETACHED_STDIO_SESSIONS);
 }
 
 test "mcp: the stdio handshake probes jsonl first, then content-length, then jsonl in full" {

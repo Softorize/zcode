@@ -8838,6 +8838,40 @@ const containsIgnoreCase = parse_helpers.containsIgnoreCase;
 
 const testing = std.testing;
 
+/// One shared, empty MCP client for a test's `ToolExecContext.mcp`.
+///
+/// `.mcp = undefined` stood here, and it was a segfault waiting for its first
+/// reader: `ToolExecContext.mcp` is not optional, and `runApprovedToolTrace`
+/// hands it to the dispatch layer for EVERY tool, not only the MCP ones -- so
+/// as soon as dispatch read anything off that pointer (it now looks for
+/// answers to backgrounded MCP calls before each tool), every one of these
+/// tests crashed on garbage. A real client is no harder: no server is
+/// configured on it, so every MCP path is a no-op.
+///
+/// Process-lifetime on purpose, with its own allocator, so no test owns it and
+/// none has to free it.
+var shared_test_mcp_client: ?mcp_client.Client = null;
+
+fn testMcpClient() *mcp_client.Client {
+    if (shared_test_mcp_client == null) {
+        // `Client.init` creates the registry's directory, so the path has to
+        // be somewhere writable -- but nothing ever reads or writes the
+        // registry itself, because no test configures a server on this client.
+        const tmp = @import("core/env.zig").getenv("TMPDIR") orelse "/tmp";
+        const registry = std.fmt.allocPrint(
+            std.heap.page_allocator,
+            "{s}/zcode-test-mcp/servers.json",
+            .{std.mem.trimEnd(u8, tmp, "/")},
+        ) catch @panic("could not build the shared test MCP client's path");
+        defer std.heap.page_allocator.free(registry);
+        shared_test_mcp_client = mcp_client.Client.init(
+            std.heap.page_allocator,
+            registry,
+        ) catch @panic("could not build the shared test MCP client");
+    }
+    return &shared_test_mcp_client.?;
+}
+
 test "enterprise-ops-002: the audit args field is always a valid UTF-8 string" {
     // `truncateAuditArgs` used to cut at a fixed 4096-byte boundary, which
     // manufactures invalid UTF-8 out of a perfectly valid argument string --
@@ -9182,7 +9216,7 @@ fn testExecContext(
         .cwd = cwd,
         .cfg = cfg,
         .policy = policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = audit,
         .active_agent = null,
@@ -10615,7 +10649,7 @@ test "mcp-ide-02: a policy-file blocked_tool for an MCP tool blocks the mcp_invo
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -10724,7 +10758,7 @@ test "path-safety gate blocks Edit to .bashrc even in yolo + non-interactive (by
         .cwd = log_dir,
         .cfg = undefined,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -10792,7 +10826,7 @@ test "the critical-path gate denies an rm of the working directory in yolo + byp
         .cwd = work,
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -10863,7 +10897,7 @@ test "the critical-path gate denies the root in dontAsk and honours the document
         .cwd = work,
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -10929,7 +10963,7 @@ test "the worktree command gate refuses a git redirect and a computed program, i
         .cwd = worktree,
         .cfg = undefined,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -11074,7 +11108,7 @@ test "a PermissionRequest allow applies its updatedPermissions, and a refused re
         .cwd = root,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -11160,7 +11194,7 @@ test "permission_mode_override drives the gate through evaluate (acceptEdits)" {
         .cwd = "/repo",
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = undefined,
         .active_agent = null,
@@ -11235,7 +11269,7 @@ test "plan mode's edit veto lifts once the plan is approved" {
         .cwd = "/repo",
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = undefined,
         .active_agent = null,
@@ -11301,7 +11335,7 @@ test "no permission_mode_override falls back to cfg.approval_mode byte-for-byte"
         .cwd = "/repo",
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = undefined,
         .active_agent = null,
@@ -11352,7 +11386,7 @@ test "effectiveApproval prefers the SDK relay when host-driven, else falls back"
         .cwd = "/repo",
         .cfg = &cfg,
         .policy = undefined,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = undefined,
         .active_agent = null,
@@ -11494,7 +11528,7 @@ test "bench-r14: a child runtime's Write reaches the parent's approver under the
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -12055,7 +12089,7 @@ fn runPreToolHookCase(
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -12673,7 +12707,7 @@ test "permissions: an auto-approved call never picks up an authorizer rewrite" {
         .cwd = root,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -12770,7 +12804,7 @@ test "PermissionDenied does not fire for a deny rule, and the call is still deni
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -12864,7 +12898,7 @@ test "PermissionDenied fires when auto mode's own verdict denies a tool call" {
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -13012,7 +13046,7 @@ fn runPermissionRequestCase(
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -13687,7 +13721,7 @@ test "hooks-permissions-01: PostToolUseFailure fires with an error field when th
         .cwd = root,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -13784,7 +13818,7 @@ test "hooks-permissions-09: a real successful call's PreToolUse and PostToolUse 
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -13913,7 +13947,7 @@ test "a Bash command that ran and exited non-zero fires PostToolUseFailure, not 
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -14023,7 +14057,7 @@ test "hooks-permissions-09: PreToolUse and PostToolUse carry agent_id/prompt_id 
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -14113,7 +14147,7 @@ test "hooks-permissions-03: FileChanged fires with file_path and event=add after
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -14199,7 +14233,7 @@ test "hooks-permissions-03: FileChanged does not fire for a read-only tool" {
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -14944,7 +14978,7 @@ test "bench-r3 tool-set-visibility: --restricted blocks a Task run at dispatch a
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -15050,7 +15084,7 @@ test "bench-r7 restricted: a subagent's own tool allowlist cannot resurrect a re
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = agent,
@@ -15855,7 +15889,7 @@ test "cli-flags-04: executeToolCall denies a call to a tool excluded by --tools"
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -15921,7 +15955,7 @@ test "decide_only authorizes without dispatching, and still refuses an out-of-wo
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16037,7 +16071,7 @@ test "bench-r6 headless-structured-output: the answer channel runs unattended an
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16153,7 +16187,7 @@ fn runAnswerChannelGateCase(
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16312,7 +16346,7 @@ fn runPreToolAllowGateCase(
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16577,7 +16611,7 @@ test "approving the path-safety prompt actually completes the Delete" {
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16662,7 +16696,7 @@ test "security-fail-open-1: a two-ended Copy prompts for the destination too" {
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
@@ -16792,7 +16826,7 @@ fn runSandboxOverrideCase(
         .cwd = cwd,
         .cfg = &cfg,
         .policy = &policy,
-        .mcp = undefined,
+        .mcp = testMcpClient(),
         .browser = null,
         .audit = &audit,
         .active_agent = null,
