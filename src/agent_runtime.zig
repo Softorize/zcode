@@ -2063,6 +2063,14 @@ pub const AgentRuntime = struct {
     /// `--append-subagent-system-prompt`. Set by `applySubagentScope` for a
     /// `/subtask` fork (where `model_pinned` already marks it) and by
     /// `runForkedSkill`, which builds its child by hand.
+    ///
+    /// It carries a second duty, in `spawnChildAgentWithAdmission`'s `fork`
+    /// intercept: "A fork can't spawn further forks." The two readers agree on
+    /// a conversation fork, which is the case the rule is written about, and
+    /// the guard is deliberately the BROADER of the two for the others -- a
+    /// forked skill is refused a fork of its own as well. That is the
+    /// fail-closed side: a fork duplicates the whole parent context, and no
+    /// documented behaviour depends on a forked skill being able to fork.
     fork_scope: bool = false,
     agent_previous_provider: ?[]u8,
     agent_previous_model: ?[]u8,
@@ -13998,11 +14006,16 @@ test "tools-23: a fork honours run_in_background, so a foreground fork's own res
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
 
-    var h = try SkillGuardHarness.init(alloc, root, root);
-    defer h.deinit(); // joins the background thread this test spawns before tearing down
-
+    // Registered AHEAD of the harness so it runs AFTER `h.deinit()`, which is
+    // what joins the background thread this test spawns. `env.getenv` hands
+    // back a slice borrowing the override map's own storage, so clearing the
+    // map while a background agent is still reading env frees that slice under
+    // the running thread.
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit(); // joins the background thread this test spawns before tearing down
 
     // Pin the parent onto the network-free mock provider so the fork's real
     // handlePrompt round-trip -- inline here, on its own thread there --
@@ -14054,11 +14067,13 @@ test "sub-agents: a fork can't spawn further forks, and fork mode off refuses on
     const root = try test_helpers.tmpDirCwd(alloc, &tmp);
     defer alloc.free(root);
 
-    var h = try SkillGuardHarness.init(alloc, root, root);
-    defer h.deinit();
-
+    // Ahead of the harness on purpose: see the ordering note in the
+    // run_in_background test above. The clear has to happen after the join.
     env_mod.clearOverrides();
     defer env_mod.clearOverrides();
+
+    var h = try SkillGuardHarness.init(alloc, root, root);
+    defer h.deinit();
 
     try h.runtime.applyModelOverride("mock/mock-agent");
 
@@ -14089,6 +14104,13 @@ test "sub-agents: a fork can't spawn further forks, and fork mode off refuses on
     const admitted = try AgentRuntime.spawnChildAgent(@ptrCast(&h.runtime), plain);
     defer alloc.free(admitted);
     try testing.expect(!tool_error_mod.isError(admitted));
+
+    // That child runs a real turn on its own thread, and every env read inside
+    // it borrows the override map's storage, so it is joined BEFORE this test
+    // sets an override: `setOverride` frees the value it replaces and
+    // `clearOverrides` frees them all, either of which would pull the bytes
+    // out from under a live reader.
+    h.runtime.joinBackgroundThreadsForTest();
 
     // "Turn fork mode off: set `CLAUDE_CODE_FORK_SUBAGENT` to `0`." The call
     // is refused as an error result, not quietly downgraded to a fresh
