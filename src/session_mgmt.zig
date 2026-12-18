@@ -407,7 +407,7 @@ fn replStatusDynamicProvider(ctx: *anyopaque) repl.StatusDynamic {
 fn replApprovalBridgeCallback(ctx: *anyopaque, bridge: ?repl.ApprovalBridge) void {
     const runtime: *AgentRuntime = @ptrCast(@alignCast(ctx));
     if (bridge) |b| {
-        runtime.approval_handler = .{ .ctx = b.ctx, .prompt = b.call };
+        runtime.approval_handler = .{ .ctx = b.ctx, .prompt = b.call, .setPending = b.set_pending };
         return;
     }
     runtime.approval_handler = null;

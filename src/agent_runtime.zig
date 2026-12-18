@@ -8420,10 +8420,13 @@ pub const AgentRuntime = struct {
     /// all). Stamping only `self.sdk_relay` would therefore send the child's
     /// request carrying the PREVIOUS dispatched call's tool_name/input, and
     /// leave that call's `updatedInput` verdict sitting in the rewrite slot.
-    /// `setPending` is null on every non-relay handler (REPL, stdin), so this
-    /// is a no-op for them.
+    ///
+    /// Last, the session's own interactive handler: the REPL stamps it too,
+    /// so its approval dialog can show the command or the changed lines of
+    /// the call it asks about. `setPending` is null on the stdin fallback and
+    /// on any other handler that does not take it, so this is a no-op there.
     fn pendingStampTarget(self: *const AgentRuntime) ?ApprovalHandler {
-        return self.sdk_relay orelse self.approval_delegate;
+        return self.sdk_relay orelse self.approval_delegate orelse self.approval_handler;
     }
 
     fn maintenanceForkMode(self: *const AgentRuntime) ?permission_decision_mod.Mode {

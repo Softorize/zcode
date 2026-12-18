@@ -672,7 +672,7 @@ fn renderAssistantWrappedLineRows(
 /// sanitised before it is painted, so these cannot carry their own colour.
 /// Returns false, having written nothing, for any other row, for a row
 /// that would wrap, and when colour is off.
-fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, options: anytype) !bool {
+pub fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, options: anytype) !bool {
     if (!repl_markdown.shouldUseColor(options)) return false;
     var line_buf: [2 * 1024]u8 = undefined;
     if (line_raw.len > line_buf.len) return false;

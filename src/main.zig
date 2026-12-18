@@ -4375,6 +4375,7 @@ comptime {
     _ = @import("cli/repl_diff_nav.zig");
     _ = @import("cli/repl_render.zig");
     _ = @import("cli/repl_overlay.zig");
+    _ = @import("cli/repl_panel.zig");
     _ = @import("cli/repl_agent.zig");
     _ = @import("cli/repl_session.zig");
     _ = @import("cli/repl_history.zig");
