@@ -1,0 +1,87 @@
+{
+ "id": "tool-edit-multihunk",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "calc.py": "import math\n\n\ndef add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n\n\ndef div(a, b):\n    return a / b\n\n\nprint(add(1, 2))\n"
+  },
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "Bash",
+     "Edit",
+     "Write"
+    ]
+   }
+  }
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_m0",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_m1",
+      "name": "Edit",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py",
+       "old_string": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n\n\ndef div(a, b):\n    return a / b",
+       "new_string": "def add(a, b):\n    \"\"\"Add.\"\"\"\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef mul(a, b):\n    return a * b\n\n\ndef divide(a, b):\n    return a / b"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Two changes. MARKER-MULTI-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Go."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MULTI-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

@@ -723,15 +723,23 @@ fn renderAssistantWrappedLineRows(
     }
 }
 
+const repl_edit = @import("repl_edit.zig");
+
 /// Brand styling for the plain transcript rows that can be told apart by
-/// shape: the startup banner (mint mark, bold name, muted details), a tool
-/// call ("\xe2\x97\x8f Name(args)": mint bullet, bold name, muted arguments)
-/// and the result line hanging under it (muted). Transcript text is
-/// sanitised before it is painted, so these cannot carry their own colour.
+/// shape: the startup banner (mint mark, bold name, muted details) and a
+/// tool block, whose shapes `repl_edit` defines. A tool block is a call row
+/// ("\xe2\x97\x8f Name(args)": bold name, muted arguments, and a bullet that is
+/// mint, rose when the call failed, sand while it waits for approval) and
+/// the result rows hanging under it: muted, rose for a failure, an edit's
+/// "+N \xe2\x88\x92M" and changed lines green and red, a checklist's marks.
+/// Transcript text is sanitised before it is painted, so these rows cannot
+/// carry their own colour; `lines` and `idx` give the row's neighbours, which
+/// say what block it belongs to and how that block went.
 /// Returns false, having written nothing, for any other row, for a row
 /// that would wrap, and when colour is off.
-pub fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, options: anytype) !bool {
+pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx: usize, cols: usize, options: anytype) !bool {
     if (!repl_markdown.shouldUseColor(options)) return false;
+    const line_raw = lines[idx];
     var line_buf: [2 * 1024]u8 = undefined;
     if (line_raw.len > line_buf.len) return false;
     const line = repl_markdown.stripAnsiInto(&line_buf, line_raw);
@@ -760,28 +768,14 @@ pub fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usi
         }
     }
 
-    const bullet = figures.toolCallGlyph();
-    if (std.mem.startsWith(u8, line, bullet) and line.len > bullet.len and line[bullet.len] == ' ') {
-        const rest = line[bullet.len + 1 ..];
-        const paren = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
-        try writer.writeAll(repl_markdown.brandAccentAnsi(options));
-        try writer.writeAll(bullet);
-        try writer.writeAll(repl_markdown.ANSI_RESET);
-        try writer.writeByte(' ');
-        try writer.writeAll(repl_markdown.ANSI_BOLD);
-        try writer.writeAll(rest[0..paren]);
-        try writer.writeAll(repl_markdown.ANSI_RESET);
-        if (paren < rest.len) {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
-            try writer.writeAll(rest[paren..]);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
-        }
-        try writer.writeByte('\n');
+    if (toolCallRowName(line) != null) {
+        try paintToolCallRow(writer, line, lines, idx, options);
         return true;
     }
 
-    // A changed line from an edit: "\xe2\x94\x82 <old no> <new no> <sign> <text>".
-    // Line numbers are muted, an added line is green, a removed one red.
+    // A changed line from an older build's edit block:
+    // "\xe2\x94\x82 <old no> <new no> <sign> <text>". Line numbers are muted, an
+    // added line is green, a removed one red.
     if (std.mem.startsWith(u8, line, repl_markdown.BOX_V)) {
         var sign_at: usize = repl_markdown.BOX_V.len;
         while (sign_at < line.len and (line[sign_at] == ' ' or std.ascii.isDigit(line[sign_at]))) : (sign_at += 1) {}
@@ -792,20 +786,12 @@ pub fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usi
             try writer.writeByte(' ');
             try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
-            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.pathAnsi(options) else repl_markdown.ANSI_ERROR_PREFIX);
+            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.pathAnsi(options) else repl_markdown.errorPrefixAnsi(options));
             try writer.writeAll(line[sign_at..]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte('\n');
             return true;
         }
-    }
-
-    if (std.mem.startsWith(u8, line, "  " ++ figures.CONNECTOR)) {
-        try writer.writeAll(repl_markdown.ANSI_DIM);
-        try writer.writeAll(line);
-        try writer.writeAll(repl_markdown.ANSI_RESET);
-        try writer.writeByte('\n');
-        return true;
     }
 
     // A request that failed ("× API error 400: ..."): the mark in rose, the
@@ -829,7 +815,250 @@ pub fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usi
         try writer.writeByte('\n');
         return true;
     }
-    return false;
+
+    // A result row: the first hangs off the connector, the rest line up
+    // under its text. A first row is styled on its own; a later one only
+    // inside a tool block, since an indented row elsewhere is someone
+    // else's text.
+    const connector = "  " ++ figures.CONNECTOR;
+    const first_row = std.mem.startsWith(u8, line, connector);
+    if (!first_row and !std.mem.startsWith(u8, line, repl_edit.RESULT_NEXT_PREFIX)) return false;
+    const block = toolBlockOf(lines, idx);
+    if (block == null and !first_row) return false;
+    const name = if (block) |b| toolCallRowName(lines[b]) orelse "" else "";
+    const failed = if (block) |b| toolBlockFailed(lines, b) else false;
+    var prefix_len: usize = if (first_row) connector.len else repl_edit.RESULT_NEXT_PREFIX.len;
+    if (first_row) {
+        var spaces: usize = 0;
+        while (spaces < 2 and prefix_len < line.len and line[prefix_len] == ' ') : (spaces += 1) prefix_len += 1;
+    }
+    try paintRun(writer, repl_markdown.ANSI_DIM, line[0..prefix_len]);
+    try paintToolResultText(writer, line[prefix_len..], name, failed, first_row, options);
+    try writer.writeByte('\n');
+    return true;
+}
+
+/// The tool name on a call row ("\xe2\x97\x8f Name(args)"), or null for any other row.
+fn toolCallRowName(line: []const u8) ?[]const u8 {
+    const bullet = figures.toolCallGlyph();
+    if (!std.mem.startsWith(u8, line, bullet) or line.len <= bullet.len or line[bullet.len] != ' ') return null;
+    const rest = line[bullet.len + 1 ..];
+    return rest[0 .. std.mem.indexOfScalar(u8, rest, '(') orelse rest.len];
+}
+
+fn isToolResultRow(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "  " ++ figures.CONNECTOR) or
+        std.mem.startsWith(u8, line, repl_edit.RESULT_NEXT_PREFIX) or
+        std.mem.startsWith(u8, line, repl_markdown.BOX_V);
+}
+
+/// The call row a result row hangs from, found by walking up through the
+/// block's rows; null when the row is not under one.
+fn toolBlockOf(lines: []const []const u8, idx: usize) ?usize {
+    var k = idx;
+    var steps: usize = 0;
+    while (k > 0 and steps < 512) : (steps += 1) {
+        k -= 1;
+        if (toolCallRowName(lines[k]) != null) return k;
+        if (!isToolResultRow(lines[k])) return null;
+    }
+    return null;
+}
+
+/// Whether the call at `call_idx` failed: its first result row opens with
+/// the failure mark.
+fn toolBlockFailed(lines: []const []const u8, call_idx: usize) bool {
+    if (call_idx + 1 >= lines.len) return false;
+    const first = lines[call_idx + 1];
+    return std.mem.startsWith(u8, first, repl_edit.RESULT_FIRST_PREFIX ++ repl_edit.FAILED_MARK);
+}
+
+fn paintToolCallRow(writer: anytype, line: []const u8, lines: []const []const u8, idx: usize, options: anytype) !void {
+    const bullet = figures.toolCallGlyph();
+    var rest = line[bullet.len + 1 ..];
+    const pending = std.mem.endsWith(u8, rest, repl_edit.APPROVAL_PENDING_SUFFIX);
+    if (pending) rest = rest[0 .. rest.len - repl_edit.APPROVAL_PENDING_SUFFIX.len];
+    const paren = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
+    // Mint: zcode is acting. Rose: it failed. Sand: a decision is needed.
+    const bullet_ansi = if (pending)
+        repl_markdown.warningAnsi(options)
+    else if (toolBlockFailed(lines, idx))
+        repl_markdown.errorPrefixAnsi(options)
+    else
+        repl_markdown.brandAccentAnsi(options);
+    try paintRun(writer, bullet_ansi, bullet);
+    try writer.writeByte(' ');
+    try paintRun(writer, repl_markdown.ANSI_BOLD, rest[0..paren]);
+    if (paren < rest.len) try paintRun(writer, repl_markdown.ANSI_DIM, rest[paren..]);
+    if (pending) {
+        try writer.writeAll("  ");
+        try paintRun(writer, repl_markdown.warningAnsi(options), repl_edit.APPROVAL_PENDING_SUFFIX[2..]);
+    }
+    try writer.writeByte('\n');
+}
+
+fn paintRun(writer: anytype, ansi: []const u8, text: []const u8) !void {
+    try writer.writeAll(ansi);
+    try writer.writeAll(text);
+    try writer.writeAll(repl_markdown.ANSI_RESET);
+}
+
+/// The text of one result row, after its connector or indent.
+fn paintToolResultText(writer: anytype, text: []const u8, name: []const u8, failed: bool, first_row: bool, options: anytype) !void {
+    const rose = repl_markdown.errorPrefixAnsi(options);
+    const leaf = repl_markdown.pathAnsi(options);
+    const muted = repl_markdown.ANSI_DIM;
+    if (std.mem.startsWith(u8, text, repl_edit.FAILED_MARK)) return paintRun(writer, rose, text);
+    if (std.mem.startsWith(u8, text, repl_edit.MORE_PREFIX) or std.mem.eql(u8, text, repl_edit.GAP_ROW)) return paintRun(writer, muted, text);
+
+    // "+3 \xe2\x88\x921": what was added green, what was removed red.
+    if (first_row) {
+        if (changeSummarySplit(text)) |split| {
+            try paintRun(writer, leaf, text[0..split]);
+            try writer.writeByte(' ');
+            return paintRun(writer, rose, text[split + 1 ..]);
+        }
+    }
+
+    if (repl_edit.isChecklistBlockName(name)) {
+        const active = repl_edit.TODO_ACTIVE_MARK ++ " ";
+        const open = repl_edit.TODO_PENDING_MARK ++ " ";
+        if (std.mem.startsWith(u8, text, active)) {
+            try paintRun(writer, repl_markdown.brandAccentAnsi(options), repl_edit.TODO_ACTIVE_MARK);
+            return writer.writeAll(text[repl_edit.TODO_ACTIVE_MARK.len..]);
+        }
+        if (std.mem.startsWith(u8, text, open)) {
+            try paintRun(writer, muted, repl_edit.TODO_PENDING_MARK);
+            return writer.writeAll(text[repl_edit.TODO_PENDING_MARK.len..]);
+        }
+        return paintRun(writer, muted, text);
+    }
+
+    // A changed line: muted number, then the sign and text green or red.
+    if (!first_row and repl_edit.isDiffBlockName(name)) {
+        if (diffRowSign(text)) |sign_at| {
+            try paintRun(writer, muted, text[0..sign_at]);
+            return switch (text[sign_at]) {
+                '+' => paintRun(writer, leaf, text[sign_at..]),
+                '-' => paintRun(writer, rose, text[sign_at..]),
+                else => paintRun(writer, muted, text[sign_at..]),
+            };
+        }
+        if (text.len > 0 and text[0] == '+') return paintRun(writer, leaf, text);
+        if (text.len > 0 and text[0] == '-') return paintRun(writer, rose, text);
+    }
+
+    // Under a failed call, what the tool said on the way out.
+    if (failed and !first_row) return paintRun(writer, rose, text);
+    return paintRun(writer, muted, text);
+}
+
+/// Where the space before the minus is in an edit's "+N \xe2\x88\x92M" row.
+fn changeSummarySplit(text: []const u8) ?usize {
+    if (text.len < 2 or text[0] != '+') return null;
+    var i: usize = 1;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    if (i == 1) return null;
+    const minus = " " ++ repl_edit.MINUS_SIGN;
+    if (!std.mem.startsWith(u8, text[i..], minus)) return null;
+    var j = i + minus.len;
+    const digits_start = j;
+    while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
+    if (j == digits_start or j != text.len) return null;
+    return i;
+}
+
+/// Where the sign is in a numbered changed line "<n> <sign> <text>".
+fn diffRowSign(text: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len and text[i] == ' ') i += 1;
+    const digits_start = i;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    if (i == digits_start or i + 1 >= text.len or text[i] != ' ') return null;
+    const sign = text[i + 1];
+    if (sign != '+' and sign != '-' and sign != ' ') return null;
+    if (i + 2 < text.len and text[i + 2] != ' ') return null;
+    return i + 1;
+}
+
+test "brand rows: a call's bullet is mint, rose when the call failed, sand while it waits" {
+    const bullet = comptime figures.toolCallGlyph();
+    const opts = .{ .color_enabled = true };
+    const lines = [_][]const u8{
+        bullet ++ " Bash(ls /x)",
+        repl_edit.RESULT_FIRST_PREFIX ++ repl_edit.FAILED_MARK ++ " exit 1",
+        "",
+        bullet ++ " Read(a.zig)",
+        repl_edit.RESULT_FIRST_PREFIX ++ "3 lines",
+        "",
+        bullet ++ " Bash(zig build test)" ++ repl_edit.APPROVAL_PENDING_SUFFIX,
+    };
+    var buf: [512]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    try paintToolCallRow(&fbs, lines[0], &lines, 0, opts);
+    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], (comptime repl_markdown.errorPrefixAnsi(opts)) ++ bullet));
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolCallRow(&fbs, lines[3], &lines, 3, opts);
+    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], (comptime repl_markdown.brandAccentAnsi(opts)) ++ bullet));
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolCallRow(&fbs, lines[6], &lines, 6, opts);
+    const pending = buf[0..fbs.end];
+    try testing.expect(std.mem.startsWith(u8, pending, (comptime repl_markdown.warningAnsi(opts)) ++ bullet));
+    try testing.expect(std.mem.indexOf(u8, pending, (comptime repl_markdown.warningAnsi(opts)) ++ "needs approval") != null);
+}
+
+test "brand rows: an indented row is a result only under a call" {
+    const bullet = comptime figures.toolCallGlyph();
+    const lines = [_][]const u8{
+        bullet ++ " Bash(seq 5)",
+        repl_edit.RESULT_FIRST_PREFIX ++ "1",
+        repl_edit.RESULT_NEXT_PREFIX ++ "2",
+        "",
+        repl_edit.RESULT_NEXT_PREFIX ++ "someone else's indented text",
+    };
+    try testing.expectEqual(@as(?usize, 0), toolBlockOf(&lines, 2));
+    try testing.expectEqual(@as(?usize, null), toolBlockOf(&lines, 4));
+    try testing.expect(!toolBlockFailed(&lines, 0));
+}
+
+test "brand rows: an edit's counts and changed lines take leaf and rose" {
+    const opts = .{ .color_enabled = true };
+    const leaf = comptime repl_markdown.pathAnsi(opts);
+    const rose = comptime repl_markdown.errorPrefixAnsi(opts);
+    var buf: [512]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, "+3 " ++ repl_edit.MINUS_SIGN ++ "1", "Edit", false, true, opts);
+    try testing.expectEqualStrings(leaf ++ "+3" ++ repl_markdown.ANSI_RESET ++ " " ++ rose ++ repl_edit.MINUS_SIGN ++ "1" ++ repl_markdown.ANSI_RESET, buf[0..fbs.end]);
+
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, "12 + x = 1;", "Edit", false, false, opts);
+    try testing.expect(std.mem.endsWith(u8, buf[0..fbs.end], leaf ++ "+ x = 1;" ++ repl_markdown.ANSI_RESET));
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, " 9 - y", "Edit", false, false, opts);
+    try testing.expect(std.mem.endsWith(u8, buf[0..fbs.end], rose ++ "- y" ++ repl_markdown.ANSI_RESET));
+
+    // The same digits under a Bash call are just output.
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, "12 + x = 1;", "Bash", false, false, opts);
+    try testing.expectEqualStrings(repl_markdown.ANSI_DIM ++ "12 + x = 1;" ++ repl_markdown.ANSI_RESET, buf[0..fbs.end]);
+    // Under a failed call, what the tool said is rose; its tail stays muted.
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, "No such file", "Bash", true, false, opts);
+    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], rose));
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, repl_edit.MORE_PREFIX ++ "4 lines (ctrl+o to expand)", "Bash", true, false, opts);
+    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], repl_markdown.ANSI_DIM));
+}
+
+test "brand rows: a checklist's in-progress mark is mint and a done item muted" {
+    const opts = .{ .color_enabled = true };
+    var buf: [256]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, repl_edit.TODO_ACTIVE_MARK ++ " Fix the bug", "Todos", false, false, opts);
+    try testing.expectEqualStrings((comptime repl_markdown.brandAccentAnsi(opts)) ++ repl_edit.TODO_ACTIVE_MARK ++ repl_markdown.ANSI_RESET ++ " Fix the bug", buf[0..fbs.end]);
+    fbs = std.Io.Writer.fixed(&buf);
+    try paintToolResultText(&fbs, "x Read the code", "Todos", false, true, opts);
+    try testing.expectEqualStrings(repl_markdown.ANSI_DIM ++ "x Read the code" ++ repl_markdown.ANSI_RESET, buf[0..fbs.end]);
 }
 
 /// r4-transcript-01: the user-turn counterpart of
@@ -1096,7 +1325,7 @@ fn renderFullScreenInternal(
                     try renderUserWrappedLineRows(writer, line, cols, row_from, row_to, options, decor_state.user_line_index == 0);
                 } else {
                     const render_kind = repl_markdown.classifyLineRenderKind(line, &md_state);
-                    if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, line, cols, options)) {
+                    if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, transcript.lines.items, line_idx, cols, options)) {
                         // Painted whole by the brand row painter.
                     } else if (decor_state.in_assistant_block) {
                         try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, decor_state, options);

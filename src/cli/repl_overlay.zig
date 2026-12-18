@@ -1055,7 +1055,8 @@ fn appendDiffRow(panel: *repl_panel.Panel, stored: []const u8) void {
     const options = .{ .color_enabled = panel.style.color, .theme = panel.style.theme };
     var buf: [1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    const painted = repl_render.renderBrandTranscriptRow(&w, stored, panel.width, options) catch false;
+    const rows = [_][]const u8{stored};
+    const painted = repl_render.renderBrandTranscriptRow(&w, &rows, 0, panel.width, options) catch false;
     if (painted) {
         panel.painted(std.mem.trimEnd(u8, w.buffered(), "\n"));
         return;
