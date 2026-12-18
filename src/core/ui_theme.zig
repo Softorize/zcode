@@ -68,6 +68,8 @@ pub const Role = enum {
     approval_outline,
     /// Rules and borders that are not the composer (brand `border`, #2A3942).
     border,
+    /// Inline `code` spans in a reply.
+    inline_code,
 };
 
 const Palette = struct {
@@ -107,6 +109,7 @@ const Palette = struct {
     approval_deny_fill: []const u8,
     approval_outline: []const u8,
     border: []const u8,
+    inline_code: []const u8,
 };
 
 const dark_palette = Palette{
@@ -117,9 +120,10 @@ const dark_palette = Palette{
     .path = "\x1b[38;5;114m",
     .list = "\x1b[38;5;180m",
     .code_fence = "\x1b[38;5;240m",
-    .code_comment = "\x1b[38;5;244m",
+    // Brand: comments muted, strings leaf, keywords orchid.
+    .code_comment = "\x1b[2m",
     .code_keyword = "\x1b[38;5;176m",
-    .code_string = "\x1b[38;5;150m",
+    .code_string = "\x1b[38;5;114m",
     .code_number = "\x1b[38;5;117m",
     .status_bg = "\x1b[48;2;26;38;46m\x1b[38;2;230;237;241m",
     // Brand rose: failure, denial, removed lines.
@@ -149,6 +153,7 @@ const dark_palette = Palette{
     .approval_deny_fill = "\x1b[48;2;217;95;114m\x1b[38;2;11;18;22m\x1b[1m",
     .approval_outline = "\x1b[38;2;200;210;220m\x1b[1m",
     .border = "\x1b[38;2;42;57;66m",
+    .inline_code = "\x1b[38;2;58;128;98m",
 };
 
 const light_palette = Palette{
@@ -188,6 +193,7 @@ const light_palette = Palette{
     .approval_deny_fill = "\x1b[48;2;171;43;63m\x1b[38;2;255;255;255m\x1b[1m",
     .approval_outline = "\x1b[38;2;87;105;247m\x1b[1m",
     .border = "\x1b[38;2;208;215;222m",
+    .inline_code = "\x1b[38;2;170;130;120m",
 };
 
 const dark_daltonized_palette = Palette{
@@ -227,6 +233,7 @@ const dark_daltonized_palette = Palette{
     .approval_deny_fill = "\x1b[48;2;153;51;51m\x1b[38;2;255;255;255m\x1b[1m",
     .approval_outline = "\x1b[38;2;255;183;50m\x1b[1m",
     .border = "\x1b[38;2;42;57;66m",
+    .inline_code = "\x1b[38;2;160;110;72m",
 };
 
 const light_daltonized_palette = Palette{
@@ -266,6 +273,7 @@ const light_daltonized_palette = Palette{
     .approval_deny_fill = "\x1b[48;2;204;0;0m\x1b[38;2;255;255;255m\x1b[1m",
     .approval_outline = "\x1b[38;2;255;153;0m\x1b[1m",
     .border = "\x1b[38;2;208;215;222m",
+    .inline_code = "\x1b[38;2;185;122;57m",
 };
 
 const dark_ansi_palette = Palette{
@@ -305,6 +313,7 @@ const dark_ansi_palette = Palette{
     .approval_deny_fill = "\x1b[41m\x1b[97m\x1b[1m",
     .approval_outline = "\x1b[97m\x1b[1m",
     .border = "\x1b[90m",
+    .inline_code = "\x1b[35m",
 };
 
 const light_ansi_palette = Palette{
@@ -343,7 +352,8 @@ const light_ansi_palette = Palette{
     .approval_accept_fill = "\x1b[42m\x1b[97m\x1b[1m",
     .approval_deny_fill = "\x1b[41m\x1b[97m\x1b[1m",
     .approval_outline = "\x1b[34m\x1b[1m",
-    .border = "\x1b[37m",
+    .border = "\x1b[90m",
+    .inline_code = "\x1b[95m",
 };
 
 pub fn detectSystemTheme() SystemTheme {
@@ -502,6 +512,7 @@ pub fn ansi(theme: ThemeName, comptime role: Role) []const u8 {
                 .approval_deny_fill => p.approval_deny_fill,
                 .approval_outline => p.approval_outline,
                 .border => p.border,
+                .inline_code => p.inline_code,
                 else => unreachable,
             };
         },

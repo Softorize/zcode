@@ -1,0 +1,83 @@
+{
+ "id": "reply-markdown-rich",
+ "term": {
+  "cols": 100,
+  "rows": 70
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "### Heading three\n\nA paragraph that is long enough to wrap more than once at fifty columns, with **bold**, *italic*, ~~struck~~ and `code` spans, plus a bare URL https://example.com/a/very/long/path and a path src/cli/repl_markdown.zig to see the tints.\n\n- level one item that is long enough to wrap onto a second row at fifty columns\n  - level two item\n    - level three item\n- [ ] a task item\n1. first\n2. second, also long enough to wrap onto a second row at fifty columns\n\n```zig\nconst std = @import(\"std\");\npub fn main() !void { std.debug.print(\"a long string literal that runs past the right edge of a fifty column terminal {d}\", .{42}); } // trailing comment\n```\n\n> A quote that is long enough to wrap at fifty columns so the bar must repeat on the next row.\n\n| Command | What it does | Notes |\n|:--------|:------------:|------:|\n| `zig build` | builds the debug binary | about twenty seconds on this machine |\n| `zig build test` | runs every unit test | about two minutes |\n| `zig fmt src` | formats the tree | |\n\nRead [the brand book](https://www.figma.com/design/jHZMqM30zxNVVXVvinsywu) and [docs](https://example.com) first.\n\n***\n\nMARKER-RICH-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Show me more markdown."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-RICH-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "cols100"
+  },
+  {
+   "op": "resize",
+   "cols": 50,
+   "rows": 90
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.0,
+   "timeout_sec": 30
+  },
+  {
+   "op": "ready",
+   "timeout_sec": 45
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "cols50"
+  },
+  {
+   "op": "resize",
+   "cols": 200,
+   "rows": 60
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.0,
+   "timeout_sec": 30
+  },
+  {
+   "op": "ready",
+   "timeout_sec": 45
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "cols200"
+  }
+ ]
+}

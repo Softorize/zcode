@@ -103,7 +103,27 @@ const TranscriptDecorState = struct {
     /// line index 0 gets the "> " pointer; every other row gets the plain
     /// 2-space hanging indent (multi-line prompts).
     user_line_index: usize = 0,
+    /// What the reply's earlier lines opened (a code block, a table) and
+    /// whether its bullet row is painted yet. Row counts depend on it.
+    reply: repl_markdown.ReplyBlockState = .{},
 };
+
+/// The transcript lines after a given one, for the reply layout's look-ahead
+/// at a table (`repl_markdown.prepareReplyTable`).
+const TranscriptLinesAfter = struct {
+    lines: []const []u8,
+    pos: usize,
+
+    pub fn next(self: *TranscriptLinesAfter) ?[]const u8 {
+        if (self.pos >= self.lines.len) return null;
+        defer self.pos += 1;
+        return self.lines[self.pos];
+    }
+};
+
+fn transcriptLinesAfter(transcript: *const UiTranscript, idx: usize) TranscriptLinesAfter {
+    return .{ .lines = transcript.lines.items, .pos = idx + 1 };
+}
 
 // repl-ux-07: shared "Settings"-style sectioned panel for /status and
 // /config, mirroring the reference's Settings dialog (edualc
@@ -456,8 +476,14 @@ fn userInnerWidthForOptions(cols: usize) usize {
     return if (cols > 2) cols - 2 else 1;
 }
 
+/// Rows a reply line paints: its markdown laid out and word-wrapped to the
+/// reply's text width, exactly as `renderAssistantWrappedLineRows` paints it.
+fn assistantFullRowsForLine(line: []const u8, cols: usize, decor_state: TranscriptDecorState, options: anytype) usize {
+    return repl_markdown.replyLineRowCount(line, &decor_state.reply, assistantInnerWidthForOptions(cols, options));
+}
+
 fn assistantVisibleRowsForLine(line: []const u8, cols: usize, decor_state: TranscriptDecorState, options: anytype) usize {
-    const full_rows = wrappedRowsForLine(line, assistantInnerWidthForOptions(cols, options));
+    const full_rows = assistantFullRowsForLine(line, cols, decor_state, options);
     if (!decor_state.in_assistant_block or !isBriefMode(options)) return full_rows;
     const cap = briefBodyRows(options);
     if (decor_state.assistant_brief_rows_used >= cap) return 0;
@@ -465,7 +491,7 @@ fn assistantVisibleRowsForLine(line: []const u8, cols: usize, decor_state: Trans
 }
 
 fn assistantHiddenRowsForLine(line: []const u8, cols: usize, decor_state: TranscriptDecorState, options: anytype) usize {
-    const full_rows = wrappedRowsForLine(line, assistantInnerWidthForOptions(cols, options));
+    const full_rows = assistantFullRowsForLine(line, cols, decor_state, options);
     const visible_rows = assistantVisibleRowsForLine(line, cols, decor_state, options);
     return full_rows - visible_rows;
 }
@@ -494,12 +520,17 @@ pub fn visualRowsForTranscriptLine(line: []const u8, cols: usize) usize {
     return visualRowsForTranscriptLineWithState(line, cols, .{}, .{});
 }
 
-fn advanceTranscriptDecorState(line: []const u8, cols: usize, decor_state: *TranscriptDecorState, options: anytype) void {
+/// `following` yields the transcript lines after `line` (see
+/// `transcriptLinesAfter`); a reply reads ahead through it when a table
+/// starts, to size the table's columns.
+fn advanceTranscriptDecorState(line: []const u8, cols: usize, decor_state: *TranscriptDecorState, options: anytype, following: TranscriptLinesAfter) void {
     if (isTranscriptAssistantBlockStart(line)) {
         decor_state.in_assistant_block = true;
         decor_state.assistant_brief_rows_used = 0;
         decor_state.assistant_brief_hidden_rows = 0;
         decor_state.assistant_line_index = 0;
+        decor_state.reply = .{};
+        repl_markdown.prepareReplyTable(&decor_state.reply, following, assistantInnerWidthForOptions(cols, options));
         return;
     }
     if (isTranscriptAssistantBlockEnd(line)) {
@@ -507,6 +538,7 @@ fn advanceTranscriptDecorState(line: []const u8, cols: usize, decor_state: *Tran
         decor_state.assistant_brief_rows_used = 0;
         decor_state.assistant_brief_hidden_rows = 0;
         decor_state.assistant_line_index = 0;
+        decor_state.reply = .{};
         return;
     }
     if (isTranscriptUserBlockStart(line)) {
@@ -525,6 +557,8 @@ fn advanceTranscriptDecorState(line: []const u8, cols: usize, decor_state: *Tran
             decor_state.assistant_brief_rows_used += assistantVisibleRowsForLine(line, cols, decor_state.*, options);
         }
         decor_state.assistant_line_index += 1;
+        repl_markdown.advanceReplyBlockState(&decor_state.reply, line);
+        repl_markdown.prepareReplyTable(&decor_state.reply, following, assistantInnerWidthForOptions(cols, options));
     }
     if (decor_state.in_user_block) {
         decor_state.user_line_index += 1;
@@ -576,7 +610,7 @@ pub fn transcriptVisualRows(transcript: *const UiTranscript, cols: usize, option
         const line_rows = visualRowsForTranscriptLineWithState(line, cols, decor_state, options);
         total += line_rows;
         var next_state = decor_state;
-        advanceTranscriptDecorState(line, cols, &next_state, options);
+        advanceTranscriptDecorState(line, cols, &next_state, options, transcriptLinesAfter(transcript, idx));
         const next = if (idx + 1 < transcript.lines.items.len) transcript.lines.items[idx + 1] else null;
         const next_line_rows = if (next) |next_line| visualRowsForTranscriptLineWithState(next_line, cols, next_state, options) else null;
         total += transcriptSpacingRows(line, next, line_spacing, next_state, line_rows, next_line_rows);
@@ -634,27 +668,33 @@ pub fn renderWrappedLineRows(
     }
 }
 
+/// Paint rows `row_from..row_to` of one reply line: the line's markdown laid
+/// out by `repl_markdown.ReplyLayout` (headings, lists, code, tables, links,
+/// word-wrapped with a hanging indent) behind the reply's 2-column gutter.
+/// The row count it paints is `assistantFullRowsForLine`'s, from the same
+/// layout, so nothing is painted past `cols`.
 fn renderAssistantWrappedLineRows(
     writer: anytype,
     line: []const u8,
     cols: usize,
     row_from: usize,
     row_to: usize,
-    kind: repl_markdown.LineRenderKind,
-    state: *repl_markdown.MarkdownRenderState,
+    decor_state: TranscriptDecorState,
     options: anytype,
-    is_first_line: bool,
 ) !void {
     const use_color = repl_markdown.shouldUseColor(options);
     const width = assistantInnerWidthForOptions(cols, options);
     if (row_from >= row_to) return;
     const hanging_indent = !isLegacyTranscript(options);
+    // The bullet goes on the first row the reply paints at all: a closing
+    // fence or a hidden tool wrapper line paints none.
+    const is_first_line = !decor_state.reply.body_started;
+
+    var layout: repl_markdown.ReplyLayout = undefined;
+    layout.build(line, &decor_state.reply, width, repl_markdown.renderFlags(options));
 
     var row_idx = row_from;
     while (row_idx < row_to) : (row_idx += 1) {
-        // Codepoint-safe slice (see renderWrappedLineRows above).
-        const chunk = utf8RowSlice(line, row_idx, width);
-
         if (hanging_indent) {
             // r4-transcript-02: AssistantTextMessage.tsx's layout -- a
             // 2-column gutter holding the "⏺ " bullet only on the very
@@ -678,19 +718,7 @@ fn renderAssistantWrappedLineRows(
             try writer.writeByte(' ');
         }
 
-        switch (kind) {
-            .plain => try repl_markdown.writeStyledLine(writer, chunk, options, state),
-            .code => try repl_markdown.writeCodeLine(writer, chunk, state.code_lang, options),
-            .auto_code => try repl_markdown.writeCodeLine(writer, chunk, repl_markdown.detectStandaloneCodeLang(line), options),
-            .hidden => {},
-            .fence => {
-                if (row_idx == row_from) {
-                    const fence_tag = repl_markdown.parseCodeFence(line) orelse "";
-                    const entering = !state.in_code_block;
-                    try repl_markdown.writeCodeFenceMarker(writer, fence_tag, entering, options);
-                }
-            },
-        }
+        if (row_idx < layout.row_count) try layout.writeRow(writer, row_idx, options);
         try writer.writeByte('\n');
     }
 }
@@ -1023,7 +1051,7 @@ fn renderFullScreenInternal(
             const line_start = row_cursor;
             const line_end = row_cursor + line_rows;
             var next_decor_state = decor_state;
-            advanceTranscriptDecorState(line, cols, &next_decor_state, options);
+            advanceTranscriptDecorState(line, cols, &next_decor_state, options, transcriptLinesAfter(transcript, line_idx));
             const next = if (line_idx + 1 < transcript.lines.items.len) transcript.lines.items[line_idx + 1] else null;
             const next_line_rows = if (next) |next_line| visualRowsForTranscriptLineWithState(next_line, cols, next_decor_state, options) else null;
             const spacing_rows = transcriptSpacingRows(line, next, line_spacing, next_decor_state, line_rows, next_line_rows);
@@ -1071,7 +1099,7 @@ fn renderFullScreenInternal(
                     if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, line, cols, options)) {
                         // Painted whole by the brand row painter.
                     } else if (decor_state.in_assistant_block) {
-                        try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, render_kind, &md_state, options, decor_state.assistant_line_index == 0);
+                        try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, decor_state, options);
                     } else {
                         try renderWrappedLineRows(writer, line, cols, row_from, row_to, render_kind, &md_state, options);
                     }
@@ -5160,7 +5188,6 @@ test "renderFullScreen (r4-transcript-02) draws the assistant turn as '<bullet> 
 }
 
 test "renderAssistantWrappedLineRows (r4-transcript-02) indents a wrapped continuation by 2 spaces" {
-    var md_state = repl_markdown.MarkdownRenderState{};
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
 
@@ -5173,7 +5200,7 @@ test "renderAssistantWrappedLineRows (r4-transcript-02) indents a wrapped contin
         .highlight_code_blocks = false,
     };
     // cols=9 -> inner width 7 ("cols - 2"): row0 "one two", row1 "three".
-    try renderAssistantWrappedLineRows(buf.writer(), "one two three", 9, 0, 2, .plain, &md_state, options, true);
+    try renderAssistantWrappedLineRows(buf.writer(), "one two three", 9, 0, 2, .{ .in_assistant_block = true }, options);
 
     const out = buf.items();
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
@@ -5182,6 +5209,60 @@ test "renderAssistantWrappedLineRows (r4-transcript-02) indents a wrapped contin
     try testing.expect(std.mem.startsWith(u8, first, figures.toolCallGlyph()));
     try testing.expect(std.mem.startsWith(u8, second, "  "));
     try testing.expect(!std.mem.startsWith(u8, second, figures.toolCallGlyph()));
+}
+
+test "a reply paints exactly the rows the scroll math counts, none wider than the terminal" {
+    var transcript = UiTranscript.init(testing.allocator, 200);
+    defer transcript.deinit(testing.allocator);
+    try transcript.appendLine(testing.allocator, transcriptAssistantBlockStartMarker());
+    try transcript.appendText(testing.allocator, "# Heading one\n\n" ++
+        "Some **bold text**, some *italic text*, and `inline code` in a sentence that is long enough to wrap around the edge of a one hundred column terminal for sure.\n\n" ++
+        "- first bullet\n  - nested bullet that is long enough to wrap at fifty columns and keep its hanging indent\n\n" ++
+        "```python\ndef greet(name):\n    return f\"hello {name}\" + \"a long string that runs past the edge of fifty columns\"\n```\n\n" ++
+        "> a block quote line\n\n" ++
+        "| Name | Value | Notes |\n|------|-------|-------|\n| alpha | 1 | a note long enough that fifty columns must wrap it inside its cell |\n| beta | 22 | short |\n\n" ++
+        "See [the docs](https://example.com/docs) for more.");
+    try transcript.appendLine(testing.allocator, transcriptAssistantBlockEndMarker());
+
+    const options = .{
+        .color_enabled = false,
+        .ui_legacy_transcript = false,
+        .highlight_links = false,
+        .highlight_paths = false,
+        .color_lists = false,
+        .highlight_code_blocks = false,
+        .transcript_line_spacing = @as(usize, 0),
+    };
+    for ([_]usize{ 50, 100, 200 }) |cols| {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        var decor: TranscriptDecorState = .{};
+        var counted: usize = 0;
+        for (transcript.lines.items, 0..) |line, idx| {
+            const rows = visualRowsForTranscriptLineWithState(line, cols, decor, options);
+            counted += rows;
+            if (decor.in_assistant_block and !isTranscriptAssistantBlockEnd(line)) {
+                try renderAssistantWrappedLineRows(buf.writer(), line, cols, 0, rows, decor, options);
+            }
+            advanceTranscriptDecorState(line, cols, &decor, options, transcriptLinesAfter(&transcript, idx));
+        }
+        try testing.expectEqual(counted, transcriptVisualRows(&transcript, cols, options));
+        try testing.expectEqual(counted, std.mem.count(u8, buf.items(), "\n"));
+
+        var rows_it = std.mem.splitScalar(u8, buf.items(), '\n');
+        while (rows_it.next()) |row| try testing.expect(repl_markdown.displayCells(row) <= cols);
+        const out = buf.items();
+        // The bullet leads the reply, the table is boxed, the link is not
+        // its markdown source, and no row breaks inside a word.
+        try testing.expect(std.mem.startsWith(u8, out, figures.toolCallGlyph()));
+        try testing.expect(std.mem.startsWith(u8, out[figures.toolCallGlyph().len..], " Heading one\n"));
+        try testing.expect(std.mem.indexOf(u8, out, "\xe2\x94\x8c") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "\xe2\x94\x94") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "[the docs]") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "the docs (https://example.com/docs)") != null or cols < 60);
+        try testing.expect(std.mem.indexOf(u8, out, "wra\n") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "```") == null);
+    }
 }
 
 test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the very first row" {
