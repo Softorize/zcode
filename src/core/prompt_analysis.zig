@@ -452,24 +452,26 @@ fn renderContextReport(
 
     try report.section("Breakdown");
     try report.rowFmt("system packet", "~{s}", .{tok(&a, analysis.system_tokens)});
-    try report.rowFmt("tool schemas", "~{s} \xc2\xb7 {d} tools", .{ tok(&a, analysis.tool_schema_tokens), env.tool_schemas.len });
-    try report.rowFmt("instructions", "~{s} \xc2\xb7 {d} files", .{ tok(&a, analysis.instruction_tokens), env.instruction_stack.len });
+    try report.rowFmt("tool schemas", "~{s} \xc2\xb7 {d} {s}", .{ tok(&a, analysis.tool_schema_tokens), env.tool_schemas.len, plural(env.tool_schemas.len, "tool", "tools") });
+    try report.rowFmt("instructions", "~{s} \xc2\xb7 {d} {s}", .{ tok(&a, analysis.instruction_tokens), env.instruction_stack.len, plural(env.instruction_stack.len, "file", "files") });
     try report.rowFmt("user packet", "~{s}", .{tok(&a, analysis.user_packet_tokens)});
     try report.rowFmt("working context", "~{s}", .{tok(&a, analysis.working_context_tokens)});
     if (analysis.preprocessor_hint_tokens > 0 or !options.preprocessor_skipped) {
         try report.rowFmt("preprocessor hints", "~{s}", .{tok(&a, analysis.preprocessor_hint_tokens)});
     }
-    try report.rowFmt("history", "~{s} \xc2\xb7 {d} turns (user {s}, assistant {s}, system {s}, tool {s})", .{
+    try report.rowFmt("history", "~{s} \xc2\xb7 {d} {s} (user {s}, assistant {s}, system {s}, tool {s})", .{
         tok(&a, analysis.history_tokens),
         env.history.len,
+        plural(env.history.len, "turn", "turns"),
         tok(&b, analysis.user_history_tokens),
         tok(&c, analysis.assistant_history_tokens),
         tok(&d, analysis.system_history_tokens),
         tok(&e, analysis.tool_result_tokens),
     });
-    try report.rowFmt("context blocks", "~{s} \xc2\xb7 {d} blocks (git {s}, files {s}, memory {s})", .{
+    try report.rowFmt("context blocks", "~{s} \xc2\xb7 {d} {s} (git {s}, files {s}, memory {s})", .{
         tok(&a, analysis.context_tokens),
         env.context_blocks.len,
+        plural(env.context_blocks.len, "block", "blocks"),
         tok(&b, analysis.git_context_tokens),
         tok(&c, analysis.file_context_tokens),
         tok(&d, analysis.memory_context_tokens),
@@ -480,10 +482,11 @@ fn renderContextReport(
     if (analysis.per_tool.len > 0) {
         try report.section("By tool");
         for (analysis.per_tool) |tu| {
-            try report.textFmt("{s}  ~{s} \xc2\xb7 {d} calls (request {s}, result {s})", .{
+            try report.textFmt("{s}  ~{s} \xc2\xb7 {d} {s} (request {s}, result {s})", .{
                 tu.name,
                 tok(&a, tu.totalTokens()),
                 tu.calls,
+                plural(tu.calls, "call", "calls"),
                 tok(&b, tu.request_tokens),
                 tok(&c, tu.result_tokens),
             });
@@ -517,6 +520,10 @@ fn renderContextReport(
 
     try report.hint("/compact shrinks the history \xc2\xb7 /prompt inspect for the full diagnostic");
     return report.toOwnedText(allocator);
+}
+
+fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
+    return if (n == 1) one else many;
 }
 
 fn tok(buf: []u8, n: usize) []const u8 {

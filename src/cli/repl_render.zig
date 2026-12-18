@@ -1006,6 +1006,17 @@ test "brand rows: a call's bullet is mint, rose when the call failed, sand while
     try testing.expect(std.mem.indexOf(u8, pending, (comptime repl_markdown.decisionAnsi(opts)) ++ "needs approval") != null);
 }
 
+test "brand rows: a tool block's rows are never taken for a command's report" {
+    // The report painter runs before the result-row painter, so a result
+    // row must not have a report row's shape.
+    try testing.expect(repl_report.splitRow(repl_edit.RESULT_FIRST_PREFIX ++ "3 lines  read") == null);
+    try testing.expect(repl_report.splitRow(repl_edit.RESULT_NEXT_PREFIX ++ "more  text") == null);
+    try testing.expect(repl_report.splitRow(repl_markdown.BOX_V ++ "   12 + added  line") == null);
+    const bullet = comptime figures.toolCallGlyph();
+    const lines = [_][]const u8{ bullet ++ " Read(a.zig)", repl_edit.RESULT_FIRST_PREFIX ++ "3 lines" };
+    try testing.expect(!repl_report.isTitleRow(&lines, 0));
+}
+
 test "brand rows: an indented row is a result only under a call" {
     const bullet = comptime figures.toolCallGlyph();
     const lines = [_][]const u8{

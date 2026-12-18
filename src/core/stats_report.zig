@@ -93,7 +93,7 @@ pub fn renderStats(
     summaries: []const SessionSummary,
 ) ![]u8 {
     if (summaries.len == 0) {
-        return allocator.dupe(u8, "no sessions on disk yet: /stats counts the sessions zcode has saved on this machine.");
+        return allocator.dupe(u8, "no sessions on disk yet: stats count the sessions zcode has saved on this machine.");
     }
 
     var total_turns: usize = 0;
