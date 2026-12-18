@@ -75,7 +75,8 @@ fn baseLevel(e: Env) ColorLevel {
 /// Resolve the effective color level from an explicit env snapshot.
 ///
 /// Steps (order matters -- see the module doc comment):
-///   1. NO_COLOR set (any non-empty) OR FORCE_COLOR explicitly "0" -> none.
+///   1. NO_COLOR set (any non-empty) OR FORCE_COLOR explicitly "0" OR
+///      TERM=dumb -> none.
 ///   2. base = baseLevel(COLORTERM / TERM).
 ///   3. boost: TERM_PROGRAM == "vscode" and base == ansi256 -> truecolor.
 ///   4. clamp: $TMUX set, CLAUDE_CODE_TMUX_TRUECOLOR unset, level > ansi256 ->
@@ -90,6 +91,10 @@ pub fn resolve(e: Env) ColorLevel {
     if (e.force_color) |fc| {
         const trimmed = std.mem.trim(u8, fc, " \t\r\n");
         if (std.mem.eql(u8, trimmed, "0")) return .none;
+    }
+    // TERM=dumb: the terminal cannot interpret SGR at all.
+    if (e.term) |t| {
+        if (std.mem.eql(u8, t, "dumb")) return .none;
     }
 
     var level = baseLevel(e);
@@ -158,6 +163,13 @@ const testing = std.testing;
 test "NO_COLOR forces none regardless of COLORTERM" {
     try testing.expectEqual(ColorLevel.none, resolve(.{
         .no_color = "1",
+        .colorterm = "truecolor",
+    }));
+}
+
+test "TERM=dumb forces none" {
+    try testing.expectEqual(ColorLevel.none, resolve(.{
+        .term = "dumb",
         .colorterm = "truecolor",
     }));
 }

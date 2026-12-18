@@ -1,0 +1,107 @@
+{
+ "id": "theme-light-daltonized",
+ "term": {
+  "cols": 100,
+  "rows": 48
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "calc.py": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n"
+  },
+  "zcode_config": {
+   "ui_theme": "light-daltonized"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "# Heading one\n\nSome **bold text**, some *italic text*, and `inline code` here.\n\n## Heading two\n\n- first bullet\n- second bullet\n\n```python\ndef greet(name):\n    # say hi\n    return f\"hello {name}\" + str(42)\n```\n\n> a block quote line\n\nSee [the docs](https://example.com/docs) and src/app.js. MARKER-MD-END",
+    "stop_reason": "end_turn"
+   },
+   {
+    "type": "assistant",
+    "text": "Reading it first.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_r1",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Renaming it.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_e1",
+      "name": "Edit",
+      "input": {
+       "file_path": "{WORKDIR}/calc.py",
+       "old_string": "def sub(a, b):\n    return a - b",
+       "new_string": "def subtract(a, b):\n    \"\"\"Subtract b from a.\"\"\"\n    return a - b"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Renamed it. MARKER-EDIT-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "idle"
+  },
+  {
+   "op": "submit",
+   "text": "Show me markdown."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MD-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "reply",
+   "quiet": 1.5
+  },
+  {
+   "op": "submit",
+   "text": "Rename sub."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.5
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-EDIT-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.5
+  }
+ ]
+}

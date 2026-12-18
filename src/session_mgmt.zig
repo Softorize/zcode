@@ -139,6 +139,13 @@ pub const cmdMcpAuthLogin = mcp_cmds.cmdMcpAuthLogin;
 pub const cmdMcpAuthStatus = mcp_cmds.cmdMcpAuthStatus;
 pub const cmdMcpAuthLogout = mcp_cmds.cmdMcpAuthLogout;
 
+/// Whether the interactive session paints colour at all: off for NO_COLOR,
+/// FORCE_COLOR=0, TERM=dumb and `ui_color_enabled = false`. Feeds
+/// `ui_theme.setColorEnabled`, so every theme role resolves to "" when off.
+fn sessionColorEnabled(cfg: *const config_mod.Config) bool {
+    return cfg.ui_color_enabled and color_level_mod.resolveFromEnv() != .none;
+}
+
 pub fn replOptionsFromConfig(cfg: *const config_mod.Config, yolo_mode: bool, cwd: []const u8, branch: []const u8) repl.Options {
     const theme_setting = ui_theme.parseThemeSetting(cfg.ui_theme) orelse .dark;
     // Resolve the terminal color level (boost-then-clamp) and downgrade a
@@ -332,6 +339,7 @@ pub fn runInteractive(
     defer allocator.free(git_branch);
 
     var options = replOptionsFromConfig(cfg, yolo_mode, cwd, git_branch);
+    ui_theme.setColorEnabled(sessionColorEnabled(cfg));
     options.status_metrics_provider = .{
         .ctx = &runtime,
         .get = replStatusMetricsProvider,
@@ -1022,6 +1030,7 @@ pub fn resumeSessionInteractive(
     defer allocator.free(git_branch);
 
     var options = replOptionsFromConfig(cfg, yolo_mode, cwd, git_branch);
+    ui_theme.setColorEnabled(sessionColorEnabled(cfg));
     options.initial_prompt = initial_prompt;
     options.status_metrics_provider = .{
         .ctx = &runtime,

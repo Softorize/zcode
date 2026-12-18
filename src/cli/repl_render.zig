@@ -734,7 +734,7 @@ fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, 
             try writer.writeByte(' ');
             try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
-            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.pathAnsi(options) else repl_markdown.ANSI_ERROR_PREFIX);
+            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.addedAnsi(options) else repl_markdown.removedAnsi(options));
             try writer.writeAll(line[sign_at..]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte('\n');
@@ -2930,6 +2930,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
     // as a full rounded box instead of the reference's borderLeft={false}
     // borderRight={false} plain-rule look.
     const use_legacy_labels = composerUsesLegacyChrome(options);
+    // NO_COLOR / dumb terminal: the placeholder, ghost text and rails go out
+    // as plain text, with no escape sequence at all.
+    const use_color = repl_markdown.shouldUseColor(options);
     const content_max: usize = if (cols > 4) cols - 4 else 1;
     var content_buf: [16 * 1024]u8 = undefined;
     const content = repl_input.formatInputPreview(prompt_label, input_text, &content_buf);
@@ -3031,9 +3034,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
     while (row < num_rows) : (row += 1) {
         try writer.print("\x1b[{d};1H\x1b[2K", .{first_row + row});
         if (use_legacy_labels) {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
             try writer.writeAll(repl_markdown.BOX_V);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte(' ');
         }
 
@@ -3048,16 +3051,16 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
                     if (room > 0) {
                         var placeholder_buf: [96]u8 = undefined;
                         const placeholder = clipEndInto(placeholder_buf[0..], placeholder_text, room);
-                        try writer.writeAll(repl_markdown.ANSI_DIM);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                         try writer.writeAll(placeholder);
-                        try writer.writeAll(repl_markdown.ANSI_RESET);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                         rendered_len += placeholder.len;
                     }
                 }
             } else if (row == 0 and skip > 0) {
-                try writer.writeAll(repl_markdown.ANSI_DIM);
+                if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                 try writer.writeAll(figures.ELLIPSIS);
-                try writer.writeAll(repl_markdown.ANSI_RESET);
+                if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                 if (chunk.len > 1) try renderStyledInputChunk(writer, content, row_info.start_offset + 1, chunk[1..], prompt_label.len, options);
                 rendered_len = chunk.len;
             } else {
@@ -3070,9 +3073,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
                     var ghost_buf: [128]u8 = undefined;
                     const ghost = clipEndInto(ghost_buf[0..], inline_ghost_text, room);
                     if (ghost.len > 0) {
-                        try writer.writeAll(repl_markdown.ANSI_DIM);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                         try writer.writeAll(ghost);
-                        try writer.writeAll(repl_markdown.ANSI_RESET);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                         rendered_len += ghost.len;
                     }
                 }
@@ -3086,9 +3089,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
 
         try writer.writeByte(' ');
         if (use_legacy_labels) {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
             try writer.writeAll(repl_markdown.BOX_V);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
         }
     }
 }
