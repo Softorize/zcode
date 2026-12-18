@@ -8,6 +8,7 @@ const telemetry_attributes = @import("core/telemetry_attributes.zig");
 
 const types = @import("core/types.zig");
 const parse_helpers = @import("core/parse_helpers.zig");
+const args_json = @import("core/args_json.zig");
 const model_output = @import("core/model_output.zig");
 const textual_tool_call = @import("core/textual_tool_call.zig");
 const approval_mod = @import("core/approval.zig");
@@ -6443,12 +6444,27 @@ pub const AskUserResult = struct {
 pub fn handleAskUserQuestionTool(ctx: ToolExecContext, name: []const u8, args: []const u8) !AskUserResult {
     const start = clock.nowSeconds();
 
+    // A model's call reaches here as zcode's internal `key=value;...` args
+    // text, while the structured parser reads a JSON object. Without this a
+    // `questions` array never parsed: the whole args text fell through to the
+    // legacy path below and was put to the user as the question, with no
+    // choices to pick from.
+    var structured_owned: ?[]u8 = null;
+    defer if (structured_owned) |owned| ctx.allocator.free(owned);
+    const structured_args = blk: {
+        const trimmed = std.mem.trim(u8, args, " \t\r\n");
+        if (trimmed.len > 0 and trimmed[0] == '{') break :blk args;
+        if (tool_registry.getArg(args, "questions") == null) break :blk args;
+        structured_owned = args_json.toJsonObject(ctx.allocator, args) catch break :blk args;
+        break :blk structured_owned.?;
+    };
+
     // New reference shape: 1-4 questions, each with header/options/multiSelect.
     // The parser also wraps the legacy `{question, choices}` payload into a
     // single question, so most calls flow through here. If the parser cannot
     // extract any question (a bare-string payload, or an unrecognized shape),
     // fall back to the legacy single-question path below.
-    if (ask_question.parseQuestions(ctx.allocator, args)) |parsed_const| {
+    if (ask_question.parseQuestions(ctx.allocator, structured_args)) |parsed_const| {
         var parsed = parsed_const;
         defer parsed.deinit();
         return askMultiQuestion(ctx, name, args, start, &parsed);
@@ -9201,6 +9217,50 @@ fn testExecContext(
         .is_git_repo = false,
         .session_id = "sess-sandbox-settings",
     };
+}
+
+test "AskUserQuestion reads a questions array that arrives as key=value args" {
+    const alloc = testing.allocator;
+    const config_mod = @import("core/config.zig");
+    const policy_mod = @import("policy/policy.zig");
+    const logger_mod = @import("core/logger.zig");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try @import("core/test_helpers.zig").tmpDirCwd(alloc, &tmp);
+    defer alloc.free(cwd);
+
+    var cfg = try config_mod.Config.init(alloc);
+    defer cfg.deinit(alloc);
+    var policy = try policy_mod.Policy.init(alloc);
+    defer policy.deinit();
+    var audit = try logger_mod.AuditLogger.init(alloc, cwd);
+    defer audit.deinit();
+    var session_tools = std.StringHashMap(void).init(alloc);
+    defer session_tools.deinit();
+    var rules = permission_rules_mod.Store.init(alloc);
+    defer rules.deinit();
+    const ctx = testExecContext(alloc, cwd, &cfg, &policy, &audit, &session_tools, &rules);
+
+    // The args text the runtime builds from the model's tool_use input.
+    const input_json =
+        \\{"questions":[{"question":"Which library should we use?","header":"Library","multiSelect":false,
+        \\"options":[{"label":"Alpha","description":"The first choice"},{"label":"Beta","description":"The second choice"}]}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, input_json, .{});
+    defer parsed.deinit();
+    const args = try parse_helpers.argsToKvText(alloc, parsed.value);
+    defer alloc.free(args);
+
+    // Not interactive, so the call is refused -- with the question and its
+    // choices read out of the array, not the raw args text as the question.
+    var result = try handleAskUserQuestionTool(ctx, "AskUserQuestion", args);
+    defer result.trace.deinit(alloc);
+    defer result.deinitAnswer(alloc);
+    try testing.expect(std.mem.startsWith(u8, result.trace.output, "question=Which library should we use?\nchoices="));
+    try testing.expect(std.mem.indexOf(u8, result.trace.output, "Alpha") != null);
+    try testing.expect(std.mem.indexOf(u8, result.trace.output, "Beta") != null);
+    try testing.expect(std.mem.indexOf(u8, result.trace.output, "questions=") == null);
 }
 
 test "autoAllowBashIfSandboxed approves only a call that really runs sandboxed" {

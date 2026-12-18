@@ -32,6 +32,7 @@ pub const repl_markdown_mod = @import("repl_markdown.zig");
 pub const repl_edit_mod = @import("repl_edit.zig");
 pub const repl_render_mod = @import("repl_render.zig");
 pub const repl_overlay_mod = @import("repl_overlay.zig");
+const repl_panel = @import("repl_panel.zig");
 pub const repl_help_mod = @import("repl_help.zig");
 pub const repl_history_mod = @import("repl_history.zig");
 pub const repl_global_search_mod = @import("repl_global_search.zig");
@@ -160,6 +161,10 @@ pub const Handler = struct {
 pub const ApprovalBridge = struct {
     ctx: *anyopaque,
     call: *const fn (ctx: *anyopaque, message: []const u8) anyerror!types.ApprovalResponse,
+    /// Receives the real tool name and input of each dispatched call before
+    /// the gate may prompt for it (`ApprovalHandler.setPending`), so the
+    /// approval dialog can show the command and an edit's changed lines.
+    set_pending: ?*const fn (ctx: *anyopaque, tool_name: []const u8, input: []const u8, tool_use_id: []const u8) void = null,
 };
 
 pub const AskUserBridge = struct {
@@ -403,7 +408,48 @@ const ApprovalUiContext = struct {
     // tiered-auto/manual/strict sessions) so the overlay header is unchanged.
     permission_mode: ?*permission_decision.Mode = null,
     bypass_available: bool = false,
+    /// Workspace root: the dialog shows an edit's path relative to it.
+    cwd: []const u8 = "",
+    allocator: ?std.mem.Allocator = null,
+    /// The dispatched call the next prompt is about, stamped by
+    /// `replApprovalSetPending`. Guarded by `pending_mutex`: a subagent
+    /// running in parallel stamps from its own thread.
+    pending_mutex: std.Io.Mutex = .init,
+    pending_name_buf: [64]u8 = undefined,
+    pending_name_len: usize = 0,
+    pending_args: ?[]u8 = null,
+
+    fn deinit(self: *ApprovalUiContext) void {
+        if (self.pending_args) |args| if (self.allocator) |a| a.free(args);
+        self.pending_args = null;
+    }
 };
+
+/// `ApprovalHandler.setPending` for the REPL: keep a copy of the call about
+/// to be gated, so the approval dialog can show what it would do.
+fn replApprovalSetPending(ctx: *anyopaque, tool_name: []const u8, input: []const u8, tool_use_id: []const u8) void {
+    _ = tool_use_id;
+    const ui: *ApprovalUiContext = @ptrCast(@alignCast(ctx));
+    const allocator = ui.allocator orelse return;
+    ui.pending_mutex.lock(rt.io) catch return;
+    defer ui.pending_mutex.unlock(rt.io);
+    if (ui.pending_args) |old| allocator.free(old);
+    ui.pending_args = null;
+    ui.pending_name_len = 0;
+    if (tool_name.len > ui.pending_name_buf.len) return;
+    ui.pending_args = allocator.dupe(u8, input) catch return;
+    @memcpy(ui.pending_name_buf[0..tool_name.len], tool_name);
+    ui.pending_name_len = tool_name.len;
+}
+
+/// Repaint the whole frame -- transcript, composer, status line -- in the
+/// middle of a turn. A dialog opens on, and closes back to, the canonical
+/// layout this way, even after streamed output has scrolled the screen.
+fn redrawFrameMidTurn(state: *SpinnerState) void {
+    const redraw = state.live_redraw_fn orelse return;
+    const redraw_ctx = state.live_redraw_ctx orelse return;
+    redraw(redraw_ctx, state.scroll_offset_delta.load(.acquire));
+}
 
 const AskUserUiContext = struct {
     spinner: *ThinkingSpinner,
@@ -419,10 +465,32 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
     if (was_active) ui.spinner.stop();
     defer if (was_active) ui.spinner.start(ui.spinner_state, ui.use_fullscreen, ui.bottom_margin_rows, ui.spinner_enabled);
 
-    const decision = if (ui.use_fullscreen)
-        try repl_overlay_mod.runApprovalOverlayLoopWithMode(message, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available)
+    // A private copy of the stamped call: another thread may stamp the
+    // next one while this dialog is open.
+    var call_args: ?[]u8 = null;
+    var call_name_buf: [64]u8 = undefined;
+    var call_name_len: usize = 0;
+    if (ui.allocator) |a| locked: {
+        ui.pending_mutex.lock(rt.io) catch break :locked;
+        defer ui.pending_mutex.unlock(rt.io);
+        if (ui.pending_args) |args| {
+            call_args = a.dupe(u8, args) catch null;
+            call_name_len = ui.pending_name_len;
+            @memcpy(call_name_buf[0..call_name_len], ui.pending_name_buf[0..call_name_len]);
+        }
+    }
+    defer if (call_args) |args| ui.allocator.?.free(args);
+    const call: ?repl_overlay_mod.ApprovalCall = if (call_args) |args|
+        .{ .tool_name = call_name_buf[0..call_name_len], .args = args, .cwd = ui.cwd }
     else
-        try repl_overlay_mod.runInlineApprovalPrompt(message);
+        null;
+
+    const decision = if (ui.use_fullscreen) blk: {
+        redrawFrameMidTurn(ui.spinner_state);
+        const d = try repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available);
+        redrawFrameMidTurn(ui.spinner_state);
+        break :blk d;
+    } else try repl_overlay_mod.runInlineApprovalPrompt(message);
 
     return switch (decision) {
         .approve => .approve,
@@ -439,7 +507,10 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
     defer if (was_active) ui.spinner.start(ui.spinner_state, ui.use_fullscreen, ui.bottom_margin_rows, ui.spinner_enabled);
 
     if (ui.use_fullscreen) {
-        return repl_overlay_mod.runAskUserOverlayLoop(allocator, question, choices, ui.bottom_margin_rows);
+        redrawFrameMidTurn(ui.spinner_state);
+        const answer = try repl_overlay_mod.runAskUserOverlayLoop(allocator, question, choices, ui.bottom_margin_rows);
+        redrawFrameMidTurn(ui.spinner_state);
+        return answer;
     }
     return repl_overlay_mod.runInlineAskUserPrompt(allocator, question, choices);
 }
@@ -720,6 +791,7 @@ fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, m
 fn applyThemeSelection(options: *Options, setting: ui_theme.ThemeSetting) void {
     options.theme_setting = setting;
     options.theme = ui_theme.resolveSetting(setting);
+    repl_panel.setActiveStyle(.fromOptions(options.*));
 }
 
 fn applyThemeCommandSideEffects(options: *Options, command: []const u8) void {
@@ -6803,6 +6875,7 @@ fn runBypassGate(allocator: std.mem.Allocator, bottom_margin_rows: usize) !bool 
 pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: Handler, options_in: Options) !void {
     repl_render_mod.mouse_capture = options_in.mouse_capture;
     var options = options_in;
+    repl_panel.setActiveStyle(.fromOptions(options));
     var runtime_keybindings = keybindings_mod.loadRuntimeKeybindings(allocator);
     defer runtime_keybindings.deinit(allocator);
     try keybindings_mod.installLeaderKeyDefaults(allocator, &runtime_keybindings, options.ui_leader_key);
@@ -10352,7 +10425,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             // session cycles default -> acceptEdits -> plan -> default.
             .permission_mode = if (permission_mode_active) &permission_mode else null,
             .bypass_available = options.yolo_mode,
+            .cwd = options.status_workspace,
+            .allocator = allocator,
         };
+        defer approval_ui.deinit();
+        repl_panel.setActiveStyle(.fromOptions(options));
         var ask_user_ui = AskUserUiContext{
             .spinner = &spinner,
             .spinner_state = &spinner_state,
@@ -10364,6 +10441,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             bridge_cb(handler.ctx, .{
                 .ctx = &approval_ui,
                 .call = replApprovalPrompt,
+                .set_pending = replApprovalSetPending,
             });
         }
         if (handler.ask_user_bridge) |bridge_cb| {
