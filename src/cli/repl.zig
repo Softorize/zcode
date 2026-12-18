@@ -6375,44 +6375,25 @@ fn buildReleaseNotesOnStartup(allocator: std.mem.Allocator, current_version: []c
 /// Append the startup release-notes surface to the fullscreen transcript.
 /// Best-effort: any failure simply skips the surface.
 fn appendReleaseNotesOnStartup(allocator: std.mem.Allocator, transcript: *UiTranscript, options: Options) void {
+    // One line, not the notes themselves: an upgrade across many versions
+    // used to pour thousands of changelog rows into the transcript and push
+    // the banner off the screen. `/release-notes` has the full text.
     const notes = (buildReleaseNotesOnStartup(allocator, options.app_version) catch return) orelse return;
-    defer allocator.free(notes);
-    const color = shouldUseColor(options);
-
-    const header = if (color)
-        std.fmt.allocPrint(allocator, "    {s}{s}{s} {s}What's new in v{s}{s}", .{
-            repl_markdown_mod.brandAccentAnsi(options),
-            figures.BLOCKQUOTE_BAR,
-            ANSI_RESET,
-            ANSI_BOLD,
-            changelog_mod.stripBuildMetadata(options.app_version),
-            ANSI_RESET,
-        }) catch null
-    else
-        std.fmt.allocPrint(allocator, "    {s} What's new in v{s}", .{ figures.BLOCKQUOTE_BAR, changelog_mod.stripBuildMetadata(options.app_version) }) catch null;
-    if (header) |h| {
-        defer allocator.free(h);
-        transcript.appendLine(allocator, h) catch {};
-    }
-
-    var line_iter = std.mem.splitScalar(u8, notes, '\n');
-    while (line_iter.next()) |line| {
-        if (line.len == 0) continue;
-        const indented = std.fmt.allocPrint(allocator, "      {s}", .{line}) catch continue;
-        defer allocator.free(indented);
-        transcript.appendLine(allocator, indented) catch {};
-    }
+    allocator.free(notes);
+    const line = std.fmt.allocPrint(allocator, "  Updated to v{s} \xc2\xb7 /release-notes shows what changed", .{
+        changelog_mod.stripBuildMetadata(options.app_version),
+    }) catch return;
+    defer allocator.free(line);
+    transcript.appendLine(allocator, line) catch {};
     transcript.appendLine(allocator, "") catch {};
 }
 
-/// Write the startup release-notes surface to the non-fullscreen / piped
+/// Write the startup release-notes notice to the non-fullscreen / piped
 /// writer. Best-effort.
 fn writeReleaseNotesOnStartup(allocator: std.mem.Allocator, writer: anytype, options: Options) void {
     const notes = (buildReleaseNotesOnStartup(allocator, options.app_version) catch return) orelse return;
-    defer allocator.free(notes);
-    writer.print("\n  What's new in v{s}:\n", .{changelog_mod.stripBuildMetadata(options.app_version)}) catch return;
-    writer.writeAll(notes) catch return;
-    writer.writeAll("\n") catch {};
+    allocator.free(notes);
+    writer.print("\n  Updated to v{s} \xc2\xb7 /release-notes shows what changed\n", .{changelog_mod.stripBuildMetadata(options.app_version)}) catch return;
 }
 
 fn appendWelcomeSection(allocator: std.mem.Allocator, transcript: *UiTranscript, color: bool, options: Options, title: []const u8) !void {
