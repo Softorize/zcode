@@ -118,9 +118,11 @@ const dark_palette = Palette{
     .code_keyword = "\x1b[38;5;176m",
     .code_string = "\x1b[38;5;150m",
     .code_number = "\x1b[38;5;117m",
-    .status_bg = "\x1b[48;5;236m\x1b[38;5;252m",
+    .status_bg = "\x1b[48;2;26;38;46m\x1b[38;2;230;237;241m",
     .error_prefix = "\x1b[38;5;203m",
-    .prompt = "\x1b[38;5;75m\x1b[1m",
+    // Brand: mint marks the prompt, the selected row and anything else
+    // that means "your turn".
+    .prompt = "\x1b[38;2;95;212;160m\x1b[1m",
     .heading_rule = "\x1b[38;5;240m",
     .approve_hl = "\x1b[38;5;114m\x1b[1m",
     .deny_hl = "\x1b[38;5;203m\x1b[1m",

@@ -25,7 +25,16 @@ const TRANSCRIPT_ASSISTANT_BLOCK_END = "[[assistant_block:end]]";
 // legacy transcripts -- a legacy caller simply never appends this marker.
 const TRANSCRIPT_USER_BLOCK_START = "[[user_block:start]]";
 const TRANSCRIPT_USER_BLOCK_END = "[[user_block:end]]";
-const PROMPT_PLACEHOLDER = "Type a task or use / for commands";
+const PROMPT_PLACEHOLDER = "Type a task, or / for commands";
+
+/// Brand prompt glyph (U+276F). The configured label stays a one-byte ">"
+/// internally, because wrapping and cursor math count its bytes; only the
+/// painted glyph changes, and both are one cell wide.
+const PROMPT_GLYPH = "\xe2\x9d\xaf";
+
+fn paintedPromptLabel(label: []const u8) []const u8 {
+    return if (std.mem.eql(u8, label, ">")) PROMPT_GLYPH else label;
+}
 const FOOTER_SEGMENT_SEPARATOR = " \xe2\x88\x99 ";
 const BRIEF_ASSISTANT_BODY_ROWS: usize = 6;
 
@@ -198,7 +207,13 @@ pub fn transcriptWindowRows(total_rows: usize, options: anytype) usize {
     const margin = repl_spinner.boundedBottomMarginRows(total_rows, options.bottom_margin_rows);
     const panel_gap = inputPanelGapRows(total_rows);
     const chrome_gaps = bottomChromeGutterRows(total_rows) * 2;
-    const reserved = 7 + chrome_gaps + panel_gap + margin + topContextBarRows(options); // input panel + footer + status + gutters + top bar + margin
+    const compact_chrome = @hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer;
+    // Compact brand chrome: two rules, one input row, the status line and
+    // one row of air above the composer.
+    const reserved = if (compact_chrome)
+        5 + margin + topContextBarRows(options)
+    else
+        7 + chrome_gaps + panel_gap + margin + topContextBarRows(options); // input panel + footer + status + gutters + top bar + margin
     const available = if (total_rows <= reserved) 1 else total_rows - reserved;
     if (@hasField(@TypeOf(options), "focus_mode") and options.focus_mode) {
         return @min(available, FOCUS_MODE_MAX_WINDOW_ROWS);
@@ -617,7 +632,9 @@ fn renderAssistantWrappedLineRows(
             // every other row (wrapped continuations and later lines
             // alike) so the markdown body reads as one hanging paragraph.
             if (is_first_line and row_idx == 0) {
-                if (use_color) try writer.writeAll(repl_markdown.promptAnsi(options));
+                // Brand transcript: the reply's bullet is plain bold, so
+                // mint stays reserved for actions and for the prompt.
+                if (use_color) try writer.writeAll(repl_markdown.ANSI_BOLD);
                 try writer.writeAll(figures.toolCallGlyph());
                 if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                 try writer.writeByte(' ');
@@ -648,6 +665,93 @@ fn renderAssistantWrappedLineRows(
     }
 }
 
+/// Brand styling for the plain transcript rows that can be told apart by
+/// shape: the startup banner (mint mark, bold name, muted details), a tool
+/// call ("\xe2\x97\x8f Name(args)": mint bullet, bold name, muted arguments)
+/// and the result line hanging under it (muted). Transcript text is
+/// sanitised before it is painted, so these cannot carry their own colour.
+/// Returns false, having written nothing, for any other row, for a row
+/// that would wrap, and when colour is off.
+fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, options: anytype) !bool {
+    if (!repl_markdown.shouldUseColor(options)) return false;
+    var line_buf: [2 * 1024]u8 = undefined;
+    if (line_raw.len > line_buf.len) return false;
+    const line = repl_markdown.stripAnsiInto(&line_buf, line_raw);
+    if (line.len == 0 or footerCells(line) > cols) return false;
+
+    if (line[0] == ' ') {
+        for (figures.CONDENSED_LOGO_ROWS, 0..) |logo_row, i| {
+            if (!std.mem.startsWith(u8, line[1..], logo_row)) continue;
+            const text = line[1 + logo_row.len ..];
+            const lead = text.len - std.mem.trimStart(u8, text, " ").len;
+            const body = text[lead..];
+            const name_len: usize = if (i == 0) (std.mem.indexOfScalar(u8, body, ' ') orelse body.len) else 0;
+            try writer.writeByte(' ');
+            try writer.writeAll(repl_markdown.brandAccentAnsi(options));
+            try writer.writeAll(logo_row);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeAll(text[0..lead]);
+            try writer.writeAll(repl_markdown.ANSI_BOLD);
+            try writer.writeAll(body[0..name_len]);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeAll(repl_markdown.ANSI_DIM);
+            try writer.writeAll(body[name_len..]);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeByte('\n');
+            return true;
+        }
+    }
+
+    const bullet = figures.toolCallGlyph();
+    if (std.mem.startsWith(u8, line, bullet) and line.len > bullet.len and line[bullet.len] == ' ') {
+        const rest = line[bullet.len + 1 ..];
+        const paren = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
+        try writer.writeAll(repl_markdown.brandAccentAnsi(options));
+        try writer.writeAll(bullet);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeByte(' ');
+        try writer.writeAll(repl_markdown.ANSI_BOLD);
+        try writer.writeAll(rest[0..paren]);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        if (paren < rest.len) {
+            try writer.writeAll(repl_markdown.ANSI_DIM);
+            try writer.writeAll(rest[paren..]);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+        }
+        try writer.writeByte('\n');
+        return true;
+    }
+
+    // A changed line from an edit: "\xe2\x94\x82 <old no> <new no> <sign> <text>".
+    // Line numbers are muted, an added line is green, a removed one red.
+    if (std.mem.startsWith(u8, line, repl_markdown.BOX_V)) {
+        var sign_at: usize = repl_markdown.BOX_V.len;
+        while (sign_at < line.len and (line[sign_at] == ' ' or std.ascii.isDigit(line[sign_at]))) : (sign_at += 1) {}
+        if (sign_at < line.len and (line[sign_at] == '+' or line[sign_at] == '-') and
+            (sign_at + 1 == line.len or line[sign_at + 1] == ' '))
+        {
+            try writer.writeAll(repl_markdown.ANSI_DIM);
+            try writer.writeByte(' ');
+            try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.pathAnsi(options) else repl_markdown.ANSI_ERROR_PREFIX);
+            try writer.writeAll(line[sign_at..]);
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeByte('\n');
+            return true;
+        }
+    }
+
+    if (std.mem.startsWith(u8, line, "  " ++ figures.CONNECTOR)) {
+        try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(line);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeByte('\n');
+        return true;
+    }
+    return false;
+}
+
 /// r4-transcript-01: the user-turn counterpart of
 /// `renderAssistantWrappedLineRows` -- UserPromptMessage.tsx's "{pointer}
 /// {text}" line, with the same 2-column hanging-indent gutter (pointer on
@@ -670,22 +774,29 @@ fn renderUserWrappedLineRows(
     const width = userInnerWidthForOptions(cols);
     const prompt_label: []const u8 = if (@hasField(@TypeOf(options), "prompt_label")) options.prompt_label else ">";
 
+    // Brand transcript: the user's message sits on a raised bar that runs
+    // the full width of the terminal, with a muted prompt glyph in front.
     var row_idx = row_from;
     while (row_idx < row_to) : (row_idx += 1) {
         const chunk = utf8RowSlice(line, row_idx, width);
+        var clean_buf: [8 * 1024]u8 = undefined;
+        const clean = repl_markdown.stripAnsiInto(&clean_buf, chunk);
 
+        if (use_color) try writer.writeAll(repl_markdown.statusBgAnsi(options));
         if (is_first_line and row_idx == 0) {
             if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-            try writer.writeAll(prompt_label);
-            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeAll(paintedPromptLabel(prompt_label));
+            if (use_color) try writer.writeAll("\x1b[22m");
             try writer.writeByte(' ');
         } else {
             try writer.writeAll("  ");
         }
-
-        var clean_buf: [8 * 1024]u8 = undefined;
-        const clean = repl_markdown.stripAnsiInto(&clean_buf, chunk);
         try writer.writeAll(clean);
+        if (use_color) {
+            var used: usize = 2 + utf8RowBoundary(clean, 0, std.math.maxInt(usize)).cells;
+            while (used < cols) : (used += 1) try writer.writeByte(' ');
+            try writer.writeAll(repl_markdown.ANSI_RESET);
+        }
         try writer.writeByte('\n');
     }
 }
@@ -905,7 +1016,9 @@ fn renderFullScreenInternal(
                     try renderUserWrappedLineRows(writer, line, cols, row_from, row_to, options, decor_state.user_line_index == 0);
                 } else {
                     const render_kind = repl_markdown.classifyLineRenderKind(line, &md_state);
-                    if (decor_state.in_assistant_block) {
+                    if (!decor_state.in_assistant_block and row_from == 0 and try renderBrandTranscriptRow(writer, line, cols, options)) {
+                        // Painted whole by the brand row painter.
+                    } else if (decor_state.in_assistant_block) {
                         try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, render_kind, &md_state, options, decor_state.assistant_line_index == 0);
                     } else {
                         try renderWrappedLineRows(writer, line, cols, row_from, row_to, render_kind, &md_state, options);
@@ -937,8 +1050,14 @@ fn renderFullScreenInternal(
     const input_rows = inputContentRows(actual_input, cols);
     const chrome_gutter_rows = bottomChromeGutterRows(rows);
     const status_row = if (rows > margin) rows - margin else 1;
-    const footer_row = if (status_row > chrome_gutter_rows + 1) status_row - chrome_gutter_rows - 1 else 1;
-    const input_bottom_row = if (footer_row > chrome_gutter_rows + 1) footer_row - chrome_gutter_rows - 1 else 1;
+    // Brand chrome: the status line sits directly under the composer's
+    // lower rule, on the last usable row. The legacy footer keeps its
+    // gutters and its separate status row.
+    const compact_chrome = @hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer;
+    const footer_row = if (compact_chrome) status_row else if (status_row > chrome_gutter_rows + 1) status_row - chrome_gutter_rows - 1 else 1;
+    const input_bottom_row = if (compact_chrome)
+        (if (footer_row > 1) footer_row - 1 else 1)
+    else if (footer_row > chrome_gutter_rows + 1) footer_row - chrome_gutter_rows - 1 else 1;
     // Reserve rows for multi-line input
     const input_first_row = if (input_bottom_row > input_rows) input_bottom_row - input_rows else 1;
     const input_top_row = if (input_first_row > 1) input_first_row - 1 else 1;
@@ -974,8 +1093,12 @@ fn renderFullScreenInternal(
     try writer.print("\x1b[{d};1H\x1b[2K", .{footer_row});
     try renderPromptFooter(writer, options, mode, cols, actual_input);
 
-    try writer.print("\x1b[{d};1H\x1b[2K", .{status_row});
-    try renderStatusLine(writer, options, mode, offset, max_off, hint, cols);
+    // The compact brand chrome has no second row: clearing `status_row`
+    // here would wipe the status line that was just painted on it.
+    if (!compact_chrome) {
+        try writer.print("\x1b[{d};1H\x1b[2K", .{status_row});
+        try renderStatusLine(writer, options, mode, offset, max_off, hint, cols);
+    }
 
     if (show_prompt) {
         // Place cursor at the input_cursor position within the rendered input
@@ -1120,16 +1243,16 @@ fn renderDraftMeter(writer: anytype, used_cols: *usize, cols: usize, input_text:
 fn permissionModeChipText(buf: []u8, live_mode: permission_decision.Mode) []const u8 {
     return switch (live_mode) {
         .default, .dontAsk => "",
-        .acceptEdits => std.fmt.bufPrint(buf, "\xe2\x8f\xb5\xe2\x8f\xb5 accept edits on", .{}) catch "accept edits on",
+        .acceptEdits => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 accept edits on", .{}) catch "accept edits on",
         .plan => std.fmt.bufPrint(buf, "\xe2\x8f\xb8 plan mode on", .{}) catch "plan mode on",
-        .bypassPermissions => std.fmt.bufPrint(buf, "\xe2\x8f\xb5\xe2\x8f\xb5 auto mode on", .{}) catch "auto mode on",
+        .bypassPermissions => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 auto mode on", .{}) catch "auto mode on",
         // hooks-permissions-05: the reference's sixth mode, distinct from the
         // `bypassPermissions` chip above (whose text predates `.auto` and
         // reuses "auto mode on" for an unrelated concept). Reference
         // mode-metadata: `auto:{indicator:"auto mode",color:"warning"}` --
         // used verbatim (no "on" suffix) so the two chips never read as the
         // same mode.
-        .auto => std.fmt.bufPrint(buf, "\xe2\x8f\xb5\xe2\x8f\xb5 auto mode", .{}) catch "auto mode",
+        .auto => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 auto mode", .{}) catch "auto mode",
     };
 }
 
@@ -1253,55 +1376,108 @@ fn renderContextLowWarning(writer: anytype, used_cols: *usize, cols: usize, opti
 /// multi-segment footer: both are more urgent than either the configured
 /// statusLine text or the static "? for shortcuts" hint, so they replace
 /// it on the left when present.
+fn footerCells(text: []const u8) usize {
+    return utf8RowBoundary(text, 0, std.math.maxInt(usize)).cells;
+}
+
+/// One piece of the status line: a middle-dot separator when something is
+/// already on the row, then `text` in `ansi`. A piece that does not fit is
+/// cut at the right edge rather than dropped, so a warning is never lost.
+fn writeStatusPiece(writer: anytype, used: *usize, cols: usize, text: []const u8, ansi: []const u8, use_color: bool) !void {
+    if (text.len == 0 or used.* >= cols) return;
+    const sep = "  \xc2\xb7  ";
+    const sep_cells: usize = if (used.* > 0) 5 else 0;
+    if (used.* + sep_cells >= cols) return;
+    if (sep_cells > 0) {
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(sep);
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+        used.* += sep_cells;
+    }
+    const fit = utf8RowBoundary(text, 0, cols - used.*);
+    if (use_color and ansi.len > 0) try writer.writeAll(ansi);
+    try writer.writeAll(text[0..fit.end_byte]);
+    if (use_color and ansi.len > 0) try writer.writeAll(repl_markdown.ANSI_RESET);
+    used.* += fit.cells;
+}
+
+fn footerContextText(buf: []u8, options: anytype) []const u8 {
+    if (!@hasField(@TypeOf(options), "status_metrics_provider")) return "";
+    const provider = options.status_metrics_provider orelse return "";
+    const metrics = provider.get(provider.ctx);
+    const ctx_base = contextWindowBase(metrics, options);
+    const used_tokens = contextUsedTokens(metrics);
+    if (ctx_base == 0 or used_tokens == 0) return "";
+    const used_pct = @min(@as(usize, 100), (used_tokens * 100) / ctx_base);
+    if (used_pct == 0) return "";
+    return std.fmt.bufPrint(buf, "{d}% context", .{used_pct}) catch "";
+}
+
+/// The brand status line, directly under the composer: the permission mode
+/// first (when it is not the default), then model, branch and context use,
+/// with the shortcuts hint at the right edge. A context-low warning, a
+/// queued-prompt notice or a custom status line replaces the model/branch
+/// details, never the mode.
 fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void {
     if (cols == 0) return;
+    const use_color = repl_markdown.shouldUseColor(options);
+    const O = @TypeOf(options);
 
     var warning_buf: [96]u8 = undefined;
     const warning = computeContextLowWarning(&warning_buf, options);
-    const left_text: []const u8 = if (warning.len > 0)
+    const override: []const u8 = if (warning.len > 0)
         warning
-    else if (@hasField(@TypeOf(options), "queued_prompt_notice") and options.queued_prompt_notice.len > 0)
+    else if (@hasField(O, "queued_prompt_notice") and options.queued_prompt_notice.len > 0)
         options.queued_prompt_notice
-    else if (@hasField(@TypeOf(options), "status_line_text") and options.status_line_text.len > 0)
+    else if (@hasField(O, "status_line_text") and options.status_line_text.len > 0)
         options.status_line_text
     else
-        "? for shortcuts";
-    const left_tone: FooterSegmentTone = if (warning.len > 0) .danger else .dim;
+        "";
 
     var chip_buf: [48]u8 = undefined;
-    const chip = if (@hasField(@TypeOf(options), "live_permission_mode"))
-        permissionModeChipText(&chip_buf, options.live_permission_mode)
-    else
-        "";
-    const chip_tone: FooterSegmentTone = if (@hasField(@TypeOf(options), "live_permission_mode"))
-        permissionModeChipTone(options.live_permission_mode)
-    else
-        .plain;
+    const chip = if (@hasField(O, "live_permission_mode")) permissionModeChipText(&chip_buf, options.live_permission_mode) else "";
+    const chip_tone: FooterSegmentTone = if (@hasField(O, "live_permission_mode")) permissionModeChipTone(options.live_permission_mode) else .plain;
+    const chip_ansi: []const u8 = switch (chip_tone) {
+        .accent, .selected => repl_markdown.brandAccentAnsi(options),
+        .dim => repl_markdown.ANSI_DIM,
+        .danger => repl_markdown.ANSI_ERROR_PREFIX,
+        .plain => "",
+    };
 
-    // Reserve room for the chip (plus one gap column) before deciding how
-    // much of the left text fits, so a long context-low warning never
-    // shoves the mode chip off the edge of a narrow terminal.
-    const reserved = if (chip.len > 0 and chip.len + 1 < cols) chip.len + 1 else 0;
-    const left_budget = if (cols > reserved) cols - reserved else 0;
-    const left_shown_len = @min(left_text.len, left_budget);
-    const left_shown = left_text[0..left_shown_len];
+    var used: usize = 0;
+    try writeStatusPiece(writer, &used, cols, chip, chip_ansi, use_color);
 
-    var used_cols: usize = 0;
-    if (left_shown.len > 0) {
-        _ = try writeFooterSegment(writer, &used_cols, cols, left_shown, left_tone, options);
+    if (override.len > 0) {
+        const tone: []const u8 = if (warning.len > 0) repl_markdown.ANSI_ERROR_PREFIX else repl_markdown.ANSI_DIM;
+        try writeStatusPiece(writer, &used, cols, override, tone, use_color);
+        return;
     }
 
-    if (chip.len > 0) {
-        const pad: usize = if (cols > used_cols + chip.len)
-            cols - used_cols - chip.len
-        else if (used_cols < cols)
-            @as(usize, 1)
-        else
-            @as(usize, 0);
-        var i: usize = 0;
-        while (i < pad) : (i += 1) try writer.writeByte(' ');
-        var chip_used: usize = 0;
-        _ = try writeFooterSegment(writer, &chip_used, chip.len, chip, chip_tone, options);
+    const hint = "? for shortcuts";
+    // Keep room for the hint plus a two-cell gap; a detail that would
+    // crowd it out is left off.
+    const detail_limit = if (cols > hint.len + 2) cols - hint.len - 2 else cols;
+    var ctx_buf: [24]u8 = undefined;
+    const model: []const u8 = if (@hasField(O, "status_model") and !std.mem.eql(u8, options.status_model, "unknown")) options.status_model else "";
+    const branch: []const u8 = if (@hasField(O, "status_branch")) options.status_branch else "";
+    const details = [_][]const u8{ model, branch, footerContextText(&ctx_buf, options) };
+    for (details) |detail| {
+        if (detail.len == 0) continue;
+        const need = footerCells(detail) + @as(usize, if (used > 0) 5 else 0);
+        if (used + need > detail_limit) continue;
+        try writeStatusPiece(writer, &used, cols, detail, repl_markdown.ANSI_DIM, use_color);
+    }
+
+    if (used + 2 + hint.len <= cols) {
+        var pad = cols - used - hint.len;
+        while (pad > 0) : (pad -= 1) try writer.writeByte(' ');
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(hint);
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+    } else if (used == 0) {
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(hint[0..@min(hint.len, cols)]);
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
     }
 }
 
@@ -1502,7 +1678,7 @@ fn renderPromptStripOverlay(writer: anytype, cols: usize, input_top_row: usize, 
         const item = items[idx];
         const body = std.mem.trim(u8, item.body, " \t\r\n");
         const selected = selection != null and idx == selection.?;
-        const prefix = if (selected) "> " else "  ";
+        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
         const body_prefix = if (selected) "   " else "    ";
 
         try writer.print("\x1b[{d};1H\x1b[2K", .{row_cursor});
@@ -1583,7 +1759,7 @@ fn renderFooterRowsOverlay(writer: anytype, cols: usize, input_top_row: usize, o
         const row = rows[row_index];
         const screen_row = first_row + idx;
         const selected = selection != null and row_index == selection.?;
-        const prefix = if (selected) "> " else "  ";
+        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
         var used: usize = prefix.len;
 
         try writer.print("\x1b[{d};1H\x1b[2K", .{screen_row});
@@ -1711,7 +1887,7 @@ fn renderSlashSuggestionOverlay(writer: anytype, input_text: []const u8, cols: u
         const command_full = repl_input.slashSuggestionAt(input_text, match_index) orelse continue;
         const suggestion_row = first_row + idx;
         const selected = match_index == clamped_selected;
-        const prefix = if (selected) "> " else "  ";
+        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
         var command_buf: [96]u8 = undefined;
         const command = formatSlashSuggestionCommand(command_full, command_buf[0..]);
         const description = repl_help.descriptionForUsagePrefix(command_full) orelse "";
@@ -1724,7 +1900,7 @@ fn renderSlashSuggestionOverlay(writer: anytype, input_text: []const u8, cols: u
         try writer.writeAll(command);
         if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
 
-        const used = prefix.len + command.len;
+        const used = 2 + command.len; // the prefix is two cells wide either way
         if (description.len > 0 and cols > used + 3) {
             var desc_buf: [192]u8 = undefined;
             const clipped_desc = clipEndInto(desc_buf[0..], description, cols - used - 3);
@@ -1768,7 +1944,7 @@ fn renderReferenceSuggestionOverlay(writer: anytype, cols: usize, input_top_row:
         const suggestion = suggestions[match_index];
         const suggestion_row = first_row + idx;
         const selected = match_index == selection;
-        const prefix = if (selected) "> " else "  ";
+        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
 
         try writer.print("\x1b[{d};1H\x1b[2K", .{suggestion_row});
         if (use_color) {
@@ -2556,7 +2732,7 @@ fn renderComposerBorder(writer: anytype, cols: usize, top: bool, mode: anytype, 
     // the embedded title/hint text, which still read as "a box" instead
     // of "two plain rules". Render a bare BOX_H run instead.
     if (!use_legacy_labels) {
-        if (use_color) try writer.writeAll(if (top) repl_markdown.promptAnsi(options) else repl_markdown.ANSI_DIM);
+        if (use_color) try writer.writeAll(if (top) repl_markdown.brandAccentAnsi(options) else repl_markdown.brandAccentDimAnsi(options));
         var plain_i: usize = 0;
         while (plain_i < cols) : (plain_i += 1) try writer.writeAll(repl_markdown.BOX_H);
         if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
@@ -2724,7 +2900,7 @@ fn renderStyledInputChunk(
         while (end < chunk.len and classifyInputHighlightByte(content, start_offset + end, prompt_label_len) == kind) : (end += 1) {}
 
         if (use_color) switch (kind) {
-            .prompt => try writer.writeAll(repl_markdown.promptAnsi(options)),
+            .prompt => try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options)),
             .slash => {
                 try writer.writeAll(repl_markdown.promptAnsi(options));
                 try writer.writeAll(repl_markdown.ANSI_BOLD);
@@ -2739,7 +2915,7 @@ fn renderStyledInputChunk(
         if (kind == .attachment) {
             try renderAttachmentDisplayChunk(writer, content, start_offset + i, chunk[i..end], options);
         } else {
-            try writer.writeAll(chunk[i..end]);
+            try writer.writeAll(if (kind == .prompt) paintedPromptLabel(chunk[i..end]) else chunk[i..end]);
             if (use_color and kind != .plain) try writer.writeAll(repl_markdown.ANSI_RESET);
         }
         i = end;
@@ -3448,7 +3624,7 @@ test "renderFullScreenWithCursorSelection highlights selected slash suggestion" 
         options,
     );
 
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "> /mode planning") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), PROMPT_GLYPH ++ " /mode planning") != null);
 }
 
 test "renderFullScreen shows @file suggestion overlay" {
@@ -3512,7 +3688,7 @@ test "renderFullScreen shows @file suggestion overlay" {
     );
 
     try testing.expect(std.mem.indexOf(u8, buf.items(), "@src/main.zig") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "> @src/repl.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), PROMPT_GLYPH ++ " @src/repl.zig") != null);
 }
 
 test "renderFullScreen shows empty-input placeholder" {
@@ -4386,7 +4562,7 @@ test "renderMultiLineInput (default) omits the left/right BOX_V pipes around the
 
     const out = buf.items();
     try testing.expect(std.mem.indexOf(u8, out, repl_markdown.BOX_V) == null);
-    try testing.expect(std.mem.indexOf(u8, out, ">") != null);
+    try testing.expect(std.mem.indexOf(u8, out, PROMPT_GLYPH) != null);
     try testing.expect(std.mem.indexOf(u8, out, PROMPT_PLACEHOLDER) != null);
 }
 
@@ -4403,9 +4579,9 @@ test "renderMultiLineInput (default) places the prompt at column 1, no leading p
     const out = buf.items();
     const marker = "\x1b[2K";
     const start = (std.mem.indexOf(u8, out, marker) orelse return error.TestUnexpectedResult) + marker.len;
-    // The very next byte after the clear-line escape is the prompt
-    // character itself -- no pad space pushing it to column 2.
-    try testing.expectEqualStrings(">", out[start .. start + 1]);
+    // Directly after the clear-line escape comes the prompt glyph itself
+    // -- no pad space pushing it to column 2.
+    try testing.expectEqualStrings(PROMPT_GLYPH, out[start .. start + PROMPT_GLYPH.len]);
 }
 
 test "renderMultiLineInput (legacy_footer=true) keeps the left/right BOX_V pipes" {
@@ -4458,7 +4634,7 @@ test "renderPromptFooter (default) shows only the shortcuts hint, not the legacy
     try testing.expect(std.mem.indexOf(u8, out, "draft") == null);
 }
 
-test "renderPromptFooter (default) right-aligns the permission-mode chip" {
+test "renderPromptFooter (default) leads the status line with the permission mode" {
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
 
@@ -4473,10 +4649,11 @@ test "renderPromptFooter (default) right-aligns the permission-mode chip" {
     try renderPromptFooter(buf.writer(), options, TestMode.execution, cols, "");
 
     const out = buf.items();
-    const chip = "\xe2\x8f\xb5\xe2\x8f\xb5 accept edits on";
-    try testing.expect(std.mem.indexOf(u8, out, "? for shortcuts") != null);
-    const chip_at = std.mem.indexOf(u8, out, chip) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(cols, chip_at + chip.len);
+    const chip = "\xe2\x96\xb8\xe2\x96\xb8 accept edits on";
+    // The mode comes first; the shortcuts hint is pushed to the right edge.
+    try testing.expect(std.mem.startsWith(u8, out, chip));
+    try testing.expect(std.mem.endsWith(u8, out, "? for shortcuts"));
+    try testing.expectEqual(cols, footerCells(out));
 }
 
 test "renderPromptFooter (legacy_footer=true) preserves the old actions row" {
@@ -4703,7 +4880,7 @@ test "renderFullScreen (r4-transcript-01) draws the user turn as one '> text' li
     try renderFullScreen(buf.writer(), &transcript, false, "", 0, "", TestMode.execution, options);
 
     const out = buf.items();
-    try testing.expect(std.mem.indexOf(u8, out, "> hello") != null);
+    try testing.expect(std.mem.indexOf(u8, out, PROMPT_GLYPH ++ " hello") != null);
     // No card rail (U+2502/U+2503) and no role-name heading.
     try testing.expect(std.mem.indexOf(u8, out, repl_markdown.BOX_V) == null);
     try testing.expect(std.mem.indexOf(u8, out, "\xe2\x94\x83") == null);
@@ -4872,7 +5049,7 @@ test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
     const first = lines.next() orelse return error.TestUnexpectedResult;
     const second = lines.next() orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("> hello w", first);
+    try testing.expectEqualStrings(PROMPT_GLYPH ++ " hello w", first);
     try testing.expectEqualStrings("  orld", second);
 }
 

@@ -96,6 +96,18 @@ pub const UiTranscript = struct {
         return self.evicted + self.lines.items.len;
     }
 
+    /// Drop every line at or after absolute position `mark` (a value
+    /// `end()` returned earlier). A mark that has already been evicted
+    /// from the front leaves the transcript alone.
+    pub fn truncateTo(self: *UiTranscript, allocator: std.mem.Allocator, mark: usize) void {
+        if (mark < self.evicted) return;
+        const keep = mark - self.evicted;
+        while (self.lines.items.len > keep) {
+            const line = self.lines.pop() orelse break;
+            allocator.free(line);
+        }
+    }
+
     pub fn appendLine(self: *UiTranscript, allocator: std.mem.Allocator, line: []const u8) !void {
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         // Dynamically size the sanitization buffer to avoid overflow on long lines.
@@ -205,6 +217,11 @@ pub const SpinnerState = struct {
     stream_partial_painted_len: usize = 0,
     stream_transcript_buf: [32768]u8 = undefined,
     stream_transcript_len: usize = 0,
+    /// Absolute transcript position (`UiTranscript.end()`) of the first
+    /// streamed-text block persisted since the last tool block, or null.
+    /// The turn's final answer is appended separately, so the copy that
+    /// streaming left behind from this position on is removed first.
+    stream_persist_mark: ?usize = null,
     /// Scroll offset adjusted by arrow keys during agent work (for fullscreen)
     scroll_offset_delta: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     stream_token_count: usize = 0,

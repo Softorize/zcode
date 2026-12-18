@@ -73,7 +73,7 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
     // file. An edit shows its new lines; a write has to as well.
     const is_write = old_text.len == 0;
     const tone: Tone = if (success) .success else .failure;
-    const label = if (is_write) "WRITE" else "EDIT";
+    const label = if (is_write) "Write" else "Edit";
 
     writeCardHeader(w, label, display_path, tone) catch return out[0..fbs.end];
 
@@ -93,12 +93,10 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
     const added = countLogicalLines(new_text);
 
     var summary_buf: [128]u8 = undefined;
-    const summary = std.fmt.bufPrint(&summary_buf, "changes +{d} -{d} at line {d}", .{ added, removed, start_line }) catch "changes";
+    // Brand transcript: one result line with the size of the change, then
+    // the changed lines themselves. No hunk header, no closing marker.
+    const summary = std.fmt.bufPrint(&summary_buf, "+{d} \xe2\x88\x92{d}", .{ added, removed }) catch "changed";
     writeCardLine(w, summary, .neutral) catch return out[0..fbs.end];
-
-    var hunk_buf: [64]u8 = undefined;
-    const hunk = std.fmt.bufPrint(&hunk_buf, "@@ -{d},{d} +{d},{d} @@", .{ start_line, removed, start_line, added }) catch "@@";
-    writeCardLine(w, hunk, .diff) catch return out[0..fbs.end];
 
     const lang = detectLangFromPath(path);
     const content_max = diffContentWidth(cols);
@@ -130,7 +128,6 @@ pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, n
         writeCardLine(w, trunc, .warning) catch return out[0..fbs.end];
     }
 
-    writeCardFooter(w, if (is_write) "written" else "edited successfully", .success) catch return out[0..fbs.end];
     return out[0..fbs.end];
 }
 
@@ -1219,6 +1216,14 @@ fn writeCardHeader(writer: anytype, label: []const u8, subtitle: []const u8, ton
 /// (failure -> red, warning -> amber, diff -> cyan) so errors and diff
 /// hunks stay visually distinct without reintroducing a bordered rail.
 fn writeConnectorLine(writer: anytype, text: []const u8, tone: Tone) !void {
+    // Brand transcript: a result line says something the call line does
+    // not. A bare success marker and the shell's machine-readable trailers
+    // are bookkeeping, not results.
+    const bare = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, bare, "ok") or std.mem.eql(u8, bare, "completed") or
+        std.mem.eql(u8, bare, "[exit_code=0]") or
+        std.mem.startsWith(u8, bare, "[shell_result]") or
+        std.mem.startsWith(u8, bare, "[noOutputExpected=")) return;
     try writer.writeAll("  ");
     try writer.writeAll(repl_markdown.ANSI_DIM);
     try writer.writeAll(figures.CONNECTOR);
@@ -1490,15 +1495,16 @@ test "clipMiddleInto sanitizes then clips middle" {
 test "formatEditBlock shows the content a write added" {
     var out: [8192]u8 = undefined;
     const block = formatEditBlock(&out, "seed.txt", "", "BENCHTUI-CLOBBERED-SEED-13\n", 1, true);
-    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "Write(seed.txt)") != null);
     try testing.expect(std.mem.indexOf(u8, block, "BENCHTUI-CLOBBERED-SEED-13") != null);
-    try testing.expect(std.mem.indexOf(u8, block, "written") != null);
+    // No closing marker: the changed lines are the result.
+    try testing.expect(std.mem.indexOf(u8, block, "written") == null);
 }
 
 test "formatEditBlock still reports an empty write as a created file" {
     var out: [8192]u8 = undefined;
     const block = formatEditBlock(&out, "empty.txt", "", "", 1, true);
-    try testing.expect(std.mem.indexOf(u8, block, "WRITE") != null);
+    try testing.expect(std.mem.indexOf(u8, block, "Write(empty.txt)") != null);
     try testing.expect(std.mem.indexOf(u8, block, "new file created") != null);
 }
 
@@ -1634,10 +1640,22 @@ test "formatToolOutputBlock renders a flat bullet-and-connector transcript, not 
 test "writeConnectorLine result lines are indented two spaces before the connector" {
     var buf: [256]u8 = undefined;
     var fbs = std.Io.Writer.fixed(&buf);
-    try writeConnectorLine(&fbs, "ok", .success);
+    try writeConnectorLine(&fbs, "412 lines", .success);
     const out = buf[0..fbs.end];
     try testing.expect(std.mem.startsWith(u8, out, "  "));
     try testing.expect(std.mem.indexOf(u8, out, figures.CONNECTOR) != null);
+}
+
+test "writeConnectorLine drops bare success markers and shell trailers" {
+    var buf: [256]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&buf);
+    try writeConnectorLine(&fbs, "ok", .success);
+    try writeConnectorLine(&fbs, "[exit_code=0]", .neutral);
+    try writeConnectorLine(&fbs, "[shell_result] {\"schema_version\":1}", .neutral);
+    try testing.expectEqual(@as(usize, 0), fbs.end);
+    // A failing exit code is a result and stays.
+    try writeConnectorLine(&fbs, "[exit_code=2]", .failure);
+    try testing.expect(fbs.end > 0);
 }
 
 test "env_registry lists CLAUDE_CODE_SYNTAX_HIGHLIGHT" {

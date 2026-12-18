@@ -6198,20 +6198,11 @@ fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, 
     // Row 0 ("zcode vX") reads as the product identity and is bolded, the
     // same way the reference bolds "Claude Code" in its first info line;
     // rows 1-2 (model/provider, cwd) are dimmed secondary detail.
-    const row_is_bold = [3]bool{ true, false, false };
+    // Plain rows: repl_render's brand row painter recognises the mark and
+    // colours it, because transcript text is sanitised before painting.
     for (0..3) |i| {
         const glyph_row = figures.CONDENSED_LOGO_ROWS[i];
-        const rendered = if (color)
-            try std.fmt.allocPrint(allocator, "  {s}{s}{s}  {s}{s}{s}", .{
-                repl_markdown_mod.brandAccentAnsi(options),
-                glyph_row,
-                ANSI_RESET,
-                if (row_is_bold[i]) ANSI_BOLD else ANSI_DIM,
-                lines[i],
-                ANSI_RESET,
-            })
-        else
-            try std.fmt.allocPrint(allocator, "  {s}  {s}", .{ glyph_row, lines[i] });
+        const rendered = try std.fmt.allocPrint(allocator, " {s}  {s}", .{ glyph_row, lines[i] });
         defer allocator.free(rendered);
         try transcript.appendLine(allocator, rendered);
     }
@@ -10580,6 +10571,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // Collapsed in normal view, full dim block in transcript
                 // view. Gated behind the same thinking-summary toggle.
                 appendThinkingIndicator(allocator, &transcript, handler, options.show_transcript);
+            }
+            // Streaming already left a copy of the closing text in the
+            // transcript; the final answer replaces it rather than
+            // following it.
+            if (spinner_state.stream_persist_mark) |mark| {
+                if (std.mem.trim(u8, output, " \r\n\t").len > 0) transcript.truncateTo(allocator, mark);
+                spinner_state.stream_persist_mark = null;
             }
             try appendAssistantTranscriptOutput(allocator, &transcript, output);
             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");

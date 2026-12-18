@@ -2,6 +2,7 @@ const std = @import("std");
 const rt = @import("zcode_runtime");
 const clock = @import("../core/clock.zig");
 const repl_spinner_mod = @import("repl_spinner.zig");
+const repl_render_mod = @import("repl_render.zig");
 const repl_edit_mod = @import("repl_edit.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_tool_detail = @import("repl_tool_detail.zig");
@@ -378,10 +379,20 @@ pub fn replEndStream(ctx: *anyopaque) void {
     if (state.use_fullscreen and state.stream_transcript_len > 0) {
         if (state.transcript) |t| {
             if (state.transcript_allocator) |alloc| {
-                const text = state.stream_transcript_buf[0..state.stream_transcript_len];
-                var line_iter = std.mem.splitScalar(u8, text, '\n');
-                while (line_iter.next()) |line| {
-                    if (line.len > 0) t.appendLine(alloc, line) catch {};
+                // Persist the streamed text as an assistant block, so text
+                // that precedes a tool call reads like any other reply.
+                // Remember where the first such block of this stretch
+                // starts: if no tool call follows, the turn's final answer
+                // is appended as its own block and this copy is dropped
+                // (see `stream_persist_mark`).
+                const text = std.mem.trimEnd(u8, state.stream_transcript_buf[0..state.stream_transcript_len], "\r\n ");
+                if (text.len > 0) {
+                    if (state.stream_persist_mark == null) state.stream_persist_mark = t.end();
+                    separateTranscriptBlock(t, alloc);
+                    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockStartMarker()) catch {};
+                    var line_iter = std.mem.splitScalar(u8, text, '\n');
+                    while (line_iter.next()) |line| t.appendLine(alloc, line) catch {};
+                    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockEndMarker()) catch {};
                 }
             }
         }
@@ -587,10 +598,22 @@ const testing = std.testing;
 
 // -- Shared helpers --
 
+/// One blank row between transcript blocks (a reply, a tool call), unless
+/// the transcript is empty or already ends on a blank row.
+fn separateTranscriptBlock(t: *repl_spinner_mod.UiTranscript, alloc: std.mem.Allocator) void {
+    const items = t.lines.items;
+    if (items.len == 0 or items[items.len - 1].len == 0) return;
+    t.appendLine(alloc, "") catch {};
+}
+
 fn persistBlockToTranscript(state: *SpinnerState, block: []const u8) void {
+    // A tool block after streamed text makes that text part of the story:
+    // it must survive the end of the turn.
+    state.stream_persist_mark = null;
     if (!state.use_fullscreen) return;
     const t = state.transcript orelse return;
     const alloc = state.transcript_allocator orelse return;
+    separateTranscriptBlock(t, alloc);
     var line_iter = std.mem.splitScalar(u8, block, '\n');
     while (line_iter.next()) |line| {
         if (line.len == 0) continue;
