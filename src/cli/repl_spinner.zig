@@ -6,9 +6,14 @@ const http_common = @import("../providers/common.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const spinner_glyph = @import("../core/spinner_glyph.zig");
 const streaming_child = @import("../core/streaming_child.zig");
+const ui_theme = @import("../core/ui_theme.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 
 const SPINNER_FRAME_INTERVAL_NS: u64 = 120 * std.time.ns_per_ms;
+/// How often, at most, the frame is repainted while a reply streams in. Every
+/// repaint goes through the REPL's own renderer, so it is a whole frame; this
+/// keeps a fast stream at a few frames a second.
+pub const STREAM_REPAINT_INTERVAL_NS: i128 = 200 * std.time.ns_per_ms;
 const THINKING_INPUT_POLL_INTERVAL_NS: u64 = 8 * std.time.ns_per_ms;
 
 /// Gate the animated morph-glyph cycle. The reference cycles a 6-glyph
@@ -184,7 +189,11 @@ pub const LiveRedrawCallback = *const fn (ctx: *anyopaque, delta: i32) void;
 pub const SpinnerState = struct {
     mutex: std.Io.Mutex = .init,
     write_mutex: std.Io.Mutex = .init,
-    latest: [160]u8 = @splat(0),
+    /// Sized for the longest progress line the agent can emit
+    /// (`agent_history.emitProgressFmt` formats into 192 bytes), so a
+    /// "running tool Read: read <path>" line keeps the file name the
+    /// indicator shows.
+    latest: [192]u8 = @splat(0),
     latest_len: usize = 0,
     started_ns: i128 = 0,
     summary_items: [6][80]u8 = @splat(@splat(0)),
@@ -294,6 +303,42 @@ pub const SpinnerState = struct {
     /// double-count it.
     tip_buf: [200]u8 = @splat(0),
     tip_len: usize = 0,
+
+    /// How the working indicator paints itself, copied from the REPL's
+    /// options at turn start (`applyUiOptions`): the spinner thread has no
+    /// options of its own.
+    theme: ui_theme.ThemeName = .dark,
+    use_color: bool = true,
+    /// The legacy footer keeps two gutters and a separate status row, which
+    /// moves the composer up. See `composerTopRowFor`.
+    legacy_chrome: bool = false,
+    /// Transcript position (`UiTranscript.end()`) where the reply streaming
+    /// right now begins, or null between streams. Fullscreen only: the
+    /// streamed text lives in the transcript as an ordinary reply block from
+    /// its first byte, and `repl_agent.syncLiveStreamBlockLocked` rewrites
+    /// that block as the text grows. Guarded by `write_mutex`.
+    live_block_start: ?usize = null,
+    /// Streamed text has arrived that the screen does not show yet. Guarded
+    /// by `write_mutex`.
+    stream_dirty: bool = false,
+    /// When the frame was last repainted (`repl_agent.repaintTurnFrame`).
+    last_repaint_ns: i128 = 0,
+    /// The indicator glyph's frame counter.
+    indicator_frame: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// True while the spinner thread owns the indicator row.
+    indicator_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The composer's input row shows something the spinner painted there
+    /// (typed-ahead text or the queued-messages hint) and has to be cleared
+    /// once there is nothing to show.
+    input_row_painted: bool = false,
+    /// Inline mode: the reply has started writing on the indicator's line,
+    /// which was cleared for it first. Guarded by `write_mutex`.
+    inline_stream_open: bool = false,
+    /// A short-lived phrase that replaces the indicator's verb phrase until
+    /// `notice_until_ns` (Ctrl+B's "moving the command to the background").
+    notice_buf: [96]u8 = @splat(0),
+    notice_len: usize = 0,
+    notice_until_ns: i128 = 0,
 
     pub const StreamFilterState = struct {
         mode: enum { unknown, json, passthrough, skip_json_block } = .unknown,
@@ -523,6 +568,31 @@ pub const SpinnerState = struct {
         // Clear the previous turn's spinner tip; the main thread sets a fresh
         // one (if any) right after reset() via setTip.
         self.tip_len = 0;
+        self.live_block_start = null;
+        self.stream_dirty = false;
+        self.input_row_painted = false;
+        self.inline_stream_open = false;
+        self.notice_len = 0;
+    }
+
+    /// Copy what the indicator needs from the REPL's options: the theme, the
+    /// colour switch and which composer layout the renderer draws.
+    pub fn applyUiOptions(self: *SpinnerState, options: anytype) void {
+        self.theme = ui_theme.themeFromOptions(options);
+        self.use_color = repl_markdown.shouldUseColor(options);
+        // Mirrors repl_render's `compact_chrome` test.
+        const compact = @hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer;
+        self.legacy_chrome = !compact;
+    }
+
+    /// Show `text` in place of the indicator's verb phrase for `duration_ms`.
+    pub fn setNotice(self: *SpinnerState, text: []const u8, duration_ms: u64) void {
+        self.mutex.lock(rt.io) catch {};
+        defer self.mutex.unlock(rt.io);
+        const take = @min(text.len, self.notice_buf.len);
+        @memcpy(self.notice_buf[0..take], text[0..take]);
+        self.notice_len = take;
+        self.notice_until_ns = clock.nowNanos() + @as(i128, duration_ms) * std.time.ns_per_ms;
     }
 
     pub fn incrementToolCount(self: *SpinnerState) void {
@@ -550,6 +620,8 @@ pub const SpinnerState = struct {
     }
 
     pub fn update(self: *SpinnerState, message: []const u8) void {
+        var latest_buf: [192]u8 = undefined;
+        const latest = normalizeSummaryInto(message, &latest_buf);
         var normalized_buf: [80]u8 = undefined;
         const normalized = normalizeSummary(message, &normalized_buf);
         if (normalized.len == 0) return;
@@ -557,8 +629,8 @@ pub const SpinnerState = struct {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
 
-        self.latest_len = normalized.len;
-        @memcpy(self.latest[0..normalized.len], normalized);
+        self.latest_len = latest.len;
+        @memcpy(self.latest[0..latest.len], latest);
 
         // Dedupe by ACTION PREFIX across all current slots. The action
         // prefix is the text up to the first '|' (or the whole string
@@ -606,7 +678,7 @@ pub const SpinnerState = struct {
         @memcpy(self.summary_items[idx][0..normalized.len], normalized);
     }
 
-    pub fn latestText(self: *SpinnerState, out: *[160]u8) []const u8 {
+    pub fn latestText(self: *SpinnerState, out: *[192]u8) []const u8 {
         self.mutex.lock(rt.io) catch {};
         defer self.mutex.unlock(rt.io);
 
@@ -646,7 +718,7 @@ pub const SpinnerState = struct {
     }
 
     pub fn topicTitle(self: *SpinnerState, out: *[96]u8) []const u8 {
-        var latest_buf: [160]u8 = undefined;
+        var latest_buf: [192]u8 = undefined;
         const latest = self.latestText(&latest_buf);
         // Seed the spinner-verb picker with started_ns so the colourful
         // fallback verb stays stable for the whole turn but rotates on
@@ -726,7 +798,11 @@ pub const ThinkingSpinner = struct {
         self.bottom_margin_rows = bottom_margin_rows;
         if (!enabled or !canAnimateThinking()) return;
         self.done.store(false, .release);
-        self.thread = std.Thread.spawn(.{}, spinnerMain, .{ &self.done, state, fixed_input_border, bottom_margin_rows }) catch return;
+        state.indicator_active.store(true, .release);
+        self.thread = std.Thread.spawn(.{}, spinnerMain, .{ &self.done, state, fixed_input_border, bottom_margin_rows }) catch {
+            state.indicator_active.store(false, .release);
+            return;
+        };
         self.active = true;
     }
 
@@ -738,7 +814,12 @@ pub const ThinkingSpinner = struct {
         }
         self.thread = null;
         self.active = false;
-        clearSpinnerLine(self.fixed_input_border, self.bottom_margin_rows);
+        const legacy = if (self.state) |s| blk: {
+            s.indicator_active.store(false, .release);
+            s.input_row_painted = false;
+            break :blk s.legacy_chrome;
+        } else false;
+        clearSpinnerLine(self.fixed_input_border, self.bottom_margin_rows, legacy);
     }
 };
 
@@ -786,183 +867,157 @@ pub fn boundedLineSpacingRows(requested: usize) usize {
 }
 
 fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_border: bool, bottom_margin_rows: usize) void {
-    // Leading glyph: by default cycle the platform-aware morph set
-    // `·✢✳✶✻✽` forward then reversed (12 frames), matching the
-    // reference's SpinnerGlyph. A prior simplification collapsed this to
-    // a single static ● because the old breathing dot "felt like the
-    // text was moving"; the cycle is now gated behind
-    // ZCODE_STATIC_SPINNER_GLYPH=1 so that feedback can be honored
-    // without code changes. The static-fallback glyph is the same ●.
-    const reduced_motion = reducedMotionRequested();
-    const animated_glyph = animatedGlyphEnabled();
-    const glyph_set = currentGlyphSet();
-    const static_frame: []const u8 = "\xe2\x97\x8f"; // ● U+25CF BLACK CIRCLE
+    // The state carries the same margin (`SpinnerState.bottom_margin`), and
+    // the indicator reads it from there so every painter agrees.
+    _ = bottom_margin_rows;
+    const repl_agent = @import("repl_agent.zig");
 
-    var frame_idx: usize = 0;
-    const started_ns = state.startedTimestampNs();
+    // A whole frame first. The spinner also restarts when an approval or a
+    // question dialog closes, and whatever the dialog drew over the composer
+    // has to go before the indicator comes back.
+    if (fixed_input_border) repl_agent.repaintTurnFrame(state);
+
     while (!done.load(.acquire)) {
-        // During streaming, accumulate tokens then flush in readable batches
-        if (state.isStreaming()) {
-            // Poll for interrupt keys during streaming -- otherwise the user
-            // cannot cancel a long streaming response. Scroll events are tracked
-            // via scroll_offset_delta and applied after the turn completes.
-            pollInputDuringThinking(state);
-            // Clear the scroll_render_needed flag without re-rendering -- live
-            // re-render during streaming clears the visible streamed text.
-            _ = state.scroll_render_needed.swap(false, .acquire);
-            sleepWithInputPolling(done, state, SPINNER_FRAME_INTERVAL_NS);
-            frame_idx += 1;
-            if (frame_idx % 4 == 0) {
+        // Keys first: Esc and Ctrl+C must work in every state of the turn.
+        pollInputDuringThinking(state);
+        // A scroll is applied by the live redraw callback itself.
+        _ = state.scroll_render_needed.swap(false, .acquire);
+
+        if (fixed_input_border) {
+            // Fullscreen: the streamed reply is part of the transcript, so
+            // new text means a repaint of the frame through the renderer,
+            // and the indicator keeps its own row above the composer.
+            if (repl_agent.streamRepaintDue(state, clock.nowNanos())) repl_agent.repaintTurnFrame(state);
+            state.write_mutex.lock(rt.io) catch {};
+            paintIndicatorLocked(state);
+            state.write_mutex.unlock(rt.io);
+        } else if (state.isStreaming()) {
+            // Inline: the reply is written at the cursor, on the line the
+            // indicator would use. Flush it in readable batches and leave
+            // the line to the text until the stream ends.
+            if (state.indicator_frame.load(.monotonic) % 4 == 0) {
                 state.write_mutex.lock(rt.io) catch {};
                 if (state.stream_buf_len > 0) {
                     state.flushStreamBuf();
                     // flushStreamBuf stops at the last newline, so a reply
-                    // that has not produced one yet leaves the buffer full
-                    // and the screen empty. Show it anyway once the stream
-                    // goes quiet mid-line.
+                    // that has not produced one yet would leave the screen
+                    // empty. Show it anyway once the stream goes quiet.
                     state.repaintStalledStreamLine();
                 }
                 state.write_mutex.unlock(rt.io);
             }
-            continue;
+        } else {
+            state.write_mutex.lock(rt.io) catch {};
+            paintIndicatorLocked(state);
+            state.write_mutex.unlock(rt.io);
         }
 
-        // Clear the scroll_render_needed flag -- scroll is tracked via the
-        // offset delta and applied after the turn completes, preserving any
-        // content drawn directly to the screen.
-        _ = state.scroll_render_needed.swap(false, .acquire);
-
-        const base_glyph: []const u8 = if (reduced_motion)
-            spinner_glyph.REDUCED_MOTION_DOT
-        else if (animated_glyph)
-            spinner_glyph.frameGlyph(frame_idx, glyph_set)
-        else
-            static_frame;
-        var latest_buf: [160]u8 = undefined;
-        const latest_raw = state.latestText(&latest_buf);
-        // Append scroll indicator when user has scrolled during thinking
-        var scroll_hint_buf: [200]u8 = undefined;
-        const scroll_delta = state.scroll_offset_delta.load(.acquire);
-        var latest = if (scroll_delta != 0) blk: {
-            const abs_d: u32 = if (scroll_delta > 0) @intCast(scroll_delta) else @intCast(-scroll_delta);
-            break :blk std.fmt.bufPrint(&scroll_hint_buf, "{s} [scrolled {d} rows]", .{ latest_raw, abs_d }) catch latest_raw;
-        } else latest_raw;
-        // Surface a stuck-indicator label in the non-fullscreen path when
-        // the default spinner text has been running for >=5s with no
-        // tool activity and no stream yet (matches the fullscreen
-        // path in buildThinkingStatusLine).
-        const is_default_label = latest_raw.len == 0 or std.mem.eql(u8, latest_raw, "working") or std.mem.eql(u8, latest_raw, "thinking");
-        const now_ns = clock.nowNanos();
-        const elapsed_ms: u64 = if (now_ns > started_ns)
-            @intCast(@divTrunc((now_ns - started_ns), std.time.ns_per_ms))
-        else
-            0;
-
-        state.mutex.lock(rt.io) catch {};
-        const tool_count = state.tool_use_count;
-        const queued_count = state.prompt_queue_count;
-        const has_queued = state.queued_input_len > 0;
-        // r3-chrome-05: live output-token count for the reference's
-        // "\xe2\x86\x91 <tokens> tokens" spinner segment.
-        const live_tokens = state.stream_token_count;
-
-        // Rebind `latest` to a stuck-indicator when appropriate.
-        if (is_default_label and tool_count == 0 and elapsed_ms >= 5_000 and scroll_delta == 0) {
-            latest = "waiting for model response";
-        }
-        // Snapshot the raw bytes under the lock; flattening them into the one
-        // row the preview owns is pure and happens after the unlock, below.
-        var queued_raw_buf: [512]u8 = undefined;
-        const queued_raw_len = if (has_queued) @min(state.queued_input_len, queued_raw_buf.len) else 0;
-        if (queued_raw_len > 0) @memcpy(queued_raw_buf[0..queued_raw_len], state.queued_input[0..queued_raw_len]);
-        // Snapshot the passive spinner tip (Phase 14.13) under the same lock.
-        var tip_snap_buf: [200]u8 = undefined;
-        const tip_snap_len: usize = state.tip_len;
-        if (tip_snap_len > 0) @memcpy(tip_snap_buf[0..tip_snap_len], state.tip_buf[0..tip_snap_len]);
-        state.mutex.unlock(rt.io);
-        const tip_snap = tip_snap_buf[0..tip_snap_len];
-
-        // Leading-glyph color:
-        //   - Reduced motion: a calm flashing dot -- dim for the second half
-        //     of each 2s cycle (reducedMotionDim), lit otherwise. No stalled
-        //     drift (the reference returns early in this branch).
-        //   - Stalled (>=5s waiting on the model, no tool activity): drift
-        //     the glyph color from the theme accent toward error red as the
-        //     stall deepens (the reference's stalledIntensity). Truecolor SGR.
-        //   - Otherwise: the plain glyph.
-        const is_stalled = is_default_label and tool_count == 0 and elapsed_ms >= 5_000 and scroll_delta == 0;
-        var glyph_color_buf: [48]u8 = undefined;
-        const frame: []const u8 = if (reduced_motion) blk: {
-            if (spinner_glyph.reducedMotionDim(@intCast(elapsed_ms))) {
-                break :blk std.fmt.bufPrint(&glyph_color_buf, "\x1b[2m{s}\x1b[0m", .{base_glyph}) catch base_glyph;
-            }
-            break :blk base_glyph;
-        } else if (is_stalled) blk: {
-            const accent: spinner_glyph.Rgb = .{ .r = 87, .g = 105, .b = 247 };
-            const intensity = spinner_glyph.stalledIntensityPercent(@intCast(elapsed_ms), 5_000, 15_000);
-            const color = spinner_glyph.interpolateRgb(accent, spinner_glyph.ERROR_RED, intensity);
-            break :blk std.fmt.bufPrint(&glyph_color_buf, "\x1b[38;2;{d};{d};{d}m{s}\x1b[0m", .{ color.r, color.g, color.b, base_glyph }) catch base_glyph;
-        } else base_glyph;
-
-        var line_buf: [1536]u8 = undefined;
-        const line = if (fixed_input_border)
-            buildFixedSpinnerFrame(&line_buf, frame, latest, frame_idx, elapsed_ms, bottom_margin_rows, tool_count, queued_count, started_ns, live_tokens) catch return
-        else blk: {
-            if (tool_count > 0 and queued_count > 0) {
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} {s} \x1b[2m{d} tools | {d} queued | {d}.{d}s\x1b[0m\x1b[K", .{ frame, latest, tool_count, queued_count, elapsed_ms / 1000, (elapsed_ms % 1000) / 100 }) catch return;
-            } else if (tool_count > 0) {
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} {s} \x1b[2m{d} tools | {d}.{d}s\x1b[0m\x1b[K", .{ frame, latest, tool_count, elapsed_ms / 1000, (elapsed_ms % 1000) / 100 }) catch return;
-            } else if (queued_count > 0) {
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} {s} \x1b[2m{d} queued | {d}.{d}s\x1b[0m\x1b[K", .{ frame, latest, queued_count, elapsed_ms / 1000, (elapsed_ms % 1000) / 100 }) catch return;
-            } else if (tip_snap.len > 0) {
-                // Quiet path with a tip: append it dim and inline so the
-                // single-line carriage-return repaint model stays intact (a
-                // separate persistent tip row would fight the \r overwrite).
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} {s} \x1b[2m{d}.{d}s | tip: {s}\x1b[0m\x1b[K", .{ frame, latest, elapsed_ms / 1000, (elapsed_ms % 1000) / 100, tip_snap }) catch return;
-            } else if (is_default_label and !is_stalled and scroll_delta == 0) {
-                // r3-chrome-05: the reference's idle-turn spinner line --
-                // "<Verb>\xe2\x80\xa6 (Ns \xc2\xb7 \xe2\x86\x91 N tokens \xc2\xb7
-                // esc to interrupt)" -- replaces the bare "N.Ns" timer once
-                // there is no more specific tool/queue/tip/stalled status to
-                // show. `started_ns` seeds the verb so it stays stable for
-                // the whole turn (getSpinnerVerb's contract).
-                var spin_buf: [128]u8 = undefined;
-                const spin_text = formatSpinnerLine(&spin_buf, getSpinnerVerb(started_ns), elapsed_ms / 1000, live_tokens);
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} \x1b[2m{s}\x1b[0m\x1b[K", .{ frame, spin_text }) catch return;
-            } else {
-                break :blk std.fmt.bufPrint(&line_buf, "\r{s} {s} \x1b[2m{d}.{d}s\x1b[0m\x1b[K", .{ frame, latest, elapsed_ms / 1000, (elapsed_ms % 1000) / 100 }) catch return;
-            }
-        };
-        state.write_mutex.lock(rt.io) catch {};
-        _ = std.c.write(std.Io.File.stdout().handle, (line).ptr, (line).len);
-        // Show queued input text in the input area during thinking
-        if (fixed_input_border and has_queued) {
-            const rows = terminalRows();
-            const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-            const input_row = if (rows > margin + 2) rows - margin - 2 else 1;
-            // One row, whatever is in the buffer: a take-back joins the
-            // queued entries with newlines, and this is written at an
-            // absolute position on a row the composer owns, so an LF or an
-            // over-wide line would land the rest of the text on the status
-            // row below -- every frame until the turn ends.
-            var queued_preview_buf: [384]u8 = undefined;
-            const queued_preview = buildOneRowPreview(
-                &queued_preview_buf,
-                queued_raw_buf[0..queued_raw_len],
-                queuedPreviewCols(terminalCols()),
-            );
-            var qbuf: [512]u8 = undefined;
-            const qline = std.fmt.bufPrint(&qbuf, "\x1b7\x1b[{d};3H\x1b[36m{s}\x1b[0m\x1b[K\x1b8", .{ input_row, queued_preview }) catch "";
-            if (qline.len > 0) _ = std.c.write(std.Io.File.stdout().handle, (qline).ptr, (qline).len);
-        }
-        state.write_mutex.unlock(rt.io);
-
-        frame_idx += 1;
-
-        pollInputDuringThinking(state);
-
+        _ = state.indicator_frame.fetchAdd(1, .monotonic);
         sleepWithInputPolling(done, state, SPINNER_FRAME_INTERVAL_NS);
     }
+}
+
+/// The working indicator's glyph for this frame: the platform's morph set
+/// cycling forward and back, a single dot when the cycle is switched off
+/// (`ZCODE_STATIC_SPINNER_GLYPH`), and a dot that dims every other second
+/// under reduced motion.
+const IndicatorGlyph = struct { text: []const u8, dim: bool = false };
+
+fn indicatorGlyph(frame_idx: usize, elapsed_ms: u64) IndicatorGlyph {
+    if (reducedMotionRequested()) {
+        return .{
+            .text = spinner_glyph.REDUCED_MOTION_DOT,
+            .dim = spinner_glyph.reducedMotionDim(@intCast(@min(elapsed_ms, std.math.maxInt(u32)))),
+        };
+    }
+    if (!animatedGlyphEnabled()) return .{ .text = spinner_glyph.REDUCED_MOTION_DOT };
+    return .{ .text = spinner_glyph.frameGlyph(frame_idx, currentGlyphSet()) };
+}
+
+/// Paint the working indicator: one row directly above the composer in
+/// fullscreen, the current line inline. In fullscreen the composer's input
+/// row also shows what the user is typing ahead, or that messages are
+/// queued, because the composer itself is not reading keys while a turn
+/// runs. Caller holds `write_mutex`.
+pub fn paintIndicatorLocked(state: *SpinnerState) void {
+    const now_ns = clock.nowNanos();
+    const started_ns = state.startedTimestampNs();
+    const elapsed_ms: u64 = if (now_ns > started_ns)
+        @intCast(@divTrunc(now_ns - started_ns, std.time.ns_per_ms))
+    else
+        0;
+
+    var latest_buf: [192]u8 = undefined;
+    const latest = state.latestText(&latest_buf);
+
+    // Snapshot what the user typed and queued under the lock; everything
+    // after this is pure.
+    var draft_buf: [512]u8 = undefined;
+    var notice_buf: [96]u8 = undefined;
+    state.mutex.lock(rt.io) catch {};
+    const queued_count = state.prompt_queue_count;
+    const draft_len = @min(state.queued_input_len, draft_buf.len);
+    @memcpy(draft_buf[0..draft_len], state.queued_input[0..draft_len]);
+    const notice_len: usize = if (state.notice_len > 0 and now_ns < state.notice_until_ns) state.notice_len else 0;
+    @memcpy(notice_buf[0..notice_len], state.notice_buf[0..notice_len]);
+    state.mutex.unlock(rt.io);
+
+    const cancelling = state.cancel_requested.load(.acquire);
+    var phrase_buf: [128]u8 = undefined;
+    var phrase = indicatorPhrase(latest, &phrase_buf);
+    if (notice_len > 0) phrase = .{ .text = notice_buf[0..notice_len] };
+    if (cancelling) phrase = .{ .text = "Interrupting" ++ PREVIEW_ELLIPSIS };
+
+    const glyph = indicatorGlyph(state.indicator_frame.load(.monotonic), elapsed_ms);
+    const cols = terminalCols();
+    var row_buf: [768]u8 = undefined;
+    const row = buildIndicatorRow(&row_buf, cols, .{
+        .glyph = glyph.text,
+        .glyph_dim = glyph.dim,
+        .phrase = phrase.text,
+        .detail = phrase.detail,
+        .elapsed_ms = elapsed_ms,
+        .queued = queued_count,
+        .queue_full = queued_count >= SpinnerState.MAX_QUEUED_PROMPTS and draft_len > 0,
+        .hint = if (cancelling) "ctrl+c to force quit" else "esc to interrupt",
+    }, state.theme, state.use_color);
+
+    const stdout_handle = std.Io.File.stdout().handle;
+    var seq_buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&seq_buf);
+    if (!state.use_fullscreen) {
+        w.print("\r{s}\x1b[K", .{row}) catch return;
+        const line = w.buffered();
+        _ = std.c.write(stdout_handle, line.ptr, line.len);
+        return;
+    }
+
+    const top = composerTopRowFor(terminalRows(), state.bottom_margin, state.legacy_chrome);
+    w.print("\x1b7\x1b[{d};1H\x1b[2K{s}", .{ indicatorRowFor(top), row }) catch return;
+
+    // The input row: typed-ahead text first (a take-back puts several
+    // newline-joined messages there, so it is flattened to one row), then
+    // the queued hint, else take back whatever was painted there before.
+    const input_row = top + 1;
+    if (draft_len > 0) {
+        var preview_buf: [384]u8 = undefined;
+        const preview = buildOneRowPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
+        w.print("\x1b[{d};3H\x1b[K{s}", .{ input_row, preview }) catch return;
+        state.input_row_painted = true;
+    } else if (queued_count > 0) {
+        var hint_buf: [96]u8 = undefined;
+        const hint = queuedMessagesHint(&hint_buf, queued_count);
+        const dim = if (state.use_color) ui_theme.ansi(state.theme, .dim) else "";
+        const reset = if (state.use_color) ui_theme.ansi(state.theme, .reset) else "";
+        w.print("\x1b[{d};3H\x1b[K{s}{s}{s}", .{ input_row, dim, hint, reset }) catch return;
+        state.input_row_painted = true;
+    } else if (state.input_row_painted) {
+        w.print("\x1b[{d};3H\x1b[K", .{input_row}) catch return;
+        state.input_row_painted = false;
+    }
+    w.writeAll("\x1b8") catch return;
+    const seq = w.buffered();
+    _ = std.c.write(stdout_handle, seq.ptr, seq.len);
 }
 
 fn sleepWithInputPolling(done: *std.atomic.Value(bool), state: *SpinnerState, duration_ns: u64) void {
@@ -1082,10 +1137,10 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     // is read by the `streaming_child.run` loop that is driving the command.
     if (byte[0] == 0x02) {
         streaming_child.requestBackground();
-        state.write_mutex.lock(rt.io) catch {};
-        const msg = "\r\x1b[2K\x1b[33m[moving the command to the background]\x1b[0m\n";
-        _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
-        state.write_mutex.unlock(rt.io);
+        // Said on the indicator row, which is the one place a turn's status
+        // lives: a line written at the cursor lands wherever the last paint
+        // left it, over the composer or the status line.
+        state.setNotice("Moving the command to the background" ++ PREVIEW_ELLIPSIS, 2_000);
         return;
     }
 
@@ -1160,12 +1215,11 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                 state.mutex.unlock(rt.io);
                 if (took_back) {
                     // Nothing is pending any more, so the main loop must
-                    // not be told a queued prompt is waiting for it.
+                    // not be told a queued prompt is waiting for it. The
+                    // text is back on the composer's input row, which the
+                    // indicator repaints on its next frame; that is the
+                    // whole notice.
                     state.queued_input_submitted.store(false, .release);
-                    const msg = "\r\x1b[2K\x1b[36m[queue taken back into the input]\x1b[0m";
-                    state.write_mutex.lock(rt.io) catch {};
-                    _ = std.c.write(std.Io.File.stdout().handle, msg.ptr, msg.len);
-                    state.write_mutex.unlock(rt.io);
                     return;
                 }
             }
@@ -1240,6 +1294,13 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                     state.scroll_render_needed.store(true, .release);
                     if (redraw_ctx != null and redraw_fn != null) {
                         redraw_fn.?(redraw_ctx.?, scroll_change);
+                        // The redraw is a whole frame: put the indicator
+                        // back at once rather than a frame later.
+                        if (state.indicator_active.load(.acquire)) {
+                            state.write_mutex.lock(rt.io) catch {};
+                            paintIndicatorLocked(state);
+                            state.write_mutex.unlock(rt.io);
+                        }
                     }
                 }
             }
@@ -1249,12 +1310,14 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     // If cancel already requested, Ctrl+C forces immediate exit
     if (state.cancel_requested.load(.acquire)) {
         if (is_cancel_key) {
+            // Leave the alternate screen first, so the one line that says
+            // what happened is written where it stays readable.
             state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[31m[force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[31m[force exit]\x1b[0m\n").len);
-            state.write_mutex.unlock(rt.io);
             const stdout_h = std.Io.File.stdout().handle;
             _ = std.c.write(stdout_h, ("\x1b[?1049l").ptr, ("\x1b[?1049l").len);
-            _ = std.c.write(stdout_h, ("\x1b[0m\n").ptr, ("\x1b[0m\n").len);
+            const msg = "\r\x1b[2K\x1b[0mzcode quit before the turn ended\n";
+            _ = std.c.write(stdout_h, msg.ptr, msg.len);
+            state.write_mutex.unlock(rt.io);
             _ = std.process.run(std.heap.page_allocator, rt.io, .{
                 .argv = &.{ "stty", "sane" },
                 .stdout_limit = .limited(64),
@@ -1297,9 +1360,15 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         // Esc / Ctrl+C is a hard interrupt: record the reason so the agent
         // loop's abort path emits the interruption message (task 22.1).
         http_common.requestCancel(.hard);
-        state.write_mutex.lock(rt.io) catch {};
-        _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").ptr, ("\r\x1b[2K\x1b[33m[cancelled - press Ctrl+C to force exit]\x1b[0m\n").len);
-        state.write_mutex.unlock(rt.io);
+        // The indicator says "Interrupting…" and offers the force quit from
+        // its next frame on (`paintIndicatorLocked` reads the flag); paint
+        // it now so the key is answered at once. Inline, a streaming reply
+        // owns the current line, so it waits for the next frame there.
+        if (state.indicator_active.load(.acquire) and (state.use_fullscreen or !state.isStreaming())) {
+            state.write_mutex.lock(rt.io) catch {};
+            paintIndicatorLocked(state);
+            state.write_mutex.unlock(rt.io);
+        }
         return;
     }
 
@@ -1312,7 +1381,6 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         // drains them in order after the current turn completes.
         state.mutex.lock(rt.io) catch {};
         const pushed = state.enqueuePromptFromBufferLocked();
-        const depth = state.prompt_queue_count;
         state.mutex.unlock(rt.io);
 
         if (pushed) {
@@ -1328,18 +1396,11 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                 @backingInt(http_common.CancelReason.submit_interrupt),
                 .release,
             );
-            var msg_buf: [64]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "\r\x1b[2K\x1b[36m[queued: {d} pending]\x1b[0m", .{depth}) catch "\r\x1b[2K\x1b[36m[queued]\x1b[0m";
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, (msg).ptr, (msg).len);
-            state.write_mutex.unlock(rt.io);
-        } else if (state.queued_input_len > 0) {
-            // Buffer had content but queue is full -- let the user know
-            // their newest prompt was rejected rather than silently dropped.
-            state.write_mutex.lock(rt.io) catch {};
-            _ = std.c.write(std.Io.File.stdout().handle, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").ptr, ("\r\x1b[2K\x1b[33m[queue full, max 8 pending]\x1b[0m").len);
-            state.write_mutex.unlock(rt.io);
         }
+        // No line of its own for either outcome: the indicator counts the
+        // queue ("1 queued", "8 queued, full" while a rejected message is
+        // still in the box) and the composer row says a message is waiting,
+        // from the next frame on.
     } else if (byte[0] == 0x15) {
         // "`Ctrl+U` | Delete from cursor to line start"
         // (code.claude.com/docs/en/interactive-mode). It has to work while a
@@ -1366,36 +1427,30 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
     }
 }
 
-pub fn clearSpinnerLine(fixed_input_border: bool, bottom_margin_rows: usize) void {
+pub fn clearSpinnerLine(fixed_input_border: bool, bottom_margin_rows: usize, legacy_chrome: bool) void {
     if (!fixed_input_border) {
         const clear_seq = "\r\x1b[2K\r";
         _ = std.c.write(std.Io.File.stdout().handle, (clear_seq).ptr, (clear_seq).len);
         return;
     }
 
-    const thinking_row = thinkingRow(bottom_margin_rows);
+    // The indicator row, and whatever the indicator painted on the
+    // composer's input row (from column 3, so the prompt glyph stays).
+    const top = composerTopRowFor(terminalRows(), bottom_margin_rows, legacy_chrome);
     var seq_buf: [96]u8 = undefined;
-    const clear_seq = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K\x1b8", .{thinking_row}) catch return;
+    const clear_seq = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K\x1b[{d};3H\x1b[K\x1b8", .{ indicatorRowFor(top), top + 1 }) catch return;
     _ = std.c.write(std.Io.File.stdout().handle, (clear_seq).ptr, (clear_seq).len);
 }
 
-/// Mirror of the renderer's input-box layout math so the spinner can
-/// place the "thinking" line one row above the composer's top border
-/// instead of landing on the input text row. Assumes the input box is
-/// a single text line (true during turns, when the prompt was just
-/// submitted); multi-line queued input nudges the thinking line by at
-/// most one row and is acceptable.
-fn thinkingRow(bottom_margin_rows: usize) usize {
-    return composerTopRow(bottom_margin_rows) -| 1;
-}
-
-/// Row index of the composer's top border (" ask zcode  exec "). The
-/// streaming painter in repl_agent uses this to bound the scroll
-/// region so chat text never bleeds into the input box's chrome.
-pub fn composerTopRow(bottom_margin_rows: usize) usize {
-    const rows = terminalRows();
+/// Row of the composer's top rule, mirroring the renderer's layout
+/// (`repl_render.renderFullScreenInternal`) for the one-row composer a turn
+/// leaves behind. The brand chrome is the rule, the input row, the lower
+/// rule and the status line on the last usable row; the legacy footer adds a
+/// gutter above and below its footer and a separate status row.
+pub fn composerTopRowFor(rows: usize, bottom_margin_rows: usize, legacy_chrome: bool) usize {
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
+    if (!legacy_chrome) return if (status_row > 3) status_row - 3 else 1;
     const chrome_gutter: usize = if (rows >= 14) 1 else 0;
     const footer_row = if (status_row > chrome_gutter + 1) status_row - chrome_gutter - 1 else 1;
     const input_bottom_row = if (footer_row > chrome_gutter + 1) footer_row - chrome_gutter - 1 else 1;
@@ -1403,139 +1458,214 @@ pub fn composerTopRow(bottom_margin_rows: usize) usize {
     return if (input_bottom_row > 2) input_bottom_row - 2 else 1;
 }
 
-fn buildFixedSpinnerFrame(
-    out: *[1536]u8,
-    frame: []const u8,
-    latest: []const u8,
-    frame_idx: usize,
-    elapsed_ms: u64,
-    bottom_margin_rows: usize,
-    tool_count: usize,
-    queued_count: usize,
-    verb_seed: i128,
-    tokens: usize,
-) ![]const u8 {
-    const cols = terminalCols();
-    const thinking_row = thinkingRow(bottom_margin_rows);
-    var status_buf: [768]u8 = undefined;
-    const status = buildThinkingStatusLine(&status_buf, cols, frame, frame_idx, elapsed_ms, latest, tool_count, queued_count, verb_seed, tokens);
-    return std.fmt.bufPrint(out, "\x1b7\x1b[{d};1H\x1b[2K{s}\x1b8", .{ thinking_row, status });
+/// The working indicator's row: directly above the composer's top rule,
+/// which is the row of air the renderer leaves under the transcript.
+pub fn indicatorRowFor(composer_top_row: usize) usize {
+    return @max(@as(usize, 1), composer_top_row -| 1);
 }
 
-fn buildThinkingStatusLine(out: []u8, cols: usize, frame: []const u8, frame_idx: usize, elapsed_ms: u64, latest: []const u8, tool_count: usize, queued_count: usize, verb_seed: i128, tokens: usize) []const u8 {
-    var pulse_buf: [64]u8 = undefined;
-    const pulse = buildActivityPulse(&pulse_buf, frame_idx);
+/// What the working indicator says.
+pub const IndicatorPhrase = struct {
+    /// A short verb phrase in plain text: "Working…", "Reading calc.py…".
+    text: []const u8,
+    /// More about it, shown inside the muted parenthesis after the time.
+    detail: []const u8 = "",
+};
+
+const ELLIPSIS = PREVIEW_ELLIPSIS;
+const MIDDOT_SEP = " \xc2\xb7 ";
+
+/// Turn the agent's latest progress line into the indicator's phrase. It
+/// names what is happening when the progress line says so (a tool call, a
+/// retry wait) and is "Working…" otherwise. Never a provider or a model name:
+/// those belong to the status line. `out` backs the returned text.
+pub fn indicatorPhrase(latest: []const u8, out: []u8) IndicatorPhrase {
+    const tool_prefix = "running tool ";
+    if (std.mem.startsWith(u8, latest, tool_prefix)) {
+        const rest = latest[tool_prefix.len..];
+        const sep = std.mem.find(u8, rest, ": ");
+        const name = std.mem.trim(u8, if (sep) |i| rest[0..i] else rest, " ");
+        const summary = if (sep) |i| rest[i + 2 ..] else "";
+        return .{ .text = toolPhrase(out, name, summary) };
+    }
+    const parallel_suffix = " read-only tools in parallel";
+    if (std.mem.startsWith(u8, latest, "running ") and std.mem.endsWith(u8, latest, parallel_suffix)) {
+        const count = latest["running ".len .. latest.len - parallel_suffix.len];
+        return .{ .text = std.fmt.bufPrint(out, "Running {s} tools" ++ ELLIPSIS, .{count}) catch "Working" ++ ELLIPSIS };
+    }
+    // The provider's retry line: "Waiting for API response · next try in 3s
+    // · attempt 2 · esc to interrupt". The countdown and the attempt go in
+    // the parenthesis; the indicator adds its own "esc to interrupt".
+    const retry_prefix = "Waiting for API response";
+    if (std.mem.startsWith(u8, latest, retry_prefix)) {
+        var detail = latest[retry_prefix.len..];
+        if (std.mem.startsWith(u8, detail, MIDDOT_SEP)) detail = detail[MIDDOT_SEP.len..];
+        if (std.mem.endsWith(u8, detail, "esc to interrupt")) detail = detail[0 .. detail.len - "esc to interrupt".len];
+        if (std.mem.endsWith(u8, detail, MIDDOT_SEP)) detail = detail[0 .. detail.len - MIDDOT_SEP.len];
+        return .{ .text = "Waiting for the API" ++ ELLIPSIS, .detail = std.mem.trim(u8, detail, " ") };
+    }
+    if (std.mem.startsWith(u8, latest, "unattended retry")) return .{ .text = "Waiting for the API" ++ ELLIPSIS };
+    if (std.mem.startsWith(u8, latest, "waiting for ") and std.mem.find(u8, latest, "background command") != null) {
+        return .{ .text = "Waiting for background commands" ++ ELLIPSIS };
+    }
+    if (std.mem.endsWith(u8, latest, "memories...")) return .{ .text = "Updating memory" ++ ELLIPSIS };
+    if (std.mem.find(u8, latest, "switching to fallback") != null) return .{ .text = "Switching to the fallback model" ++ ELLIPSIS };
+    return .{ .text = "Working" ++ ELLIPSIS };
+}
+
+fn isToolNamed(name: []const u8, comptime names: []const []const u8) bool {
+    inline for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// The phrase for a tool call. `summary` is what
+/// `agent_tools.summarizeToolCallForProgress` made of the call ("read
+/// /src/calc.py", "fetch https://...", a shell description).
+fn toolPhrase(out: []u8, name: []const u8, summary: []const u8) []const u8 {
+    if (isToolNamed(name, &.{ "Read", "file_read", "read" })) return verbOn(out, "Reading", baseName(argAfter(summary, "read ")));
+    if (isToolNamed(name, &.{ "Write", "file_write", "write" })) return verbOn(out, "Writing", baseName(argAfter(summary, "write ")));
+    if (isToolNamed(name, &.{ "Edit", "file_edit", "edit", "MultiEdit", "multi_edit" })) return verbOn(out, "Editing", baseName(argAfter(summary, "edit ")));
+    if (isToolNamed(name, &.{ "Glob", "glob", "Grep", "grep" })) return "Searching" ++ ELLIPSIS;
+    if (isToolNamed(name, &.{ "WebSearch", "web_search" })) return "Searching the web" ++ ELLIPSIS;
+    if (isToolNamed(name, &.{ "WebFetch", "web_fetch", "HttpRequest", "http_request" })) return verbOn(out, "Fetching", hostOf(argAfter(summary, "fetch ")));
+    if (isToolNamed(name, &.{ "TodoWrite", "todo_write" })) return "Updating the todo list" ++ ELLIPSIS;
+    if (name.len == 0) return "Working" ++ ELLIPSIS;
+    return std.fmt.bufPrint(out, "Running {s}" ++ ELLIPSIS, .{name}) catch "Working" ++ ELLIPSIS;
+}
+
+/// "Reading calc.py…", or "Reading…" when the object is unknown.
+fn verbOn(out: []u8, verb: []const u8, object: []const u8) []const u8 {
+    if (object.len == 0) return std.fmt.bufPrint(out, "{s}" ++ ELLIPSIS, .{verb}) catch verb;
+    return std.fmt.bufPrint(out, "{s} {s}" ++ ELLIPSIS, .{ verb, object }) catch verb;
+}
+
+/// The argument after `prefix` in a progress summary, or "" when the summary
+/// is not that shape. The summarizer's no-path fallbacks ("read file",
+/// "write file", "edit file") name no file either.
+fn argAfter(summary: []const u8, prefix: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, summary, prefix)) return "";
+    const arg = std.mem.trim(u8, summary[prefix.len..], " ");
+    return if (std.mem.eql(u8, arg, "file")) "" else arg;
+}
+
+fn baseName(path: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    const slash = std.mem.findScalarLast(u8, trimmed, '/') orelse return trimmed;
+    return trimmed[slash + 1 ..];
+}
+
+fn hostOf(url: []const u8) []const u8 {
+    var rest = url;
+    if (std.mem.find(u8, rest, "://")) |i| rest = rest[i + 3 ..];
+    const end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+    return rest[0..end];
+}
+
+/// Elapsed turn time as the indicator shows it: "12s", "3m 4s", "1h 2m".
+pub fn formatElapsed(out: []u8, elapsed_ms: u64) []const u8 {
     const secs = elapsed_ms / 1000;
-    const tenths = (elapsed_ms % 1000) / 100;
+    if (secs < 60) return std.fmt.bufPrint(out, "{d}s", .{secs}) catch "";
+    if (secs < 3600) return std.fmt.bufPrint(out, "{d}m {d}s", .{ secs / 60, secs % 60 }) catch "";
+    return std.fmt.bufPrint(out, "{d}h {d}m", .{ secs / 3600, (secs % 3600) / 60 }) catch "";
+}
 
-    // If no tool has fired and the spinner has been running for more than
-    // 5 seconds with the default label, the turn is almost certainly
-    // waiting on slow provider prefill (common with large local models
-    // + big tool-result context). Surface a clearer message so users
-    // can distinguish "the model is computing" from "zcode is stuck".
-    const is_default = latest.len == 0 or std.mem.eql(u8, latest, "working");
-    const stalled = is_default and tool_count == 0 and secs >= 5;
-    const label = if (stalled)
-        "waiting for model response"
-    else if (is_default)
-        "thinking"
+/// The composer row's note while messages wait in the queue and nothing is
+/// being typed: "1 message queued · ↑ to edit".
+pub fn queuedMessagesHint(out: []u8, count: usize) []const u8 {
+    return std.fmt.bufPrint(out, "{d} message{s} queued" ++ MIDDOT_SEP ++ "\xe2\x86\x91 to edit", .{
+        count,
+        if (count == 1) "" else "s",
+    }) catch "";
+}
+
+/// Everything one indicator row shows.
+pub const IndicatorRow = struct {
+    glyph: []const u8,
+    /// The reduced-motion dot's dim half-cycle.
+    glyph_dim: bool = false,
+    phrase: []const u8,
+    detail: []const u8 = "",
+    elapsed_ms: u64 = 0,
+    queued: usize = 0,
+    queue_full: bool = false,
+    hint: []const u8 = "esc to interrupt",
+};
+
+/// The working indicator, styled: a mint glyph, the verb phrase in plain
+/// text, then a muted "(12s · esc to interrupt)". Cut to `cols - 1` cells so
+/// the last column is never written: what does not fit goes in order of
+/// importance -- the detail and the queue count, then the hint, then the
+/// end of the phrase. Colour comes from the theme roles only.
+pub fn buildIndicatorRow(out: []u8, cols: usize, row: IndicatorRow, theme: ui_theme.ThemeName, use_color: bool) []const u8 {
+    const max_cells = if (cols > 1) cols - 1 else cols;
+    var time_buf: [32]u8 = undefined;
+    const time = formatElapsed(&time_buf, row.elapsed_ms);
+    var queued_buf: [32]u8 = undefined;
+    const queued: []const u8 = if (row.queued == 0)
+        ""
     else
-        latest;
+        std.fmt.bufPrint(&queued_buf, "{d} queued{s}", .{ row.queued, if (row.queue_full) ", full" else "" }) catch "";
 
-    // layout: "<frame> <pulse> <label>  <tools> <queued> <timer>"
-    const frame_vis: usize = 2;
-    const pulse_vis: usize = pulseVisualWidth(pulse);
-    const timer_vis: usize = 8;
-    const tools_vis: usize = if (tool_count > 0) 12 else 0; // " | N tools"
-    const queued_vis: usize = if (queued_count > 0) 14 else 0; // " | N queued"
-    const overhead = frame_vis + pulse_vis + timer_vis + tools_vis + queued_vis;
-    const max_label_cols = if (cols > overhead + 1) cols - overhead - 1 else 0;
-
-    const truncated_label = if (label.len > max_label_cols) label[0..max_label_cols] else label;
-
-    // Render the status line segment by segment. Fourteen combinations
-    // of tool_count + queued_count are possible but all reduce to
-    // "start with label + tools?, optional '| N queued', then timer".
-    var line_buf: [768]u8 = undefined;
-    const full = blk: {
-        if (tool_count > 0 and queued_count > 0) {
-            break :blk std.fmt.bufPrint(&line_buf, "\x1b[2m{s}\x1b[0m {s} {s} \x1b[2m| {d} tools | {d} queued | {d}.{d}s\x1b[0m", .{ frame, pulse, truncated_label, tool_count, queued_count, secs, tenths }) catch "thinking";
-        }
-        if (tool_count > 0) {
-            break :blk std.fmt.bufPrint(&line_buf, "\x1b[2m{s}\x1b[0m {s} {s} \x1b[2m| {d} tools | {d}.{d}s\x1b[0m", .{ frame, pulse, truncated_label, tool_count, secs, tenths }) catch "thinking";
-        }
-        if (queued_count > 0) {
-            break :blk std.fmt.bufPrint(&line_buf, "\x1b[2m{s}\x1b[0m {s} {s} \x1b[2m| {d} queued | {d}.{d}s\x1b[0m", .{ frame, pulse, truncated_label, queued_count, secs, tenths }) catch "thinking";
-        }
-        if (is_default and !stalled) {
-            // r3-chrome-05: the reference's idle-turn line -- a colourful
-            // verb (getSpinnerVerb, seeded off the turn's start so it stays
-            // stable while this composer's spinner ticks) plus elapsed
-            // time, live token count, and the "esc to interrupt" reminder --
-            // replaces the plain "thinking  N.Ns" default.
-            var spin_buf: [128]u8 = undefined;
-            const spin_text = formatSpinnerLine(&spin_buf, getSpinnerVerb(verb_seed), secs, tokens);
-            break :blk std.fmt.bufPrint(&line_buf, "\x1b[2m{s}\x1b[0m {s} \x1b[2m{s}\x1b[0m", .{ frame, pulse, spin_text }) catch "thinking";
-        }
-        break :blk std.fmt.bufPrint(&line_buf, "\x1b[2m{s}\x1b[0m {s} {s}  \x1b[2m{d}.{d}s\x1b[0m", .{ frame, pulse, truncated_label, secs, tenths }) catch "thinking";
-    };
-    const draw_cols = if (cols > 1) cols - 1 else cols;
-    const max_take = @min(draw_cols, out.len);
-    const take = @min(max_take, full.len);
-    if (take > 0) {
-        @memcpy(out[0..take], full[0..take]);
+    var paren_buf: [256]u8 = undefined;
+    var paren: []const u8 = "";
+    var level: usize = 0;
+    while (level <= 2) : (level += 1) {
+        paren = joinIndicatorDetail(&paren_buf, &.{
+            time,
+            if (level == 0) row.detail else "",
+            if (level == 0) queued else "",
+            if (level <= 1) row.hint else "",
+        });
+        if (3 + wcwidth.displayWidth(row.phrase) + 1 + wcwidth.displayWidth(paren) <= max_cells) break;
     }
-    return out[0..take];
+    var paren_cells = wcwidth.displayWidth(paren);
+    // glyph + space, phrase, space + parenthesis.
+    if (2 + 1 + paren_cells > max_cells) {
+        paren = "";
+        paren_cells = 0;
+    }
+    const phrase_room = max_cells -| (2 + (if (paren.len > 0) paren_cells + 1 else 0));
+    var phrase_buf: [256]u8 = undefined;
+    const phrase = if (wcwidth.displayWidth(row.phrase) > phrase_room)
+        buildOneRowPreview(&phrase_buf, row.phrase, phrase_room)
+    else
+        row.phrase;
+
+    const accent = if (use_color) ui_theme.ansi(theme, .brand_accent) else "";
+    const dim = if (use_color) ui_theme.ansi(theme, .dim) else "";
+    const reset = if (use_color) ui_theme.ansi(theme, .reset) else "";
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll(accent) catch return w.buffered();
+    if (row.glyph_dim) w.writeAll(dim) catch return w.buffered();
+    w.writeAll(row.glyph) catch return w.buffered();
+    w.writeAll(reset) catch return w.buffered();
+    if (max_cells < 3) return w.buffered();
+    w.writeByte(' ') catch return w.buffered();
+    w.writeAll(phrase) catch return w.buffered();
+    if (paren.len > 0) {
+        w.writeByte(' ') catch return w.buffered();
+        w.writeAll(dim) catch return w.buffered();
+        w.writeAll(paren) catch return w.buffered();
+        w.writeAll(reset) catch return w.buffered();
+    }
+    return w.buffered();
 }
 
-/// Compute the visual (printable) width of a pulse string, skipping ANSI escape sequences.
-pub fn pulseVisualWidth(pulse: []const u8) usize {
-    var width: usize = 0;
-    var i: usize = 0;
-    while (i < pulse.len) {
-        if (pulse[i] == '\x1b') {
-            // Skip ESC [ ... m sequence
-            i += 1;
-            if (i < pulse.len and pulse[i] == '[') {
-                i += 1;
-                while (i < pulse.len and pulse[i] != 'm') : (i += 1) {}
-                if (i < pulse.len) i += 1; // skip 'm'
-            }
-        } else {
-            width += 1;
-            i += 1;
-        }
+/// "(a · b · c)" from the non-empty parts, "" when there are none.
+fn joinIndicatorDetail(out: []u8, parts: []const []const u8) []const u8 {
+    var w = std.Io.Writer.fixed(out);
+    var any = false;
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        w.writeAll(if (any) MIDDOT_SEP else "(") catch return "";
+        w.writeAll(part) catch return "";
+        any = true;
     }
-    return width;
-}
-
-pub fn buildActivityPulse(out: []u8, frame_idx: usize) []const u8 {
-    // Single-cell braille spinner. Replaces the 8-cell bouncing-dot
-    // pulse which dominated the status line with sideways motion. The
-    // braille glyph rotates in place - one point of motion, same
-    // monochrome dim treatment as the rest of the status line, so
-    // the eye registers "something is happening" without anything
-    // crawling across the screen.
-    const frames = [_][]const u8{
-        "\xe2\xa0\x8b", // ⠋
-        "\xe2\xa0\x99", // ⠙
-        "\xe2\xa0\xb9", // ⠹
-        "\xe2\xa0\xb8", // ⠸
-        "\xe2\xa0\xbc", // ⠼
-        "\xe2\xa0\xb4", // ⠴
-        "\xe2\xa0\xa6", // ⠦
-        "\xe2\xa0\xa7", // ⠧
-        "\xe2\xa0\x87", // ⠇
-        "\xe2\xa0\x8f", // ⠏
-    };
-    const frame = frames[frame_idx % frames.len];
-
-    var fbs = std.Io.Writer.fixed(out);
-    const w = &fbs;
-    w.writeAll("\x1b[2m") catch {};
-    w.writeAll(frame) catch {};
-    w.writeAll("\x1b[0m") catch {};
-    return out[0..fbs.end];
+    if (!any) return "";
+    w.writeByte(')') catch return "";
+    return w.buffered();
 }
 
 /// Extract the "action prefix" of a progress message for dedupe.
@@ -1552,6 +1682,11 @@ pub fn actionPrefix(text: []const u8) []const u8 {
 }
 
 pub fn normalizeSummary(input: []const u8, out: *[80]u8) []const u8 {
+    return normalizeSummaryInto(input, out);
+}
+
+/// `normalizeSummary` into a buffer of any size.
+pub fn normalizeSummaryInto(input: []const u8, out: []u8) []const u8 {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (trimmed.len == 0) return "";
 
@@ -1699,20 +1834,6 @@ pub fn getSpinnerVerb(seed: i128) []const u8 {
     h *%= 0xc4ceb9fe1a85ec53;
     h ^= h >> 33;
     return SPINNER_VERBS[h % SPINNER_VERBS.len];
-}
-
-/// r3-chrome-05: the reference's idle-turn spinner line -- cc_strings.txt's
-/// SPINNER_VERBS array feeding a line shaped like "<Verb>\xe2\x80\xa6 (<N>s
-/// \xc2\xb7 \xe2\x86\x91 <tokens> tokens \xc2\xb7 esc to interrupt)". Pure
-/// and independently testable so the exact wording (ellipsis, up-arrow,
-/// middot separators) is pinned down apart from the spinner thread's
-/// locking/timing concerns. `tokens == 0` omits the token segment entirely
-/// (nothing streamed yet) rather than printing "\xe2\x86\x91 0 tokens".
-pub fn formatSpinnerLine(out: []u8, verb: []const u8, elapsed_secs: u64, tokens: usize) []const u8 {
-    if (tokens > 0) {
-        return std.fmt.bufPrint(out, "{s}\xe2\x80\xa6 ({d}s \xc2\xb7 \xe2\x86\x91 {d} tokens \xc2\xb7 esc to interrupt)", .{ verb, elapsed_secs, tokens }) catch verb;
-    }
-    return std.fmt.bufPrint(out, "{s}\xe2\x80\xa6 ({d}s \xc2\xb7 esc to interrupt)", .{ verb, elapsed_secs }) catch verb;
 }
 
 pub fn deriveThinkingTopicTitle(summary: []const u8, out: *[96]u8) []const u8 {
@@ -2450,28 +2571,112 @@ test "deriveThinkingTopicTitle maps common progress text" {
     try testing.expectEqualStrings("Calling Model", topic);
 }
 
-test "buildActivityPulse renders a single dim braille glyph" {
-    var out: [128]u8 = undefined;
-    const pulse = buildActivityPulse(&out, 0);
-    try testing.expect(pulse.len > 0);
-    // Dim ANSI prefix + a single braille block character + reset.
-    try testing.expect(std.mem.startsWith(u8, pulse, "\x1b[2m"));
-    try testing.expect(std.mem.endsWith(u8, pulse, "\x1b[0m"));
-    // First braille block byte is 0xE2 0xA0 ..; assert at least one.
-    try testing.expect(std.mem.indexOf(u8, pulse, "\xe2\xa0") != null);
+test "the indicator is one mint glyph, a plain phrase and a muted time with the interrupt hint" {
+    var out: [512]u8 = undefined;
+    const row = buildIndicatorRow(&out, 100, .{
+        .glyph = "\xe2\x9c\xb6",
+        .phrase = "Working\xe2\x80\xa6",
+        .elapsed_ms = 12_400,
+    }, .dark, true);
+    try testing.expectEqualStrings(
+        "\x1b[38;2;95;212;160m\xe2\x9c\xb6\x1b[0m Working\xe2\x80\xa6 \x1b[2m(12s \xc2\xb7 esc to interrupt)\x1b[0m",
+        row,
+    );
+    // The mint is the theme's accent role, not a colour of its own.
+    try testing.expect(std.mem.startsWith(u8, row, ui_theme.ansi(.dark, .brand_accent)));
 }
 
-test "buildActivityPulse cycles distinct frames" {
-    var b0: [64]u8 = undefined;
-    var b1: [64]u8 = undefined;
-    const p0 = buildActivityPulse(&b0, 0);
-    const p1 = buildActivityPulse(&b1, 1);
-    try testing.expect(!std.mem.eql(u8, p0, p1));
+test "the indicator without colour is the same text with no escapes" {
+    var out: [512]u8 = undefined;
+    const row = buildIndicatorRow(&out, 100, .{
+        .glyph = "\xc2\xb7",
+        .phrase = "Reading calc.py\xe2\x80\xa6",
+        .elapsed_ms = 75_000,
+        .queued = 2,
+    }, .dark, false);
+    try testing.expectEqualStrings("\xc2\xb7 Reading calc.py\xe2\x80\xa6 (1m 15s \xc2\xb7 2 queued \xc2\xb7 esc to interrupt)", row);
+}
 
-    // After a full 10-frame cycle the spinner returns to frame 0.
-    var b10: [64]u8 = undefined;
-    const p10 = buildActivityPulse(&b10, 10);
-    try testing.expectEqualStrings(p0, p10);
+test "a narrow indicator drops the detail first, then the hint, and never reaches the last column" {
+    var out: [512]u8 = undefined;
+    const parts: IndicatorRow = .{
+        .glyph = "*",
+        .phrase = "Waiting for the API\xe2\x80\xa6",
+        .detail = "next try in 3s \xc2\xb7 attempt 2",
+        .elapsed_ms = 4_000,
+        .queued = 1,
+    };
+    const wide = buildIndicatorRow(&out, 120, parts, .dark, false);
+    try testing.expect(std.mem.find(u8, wide, "attempt 2") != null);
+
+    var out2: [512]u8 = undefined;
+    const mid = buildIndicatorRow(&out2, 50, parts, .dark, false);
+    try testing.expect(std.mem.find(u8, mid, "attempt 2") == null);
+    try testing.expect(std.mem.find(u8, mid, "esc to interrupt") != null);
+    try testing.expect(wcwidth.displayWidth(mid) <= 49);
+
+    var out3: [512]u8 = undefined;
+    const narrow = buildIndicatorRow(&out3, 30, parts, .dark, false);
+    try testing.expect(std.mem.find(u8, narrow, "esc to interrupt") == null);
+    try testing.expect(std.mem.find(u8, narrow, "(4s)") != null);
+    try testing.expect(wcwidth.displayWidth(narrow) <= 29);
+
+    var out4: [512]u8 = undefined;
+    const tiny = buildIndicatorRow(&out4, 12, parts, .dark, false);
+    try testing.expect(wcwidth.displayWidth(tiny) <= 11);
+}
+
+test "the indicator phrase names what is happening and never a model" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("calling model anthropic/claude-sonnet-4-5-20250929", &buf).text);
+    try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("capturing user request", &buf).text);
+    try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("working", &buf).text);
+    try testing.expectEqualStrings("Reading calc.py\xe2\x80\xa6", indicatorPhrase("running tool Read: read /tmp/work/src/calc.py", &buf).text);
+    try testing.expectEqualStrings("Reading\xe2\x80\xa6", indicatorPhrase("running tool Read: read file", &buf).text);
+    try testing.expectEqualStrings("Editing main.zig\xe2\x80\xa6", indicatorPhrase("running tool Edit: edit src/main.zig", &buf).text);
+    try testing.expectEqualStrings("Writing notes.md\xe2\x80\xa6", indicatorPhrase("running tool Write: write notes.md", &buf).text);
+    try testing.expectEqualStrings("Running Bash\xe2\x80\xa6", indicatorPhrase("running tool Bash: read the log -- cat log.txt", &buf).text);
+    try testing.expectEqualStrings("Searching\xe2\x80\xa6", indicatorPhrase("running tool Grep: grep TODO", &buf).text);
+    try testing.expectEqualStrings("Fetching example.com\xe2\x80\xa6", indicatorPhrase("running tool WebFetch: fetch https://example.com/a?b", &buf).text);
+    try testing.expectEqualStrings("Running 3 tools\xe2\x80\xa6", indicatorPhrase("running 3 read-only tools in parallel", &buf).text);
+    try testing.expectEqualStrings("Switching to the fallback model\xe2\x80\xa6", indicatorPhrase("model a overloaded after 3 attempts; switching to fallback b", &buf).text);
+}
+
+test "a provider retry line becomes a wait with its countdown in the detail" {
+    var status_buf: [96]u8 = undefined;
+    const status = http_common.formatRetryStatus(&status_buf, 3_000, 2);
+    var buf: [128]u8 = undefined;
+    const phrase = indicatorPhrase(status, &buf);
+    try testing.expectEqualStrings("Waiting for the API\xe2\x80\xa6", phrase.text);
+    try testing.expect(std.mem.find(u8, phrase.detail, "attempt 2") != null);
+    try testing.expect(std.mem.find(u8, phrase.detail, "esc to interrupt") == null);
+    try testing.expect(std.mem.find(u8, phrase.detail, "Waiting") == null);
+}
+
+test "elapsed time reads seconds, then minutes, then hours" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("0s", formatElapsed(&buf, 400));
+    try testing.expectEqualStrings("59s", formatElapsed(&buf, 59_999));
+    try testing.expectEqualStrings("1m 0s", formatElapsed(&buf, 60_000));
+    try testing.expectEqualStrings("2h 5m", formatElapsed(&buf, (2 * 3600 + 5 * 60 + 7) * 1000));
+}
+
+test "the queued hint counts messages and says how to get them back" {
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings("1 message queued \xc2\xb7 \xe2\x86\x91 to edit", queuedMessagesHint(&buf, 1));
+    try testing.expectEqualStrings("3 messages queued \xc2\xb7 \xe2\x86\x91 to edit", queuedMessagesHint(&buf, 3));
+}
+
+test "the indicator sits on the row of air above the composer the renderer draws" {
+    // Brand chrome on 40 rows: rule 37, input 38, rule 39, status line 40.
+    try testing.expectEqual(@as(usize, 37), composerTopRowFor(40, 0, false));
+    try testing.expectEqual(@as(usize, 36), indicatorRowFor(composerTopRowFor(40, 0, false)));
+    // A bottom margin lifts all of it.
+    try testing.expectEqual(@as(usize, 35), composerTopRowFor(40, 2, false));
+    // The legacy footer keeps its gutters and its own status row.
+    try testing.expectEqual(@as(usize, 34), composerTopRowFor(40, 0, true));
+    // Never row 0.
+    try testing.expectEqual(@as(usize, 1), indicatorRowFor(composerTopRowFor(3, 0, false)));
 }
 
 test "sanitizePromptText keeps multiline content" {
@@ -2568,49 +2773,6 @@ test "SPINNER_VERBS contains colourful fallbacks" {
     try testing.expect(has_thinking);
     try testing.expect(has_actioning);
     try testing.expect(has_perambulating);
-}
-
-test "formatSpinnerLine matches the reference shape with a live token count" {
-    var buf: [128]u8 = undefined;
-    const line = formatSpinnerLine(&buf, "Cogitating", 12, 340);
-    try testing.expectEqualStrings("Cogitating\xe2\x80\xa6 (12s \xc2\xb7 \xe2\x86\x91 340 tokens \xc2\xb7 esc to interrupt)", line);
-}
-
-test "formatSpinnerLine omits the token segment when nothing has streamed yet" {
-    var buf: [128]u8 = undefined;
-    const line = formatSpinnerLine(&buf, "Accomplishing", 3, 0);
-    try testing.expectEqualStrings("Accomplishing\xe2\x80\xa6 (3s \xc2\xb7 esc to interrupt)", line);
-    try testing.expect(std.mem.indexOf(u8, line, "tokens") == null);
-}
-
-test "formatSpinnerLine always ends with esc to interrupt" {
-    var buf: [128]u8 = undefined;
-    inline for (.{ 0, 1, 500 }) |tokens| {
-        const line = formatSpinnerLine(&buf, "Clauding", 42, tokens);
-        try testing.expect(std.mem.endsWith(u8, line, "esc to interrupt)"));
-    }
-}
-
-test "buildThinkingStatusLine shows a colourful verb line with esc-to-interrupt on an idle default turn" {
-    var out: [768]u8 = undefined;
-    const line = buildThinkingStatusLine(&out, 200, "\xe2\x97\x8f", 0, 4_000, "", 0, 0, 12345, 87);
-    try testing.expect(std.mem.indexOf(u8, line, "esc to interrupt") != null);
-    try testing.expect(std.mem.indexOf(u8, line, "\xe2\x86\x91 87 tokens") != null);
-    try testing.expect(std.mem.indexOf(u8, line, "thinking") == null);
-}
-
-test "buildThinkingStatusLine keeps the stalled message instead of a verb once past the 5s stall threshold" {
-    var out: [768]u8 = undefined;
-    const line = buildThinkingStatusLine(&out, 200, "\xe2\x97\x8f", 0, 6_000, "", 0, 0, 12345, 0);
-    try testing.expect(std.mem.indexOf(u8, line, "waiting for model response") != null);
-    try testing.expect(std.mem.indexOf(u8, line, "esc to interrupt") == null);
-}
-
-test "buildThinkingStatusLine keeps the tool-count segment for a structured progress label" {
-    var out: [768]u8 = undefined;
-    const line = buildThinkingStatusLine(&out, 200, "\xe2\x97\x8f", 0, 2_000, "running tool: Read", 2, 0, 12345, 0);
-    try testing.expect(std.mem.indexOf(u8, line, "2 tools") != null);
-    try testing.expect(std.mem.indexOf(u8, line, "esc to interrupt") == null);
 }
 
 test "getSpinnerVerb is deterministic per seed and varies between seeds" {

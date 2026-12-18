@@ -3974,6 +3974,20 @@ pub const AgentRuntime = struct {
 
     fn callModelTrampoline(opaque_self: *anyopaque, request: types.ModelRequest) anyerror!types.ModelResponse {
         const self: *AgentRuntime = @ptrCast(@alignCast(opaque_self));
+        // An MCP server's sampling request is the server's, not the turn's.
+        return self.callModelAside(request);
+    }
+
+    /// A model call that is not part of the conversation -- the session
+    /// title, an MCP server's sampling request -- made without the turn's
+    /// reporter. Through the reporter, whatever such a call streams is
+    /// painted on screen and put in the transcript as if it were the reply
+    /// (the title call's text used to show up there, and stayed in the
+    /// transcript whenever the turn's own answer was empty).
+    fn callModelAside(self: *AgentRuntime, request: types.ModelRequest) !types.ModelResponse {
+        const reporter = self.current_reporter;
+        self.current_reporter = null;
+        defer self.current_reporter = reporter;
         return self.callModel(request);
     }
 
@@ -10969,8 +10983,10 @@ pub const AgentRuntime = struct {
         defer self.allocator.free(prompt);
 
         // Route to the small/fast model (cheap; mirrors the summarizer routing).
+        // Aside: this runs inside the turn, and the turn's reporter would
+        // stream the title model's text onto the screen as part of the reply.
         const sf = small_fast_model.fromConfig(self.cfg, self.active_provider, self.active_model);
-        const response = self.callModel(.{
+        const response = self.callModelAside(.{
             .model = sf.model,
             .system_prompt = session_title.SYSTEM_PROMPT,
             .prompt = prompt,

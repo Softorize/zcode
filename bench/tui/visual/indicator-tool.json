@@ -1,0 +1,87 @@
+{
+ "id": "indicator-tool",
+ "term": {
+  "cols": 100,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "Bash"
+    ]
+   }
+  }
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll run the slow check first.",
+    "tool_use": [
+     {
+      "id": "toolu_it_1",
+      "name": "Bash",
+      "input": {
+       "command": "sleep 4; echo checked",
+       "description": "A slow check"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "slow",
+    "delay_ms": 1200,
+    "text": "The check passed. MARKER-IT-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Check it."
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.5
+  },
+  {
+   "op": "snapshot",
+   "label": "tool-running",
+   "quiet": 0.05
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-IT-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "reply-streaming",
+   "quiet": 0.05
+  },
+  {
+   "op": "sleep",
+   "seconds": 4.0
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 1.0
+  }
+ ]
+}

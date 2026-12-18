@@ -6,6 +6,8 @@ const repl_render_mod = @import("repl_render.zig");
 const repl_edit_mod = @import("repl_edit.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_tool_detail = @import("repl_tool_detail.zig");
+const figures = @import("../core/figures.zig");
+const messages = @import("../core/messages.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 
 const streaming_md_options = .{
@@ -22,14 +24,6 @@ const streaming_md_options = .{
 
 pub const SpinnerState = repl_spinner_mod.SpinnerState;
 pub const UiTranscript = repl_spinner_mod.UiTranscript;
-
-fn boundedBottomMarginRows(total_rows: usize, requested: usize) usize {
-    return repl_spinner_mod.boundedBottomMarginRows(total_rows, requested);
-}
-
-fn terminalRows() usize {
-    return repl_spinner_mod.terminalRows();
-}
 
 fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) []const u8 {
     return repl_edit_mod.formatEditBlock(out, path, old_text, new_text, start_line, success);
@@ -60,35 +54,32 @@ pub fn replEmitEditBlock(ctx: *anyopaque, path: []const u8, old_text: []const u8
     if (block.len == 0) return;
 
     persistBlockToTranscript(state, block);
+    paintBlock(state, "", block);
+}
 
+/// Show a block that was just persisted to the transcript.
+///
+/// Fullscreen repaints the frame through the REPL's renderer, so the block
+/// appears where the transcript puts it and looks exactly as it will once
+/// the turn ends. It used to be written straight to the terminal at the
+/// bottom of a scroll region, styled by the block formatter rather than the
+/// renderer, which made every block jump and change once the turn's final
+/// frame was painted.
+///
+/// Inline mode writes it at the cursor, over the indicator's line, which
+/// the next indicator frame paints again under it.
+fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void {
+    if (state.use_fullscreen) {
+        repaintTurnFrame(state);
+        return;
+    }
     const stdout_handle = std.Io.File.stdout().handle;
     state.write_mutex.lock(rt.io) catch {};
     defer state.write_mutex.unlock(rt.io);
-
-    if (state.use_fullscreen) {
-        // thinking_row (= composer_top - 1) must stay outside the
-        // scroll region or the live spinner draws get pushed into
-        // scrollback as "calling model ... 24.9s / 41.1s / ..." ghosts.
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const scroll_bottom = if (composer_top > 2) composer_top - 2 else 1;
-        var block_lines: usize = 1;
-        for (block) |ch| {
-            if (ch == '\n') block_lines += 1;
-        }
-        const content_start = if (composer_top > block_lines + 1) composer_top - block_lines - 1 else 1;
-        // Save cursor, scroll content up, position, write, restore
-        var seq_buf: [128]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[1;{d}r\x1b[{d}S\x1b[{d};1H", .{ scroll_bottom, block_lines + 1, content_start }) catch return;
-        _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        const suffix = "\x1b[r\x1b8";
-        _ = std.c.write(stdout_handle, (suffix).ptr, (suffix).len);
-    } else {
-        // Simple mode: clear spinner line, write block, spinner redraws on next tick
-        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
-    }
+    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    if (preface.len > 0) _ = std.c.write(stdout_handle, preface.ptr, preface.len);
+    _ = std.c.write(stdout_handle, block.ptr, block.len);
+    _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
 }
 
 pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
@@ -102,57 +93,70 @@ pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
     state.stream_token_count += 1;
     state.mutex.unlock(rt.io);
 
-    // Acquire write_mutex for the entire filter+buffer operation. This protects
-    // stream_filter (mutated by filterStreamChunk) and stream_md_state (used in
-    // flushStreamImpl) from any concurrent reset between turns.
-    state.write_mutex.lock(rt.io) catch {};
-    defer state.write_mutex.unlock(rt.io);
+    var repaint_now = false;
+    {
+        // Acquire write_mutex for the entire filter+buffer operation. This
+        // protects stream_filter (mutated by filterStreamChunk), the stream
+        // buffers and stream_md_state from any concurrent flush or reset.
+        state.write_mutex.lock(rt.io) catch {};
+        defer state.write_mutex.unlock(rt.io);
 
-    // Filter out raw JSON model output, only show assistant text
-    var filter_out: [4096]u8 = undefined;
-    const filtered = repl_spinner_mod.filterStreamChunk(&state.stream_filter, chunk, &filter_out);
-    if (filtered.len == 0) return;
+        // Filter out raw JSON model output, only show assistant text
+        var filter_out: [4096]u8 = undefined;
+        const filtered = repl_spinner_mod.filterStreamChunk(&state.stream_filter, chunk, &filter_out);
+        if (filtered.len == 0) return;
 
-    // Drain filtered into stream_buf in as many passes as needed. If the
-    // incoming chunk is larger than the remaining room, flush what we have
-    // first and then continue copying. The previous code silently dropped
-    // whatever didn't fit after a single @min clamp, producing mid-word
-    // truncation on fast providers.
-    var drain_offset: usize = 0;
-    while (drain_offset < filtered.len) {
-        const remaining_room = state.stream_buf.len - state.stream_buf_len;
-        if (remaining_room == 0) {
-            flushStreamToScreen(state);
-            // If nothing could be flushed (no full line yet) we cannot
-            // make progress; fall back to a hard flush that emits what we
-            // have regardless of newline boundaries so the new bytes have
-            // somewhere to land.
-            if (state.stream_buf.len - state.stream_buf_len == 0) {
-                flushStreamImpl(state, true);
+        if (!state.use_fullscreen) {
+            // Inline: drain filtered into stream_buf in as many passes as
+            // needed. If the incoming chunk is larger than the remaining
+            // room, flush what we have first and then continue copying, so
+            // nothing is dropped mid-word on a fast provider.
+            var drain_offset: usize = 0;
+            while (drain_offset < filtered.len) {
+                const remaining_room = state.stream_buf.len - state.stream_buf_len;
+                if (remaining_room == 0) {
+                    flushStreamToScreen(state);
+                    // If nothing could be flushed (no full line yet) we
+                    // cannot make progress; fall back to a hard flush that
+                    // emits what we have regardless of newline boundaries.
+                    if (state.stream_buf.len - state.stream_buf_len == 0) {
+                        flushStreamImpl(state, true);
+                    }
+                    continue;
+                }
+                const take = @min(filtered.len - drain_offset, remaining_room);
+                @memcpy(
+                    state.stream_buf[state.stream_buf_len..][0..take],
+                    filtered[drain_offset..][0..take],
+                );
+                state.stream_buf_len += take;
+                drain_offset += take;
+                if (state.stream_buf_len > state.stream_buf.len - 256) {
+                    flushStreamToScreen(state);
+                }
             }
-            continue;
         }
-        const take = @min(filtered.len - drain_offset, remaining_room);
-        @memcpy(
-            state.stream_buf[state.stream_buf_len..][0..take],
-            filtered[drain_offset..][0..take],
-        );
-        state.stream_buf_len += take;
-        drain_offset += take;
-        if (state.stream_buf_len > state.stream_buf.len - 256) {
-            flushStreamToScreen(state);
+
+        state.stream_last_chunk_ns = clock.nowNanos();
+
+        // Everything streamed so far. In fullscreen this is the reply block
+        // the transcript shows while it streams (`syncLiveStreamBlockLocked`).
+        const t_remaining = state.stream_transcript_buf.len - state.stream_transcript_len;
+        const t_copy = @min(filtered.len, t_remaining);
+        if (t_copy > 0) {
+            @memcpy(state.stream_transcript_buf[state.stream_transcript_len..][0..t_copy], filtered[0..t_copy]);
+            state.stream_transcript_len += t_copy;
+        }
+
+        if (state.use_fullscreen and t_copy > 0) {
+            state.stream_dirty = true;
+            // The indicator thread repaints on its own clock. Without it
+            // (spinner off, or no tty to animate) the stream has to.
+            repaint_now = !state.indicator_active.load(.acquire) and
+                streamRepaintDueAt(true, state.last_repaint_ns, state.stream_last_chunk_ns);
         }
     }
-
-    state.stream_last_chunk_ns = clock.nowNanos();
-
-    // Also accumulate filtered text in transcript buffer for scrollback
-    const t_remaining = state.stream_transcript_buf.len - state.stream_transcript_len;
-    const t_copy = @min(filtered.len, t_remaining);
-    if (t_copy > 0) {
-        @memcpy(state.stream_transcript_buf[state.stream_transcript_len..][0..t_copy], filtered[0..t_copy]);
-        state.stream_transcript_len += t_copy;
-    }
+    if (repaint_now) repaintTurnFrame(state);
 }
 
 pub fn flushStreamToScreen(state: *SpinnerState) void {
@@ -183,43 +187,30 @@ pub fn shouldRepaintStalledStreamLine(state: *const SpinnerState, now_ns: i128) 
 
 /// The stalled line, cut to the single row `repaintStalledStreamLine` paints
 /// it on. `cols` is the terminal width; the preview stops one column short of
-/// it so no terminal is left holding a pending wrap.
-///
-/// The clamp is what makes the preview safe to write at an absolute position
-/// with no scroll region. `flushStreamImpl`'s multi-line path sets
-/// `\x1b[1;{scroll_bottom}r` first precisely so wrapped output cannot bleed
-/// into the composer chrome; an unclamped preview had neither, and a prose
-/// paragraph -- one logical line until the model emits `\n\n`, with a quiet
-/// quarter second mid-paragraph being entirely ordinary -- wrapped from the
-/// content row down over the spinner, the composer border and the footer,
-/// then scrolled the whole screen once it reached the last row. Because this
-/// can now only ever paint one row, the single-row erase in
-/// `eraseStalledStreamLine` is enough to take it all back.
+/// it so no terminal is left holding a pending wrap. A wrapped preview would
+/// leave its earlier rows in the scrollback for the `\r\x1b[2K` erase to
+/// miss, and the styled flush would then duplicate the text below them.
 pub fn buildStalledStreamPreview(out: []u8, content: []const u8, cols: usize) []const u8 {
     return repl_spinner_mod.buildOneRowPreview(out, content, cols -| 1);
 }
 
-/// Paint the newline-less tail of the stream buffer, so a reply that has not
-/// produced a `\n` yet is visible while the turn is still running.
+/// Inline mode: paint the newline-less tail of the stream buffer, so a reply
+/// that has not produced a `\n` yet is visible while the turn is still
+/// running.
 ///
 /// `flushStreamImpl` deliberately emits only up to the last newline: markdown
 /// styling is decided per line, so emitting half a line would commit to a
-/// style run before the line that determines it exists. The cost was that a
-/// reply containing NO newline -- a one-line answer, or merely the first
-/// sentence of a longer one -- stayed completely invisible until the turn
-/// ended and `replEndStream` hard-flushed it. On a slow model that means the
-/// answer had already arrived and the user was still watching a spinner, and
-/// anything that waits to SEE the reply before acting (taking a queued
-/// message back, for instance) had no window left to act in.
+/// style run before the line that determines it exists. The compromise is to
+/// keep the bytes in the buffer and repaint them in place, unstyled, only
+/// once the stream has gone quiet. Nothing is consumed, so the eventual real
+/// flush still emits the whole line with its styling and overwrites this
+/// preview; and because a fast stream never stalls, it keeps paying nothing.
 ///
-/// The compromise is to keep the bytes in the buffer and repaint them in
-/// place, unstyled, only once the stream has gone quiet. Nothing is consumed,
-/// so the eventual real flush still emits the whole line with its styling and
-/// overwrites this preview; and because a fast stream never stalls, it keeps
-/// paying nothing. The row is cleared before each repaint, so repainting the
-/// same growing line is idempotent, and the preview is cut to that one row so
-/// it can never reach the chrome around it.
+/// Fullscreen has no use for this: the streamed reply is part of the
+/// transcript there and every repaint renders all of it, the unfinished line
+/// included.
 pub fn repaintStalledStreamLine(state: *SpinnerState) void {
+    if (state.use_fullscreen) return;
     if (!shouldRepaintStalledStreamLine(state, clock.nowNanos())) return;
     const content = state.stream_buf[0..state.stream_buf_len];
 
@@ -232,33 +223,26 @@ pub fn repaintStalledStreamLine(state: *SpinnerState) void {
     const preview = buildStalledStreamPreview(&preview_buf, content, repl_spinner_mod.terminalCols());
     if (preview.len == 0) return;
 
+    // The partial line is the last thing written: rewind to its start
+    // (which also takes the indicator off the line the first time).
+    state.inline_stream_open = true;
     const stdout_handle = std.Io.File.stdout().handle;
-    if (state.use_fullscreen) {
-        // Same row flushStreamImpl writes its content to, addressed
-        // absolutely and with the cursor restored afterwards so the composer
-        // and the spinner line are left alone.
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const content_row = if (composer_top > 2) composer_top - 2 else 1;
-        var seq_buf: [64]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K", .{content_row}) catch return;
-        _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-        _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
-        _ = std.c.write(stdout_handle, ("\x1b8").ptr, ("\x1b8").len);
-    } else {
-        // Inline mode has no addressable content row: the partial line is
-        // the last thing written, so rewind to the start of it instead. The
-        // same clamp applies -- a wrapped preview would leave its earlier
-        // rows in the scrollback for the `\r\x1b[2K` erase to miss, and the
-        // styled flush would then duplicate the text below them.
-        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
-        _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
-    }
+    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
+    _ = std.c.write(stdout_handle, (preview).ptr, (preview).len);
     // The SOURCE length, not the painted length: it is what
     // `shouldRepaintStalledStreamLine` compares to spot a line that has grown
-    // since the last repaint. A line that has outgrown the row repaints the
-    // same visible text, which costs one write per stall and keeps the "a
-    // preview is showing" flag honest for the erase.
+    // since the last repaint.
     state.stream_partial_painted_len = content.len;
+}
+
+/// The reply's first bytes go where the indicator was painted: clear that
+/// line once, or the text is appended to "Working… (3s · esc to
+/// interrupt)".
+fn openInlineStreamLine(state: *SpinnerState) void {
+    if (state.inline_stream_open) return;
+    state.inline_stream_open = true;
+    const stdout_handle = std.Io.File.stdout().handle;
+    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
 }
 
 /// Undo `repaintStalledStreamLine`'s preview. No-op when none is showing.
@@ -266,17 +250,11 @@ fn eraseStalledStreamLine(state: *SpinnerState) void {
     if (state.stream_partial_painted_len == 0) return;
     state.stream_partial_painted_len = 0;
     const stdout_handle = std.Io.File.stdout().handle;
-    if (state.use_fullscreen) {
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const content_row = if (composer_top > 2) composer_top - 2 else 1;
-        var seq_buf: [64]u8 = undefined;
-        const seq = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H\x1b[2K\x1b8", .{content_row}) catch return;
-        _ = std.c.write(stdout_handle, (seq).ptr, (seq).len);
-    } else {
-        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
-    }
+    _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
 }
 
+/// Inline mode: write the buffered stream up to its last newline (all of it
+/// with `flush_all`), styled line by line.
 fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     if (state.stream_buf_len == 0) return;
     const stdout_handle = std.Io.File.stdout().handle;
@@ -303,7 +281,6 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     var styled_buf: [16 * 1024]u8 = undefined;
     var styled_stream = std.Io.Writer.fixed(&styled_buf);
     const styled_writer = &styled_stream;
-    var newlines: usize = 0;
     const styled_output = blk: {
         const md_options = streaming_md_options;
         var line_start: usize = 0;
@@ -315,7 +292,6 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
                 repl_markdown.writeStyledLine(styled_writer, line, md_options, &state.stream_md_state) catch {};
                 styled_writer.writeByte('\n') catch {};
                 line_start = ci + 1;
-                newlines += 1;
             }
         }
         if (line_start < content.len) {
@@ -327,34 +303,11 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     };
 
     // Erase the unstyled stall preview, if one is showing, BEFORE the styled
-    // emit below. Without this the fullscreen path's scroll moves the preview
-    // row up out of the way and leaves it in the transcript as a duplicate of
-    // the line about to be written, and the inline path appends the styled
-    // line after the preview instead of over it.
+    // emit below, or the styled line lands after the preview instead of
+    // over it.
     eraseStalledStreamLine(state);
-
-    if (state.use_fullscreen) {
-        // Scroll region ends one row above the thinking line so chat
-        // text never overlaps the live spinner or the composer chrome.
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const scroll_bottom = if (composer_top > 2) composer_top - 2 else 1;
-        const content_row = scroll_bottom;
-
-        var seq_buf: [128]u8 = undefined;
-        if (newlines > 0) {
-            const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[1;{d}r\x1b[{d}S\x1b[{d};1H", .{ scroll_bottom, newlines, content_row }) catch return;
-            _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-            _ = std.c.write(stdout_handle, (styled_output).ptr, (styled_output).len);
-            _ = std.c.write(stdout_handle, ("\x1b[r\x1b8").ptr, ("\x1b[r\x1b8").len);
-        } else if (flush_all) {
-            const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[{d};1H", .{content_row}) catch return;
-            _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-            _ = std.c.write(stdout_handle, (styled_output).ptr, (styled_output).len);
-            _ = std.c.write(stdout_handle, ("\x1b8").ptr, ("\x1b8").len);
-        }
-    } else {
-        _ = std.c.write(stdout_handle, (styled_output).ptr, (styled_output).len);
-    }
+    openInlineStreamLine(state);
+    _ = std.c.write(stdout_handle, (styled_output).ptr, (styled_output).len);
 
     // Keep incomplete line in buffer
     if (display_end < state.stream_buf_len) {
@@ -370,69 +323,43 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
 pub fn replEndStream(ctx: *anyopaque) void {
     const state: *SpinnerState = @ptrCast(@alignCast(ctx));
 
-    // Flush ALL remaining content including incomplete line
+    if (state.use_fullscreen) {
+        // The reply is already in the transcript as a reply block (it was
+        // put there with its first byte); finish it, and remember where the
+        // first such block since the last tool block starts. If no tool call
+        // follows, the turn's final answer is appended as its own block and
+        // this copy is dropped (see `stream_persist_mark`).
+        state.write_mutex.lock(rt.io) catch {};
+        const repaint = state.stream_dirty;
+        finishLiveStreamBlockLocked(state);
+        state.write_mutex.unlock(rt.io);
+
+        state.mutex.lock(rt.io) catch {};
+        state.streaming_active = false;
+        state.mutex.unlock(rt.io);
+
+        // Whatever arrived since the last frame. No newline, no "streamed N
+        // tokens" line: the frame is whole and the indicator owns its row.
+        if (repaint) repaintTurnFrame(state);
+        return;
+    }
+
+    // Inline: flush ALL remaining content including the incomplete line.
     state.write_mutex.lock(rt.io) catch {};
     flushStreamImpl(state, true);
+    state.stream_transcript_len = 0;
+    state.inline_stream_open = false;
     state.write_mutex.unlock(rt.io);
-
-    // Persist accumulated stream text to transcript for scrollback
-    if (state.use_fullscreen and state.stream_transcript_len > 0) {
-        if (state.transcript) |t| {
-            if (state.transcript_allocator) |alloc| {
-                // Persist the streamed text as an assistant block, so text
-                // that precedes a tool call reads like any other reply.
-                // Remember where the first such block of this stretch
-                // starts: if no tool call follows, the turn's final answer
-                // is appended as its own block and this copy is dropped
-                // (see `stream_persist_mark`).
-                const text = std.mem.trimEnd(u8, state.stream_transcript_buf[0..state.stream_transcript_len], "\r\n ");
-                if (text.len > 0) {
-                    if (state.stream_persist_mark == null) state.stream_persist_mark = t.end();
-                    separateTranscriptBlock(t, alloc);
-                    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockStartMarker()) catch {};
-                    var line_iter = std.mem.splitScalar(u8, text, '\n');
-                    while (line_iter.next()) |line| t.appendLine(alloc, line) catch {};
-                    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockEndMarker()) catch {};
-                }
-            }
-        }
-        state.stream_transcript_len = 0;
-    }
 
     state.mutex.lock(rt.io) catch {};
     const was_streaming = state.streaming_active;
-    const token_count = state.stream_token_count;
     state.streaming_active = false;
     state.mutex.unlock(rt.io);
 
+    // End the reply's line so the indicator does not write over it.
     if (was_streaming) {
         const stdout_handle = std.Io.File.stdout().handle;
         _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
-
-        // Show token speed summary
-        if (token_count > 0) {
-            const now_ns = clock.nowNanos();
-            const started_ns = state.startedTimestampNs();
-            const elapsed_ms: u64 = if (now_ns > started_ns)
-                @intCast(@divTrunc((now_ns - started_ns), std.time.ns_per_ms))
-            else
-                0;
-            if (elapsed_ms > 0) {
-                // tokens_per_sec = token_count * 1000 / elapsed_ms
-                const tps_x10: u64 = token_count * 10000 / elapsed_ms;
-                var summary_buf: [128]u8 = undefined;
-                const summary = std.fmt.bufPrint(&summary_buf, "streamed {d} tokens | {d}.{d}s | {d}.{d} tok/s", .{
-                    token_count,
-                    elapsed_ms / 1000,
-                    (elapsed_ms % 1000) / 100,
-                    tps_x10 / 10,
-                    tps_x10 % 10,
-                }) catch "";
-                if (summary.len > 0) {
-                    state.update(summary);
-                }
-            }
-        }
     }
 }
 
@@ -513,42 +440,7 @@ pub fn replEmitToolOutput(ctx: *anyopaque, tool_name: []const u8, tool_detail: [
     state.last_tool_block_repeats = 0;
 
     persistBlockToTranscript(state, block);
-
-    const stdout_handle = std.Io.File.stdout().handle;
-    state.write_mutex.lock(rt.io) catch {};
-    defer state.write_mutex.unlock(rt.io);
-
-    if (state.use_fullscreen) {
-        // Exclude thinking_row (= composer_top-1) from the scroll
-        // region so the spinner's live status line doesn't get
-        // shifted into scrollback on every card scroll. See the
-        // replEmitEditBlock comment for full rationale.
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const scroll_bottom = if (composer_top > 2) composer_top - 2 else 1;
-        var block_lines: usize = 1;
-        for (block) |ch| {
-            if (ch == '\n') block_lines += 1;
-        }
-        const content_start = if (composer_top > block_lines + 1) composer_top - block_lines - 1 else 1;
-        var seq_buf: [128]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[1;{d}r\x1b[{d}S\x1b[{d};1H", .{ scroll_bottom, block_lines + 1, content_start }) catch return;
-        _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-        if (dedupe_marker_len > 0) {
-            _ = std.c.write(stdout_handle, (dedupe_marker_buf[0..dedupe_marker_len]).ptr, (dedupe_marker_buf[0..dedupe_marker_len]).len);
-        }
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        const suffix = "\x1b[r\x1b8";
-        _ = std.c.write(stdout_handle, (suffix).ptr, (suffix).len);
-    } else {
-        // Simple mode: clear spinner line, write dedupe marker (if any),
-        // then the new block. Spinner redraws on next tick.
-        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
-        if (dedupe_marker_len > 0) {
-            _ = std.c.write(stdout_handle, (dedupe_marker_buf[0..dedupe_marker_len]).ptr, (dedupe_marker_buf[0..dedupe_marker_len]).len);
-        }
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
-    }
+    paintBlock(state, dedupe_marker_buf[0..dedupe_marker_len], block);
 }
 
 pub fn replIsCancelled(ctx: *anyopaque) bool {
@@ -563,32 +455,224 @@ pub fn replEmitDiffBlock(ctx: *anyopaque, diff_text: []const u8) void {
     if (block.len == 0) return;
 
     persistBlockToTranscript(state, block);
+    paintBlock(state, "", block);
+}
 
-    const stdout_handle = std.Io.File.stdout().handle;
+// ── The frame while a turn runs (fullscreen) ──
+
+/// Whether streamed text is waiting and the last repaint is far enough back.
+pub fn streamRepaintDueAt(dirty: bool, last_repaint_ns: i128, now_ns: i128) bool {
+    return dirty and now_ns - last_repaint_ns >= repl_spinner_mod.STREAM_REPAINT_INTERVAL_NS;
+}
+
+pub fn streamRepaintDue(state: *SpinnerState, now_ns: i128) bool {
     state.write_mutex.lock(rt.io) catch {};
     defer state.write_mutex.unlock(rt.io);
+    return streamRepaintDueAt(state.stream_dirty, state.last_repaint_ns, now_ns);
+}
 
-    if (state.use_fullscreen) {
-        // Exclude thinking_row from the scroll region so the live
-        // spinner line never shifts into scrollback as a ghost
-        // duplicate. See replEmitEditBlock for the full rationale.
-        const composer_top = repl_spinner_mod.composerTopRow(state.bottom_margin);
-        const scroll_bottom = if (composer_top > 2) composer_top - 2 else 1;
-        var block_lines: usize = 1;
-        for (block) |ch| {
-            if (ch == '\n') block_lines += 1;
-        }
-        const content_start = if (composer_top > block_lines + 1) composer_top - block_lines - 1 else 1;
-        var seq_buf: [128]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&seq_buf, "\x1b7\x1b[1;{d}r\x1b[{d}S\x1b[{d};1H", .{ scroll_bottom, block_lines + 1, content_start }) catch return;
-        _ = std.c.write(stdout_handle, (prefix).ptr, (prefix).len);
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        const suffix = "\x1b[r\x1b8";
-        _ = std.c.write(stdout_handle, (suffix).ptr, (suffix).len);
+/// Repaint the whole frame while a turn runs: bring the streaming reply's
+/// block in the transcript up to date, render through the REPL's own
+/// renderer (the live redraw callback; it takes `write_mutex` itself), then
+/// put the working indicator back on its row. What is on screen during the
+/// turn is therefore exactly what the transcript will show after it: the
+/// reply's bullet and hanging indent, the tool calls where they belong, the
+/// composer with both rules and the status line on the last row.
+pub fn repaintTurnFrame(state: *SpinnerState) void {
+    if (!state.use_fullscreen) return;
+    const redraw_fn = state.live_redraw_fn orelse return;
+    const redraw_ctx = state.live_redraw_ctx orelse return;
+
+    state.write_mutex.lock(rt.io) catch {};
+    syncLiveStreamBlockLocked(state);
+    state.stream_dirty = false;
+    state.last_repaint_ns = clock.nowNanos();
+    state.write_mutex.unlock(rt.io);
+
+    // The redraw applies its delta to the REPL's scroll offset and zeroes the
+    // spinner's accumulator, so hand it whatever scrolling is still pending
+    // (a wheel event the rate limit did not redraw for) rather than 0, which
+    // would drop it.
+    redraw_fn(redraw_ctx, state.scroll_offset_delta.swap(0, .acq_rel));
+
+    if (state.indicator_active.load(.acquire)) {
+        state.write_mutex.lock(rt.io) catch {};
+        repl_spinner_mod.paintIndicatorLocked(state);
+        state.write_mutex.unlock(rt.io);
+    }
+}
+
+/// The streamed text the way a reply block shows it: no leading blank lines,
+/// nothing trailing.
+fn streamBlockText(raw: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, std.mem.trimStart(u8, raw, "\r\n"), "\r\n \t");
+}
+
+/// Append `text` as a reply block, built exactly the way the turn's final
+/// answer is (`repl.appendAssistantTranscriptOutput`): the Assistant divider,
+/// which the renderer paints as the blank row between blocks, then the text
+/// between the block markers. The same lines make the same rows, so a reply
+/// looks the same while it streams as after the turn.
+fn appendReplyBlock(t: *UiTranscript, alloc: std.mem.Allocator, text: []const u8) void {
+    var divider_buf: [96]u8 = undefined;
+    const divider = repl_render_mod.formatTranscriptDivider(&divider_buf, "Assistant");
+    const items = t.lines.items;
+    const repeats_divider = items.len > 0 and std.mem.eql(u8, items[items.len - 1], divider);
+    if (divider.len > 0 and !repeats_divider) t.appendLine(alloc, divider) catch {};
+    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockStartMarker()) catch {};
+    var line_iter = std.mem.splitScalar(u8, text, '\n');
+    while (line_iter.next()) |line| t.appendLine(alloc, line) catch {};
+    t.appendLine(alloc, repl_render_mod.transcriptAssistantBlockEndMarker()) catch {};
+}
+
+/// Rewrite the streaming reply's block from everything streamed so far.
+/// The block is opened by the first non-blank text. Caller holds
+/// `write_mutex`.
+pub fn syncLiveStreamBlockLocked(state: *SpinnerState) void {
+    if (!state.use_fullscreen) return;
+    const t = state.transcript orelse return;
+    const alloc = state.transcript_allocator orelse return;
+    const text = streamBlockText(state.stream_transcript_buf[0..state.stream_transcript_len]);
+    if (state.live_block_start) |start| {
+        // A block longer than the transcript's capacity has lost its start
+        // to eviction: everything left is the block.
+        t.truncateTo(alloc, @max(start, t.evicted));
     } else {
-        _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
-        _ = std.c.write(stdout_handle, (block).ptr, (block).len);
-        _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
+        if (text.len == 0) return;
+        state.live_block_start = t.end();
+    }
+    if (text.len > 0) appendReplyBlock(t, alloc, text);
+}
+
+/// Close the streaming reply's block: bring it up to date, record where it
+/// starts for the end-of-turn replacement, and start the next stream afresh.
+/// Caller holds `write_mutex`.
+fn finishLiveStreamBlockLocked(state: *SpinnerState) void {
+    syncLiveStreamBlockLocked(state);
+    if (state.live_block_start) |start| {
+        if (state.stream_persist_mark == null) state.stream_persist_mark = start;
+    }
+    state.live_block_start = null;
+    state.stream_transcript_len = 0;
+}
+
+// ── How a turn's end reads in the transcript ──
+
+/// What a turn's output is, when it is not an answer.
+pub const TurnNotice = enum { none, interrupted, api_error };
+
+/// "Interrupted", hanging under what the turn left behind: the user's
+/// message, or the part of the reply that arrived first.
+pub const INTERRUPTED_NOTICE = "  " ++ figures.CONNECTOR ++ "  Interrupted \xc2\xb7 tell zcode what to do instead";
+
+pub fn turnNoticeKind(output: []const u8) TurnNotice {
+    const trimmed = std.mem.trim(u8, output, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, messages.INTERRUPT_MESSAGE) or
+        std.mem.eql(u8, trimmed, messages.INTERRUPT_MESSAGE_FOR_TOOL_USE)) return .interrupted;
+    if (std.mem.startsWith(u8, trimmed, "Model error:")) return .api_error;
+    return .none;
+}
+
+/// Show a turn that ended on an interrupt or an API error as a notice rather
+/// than as a reply. The texts stay what they are in the conversation (the
+/// model is trained on the interrupt marker, and headless runs print the
+/// error); only how the transcript shows them changes. Returns false, having
+/// added nothing, for an ordinary answer.
+pub fn appendTurnNotice(alloc: std.mem.Allocator, t: *UiTranscript, output: []const u8) !bool {
+    switch (turnNoticeKind(output)) {
+        .none => return false,
+        .interrupted => try t.appendLine(alloc, INTERRUPTED_NOTICE),
+        .api_error => try appendModelErrorNotice(alloc, t, std.mem.trim(u8, output, " \t\r\n")),
+    }
+    return true;
+}
+
+/// The API error, the brand way: a rose "× <what happened>" row, then what to
+/// do about it as muted rows hanging under it. `text` is the agent's
+/// "Model error: <Name> (provider=…, model=…, http_status=N)\n\n<description,
+/// with '- ' hints>\n\nAPI said: <detail>". The provider and model are left
+/// out: the status line already names them.
+pub fn appendModelErrorNotice(alloc: std.mem.Allocator, t: *UiTranscript, text: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const header = lines.first();
+
+    var status: []const u8 = "";
+    if (std.mem.find(u8, header, "http_status=")) |i| {
+        const rest = header[i + "http_status=".len ..];
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        status = rest[0..end];
+    }
+
+    var api_said: []const u8 = "";
+    var description: []const u8 = "";
+    var hints: [8][]const u8 = undefined;
+    var hint_count: usize = 0;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "API said:")) {
+            api_said = std.mem.trim(u8, line["API said:".len..], " ");
+        } else if (std.mem.startsWith(u8, line, "- ")) {
+            if (hint_count < hints.len) {
+                hints[hint_count] = line[2..];
+                hint_count += 1;
+            }
+        } else if (description.len == 0) {
+            description = line;
+        } else if (hint_count < hints.len) {
+            hints[hint_count] = line;
+            hint_count += 1;
+        }
+    }
+
+    var headline_buf: [1024]u8 = undefined;
+    const headline = if (api_said.len > 0 and status.len > 0)
+        std.fmt.bufPrint(&headline_buf, "API error {s}: {s}", .{ status, api_said }) catch api_said
+    else if (api_said.len > 0)
+        std.fmt.bufPrint(&headline_buf, "API error: {s}", .{api_said}) catch api_said
+    else if (description.len > 0)
+        description
+    else
+        "The request to the model failed.";
+
+    try appendErrorNotice(alloc, t, headline, hints[0..hint_count]);
+}
+
+/// Inline mode's after-turn activity line: muted, italic where the terminal
+/// has it, like the collapsed thinking line in fullscreen.
+pub fn writeInlineThinkingSummary(writer: anytype, summary: []const u8, options: anytype) !void {
+    if (summary.len == 0) return;
+    const color = repl_markdown.shouldUseColor(options);
+    if (color) {
+        try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(repl_markdown.themeAnsi(options, .italic));
+    }
+    try writer.print("thinking summary: {s}", .{summary});
+    if (color) try writer.writeAll(repl_markdown.ANSI_RESET);
+    try writer.writeByte('\n');
+}
+
+/// A turn that failed outright (`repl_render.renderFriendlyError`'s "✗ What
+/// happened. What to do."), shown like any other error notice: the first
+/// sentence on the rose row, the rest hanging under it.
+pub fn appendFriendlyErrorNotice(alloc: std.mem.Allocator, t: *UiTranscript, message: []const u8) !void {
+    const cross = "\xe2\x9c\x97 ";
+    const text = std.mem.trim(u8, if (std.mem.startsWith(u8, message, cross)) message[cross.len..] else message, " ");
+    if (std.mem.find(u8, text, ". ")) |i| {
+        const rest = std.mem.trim(u8, text[i + 2 ..], " ");
+        if (rest.len > 0) return appendErrorNotice(alloc, t, text[0 .. i + 1], &.{rest});
+    }
+    return appendErrorNotice(alloc, t, text, &.{});
+}
+
+/// "× <headline>" then one "  └  <hint>" row per hint, as its own block.
+pub fn appendErrorNotice(alloc: std.mem.Allocator, t: *UiTranscript, headline: []const u8, hints: []const []const u8) !void {
+    separateTranscriptBlock(t, alloc);
+    var row_buf: [1100]u8 = undefined;
+    try t.appendLine(alloc, std.fmt.bufPrint(&row_buf, figures.FAILED_MARK ++ " {s}", .{headline}) catch headline);
+    for (hints) |hint| {
+        try t.appendLine(alloc, std.fmt.bufPrint(&row_buf, "  " ++ figures.CONNECTOR ++ "  {s}", .{hint}) catch hint);
     }
 }
 
@@ -600,17 +684,27 @@ const testing = std.testing;
 
 /// One blank row between transcript blocks (a reply, a tool call), unless
 /// the transcript is empty or already ends on a blank row.
-fn separateTranscriptBlock(t: *repl_spinner_mod.UiTranscript, alloc: std.mem.Allocator) void {
+pub fn separateTranscriptBlock(t: *repl_spinner_mod.UiTranscript, alloc: std.mem.Allocator) void {
     const items = t.lines.items;
     if (items.len == 0 or items[items.len - 1].len == 0) return;
     t.appendLine(alloc, "") catch {};
 }
 
 fn persistBlockToTranscript(state: *SpinnerState, block: []const u8) void {
+    if (!state.use_fullscreen) {
+        state.stream_persist_mark = null;
+        return;
+    }
+    // The transcript is read by the frame repaint on the indicator thread.
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    // A block that lands while a reply is still streaming closes the reply
+    // where it stands: what streams after it is a reply of its own, below
+    // the block.
+    if (state.live_block_start != null) finishLiveStreamBlockLocked(state);
     // A tool block after streamed text makes that text part of the story:
     // it must survive the end of the turn.
     state.stream_persist_mark = null;
-    if (!state.use_fullscreen) return;
     const t = state.transcript orelse return;
     const alloc = state.transcript_allocator orelse return;
     separateTranscriptBlock(t, alloc);
@@ -725,4 +819,161 @@ test "a stalled preview short enough for the row is painted whole" {
         "a one line answer",
         buildStalledStreamPreview(&out, "a one line answer", 80),
     );
+}
+
+fn testFullscreenState(t: *UiTranscript) SpinnerState {
+    var state: SpinnerState = .{};
+    state.use_fullscreen = true;
+    state.transcript = t;
+    state.transcript_allocator = testing.allocator;
+    return state;
+}
+
+fn testStream(state: *SpinnerState, text: []const u8) void {
+    @memcpy(state.stream_transcript_buf[state.stream_transcript_len..][0..text.len], text);
+    state.stream_transcript_len += text.len;
+}
+
+fn expectTranscriptLines(t: *const UiTranscript, want: []const []const u8) !void {
+    try testing.expectEqual(want.len, t.lines.items.len);
+    for (want, t.lines.items) |w, got| try testing.expectEqualStrings(w, got);
+}
+
+// The streamed reply is the transcript's own reply block from its first byte,
+// built like the final answer's, so the frame painted mid-stream and the one
+// painted after the turn are the same rows.
+test "a streaming reply is a reply block from its first byte and is rewritten as it grows" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try t.appendLine(testing.allocator, "user line");
+    var state = testFullscreenState(&t);
+
+    var divider_buf: [96]u8 = undefined;
+    const divider = repl_render_mod.formatTranscriptDivider(&divider_buf, "Assistant");
+    const start = repl_render_mod.transcriptAssistantBlockStartMarker();
+    const end = repl_render_mod.transcriptAssistantBlockEndMarker();
+
+    // Blank text opens nothing.
+    testStream(&state, "\n\n");
+    syncLiveStreamBlockLocked(&state);
+    try testing.expect(state.live_block_start == null);
+    try expectTranscriptLines(&t, &.{"user line"});
+
+    testStream(&state, "Hello");
+    syncLiveStreamBlockLocked(&state);
+    try testing.expectEqual(@as(?usize, 1), state.live_block_start);
+    try expectTranscriptLines(&t, &.{ "user line", divider, start, "Hello", end });
+
+    testStream(&state, " world\nline two\n");
+    syncLiveStreamBlockLocked(&state);
+    try expectTranscriptLines(&t, &.{ "user line", divider, start, "Hello world", "line two", end });
+
+    finishLiveStreamBlockLocked(&state);
+    try testing.expectEqual(@as(?usize, 1), state.stream_persist_mark);
+    try testing.expect(state.live_block_start == null);
+    try testing.expectEqual(@as(usize, 0), state.stream_transcript_len);
+    try expectTranscriptLines(&t, &.{ "user line", divider, start, "Hello world", "line two", end });
+}
+
+test "a block that lands while a reply streams closes the reply above it" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    testStream(&state, "Before the tool.");
+    syncLiveStreamBlockLocked(&state);
+    persistBlockToTranscript(&state, "\xe2\x97\x8f Bash(ls)");
+    // The reply stays where it was and survives the end of the turn.
+    try testing.expect(state.live_block_start == null);
+    try testing.expect(state.stream_persist_mark == null);
+    try testing.expectEqualStrings("\xe2\x97\x8f Bash(ls)", t.lines.items[t.lines.items.len - 1]);
+    try testing.expect(std.mem.find(u8, t.lines.items[2], "Before the tool.") != null);
+
+    // What streams next is a reply of its own, below the block.
+    testStream(&state, "After.");
+    syncLiveStreamBlockLocked(&state);
+    try testing.expectEqualStrings("After.", t.lines.items[t.lines.items.len - 2]);
+    try testing.expect(std.mem.find(u8, t.lines.items[2], "Before the tool.") != null);
+}
+
+test "a reply longer than the transcript keeps one copy when its start was evicted" {
+    var t = UiTranscript.init(testing.allocator, 4);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+    testStream(&state, "a\nb\nc\nd\ne");
+    syncLiveStreamBlockLocked(&state);
+    syncLiveStreamBlockLocked(&state);
+    try testing.expectEqual(@as(usize, 4), t.lines.items.len);
+    var count: usize = 0;
+    for (t.lines.items) |line| {
+        if (std.mem.eql(u8, line, "e")) count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "the frame repaints for streamed text at most every interval" {
+    const interval = repl_spinner_mod.STREAM_REPAINT_INTERVAL_NS;
+    try testing.expect(!streamRepaintDueAt(false, 0, interval * 10));
+    try testing.expect(!streamRepaintDueAt(true, 1_000, 1_000 + interval - 1));
+    try testing.expect(streamRepaintDueAt(true, 1_000, 1_000 + interval));
+}
+
+test "an interrupted turn reads as a muted notice under what it left, not as a reply" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try testing.expect(try appendTurnNotice(testing.allocator, &t, messages.INTERRUPT_MESSAGE));
+    try testing.expect(try appendTurnNotice(testing.allocator, &t, messages.INTERRUPT_MESSAGE_FOR_TOOL_USE ++ "\n"));
+    try expectTranscriptLines(&t, &.{ INTERRUPTED_NOTICE, INTERRUPTED_NOTICE });
+    try testing.expect(std.mem.startsWith(u8, INTERRUPTED_NOTICE, "  " ++ figures.CONNECTOR ++ "  "));
+
+    // An answer is left to the caller.
+    try testing.expect(!try appendTurnNotice(testing.allocator, &t, "Here is the answer."));
+    try testing.expectEqual(@as(usize, 2), t.lines.items.len);
+}
+
+test "an API error is a rose mark with the API's own words, and what to do hangs under it" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try t.appendLine(testing.allocator, "user line");
+    const output =
+        "Model error: HttpStatusCode (provider=anthropic, model=claude-sonnet-4-5-20250929, http_status=400)\n\n" ++
+        "The model server returned an unexpected error.\n" ++
+        "  - Check server logs for details\n" ++
+        "  - The model may be overloaded; try again shortly\n\n" ++
+        "API said: messages: something is wrong with this request";
+    try testing.expectEqual(TurnNotice.api_error, turnNoticeKind(output));
+    try testing.expect(try appendTurnNotice(testing.allocator, &t, output));
+    try expectTranscriptLines(&t, &.{
+        "user line",
+        "",
+        figures.FAILED_MARK ++ " API error 400: messages: something is wrong with this request",
+        "  " ++ figures.CONNECTOR ++ "  Check server logs for details",
+        "  " ++ figures.CONNECTOR ++ "  The model may be overloaded; try again shortly",
+    });
+    for (t.lines.items) |line| {
+        try testing.expect(std.mem.find(u8, line, "claude-sonnet") == null);
+        try testing.expect(std.mem.find(u8, line, "provider=") == null);
+    }
+}
+
+test "an API error without the API's words leads with what happened" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try appendModelErrorNotice(testing.allocator, &t, "Model error: ConnectionRefused (provider=ollama, model=qwen)\n\n" ++
+        "Connection refused. The model server is not running.\n" ++
+        "  - For Ollama: run 'ollama serve' in another terminal");
+    try expectTranscriptLines(&t, &.{
+        figures.FAILED_MARK ++ " Connection refused. The model server is not running.",
+        "  " ++ figures.CONNECTOR ++ "  For Ollama: run 'ollama serve' in another terminal",
+    });
+}
+
+test "a failed turn's friendly error splits into what happened and what to do" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try appendFriendlyErrorNotice(testing.allocator, &t, "\xe2\x9c\x97 Rate limit reached for anthropic. Wait briefly and retry.");
+    try expectTranscriptLines(&t, &.{
+        figures.FAILED_MARK ++ " Rate limit reached for anthropic.",
+        "  " ++ figures.CONNECTOR ++ "  Wait briefly and retry.",
+    });
 }

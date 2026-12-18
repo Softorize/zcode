@@ -1,0 +1,59 @@
+{
+ "id": "side-call",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "The main reply. MARKER-MAIN-END",
+    "stop_reason": "end_turn"
+   }
+  ],
+  "side": {
+   "type": "slow",
+   "delay_ms": 300,
+   "text": "SIDECALL-LEAK-TEXT",
+   "stop_reason": "end_turn"
+  }
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Hello there."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MAIN-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "snapshot",
+   "label": "during-side",
+   "quiet": 0.05
+  },
+  {
+   "op": "sleep",
+   "seconds": 4.0
+  },
+  {
+   "op": "snapshot",
+   "label": "after",
+   "quiet": 2.0
+  }
+ ]
+}
