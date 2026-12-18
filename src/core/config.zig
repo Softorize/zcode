@@ -178,6 +178,10 @@ pub const Config = struct {
     ui_density: []u8,
     ui_leader_key: []u8,
     ui_show_top_bar: bool,
+    /// Let zcode take mouse events (wheel scrolling of the transcript).
+    /// Off by default, because a terminal that reports the mouse to the
+    /// application stops doing its own drag-to-select and copy.
+    ui_mouse_capture: bool,
     /// r3-chrome-01: restores zcode's pre-2.1.261-parity bordered welcome
     /// card ("terminal workbench" + "Quick reference") instead of the
     /// condensed glyph header. Default false.
@@ -935,6 +939,7 @@ pub const Config = struct {
             // bar; false matches the 2.1.261 default look. Existing zcode
             // users who prefer the old bar can set ui_show_top_bar = true.
             .ui_show_top_bar = false,
+            .ui_mouse_capture = false,
             .ui_legacy_banner = false,
             .ui_legacy_footer = false,
             .ui_legacy_transcript = false,

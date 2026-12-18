@@ -3118,26 +3118,24 @@ pub fn modeLabel(mode: anytype) []const u8 {
     };
 }
 
+/// Whether the fullscreen session asks the terminal to report the mouse
+/// (config `ui_mouse_capture`, set once by `repl.run`). Off by default: with
+/// mouse reporting on, click and drag go to zcode instead of the terminal,
+/// so text cannot be selected and copied the ordinary way. Turning it on
+/// buys wheel scrolling of the transcript; PageUp / PageDown scroll either
+/// way.
+pub var mouse_capture: bool = false;
+
 pub fn enterAltScreen(writer: anytype) !void {
-    // Mouse-mode policy mirrors claude-code-main/src/ink/termio/dec.ts
-    // ENABLE_MOUSE_TRACKING: 1000 (button press/release/wheel) +
-    // 1002 (drag motion) + 1006 (SGR encoding). The reference
-    // additionally enables 1003 (all motion / hover) for hover-style
-    // interactions; we omit it -- we don't render hover state and
-    // 1003 produces a stream of motion events even when no button
-    // is pressed, eating CPU on every cursor move.
-    //
-    // With these modes on, click+drag goes to the app instead of
-    // the OS-level selection. Users select text with the terminal's
-    // bypass modifier (Option-drag on macOS / iTerm2 / Ghostty /
-    // Terminal.app, Shift-drag on most Linux terminals) -- documented
-    // in --help under "TUI tips". Wheel events come through as
-    // SGR-mouse btn=64/65 and feed the spinner-thread scroll handler,
-    // which is rate-limited to ~60fps to prevent burst stalls.
-    //
-    // ?2004 enables bracketed paste so multi-line clipboard content
-    // arrives as one event.
-    try writer.writeAll("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1007l\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+    // Always start from a known state: every mouse mode off, bracketed
+    // paste on (so multi-line clipboard content arrives as one event), the
+    // alternate screen entered and cleared.
+    try writer.writeAll("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1007l\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H");
+    // Opt-in mouse tracking: 1000 (button press/release/wheel) + 1002 (drag
+    // motion) + 1006 (SGR encoding). 1003 (all motion) is never enabled: it
+    // streams an event for every cursor move. Wheel events arrive as
+    // SGR-mouse btn=64/65 and feed the spinner-thread scroll handler.
+    if (mouse_capture) try writer.writeAll("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
 }
 
 pub fn leaveAltScreen(writer: anytype) !void {
@@ -5056,6 +5054,9 @@ test "renderUserWrappedLineRows (r4-transcript-01) draws the pointer only on the
 test "reliability-03: term_restore.reset_sequence turns off every mode enterAltScreen turns on" {
     const term_restore = @import("../core/term_restore.zig");
 
+    // With mouse capture on, so the mouse modes are part of what is checked.
+    mouse_capture = true;
+    defer mouse_capture = false;
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
     try enterAltScreen(buf.writer());
@@ -5087,4 +5088,20 @@ test "reliability-03: term_restore.reset_sequence turns off every mode enterAltS
     }
     // Sanity: the scan actually found modes (2004, 1049, 1000, 1002, 1006).
     try testing.expect(checked >= 5);
+}
+
+test "enterAltScreen leaves the mouse to the terminal unless capture is switched on" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    mouse_capture = false;
+    try enterAltScreen(buf.writer());
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\x1b[?1000h") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\x1b[?1002h") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\x1b[?2004h") != null);
+
+    buf.clearRetainingCapacity();
+    mouse_capture = true;
+    defer mouse_capture = false;
+    try enterAltScreen(buf.writer());
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "\x1b[?1000h") != null);
 }

@@ -184,6 +184,7 @@ pub fn replOptionsFromConfig(cfg: *const config_mod.Config, yolo_mode: bool, cwd
         .ui_density = density,
         .ui_leader_key = cfg.ui_leader_key,
         .show_top_bar = cfg.ui_show_top_bar,
+        .mouse_capture = cfg.ui_mouse_capture,
         .legacy_banner = cfg.ui_legacy_banner,
         .legacy_footer = cfg.ui_legacy_footer,
         .ui_legacy_transcript = cfg.ui_legacy_transcript,

@@ -236,6 +236,9 @@ pub const Options = struct {
     /// false so a fresh session opens on the condensed startup banner
     /// instead; `ui_show_top_bar = true` in config restores it.
     show_top_bar: bool = false,
+    /// Config `ui_mouse_capture`: report the mouse to zcode (wheel scroll)
+    /// at the cost of the terminal's own drag-to-select. Default off.
+    mouse_capture: bool = false,
     /// r3-chrome-01: renders the pre-2.1.261-parity welcome surface (a
     /// bordered "terminal workbench" card plus a "Quick reference" tips
     /// list) instead of the condensed glyph + version/model/cwd header.
@@ -6798,6 +6801,7 @@ fn runBypassGate(allocator: std.mem.Allocator, bottom_margin_rows: usize) !bool 
 }
 
 pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: Handler, options_in: Options) !void {
+    repl_render_mod.mouse_capture = options_in.mouse_capture;
     var options = options_in;
     var runtime_keybindings = keybindings_mod.loadRuntimeKeybindings(allocator);
     defer runtime_keybindings.deinit(allocator);

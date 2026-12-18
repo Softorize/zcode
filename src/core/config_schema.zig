@@ -133,6 +133,7 @@ pub const keys = [_]KeySpec{
     .{ .name = "ui_density", .kind = .string, .enum_values = &ui_densities },
     .{ .name = "ui_leader_key", .kind = .string },
     .{ .name = "ui_show_top_bar", .kind = .boolean },
+    .{ .name = "ui_mouse_capture", .kind = .boolean },
     .{ .name = "ui_legacy_banner", .kind = .boolean },
     .{ .name = "ui_legacy_footer", .kind = .boolean },
     .{ .name = "ui_legacy_transcript", .kind = .boolean },

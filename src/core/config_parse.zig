@@ -2699,6 +2699,8 @@ pub fn applyKeyValue(allocator: std.mem.Allocator, cfg: *Config, key: []const u8
         try cfg.setOwnedString(allocator, &cfg.ui_leader_key, value);
     } else if (std.mem.eql(u8, key, "ui_show_top_bar")) {
         cfg.ui_show_top_bar = parseBool(value);
+    } else if (std.mem.eql(u8, key, "ui_mouse_capture")) {
+        cfg.ui_mouse_capture = parseBool(value);
     } else if (std.mem.eql(u8, key, "ui_legacy_banner")) {
         cfg.ui_legacy_banner = parseBool(value);
     } else if (std.mem.eql(u8, key, "ui_legacy_footer")) {
