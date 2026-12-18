@@ -141,34 +141,25 @@ pub const StatusSection = struct {
     fields: []const StatusField,
 };
 
-/// Render `sections` as a bordered, Title-Case panel: a bold title row,
-/// then one bold-accent section heading per group followed by its
-/// "Label: value" rows (dim label, plain value). Used by both `/status`
-/// and `/config` (no args) so the two commands visibly share one panel
-/// surface rather than being unrelated raw dumps, per the reference's
-/// single Settings dialog on two different default tabs.
-pub fn renderStatusPanel(writer: anytype, title: []const u8, sections: []const StatusSection, use_color: bool) !void {
-    if (use_color) {
-        try writer.print("\n  {s}{s}{s}\n", .{ repl_markdown.ANSI_BRAND_ACCENT_BOLD, title, repl_markdown.ANSI_RESET });
-    } else {
-        try writer.print("\n{s}\n", .{title});
-    }
+/// Render `sections` as a slash-command report (`core/text_report.zig`): the
+/// title, then one label per group followed by its key/value rows, every
+/// value on one column. A group with an empty title has its rows straight
+/// under the panel title. The transcript paints the title and labels bold,
+/// the keys muted and the values plain. Used by both `/status` and
+/// `/config` (no args) so the two commands share one panel surface, per the
+/// reference's single Settings dialog on two different default tabs.
+/// `hint` (may be empty) ends the report, muted.
+pub fn renderStatusPanel(allocator: std.mem.Allocator, writer: *std.Io.Writer, title: []const u8, sections: []const StatusSection, hint: []const u8) !void {
+    var report = text_report.Report.init(allocator);
+    defer report.deinit();
+    try report.title(title);
     for (sections) |section| {
         if (section.fields.len == 0) continue;
-        if (use_color) {
-            try writer.print("\n  {s}{s}{s}\n", .{ repl_markdown.ANSI_BRAND_ACCENT_BOLD, section.title, repl_markdown.ANSI_RESET });
-        } else {
-            try writer.print("\n{s}\n", .{section.title});
-        }
-        for (section.fields) |field| {
-            if (use_color) {
-                try writer.print("  {s}{s}:{s} {s}\n", .{ repl_markdown.ANSI_DIM, field.label, repl_markdown.ANSI_RESET, field.value });
-            } else {
-                try writer.print("  {s}: {s}\n", .{ field.label, field.value });
-            }
-        }
+        if (section.title.len > 0) try report.section(section.title);
+        for (section.fields) |field| try report.row(field.label, field.value);
     }
-    try writer.writeByte('\n');
+    if (hint.len > 0) try report.hint(hint);
+    try report.write(writer);
 }
 
 pub fn formatTranscriptDivider(out: []u8, label: []const u8) []const u8 {
@@ -724,6 +715,8 @@ fn renderAssistantWrappedLineRows(
 }
 
 const repl_edit = @import("repl_edit.zig");
+const repl_report = @import("repl_report.zig");
+const text_report = @import("../core/text_report.zig");
 
 /// Brand styling for the plain transcript rows that can be told apart by
 /// shape: the startup banner (mint mark, bold name, muted details) and a
@@ -815,6 +808,9 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
         try writer.writeByte('\n');
         return true;
     }
+
+    // A slash command's text answer: bold title, muted keys, muted hints.
+    if (try repl_report.paintRow(writer, line, lines, idx)) return true;
 
     // A result row: the first hangs off the connector, the rest line up
     // under its text. A first row is styled on its own; a later one only
@@ -4572,7 +4568,7 @@ test "renderPromptFooter shows a persistent permission-mode chip for reference m
     }
 }
 
-test "renderStatusPanel renders Title-Case section headers and Label: value rows, not snake_case keys" {
+test "renderStatusPanel is a report: title, labels, aligned key/value rows, hint" {
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
 
@@ -4584,18 +4580,32 @@ test "renderStatusPanel renders Title-Case section headers and Label: value rows
         .{ .label = "Model", .value = "claude-sonnet-5" },
     };
     const sections = [_]StatusSection{
-        .{ .title = "Version", .fields = version_fields[0..] },
+        .{ .title = "", .fields = version_fields[0..] },
         .{ .title = "Provider", .fields = provider_fields[0..] },
     };
-    try renderStatusPanel(buf.writer(), "zcode status", sections[0..], false);
+    try renderStatusPanel(testing.allocator, buf.writer(), "Status", sections[0..], "/status raw prints every field");
 
-    const out = buf.items();
-    try testing.expect(std.mem.indexOf(u8, out, "Version") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Provider: anthropic") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Model: claude-sonnet-5") != null);
-    // No leftover snake_case dump style.
-    try testing.expect(std.mem.indexOf(u8, out, "provider=") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "version=") == null);
+    try testing.expectEqualStrings(
+        "Status\n" ++
+            "  Version   0.12.50\n" ++
+            "\n" ++
+            "Provider\n" ++
+            "  Provider  anthropic\n" ++
+            "  Model     claude-sonnet-5\n" ++
+            "\n" ++
+            "/status raw prints every field\n",
+        buf.items(),
+    );
+    // Painted as a report: bold title, muted keys, muted hint.
+    var lines_buf: [8][]const u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, buf.items(), "\n"), '\n');
+    while (it.next()) |l| : (n += 1) lines_buf[n] = l;
+    const lines = lines_buf[0..n];
+    try testing.expect(repl_report.isTitleRow(lines, 0));
+    try testing.expect(repl_report.isTitleRow(lines, 3));
+    try testing.expect(repl_report.splitRow(lines[4]) != null);
+    try testing.expect(repl_report.isHintRow(lines, 7));
 }
 
 test "renderStatusPanel skips empty sections" {
@@ -4607,9 +4617,9 @@ test "renderStatusPanel skips empty sections" {
         .{ .title = "Empty Section", .fields = empty_fields[0..] },
         .{ .title = "Safety", .fields = filled_fields[0..] },
     };
-    try renderStatusPanel(buf.writer(), "zcode status", sections[0..], false);
+    try renderStatusPanel(testing.allocator, buf.writer(), "Status", sections[0..], "");
     try testing.expect(std.mem.indexOf(u8, buf.items(), "Empty Section") == null);
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "Sandbox: workspace-write") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "  Sandbox  workspace-write") != null);
 }
 
 const TestContextMetrics = struct {

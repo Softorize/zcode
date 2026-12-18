@@ -1951,11 +1951,6 @@ pub fn initialModelPickerSelection(data: ModelPickerData) usize {
     return 0;
 }
 
-fn modelPickerOverlayRows(item_count: usize) usize {
-    const visible = @min(item_count, @as(usize, 8));
-    return visible + 7; // +1 for search line
-}
-
 const PickerEvent = enum { up, down, next, toggle, select, tab, shift_tab, cancel, backspace, char, none };
 
 const PickerKey = struct {
@@ -3490,48 +3485,114 @@ fn helpOverlayLinesForTab(data: HelpOverlayData, tab: HelpOverlayTab) []const re
     };
 }
 
-/// Chrome rows consumed around the scrollable body: top border, title,
-/// tab bar, divider, footer, bottom border (6 total, none reserved as a
-/// blank margin -- the dialog fills essentially the whole terminal).
-fn helpOverlayBodyRows(rows: usize) usize {
-    return if (rows > 7) rows - 6 else 1;
+/// Rows the /help panel's frame takes around its body: the two rules, the
+/// title, the tab row, a blank row on each side of the body, and the hint.
+const HELP_PANEL_CHROME_ROWS: usize = 7;
+
+/// Body rows the /help panel shows in `room` rows: as many as the longest
+/// tab needs, so switching tabs never changes the panel's height.
+fn helpOverlayBodyRows(room: usize, data: HelpOverlayData) usize {
+    const longest = @max(data.general_lines.len, @max(data.command_lines.len, data.custom_lines.len));
+    return @max(@min(room -| HELP_PANEL_CHROME_ROWS, longest), 1);
 }
 
-fn helpOverlayTabBarText(buf: []u8, active: HelpOverlayTab) []const u8 {
+/// The tab row: the open tab in the accent, the others muted, no brackets.
+fn helpOverlayTabRow(out: []u8, style: repl_panel.Style, active: HelpOverlayTab) []const u8 {
     var pos: usize = 0;
     const tabs = [_]HelpOverlayTab{ .general, .commands, .custom };
     for (tabs, 0..) |tab, i| {
-        if (i > 0) appendLiteral(buf, &pos, "   ");
-        if (tab == active) {
-            appendLiteral(buf, &pos, "[");
-            appendLiteral(buf, &pos, tab.label());
-            appendLiteral(buf, &pos, "]");
-        } else {
-            appendLiteral(buf, &pos, tab.label());
-        }
+        if (i > 0) appendLiteral(out, &pos, "   ");
+        appendLiteral(out, &pos, if (tab == active) style.sgr(.brand_accent) else style.sgr(.dim));
+        appendLiteral(out, &pos, tab.label());
+        if (style.color) appendLiteral(out, &pos, "\x1b[0m");
     }
-    return buf[0..pos];
+    return out[0..pos];
 }
 
-pub fn runHelpOverlayLoop(data: HelpOverlayData, bindings: ?*const keybindings.RuntimeKeybindings) !void {
+/// One body line: a section label bold, a "key  description" pair with the
+/// description muted on its column, anything else plain and wrapped.
+/// Returns the rows it took (at most `max_rows`).
+fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max_rows: usize) usize {
+    if (max_rows == 0) return 0;
+    if (line.text.len == 0) {
+        panel.blank();
+        return 1;
+    }
+    if (line.is_section) {
+        panel.title(line.text, .plain);
+        return 1;
+    }
+    const indent = line.text.len - std.mem.trimStart(u8, line.text, " ").len;
+    const rest = line.text[indent..];
+    if (std.mem.indexOf(u8, rest, "  ")) |gap| {
+        var desc_at = gap;
+        while (desc_at < rest.len and rest[desc_at] == ' ') desc_at += 1;
+        if (desc_at < rest.len) {
+            panel.option(.{
+                .label = rest[0..gap],
+                .description = rest[desc_at..],
+                .label_cells = desc_at -| 2,
+            });
+            return 1;
+        }
+    }
+    return panel.wrapped(0, rest, .plain, max_rows);
+}
+
+/// The /help panel: title, tabs, the open tab's lines from `scroll`, the
+/// keys, between the two rules.
+fn buildHelpPanel(panel: *repl_panel.Panel, data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, body_rows: usize) void {
+    const lines = helpOverlayLinesForTab(data, active);
+    panel.rule(.accent);
+    // Like the banner: the name bold, the version muted.
+    var title_buf: [256]u8 = undefined;
+    var title_pos: usize = 0;
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.bold));
+    appendLiteral(&title_buf, &title_pos, data.app_name);
+    if (panel.style.color) appendLiteral(&title_buf, &title_pos, "\x1b[0m");
+    appendLiteral(&title_buf, &title_pos, panel.style.sgr(.dim));
+    appendLiteral(&title_buf, &title_pos, " v");
+    appendLiteral(&title_buf, &title_pos, wcwidth.truncateToWidth(data.app_version, panel.width -| (data.app_name.len + 2)));
+    if (panel.style.color) appendLiteral(&title_buf, &title_pos, "\x1b[0m");
+    panel.painted(title_buf[0..title_pos]);
+    var tab_buf: [256]u8 = undefined;
+    panel.painted(helpOverlayTabRow(&tab_buf, panel.style, active));
+    panel.blank();
+    var used: usize = 0;
+    var idx = scroll;
+    while (used < body_rows and idx < lines.len) : (idx += 1) {
+        used += appendHelpLine(panel, lines[idx], body_rows - used);
+    }
+    while (used < body_rows) : (used += 1) panel.blank();
+    panel.blank();
+    const scrollable = lines.len > body_rows;
+    panel.hint(if (scrollable)
+        "tab to switch" ++ repl_panel.HINT_SEP ++ "\xe2\x86\x91\xe2\x86\x93 to scroll" ++ repl_panel.HINT_SEP ++ "esc to close"
+    else
+        "tab to switch" ++ repl_panel.HINT_SEP ++ "esc to close");
+    panel.rule(.accent_dim);
+}
+
+pub fn runHelpOverlayLoop(data: HelpOverlayData, bottom_margin_rows: usize, bindings: ?*const keybindings.RuntimeKeybindings) !void {
     const fd = std.Io.File.stdin().handle;
     var active: HelpOverlayTab = .general;
     var scroll: usize = 0;
     const contexts = [_]keybindings.BindingContext{.Select};
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        const rows = terminalRows();
-        const cols = terminalCols();
-        const body_rows = helpOverlayBodyRows(rows);
+        const body_rows = helpOverlayBodyRows(approvalRoom(bottom_margin_rows), data);
         const lines = helpOverlayLinesForTab(data, active);
         const max_scroll = if (lines.len > body_rows) lines.len - body_rows else 0;
         if (scroll > max_scroll) scroll = max_scroll;
 
-        renderHelpOverlay(data, active, scroll, rows, cols);
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildHelpPanel(&panel, data, active, scroll, body_rows);
+        surface.paint(&panel);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            _ = std.c.write(std.Io.File.stdout().handle, "\x1b[2J\x1b[H", 8);
+            surface.clear();
             return;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -3548,60 +3609,12 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bindings: ?*const keybindings.R
                 scroll = 0;
             },
             .cancel, .select => {
-                _ = std.c.write(std.Io.File.stdout().handle, "\x1b[2J\x1b[H", 8);
+                surface.clear();
                 return;
             },
             .toggle, .backspace, .char, .next, .none => {},
         }
     }
-}
-
-fn renderHelpOverlay(data: HelpOverlayData, active: HelpOverlayTab, scroll: usize, rows: usize, cols: usize) void {
-    const body_rows = helpOverlayBodyRows(rows);
-    const lines = helpOverlayLinesForTab(data, active);
-
-    var box_w: usize = if (cols < 40) 40 else if (cols > 100) 100 else cols;
-    if (box_w > cols) box_w = cols;
-    const inner = if (box_w > 2) box_w - 2 else 1;
-
-    var seq: [32768]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b[2J\x1b[H");
-
-    appendSimpleOverlayBorder(&seq, &pos, 1, inner);
-
-    var title_buf: [160]u8 = undefined;
-    const title = std.fmt.bufPrint(&title_buf, " {s} v{s}", .{ data.app_name, data.app_version }) catch data.app_name;
-    appendSimpleOverlayLine(&seq, &pos, 2, inner, title);
-
-    var tab_bar_buf: [96]u8 = undefined;
-    var tab_line_buf: [112]u8 = undefined;
-    const tab_bar = helpOverlayTabBarText(&tab_bar_buf, active);
-    const tab_line = std.fmt.bufPrint(&tab_line_buf, " {s}", .{tab_bar}) catch tab_bar;
-    appendSimpleOverlayLine(&seq, &pos, 3, inner, tab_line);
-
-    appendSimpleOverlayDivider(&seq, &pos, 4, inner);
-
-    var row: usize = 0;
-    while (row < body_rows) : (row += 1) {
-        const idx = scroll + row;
-        const text = if (idx < lines.len) lines[idx].text else "";
-        var row_buf: [512]u8 = undefined;
-        const rendered = std.fmt.bufPrint(&row_buf, " {s}", .{text}) catch text;
-        appendSimpleOverlayLine(&seq, &pos, 5 + row, inner, rendered);
-    }
-
-    const footer_row = 5 + body_rows;
-    appendSimpleOverlayLine(
-        &seq,
-        &pos,
-        footer_row,
-        inner,
-        " tab / shift+tab switch tabs  \xe2\x80\xa2  \xe2\x86\x91/\xe2\x86\x93 scroll  \xe2\x80\xa2  esc to cancel",
-    );
-    appendSimpleOverlayBottomBorder(&seq, &pos, footer_row + 1, inner);
-
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
 }
 
 // ── Command palette --------------------------------------------------------
@@ -4559,6 +4572,7 @@ pub fn runModelPickerOverlayLoop(
     var filter_len: usize = 0;
     var selected: usize = initialModelPickerSelection(data);
     const contexts = [_]keybindings.BindingContext{ .ModelPicker, .Select };
+    var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
         // Build filtered index list
@@ -4576,11 +4590,13 @@ pub fn runModelPickerOverlayLoop(
         // Clamp selection
         if (filtered_count > 0 and selected >= filtered_count) selected = filtered_count - 1;
 
-        renderModelPickerOverlay(data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len], bottom_margin_rows);
+        var panel = repl_panel.Panel.init(repl_panel.activeStyle(), terminalCols());
+        buildModelPickerPanel(&panel, data, filtered_indices[0..filtered_count], selected, filter_buf[0..filter_len]);
+        surface.paint(&panel);
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+            surface.clear();
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4589,12 +4605,12 @@ pub fn runModelPickerOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected]; // Return original index
             },
             .cancel => {
-                clearModelPickerOverlay(data.items.len, bottom_margin_rows);
+                surface.clear();
                 return null;
             },
             .backspace => {
@@ -4696,174 +4712,75 @@ const CLR_SEL_FG = "\x1b[38;5;15m\x1b[1m"; // white bold
 const CLR_SEARCH = "\x1b[38;5;114m"; // green
 const CLR_HINT = "\x1b[38;5;240m\x1b[3m"; // dim italic
 
-fn renderModelPickerOverlay(data: ModelPickerData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const cols = terminalCols();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
+/// Models the picker lists at once; the list scrolls past it.
+const MODEL_PICKER_VISIBLE: usize = 8;
 
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = modelPickerOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 48) cols else if (cols < 88) cols else 88;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
+/// The model picker panel: a title, the provider and the filter, one row
+/// per model (the selected one behind the accent pointer, each with its
+/// context window and the current model marked), the keys. The list keeps
+/// its height while the filter narrows it, so the panel never jumps.
+fn buildModelPickerPanel(panel: *repl_panel.Panel, data: ModelPickerData, filtered: []const usize, selected: usize, filter: []const u8) void {
+    const list_rows = @max(@min(data.items.len, MODEL_PICKER_VISIBLE), 1);
     var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
+    if (filtered.len > list_rows) {
+        const half = list_rows / 2;
         if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
+        if (start + list_rows > filtered.len) start = filtered.len - list_rows;
     }
 
-    var seq: [16384]u8 = undefined;
-    var pos: usize = 0;
-
-    appendLiteral(&seq, &pos, "\x1b7");
-
-    // Top border
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c"); // top-left corner
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner); // horizontal line
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET); // top-right corner
-
-    // Header: MODEL PICKER
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "MODEL PICKER");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 14, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Provider line
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "provider: " ++ CLR_VALUE);
-    appendLiteral(&seq, &pos, data.active_provider);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 10 + data.active_provider.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Search line
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
-    if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
-        // `inner` is derived from the terminal width (cols - 2). When the
-        // user shrinks the terminal to < 14 cols the prior `inner - 12`
-        // subtraction underflows usize to a huge value and, if the filter
-        // string is long enough, slices out-of-bounds. Guard with a
-        // saturating subtraction so we simply render nothing when there
-        // is no room for even a single character.
-        const available = if (inner > 12) inner - 12 else 0;
-        const clipped_filter = if (filter.len > available) filter[0..available] else filter;
-        appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e"); // cursor block
+    panel.rule(.accent);
+    panel.title("Select model", .plain);
+    if (filter.len == 0) {
+        var subject_buf: [160]u8 = undefined;
+        panel.subject(std.fmt.bufPrint(&subject_buf, "{s}" ++ repl_panel.HINT_SEP ++ "{d} models" ++ repl_panel.HINT_SEP ++ "type to filter", .{ data.active_provider, data.items.len }) catch data.active_provider);
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to filter...");
+        // What the person typed, plain, after a muted label, with the cursor.
+        var clean_buf: [128]u8 = undefined;
+        const clean = sanitizeText(filter, &clean_buf);
+        var row_buf: [512]u8 = undefined;
+        var pos: usize = 0;
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
+        appendLiteral(&row_buf, &pos, "filter ");
+        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        appendLiteral(&row_buf, &pos, wcwidth.truncateToWidth(clean, panel.width -| 12));
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.brand_accent));
+        appendLiteral(&row_buf, &pos, "\xe2\x96\x8c");
+        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        var count_buf: [48]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, "  {d} of {d}", .{ filtered.len, data.items.len }) catch "";
+        appendLiteral(&row_buf, &pos, panel.style.sgr(.dim));
+        appendLiteral(&row_buf, &pos, count);
+        if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+        panel.painted(row_buf[0..pos]);
     }
-    appendLiteral(&seq, &pos, CLR_RESET);
-    const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 17;
-    padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    panel.blank();
 
-    // Separator
-    appendCursorTo(&seq, &pos, top_row + 4);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c"); // left T
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET); // right T
+    var label_cells: usize = 0;
+    for (filtered) |item_idx| label_cells = @max(label_cells, wcwidth.displayWidth(data.items[item_idx].id));
+    label_cells = @min(label_cells, panel.width / 2);
 
-    // Model items
-    var row_idx: usize = 0;
-    while (row_idx < @min(visible, @as(usize, 8))) : (row_idx += 1) {
-        const filt_idx = start + row_idx;
-        if (filt_idx >= filtered.len) break;
-        const item_idx = filtered[filt_idx];
-        const item = data.items[item_idx];
-        const is_selected = filt_idx == selected;
+    var row: usize = 0;
+    while (row < list_rows) : (row += 1) {
+        const filt_idx = start + row;
+        if (filt_idx >= filtered.len) {
+            if (row == 0) panel.line(2, "no model matches the filter", .muted) else panel.blank();
+            continue;
+        }
+        const item = data.items[filtered[filt_idx]];
+        var desc_buf: [64]u8 = undefined;
         const is_active = std.mem.eql(u8, item.id, data.active_model);
-
-        appendCursorTo(&seq, &pos, top_row + 5 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 ");
-
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 "); // selected arrow
-        } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "   ");
-        }
-
-        // Model name
-        if (is_active and !is_selected) {
-            appendLiteral(&seq, &pos, CLR_ACTIVE);
-        } else if (!is_selected) {
-            appendLiteral(&seq, &pos, CLR_VALUE);
-        }
-        const name_max = if (inner > 30) inner - 22 else 10;
-        const clipped_name = if (item.id.len > name_max) item.id[0..name_max] else item.id;
-        // Inverse-highlight the matched filter substring so users
-        // see where their query hit. Only applied to non-selected
-        // rows -- the selected row already has its own inverse-bg
-        // styling and a second inverse would cancel it out visually.
-        if (filter.len > 0 and !is_selected) {
-            writeHighlightedMatchToBuf(&seq, &pos, clipped_name, filter);
-        } else {
-            appendLiteral(&seq, &pos, clipped_name);
-        }
-
-        // Context window
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_RESET ++ CLR_SEL_BG ++ "  ");
-        } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "  " ++ CLR_CTX);
-        }
-        var ctx_buf: [32]u8 = undefined;
-        const ctx_str = std.fmt.bufPrint(&ctx_buf, "{d}k", .{item.ctx / 1000}) catch "?";
-        appendLiteral(&seq, &pos, ctx_str);
-
-        // Active badge
-        if (is_active) {
-            if (is_selected) {
-                appendLiteral(&seq, &pos, " \xe2\x9c\x93"); // checkmark
-            } else {
-                appendLiteral(&seq, &pos, CLR_ACTIVE ++ " \xe2\x9c\x93" ++ CLR_RESET);
-            }
-        }
-
-        appendLiteral(&seq, &pos, CLR_RESET);
-        // Pad remaining space
-        const content_used = 3 + clipped_name.len + 2 + ctx_str.len + if (is_active) @as(usize, 2) else 0;
-        padToWidth(&seq, &pos, content_used, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        const desc = std.fmt.bufPrint(&desc_buf, "{d}k context{s}", .{ item.ctx / 1000, if (is_active) repl_panel.HINT_SEP ++ "current" else "" }) catch "";
+        panel.option(.{
+            .label = item.id,
+            .selected = filt_idx == selected,
+            .description = desc,
+            .label_cells = label_cells,
+        });
     }
 
-    // Empty state if no matches
-    if (visible == 0) {
-        appendCursorTo(&seq, &pos, top_row + 5);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT ++ "  no matching models");
-        appendLiteral(&seq, &pos, CLR_RESET);
-        padToWidth(&seq, &pos, 20, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-    }
-
-    // Footer hint
-    const footer_row = top_row + 5 + @max(visible, 1);
-    appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
-    var count_buf: [64]u8 = undefined;
-    const count_str = std.fmt.bufPrint(&count_buf, "{d}/{d} models  \xe2\x86\x91\xe2\x86\x93 navigate  \xe2\x86\xb5 select  esc cancel", .{ filtered.len, data.items.len }) catch "navigate + enter";
-    appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    // Bottom border
-    appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
-
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+    panel.blank();
+    panel.hint("\xe2\x86\x91\xe2\x86\x93 to choose" ++ repl_panel.HINT_SEP ++ "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel");
+    panel.rule(.accent_dim);
 }
 
 fn padToWidth(buf: []u8, pos: *usize, content_len: usize, inner: usize) void {
@@ -4879,27 +4796,6 @@ fn appendRepeatStr(buf: []u8, pos: *usize, s: []const u8, count: usize) void {
             pos.* += s.len;
         }
     }
-}
-
-fn clearModelPickerOverlay(item_count: usize, bottom_margin_rows: usize) void {
-    const rows = terminalRows();
-    const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
-    const status_row = if (rows > margin) rows - margin else 1;
-
-    const overlay_rows = modelPickerOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var seq: [2048]u8 = undefined;
-    var pos: usize = 0;
-    appendLiteral(&seq, &pos, "\x1b7");
-    var i: usize = 0;
-    while (i < overlay_rows) : (i += 1) {
-        appendCursorTo(&seq, &pos, top_row + i);
-        appendLiteral(&seq, &pos, "\x1b[2K");
-    }
-    appendLiteral(&seq, &pos, "\x1b8");
-    _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
 }
 
 // ── History search overlay ──
@@ -7068,18 +6964,51 @@ test "HelpOverlayTab.label matches the reference's tab names" {
     try testing.expectEqualStrings("custom-commands", HelpOverlayTab.custom.label());
 }
 
-test "helpOverlayBodyRows leaves room for the 6 chrome rows" {
-    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(36));
-    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4));
+test "helpOverlayBodyRows fits the longest tab in the room left by the frame" {
+    var many: [50]repl_help.HelpOverlayLine = @splat(.{ .text = "x" });
+    const few = [_]repl_help.HelpOverlayLine{ .{ .text = "a" }, .{ .text = "b" } };
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &many, .custom_lines = &few };
+    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(37, data));
+    const small = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &few, .custom_lines = &few };
+    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, small));
+    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4, data));
 }
 
-test "helpOverlayTabBarText brackets only the active tab" {
-    var buf: [96]u8 = undefined;
-    const text = helpOverlayTabBarText(&buf, .commands);
-    try testing.expect(std.mem.indexOf(u8, text, "[commands]") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "general") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "[general]") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "custom-commands") != null);
+test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
+    const general = [_]repl_help.HelpOverlayLine{
+        .{ .text = "Keyboard basics", .is_section = true },
+        .{ .text = "  ctrl+r               search history" },
+    };
+    const commands = [_]repl_help.HelpOverlayLine{.{ .text = "/help                 Show this screen" }};
+    const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1.2.3", .general_lines = &general, .command_lines = &commands, .custom_lines = &commands };
+    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    buildHelpPanel(&panel, data, .commands, 0, 2);
+    var buf: [2048]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 60);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "zcode v1.2.3\n" ++
+            "general   commands   custom-commands\n" ++
+            "\n" ++
+            "  /help                 Show this screen\n" ++
+            "\n" ++
+            "\n" ++
+            "tab to switch" ++ repl_panel.HINT_SEP ++ "esc to close\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // With colour: the open tab in the accent, the others and the
+    // descriptions muted, no brackets anywhere.
+    var styled = repl_panel.Panel.init(.{}, 60);
+    buildHelpPanel(&styled, data, .general, 0, 2);
+    const tabs = styled.row(2);
+    try testing.expect(std.mem.indexOf(u8, tabs, comptime ui_theme.ansi(.dark, .brand_accent) ++ "general") != null);
+    try testing.expect(std.mem.indexOf(u8, tabs, "\x1b[2mcommands") != null);
+    var plain_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("general   commands   custom-commands", repl_markdown.stripAnsiInto(&plain_buf, tabs));
+    try testing.expect(std.mem.indexOf(u8, styled.row(5), "\x1b[2msearch history") != null);
+    try testing.expect(std.mem.indexOf(u8, styled.row(4), "\x1b[1mKeyboard basics") != null);
 }
 
 test "applyModeCycles equals getNext applied N times" {
@@ -7350,6 +7279,42 @@ test "initialModelPickerSelection returns active index when present" {
     defer parsed.deinit();
 
     try testing.expectEqual(@as(usize, 1), initialModelPickerSelection(parsed));
+}
+
+test "model picker panel: title, provider, pointer on the selection, current marked, keys" {
+    var items = [_]ModelPickerItem{
+        .{ .id = "gpt-4.1", .ctx = 128_000 },
+        .{ .id = "gpt-4.1-mini", .ctx = 128_000 },
+    };
+    const data = ModelPickerData{ .allocator = testing.allocator, .active_provider = "openai", .active_model = "gpt-4.1-mini", .items = &items };
+    const all = [_]usize{ 0, 1 };
+    var panel = repl_panel.Panel.init(.{ .color = false }, 60);
+    buildModelPickerPanel(&panel, data, &all, 1, "");
+    var buf: [2048]u8 = undefined;
+    const rule = comptime_str.repeat(repl_panel.RULE, 60);
+    try testing.expectEqualStrings(
+        rule ++ "\n" ++
+            "Select model\n" ++
+            "openai" ++ repl_panel.HINT_SEP ++ "2 models" ++ repl_panel.HINT_SEP ++ "type to filter\n" ++
+            "\n" ++
+            "  gpt-4.1       128k context\n" ++
+            repl_panel.POINTER ++ " gpt-4.1-mini  128k context" ++ repl_panel.HINT_SEP ++ "current\n" ++
+            "\n" ++
+            "\xe2\x86\x91\xe2\x86\x93 to choose" ++ repl_panel.HINT_SEP ++ "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel\n" ++
+            rule ++ "\n",
+        panelText(&buf, &panel),
+    );
+
+    // Filtering keeps the list's height and says what matched.
+    const one = [_]usize{0};
+    var filtered = repl_panel.Panel.init(.{ .color = false }, 60);
+    buildModelPickerPanel(&filtered, data, &one, 0, "4.1");
+    try testing.expectEqual(panel.rowCount(), filtered.rowCount());
+    try testing.expectEqualStrings("filter 4.1\xe2\x96\x8c  1 of 2", filtered.row(2));
+    var none = repl_panel.Panel.init(.{ .color = false }, 60);
+    buildModelPickerPanel(&none, data, &.{}, 0, "zz");
+    try testing.expectEqual(panel.rowCount(), none.rowCount());
+    try testing.expectEqualStrings("  no model matches the filter", none.row(4));
 }
 
 test "parseBackgroundTasksData parses task overlay payload" {

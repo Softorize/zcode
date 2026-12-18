@@ -919,7 +919,9 @@ pub const HelpOverlayLine = struct {
 const OVERLAY_USAGE_COLUMN: usize = 22;
 
 fn formatHelpOverlayEntryLine(allocator: std.mem.Allocator, usage: []const u8, desc: []const u8) ![]u8 {
-    if (usage.len >= OVERLAY_USAGE_COLUMN or desc.len == 0) {
+    // Two spaces at least between the usage and the description: the
+    // panel tells the two columns apart by that gap.
+    if (usage.len + 2 > OVERLAY_USAGE_COLUMN or desc.len == 0) {
         return std.fmt.allocPrint(allocator, "{s}  {s}", .{ usage, desc });
     }
     var buf = std_io.StringBuilder.init(allocator);
@@ -939,15 +941,15 @@ pub fn helpOverlayGeneralLines() []const HelpOverlayLine {
     return &[_]HelpOverlayLine{
         .{ .text = HELP_INTRO },
         .{ .text = "" },
-        .{ .text = "Keyboard basics:", .is_section = true },
-        .{ .text = "  ? on empty prompt    Open the shortcuts panel" },
-        .{ .text = "  Ctrl+X H             Open the command palette" },
-        .{ .text = "  Tab                  Autocomplete commands and paths" },
-        .{ .text = "  Shift+Enter          Insert a newline (Ctrl+J in any terminal)" },
-        .{ .text = "  Shift+Tab            Cycle mode (execution / planning / brainstorm)" },
-        .{ .text = "  Ctrl+C twice         Exit" },
+        .{ .text = "Keyboard basics", .is_section = true },
+        .{ .text = "  ?                    open the shortcuts panel (on an empty prompt)" },
+        .{ .text = "  ctrl+x h             open the command palette" },
+        .{ .text = "  tab                  complete commands and paths" },
+        .{ .text = "  shift+enter          new line (ctrl+j in any terminal)" },
+        .{ .text = "  shift+tab            cycle modes (execution, planning, brainstorm)" },
+        .{ .text = "  ctrl+c twice         exit" },
         .{ .text = "" },
-        .{ .text = "For more help: " ++ HELP_DOCS_URL },
+        .{ .text = "More help: " ++ HELP_DOCS_URL },
     };
 }
 
