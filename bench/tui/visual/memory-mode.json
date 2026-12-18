@@ -21,12 +21,20 @@
    "text": "#"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "hash"
   },
   {
    "op": "type",
    "text": " always use tabs"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",

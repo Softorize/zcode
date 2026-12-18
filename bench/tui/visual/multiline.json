@@ -37,6 +37,10 @@
    "text": "third line"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "three-lines"
   }

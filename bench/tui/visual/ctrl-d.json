@@ -21,6 +21,10 @@
    "name": "ctrl-d"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "after-first"
   }

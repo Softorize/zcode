@@ -391,15 +391,30 @@ pub fn findEntryForUsagePrefix(prefix_raw: []const u8) ?HelpEntry {
 
     var best: ?HelpEntry = null;
     var best_usage_len: usize = std.math.maxInt(usize);
+    var best_rank: u8 = 0;
 
     for (GROUPS) |group| {
         for (group.entries) |entry| {
             if (removed_commands.isRemoved(entry.usage)) continue; // hide removed commands (PRD #534)
             if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
             if (!std.mem.startsWith(u8, entry.usage, prefix)) continue;
-            if (entry.usage.len < best_usage_len) {
+            // A command is described by its own usage line: the line itself,
+            // then its generic form ("/mode [name]", "/agent <name>"), then
+            // any of its sub-commands -- never by a longer command that
+            // merely starts with the same letters ("/model" for "/mode").
+            const rest = entry.usage[prefix.len..];
+            const rank: u8 = if (rest.len == 0)
+                4
+            else if (std.mem.startsWith(u8, rest, " <") or std.mem.startsWith(u8, rest, " ["))
+                3
+            else if (rest[0] == ' ')
+                2
+            else
+                1;
+            if (rank > best_rank or (rank == best_rank and entry.usage.len < best_usage_len)) {
                 best = entry;
                 best_usage_len = entry.usage.len;
+                best_rank = rank;
             }
         }
     }
@@ -1428,4 +1443,15 @@ test "buildHelpOverlayCustomLines falls back to the reference's empty-state row 
     }
     try testing.expectEqual(@as(usize, 1), list.items.len);
     try testing.expectEqualStrings("No custom commands found", list.items[0].text);
+}
+
+test "a command's description comes from its own usage line, not a longer command's" {
+    try testing.expectEqualStrings(
+        "Show or set mode (execution|planning|brainstorm|review)",
+        descriptionForUsagePrefix("/mode").?,
+    );
+    try testing.expectEqualStrings("Open model picker (fullscreen)", descriptionForUsagePrefix("/model").?);
+    try testing.expectEqualStrings("Show active provider / model", descriptionForUsagePrefix("/model current").?);
+    // No bare "/agent" line: the generic form describes it, not a sub-command.
+    try testing.expectEqualStrings("Activate an agent for this session", descriptionForUsagePrefix("/agent").?);
 }

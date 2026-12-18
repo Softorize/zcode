@@ -291,6 +291,10 @@ pub const Options = struct {
     /// shortcuts" hint (mirroring the reference: the hint is hidden only
     /// when a custom statusLine command is configured).
     status_line_text: []const u8 = "",
+    /// The idle composer's transient notice ("press ctrl+c again to exit",
+    /// "nothing to undo"), shown muted in the brand status line until the
+    /// next key clears it. Set per frame from the input hint.
+    status_notice: []const u8 = "",
     prompt_strip_items: []const repl_footer_mod.StripItem = &.{},
     prompt_strip_selection: ?usize = null,
     footer_rows: []const repl_footer_mod.Row = &.{},
@@ -3078,11 +3082,12 @@ fn collectReferenceSuggestions(
 
     for (items) |item| {
         const score = referenceScore(item.path, token.query) orelse continue;
+        // A file row is its path and nothing else.
         insertReferenceMatch(&out, .{
             .source = .reference,
             .text = item.path,
             .primary = item.path,
-            .secondary = "workspace file",
+            .secondary = "",
         }, score);
     }
 
@@ -3736,6 +3741,7 @@ fn collectCommandSuggestionsWith(
 
     for (dynamic_cache.items.items) |item| {
         if (count >= MAX_CANDIDATES) break;
+        if (repl_input_mod.slashSubcommandHidden(query, item.text)) continue;
         const rank_text = commandMatchRank(query, item.text);
         const rank_primary = commandMatchRank(query, item.primary);
         const rank = @max(rank_text, rank_primary);
@@ -3767,9 +3773,12 @@ fn appendCommandFooterRows(
 ) void {
     const start_index = footer_rows.count;
     for (suggestions) |suggestion| {
+        // The menu shows what Enter will insert ("/agent reviewer"), not the
+        // catalogue label ("agent:reviewer").
+        const shown = if (suggestion.text.len > 0 and suggestion.text[0] == '/') suggestion.text else suggestion.primary;
         footer_rows.push(suggestionRow(
             repl_footer_mod.defaultTag(.suggestion, suggestion.source),
-            suggestion.primary,
+            shown,
             suggestion.secondary,
             suggestion.source,
         ));
@@ -6260,7 +6269,6 @@ fn ingestTaskNotifications(
 fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, options: Options) !void {
     if (options.legacy_banner) return appendWelcomeBannerLegacy(allocator, transcript, options);
 
-    const color = shouldUseColor(options);
     const cols = repl_spinner_mod.terminalCols();
     const lines = try repl_render_mod.buildCondensedHeaderLines(
         allocator,
@@ -6285,18 +6293,11 @@ fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, 
         try transcript.appendLine(allocator, rendered);
     }
 
-    // Same shouldShowProjectOnboarding gate as the legacy card: the nudge
-    // graduates after 4 views or once onboarding is marked complete.
+    // The brand banner is the mark and its three text rows, nothing else:
+    // no first-run "/init" tip row. The onboarding view is still counted,
+    // so the legacy card's nudge graduates on the same schedule.
     if (options.status_workspace.len > 0 and onboarding_mod.shouldShowProjectOnboarding(allocator, options.status_workspace)) {
         onboarding_mod.incrementSeenCount(allocator, options.status_workspace);
-        const nudge = if (color)
-            try std.fmt.allocPrint(allocator, "  {s}" ++ figures.ARROW_HOOK ++ "{s} {s}run /init to create ZCODE.md for this workspace{s}", .{
-                repl_markdown_mod.brandAccentAnsi(options), ANSI_RESET, ANSI_DIM, ANSI_RESET,
-            })
-        else
-            try allocator.dupe(u8, "  " ++ figures.ARROW_HOOK ++ " run /init to create ZCODE.md for this workspace");
-        defer allocator.free(nudge);
-        try transcript.appendLine(allocator, nudge);
     }
 
     try transcript.appendLine(allocator, "");
@@ -6592,17 +6593,12 @@ fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Op
         }
     }
 
+    // Same as the fullscreen banner: the mark and three text rows, no
+    // "/init" tip row, but the onboarding view is still counted.
     const needs_instruction_file = options.status_workspace.len > 0 and
         onboarding_mod.shouldShowProjectOnboarding(allocator, options.status_workspace);
     if (needs_instruction_file) {
         onboarding_mod.incrementSeenCount(allocator, options.status_workspace);
-        if (color) {
-            try writer.print("  {s}" ++ figures.ARROW_HOOK ++ "{s} {s}run /init to create ZCODE.md for this workspace{s}\n", .{
-                repl_markdown_mod.brandAccentAnsi(options), ANSI_RESET, ANSI_DIM, ANSI_RESET,
-            });
-        } else {
-            try writer.writeAll("  " ++ figures.ARROW_HOOK ++ " run /init to create ZCODE.md for this workspace\n");
-        }
     }
     try writer.writeAll("\n");
 }
@@ -7429,6 +7425,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 options.reference_suggestions = reference_suggestions.visible();
                 options.reference_suggestion_selection = reference_suggestion_selection;
                 options.stashed_prompt_available = stashed_prompt != null;
+                options.status_notice = input_hint_buf[0..input_hint_len];
                 var queued_notice_buf: [192]u8 = undefined;
                 options.queued_prompt_notice = computeQueuedPromptNotice(
                     queued_notice_buf[0..],
@@ -7568,14 +7565,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                                 try replaceInput(&input_buf, input_before_owned);
                                 input_cursor = input_cursor_before;
                                 options.shortcuts_panel_visible = !options.shortcuts_panel_visible;
-                                setHint(
-                                    &input_hint_buf,
-                                    &input_hint_len,
-                                    if (options.shortcuts_panel_visible)
-                                        "shortcuts open: ctrl+x h palette, ctrl+x s sessions, tab tab density"
-                                    else
-                                        "shortcuts hidden",
-                                );
+                                // The status line's right-hand hint says how
+                                // to close the panel; no notice is needed.
+                                clearHint(&input_hint_len);
                                 resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                                 resetReferenceSuggestionSelection(&reference_suggestion_selection, &reference_suggestion_selection_touched);
                                 interrupt_count = 0;
@@ -8357,9 +8349,15 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             permission_mode = permission_mode_cycle.getNext(permission_mode, options.yolo_mode);
                             options.live_permission_mode = permission_mode;
                             pushPermissionModeToRuntime(handler, allocator, permission_mode);
-                            var hint_buf: [128]u8 = undefined;
-                            const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
-                            setHint(&input_hint_buf, &input_hint_len, hint);
+                            // The brand status line leads with the mode chip,
+                            // so only the legacy status row needs the notice.
+                            if (options.legacy_footer) {
+                                var hint_buf: [128]u8 = undefined;
+                                const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
+                                setHint(&input_hint_buf, &input_hint_len, hint);
+                            } else {
+                                clearHint(&input_hint_len);
+                            }
                         } else {
                             mode = togglePrimaryMode(mode);
                             var hint_buf: [128]u8 = undefined;
@@ -8382,9 +8380,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         // under it AND transitionPermissionMode strips/restores
                         // dangerous rules on plan entry/exit (P3, PRD #534).
                         pushPermissionModeToRuntime(handler, allocator, permission_mode);
-                        var hint_buf: [128]u8 = undefined;
-                        const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
-                        setHint(&input_hint_buf, &input_hint_len, hint);
+                        if (options.legacy_footer) {
+                            var hint_buf: [128]u8 = undefined;
+                            const hint = std.fmt.bufPrint(&hint_buf, "permission mode: {s}", .{permission_mode_cycle.shortLabel(permission_mode)}) catch "permission mode switched";
+                            setHint(&input_hint_buf, &input_hint_len, hint);
+                        } else {
+                            clearHint(&input_hint_len);
+                        }
                         resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                         continue;
                     },
@@ -8404,11 +8406,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         var search_data = HistorySearchData{
                             .allocator = allocator,
                             .items = items,
+                            .theme = ui_theme.themeFromOptions(options),
+                            .composer_rows = repl_render_mod.inputContentRows(input_buf.items(), terminalCols()),
                         };
                         defer search_data.deinit();
 
                         if (search_data.items.len == 0) {
-                            setHint(&input_hint_buf, &input_hint_len, "history search: no previous prompts");
+                            setHint(&input_hint_buf, &input_hint_len, "no earlier prompts to search");
                             resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                             continue;
                         }
@@ -9335,7 +9339,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             },
                             .confirm => {
                                 eof_pending_since_ms = clock.nowMillis();
-                                setHint(&input_hint_buf, &input_hint_len, "Press Ctrl+D again to exit");
+                                setHint(&input_hint_buf, &input_hint_len, "press ctrl+d again to exit");
                                 continue;
                             },
                             .exit => {
@@ -9377,10 +9381,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             try writer.writeAll("\nexiting\n");
                             return;
                         } else if (interrupt_count == 2) {
-                            setHint(&input_hint_buf, &input_hint_len, "Press Ctrl+C once more to exit");
+                            setHint(&input_hint_buf, &input_hint_len, "press ctrl+c again to exit");
                             continue;
                         } else {
-                            setHint(&input_hint_buf, &input_hint_len, "Press Ctrl+C two more times to exit");
+                            setHint(&input_hint_buf, &input_hint_len, "press ctrl+c twice more to exit");
                             continue;
                         }
                     },
@@ -9399,6 +9403,8 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         }
 
         var line = owned_line.?;
+        // The idle composer's notice does not outlive the prompt it was for.
+        options.status_notice = "";
         var synthetic_prompt: ?[]u8 = null;
         defer if (synthetic_prompt) |p| allocator.free(p);
 
@@ -11010,7 +11016,7 @@ test "identity-leak: welcome banners never self-identify as Claude Code or Anthr
     }
 }
 
-test "writeWelcomeHeader (default) shows a one-line /init nudge instead of the legacy Quick-reference card" {
+test "writeWelcomeHeader (default) is the mark and three rows, and still counts the onboarding view" {
     // regression fix: `writeWelcomeHeader` -> `onboarding.shouldShowProjectOnboarding`
     // resolves the REAL `$HOME/.zcode/state.json` (paths.resolve reads the
     // process's actual HOME) to decide whether the seen-count cap has been
@@ -11049,9 +11055,15 @@ test "writeWelcomeHeader (default) shows a one-line /init nudge instead of the l
     try writeWelcomeHeader(testing.allocator, buf.writer(), options);
 
     const out = buf.items();
-    try testing.expect(std.mem.indexOf(u8, out, "run /init to create ZCODE.md") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "run /init") == null);
     try testing.expect(std.mem.indexOf(u8, out, "Quick reference") == null);
     try testing.expect(std.mem.indexOf(u8, out, "terminal workbench") == null);
+
+    // The tip row is gone, but each banner still counts as an onboarding
+    // view: after four of them the legacy card's nudge has graduated.
+    try testing.expect(onboarding_mod.shouldShowProjectOnboarding(testing.allocator, cwd));
+    for (0..3) |_| try writeWelcomeHeader(testing.allocator, buf.writer(), options);
+    try testing.expect(!onboarding_mod.shouldShowProjectOnboarding(testing.allocator, cwd));
 }
 
 test "trust gate copy matches the reference's Quick-safety-check framing and I-trust-this-folder option" {
@@ -11680,7 +11692,10 @@ test "computeInlineGhostText returns slash and reference completion suffixes" {
     var ghost_buf: [128]u8 = undefined;
     const no_refs = ReferenceSuggestions{};
 
-    try testing.expectEqualStrings("ode", computeInlineGhostText(ghost_buf[0..], "/m", 2, 0, false, &no_refs, 0, false));
+    // "/mo" reaches "/mode", "/model" and "/models": their shared "/mode" is
+    // the completion. (Sub-commands such as "/mode planning" are not offered
+    // until "/mode" itself is typed.)
+    try testing.expectEqualStrings("de", computeInlineGhostText(ghost_buf[0..], "/mo", 3, 0, false, &no_refs, 0, false));
     try testing.expectEqualStrings("e", computeInlineGhostText(ghost_buf[0..], "/mod", 4, 0, false, &no_refs, 0, false));
 
     const suggestions = collectSlashSuggestions("/m");

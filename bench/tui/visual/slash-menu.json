@@ -21,6 +21,10 @@
    "text": "/"
   },
   {
+   "op": "sleep",
+   "seconds": 5
+  },
+  {
    "op": "snapshot",
    "label": "slash"
   },
@@ -29,12 +33,20 @@
    "text": "mo"
   },
   {
+   "op": "sleep",
+   "seconds": 5
+  },
+  {
    "op": "snapshot",
    "label": "slash-mo"
   },
   {
    "op": "key",
    "name": "escape"
+  },
+  {
+   "op": "sleep",
+   "seconds": 5
   },
   {
    "op": "snapshot",

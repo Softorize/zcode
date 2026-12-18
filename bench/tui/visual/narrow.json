@@ -19,8 +19,14 @@
  },
  "steps": [
   {
-   "op": "ready",
+   "op": "expect",
+   "value": "zcode v",
+   "where": "screen",
    "timeout_sec": 60
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",
@@ -39,5 +45,6 @@
    "op": "snapshot",
    "label": "reply"
   }
- ]
+ ],
+ "notes": "Below 60 columns zcode answers with its inline (line-discipline) UI instead of the fullscreen one, so there is no raw-mode readiness barrier to wait for: the scene waits for the banner instead, which works for either UI."
 }

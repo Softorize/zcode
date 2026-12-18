@@ -21,6 +21,10 @@
    "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "wrapped"
   },

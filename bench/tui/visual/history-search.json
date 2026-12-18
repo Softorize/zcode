@@ -44,12 +44,20 @@
    "name": "ctrl-r"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "search"
   },
   {
    "op": "type",
    "text": "alp"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",
@@ -62,6 +70,10 @@
   {
    "op": "key",
    "name": "up"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",

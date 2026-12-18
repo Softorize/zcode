@@ -25,12 +25,20 @@
    "name": "ctrl-c"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "after-first"
   },
   {
    "op": "key",
    "name": "ctrl-c"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",

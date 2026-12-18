@@ -21,6 +21,10 @@
    "text": "!"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "bang"
   },
@@ -29,12 +33,20 @@
    "text": "echo hi-from-shell"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "typed"
   },
   {
    "op": "key",
    "name": "enter"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",

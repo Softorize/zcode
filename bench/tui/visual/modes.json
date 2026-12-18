@@ -21,12 +21,20 @@
    "name": "shift-tab"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "mode-1"
   },
   {
    "op": "key",
    "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",
@@ -37,12 +45,20 @@
    "name": "shift-tab"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "mode-3"
   },
   {
    "op": "key",
    "name": "shift-tab"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",
