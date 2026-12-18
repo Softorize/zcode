@@ -1,0 +1,49 @@
+{
+ "id": "reply-markdown-stream",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 900,
+    "text": "## Streaming heading\n\nSome **bold** and `code` streamed live, with [a link](https://example.com).\n\n```python\ndef greet(name):\n    return 42  # comment\n```\n\n| A | B |\n|---|---|\n| one | two |\n\nMARKER-STREAM-MID",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Stream markdown."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-STREAM-MID",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "mid",
+   "quiet": 0.05
+  },
+  {
+   "op": "sleep",
+   "seconds": 8
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

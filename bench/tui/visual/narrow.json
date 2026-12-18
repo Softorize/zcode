@@ -20,6 +20,7 @@
  "steps": [
   {
    "op": "ready",
+   "raw": false,
    "timeout_sec": 60
   },
   {

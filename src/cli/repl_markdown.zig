@@ -1,6 +1,8 @@
 const std = @import("std");
 const std_io = @import("../core/std_io.zig");
 const ui_theme = @import("../core/ui_theme.zig");
+const wcwidth = @import("../core/wcwidth.zig");
+const format_mod = @import("../core/format.zig");
 
 pub const ANSI_RESET = "\x1b[0m";
 pub const ANSI_BOLD = "\x1b[1m";
@@ -106,12 +108,25 @@ pub fn warningAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .warning);
 }
 
+/// Inline `code` in prose.
+pub fn inlineCodeAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .inline_code);
+}
+
+/// Rules and borders that are not the composer: table borders, the quote
+/// bar, horizontal rules.
+pub fn borderAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .border);
+}
+
+/// Headings are bold plain text in every theme, never coloured: H1 is also
+/// underlined, H3 and below are muted.
 pub fn headingAnsi(options: anytype, level: u8) []const u8 {
+    _ = options;
     return switch (level) {
-        1 => themeAnsi(options, .heading1),
-        2 => themeAnsi(options, .heading2),
-        3 => themeAnsi(options, .heading3),
-        else => ANSI_BOLD,
+        1 => "\x1b[1;4m",
+        2 => ANSI_BOLD,
+        else => "\x1b[1;2m",
     };
 }
 
@@ -137,33 +152,15 @@ pub const CodeLang = enum {
     toml,
 };
 
-pub const MAX_PRECOMPUTED_TABLES = 16;
-
-pub const PrecomputedTable = struct {
-    start_line: u32 = 0,
-    end_line: u32 = 0,
-    col_count: u8 = 0,
-    widths: [TABLE_MAX_COLUMNS]u16 = @splat(0),
-};
-
+/// Line-by-line state for `writeStyledLine` callers that cannot look ahead:
+/// whether a code block is open, and the column widths of the table being
+/// streamed so far.
 pub const MarkdownRenderState = struct {
     in_code_block: bool = false,
     code_lang: CodeLang = .plain,
     table_active: bool = false,
     table_col_count: usize = 0,
     table_widths: [TABLE_MAX_COLUMNS]usize = @splat(0),
-
-    // Precomputed table layouts for the two-pass writeStyledText path.
-    // writeStyledText walks the text once up front to discover every
-    // table block and compute column widths from the MAX cell in the
-    // entire block. The second pass renders line-by-line using those
-    // widths so the header, separator, and data rows all align to the
-    // same column layout. Streaming callers (writeStyledLine invoked
-    // directly without precomputing) fall back to the original
-    // per-row width accumulation because they cannot peek ahead.
-    precomputed_tables: [MAX_PRECOMPUTED_TABLES]PrecomputedTable = @splat(.{}),
-    precomputed_count: u8 = 0,
-    current_line_idx: u32 = 0,
 };
 
 // Use a generic Options type that accepts any struct with the right fields
@@ -233,347 +230,1205 @@ fn ansiSkipLength(text: []const u8) usize {
     return @min(text.len, @as(usize, 2));
 }
 
+/// Render markdown `text` for output that is not the fullscreen transcript
+/// (inline mode, one-shot replies, slash-command output). Same look as a reply
+/// in the transcript: headings bold, code blocks indented under a muted
+/// language label, tables boxed, links as "label (url)". Lines wrap on word
+/// boundaries at the terminal width when stdout is a terminal.
 pub fn writeStyledText(writer: anytype, text: []const u8, options: anytype) !void {
-    var md_state = MarkdownRenderState{};
-    // First pass: scan for table blocks and compute max column widths so
-    // the second pass can render every row in a table with consistent
-    // alignment. Without this, streaming per-row rendering would widen
-    // the state's widths as wider data rows arrive but earlier rows
-    // (header, separator) had already been emitted with narrower
-    // widths, leaving columns visibly misaligned in the final output.
-    precomputeTables(text, &md_state);
-
-    var start: usize = 0;
-    var line_idx: u32 = 0;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '\n') {
-            md_state.current_line_idx = line_idx;
-            try writeStyledLineWithState(writer, text[start..i], options, &md_state);
-            try writer.writeByte('\n');
-            start = i + 1;
-            line_idx += 1;
+    const flags = renderFlags(options);
+    const width = inlineOutputWidth();
+    var state = ReplyBlockState{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    prepareReplyTable(&state, lines, width);
+    var layout: ReplyLayout = undefined;
+    while (lines.next()) |line| {
+        const more = lines.peek() != null;
+        layout.build(line, &state, width, flags);
+        var r: usize = 0;
+        while (r < layout.row_count) : (r += 1) {
+            try layout.writeRow(writer, r, options);
+            if (r + 1 < layout.row_count or more) try writer.writeByte('\n');
         }
-    }
-    if (start < text.len) {
-        md_state.current_line_idx = line_idx;
-        try writeStyledLineWithState(writer, text[start..], options, &md_state);
+        advanceReplyBlockState(&state, line);
+        prepareReplyTable(&state, lines, width);
     }
 }
 
-/// Walk `text` line by line to identify markdown table blocks and
-/// compute the max cell width per column across the entire block.
-/// Results are written into `state.precomputed_tables`. Stops adding
-/// new tables once `MAX_PRECOMPUTED_TABLES` is reached -- subsequent
-/// tables fall back to streaming-width accumulation. In practice
-/// assistant responses rarely contain more than a handful of tables,
-/// so the cap is generous.
-fn precomputeTables(text: []const u8, state: *MarkdownRenderState) void {
-    state.precomputed_count = 0;
+/// Style one markdown line without wrapping it, for callers that paint line
+/// by line and cannot look ahead (the live stream, transcript rows outside a
+/// reply). Always paints exactly one row. A streaming caller advances `state`
+/// over a fence before painting it, so a fence seen here with the block open
+/// is the opening one; any other caller never passes a fence line.
+pub fn writeStyledLine(writer: anytype, line_raw: []const u8, options: anytype, state: *MarkdownRenderState) !void {
+    var line_buf: [8 * 1024]u8 = undefined;
+    const line = stripAnsiInto(&line_buf, line_raw);
+    if (line.len == 0) return;
 
+    const flags = renderFlags(options);
+    var rs = ReplyBlockState{};
+    if (parseCodeFence(line) != null) {
+        // Opening fence: its language label. Closing fence: nothing.
+        if (!state.in_code_block) return;
+    } else if (state.in_code_block) {
+        rs.in_code = true;
+        rs.code_lang = state.code_lang;
+    } else if (isReplyTableRow(line)) {
+        streamTableRow(line, state, &rs);
+    } else {
+        if (state.table_active) resetTableState(state);
+    }
+
+    var layout: ReplyLayout = undefined;
+    layout.buildClean(line, &rs, WIDTH_UNBOUNDED, flags);
+    if (layout.row_count == 0) return;
+    // A streamed table row never carries a top or bottom border, so this is
+    // the row itself.
+    try layout.writeRow(writer, 0, options);
+}
+
+/// Per-line table layout for `writeStyledLine`: column widths grow as wider
+/// rows arrive, and no row is first or last, so no row draws an outer border.
+fn streamTableRow(line: []const u8, state: *MarkdownRenderState, rs: *ReplyBlockState) void {
     var cells: [TABLE_MAX_COLUMNS][]const u8 = undefined;
-    var cell_count: usize = 0;
-
-    var in_code_block = false;
-    var block_active = false;
-    var block_start_line: u32 = 0;
-    var block_col_count: usize = 0;
-    var block_widths: [TABLE_MAX_COLUMNS]usize = @splat(0);
-
-    var line_idx: u32 = 0;
-    var start: usize = 0;
-    var i: usize = 0;
-
-    const flushBlock = struct {
-        fn run(
-            s: *MarkdownRenderState,
-            end_line: u32,
-            start_line: u32,
-            col_count: usize,
-            widths: *const [TABLE_MAX_COLUMNS]usize,
-        ) void {
-            if (s.precomputed_count >= MAX_PRECOMPUTED_TABLES) return;
-            if (col_count == 0) return;
-            var entry = &s.precomputed_tables[s.precomputed_count];
-            entry.start_line = start_line;
-            entry.end_line = end_line;
-            entry.col_count = @intCast(col_count);
-            var k: usize = 0;
-            while (k < col_count and k < TABLE_MAX_COLUMNS) : (k += 1) {
-                // Width padding semantics: clamp cell width to fit in
-                // u16. A single cell wider than 65535 chars is not
-                // something zcode will render sensibly anyway.
-                const w = @min(widths[k], @as(usize, std.math.maxInt(u16)));
-                entry.widths[k] = @intCast(w);
-            }
-            s.precomputed_count += 1;
-        }
-    }.run;
-
-    while (i <= text.len) : (i += 1) {
-        const at_end = i == text.len;
-        if (at_end or text[i] == '\n') {
-            const line = text[start..i];
-            // Track code fences so tables inside code blocks aren't
-            // parsed as structural tables.
-            if (parseCodeFence(line) != null) {
-                if (block_active) {
-                    flushBlock(state, line_idx, block_start_line, block_col_count, &block_widths);
-                    block_active = false;
-                    block_col_count = 0;
-                }
-                in_code_block = !in_code_block;
-            } else if (!in_code_block and parseMarkdownTableRow(line, &cells, &cell_count) and cell_count > 0) {
-                if (!block_active or block_col_count != cell_count) {
-                    if (block_active) {
-                        flushBlock(state, line_idx, block_start_line, block_col_count, &block_widths);
-                    }
-                    block_active = true;
-                    block_start_line = line_idx;
-                    block_col_count = cell_count;
-                    block_widths = @splat(0);
-                }
-                const is_separator = isMarkdownTableSeparator(cells[0..cell_count]);
-                var k: usize = 0;
-                while (k < cell_count and k < TABLE_MAX_COLUMNS) : (k += 1) {
-                    const w = if (is_separator) @max(@as(usize, 3), cells[k].len) else cells[k].len;
-                    if (w > block_widths[k]) block_widths[k] = w;
-                }
-            } else {
-                if (block_active) {
-                    flushBlock(state, line_idx, block_start_line, block_col_count, &block_widths);
-                    block_active = false;
-                    block_col_count = 0;
-                }
-            }
-
-            line_idx += 1;
-            start = i + 1;
-            if (at_end) break;
+    var count: usize = 0;
+    _ = parseMarkdownTableRow(line, &cells, &count);
+    if (!state.table_active or state.table_col_count != count) {
+        resetTableState(state);
+        state.table_active = true;
+        state.table_col_count = count;
+    }
+    if (!isMarkdownTableSeparator(cells[0..count])) {
+        for (cells[0..count], 0..) |cell, k| {
+            state.table_widths[k] = @max(state.table_widths[k], inlineCells(cell));
         }
     }
+    var table = ReplyTable{ .active = true, .col_count = @intCast(count), .row = 1, .rows = 3 };
+    for (0..count) |k| {
+        table.widths[k] = @intCast(@min(@max(state.table_widths[k], 1), std.math.maxInt(u16)));
+    }
+    rs.table = table;
+}
 
-    if (block_active) {
-        flushBlock(state, line_idx, block_start_line, block_col_count, &block_widths);
+// ── Reply layout ─────────────────────────────────────────────────────────
+//
+// A reply is markdown source, stored one source line per transcript line.
+// Each line is laid out on its own, given what the lines before it opened (a
+// code block, a table), into terminal rows: the visible text with the
+// markdown syntax taken out, one style byte per text byte, and the rows that
+// text wraps into at a given width. Counting a line's rows and painting them
+// go through the same layout, so the scroll math and the painted screen
+// cannot disagree, and no row is ever wider than the width it was laid out
+// for.
+
+/// The most visible text one source line lays out; anything past it is cut.
+pub const LAYOUT_TEXT_MAX = 16 * 1024;
+/// The most rows one source line lays out into; anything past it is cut.
+pub const LAYOUT_ROWS_MAX = 512;
+/// Width that means "never wrap" (output that is not a terminal).
+pub const WIDTH_UNBOUNDED: usize = 1 << 20;
+
+const LAYOUT_LINKS_MAX = 32;
+const LAYOUT_URL_BYTES = 4096;
+const TABLE_CELL_ROWS_MAX = 64;
+const TABLE_MIN_COLUMN = 3;
+const TAB_STOP = 4;
+const INLINE_MAX_DEPTH = 6;
+/// A rule in output that is not a terminal has no width to fill.
+const RULE_CELLS_UNBOUNDED = 48;
+const CODE_INDENT = "  ";
+
+const GLYPH_RULE = "\xe2\x94\x80"; // ─
+const GLYPH_BAR = "\xe2\x94\x82"; // │
+const TABLE_TOP = [3][]const u8{ "\xe2\x94\x8c", "\xe2\x94\xac", "\xe2\x94\x90" }; // ┌ ┬ ┐
+const TABLE_MID = [3][]const u8{ "\xe2\x94\x9c", "\xe2\x94\xbc", "\xe2\x94\xa4" }; // ├ ┼ ┤
+const TABLE_BOTTOM = [3][]const u8{ "\xe2\x94\x94", "\xe2\x94\xb4", "\xe2\x94\x98" }; // └ ┴ ┘
+
+// One style byte per text byte: five attribute bits, then a three-bit tint
+// naming the theme role that colours the byte.
+const ATTR_BOLD: u8 = 0x01;
+const ATTR_ITALIC: u8 = 0x02;
+const ATTR_UNDERLINE: u8 = 0x04;
+const ATTR_DIM: u8 = 0x08;
+const ATTR_STRIKE: u8 = 0x10;
+const ATTR_MASK: u8 = 0x1f;
+const TINT_SHIFT = 5;
+const TINT_INLINE_CODE: u8 = 1;
+const TINT_LINK: u8 = 2;
+const TINT_KEYWORD: u8 = 3;
+const TINT_STRING: u8 = 4;
+const TINT_COMMENT: u8 = 5;
+const TINT_BORDER: u8 = 6;
+const TINT_PATH: u8 = 7;
+
+fn withTint(style: u8, tint: u8) u8 {
+    return (style & ATTR_MASK) | (tint << TINT_SHIFT);
+}
+
+/// Which styling a layout records. Styling never changes the text or the
+/// rows, so a layout built only to count rows uses `none`.
+pub const RenderFlags = struct {
+    color: bool = false,
+    code: bool = false,
+    links: bool = false,
+    paths: bool = false,
+    lists: bool = false,
+
+    pub const none: RenderFlags = .{};
+};
+
+pub fn renderFlags(options: anytype) RenderFlags {
+    const color = shouldUseColor(options);
+    return .{
+        .color = color,
+        .code = color and options.highlight_code_blocks,
+        .links = color and options.highlight_links,
+        .paths = color and options.highlight_paths,
+        .lists = color and options.color_lists,
+    };
+}
+
+/// Terminal width for `writeStyledText`, or `WIDTH_UNBOUNDED` when stdout is
+/// not a terminal (a pipe, a file, a test).
+fn inlineOutputWidth() usize {
+    const handle = std.Io.File.stdout().handle;
+    if (std.c.isatty(handle) == 0) return WIDTH_UNBOUNDED;
+    var winsize: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
+    const rc = std.posix.system.ioctl(handle, std.posix.T.IOCGWINSZ, @intFromPtr(&winsize));
+    if (std.posix.errno(rc) == .SUCCESS and winsize.col > 0) return winsize.col;
+    return WIDTH_UNBOUNDED;
+}
+
+pub const TableAlign = enum { left, center, right };
+
+/// The layout of the table a reply line belongs to, worked out once from the
+/// whole table when its first line comes up (see `prepareReplyTable`).
+pub const ReplyTable = struct {
+    /// The line this state is for is a row of the table.
+    active: bool = false,
+    /// Drawn as a box. False when even the narrowest columns cannot fit the
+    /// width: the rows are then written out as plain text.
+    boxed: bool = true,
+    col_count: u8 = 0,
+    /// Index of this line within the table, and the table's line count.
+    row: u16 = 0,
+    rows: u16 = 0,
+    /// Lines before the separator row: the header, drawn bold.
+    header_rows: u16 = 0,
+    /// Column content widths in cells, already fitted to the layout width.
+    widths: [TABLE_MAX_COLUMNS]u16 = @splat(0),
+    aligns: [TABLE_MAX_COLUMNS]TableAlign = @splat(.left),
+};
+
+/// What the lines of a reply before the current one opened.
+pub const ReplyBlockState = struct {
+    in_code: bool = false,
+    code_lang: CodeLang = .plain,
+    /// Some earlier line painted a row, so the reply's bullet is placed.
+    body_started: bool = false,
+    table: ReplyTable = .{},
+};
+
+pub const ReplyLineKind = enum {
+    hidden,
+    fence_open,
+    fence_close,
+    code,
+    table,
+    blank,
+    heading,
+    quote,
+    rule,
+    list,
+    auto_code,
+    paragraph,
+};
+
+pub fn classifyReplyLine(line: []const u8, state: *const ReplyBlockState) ReplyLineKind {
+    if (isLikelyToolWrapperLine(line)) return .hidden;
+    if (parseCodeFence(line) != null) return if (state.in_code) .fence_close else .fence_open;
+    if (state.in_code) return .code;
+    if (state.table.active) return .table;
+    const idx = leadingSpaceEnd(line);
+    if (idx >= line.len) return .blank;
+    if (parseMarkdownHeading(line, idx) != null) return .heading;
+    if (parseMarkdownQuote(line, idx) != null) return .quote;
+    if (looksLikeHorizontalRule(line[idx..])) return .rule;
+    if (parseMarkdownListMarker(line) != null) return .list;
+    if (looksLikeStandaloneCodeLine(line)) return .auto_code;
+    return .paragraph;
+}
+
+fn kindHasRows(kind: ReplyLineKind, line: []const u8) bool {
+    return switch (kind) {
+        .hidden, .fence_close => false,
+        .fence_open => fenceLabel(line).len > 0,
+        else => true,
+    };
+}
+
+/// The language a fence names, for its label row: the first word after the
+/// backticks.
+fn fenceLabel(line: []const u8) []const u8 {
+    const tag = parseCodeFence(line) orelse return "";
+    const end = std.mem.findAny(u8, tag, " \t{") orelse tag.len;
+    return tag[0..end];
+}
+
+fn leadingSpaceEnd(line: []const u8) usize {
+    var idx: usize = 0;
+    while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
+    return idx;
+}
+
+/// A line that can be a row of a table: not a fence, heading, quote or rule,
+/// and split by pipes into at least two cells.
+pub fn isReplyTableRow(line: []const u8) bool {
+    if (isLikelyToolWrapperLine(line) or parseCodeFence(line) != null) return false;
+    const idx = leadingSpaceEnd(line);
+    if (idx >= line.len) return false;
+    if (parseMarkdownHeading(line, idx) != null) return false;
+    if (parseMarkdownQuote(line, idx) != null) return false;
+    if (looksLikeHorizontalRule(line[idx..])) return false;
+    var cells: [TABLE_MAX_COLUMNS][]const u8 = undefined;
+    var count: usize = 0;
+    return parseMarkdownTableRow(line, &cells, &count);
+}
+
+/// Copy `src` without terminal escapes and with tabs expanded to spaces, so
+/// that every byte left is one the layout can measure. Returns `src` itself
+/// when there is nothing to change.
+fn cleanLine(dest: []u8, src: []const u8) []const u8 {
+    for (src) |b| {
+        if (b < 0x20 or b == 0x7f) break;
+    } else return src[0..@min(src.len, dest.len)];
+
+    var stripped_buf: [LAYOUT_TEXT_MAX]u8 = undefined;
+    const stripped = stripAnsiInto(&stripped_buf, src);
+    var o: usize = 0;
+    var col: usize = 0;
+    for (stripped) |b| {
+        if (b == '\t') {
+            const spaces = TAB_STOP - (col % TAB_STOP);
+            var k: usize = 0;
+            while (k < spaces and o < dest.len) : (k += 1) {
+                dest[o] = ' ';
+                o += 1;
+            }
+            col += spaces;
+            continue;
+        }
+        if (o >= dest.len) break;
+        dest[o] = b;
+        o += 1;
+        // Columns only matter for the tab stops, which are counted per byte:
+        // a tab after wide text lands a cell early, never past the width.
+        if ((b & 0xC0) != 0x80) col += 1;
+    }
+    return dest[0..o];
+}
+
+/// Move `state` past `line`, the line it was laid out for.
+pub fn advanceReplyBlockState(state: *ReplyBlockState, line_raw: []const u8) void {
+    var clean_buf: [LAYOUT_TEXT_MAX]u8 = undefined;
+    const line = cleanLine(&clean_buf, line_raw);
+    const kind = classifyReplyLine(line, state);
+    if (kindHasRows(kind, line)) state.body_started = true;
+    switch (kind) {
+        .fence_open => {
+            state.in_code = true;
+            state.code_lang = parseCodeLang(parseCodeFence(line) orelse "");
+        },
+        .fence_close => {
+            state.in_code = false;
+            state.code_lang = .plain;
+        },
+        else => {},
+    }
+    if (state.table.active) {
+        state.table.row += 1;
+        if (state.table.row >= state.table.rows) state.table = .{};
     }
 }
 
-/// Return the precomputed widths for `line_idx` if it falls inside a
-/// discovered table block. Caller uses the widths directly; lookup is
-/// linear but the list is capped at 16 so the cost is negligible.
-fn precomputedTableFor(state: *const MarkdownRenderState, line_idx: u32) ?*const PrecomputedTable {
-    var i: usize = 0;
-    while (i < state.precomputed_count) : (i += 1) {
-        const entry = &state.precomputed_tables[i];
-        if (line_idx >= entry.start_line and line_idx < entry.end_line) {
-            return entry;
+/// When the next line starts a table, lay the whole table out now: column
+/// widths come from the widest cell of every row, fitted to `width`. The
+/// first and last rows draw the table's top and bottom borders. `following`
+/// is an iterator (by value) whose `next()` yields the lines after the one
+/// `state` was just advanced past.
+pub fn prepareReplyTable(state: *ReplyBlockState, following: anytype, width: usize) void {
+    if (state.in_code or state.table.active) return;
+    var it = following;
+    var clean_buf: [LAYOUT_TEXT_MAX]u8 = undefined;
+    const head = cleanLine(&clean_buf, it.next() orelse return);
+    if (!isReplyTableRow(head)) return;
+
+    var table = ReplyTable{ .active = true };
+    var natural: [TABLE_MAX_COLUMNS]usize = @splat(0);
+    var separator_at: ?usize = null;
+    var rows: usize = 0;
+    var next_line: ?[]const u8 = head;
+    while (next_line) |line| : (next_line = if (it.next()) |raw| cleanLine(&clean_buf, raw) else null) {
+        if (rows > 0 and !isReplyTableRow(line)) break;
+        var cells: [TABLE_MAX_COLUMNS][]const u8 = undefined;
+        var count: usize = 0;
+        _ = parseMarkdownTableRow(line, &cells, &count);
+        if (isMarkdownTableSeparator(cells[0..count])) {
+            if (separator_at == null) {
+                separator_at = rows;
+                for (cells[0..count], 0..) |cell, k| table.aligns[k] = separatorAlign(cell);
+            }
+        } else {
+            for (cells[0..count], 0..) |cell, k| natural[k] = @max(natural[k], inlineCells(cell));
         }
+        table.col_count = @max(table.col_count, @as(u8, @intCast(count)));
+        rows += 1;
+        if (rows >= std.math.maxInt(u16)) break;
+    }
+    table.rows = @intCast(rows);
+    table.header_rows = @intCast(separator_at orelse 0);
+    fitTableWidths(&table, natural, width);
+    state.table = table;
+}
+
+fn separatorAlign(cell: []const u8) TableAlign {
+    const t = std.mem.trim(u8, cell, " \t");
+    if (t.len == 0) return .left;
+    const left = t[0] == ':';
+    const right = t[t.len - 1] == ':';
+    if (left and right) return .center;
+    if (right) return .right;
+    return .left;
+}
+
+/// Natural column widths when the table fits; otherwise the narrow columns
+/// keep their width and the wide ones share what is left. A table that
+/// cannot give every column a few cells is written out as plain rows.
+fn fitTableWidths(table: *ReplyTable, natural_in: [TABLE_MAX_COLUMNS]usize, width: usize) void {
+    const n: usize = table.col_count;
+    if (n == 0) {
+        table.boxed = false;
+        return;
+    }
+    var natural = natural_in;
+    var sum: usize = 0;
+    for (natural[0..n]) |*w| {
+        w.* = @max(w.*, 1);
+        sum += w.*;
+    }
+    const overhead = 3 * n + 1;
+    var fitted: [TABLE_MAX_COLUMNS]usize = natural;
+    if (overhead + sum > width) {
+        if (width < overhead + n * TABLE_MIN_COLUMN) {
+            table.boxed = false;
+            return;
+        }
+        var avail = width - overhead;
+        var done: [TABLE_MAX_COLUMNS]bool = @splat(false);
+        var left = n;
+        while (left > 0) {
+            const share = avail / left;
+            var placed = false;
+            for (0..n) |k| {
+                if (done[k] or natural[k] > share) continue;
+                fitted[k] = natural[k];
+                avail -= natural[k];
+                done[k] = true;
+                left -= 1;
+                placed = true;
+            }
+            if (placed) continue;
+            // Every column left is wider than its share: split what is left.
+            var extra = avail - share * left;
+            for (0..n) |k| {
+                if (done[k]) continue;
+                fitted[k] = share + @as(usize, if (extra > 0) 1 else 0);
+                if (extra > 0) extra -= 1;
+                done[k] = true;
+            }
+            left = 0;
+        }
+    }
+    for (0..n) |k| table.widths[k] = @intCast(@min(fitted[k], std.math.maxInt(u16)));
+}
+
+/// Cells `text` takes once its inline markdown is rendered.
+fn inlineCells(text: []const u8) usize {
+    var scratch: StyledBuf(2048) = .{};
+    buildInline(&scratch, null, text, 0, .none, 0);
+    return displayCells(scratch.text[0..scratch.len]);
+}
+
+/// Rows `line` lays out into at `width`, given what the reply's earlier lines
+/// opened. Zero for a line that paints nothing (a closing fence, a fence
+/// without a language, a hidden tool wrapper).
+pub fn replyLineRowCount(line: []const u8, state: *const ReplyBlockState, width: usize) usize {
+    // Fast path for the common line: rendering a paragraph or a heading only
+    // ever removes markup, so one that fits as source fits as one row. The
+    // scroll math counts every line of the transcript several times a frame.
+    if (std.mem.findScalar(u8, line, '\t') == null and std.mem.findScalar(u8, line, 0x1b) == null) {
+        switch (classifyReplyLine(line, state)) {
+            .blank => return 1,
+            .paragraph, .heading => if (displayCells(line) <= width) return 1,
+            else => {},
+        }
+    }
+    var layout: ReplyLayout = undefined;
+    layout.build(line, state, width, .none);
+    return layout.row_count;
+}
+
+const Span = struct {
+    start: u16 = 0,
+    end: u16 = 0,
+
+    fn of(start: usize, end: usize) Span {
+        return .{ .start = @intCast(start), .end = @intCast(end) };
+    }
+};
+
+fn StyledBuf(comptime cap: usize) type {
+    return struct {
+        text: [cap]u8 = undefined,
+        style: [cap]u8 = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        /// Append `bytes` in `style`, cutting at the capacity but never in
+        /// the middle of a UTF-8 sequence.
+        fn put(self: *Self, bytes: []const u8, style: u8) void {
+            var n = @min(bytes.len, cap - self.len);
+            if (n < bytes.len) {
+                while (n > 0 and (bytes[n] & 0xC0) == 0x80) n -= 1;
+            }
+            @memcpy(self.text[self.len..][0..n], bytes[0..n]);
+            @memset(self.style[self.len..][0..n], style);
+            self.len += n;
+        }
+
+        fn putRepeat(self: *Self, bytes: []const u8, count: usize, style: u8) void {
+            var k: usize = 0;
+            while (k < count and cap - self.len >= bytes.len) : (k += 1) self.put(bytes, style);
+        }
+
+        /// Append a copy of an earlier part of this buffer, styles and all.
+        fn putCopy(self: *Self, span: Span) void {
+            const n = @min(@as(usize, span.end - span.start), cap - self.len);
+            var k: usize = 0;
+            while (k < n) : (k += 1) {
+                self.text[self.len + k] = self.text[span.start + k];
+                self.style[self.len + k] = self.style[span.start + k];
+            }
+            self.len += n;
+        }
+    };
+}
+
+const LinkSpan = struct {
+    start: u16,
+    end: u16,
+    url_start: u16,
+    url_end: u16,
+};
+
+/// Hyperlink targets for the parts of the text that are links.
+const LinkTable = struct {
+    spans: [LAYOUT_LINKS_MAX]LinkSpan = undefined,
+    count: usize = 0,
+    urls: [LAYOUT_URL_BYTES]u8 = undefined,
+    urls_len: usize = 0,
+
+    fn add(self: *LinkTable, start: usize, end: usize, url: []const u8) void {
+        if (self.count >= LAYOUT_LINKS_MAX or end <= start) return;
+        if (url.len == 0 or url.len > self.urls.len - self.urls_len) return;
+        @memcpy(self.urls[self.urls_len..][0..url.len], url);
+        self.spans[self.count] = .{
+            .start = @intCast(start),
+            .end = @intCast(end),
+            .url_start = @intCast(self.urls_len),
+            .url_end = @intCast(self.urls_len + url.len),
+        };
+        self.urls_len += url.len;
+        self.count += 1;
+    }
+
+    /// Index of the link covering `pos`, or `NONE`.
+    fn at(self: *const LinkTable, pos: usize) usize {
+        for (self.spans[0..self.count], 0..) |span, k| {
+            if (pos >= span.start and pos < span.end) return k;
+        }
+        return NONE;
+    }
+
+    const NONE = std.math.maxInt(usize);
+};
+
+const Glyph = struct { len: usize, cells: usize };
+
+fn glyphAt(text: []const u8, i: usize) Glyph {
+    const b = text[i];
+    if (b < 0x80) return .{ .len = 1, .cells = 1 };
+    const seq: usize = std.unicode.utf8ByteSequenceLength(b) catch return .{ .len = 1, .cells = 1 };
+    if (i + seq > text.len) return .{ .len = 1, .cells = 1 };
+    const cp = std.unicode.utf8Decode(text[i .. i + seq]) catch return .{ .len = 1, .cells = 1 };
+    return .{ .len = seq, .cells = codepointCells(cp) };
+}
+
+/// Cells a codepoint takes. `wcwidth` counts every symbol and dingbat as
+/// wide; terminals draw only the ones that default to emoji presentation that
+/// way, and a table padded for the wrong width loses its right border.
+fn codepointCells(cp: u21) usize {
+    if ((cp >= 0x2600 and cp <= 0x27BF) or (cp >= 0x2300 and cp <= 0x2BFF)) {
+        return if (isEmojiPresentation(cp)) 2 else 1;
+    }
+    return wcwidth.codepointWidth(cp);
+}
+
+fn isEmojiPresentation(cp: u21) bool {
+    return switch (cp) {
+        0x231A...0x231B, 0x23E9...0x23EC, 0x23F0, 0x23F3, 0x25FD...0x25FE => true,
+        0x2614...0x2615, 0x2648...0x2653, 0x267F, 0x2693, 0x26A1, 0x26AA...0x26AB => true,
+        0x26BD...0x26BE, 0x26C4...0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2...0x26F3 => true,
+        0x26F5, 0x26FA, 0x26FD, 0x2705, 0x270A...0x270B, 0x2728, 0x274C, 0x274E => true,
+        0x2753...0x2755, 0x2757, 0x2795...0x2797, 0x27B0, 0x27BF => true,
+        0x2B1B...0x2B1C, 0x2B50, 0x2B55 => true,
+        else => false,
+    };
+}
+
+/// Terminal cells `text` takes.
+pub fn displayCells(text: []const u8) usize {
+    var cells: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const g = glyphAt(text, i);
+        cells += g.cells;
+        i += g.len;
+    }
+    return cells;
+}
+
+const RowCut = struct { end: usize, next: usize };
+
+/// Where the row that starts at `start` ends: the last word boundary that
+/// fits `avail` cells (`word`), or the last glyph that fits (code, and any
+/// word longer than the row).
+fn cutRow(text: []const u8, start: usize, end: usize, avail: usize, word: bool) RowCut {
+    var i = start;
+    var used: usize = 0;
+    var space: ?usize = null;
+    while (i < end) {
+        const g = glyphAt(text[0..end], i);
+        if (text[i] == ' ' and i > start) space = i;
+        if (used + g.cells > avail) break;
+        used += g.cells;
+        i += g.len;
+    }
+    if (i >= end) return .{ .end = if (word) trimSpacesEnd(text, start, end) else end, .next = end };
+    if (word) {
+        if (text[i] == ' ') return .{ .end = trimSpacesEnd(text, start, i), .next = i + 1 };
+        if (space) |s| return .{ .end = trimSpacesEnd(text, start, s), .next = s + 1 };
+    }
+    if (i == start) {
+        // A glyph wider than the whole row: it goes on a row of its own.
+        const g = glyphAt(text[0..end], start);
+        return .{ .end = start + g.len, .next = start + g.len };
+    }
+    return .{ .end = i, .next = i };
+}
+
+fn trimSpacesEnd(text: []const u8, start: usize, end: usize) usize {
+    var e = end;
+    while (e > start and text[e - 1] == ' ') e -= 1;
+    return e;
+}
+
+/// Split `body` into rows of at most `first_avail` cells (the first row) and
+/// `rest_avail` cells (every row after it). Always at least one row.
+fn wrapSpan(text: []const u8, body: Span, first_avail: usize, rest_avail: usize, word: bool, out: []Span) usize {
+    if (out.len == 0) return 0;
+    var count: usize = 0;
+    var pos: usize = body.start;
+    const end: usize = body.end;
+    while (pos < end and count < out.len) {
+        if (count > 0 and word) {
+            while (pos < end and text[pos] == ' ') pos += 1;
+            if (pos >= end) break;
+        }
+        const cut = cutRow(text, pos, end, @max(if (count == 0) first_avail else rest_avail, 1), word);
+        out[count] = Span.of(pos, cut.end);
+        count += 1;
+        pos = cut.next;
+    }
+    if (count == 0) {
+        out[0] = Span.of(body.start, body.start);
+        count = 1;
+    }
+    return count;
+}
+
+/// One source line of a reply, laid out into rows. Build it with `build`,
+/// then paint any row with `writeRow`.
+pub const ReplyLayout = struct {
+    buf: StyledBuf(LAYOUT_TEXT_MAX),
+    links: LinkTable,
+    rows: [LAYOUT_ROWS_MAX]Row,
+    row_count: usize,
+    flags: RenderFlags,
+
+    const Row = struct { prefix: Span, body: Span };
+
+    pub fn build(self: *ReplyLayout, line_raw: []const u8, state: *const ReplyBlockState, width: usize, flags: RenderFlags) void {
+        var clean_buf: [LAYOUT_TEXT_MAX]u8 = undefined;
+        self.buildClean(cleanLine(&clean_buf, line_raw), state, width, flags);
+    }
+
+    fn buildClean(self: *ReplyLayout, line: []const u8, state: *const ReplyBlockState, width_in: usize, flags: RenderFlags) void {
+        self.buf.len = 0;
+        self.links.count = 0;
+        self.links.urls_len = 0;
+        self.row_count = 0;
+        self.flags = flags;
+        const width = @max(width_in, 1);
+        const muted: u8 = if (flags.color) ATTR_DIM else 0;
+
+        switch (classifyReplyLine(line, state)) {
+            .hidden, .fence_close => {},
+            .fence_open => {
+                const label = fenceLabel(line);
+                if (label.len == 0) return;
+                const start = self.buf.len;
+                self.buf.put(label, muted);
+                self.wrapRows(.{}, .{}, Span.of(start, self.buf.len), width, false);
+            },
+            .code => self.codeRows(line, state.code_lang, CODE_INDENT, width, flags),
+            .auto_code => self.codeRows(line, detectStandaloneCodeLang(line), "", width, flags),
+            .table => self.tableRows(line, &state.table, width, flags),
+            .blank => self.addRow(.{}, .{}),
+            .heading => {
+                const idx = leadingSpaceEnd(line);
+                const heading = parseMarkdownHeading(line, idx).?;
+                const indent = self.putIndent(idx);
+                const style: u8 = switch (heading.level) {
+                    1 => ATTR_BOLD | ATTR_UNDERLINE,
+                    2 => ATTR_BOLD,
+                    else => ATTR_BOLD | ATTR_DIM,
+                };
+                const start = self.buf.len;
+                buildInline(&self.buf, &self.links, headingText(line[heading.text_start..]), style, flags, 0);
+                self.wrapRows(indent, indent, Span.of(start, self.buf.len), width, true);
+            },
+            .quote => {
+                const idx = leadingSpaceEnd(line);
+                const bar_style: u8 = if (flags.color) withTint(0, TINT_BORDER) else 0;
+                const prefix_start = self.buf.len;
+                self.buf.putRepeat(" ", idx, 0);
+                var pos = idx;
+                while (pos < line.len and line[pos] == '>') {
+                    self.buf.put(GLYPH_BAR ++ " ", bar_style);
+                    pos += 1;
+                    if (pos < line.len and line[pos] == ' ') pos += 1;
+                }
+                const prefix = Span.of(prefix_start, self.buf.len);
+                const start = self.buf.len;
+                buildInline(&self.buf, &self.links, line[pos..], ATTR_ITALIC, flags, 0);
+                self.wrapRows(prefix, prefix, Span.of(start, self.buf.len), width, true);
+            },
+            .rule => {
+                const idx = leadingSpaceEnd(line);
+                const indent = self.putIndent(idx);
+                // With no width to fill, the rule is as long as its source.
+                const room = if (width >= WIDTH_UNBOUNDED)
+                    std.math.clamp(line.len - idx, 3, RULE_CELLS_UNBOUNDED)
+                else
+                    width -| idx;
+                const start = self.buf.len;
+                self.buf.putRepeat(GLYPH_RULE, @max(room, 1), if (flags.color) withTint(0, TINT_BORDER) else 0);
+                self.addRow(indent, Span.of(start, self.buf.len));
+            },
+            .list => {
+                const info = parseMarkdownListMarker(line).?;
+                const prefix_start = self.buf.len;
+                self.buf.putRepeat(" ", info.normalized_indent, 0);
+                const marker = line[info.marker_start..info.marker_end];
+                const ordered = std.ascii.isDigit(marker[0]);
+                self.buf.put(if (ordered) marker else "-", if (flags.lists) ATTR_DIM else 0);
+                self.buf.put(" ", 0);
+                const first = Span.of(prefix_start, self.buf.len);
+                const hang_start = self.buf.len;
+                self.buf.putRepeat(" ", displayCells(self.buf.text[first.start..first.end]), 0);
+                const hang = Span.of(hang_start, self.buf.len);
+                const start = self.buf.len;
+                if (info.body_start < line.len) {
+                    buildInline(&self.buf, &self.links, line[info.body_start..], 0, flags, 0);
+                }
+                self.wrapRows(first, hang, Span.of(start, self.buf.len), width, true);
+            },
+            .paragraph => {
+                const idx = leadingSpaceEnd(line);
+                const indent = self.putIndent(idx);
+                const start = self.buf.len;
+                buildInline(&self.buf, &self.links, line[idx..], 0, flags, 0);
+                self.wrapRows(indent, indent, Span.of(start, self.buf.len), width, true);
+            },
+        }
+    }
+
+    fn putIndent(self: *ReplyLayout, cells: usize) Span {
+        const start = self.buf.len;
+        self.buf.putRepeat(" ", cells, 0);
+        return Span.of(start, self.buf.len);
+    }
+
+    fn addRow(self: *ReplyLayout, prefix: Span, body: Span) void {
+        if (self.row_count >= LAYOUT_ROWS_MAX) return;
+        self.rows[self.row_count] = .{ .prefix = prefix, .body = body };
+        self.row_count += 1;
+    }
+
+    fn spanCells(self: *const ReplyLayout, span: Span) usize {
+        return displayCells(self.buf.text[span.start..span.end]);
+    }
+
+    /// Wrap `body` to `width`, with `first_prefix` in front of the first row
+    /// and `rest_prefix` (the hanging indent) in front of every other one. A
+    /// prefix that leaves no room for text is dropped.
+    fn wrapRows(self: *ReplyLayout, first_prefix_in: Span, rest_prefix_in: Span, body: Span, width: usize, word: bool) void {
+        var first_prefix = first_prefix_in;
+        var rest_prefix = rest_prefix_in;
+        if (self.spanCells(first_prefix) >= width) first_prefix = .{};
+        if (self.spanCells(rest_prefix) >= width) rest_prefix = .{};
+        const room = LAYOUT_ROWS_MAX - self.row_count;
+        if (room == 0) return;
+        var spans: [LAYOUT_ROWS_MAX]Span = undefined;
+        const count = wrapSpan(
+            self.buf.text[0..self.buf.len],
+            body,
+            width - self.spanCells(first_prefix),
+            width - self.spanCells(rest_prefix),
+            word,
+            spans[0..room],
+        );
+        for (spans[0..count], 0..) |span, r| self.addRow(if (r == 0) first_prefix else rest_prefix, span);
+    }
+
+    fn codeRows(self: *ReplyLayout, line: []const u8, lang: CodeLang, indent: []const u8, width: usize, flags: RenderFlags) void {
+        const prefix_start = self.buf.len;
+        self.buf.put(indent, 0);
+        const prefix = Span.of(prefix_start, self.buf.len);
+        const start = self.buf.len;
+        buildCode(&self.buf, line, lang, flags);
+        self.wrapRows(prefix, prefix, Span.of(start, self.buf.len), width, false);
+    }
+
+    fn tableRows(self: *ReplyLayout, line: []const u8, table: *const ReplyTable, width: usize, flags: RenderFlags) void {
+        var cells: [TABLE_MAX_COLUMNS][]const u8 = undefined;
+        var count: usize = 0;
+        _ = parseMarkdownTableRow(line, &cells, &count);
+        const separator = isMarkdownTableSeparator(cells[0..count]);
+        const first = table.row == 0;
+        const last = table.row + 1 >= table.rows;
+        const border: u8 = if (flags.color) withTint(0, TINT_BORDER) else 0;
+        const header = table.row < table.header_rows;
+
+        if (!table.boxed) {
+            // Too narrow for a box: a rule for the separator, and each row as
+            // its cells split by a bar.
+            const start = self.buf.len;
+            if (separator) {
+                const room = if (width >= WIDTH_UNBOUNDED) RULE_CELLS_UNBOUNDED else width;
+                self.buf.putRepeat(GLYPH_RULE, room, border);
+                self.addRow(.{}, Span.of(start, self.buf.len));
+                return;
+            }
+            for (cells[0..count], 0..) |cell, k| {
+                if (k > 0) self.buf.put(" " ++ GLYPH_BAR ++ " ", border);
+                buildInline(&self.buf, &self.links, cell, if (header) ATTR_BOLD else 0, flags, 0);
+            }
+            self.wrapRows(.{}, .{}, Span.of(start, self.buf.len), width, true);
+            return;
+        }
+
+        if (separator) {
+            self.tableBorder(table, if (first) TABLE_TOP else if (last) TABLE_BOTTOM else TABLE_MID, border);
+            return;
+        }
+        if (first) self.tableBorder(table, TABLE_TOP, border);
+        self.tableCells(table, cells[0..count], header, border, flags);
+        if (last) self.tableBorder(table, TABLE_BOTTOM, border);
+    }
+
+    fn tableBorder(self: *ReplyLayout, table: *const ReplyTable, glyphs: [3][]const u8, border: u8) void {
+        const start = self.buf.len;
+        self.buf.put(glyphs[0], border);
+        for (0..table.col_count) |k| {
+            self.buf.putRepeat(GLYPH_RULE, @as(usize, table.widths[k]) + 2, border);
+            self.buf.put(if (k + 1 < table.col_count) glyphs[1] else glyphs[2], border);
+        }
+        self.addRow(.{}, Span.of(start, self.buf.len));
+    }
+
+    fn tableCells(self: *ReplyLayout, table: *const ReplyTable, cells: []const []const u8, header: bool, border: u8, flags: RenderFlags) void {
+        const n: usize = table.col_count;
+        var cell_rows: [TABLE_MAX_COLUMNS][TABLE_CELL_ROWS_MAX]Span = undefined;
+        var cell_row_count: [TABLE_MAX_COLUMNS]usize = @splat(0);
+        var height: usize = 1;
+        for (0..n) |k| {
+            const start = self.buf.len;
+            if (k < cells.len) buildInline(&self.buf, null, cells[k], if (header) ATTR_BOLD else 0, flags, 0);
+            const w: usize = table.widths[k];
+            cell_row_count[k] = wrapSpan(self.buf.text[0..self.buf.len], Span.of(start, self.buf.len), w, w, true, &cell_rows[k]);
+            height = @max(height, cell_row_count[k]);
+        }
+        var v: usize = 0;
+        while (v < height and self.row_count < LAYOUT_ROWS_MAX) : (v += 1) {
+            const start = self.buf.len;
+            for (0..n) |k| {
+                self.buf.put(GLYPH_BAR ++ " ", border);
+                const seg: Span = if (v < cell_row_count[k]) cell_rows[k][v] else .{};
+                const pad = @as(usize, table.widths[k]) -| self.spanCells(seg);
+                const before: usize = switch (table.aligns[k]) {
+                    .left => 0,
+                    .right => pad,
+                    .center => pad / 2,
+                };
+                self.buf.putRepeat(" ", before, 0);
+                self.buf.putCopy(seg);
+                self.buf.putRepeat(" ", pad - before + 1, 0);
+            }
+            self.buf.put(GLYPH_BAR, border);
+            self.addRow(.{}, Span.of(start, self.buf.len));
+        }
+    }
+
+    /// Paint row `r`: its prefix, then its text, each style run in the
+    /// theme's colours, ending with every attribute reset.
+    pub fn writeRow(self: *const ReplyLayout, writer: anytype, r: usize, options: anytype) !void {
+        const row = self.rows[r];
+        try self.paint(writer, row.prefix, options);
+        try self.paint(writer, row.body, options);
+    }
+
+    fn paint(self: *const ReplyLayout, writer: anytype, span: Span, options: anytype) !void {
+        const start: usize = span.start;
+        const end: usize = span.end;
+        if (start >= end) return;
+        const text = self.buf.text[0..self.buf.len];
+        if (!self.flags.color) return writer.writeAll(text[start..end]);
+
+        const style = self.buf.style[0..self.buf.len];
+        const hyperlinks = self.links.count > 0 and format_mod.supportsOsc8Hyperlinks();
+        var current: u8 = 0;
+        var open_link: usize = LinkTable.NONE;
+        var i = start;
+        while (i < end) {
+            const link = if (hyperlinks) self.links.at(i) else LinkTable.NONE;
+            if (link != open_link) {
+                if (open_link != LinkTable.NONE) try writer.writeAll(format_mod.OSC8_LINK_END);
+                if (link != LinkTable.NONE) {
+                    const s = self.links.spans[link];
+                    try writer.writeAll(format_mod.OSC8_LINK_START);
+                    try writer.writeAll(self.links.urls[s.url_start..s.url_end]);
+                    try writer.writeAll(format_mod.OSC8_LINK_BEL);
+                }
+                open_link = link;
+            }
+            if (style[i] != current) {
+                if (current != 0) try writer.writeAll(ANSI_RESET);
+                current = style[i];
+                if (current != 0) try writeStyleAnsi(writer, current, options);
+            }
+            var j = i + 1;
+            while (j < end and style[j] == current and (!hyperlinks or self.links.at(j) == open_link)) j += 1;
+            try writer.writeAll(text[i..j]);
+            i = j;
+        }
+        if (current != 0) try writer.writeAll(ANSI_RESET);
+        if (open_link != LinkTable.NONE) try writer.writeAll(format_mod.OSC8_LINK_END);
+    }
+};
+
+fn writeStyleAnsi(writer: anytype, style: u8, options: anytype) !void {
+    switch (style >> TINT_SHIFT) {
+        TINT_INLINE_CODE => try writer.writeAll(inlineCodeAnsi(options)),
+        TINT_LINK => try writer.writeAll(linkAnsi(options)),
+        TINT_KEYWORD => try writer.writeAll(codeKeywordAnsi(options)),
+        TINT_STRING => try writer.writeAll(codeStringAnsi(options)),
+        TINT_COMMENT => try writer.writeAll(codeCommentAnsi(options)),
+        TINT_BORDER => try writer.writeAll(borderAnsi(options)),
+        TINT_PATH => try writer.writeAll(pathAnsi(options)),
+        else => {},
+    }
+    if ((style & ATTR_BOLD) != 0) try writer.writeAll(ANSI_BOLD);
+    if ((style & ATTR_DIM) != 0) try writer.writeAll(ANSI_DIM);
+    if ((style & ATTR_ITALIC) != 0) try writer.writeAll(ANSI_ITALIC);
+    if ((style & ATTR_UNDERLINE) != 0) try writer.writeAll(ANSI_UNDERLINE);
+    if ((style & ATTR_STRIKE) != 0) try writer.writeAll("\x1b[9m");
+}
+
+/// A heading's text without an ATX closing sequence ("## Title ##").
+fn headingText(text: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, text, " ");
+    const without = std.mem.trimEnd(u8, trimmed, "#");
+    if (without.len == trimmed.len) return trimmed;
+    if (without.len == 0) return "";
+    if (without[without.len - 1] != ' ') return trimmed;
+    return std.mem.trimEnd(u8, without, " ");
+}
+
+/// Append `text` with its inline markdown rendered: emphasis as attributes,
+/// code spans in the inline-code role, links as their label followed by the
+/// muted URL in parentheses, bare URLs and paths tinted. `base` is the style
+/// of the text around it (a heading, a header cell, a quote).
+fn buildInline(buf: anytype, links: ?*LinkTable, text: []const u8, base: u8, flags: RenderFlags, depth: u8) void {
+    if (depth > INLINE_MAX_DEPTH) return buf.put(text, base);
+    var i: usize = 0;
+    var plain_start: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == '\\' and i + 1 < text.len and isMarkdownEscapeTarget(text[i + 1])) {
+            buildPlain(buf, links, text[plain_start..i], base, flags);
+            buf.put(text[i + 1 .. i + 2], base);
+            i += 2;
+            plain_start = i;
+            continue;
+        }
+
+        if (c == '`') {
+            if (parseCodeSpan(text, i)) |span| {
+                buildPlain(buf, links, text[plain_start..i], base, flags);
+                buf.put(span.inner, if (flags.code) withTint(base, TINT_INLINE_CODE) else base);
+                i = span.next;
+                plain_start = i;
+                continue;
+            }
+            // An unmatched run of backticks is literal: skip all of it, so
+            // a later backtick does not pair with part of it.
+            while (i < text.len and text[i] == '`') i += 1;
+            continue;
+        }
+
+        if (c == '[' or (c == '!' and i + 1 < text.len and text[i + 1] == '[')) {
+            if (parseInlineLink(text, if (c == '!') i + 1 else i)) |link| {
+                buildPlain(buf, links, text[plain_start..i], base, flags);
+                const label = if (link.label.len > 0) link.label else link.url;
+                const label_start = buf.len;
+                buildInline(buf, null, label, if (flags.links) withTint(base, TINT_LINK) else base, flags, depth + 1);
+                if (links) |table| table.add(label_start, buf.len, link.url);
+                if (link.url.len > 0 and !std.mem.eql(u8, link.url, label)) {
+                    const muted: u8 = if (flags.color) ATTR_DIM else 0;
+                    buf.put(" (", muted);
+                    buf.put(link.url, muted);
+                    buf.put(")", muted);
+                }
+                i = link.next;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        if (c == '<') {
+            if (std.mem.findScalarPos(u8, text, i + 1, '>')) |close| {
+                const inner = text[i + 1 .. close];
+                if (looksLikeLink(inner) and std.mem.findAny(u8, inner, " \t<") == null) {
+                    buildPlain(buf, links, text[plain_start..i], base, flags);
+                    const start = buf.len;
+                    buf.put(inner, if (flags.links) withTint(base, TINT_LINK) else base);
+                    if (links) |table| table.add(start, buf.len, inner);
+                    i = close + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if (i + 3 <= text.len and (std.mem.eql(u8, text[i .. i + 3], "***") or std.mem.eql(u8, text[i .. i + 3], "___"))) {
+            if (findClosingDelimiter(text, i + 3, text[i .. i + 3])) |end| {
+                if (end > i + 3) {
+                    buildPlain(buf, links, text[plain_start..i], base, flags);
+                    buildInline(buf, links, text[i + 3 .. end], base | ATTR_BOLD | ATTR_ITALIC, flags, depth + 1);
+                    i = end + 3;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if (i + 2 <= text.len and (std.mem.eql(u8, text[i .. i + 2], "**") or std.mem.eql(u8, text[i .. i + 2], "__"))) {
+            if (findClosingDelimiter(text, i + 2, text[i .. i + 2])) |end| {
+                if (end > i + 2) {
+                    buildPlain(buf, links, text[plain_start..i], base, flags);
+                    buildInline(buf, links, text[i + 2 .. end], base | ATTR_BOLD, flags, depth + 1);
+                    i = end + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if (i + 2 <= text.len and std.mem.eql(u8, text[i .. i + 2], "~~")) {
+            if (findClosingDelimiter(text, i + 2, "~~")) |end| {
+                if (end > i + 2) {
+                    buildPlain(buf, links, text[plain_start..i], base, flags);
+                    buildInline(buf, links, text[i + 2 .. end], base | ATTR_STRIKE, flags, depth + 1);
+                    i = end + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if ((c == '*' or c == '_') and isSingleDelimiterBoundary(text, i)) {
+            if (findClosingSingleDelimiter(text, i + 1, c)) |end| {
+                if (end > i + 1) {
+                    buildPlain(buf, links, text[plain_start..i], base, flags);
+                    buildInline(buf, links, text[i + 1 .. end], base | ATTR_ITALIC, flags, depth + 1);
+                    i = end + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+    buildPlain(buf, links, text[plain_start..], base, flags);
+}
+
+/// Plain text between inline markup: bare URLs and paths are tinted when
+/// their highlighting is on, everything else keeps `base`.
+fn buildPlain(buf: anytype, links: ?*LinkTable, text: []const u8, base: u8, flags: RenderFlags) void {
+    if (text.len == 0) return;
+    if (!flags.links and !flags.paths) return buf.put(text, base);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.ascii.isWhitespace(text[i])) {
+            buf.put(text[i .. i + 1], base);
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < text.len and !std.ascii.isWhitespace(text[i])) : (i += 1) {}
+        const token = text[start..i];
+        const core = trimTokenCore(token);
+        const body = token[core.core_start..core.core_end];
+        buf.put(token[0..core.core_start], base);
+        if (body.len > 0 and flags.links and looksLikeLink(body)) {
+            const link_start = buf.len;
+            buf.put(body, withTint(base, TINT_LINK));
+            if (links) |table| table.add(link_start, buf.len, body);
+        } else if (body.len > 0 and flags.paths and looksLikePath(body)) {
+            buf.put(body, withTint(base, TINT_PATH));
+        } else {
+            buf.put(body, base);
+        }
+        buf.put(token[core.core_end..], base);
+    }
+}
+
+const CodeSpan = struct { inner: []const u8, next: usize };
+
+/// A code span opened by the run of backticks at `start`: it closes at the
+/// next run of the same length. One space either side of the code is padding.
+fn parseCodeSpan(text: []const u8, start: usize) ?CodeSpan {
+    var run_end = start;
+    while (run_end < text.len and text[run_end] == '`') run_end += 1;
+    const run = run_end - start;
+    var pos = run_end;
+    while (std.mem.findScalarPos(u8, text, pos, '`')) |close| {
+        var close_end = close;
+        while (close_end < text.len and text[close_end] == '`') close_end += 1;
+        if (close_end - close == run) {
+            var inner = text[run_end..close];
+            if (inner.len >= 2 and inner[0] == ' ' and inner[inner.len - 1] == ' ' and
+                std.mem.trim(u8, inner, " ").len > 0)
+            {
+                inner = inner[1 .. inner.len - 1];
+            }
+            if (inner.len == 0) return null;
+            return .{ .inner = inner, .next = close_end };
+        }
+        pos = close_end;
     }
     return null;
 }
 
-fn writeStyledLineWithState(writer: anytype, line: []const u8, options: anytype, state: *MarkdownRenderState) !void {
-    if (isLikelyToolWrapperLine(line)) {
-        return;
-    }
+const InlineLink = struct { label: []const u8, url: []const u8, next: usize };
 
-    if (parseCodeFence(line)) |fence| {
-        if (state.table_active) resetTableState(state);
-        const entering = !state.in_code_block;
-        try writeCodeFenceMarker(writer, fence, entering, options);
-
-        if (!entering) {
-            state.in_code_block = false;
-            state.code_lang = .plain;
-        } else {
-            state.in_code_block = true;
-            state.code_lang = parseCodeLang(fence);
+/// `[label](url "title")` with the bracket at `start`.
+fn parseInlineLink(text: []const u8, start: usize) ?InlineLink {
+    var i = start + 1;
+    var depth: usize = 1;
+    while (i < text.len) : (i += 1) {
+        switch (text[i]) {
+            '\\' => i += 1,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            else => {},
         }
-        return;
     }
-
-    if (state.in_code_block) {
-        if (state.table_active) resetTableState(state);
-        try writeCodeLine(writer, line, state.code_lang, options);
-        return;
+    if (i >= text.len or i + 1 >= text.len or text[i + 1] != '(') return null;
+    const label = text[start + 1 .. i];
+    var j = i + 2;
+    var parens: usize = 1;
+    while (j < text.len) : (j += 1) {
+        switch (text[j]) {
+            '\\' => j += 1,
+            '(' => parens += 1,
+            ')' => {
+                parens -= 1;
+                if (parens == 0) break;
+            },
+            else => {},
+        }
     }
-
-    if (looksLikeStandaloneCodeLine(line)) {
-        if (state.table_active) resetTableState(state);
-        try writeCodeLine(writer, line, detectStandaloneCodeLang(line), options);
-        return;
+    if (j >= text.len) return null;
+    var dest = std.mem.trim(u8, text[i + 2 .. j], " \t");
+    if (dest.len > 0 and dest[0] == '<') {
+        const close = std.mem.findScalar(u8, dest, '>') orelse dest.len;
+        dest = dest[1..close];
+    } else if (std.mem.findAny(u8, dest, " \t")) |space| {
+        dest = dest[0..space];
     }
-
-    try writeStyledLine(writer, line, options, state);
+    return .{ .label = label, .url = dest, .next = j + 1 };
 }
 
-pub fn writeStyledLine(writer: anytype, line_raw: []const u8, options: anytype, state: *MarkdownRenderState) !void {
-    // Strip ANSI escape sequences from the input line before any markdown
-    // processing so attacker-controlled bytes (tool output, task
-    // notifications, agent turn text echoing a malicious file) can never
-    // leak a CSI / OSC / Fe-Fs escape to the terminal. The renderer still
-    // emits its own styling escapes downstream; only the input content is
-    // sanitized. An 8 KiB stack buffer covers normal markdown lines; the
-    // streaming buffer is 4 KiB per line and slash-command lines are
-    // short, so truncation here would require a pathological single-line
-    // payload.
-    var line_buf: [8 * 1024]u8 = undefined;
-    const line = stripAnsiInto(&line_buf, line_raw);
-
-    if (line.len == 0) {
-        try writer.writeAll(line);
-        return;
+/// Append one line of code, highlighted for `lang`: keywords, strings and
+/// comments in their roles, everything else (numbers too) plain. Code with
+/// no known language is not highlighted at all.
+fn buildCode(buf: anytype, line: []const u8, lang: CodeLang, flags: RenderFlags) void {
+    if (!flags.code or lang == .plain) return buf.put(line, 0);
+    var i: usize = 0;
+    while (i < line.len) {
+        if (commentPrefixLen(line, i, lang) != null) return buf.put(line[i..], withTint(0, TINT_COMMENT));
+        const ch = line[i];
+        if (ch == '"' or ch == '\'' or ch == '`') {
+            const end = scanStringEnd(line, i + 1, ch);
+            buf.put(line[i..end], withTint(0, TINT_STRING));
+            i = end;
+            continue;
+        }
+        if (std.ascii.isDigit(ch)) {
+            const end = scanNumberEnd(line, i);
+            buf.put(line[i..end], 0);
+            i = end;
+            continue;
+        }
+        if (isIdentStart(ch)) {
+            const end = scanIdentEnd(line, i);
+            const ident = line[i..end];
+            buf.put(ident, if (isCodeKeyword(lang, ident)) withTint(0, TINT_KEYWORD) else 0);
+            i = end;
+            continue;
+        }
+        buf.put(line[i .. i + 1], 0);
+        i += 1;
     }
-
-    const use_color = shouldUseColor(options);
-    var idx: usize = 0;
-    while (idx < line.len and (line[idx] == ' ' or line[idx] == '\t')) : (idx += 1) {}
-
-    if (parseMarkdownHeading(line, idx)) |heading| {
-        if (state.table_active) resetTableState(state);
-        try writer.writeAll(line[0..idx]);
-        if (use_color) {
-            try writer.writeAll(headingAnsi(options, heading.level));
-        }
-        try writeMarkdownInline(writer, line[heading.text_start..], options, true);
-        if (use_color) {
-            try writer.writeAll(ANSI_RESET);
-        }
-        return;
-    }
-
-    if (parseMarkdownQuote(line, idx)) |quote_start| {
-        if (state.table_active) resetTableState(state);
-        try writer.writeAll(line[0..idx]);
-        if (use_color) {
-            // Use a solid vertical bar for blockquotes.
-            try writeColored(writer, "\xe2\x94\x83", codeCommentAnsi(options));
-        } else {
-            try writer.writeByte('>');
-        }
-        try writer.writeByte(' ');
-        if (use_color) try writer.writeAll(ANSI_ITALIC);
-        try writeMarkdownInline(writer, line[quote_start..], options, true);
-        if (use_color) try writer.writeAll(ANSI_RESET);
-        return;
-    }
-
-    if (looksLikeHorizontalRule(line[idx..])) {
-        if (state.table_active) resetTableState(state);
-        try writer.writeAll(line[0..idx]);
-        if (use_color) try writer.writeAll(codeFenceAnsi(options));
-        const width = @max(@as(usize, 3), @min(@as(usize, 48), line[idx..].len));
-        var i_rule: usize = 0;
-        while (i_rule < width) : (i_rule += 1) {
-            try writer.writeByte('-');
-        }
-        if (use_color) try writer.writeAll(ANSI_RESET);
-        return;
-    }
-
-    var table_cells: [TABLE_MAX_COLUMNS][]const u8 = undefined;
-    var table_cell_count: usize = 0;
-    if (parseMarkdownTableRow(line, &table_cells, &table_cell_count)) {
-        if (table_cell_count > 0) {
-            // If writeStyledText pre-scanned this table, use its max
-            // widths directly so every row lines up with the widest
-            // row in the block. Falls back to streaming accumulation
-            // when no precomputation is available (live streaming).
-            if (precomputedTableFor(state, state.current_line_idx)) |pre| {
-                var pre_widths: [TABLE_MAX_COLUMNS]usize = undefined;
-                var k: usize = 0;
-                while (k < pre.col_count and k < TABLE_MAX_COLUMNS) : (k += 1) {
-                    pre_widths[k] = pre.widths[k];
-                }
-                const active_count = @min(@as(usize, pre.col_count), table_cell_count);
-                state.table_active = true;
-                state.table_col_count = pre.col_count;
-                var copy_idx: usize = 0;
-                while (copy_idx < pre.col_count) : (copy_idx += 1) {
-                    state.table_widths[copy_idx] = pre_widths[copy_idx];
-                }
-                if (isMarkdownTableSeparator(table_cells[0..table_cell_count])) {
-                    try renderMarkdownTableBorder(writer, pre_widths[0..pre.col_count], options);
-                } else {
-                    try renderMarkdownTableRow(writer, table_cells[0..active_count], pre_widths[0..pre.col_count], options);
-                }
-                return;
-            }
-
-            if (isMarkdownTableSeparator(table_cells[0..table_cell_count])) {
-                if (!state.table_active or state.table_col_count != table_cell_count) {
-                    state.table_active = true;
-                    state.table_col_count = table_cell_count;
-                    var sep_idx: usize = 0;
-                    while (sep_idx < table_cell_count and sep_idx < state.table_widths.len) : (sep_idx += 1) {
-                        state.table_widths[sep_idx] = @max(@as(usize, 3), table_cells[sep_idx].len);
-                    }
-                } else {
-                    var sep_idx: usize = 0;
-                    while (sep_idx < table_cell_count and sep_idx < state.table_widths.len) : (sep_idx += 1) {
-                        if (table_cells[sep_idx].len > state.table_widths[sep_idx]) {
-                            state.table_widths[sep_idx] = table_cells[sep_idx].len;
-                        }
-                    }
-                }
-                try renderMarkdownTableBorder(writer, state.table_widths[0..state.table_col_count], options);
-                return;
-            }
-
-            if (!state.table_active or state.table_col_count != table_cell_count) {
-                state.table_active = true;
-                state.table_col_count = table_cell_count;
-                var init_idx: usize = 0;
-                while (init_idx < table_cell_count and init_idx < state.table_widths.len) : (init_idx += 1) {
-                    state.table_widths[init_idx] = table_cells[init_idx].len;
-                }
-            } else {
-                var update_idx: usize = 0;
-                while (update_idx < table_cell_count and update_idx < state.table_widths.len) : (update_idx += 1) {
-                    if (table_cells[update_idx].len > state.table_widths[update_idx]) {
-                        state.table_widths[update_idx] = table_cells[update_idx].len;
-                    }
-                }
-            }
-
-            try renderMarkdownTableRow(writer, table_cells[0..table_cell_count], state.table_widths[0..state.table_col_count], options);
-            return;
-        }
-    }
-
-    if (state.table_active) resetTableState(state);
-
-    if (parseMarkdownListMarker(line)) |list| {
-        var indent_idx: usize = 0;
-        while (indent_idx < list.normalized_indent) : (indent_idx += 1) {
-            try writer.writeByte(' ');
-        }
-
-        const marker = line[list.marker_start..list.marker_end];
-        if (use_color and options.color_lists) {
-            try writeColored(writer, marker, listAnsi(options));
-        } else {
-            try writer.writeAll(marker);
-        }
-        try writer.writeByte(' ');
-
-        if (list.body_start < line.len) {
-            try writeMarkdownInline(writer, line[list.body_start..], options, true);
-        }
-        return;
-    }
-
-    try writer.writeAll(line[0..idx]);
-    try writeMarkdownInline(writer, line[idx..], options, true);
 }
-
-pub const InlineStyle = enum {
-    bold,
-    italic,
-    bold_italic,
-    code,
-    strike,
-};
 
 pub const HeadingInfo = struct {
     level: u8,
@@ -646,52 +1501,6 @@ fn tableCellIsSeparator(cell: []const u8) bool {
     return has_dash;
 }
 
-fn renderMarkdownTableBorder(writer: anytype, widths: []const usize, options: anytype) !void {
-    const use_color = shouldUseColor(options);
-    if (use_color and options.highlight_code_blocks) try writer.writeAll(codeFenceAnsi(options));
-    for (widths) |cell_width| {
-        try writer.writeAll("\xe2\x94\xbc"); // cross
-        var i: usize = 0;
-        const dashes = cell_width + 2;
-        while (i < dashes) : (i += 1) {
-            try writer.writeAll(BOX_H);
-        }
-    }
-    try writer.writeAll("\xe2\x94\xbc"); // cross
-    if (use_color and options.highlight_code_blocks) try writer.writeAll(ANSI_RESET);
-}
-
-fn renderMarkdownTableRow(writer: anytype, cells: []const []const u8, widths: []const usize, options: anytype) !void {
-    const use_color = shouldUseColor(options);
-    var i: usize = 0;
-    while (i < cells.len and i < widths.len) : (i += 1) {
-        if (use_color and options.highlight_code_blocks) {
-            try writer.writeAll(codeFenceAnsi(options));
-        }
-        try writer.writeAll(BOX_V);
-        if (use_color and options.highlight_code_blocks) {
-            try writer.writeAll(ANSI_RESET);
-        }
-        try writer.writeByte(' ');
-
-        try writeMarkdownInline(writer, cells[i], options, true);
-
-        var pad: usize = if (widths[i] > cells[i].len) widths[i] - cells[i].len else 0;
-        while (pad > 0) : (pad -= 1) {
-            try writer.writeByte(' ');
-        }
-        try writer.writeByte(' ');
-    }
-
-    if (use_color and options.highlight_code_blocks) {
-        try writer.writeAll(codeFenceAnsi(options));
-    }
-    try writer.writeAll(BOX_V);
-    if (use_color and options.highlight_code_blocks) {
-        try writer.writeAll(ANSI_RESET);
-    }
-}
-
 pub fn parseMarkdownListMarker(line: []const u8) ?ListMarkerInfo {
     var i: usize = 0;
     var indent_cols: usize = 0;
@@ -724,142 +1533,17 @@ pub fn parseMarkdownListMarker(line: []const u8) ?ListMarkerInfo {
     };
 }
 
-pub fn writeMarkdownInline(writer: anytype, text: []const u8, options: anytype, allow_token_highlight: bool) !void {
-    if (text.len == 0) return;
-
-    var i: usize = 0;
-    var plain_start: usize = 0;
-    while (i < text.len) {
-        if (text[i] == '\\' and i + 1 < text.len and isMarkdownEscapeTarget(text[i + 1])) {
-            try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-            try writer.writeByte(text[i + 1]);
-            i += 2;
-            plain_start = i;
-            continue;
-        }
-
-        if (text[i] == '`') {
-            if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |end| {
-                try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-                try writeInlineStyleSpan(writer, text[i + 1 .. end], options, .code);
-                i = end + 1;
-                plain_start = i;
-                continue;
-            }
-        }
-
-        if (i + 3 <= text.len and (std.mem.eql(u8, text[i .. i + 3], "***") or std.mem.eql(u8, text[i .. i + 3], "___"))) {
-            const delimiter = text[i .. i + 3];
-            if (findClosingDelimiter(text, i + 3, delimiter)) |end| {
-                if (end > i + 3) {
-                    try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-                    try writeInlineStyleSpan(writer, text[i + 3 .. end], options, .bold_italic);
-                    i = end + 3;
-                    plain_start = i;
-                    continue;
-                }
-            }
-        }
-
-        if (i + 2 <= text.len and (std.mem.eql(u8, text[i .. i + 2], "**") or std.mem.eql(u8, text[i .. i + 2], "__"))) {
-            const delimiter = text[i .. i + 2];
-            if (findClosingDelimiter(text, i + 2, delimiter)) |end| {
-                if (end > i + 2) {
-                    try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-                    try writeInlineStyleSpan(writer, text[i + 2 .. end], options, .bold);
-                    i = end + 2;
-                    plain_start = i;
-                    continue;
-                }
-            }
-        }
-
-        if (i + 2 <= text.len and std.mem.eql(u8, text[i .. i + 2], "~~")) {
-            if (findClosingDelimiter(text, i + 2, "~~")) |end| {
-                if (end > i + 2) {
-                    try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-                    try writeInlineStyleSpan(writer, text[i + 2 .. end], options, .strike);
-                    i = end + 2;
-                    plain_start = i;
-                    continue;
-                }
-            }
-        }
-
-        if ((text[i] == '*' or text[i] == '_') and isSingleDelimiterBoundary(text, i)) {
-            const delimiter = text[i];
-            if (findClosingSingleDelimiter(text, i + 1, delimiter)) |end| {
-                if (end > i + 1) {
-                    try flushInlinePlain(writer, text[plain_start..i], options, allow_token_highlight);
-                    try writeInlineStyleSpan(writer, text[i + 1 .. end], options, .italic);
-                    i = end + 1;
-                    plain_start = i;
-                    continue;
-                }
-            }
-        }
-
-        i += 1;
-    }
-
-    try flushInlinePlain(writer, text[plain_start..], options, allow_token_highlight);
-}
-
-fn writeInlineStyleSpan(writer: anytype, text: []const u8, options: anytype, style: InlineStyle) !void {
-    if (text.len == 0) return;
-    const use_color = shouldUseColor(options);
-
-    switch (style) {
-        .code => {
-            if (use_color and options.highlight_code_blocks) {
-                try writeColored(writer, text, codeFenceAnsi(options));
-            } else {
-                try writer.writeAll(text);
-            }
-            return;
-        },
-        .bold => if (use_color) try writer.writeAll(ANSI_BOLD),
-        .italic => if (use_color) try writer.writeAll(ANSI_ITALIC),
-        .bold_italic => if (use_color) try writer.writeAll(ANSI_BOLD_ITALIC),
-        .strike => if (use_color) try writer.writeAll(ANSI_DIM),
-    }
-
-    try writer.writeAll(text);
-
-    if (use_color) {
-        try writer.writeAll(ANSI_RESET);
-    }
-}
-
-fn flushInlinePlain(writer: anytype, text: []const u8, options: anytype, allow_token_highlight: bool) !void {
-    if (text.len == 0) return;
-    if (allow_token_highlight) {
-        try writeHighlightedTokens(writer, text, options);
-    } else {
-        try writer.writeAll(text);
-    }
-}
-
+/// A fence line painted on its own (transcript rows outside a reply). Code
+/// blocks have no rules around them: the opening fence shows its language as
+/// a muted label, the closing fence nothing.
 pub fn writeCodeFenceMarker(writer: anytype, fence_tag: []const u8, entering: bool, options: anytype) !void {
-    const clean_tag = std.mem.trim(u8, fence_tag, " \t");
-    const use_color = shouldUseColor(options) and options.highlight_code_blocks;
-
-    if (use_color) try writer.writeAll(codeFenceAnsi(options));
-
-    if (entering) {
-        try writer.writeAll("\xe2\x94\x80\xe2\x94\x80 "); // horizontal lines + space
-        if (clean_tag.len > 0) {
-            if (use_color) try writer.writeAll(ANSI_RESET);
-            if (use_color) try writer.writeAll(ANSI_DIM);
-            try writer.writeAll(clean_tag);
-            if (use_color) try writer.writeAll(ANSI_RESET);
-            if (use_color) try writer.writeAll(codeFenceAnsi(options));
-        }
-        try writer.writeAll(" \xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"); // horizontal lines
-    } else {
-        try writer.writeAll("\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"); // horizontal lines
-    }
-
+    if (!entering) return;
+    const tag = std.mem.trim(u8, fence_tag, " \t");
+    const label = tag[0 .. std.mem.findAny(u8, tag, " \t{") orelse tag.len];
+    if (label.len == 0) return;
+    const use_color = shouldUseColor(options);
+    if (use_color) try writer.writeAll(ANSI_DIM);
+    try writer.writeAll(label);
     if (use_color) try writer.writeAll(ANSI_RESET);
 }
 
@@ -1031,7 +1715,7 @@ pub fn looksLikeStandaloneCodeLine(line: []const u8) bool {
 
     if (std.mem.indexOf(u8, text, "=>") != null) score += 2;
     if (std.mem.indexOf(u8, text, "::") != null) score += 1;
-    if (std.mem.indexOf(u8, text, "//") != null) score += 2;
+    if (hasLineComment(text)) score += 2;
     if (std.mem.indexOf(u8, text, "/*") != null) score += 2;
     if (std.mem.indexOf(u8, text, " = ") != null) score += 1;
     if (std.mem.indexOfScalar(u8, text, '{') != null or std.mem.indexOfScalar(u8, text, '}') != null) score += 1;
@@ -1047,6 +1731,17 @@ pub fn looksLikeStandaloneCodeLine(line: []const u8) bool {
     }
 
     return score >= 2;
+}
+
+/// A `//` comment marker. The `//` of a URL ("https://") is not one: prose
+/// with a link in it is not code.
+fn hasLineComment(text: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, "//")) |idx| {
+        if (idx == 0 or text[idx - 1] != ':') return true;
+        pos = idx + 2;
+    }
+    return false;
 }
 
 pub fn detectStandaloneCodeLang(line: []const u8) CodeLang {
@@ -1119,60 +1814,45 @@ pub fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
     return true;
 }
 
+/// One line of code highlighted for `lang`, without wrapping: keywords,
+/// strings and comments in their theme roles, numbers and everything else
+/// plain. Code in no known language is written as it is.
 pub fn writeCodeLine(writer: anytype, line: []const u8, lang: CodeLang, options: anytype) !void {
-    if (!shouldUseColor(options) or !options.highlight_code_blocks or line.len == 0) {
-        try writer.writeAll(line);
-        return;
-    }
+    const color = shouldUseColor(options);
+    const flags = RenderFlags{ .color = color, .code = color and options.highlight_code_blocks };
+    if (!flags.code or lang == .plain or line.len == 0) return writer.writeAll(line);
+    var buf: StyledBuf(8 * 1024) = .{};
+    buildCode(&buf, line, lang, flags);
+    if (buf.len < line.len) return writer.writeAll(line);
+    try paintRuns(writer, buf.text[0..buf.len], buf.style[0..buf.len], options);
+}
 
+/// Write `text`, switching styles wherever `style` changes and resetting at
+/// the end.
+fn paintRuns(writer: anytype, text: []const u8, style: []const u8, options: anytype) !void {
+    var current: u8 = 0;
     var i: usize = 0;
-    while (i < line.len) {
-        if (commentPrefixLen(line, i, lang)) |prefix_len| {
-            try writeColored(writer, line[i..], codeCommentAnsi(options));
-            _ = prefix_len;
-            return;
+    while (i < text.len) {
+        if (style[i] != current) {
+            if (current != 0) try writer.writeAll(ANSI_RESET);
+            current = style[i];
+            if (current != 0) try writeStyleAnsi(writer, current, options);
         }
-
-        const ch = line[i];
-        if (ch == '"' or ch == '\'' or ch == '`') {
-            const end = scanStringEnd(line, i + 1, ch);
-            try writeColored(writer, line[i..end], codeStringAnsi(options));
-            i = end;
-            continue;
-        }
-
-        if (std.ascii.isDigit(ch)) {
-            const end = scanNumberEnd(line, i);
-            try writeColored(writer, line[i..end], codeNumberAnsi(options));
-            i = end;
-            continue;
-        }
-
-        if (isIdentStart(ch)) {
-            const end = scanIdentEnd(line, i);
-            const ident = line[i..end];
-            if (isCodeKeyword(lang, ident)) {
-                try writeColored(writer, ident, codeKeywordAnsi(options));
-            } else {
-                try writer.writeAll(ident);
-            }
-            i = end;
-            continue;
-        }
-
-        try writer.writeByte(ch);
-        i += 1;
+        var j = i + 1;
+        while (j < text.len and style[j] == current) j += 1;
+        try writer.writeAll(text[i..j]);
+        i = j;
     }
+    if (current != 0) try writer.writeAll(ANSI_RESET);
 }
 
 fn commentPrefixLen(line: []const u8, idx: usize, lang: CodeLang) ?usize {
     if (idx >= line.len) return null;
-    if (idx + 1 < line.len and line[idx] == '/' and line[idx + 1] == '/') return 2;
-
-    if ((lang == .bash or lang == .python or lang == .yaml or lang == .toml) and line[idx] == '#') {
-        return 1;
+    // Python's `//` is floor division; these languages comment with `#`.
+    if (lang == .bash or lang == .python or lang == .yaml or lang == .toml) {
+        return if (line[idx] == '#') 1 else null;
     }
-
+    if (idx + 1 < line.len and line[idx] == '/' and line[idx + 1] == '/') return 2;
     return null;
 }
 
@@ -1257,57 +1937,10 @@ fn inKeywordSet(ident: []const u8, set: []const []const u8) bool {
     return false;
 }
 
-fn writeHighlightedTokens(writer: anytype, text: []const u8, options: anytype) !void {
-    var i: usize = 0;
-    while (i < text.len) {
-        if (std.ascii.isWhitespace(text[i])) {
-            try writer.writeByte(text[i]);
-            i += 1;
-            continue;
-        }
-
-        const start = i;
-        while (i < text.len and !std.ascii.isWhitespace(text[i])) : (i += 1) {}
-        try writeStyledToken(writer, text[start..i], options);
-    }
-}
-
 const TokenCore = struct {
     core_start: usize,
     core_end: usize,
 };
-
-fn writeStyledToken(writer: anytype, token: []const u8, options: anytype) !void {
-    const use_color = shouldUseColor(options);
-    const core = trimTokenCore(token);
-    if (core.core_start >= core.core_end) {
-        try writer.writeAll(token);
-        return;
-    }
-
-    const prefix = token[0..core.core_start];
-    const body = token[core.core_start..core.core_end];
-    const suffix = token[core.core_end..];
-
-    try writer.writeAll(prefix);
-    if (use_color and options.highlight_links and looksLikeLink(body)) {
-        // Wrap the styled URL in an OSC 8 hyperlink so modern
-        // terminals (iTerm2, Kitty, Ghostty, WezTerm, VS Code, Windows
-        // Terminal) render it as a clickable link. SGR coloring is
-        // applied INSIDE the OSC 8 brackets because some terminals
-        // reset colour at OSC 8 boundaries. Falls back to plain
-        // coloured text when the terminal can't render hyperlinks.
-        const format_mod_local = @import("../core/format.zig");
-        try writer.writeAll(linkAnsi(options));
-        try format_mod_local.writeHyperlink(writer, body, body);
-        try writer.writeAll(ANSI_RESET);
-    } else if (use_color and options.highlight_paths and looksLikePath(body)) {
-        try writeColored(writer, body, pathAnsi(options));
-    } else {
-        try writer.writeAll(body);
-    }
-    try writer.writeAll(suffix);
-}
 
 pub fn writeColored(writer: anytype, text: []const u8, color: []const u8) !void {
     try writer.writeAll(color);
@@ -1562,51 +2195,7 @@ test "writeStyledText aligns table columns when later rows are wider than header
     try testing.expectEqual(min_w, max_w);
 }
 
-test "precomputeTables records widths for a single well-formed table" {
-    const text =
-        "| A | BB |\n" ++
-        "|---|----|\n" ++
-        "| xxxxx | y |\n";
-    var state = MarkdownRenderState{};
-    precomputeTables(text, &state);
-    try testing.expectEqual(@as(u8, 1), state.precomputed_count);
-    const entry = state.precomputed_tables[0];
-    try testing.expectEqual(@as(u32, 0), entry.start_line);
-    try testing.expectEqual(@as(u32, 3), entry.end_line);
-    try testing.expectEqual(@as(u8, 2), entry.col_count);
-    // Column 0: max("A", "---", "xxxxx") -> 5
-    // Column 1: max("BB", "----", "y") -> 4
-    try testing.expectEqual(@as(u16, 5), entry.widths[0]);
-    try testing.expectEqual(@as(u16, 4), entry.widths[1]);
-}
-
-test "precomputeTables handles multiple tables separated by prose" {
-    // parseMarkdownTableRow requires at least 2 cells, so each test
-    // table here uses 2+ columns.
-    const text =
-        "| A | B |\n|---|---|\n| y | z |\n" ++
-        "\n" ++
-        "some prose between them\n" ++
-        "\n" ++
-        "| P | Q | R |\n|---|---|---|\n| 1 | 2 | 3 |\n";
-    var state = MarkdownRenderState{};
-    precomputeTables(text, &state);
-    try testing.expectEqual(@as(u8, 2), state.precomputed_count);
-    try testing.expectEqual(@as(u8, 2), state.precomputed_tables[0].col_count);
-    try testing.expectEqual(@as(u8, 3), state.precomputed_tables[1].col_count);
-}
-
-test "precomputeTables skips tables inside fenced code blocks" {
-    const text =
-        "```markdown\n" ++
-        "| A | B |\n|---|---|\n| 1 | 2 |\n" ++
-        "```\n";
-    var state = MarkdownRenderState{};
-    precomputeTables(text, &state);
-    try testing.expectEqual(@as(u8, 0), state.precomputed_count);
-}
-
-test "writeStyledText renders code fences without markdown backticks" {
+test "writeStyledText renders code blocks indented under a muted language label, without fence rules" {
     var out = std_io.StringBuilder.init(testing.allocator);
     defer out.deinit();
 
@@ -1620,6 +2209,241 @@ test "writeStyledText renders code fences without markdown backticks" {
     try writeStyledText(out.writer(), "```typescript\nconst x = 1;\n```", options);
 
     try testing.expect(std.mem.indexOf(u8, out.items(), "```") == null);
-    try testing.expect(std.mem.indexOf(u8, out.items(), "typescript") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items(), "\xe2\x94\x80") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "\xe2\x94\x80") == null);
+    try testing.expectEqualStrings("typescript\n  const x = 1;\n", out.items());
+}
+
+const test_plain_options = .{
+    .color_enabled = false,
+    .highlight_links = false,
+    .highlight_paths = false,
+    .color_lists = false,
+    .highlight_code_blocks = false,
+};
+
+/// Lay `text` out the way a reply is, at `width`, one painted row per line.
+fn testLayoutText(text: []const u8, width: usize, out: *std_io.StringBuilder) !void {
+    var state = ReplyBlockState{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    prepareReplyTable(&state, lines, width);
+    var layout: ReplyLayout = undefined;
+    while (lines.next()) |line| {
+        layout.build(line, &state, width, .none);
+        var r: usize = 0;
+        while (r < layout.row_count) : (r += 1) {
+            try layout.writeRow(out.writer(), r, test_plain_options);
+            try out.writer().writeByte('\n');
+        }
+        advanceReplyBlockState(&state, line);
+        prepareReplyTable(&state, lines, width);
+    }
+}
+
+fn expectRowsFit(rendered: []const u8, width: usize) !void {
+    var rows = std.mem.splitScalar(u8, rendered, '\n');
+    while (rows.next()) |row| {
+        if (displayCells(row) > width) {
+            std.debug.print("row wider than {d}: '{s}'\n", .{ width, row });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "reply layout wraps a paragraph on word boundaries" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    const source = "Some **bold text**, some *italic text*, and `inline code` in a sentence that is long enough to wrap around the edge.";
+    try testLayoutText(source, 30, &out);
+    try expectRowsFit(out.items(), 30);
+
+    // The words survive whole, in order: no row ends inside a word.
+    const plain = "Some bold text, some italic text, and inline code in a sentence that is long enough to wrap around the edge.";
+    var want = std.mem.tokenizeAny(u8, plain, " \n");
+    var got = std.mem.tokenizeAny(u8, out.items(), " \n");
+    while (want.next()) |word| try testing.expectEqualStrings(word, got.next() orelse return error.TestUnexpectedResult);
+    try testing.expect(got.next() == null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "wra\n") == null);
+}
+
+test "reply layout hangs a wrapped list item under its text" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("- first item that wraps onto a second row\n  - nested item", 20, &out);
+    try testing.expectEqualStrings(
+        "- first item that\n  wraps onto a\n  second row\n  - nested item\n",
+        out.items(),
+    );
+}
+
+test "reply layout shows a link as its label and the URL in parentheses" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("See [the docs](https://example.com/docs) for more, or <https://example.com>.", 200, &out);
+    try testing.expectEqualStrings("See the docs (https://example.com/docs) for more, or https://example.com.\n", out.items());
+}
+
+test "reply layout strips heading markers, quote markers and draws rules" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("# Heading one\n## Heading two ##\n> a block quote line\n---", 10, &out);
+    try testing.expectEqualStrings(
+        "Heading\none\nHeading\ntwo\n\xe2\x94\x82 a block\n\xe2\x94\x82 quote\n\xe2\x94\x82 line\n" ++
+            "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\n",
+        out.items(),
+    );
+}
+
+test "reply layout draws a table as a box sized to its widest cells" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("| Name | Value |\n|------|------:|\n| **alpha** | 1 |\n| beta | 22 |\n\nafter", 80, &out);
+    try testing.expectEqualStrings(
+        "\xe2\x94\x8c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xac\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x90\n" ++
+            "\xe2\x94\x82 Name  \xe2\x94\x82 Value \xe2\x94\x82\n" ++
+            "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xa4\n" ++
+            "\xe2\x94\x82 alpha \xe2\x94\x82     1 \xe2\x94\x82\n" ++
+            "\xe2\x94\x82 beta  \xe2\x94\x82    22 \xe2\x94\x82\n" ++
+            "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\xb4\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x98\n" ++
+            "\nafter\n",
+        out.items(),
+    );
+}
+
+test "reply layout fits a wide table to the width by wrapping its cells" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    const source =
+        "| Cat | Tool | Desc |\n" ++
+        "|-----|------|------|\n" ++
+        "| Network Scanning | nmap_scan | Port and service scanning across the whole subnet |\n" ++
+        "| Network Scanning | gobuster_scan | Directory brute-forcing |\n";
+    try testLayoutText(source, 40, &out);
+    try expectRowsFit(out.items(), 40);
+    // Every row of the box is the same width, so its right border lines up.
+    var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.items(), "\n"), '\n');
+    const first = displayCells(rows.next().?);
+    while (rows.next()) |row| {
+        if (row.len == 0) continue;
+        try testing.expectEqual(first, displayCells(row));
+    }
+    try testing.expect(std.mem.indexOf(u8, out.items(), "Port and") != null);
+}
+
+test "reply layout keeps a table inside a code block as code" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("```markdown\n| A | B |\n|---|---|\n```", 40, &out);
+    try testing.expectEqualStrings("markdown\n  | A | B |\n  |---|---|\n", out.items());
+}
+
+test "reply layout lays two tables out on their own" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("| A | B |\n|---|---|\n| yyyy | z |\n\nprose\n\n| P | Q | R |\n|---|---|---|\n| 1 | 2 | 3 |", 80, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "\xe2\x94\x82 yyyy \xe2\x94\x82 z \xe2\x94\x82\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items(), "\xe2\x94\x82 1 \xe2\x94\x82 2 \xe2\x94\x82 3 \xe2\x94\x82\n") != null);
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, out.items(), "\xe2\x94\x8c") + std.mem.count(u8, out.items(), "\xe2\x94\x98"));
+}
+
+test "no reply row is painted past the width at 48, 98 and 198 cells" {
+    const source =
+        "# Heading one\n\nSome **bold text**, some *italic text*, and `inline code` in a sentence that is long enough to wrap around the edge of a one hundred column terminal for sure, and then some more words so it wraps at two hundred columns as well, because the widest terminal deserves a paragraph that is longer than itself.\n\n" ++
+        "- first bullet with a long tail of words that keeps going past the edge of a narrow terminal and further still\n  - nested bullet\n\n1. numbered one\n\n" ++
+        "```python\ndef greet(name):\n    return f\"hello {name}\" + \"a string that is long enough to run past the edge of a fifty column terminal and wrap\"\n```\n\n" ++
+        "> a block quote line that is long enough to wrap at fifty columns and keep its bar on every row\n\n" ++
+        "| Name | Value | Notes |\n|------|-------|-------|\n| alpha | 1 | a note long enough that the table cannot fit fifty columns without wrapping it inside the cell |\n| beta | 22 | short |\n\n" ++
+        "See [the docs](https://example.com/docs/with/a/rather/long/path/that/goes/on) for more.\n\n---";
+    for ([_]usize{ 48, 98, 198 }) |width| {
+        var out = std_io.StringBuilder.init(testing.allocator);
+        defer out.deinit();
+        try testLayoutText(source, width, &out);
+        try expectRowsFit(out.items(), width);
+    }
+}
+
+test "a closing fence and a fence without a language paint no row" {
+    var state = ReplyBlockState{};
+    try testing.expectEqual(@as(usize, 0), replyLineRowCount("```", &state, 40));
+    advanceReplyBlockState(&state, "```");
+    try testing.expect(state.in_code);
+    try testing.expect(!state.body_started);
+    try testing.expectEqual(@as(usize, 1), replyLineRowCount("npm install", &state, 40));
+    advanceReplyBlockState(&state, "npm install");
+    try testing.expect(state.body_started);
+    try testing.expectEqual(@as(usize, 0), replyLineRowCount("```", &state, 40));
+    advanceReplyBlockState(&state, "```");
+    try testing.expect(!state.in_code);
+}
+
+test "a header cell is bold and a table border takes the border role" {
+    var state = ReplyBlockState{};
+    var lines = std.mem.splitScalar(u8, "| Name | Value |\n|---|---|\n| a | b |", '\n');
+    prepareReplyTable(&state, lines, 80);
+    var layout: ReplyLayout = undefined;
+    const flags = RenderFlags{ .color = true, .code = true, .links = true, .paths = true, .lists = true };
+    layout.build(lines.next().?, &state, 80, flags);
+    try testing.expectEqual(@as(usize, 2), layout.row_count);
+    const text = layout.buf.text[0..layout.buf.len];
+    const name_at = std.mem.indexOf(u8, text, "Name").?;
+    try testing.expect((layout.buf.style[name_at] & ATTR_BOLD) != 0);
+    const border_at = std.mem.indexOf(u8, text, "\xe2\x94\x8c").?;
+    try testing.expectEqual(TINT_BORDER, layout.buf.style[border_at] >> TINT_SHIFT);
+}
+
+test "inline code, links and list markers take their roles" {
+    var state = ReplyBlockState{};
+    var layout: ReplyLayout = undefined;
+    const flags = RenderFlags{ .color = true, .code = true, .links = true, .paths = true, .lists = true };
+    layout.build("- use `zig build` and [docs](https://x.dev)", &state, 80, flags);
+    const text = layout.buf.text[0..layout.buf.len];
+    const code_at = std.mem.indexOf(u8, text, "zig build").?;
+    try testing.expectEqual(TINT_INLINE_CODE, layout.buf.style[code_at] >> TINT_SHIFT);
+    const label_at = std.mem.indexOf(u8, text, "docs").?;
+    try testing.expectEqual(TINT_LINK, layout.buf.style[label_at] >> TINT_SHIFT);
+    const url_at = std.mem.indexOf(u8, text, "https://x.dev").?;
+    try testing.expectEqual(ATTR_DIM, layout.buf.style[url_at]);
+    const marker_at = std.mem.indexOf(u8, text, "-").?;
+    try testing.expectEqual(ATTR_DIM, layout.buf.style[marker_at]);
+}
+
+test "code is highlighted only in the signal roles: numbers stay plain" {
+    var buf: StyledBuf(256) = .{};
+    const flags = RenderFlags{ .color = true, .code = true };
+    buildCode(&buf, "x = 42 # note \"q\"", .python, flags);
+    const text = buf.text[0..buf.len];
+    try testing.expectEqual(@as(u8, 0), buf.style[std.mem.indexOf(u8, text, "42").?]);
+    try testing.expectEqual(TINT_COMMENT, buf.style[std.mem.indexOf(u8, text, "# note").?] >> TINT_SHIFT);
+    // `//` is floor division in Python, not a comment.
+    buf.len = 0;
+    buildCode(&buf, "def f(): return a // b", .python, flags);
+    try testing.expectEqual(TINT_KEYWORD, buf.style[0] >> TINT_SHIFT);
+    try testing.expectEqual(@as(u8, 0), buf.style[std.mem.indexOf(u8, buf.text[0..buf.len], "//").?]);
+}
+
+test "prose with a URL in it is not mistaken for code" {
+    try testing.expect(!looksLikeStandaloneCodeLine("See [the docs](https://example.com/docs) for more."));
+    try testing.expect(looksLikeStandaloneCodeLine("let x = 1; // note"));
+}
+
+test "writeStyledLine paints a streamed fence as its label and closes it with nothing" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    var state = MarkdownRenderState{};
+    advanceMarkdownStateForLine("```zig", &state);
+    try writeStyledLine(out.writer(), "```zig", test_plain_options, &state);
+    try testing.expectEqualStrings("zig", out.items());
+    out.clearRetainingCapacity();
+    try writeStyledLine(out.writer(), "const x = 1;", test_plain_options, &state);
+    try testing.expectEqualStrings("  const x = 1;", out.items());
+    out.clearRetainingCapacity();
+    advanceMarkdownStateForLine("```", &state);
+    try writeStyledLine(out.writer(), "```", test_plain_options, &state);
+    try testing.expectEqualStrings("", out.items());
+}
+
+test "a code span may hold a backtick when fenced by two" {
+    var out = std_io.StringBuilder.init(testing.allocator);
+    defer out.deinit();
+    try testLayoutText("use ``a ` b`` here", 80, &out);
+    try testing.expectEqualStrings("use a ` b here\n", out.items());
 }
