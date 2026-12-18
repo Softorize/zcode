@@ -26,6 +26,9 @@ const TRANSCRIPT_ASSISTANT_BLOCK_END = "[[assistant_block:end]]";
 const TRANSCRIPT_USER_BLOCK_START = "[[user_block:start]]";
 const TRANSCRIPT_USER_BLOCK_END = "[[user_block:end]]";
 const PROMPT_PLACEHOLDER = "Type a task, or / for commands";
+/// The brand composer's continuation rows start under the text, past the
+/// two-cell "❯ " prompt.
+const COMPOSER_HANGING_INDENT = "  ";
 
 /// Brand prompt glyph (U+276F). The configured label stays a one-byte ">"
 /// internally, because wrapping and cursor math count its bytes; only the
@@ -34,6 +37,33 @@ const PROMPT_GLYPH = "\xe2\x9d\xaf";
 
 fn paintedPromptLabel(label: []const u8) []const u8 {
     return if (std.mem.eql(u8, label, ">")) PROMPT_GLYPH else label;
+}
+
+/// What the input's first character makes of it: "!" runs the line in the
+/// shell and "#" saves it as a memory, the same characters repl.zig's submit
+/// path keys off ("!!" is an ordinary prompt). In the brand composer that
+/// character becomes the prompt glyph, painted in sand; the legacy composer
+/// keeps the text as typed.
+const ComposerInputMode = enum { prompt, shell, memory };
+
+fn composerInputMode(input_text: []const u8, options: anytype) ComposerInputMode {
+    if (composerUsesLegacyChrome(options) or input_text.len == 0) return .prompt;
+    return switch (input_text[0]) {
+        '!' => if (input_text.len >= 2 and input_text[1] == '!') .prompt else .shell,
+        '#' => .memory,
+        else => .prompt,
+    };
+}
+
+/// Bytes of the input the mode glyph stands for: the mode character and one
+/// space after it ("! ls" paints as `! ls`, not `!  ls`).
+fn composerModePrefixLen(input_text: []const u8, mode: ComposerInputMode) usize {
+    if (mode == .prompt) return 0;
+    return if (input_text.len > 1 and input_text[1] == ' ') 2 else 1;
+}
+
+fn isModePromptLabel(label: []const u8) bool {
+    return std.mem.eql(u8, label, "!") or std.mem.eql(u8, label, "#");
 }
 const FOOTER_SEGMENT_SEPARATOR = " \xe2\x88\x99 ";
 const BRIEF_ASSISTANT_BODY_ROWS: usize = 6;
@@ -1047,7 +1077,18 @@ fn renderFullScreenInternal(
     }
 
     const actual_input = if (show_prompt) input_text else "";
-    const input_rows = inputContentRows(actual_input, cols);
+    // Shell ("!") and memory ("#") input: the mode character becomes the
+    // prompt glyph, so the composer paints that label and the text after it.
+    const input_mode = composerInputMode(actual_input, options);
+    const composer_label: []const u8 = switch (input_mode) {
+        .shell => "!",
+        .memory => "#",
+        .prompt => options.prompt_label,
+    };
+    const mode_prefix = composerModePrefixLen(actual_input, input_mode);
+    const composer_text = actual_input[mode_prefix..];
+    const composer_cursor = input_cursor -| mode_prefix;
+    const input_rows = inputContentRows(composer_text, cols);
     const chrome_gutter_rows = bottomChromeGutterRows(rows);
     const status_row = if (rows > margin) rows - margin else 1;
     // Brand chrome: the status line sits directly under the composer's
@@ -1085,7 +1126,7 @@ fn renderFullScreenInternal(
         }
     }
 
-    try renderMultiLineInput(writer, options.prompt_label, actual_input, cols, input_first_row, input_rows, show_prompt and actual_input.len == 0, options);
+    try renderMultiLineInput(writer, composer_label, composer_text, cols, input_first_row, input_rows, show_prompt and actual_input.len == 0, options);
 
     try writer.print("\x1b[{d};1H\x1b[2K", .{input_bottom_row});
     try renderComposerBorder(writer, cols, false, mode, options);
@@ -1102,7 +1143,7 @@ fn renderFullScreenInternal(
 
     if (show_prompt) {
         // Place cursor at the input_cursor position within the rendered input
-        const cursor_pos = computeMultilineCursorPosition(options.prompt_label, actual_input, input_cursor, cols, input_rows, composerUsesLegacyChrome(options));
+        const cursor_pos = computeMultilineCursorPosition(composer_label, composer_text, composer_cursor, cols, input_rows, composerUsesLegacyChrome(options));
         const target_row = input_first_row + cursor_pos.row;
         try writer.print("\x1b[{d};{d}H", .{ target_row, cursor_pos.col });
     }
@@ -1244,7 +1285,8 @@ fn permissionModeChipText(buf: []u8, live_mode: permission_decision.Mode) []cons
     return switch (live_mode) {
         .default, .dontAsk => "",
         .acceptEdits => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 accept edits on", .{}) catch "accept edits on",
-        .plan => std.fmt.bufPrint(buf, "\xe2\x8f\xb8 plan mode on", .{}) catch "plan mode on",
+        // Brand glyph set: every mode reads `▸▸`.
+        .plan => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 plan mode on", .{}) catch "plan mode on",
         .bypassPermissions => std.fmt.bufPrint(buf, "\xe2\x96\xb8\xe2\x96\xb8 auto mode on", .{}) catch "auto mode on",
         // hooks-permissions-05: the reference's sixth mode, distinct from the
         // `bypassPermissions` chip above (whose text predates `.auto` and
@@ -1260,7 +1302,7 @@ fn permissionModeChipTone(live_mode: permission_decision.Mode) FooterSegmentTone
     return switch (live_mode) {
         .default, .dontAsk => .plain,
         .acceptEdits => .accent,
-        .plan => .dim,
+        .plan => .accent,
         .bypassPermissions => .danger,
         // hooks-permissions-05: reference color "warning" -- `.danger` is the
         // closest existing footer tone (also used for bypassPermissions' own
@@ -1413,20 +1455,48 @@ fn footerContextText(buf: []u8, options: anytype) []const u8 {
     return std.fmt.bufPrint(buf, "{d}% context", .{used_pct}) catch "";
 }
 
+/// What the status line says about the composer's shell and memory modes.
+/// What the status line says about the composer's shell and memory modes:
+/// the mode's name, then what enter does in it (left off when it would not
+/// fit whole).
+const ComposerModeStatus = struct {
+    name: []const u8,
+    detail: []const u8,
+};
+
+fn composerModeStatus(input_text: []const u8, options: anytype) ?ComposerModeStatus {
+    return switch (composerInputMode(input_text, options)) {
+        .shell => .{ .name = "shell mode", .detail = "enter runs it in your shell" },
+        .memory => .{ .name = "memory mode", .detail = "enter saves it for later sessions" },
+        .prompt => null,
+    };
+}
+
+fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void {
+    return renderBrandStatusLine(writer, options, cols, "");
+}
+
 /// The brand status line, directly under the composer: the permission mode
 /// first (when it is not the default), then model, branch and context use,
-/// with the shortcuts hint at the right edge. A context-low warning, a
-/// queued-prompt notice or a custom status line replaces the model/branch
-/// details, never the mode.
-fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void {
+/// with the shortcuts hint at the right edge. A transient notice (such as
+/// "press ctrl+c again to exit"), a context-low warning, what shell or memory
+/// mode does, a queued-prompt notice or a custom status line replaces the
+/// model/branch details, never the mode.
+fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_text: []const u8) !void {
     if (cols == 0) return;
     const use_color = repl_markdown.shouldUseColor(options);
     const O = @TypeOf(options);
 
     var warning_buf: [96]u8 = undefined;
     const warning = computeContextLowWarning(&warning_buf, options);
-    const override: []const u8 = if (warning.len > 0)
+    const notice: []const u8 = if (@hasField(O, "status_notice")) options.status_notice else "";
+    const mode_status = composerModeStatus(input_text, options);
+    const override: []const u8 = if (notice.len > 0)
+        notice
+    else if (warning.len > 0)
         warning
+    else if (mode_status != null)
+        ""
     else if (@hasField(O, "queued_prompt_notice") and options.queued_prompt_notice.len > 0)
         options.queued_prompt_notice
     else if (@hasField(O, "status_line_text") and options.status_line_text.len > 0)
@@ -1440,7 +1510,7 @@ fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void
     const chip_ansi: []const u8 = switch (chip_tone) {
         .accent, .selected => repl_markdown.brandAccentAnsi(options),
         .dim => repl_markdown.ANSI_DIM,
-        .danger => repl_markdown.ANSI_ERROR_PREFIX,
+        .danger => repl_markdown.errorPrefixAnsi(options),
         .plain => "",
     };
 
@@ -1448,12 +1518,21 @@ fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void
     try writeStatusPiece(writer, &used, cols, chip, chip_ansi, use_color);
 
     if (override.len > 0) {
-        const tone: []const u8 = if (warning.len > 0) repl_markdown.ANSI_ERROR_PREFIX else repl_markdown.ANSI_DIM;
+        const is_warning = warning.len > 0 and override.ptr == warning.ptr;
+        const tone: []const u8 = if (is_warning) repl_markdown.errorPrefixAnsi(options) else repl_markdown.ANSI_DIM;
         try writeStatusPiece(writer, &used, cols, override, tone, use_color);
         return;
     }
+    if (mode_status) |status| {
+        try writeStatusPiece(writer, &used, cols, status.name, repl_markdown.ANSI_DIM, use_color);
+        if (used + 5 + footerCells(status.detail) <= cols) {
+            try writeStatusPiece(writer, &used, cols, status.detail, repl_markdown.ANSI_DIM, use_color);
+        }
+        return;
+    }
 
-    const hint = "? for shortcuts";
+    const panel_open = @hasField(O, "shortcuts_panel_visible") and options.shortcuts_panel_visible;
+    const hint = if (panel_open) "? to close" else "? for shortcuts";
     // Keep room for the hint plus a two-cell gap; a detail that would
     // crowd it out is left off.
     const detail_limit = if (cols > hint.len + 2) cols - hint.len - 2 else cols;
@@ -1491,7 +1570,7 @@ fn renderPromptFooter(writer: anytype, options: anytype, mode: anytype, cols: us
     // older tests that don't declare it fall through to the untouched
     // legacy path below via `!@hasField`.
     if (@hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer) {
-        return renderDefaultFooterLine(writer, options, cols);
+        return renderBrandStatusLine(writer, options, cols, input_text);
     }
 
     var used_cols: usize = 0;
@@ -1591,6 +1670,127 @@ fn promptStripContainsKind(options: anytype, kind: repl_footer.StripKind) bool {
     return false;
 }
 
+// ── Prompt menus ──
+// Brand spec "Menus": a row is `❯ name` in mint when selected or `  name`
+// otherwise, then a muted description in a column aligned across the menu.
+// No tags, no " - " separators, and nothing ever runs past the last column.
+
+const MENU_MARKER_CELLS: usize = 2;
+const MENU_GAP_CELLS: usize = 2;
+/// A description gets at least this many cells, or is left off.
+const MENU_MIN_DESC_CELLS: usize = 12;
+/// The most rows one menu paints; a longer list scrolls with the selection.
+const MENU_MAX_ROWS: usize = 16;
+const MENU_NAME_BYTES: usize = 160;
+
+const MenuRow = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    muted: bool = false,
+};
+
+/// Write `text` in at most `max_cells` cells; a cut is marked with an
+/// ellipsis inside the budget. Returns the cells written.
+fn writeCellsClipped(writer: anytype, text: []const u8, max_cells: usize) !usize {
+    if (max_cells == 0 or text.len == 0) return 0;
+    const whole = utf8RowBoundary(text, 0, max_cells);
+    if (whole.end_byte >= text.len) {
+        try writer.writeAll(text);
+        return whole.cells;
+    }
+    const cut = utf8RowBoundary(text, 0, max_cells - 1);
+    try writer.writeAll(text[0..cut.end_byte]);
+    try writer.writeAll(figures.ELLIPSIS);
+    return cut.cells + 1;
+}
+
+/// The first line of a description; a menu row never wraps.
+fn menuFirstLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, trimmed, "\r\n\t") orelse trimmed.len;
+    return std.mem.trimEnd(u8, trimmed[0..end], " ");
+}
+
+/// A command offered with a trailing space takes arguments ("/model ");
+/// the menu shows it as "/model …".
+fn menuCommandName(command: []const u8, out: []u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, command, " ");
+    if (trimmed.len == command.len) return command;
+    const suffix = " " ++ figures.ELLIPSIS;
+    if (trimmed.len + suffix.len > out.len) return trimmed;
+    @memcpy(out[0..trimmed.len], trimmed);
+    @memcpy(out[trimmed.len..][0..suffix.len], suffix);
+    return out[0 .. trimmed.len + suffix.len];
+}
+
+/// The column descriptions start at: two cells past the longest name, but
+/// never so far right that fewer than MENU_MIN_DESC_CELLS remain. A name
+/// longer than that pushes only its own description along.
+fn menuDescriptionColumn(rows: []const MenuRow, cols: usize) usize {
+    var longest: usize = 0;
+    for (rows) |row| longest = @max(longest, footerCells(row.name));
+    const natural = MENU_MARKER_CELLS + longest + MENU_GAP_CELLS;
+    const cap = if (cols > MENU_MIN_DESC_CELLS) cols - MENU_MIN_DESC_CELLS else cols;
+    return @max(@min(natural, cap), MENU_MARKER_CELLS + MENU_GAP_CELLS);
+}
+
+/// Paint `rows` on consecutive screen rows starting at `first_row`.
+fn paintMenuRows(writer: anytype, cols: usize, first_row: usize, rows: []const MenuRow, selected: ?usize, options: anytype) !void {
+    const use_color = repl_markdown.shouldUseColor(options);
+    const desc_col = menuDescriptionColumn(rows, cols);
+    for (rows, 0..) |row, idx| {
+        const is_selected = selected != null and selected.? == idx;
+        try writer.print("\x1b[{d};1H\x1b[2K", .{first_row + idx});
+        if (cols <= MENU_MARKER_CELLS) continue;
+
+        const name_ansi: []const u8 = if (!use_color)
+            ""
+        else if (is_selected)
+            repl_markdown.brandAccentAnsi(options)
+        else if (row.muted)
+            repl_markdown.ANSI_DIM
+        else
+            "";
+        if (name_ansi.len > 0) try writer.writeAll(name_ansi);
+        try writer.writeAll(if (is_selected) PROMPT_GLYPH ++ " " else "  ");
+        var used: usize = MENU_MARKER_CELLS + try writeCellsClipped(writer, row.name, cols - MENU_MARKER_CELLS);
+        if (name_ansi.len > 0) try writer.writeAll(repl_markdown.ANSI_RESET);
+
+        const description = menuFirstLine(row.description);
+        if (description.len == 0) continue;
+        const start = @max(desc_col, used + MENU_GAP_CELLS);
+        if (start + MENU_MIN_DESC_CELLS / 2 > cols) continue;
+        while (used < start) : (used += 1) try writer.writeByte(' ');
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+        _ = try writeCellsClipped(writer, description, cols - start);
+        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+    }
+}
+
+const ShortcutEntry = struct {
+    key: []const u8,
+    action: []const u8,
+};
+
+const SHORTCUT_COLUMN_GAP: usize = 4;
+
+/// Cells one shortcuts column needs: its widest key, two cells, its widest
+/// action.
+fn shortcutColumnCells(entries: []const ShortcutEntry, key_cells: *usize) usize {
+    var key_w: usize = 0;
+    var action_w: usize = 0;
+    for (entries) |entry| {
+        key_w = @max(key_w, footerCells(entry.key));
+        action_w = @max(action_w, footerCells(entry.action));
+    }
+    key_cells.* = key_w;
+    return key_w + 2 + action_w;
+}
+
+/// The "?" panel: a bold "Shortcuts" title, then the keys in two or three
+/// columns of `key  action` pairs with the actions muted, sitting directly
+/// above the composer. On a narrow terminal it drops to fewer columns rather
+/// than wrap.
 fn renderShortcutsPanelOverlay(writer: anytype, cols: usize, input_top_row: usize, options: anytype) !usize {
     if (cols == 0 or input_top_row <= 1) return 0;
     if (!@hasField(@TypeOf(options), "shortcuts_panel_visible")) return 0;
@@ -1598,52 +1798,87 @@ fn renderShortcutsPanelOverlay(writer: anytype, cols: usize, input_top_row: usiz
     if (!options.shortcuts_panel_enabled or !options.shortcuts_panel_visible) return 0;
 
     const available_rows = input_top_row - 1;
-    const used_rows = @min(@as(usize, 4), available_rows);
-    if (used_rows < 3) return 0;
+    if (available_rows < 2) return 0;
 
+    const leader: []const u8 = if (@hasField(@TypeOf(options), "ui_leader_key")) options.ui_leader_key else "ctrl+x";
+    var palette_key_buf: [48]u8 = undefined;
+    const palette_key = std.fmt.bufPrint(&palette_key_buf, "{s} h", .{leader}) catch "ctrl+x h";
+    const entries = [_]ShortcutEntry{
+        .{ .key = "!", .action = "shell mode" },
+        .{ .key = "/", .action = "commands" },
+        .{ .key = "@", .action = "file paths" },
+        .{ .key = "#", .action = "save a memory" },
+        .{ .key = "shift+enter", .action = "new line" },
+        .{ .key = "shift+tab", .action = "cycle modes" },
+        .{ .key = "esc esc", .action = "clear input" },
+        .{ .key = "ctrl+r", .action = "search history" },
+        .{ .key = "ctrl+o", .action = "tool output" },
+        .{ .key = "ctrl+t", .action = "task list" },
+        .{ .key = "ctrl+s", .action = "stash prompt" },
+        .{ .key = "ctrl+g", .action = "edit in $EDITOR" },
+        .{ .key = "ctrl+v", .action = "paste image" },
+        .{ .key = "alt+p", .action = "switch model" },
+        .{ .key = palette_key, .action = "command palette" },
+    };
+
+    // The widest layout that fits: three columns, then two, then one.
+    var column_count: usize = 3;
+    var per_column: usize = 0;
+    while (column_count > 0) : (column_count -= 1) {
+        per_column = (entries.len + column_count - 1) / column_count;
+        var total: usize = MENU_MARKER_CELLS + SHORTCUT_COLUMN_GAP * (column_count - 1);
+        var c: usize = 0;
+        while (c < column_count) : (c += 1) {
+            const lo = @min(c * per_column, entries.len);
+            const hi = @min(lo + per_column, entries.len);
+            var key_w: usize = 0;
+            total += shortcutColumnCells(entries[lo..hi], &key_w);
+        }
+        if (total <= cols or column_count == 1) break;
+    }
+    if (column_count == 0) column_count = 1;
+
+    const list_rows = @min(per_column, available_rows - 1);
+    const used_rows = list_rows + 1;
     const top_row = input_top_row - used_rows;
     const use_color = repl_markdown.shouldUseColor(options);
-    var leader_palette_buf: [48]u8 = undefined;
-    var leader_model_buf: [48]u8 = undefined;
-    var leader_session_buf: [48]u8 = undefined;
-    var leader_search_buf: [48]u8 = undefined;
-    var leader_tasks_buf: [48]u8 = undefined;
-    var leader_runtime_buf: [48]u8 = undefined;
-    const leader_palette = std.fmt.bufPrint(&leader_palette_buf, "{s} h palette", .{options.ui_leader_key}) catch options.ui_leader_key;
-    const leader_model = std.fmt.bufPrint(&leader_model_buf, "{s} m model", .{options.ui_leader_key}) catch options.ui_leader_key;
-    const leader_session = std.fmt.bufPrint(&leader_session_buf, "{s} s sessions", .{options.ui_leader_key}) catch options.ui_leader_key;
-    const leader_search = std.fmt.bufPrint(&leader_search_buf, "{s} g search", .{options.ui_leader_key}) catch options.ui_leader_key;
-    const leader_tasks = std.fmt.bufPrint(&leader_tasks_buf, "{s} t tasks", .{options.ui_leader_key}) catch options.ui_leader_key;
-    const leader_runtime = std.fmt.bufPrint(&leader_runtime_buf, "{s} a runtime", .{options.ui_leader_key}) catch options.ui_leader_key;
 
-    var row = top_row;
-    try writer.print("\x1b[{d};1H\x1b[2K", .{row});
-    if (use_color) {
-        try writer.writeAll(repl_markdown.promptAnsi(options));
-        try writer.writeAll(repl_markdown.ANSI_BOLD);
+    try writer.print("\x1b[{d};1H\x1b[2K", .{top_row});
+    if (use_color) try writer.writeAll(repl_markdown.ANSI_BOLD);
+    try writer.writeAll("  ");
+    _ = try writeCellsClipped(writer, "Shortcuts", cols -| MENU_MARKER_CELLS);
+    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+
+    var r: usize = 0;
+    while (r < list_rows) : (r += 1) {
+        try writer.print("\x1b[{d};1H\x1b[2K", .{top_row + 1 + r});
+        if (cols <= MENU_MARKER_CELLS) continue;
+        try writer.writeAll("  ");
+        var used: usize = MENU_MARKER_CELLS;
+        var c: usize = 0;
+        while (c < column_count) : (c += 1) {
+            const lo = @min(c * per_column, entries.len);
+            const hi = @min(lo + per_column, entries.len);
+            var key_w: usize = 0;
+            const column_cells = shortcutColumnCells(entries[lo..hi], &key_w);
+            const idx = lo + r;
+            if (idx >= hi or used >= cols) break;
+            const column_start = used;
+            const entry = entries[idx];
+            used += try writeCellsClipped(writer, entry.key, cols - used);
+            const action_col = column_start + key_w + 2;
+            if (action_col + 1 >= cols) break;
+            while (used < action_col) : (used += 1) try writer.writeByte(' ');
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
+            used += try writeCellsClipped(writer, entry.action, cols - used);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+            const next_col = column_start + column_cells + SHORTCUT_COLUMN_GAP;
+            if (c + 1 < column_count) {
+                if (next_col >= cols) break;
+                while (used < next_col) : (used += 1) try writer.writeByte(' ');
+            }
+        }
     }
-    var title_buf: [192]u8 = undefined;
-    const title = clipEndInto(title_buf[0..], " Shortcuts  •  ? close  •  Enter submit  •  Tab Tab density", cols);
-    try writer.writeAll(title);
-    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-    row += 1;
-
-    try writer.print("\x1b[{d};1H\x1b[2K", .{row});
-    if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-    var line_one_buf: [256]u8 = undefined;
-    const line_one = std.fmt.bufPrint(&line_one_buf, " {s}  •  {s}  •  {s}", .{ leader_palette, leader_model, leader_session }) catch leader_palette;
-    var clipped_one_buf: [256]u8 = undefined;
-    try writer.writeAll(clipEndInto(clipped_one_buf[0..], line_one, cols));
-    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-    row += 1;
-
-    try writer.print("\x1b[{d};1H\x1b[2K", .{row});
-    if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-    var line_two_buf: [256]u8 = undefined;
-    const line_two = std.fmt.bufPrint(&line_two_buf, " {s}  •  {s}  •  {s}", .{ leader_search, leader_tasks, leader_runtime }) catch leader_search;
-    var clipped_two_buf: [256]u8 = undefined;
-    try writer.writeAll(clipEndInto(clipped_two_buf[0..], line_two, cols));
-    if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
 
     return used_rows;
 }
@@ -1655,71 +1890,29 @@ fn renderPromptStripOverlay(writer: anytype, cols: usize, input_top_row: usize, 
     const items = options.prompt_strip_items;
     if (items.len == 0) return 0;
 
-    const available_rows = input_top_row - 1;
-    var used_rows: usize = 0;
-    var start_index: usize = items.len;
-    while (start_index > 0) {
-        const item = items[start_index - 1];
-        const needed_rows: usize = if (std.mem.trim(u8, item.body, " \t\r\n").len > 0) 2 else 1;
-        if (used_rows + needed_rows > available_rows) break;
-        used_rows += needed_rows;
-        start_index -= 1;
-    }
+    // One row per notice, painted like a menu row: the title, then its
+    // detail muted in an aligned column. The newest notices are the ones
+    // kept when the screen is short.
+    const available_rows = @min(input_top_row - 1, MENU_MAX_ROWS);
+    const used_rows = @min(items.len, available_rows);
     if (used_rows == 0) return 0;
+    const start_index = items.len - used_rows;
 
-    const use_color = repl_markdown.shouldUseColor(options);
-    var row_cursor = input_top_row - used_rows;
     const selection: ?usize = if (@hasField(@TypeOf(options), "prompt_strip_selection"))
         options.prompt_strip_selection
     else
         null;
-    var idx = start_index;
-    while (idx < items.len) : (idx += 1) {
-        const item = items[idx];
-        const body = std.mem.trim(u8, item.body, " \t\r\n");
-        const selected = selection != null and idx == selection.?;
-        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
-        const body_prefix = if (selected) "   " else "    ";
-
-        try writer.print("\x1b[{d};1H\x1b[2K", .{row_cursor});
-        if (use_color) {
-            if (selected) {
-                try writer.writeAll(repl_markdown.promptAnsi(options));
-                try writer.writeAll(repl_markdown.ANSI_BOLD);
-            } else {
-                switch (item.tone) {
-                    .accent => try writer.writeAll(repl_markdown.promptAnsi(options)),
-                    .dim => try writer.writeAll(repl_markdown.ANSI_DIM),
-                    .plain => {},
-                }
-                try writer.writeAll(repl_markdown.ANSI_BOLD);
-            }
-        }
-        try writer.writeAll(prefix);
-        if (item.tag.len > 0) {
-            var tag_buf: [32]u8 = undefined;
-            const tag = std.fmt.bufPrint(&tag_buf, "[{s}] ", .{item.tag}) catch "";
-            const tag_take = @min(tag.len, cols -| prefix.len);
-            try writer.writeAll(tag[0..tag_take]);
-        }
-        var title_buf: [256]u8 = undefined;
-        const title = clipEndInto(title_buf[0..], item.title, cols -| prefix.len);
-        try writer.writeAll(title);
-        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-        row_cursor += 1;
-
-        if (body.len > 0) {
-            try writer.print("\x1b[{d};1H\x1b[2K", .{row_cursor});
-            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-            try writer.writeAll(body_prefix);
-            var body_buf: [256]u8 = undefined;
-            const clipped = clipEndInto(body_buf[0..], body, cols -| body_prefix.len);
-            try writer.writeAll(clipped);
-            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-            row_cursor += 1;
-        }
+    var menu: [MENU_MAX_ROWS]MenuRow = undefined;
+    var selected_on_screen: ?usize = null;
+    for (items[start_index..], 0..) |item, idx| {
+        if (selection != null and selection.? == start_index + idx) selected_on_screen = idx;
+        menu[idx] = .{
+            .name = menuFirstLine(item.title),
+            .description = item.body,
+            .muted = item.tone == .dim,
+        };
     }
-
+    try paintMenuRows(writer, cols, input_top_row - used_rows, menu[0..used_rows], selected_on_screen, options);
     return used_rows;
 }
 
@@ -1730,9 +1923,8 @@ fn renderFooterRowsOverlay(writer: anytype, cols: usize, input_top_row: usize, o
     const rows = options.footer_rows;
     if (rows.len == 0) return false;
 
-    const use_color = repl_markdown.shouldUseColor(options);
     const available_rows = input_top_row - 1;
-    const row_count = @min(rows.len, available_rows);
+    const row_count = @min(@min(rows.len, available_rows), MENU_MAX_ROWS);
     if (row_count == 0) return false;
 
     const selection: ?usize = if (@hasField(@TypeOf(options), "footer_row_selection"))
@@ -1752,59 +1944,21 @@ fn renderFooterRowsOverlay(writer: anytype, cols: usize, input_top_row: usize, o
         first_index = rows.len - row_count;
     }
 
-    const first_row = input_top_row - row_count;
+    var name_bufs: [MENU_MAX_ROWS][MENU_NAME_BYTES]u8 = undefined;
+    var menu: [MENU_MAX_ROWS]MenuRow = undefined;
+    var selected_on_screen: ?usize = null;
     var idx: usize = 0;
     while (idx < row_count) : (idx += 1) {
         const row_index = first_index + idx;
         const row = rows[row_index];
-        const screen_row = first_row + idx;
-        const selected = selection != null and row_index == selection.?;
-        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
-        var used: usize = prefix.len;
-
-        try writer.print("\x1b[{d};1H\x1b[2K", .{screen_row});
-        if (use_color) {
-            if (selected) {
-                try writer.writeAll(repl_markdown.promptAnsi(options));
-            } else {
-                switch (row.tone) {
-                    .accent => try writer.writeAll(repl_markdown.promptAnsi(options)),
-                    .dim => try writer.writeAll(repl_markdown.ANSI_DIM),
-                    .plain => {},
-                }
-            }
-        }
-        try writer.writeAll(prefix);
-        if (use_color and selected) try writer.writeAll(repl_markdown.ANSI_BOLD);
-
-        if (row.tag.len > 0) {
-            var tag_buf: [32]u8 = undefined;
-            var tag_clip_buf: [32]u8 = undefined;
-            const tag = std.fmt.bufPrint(&tag_buf, "[{s}] ", .{row.tag}) catch "";
-            const clipped = clipEndInto(tag_clip_buf[0..], tag, cols -| used);
-            try writer.writeAll(clipped);
-            used += clipped.len;
-        }
-
-        var primary_buf: [256]u8 = undefined;
-        const primary = clipEndInto(primary_buf[0..], row.primary, cols -| used);
-        try writer.writeAll(primary);
-        used += primary.len;
-
-        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-
-        if (row.secondary.len > 0 and cols > used + 3) {
-            var secondary_buf: [192]u8 = undefined;
-            const secondary = clipEndInto(secondary_buf[0..], row.secondary, cols - used - 3);
-            if (secondary.len > 0) {
-                if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-                try writer.writeAll(" - ");
-                try writer.writeAll(secondary);
-                if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-            }
-        }
+        if (selection != null and row_index == selection.?) selected_on_screen = idx;
+        menu[idx] = .{
+            .name = if (row.source == .command) menuCommandName(row.primary, name_bufs[idx][0..]) else menuFirstLine(row.primary),
+            .description = row.secondary,
+            .muted = row.tone == .dim,
+        };
     }
-
+    try paintMenuRows(writer, cols, input_top_row - row_count, menu[0..row_count], selected_on_screen, options);
     return true;
 }
 
@@ -1840,35 +1994,14 @@ fn renderCollapsedTranscriptPlaceholder(writer: anytype, transcript: *const UiTr
     try writer.writeByte('\n');
 }
 
-fn formatSlashSuggestionCommand(command: []const u8, out: []u8) []const u8 {
-    const trimmed = std.mem.trimEnd(u8, command, " ");
-    if (trimmed.len == command.len) {
-        const take = @min(trimmed.len, out.len);
-        if (take > 0) @memcpy(out[0..take], trimmed[0..take]);
-        return out[0..take];
-    }
-
-    var pos: usize = 0;
-    const take = @min(trimmed.len, out.len);
-    if (take > 0) {
-        @memcpy(out[0..take], trimmed[0..take]);
-        pos = take;
-    }
-    if (pos + figures.ELLIPSIS.len <= out.len) {
-        appendLiteral(out, &pos, figures.ELLIPSIS);
-    }
-    return out[0..pos];
-}
-
 fn renderSlashSuggestionOverlay(writer: anytype, input_text: []const u8, cols: usize, input_top_row: usize, selected_index: usize, options: anytype) !void {
     if (cols == 0 or input_top_row <= 1) return;
 
     const suggestions = repl_input.collectSlashSuggestions(input_text);
     if (suggestions.total_matches == 0) return;
 
-    const use_color = repl_markdown.shouldUseColor(options);
     const available_rows = input_top_row - 1;
-    const row_count = @min(@min(repl_input.MAX_SLASH_SUGGESTIONS, suggestions.total_matches), available_rows);
+    const row_count = @min(@min(@min(repl_input.MAX_SLASH_SUGGESTIONS, suggestions.total_matches), available_rows), MENU_MAX_ROWS);
     if (row_count == 0) return;
 
     const clamped_selected = @min(selected_index, suggestions.total_matches - 1);
@@ -1879,39 +2012,28 @@ fn renderSlashSuggestionOverlay(writer: anytype, input_text: []const u8, cols: u
     if (first_match_index + row_count > suggestions.total_matches) {
         first_match_index = suggestions.total_matches - row_count;
     }
-    const first_row = input_top_row - row_count;
 
+    var name_bufs: [MENU_MAX_ROWS][MENU_NAME_BYTES]u8 = undefined;
+    var menu: [MENU_MAX_ROWS]MenuRow = undefined;
+    var count: usize = 0;
+    var selected_on_screen: ?usize = null;
     var idx: usize = 0;
     while (idx < row_count) : (idx += 1) {
         const match_index = first_match_index + idx;
         const command_full = repl_input.slashSuggestionAt(input_text, match_index) orelse continue;
-        const suggestion_row = first_row + idx;
-        const selected = match_index == clamped_selected;
-        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
-        var command_buf: [96]u8 = undefined;
-        const command = formatSlashSuggestionCommand(command_full, command_buf[0..]);
-        const description = repl_help.descriptionForUsagePrefix(command_full) orelse "";
-
-        try writer.print("\x1b[{d};1H\x1b[2K", .{suggestion_row});
-        if (use_color) {
-            try writer.writeAll(if (selected) repl_markdown.promptAnsi(options) else repl_markdown.ANSI_DIM);
-        }
-        try writer.writeAll(prefix);
-        try writer.writeAll(command);
-        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-
-        const used = 2 + command.len; // the prefix is two cells wide either way
-        if (description.len > 0 and cols > used + 3) {
-            var desc_buf: [192]u8 = undefined;
-            const clipped_desc = clipEndInto(desc_buf[0..], description, cols - used - 3);
-            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
-            try writer.writeAll(" - ");
-            try writer.writeAll(clipped_desc);
-            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
-        }
+        if (match_index == clamped_selected) selected_on_screen = count;
+        menu[count] = .{
+            .name = menuCommandName(command_full, name_bufs[count][0..]),
+            .description = repl_help.descriptionForUsagePrefix(command_full) orelse "",
+        };
+        count += 1;
     }
+    if (count == 0) return;
+    try paintMenuRows(writer, cols, input_top_row - count, menu[0..count], selected_on_screen, options);
 }
 
+/// The "@" menu: each row is the path itself (a directory keeps its
+/// trailing "/"), with a muted detail only when the entry has one.
 fn renderReferenceSuggestionOverlay(writer: anytype, cols: usize, input_top_row: usize, options: anytype) !bool {
     if (cols == 0 or input_top_row <= 1) return false;
     if (!@hasField(@TypeOf(options), "reference_suggestions")) return false;
@@ -1919,9 +2041,8 @@ fn renderReferenceSuggestionOverlay(writer: anytype, cols: usize, input_top_row:
     const suggestions = options.reference_suggestions;
     if (suggestions.len == 0) return false;
 
-    const use_color = repl_markdown.shouldUseColor(options);
     const available_rows = input_top_row - 1;
-    const row_count = @min(suggestions.len, available_rows);
+    const row_count = @min(@min(suggestions.len, available_rows), MENU_MAX_ROWS);
     if (row_count == 0) return false;
 
     const selection: usize = if (@hasField(@TypeOf(options), "reference_suggestion_selection"))
@@ -1937,30 +2058,16 @@ fn renderReferenceSuggestionOverlay(writer: anytype, cols: usize, input_top_row:
         first_match_index = suggestions.len - row_count;
     }
 
-    const first_row = input_top_row - row_count;
+    var menu: [MENU_MAX_ROWS]MenuRow = undefined;
     var idx: usize = 0;
     while (idx < row_count) : (idx += 1) {
-        const match_index = first_match_index + idx;
-        const suggestion = suggestions[match_index];
-        const suggestion_row = first_row + idx;
-        const selected = match_index == selection;
-        const prefix = if (selected) PROMPT_GLYPH ++ " " else "  ";
-
-        try writer.print("\x1b[{d};1H\x1b[2K", .{suggestion_row});
-        if (use_color) {
-            try writer.writeAll(if (selected) repl_markdown.promptAnsi(options) else repl_markdown.ANSI_DIM);
-            if (selected) try writer.writeAll(repl_markdown.ANSI_BOLD);
-        }
-        try writer.writeAll(prefix);
-        try writer.writeByte('@');
-
-        const used = prefix.len + 1;
-        var path_buf: [256]u8 = undefined;
-        const clipped_path = clipEndInto(path_buf[0..], suggestion.primary, cols -| used);
-        try writer.writeAll(clipped_path);
-        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
+        const suggestion = suggestions[first_match_index + idx];
+        menu[idx] = .{
+            .name = menuFirstLine(suggestion.primary),
+            .description = if (@hasField(@TypeOf(suggestion), "secondary")) suggestion.secondary else "",
+        };
     }
-
+    try paintMenuRows(writer, cols, input_top_row - row_count, menu[0..row_count], selection - first_match_index, options);
     return true;
 }
 
@@ -2017,8 +2124,9 @@ fn computeMultilineCursorPosition(prompt_label: []const u8, input_text: []const 
     // "│ " before the content starts (1-indexed column 3); the reference
     // layout has no left border, just the unconditional pad space
     // renderMultiLineInput still writes before the content, so the
-    // content starts at column 1.
-    const col_offset: usize = if (legacy_chrome) 3 else 1;
+    // content starts at column 1. The brand composer indents every row
+    // after the first by COMPOSER_HANGING_INDENT.
+    const col_offset: usize = if (legacy_chrome) 3 else if (row > 0) 1 + COMPOSER_HANGING_INDENT.len else 1;
     return .{ .row = visible_row, .col = col_offset + col };
 }
 
@@ -2836,6 +2944,9 @@ fn classifyInputHighlightByte(content: []const u8, idx: usize, prompt_label_len:
     }
     if (end > start + 1 and content[start] == '@' and idx < end) return .mention;
 
+    // A shell or memory line is not a slash command, whatever it starts with.
+    if (isModePromptLabel(content[0..@min(prompt_label_len, content.len)])) return .plain;
+
     const line_start = inputLineDataStart(content, prompt_label_len, idx);
     const slash_end = tokenEnd(content, line_start);
     if (slash_end > line_start and line_start < content.len and content[line_start] == '/' and idx >= line_start and idx < slash_end) {
@@ -2900,7 +3011,12 @@ fn renderStyledInputChunk(
         while (end < chunk.len and classifyInputHighlightByte(content, start_offset + end, prompt_label_len) == kind) : (end += 1) {}
 
         if (use_color) switch (kind) {
-            .prompt => try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options)),
+            .prompt => if (isModePromptLabel(chunk[i..end])) {
+                try writer.writeAll(repl_markdown.warningAnsi(options));
+                try writer.writeAll(repl_markdown.ANSI_BOLD);
+            } else {
+                try writer.writeAll(repl_markdown.brandAccentBoldAnsi(options));
+            },
             .slash => {
                 try writer.writeAll(repl_markdown.promptAnsi(options));
                 try writer.writeAll(repl_markdown.ANSI_BOLD);
@@ -3035,6 +3151,10 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
             try writer.writeAll(repl_markdown.BOX_V);
             try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte(' ');
+        } else if (skip + row > 0) {
+            // Brand composer: a second line, or a wrapped one, hangs under
+            // the text rather than under the prompt glyph.
+            try writer.writeAll(COMPOSER_HANGING_INDENT);
         }
 
         if (row < visible_count) {
@@ -3687,8 +3807,10 @@ test "renderFullScreen shows @file suggestion overlay" {
         options,
     );
 
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "@src/main.zig") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items(), PROMPT_GLYPH ++ " @src/repl.zig") != null);
+    // A file row is the path itself: no "@", no tag.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "  src/main.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), PROMPT_GLYPH ++ " src/repl.zig") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "@src/") == null);
 }
 
 test "renderFullScreen shows empty-input placeholder" {
@@ -4056,7 +4178,20 @@ test "renderFullScreen footer rows overlay shows structured suggestions and noti
 
     try testing.expect(std.mem.indexOf(u8, buf.items(), "Stashed draft ready") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), "summarize latest diff") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "[recent]") != null);
+    // Brand menu rows: `❯ name` on the selected row, the description in
+    // an aligned column, no "[tag]" and no " - " separator.
+    try testing.expect(std.mem.indexOf(u8, buf.items(), PROMPT_GLYPH ++ " summarize latest diff  ") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "recent workspace prompt") != null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "[recent]") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "[stash]") == null);
+    try testing.expect(std.mem.indexOf(u8, buf.items(), " - ") == null);
+    const stash_at = std.mem.indexOf(u8, buf.items(), "Ctrl+S restores").?;
+    const recent_at = std.mem.indexOf(u8, buf.items(), "recent workspace prompt").?;
+    const stash_line_start = std.mem.lastIndexOf(u8, buf.items()[0..stash_at], "H").? + 1;
+    const recent_line_start = std.mem.lastIndexOf(u8, buf.items()[0..recent_at], "H").? + 1;
+    // Same column on both rows; the selected row's "❯" is one cell but
+    // three bytes.
+    try testing.expectEqual(stash_at - stash_line_start + (PROMPT_GLYPH.len - 1), recent_at - recent_line_start);
 }
 
 test "renderPromptFooter shows compact shortcuts in the redesigned footer" {
@@ -5087,4 +5222,152 @@ test "reliability-03: term_restore.reset_sequence turns off every mode enterAltS
     }
     // Sanity: the scan actually found modes (2004, 1049, 1000, 1002, 1006).
     try testing.expect(checked >= 5);
+}
+
+/// The painted rows of an overlay rendered with colour off: the text after
+/// each clear-line, up to the next escape.
+fn testPaintedRows(out: []const u8, rows: *std.array_list.Managed([]const u8)) !void {
+    var it = std.mem.splitSequence(u8, out, "\x1b[2K");
+    _ = it.next();
+    while (it.next()) |chunk| {
+        const end = std.mem.indexOfScalar(u8, chunk, 0x1b) orelse chunk.len;
+        try rows.append(chunk[0..end]);
+    }
+}
+
+test "brand menu: aligned muted descriptions, no tags, never wider than the terminal" {
+    const rows = [_]repl_footer.Row{
+        .{ .kind = .suggestion, .primary = "/add-dir", .secondary = "Add a directory to the workspace scope", .tag = "cmd", .source = .command, .selectable = true },
+        .{ .kind = .suggestion, .primary = "/model ", .secondary = "Open model picker (fullscreen)", .tag = "cmd", .source = .command, .selectable = true },
+        .{ .kind = .suggestion, .primary = "/x", .tag = "cmd", .source = .command, .selectable = true },
+    };
+    inline for (.{ @as(usize, 100), @as(usize, 30) }) |cols| {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        const options = .{
+            .color_enabled = false,
+            .footer_rows = rows[0..],
+            .footer_row_selection = @as(?usize, 0),
+        };
+        try testing.expect(try renderFooterRowsOverlay(buf.writer(), cols, 10, options));
+
+        var painted = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer painted.deinit();
+        try testPaintedRows(buf.items(), &painted);
+        try testing.expectEqual(@as(usize, 3), painted.items.len);
+        try testing.expect(std.mem.startsWith(u8, painted.items[0], PROMPT_GLYPH ++ " /add-dir  "));
+        // A command that takes arguments reads "/model …".
+        try testing.expect(std.mem.startsWith(u8, painted.items[1], "  /model " ++ figures.ELLIPSIS));
+        try testing.expectEqualStrings("  /x", painted.items[2]);
+        for (painted.items) |row| {
+            try testing.expect(footerCells(row) <= cols);
+            try testing.expect(std.mem.indexOf(u8, row, "[cmd]") == null);
+            try testing.expect(std.mem.indexOf(u8, row, " - ") == null);
+        }
+        // Both descriptions start in the same column.
+        const a = std.mem.indexOf(u8, painted.items[0], "Add").?;
+        const b = std.mem.indexOf(u8, painted.items[1], "Open").?;
+        try testing.expectEqual(utf8RowBoundary(painted.items[0][0..a], 0, 1000).cells, utf8RowBoundary(painted.items[1][0..b], 0, 1000).cells);
+    }
+}
+
+test "shortcuts panel: bold title, key/action columns, fewer columns when narrow" {
+    inline for (.{ @as(usize, 100), @as(usize, 50) }) |cols| {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        const options = .{
+            .color_enabled = false,
+            .shortcuts_panel_enabled = true,
+            .shortcuts_panel_visible = true,
+            .ui_leader_key = @as([]const u8, "ctrl+x"),
+        };
+        const used = try renderShortcutsPanelOverlay(buf.writer(), cols, 30, options);
+        try testing.expect(used > 1);
+
+        var painted = std.array_list.Managed([]const u8).init(testing.allocator);
+        defer painted.deinit();
+        try testPaintedRows(buf.items(), &painted);
+        try testing.expectEqualStrings("  Shortcuts", painted.items[0]);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "ctrl+r") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "search history") != null);
+        try testing.expect(std.mem.indexOf(u8, buf.items(), "ctrl+x h") != null);
+        for (painted.items) |row| try testing.expect(footerCells(row) <= cols);
+        const first = painted.items[1];
+        try testing.expect(std.mem.startsWith(u8, first, "  !"));
+        if (cols == 100) {
+            // Three columns: the first row reaches across to the third.
+            try testing.expect(std.mem.indexOf(u8, first, "shift+tab") != null);
+            try testing.expect(std.mem.indexOf(u8, first, "ctrl+s") != null);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, first, "shift+tab") == null);
+        }
+    }
+}
+
+test "composer: shell and memory input take the mode glyph, ordinary input does not" {
+    const brand = .{ .legacy_footer = false };
+    const legacy = .{ .legacy_footer = true };
+    try testing.expectEqual(ComposerInputMode.shell, composerInputMode("!ls", brand));
+    try testing.expectEqual(ComposerInputMode.shell, composerInputMode("!", brand));
+    try testing.expectEqual(ComposerInputMode.prompt, composerInputMode("!!", brand));
+    try testing.expectEqual(ComposerInputMode.memory, composerInputMode("# use tabs", brand));
+    try testing.expectEqual(ComposerInputMode.prompt, composerInputMode("fix it", brand));
+    try testing.expectEqual(ComposerInputMode.prompt, composerInputMode("!ls", legacy));
+    try testing.expectEqual(@as(usize, 2), composerModePrefixLen("! ls", .shell));
+    try testing.expectEqual(@as(usize, 1), composerModePrefixLen("!ls", .shell));
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try renderMultiLineInput(buf.writer(), "!", "echo hi", 60, 1, 1, false, .{ .legacy_footer = false, .color_enabled = false });
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "! echo hi") != null);
+    // "!/bin/ls" is a shell line, not a slash command.
+    try testing.expectEqual(InputHighlightKind.plain, classifyInputHighlightByte("! /bin/ls", 2, 1));
+}
+
+test "composer: continuation rows hang under the text, and the cursor follows" {
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try renderMultiLineInput(buf.writer(), ">", "first\nsecond", 60, 1, 2, false, .{ .legacy_footer = false, .color_enabled = false });
+    var painted = std.array_list.Managed([]const u8).init(testing.allocator);
+    defer painted.deinit();
+    try testPaintedRows(buf.items(), &painted);
+    try testing.expect(std.mem.startsWith(u8, painted.items[0], PROMPT_GLYPH ++ " first"));
+    try testing.expect(std.mem.startsWith(u8, painted.items[1], "  second"));
+
+    // After "b" on the second line: two cells of indent, then "b".
+    const pos = computeMultilineCursorPosition(">", "a\nb", 3, 80, 3, false);
+    try testing.expectEqual(@as(usize, 1), pos.row);
+    try testing.expectEqual(@as(usize, 4), pos.col);
+    // The legacy composer keeps its own geometry.
+    const legacy_pos = computeMultilineCursorPosition(">", "a\nb", 3, 80, 3, true);
+    try testing.expectEqual(@as(usize, 4), legacy_pos.col);
+}
+
+test "status line: exit notices, shell and memory modes, and the open shortcuts panel" {
+    const cols: usize = 60;
+    {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .status_notice = @as([]const u8, "press ctrl+c again to exit") }, cols, "");
+        try testing.expectEqualStrings("press ctrl+c again to exit", buf.items());
+    }
+    {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, cols, "!ls");
+        try testing.expectEqualStrings("shell mode  \xc2\xb7  enter runs it in your shell", buf.items());
+    }
+    {
+        // Too narrow for the explanation: the mode name stands alone.
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false }, 30, "#note");
+        try testing.expectEqualStrings("memory mode", buf.items());
+    }
+    {
+        var buf = std_io.StringBuilder.init(testing.allocator);
+        defer buf.deinit();
+        try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .shortcuts_panel_visible = true }, cols, "");
+        try testing.expect(std.mem.endsWith(u8, buf.items(), "? to close"));
+    }
 }

@@ -72,6 +72,11 @@ pub const ModelPickerData = struct {
 pub const HistorySearchData = struct {
     allocator: std.mem.Allocator,
     items: []repl_history.SearchItem,
+    /// Palette the search paints with (the composer's theme).
+    theme: ui_theme.ThemeName = .dark,
+    /// Input rows the composer had when the search opened; the search row
+    /// takes the composer's place, so the rows above it are blanked.
+    composer_rows: usize = 1,
 
     pub fn deinit(self: *HistorySearchData) void {
         repl_history.freeSearchItems(self.allocator, self.items);
@@ -4789,9 +4794,11 @@ fn clearModelPickerOverlay(item_count: usize, bottom_margin_rows: usize) void {
 
 // ── History search overlay ──
 
-fn historySearchOverlayRows(item_count: usize) usize {
-    const visible = @min(item_count, @as(usize, 8));
-    return visible + 7;
+/// Rows the search paints, counted up from the status line: the status
+/// line itself, the composer's two rules and its one search row, plus the
+/// extra input rows a multi-line draft had (blanked while searching).
+fn historySearchOverlayRows(composer_rows: usize) usize {
+    return 3 + @max(composer_rows, 1);
 }
 
 pub fn runHistorySearchOverlayLoop(
@@ -4825,7 +4832,7 @@ pub fn runHistorySearchOverlayLoop(
 
         var chord_buf: [24]u8 = undefined;
         const key = readPickerKey(fd, &chord_buf) catch {
-            clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+            clearHistorySearchOverlay(data, bottom_margin_rows);
             return null;
         };
         const ev = resolvePickerBinding(bindings, &contexts, key.chord, key.event);
@@ -4834,17 +4841,17 @@ pub fn runHistorySearchOverlayLoop(
             .up => selected = if (filtered_count == 0) 0 else if (selected == 0) filtered_count - 1 else selected - 1,
             .down, .next => selected = if (filtered_count == 0) 0 else (selected + 1) % filtered_count,
             .select => {
-                clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                clearHistorySearchOverlay(data, bottom_margin_rows);
                 if (filtered_count == 0) return null;
                 return filtered_indices[selected];
             },
             .cancel => {
-                clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                clearHistorySearchOverlay(data, bottom_margin_rows);
                 return null;
             },
             .backspace => {
                 if (filter_len == 0) {
-                    clearHistorySearchOverlay(data.items.len, bottom_margin_rows);
+                    clearHistorySearchOverlay(data, bottom_margin_rows);
                     return null;
                 }
                 filter_len -= 1;
@@ -4863,163 +4870,217 @@ pub fn runHistorySearchOverlayLoop(
     }
 }
 
+/// Brand history search: the search takes the composer's place. Its row
+/// reads `search: ` (muted) and the selected prompt, with the part that
+/// matches what was typed in mint; the status line under it counts the
+/// matches and names the keys. No box, no list.
 fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
     const rows = terminalRows();
     const cols = terminalCols();
+    if (cols == 0 or rows < 4) return;
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
+    if (status_row < 4) return;
+    const bottom_rule_row = status_row - 1;
+    const search_row = status_row - 2;
+    const top_rule_row = status_row - 3;
 
-    const visible = @min(filtered.len, @as(usize, 8));
-    const overlay_rows = historySearchOverlayRows(data.items.len);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
-
-    var box_w: usize = if (cols < 56) cols else if (cols < 96) cols else 96;
-    if (box_w < 4) box_w = 4;
-    const inner = box_w - 2;
-
-    var start: usize = 0;
-    if (filtered.len > visible) {
-        const half = visible / 2;
-        if (selected > half) start = selected - half;
-        if (start + visible > filtered.len) start = filtered.len - visible;
-    }
+    const theme = data.theme;
+    const reset = ui_theme.ansi(theme, .reset);
+    const muted = ui_theme.ansi(theme, .dim);
+    const mint = ui_theme.ansi(theme, .brand_accent);
+    const mint_bold = ui_theme.ansi(theme, .brand_accent_bold);
+    const mint_dim = ui_theme.ansi(theme, .brand_accent_dim);
 
     var seq: [16384]u8 = undefined;
     var pos: usize = 0;
 
-    appendLiteral(&seq, &pos, "\x1b7");
+    // A multi-line draft's extra rows sit above the search row; blank them
+    // so the composer reads as one rule, one row, one rule.
+    var extra: usize = 1;
+    while (extra < @max(data.composer_rows, 1)) : (extra += 1) {
+        if (top_rule_row <= extra) break;
+        appendCursorTo(&seq, &pos, top_rule_row - extra);
+        appendLiteral(&seq, &pos, "\x1b[2K");
+    }
 
-    appendCursorTo(&seq, &pos, top_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x8c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x90" ++ CLR_RESET);
+    appendCursorTo(&seq, &pos, top_rule_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, mint);
+    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", cols);
+    appendLiteral(&seq, &pos, reset);
 
-    appendCursorTo(&seq, &pos, top_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HEADER ++ "HISTORY SEARCH");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 14, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 2);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_LABEL ++ "scope: " ++ CLR_VALUE ++ "current workspace");
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, 24, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 3);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_SEARCH ++ "search: ");
-    if (filter.len > 0) {
-        appendLiteral(&seq, &pos, CLR_VALUE);
-        const available = if (inner > 12) inner - 12 else 0;
-        const clipped_filter = if (filter.len > available) filter[0..available] else filter;
-        appendLiteral(&seq, &pos, clipped_filter);
-        appendLiteral(&seq, &pos, CLR_DIM ++ "\xe2\x96\x8e");
+    // The search row.
+    const label = "search: ";
+    appendCursorTo(&seq, &pos, search_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, muted);
+    appendLiteral(&seq, &pos, label[0..@min(label.len, cols)]);
+    appendLiteral(&seq, &pos, reset);
+    var cursor_col: usize = @min(label.len, cols) + 1;
+    const room = cols -| label.len -| 1;
+    if (filtered.len == 0) {
+        const typed = historySearchClip(filter, room);
+        appendLiteral(&seq, &pos, typed);
+        cursor_col += historySearchCells(typed);
+        const no_match = "  no matching prompt";
+        const left = room -| historySearchCells(typed);
+        if (left > no_match.len) {
+            appendLiteral(&seq, &pos, muted);
+            appendLiteral(&seq, &pos, no_match);
+            appendLiteral(&seq, &pos, reset);
+        }
     } else {
-        appendLiteral(&seq, &pos, CLR_HINT ++ "type to filter previous prompts...");
-    }
-    appendLiteral(&seq, &pos, CLR_RESET);
-    const search_content_len = 8 + if (filter.len > 0) filter.len + 1 else 33;
-    padToWidth(&seq, &pos, search_content_len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, top_row + 4);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x9c");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\xa4" ++ CLR_RESET);
-
-    var row_idx: usize = 0;
-    while (row_idx < @min(visible, @as(usize, 8))) : (row_idx += 1) {
-        const filt_idx = start + row_idx;
-        if (filt_idx >= filtered.len) break;
-        const item_idx = filtered[filt_idx];
-        const item = data.items[item_idx];
-        const is_selected = filt_idx == selected;
-
-        appendCursorTo(&seq, &pos, top_row + 5 + row_idx);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 ");
-
-        if (is_selected) {
-            appendLiteral(&seq, &pos, CLR_SEL_BG ++ CLR_SEL_FG ++ " \xe2\x96\xb6 ");
-        } else {
-            appendLiteral(&seq, &pos, CLR_RESET ++ "   ");
-        }
-
-        var preview_buf: [256]u8 = undefined;
+        const item = data.items[filtered[@min(selected, filtered.len - 1)]];
+        var preview_buf: [512]u8 = undefined;
         const preview = historySearchPreview(preview_buf[0..], item.prompt);
-        var age_buf: [24]u8 = undefined;
-        const age = if (item.timestamp > 0)
-            format.formatRelativeTimeShort(&age_buf, item.timestamp, clock.nowSeconds())
-        else
-            "";
-        const age_len = if (age.len > 0) age.len + 2 else 0;
-        const preview_max = if (inner > 10 + age_len) inner - 10 - age_len else 8;
-        const clipped_preview = if (preview.len > preview_max) preview[0..preview_max] else preview;
-
-        if (!is_selected) appendLiteral(&seq, &pos, CLR_VALUE);
-        if (filter.len > 0 and !is_selected) {
-            writeHighlightedMatchToBuf(&seq, &pos, clipped_preview, filter);
-        } else {
-            appendLiteral(&seq, &pos, clipped_preview);
-        }
-
-        if (age.len > 0) {
-            if (is_selected) {
-                appendLiteral(&seq, &pos, CLR_RESET ++ CLR_SEL_BG ++ "  ");
-            } else {
-                appendLiteral(&seq, &pos, CLR_RESET ++ "  " ++ CLR_CTX);
-            }
-            appendLiteral(&seq, &pos, age);
-        }
-
-        appendLiteral(&seq, &pos, CLR_RESET);
-        const content_used = 3 + clipped_preview.len + age_len;
-        padToWidth(&seq, &pos, content_used, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+        cursor_col += writeHistorySearchMatch(&seq, &pos, preview, filter, room, mint_bold, reset);
     }
 
-    if (visible == 0) {
-        appendCursorTo(&seq, &pos, top_row + 5);
-        appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT ++ "  no matching prompts");
-        appendLiteral(&seq, &pos, CLR_RESET);
-        padToWidth(&seq, &pos, 21, inner);
-        appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
+    appendCursorTo(&seq, &pos, bottom_rule_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    appendLiteral(&seq, &pos, mint_dim);
+    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", cols);
+    appendLiteral(&seq, &pos, reset);
+
+    // The status line: where in the matches the search is, and the keys.
+    appendCursorTo(&seq, &pos, status_row);
+    appendLiteral(&seq, &pos, "\x1b[2K");
+    var count_buf: [48]u8 = undefined;
+    const count = if (filtered.len == 0)
+        "no match"
+    else
+        std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ @min(selected, filtered.len - 1) + 1, filtered.len }) catch "";
+    const keys = if (filtered.len == 0)
+        [_][]const u8{ "backspace to edit", "ctrl+c cancel", "" }
+    else
+        [_][]const u8{ "ctrl+r older", "enter use", "ctrl+c cancel" };
+    appendLiteral(&seq, &pos, muted);
+    const shown = historySearchClip(count, cols);
+    appendLiteral(&seq, &pos, shown);
+    var used = historySearchCells(shown);
+    // Each key hint goes on whole or not at all.
+    for (keys) |piece| {
+        if (piece.len == 0) continue;
+        const sep = "  \xc2\xb7  ";
+        if (used + 5 + historySearchCells(piece) > cols) break;
+        appendLiteral(&seq, &pos, sep);
+        appendLiteral(&seq, &pos, piece);
+        used += 5 + historySearchCells(piece);
     }
+    appendLiteral(&seq, &pos, reset);
 
-    const footer_row = top_row + 5 + @max(visible, 1);
-    appendCursorTo(&seq, &pos, footer_row);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x82 " ++ CLR_HINT);
-    var count_buf: [96]u8 = undefined;
-    const count_str = std.fmt.bufPrint(&count_buf, "{d}/{d} prompts  ctrl+r next  \xe2\x86\x91\xe2\x86\x93 move  \xe2\x86\xb5 insert  esc cancel", .{ filtered.len, data.items.len }) catch "history search";
-    appendLiteral(&seq, &pos, count_str);
-    appendLiteral(&seq, &pos, CLR_RESET);
-    padToWidth(&seq, &pos, count_str.len, inner);
-    appendLiteral(&seq, &pos, CLR_BORDER ++ "\xe2\x94\x82" ++ CLR_RESET);
-
-    appendCursorTo(&seq, &pos, footer_row + 1);
-    appendLiteral(&seq, &pos, "\x1b[2K" ++ CLR_BORDER ++ "\xe2\x94\x94");
-    appendRepeatStr(&seq, &pos, "\xe2\x94\x80", inner);
-    appendLiteral(&seq, &pos, "\xe2\x94\x98" ++ CLR_RESET);
-
-    appendLiteral(&seq, &pos, "\x1b8");
+    appendCursorTo(&seq, &pos, search_row);
+    var col_buf: [16]u8 = undefined;
+    appendLiteral(&seq, &pos, std.fmt.bufPrint(&col_buf, "\x1b[{d}G", .{@min(cursor_col, cols)}) catch "");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
 }
 
-fn clearHistorySearchOverlay(item_count: usize, bottom_margin_rows: usize) void {
+/// Cells `text` takes, one per codepoint (prompt previews are flattened to
+/// one line, and the history search does not need wide-glyph accuracy to
+/// stay inside the row: a cut always lands on a codepoint boundary).
+fn historySearchCells(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
+
+/// The longest prefix of `text` that fits in `max_cells`, cut on a
+/// codepoint boundary.
+fn historySearchClip(text: []const u8, max_cells: usize) []const u8 {
+    var cells: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and cells < max_cells) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (i + len > text.len) break;
+        i += len;
+        cells += 1;
+    }
+    return text[0..i];
+}
+
+/// Write the selected prompt into `max_cells`, the first case-insensitive
+/// occurrence of `filter` in `accent`. A long prompt is windowed so the
+/// match stays on screen, with an ellipsis where text was cut. Returns the
+/// cells up to the end of the match (where the cursor goes), or all of
+/// them when there is no filter.
+fn writeHistorySearchMatch(seq: []u8, pos: *usize, preview: []const u8, filter: []const u8, max_cells: usize, accent: []const u8, reset: []const u8) usize {
+    if (max_cells == 0) return 0;
+    const ellipsis = "\xe2\x80\xa6";
+
+    var match_start: ?usize = null;
+    if (filter.len > 0 and filter.len <= preview.len) {
+        var i: usize = 0;
+        while (i + filter.len <= preview.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(preview[i .. i + filter.len], filter)) {
+                match_start = i;
+                break;
+            }
+        }
+    }
+
+    // Window start: keep a few cells of context before a match that would
+    // otherwise fall past the right edge.
+    var window_start: usize = 0;
+    var cells_before = max_cells;
+    if (match_start) |m| {
+        const through_match = historySearchCells(preview[0 .. m + filter.len]);
+        if (through_match + 1 > max_cells) {
+            const context: usize = @min(8, max_cells / 4);
+            var start = m;
+            var back: usize = 0;
+            while (start > 0 and back < context) {
+                start -= 1;
+                while (start > 0 and (preview[start] & 0xC0) == 0x80) start -= 1;
+                back += 1;
+            }
+            window_start = start;
+        }
+    }
+    if (window_start > 0) {
+        appendLiteral(seq, pos, ellipsis);
+        cells_before -|= 1;
+    }
+    const lead_cells: usize = if (window_start > 0) 1 else 0;
+
+    const visible_all = preview[window_start..];
+    const needs_tail_cut = historySearchCells(visible_all) > cells_before;
+    const visible = if (needs_tail_cut) historySearchClip(visible_all, cells_before -| 1) else visible_all;
+
+    var cursor_cells: usize = lead_cells + historySearchCells(visible);
+    if (match_start) |m| {
+        const rel = m - window_start;
+        if (rel < visible.len) {
+            const match_end = @min(rel + filter.len, visible.len);
+            appendLiteral(seq, pos, visible[0..rel]);
+            appendLiteral(seq, pos, accent);
+            appendLiteral(seq, pos, visible[rel..match_end]);
+            appendLiteral(seq, pos, reset);
+            appendLiteral(seq, pos, visible[match_end..]);
+            cursor_cells = lead_cells + historySearchCells(visible[0..match_end]);
+        } else {
+            appendLiteral(seq, pos, visible);
+        }
+    } else {
+        appendLiteral(seq, pos, visible);
+        if (filter.len == 0) cursor_cells = lead_cells;
+    }
+    if (needs_tail_cut) appendLiteral(seq, pos, ellipsis);
+    return cursor_cells;
+}
+
+fn clearHistorySearchOverlay(data: HistorySearchData, bottom_margin_rows: usize) void {
     const rows = terminalRows();
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
 
-    const overlay_rows = historySearchOverlayRows(item_count);
-    const bottom_row = if (status_row > 1) status_row - 1 else 1;
-    const top_row = if (bottom_row >= overlay_rows) bottom_row - overlay_rows + 1 else 1;
+    const overlay_rows = historySearchOverlayRows(data.composer_rows);
+    const top_row = if (status_row >= overlay_rows) status_row - overlay_rows + 1 else 1;
 
     var seq: [2048]u8 = undefined;
     var pos: usize = 0;
     appendLiteral(&seq, &pos, "\x1b7");
-    var i: usize = 0;
-    while (i < overlay_rows) : (i += 1) {
-        appendCursorTo(&seq, &pos, top_row + i);
+    var row = top_row;
+    while (row <= status_row) : (row += 1) {
+        appendCursorTo(&seq, &pos, row);
         appendLiteral(&seq, &pos, "\x1b[2K");
     }
     appendLiteral(&seq, &pos, "\x1b8");
@@ -7344,4 +7405,27 @@ test "appendHighlightedPreviewLine preserves content and passes plain through ve
     var pos_zig: usize = 0;
     appendHighlightedPreviewLine(&buf, &pos_zig, "pub fn greet() void {}", .zig);
     try testing.expect(std.mem.indexOf(u8, buf[0..pos_zig], "greet") != null);
+}
+
+test "history search row: the match is in the accent, a long prompt keeps it on screen" {
+    var seq: [512]u8 = undefined;
+    var pos: usize = 0;
+    const cursor = writeHistorySearchMatch(&seq, &pos, "alpha prompt", "ALP", 40, "<a>", "</a>");
+    try std.testing.expectEqualStrings("<a>alp</a>ha prompt", seq[0..pos]);
+    // The cursor sits right after the match.
+    try std.testing.expectEqual(@as(usize, 3), cursor);
+
+    pos = 0;
+    const long = "a very long prompt about many unrelated things before the needle appears";
+    _ = writeHistorySearchMatch(&seq, &pos, long, "needle", 30, "<a>", "</a>");
+    const out = seq[0..pos];
+    try std.testing.expect(std.mem.startsWith(u8, out, "\xe2\x80\xa6"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "<a>needle</a>") != null);
+    const plain_cells = historySearchCells(out) - historySearchCells("<a></a>");
+    try std.testing.expect(plain_cells <= 30);
+
+    // No filter yet: the prompt is plain and the cursor stays at its start.
+    pos = 0;
+    try std.testing.expectEqual(@as(usize, 0), writeHistorySearchMatch(&seq, &pos, "beta prompt", "", 40, "<a>", "</a>"));
+    try std.testing.expectEqualStrings("beta prompt", seq[0..pos]);
 }

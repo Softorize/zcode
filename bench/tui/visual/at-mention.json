@@ -27,6 +27,10 @@
    "text": "@"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "at"
   },
@@ -35,12 +39,20 @@
    "text": "src"
   },
   {
+   "op": "sleep",
+   "seconds": 1.5
+  },
+  {
    "op": "snapshot",
    "label": "at-src"
   },
   {
    "op": "key",
    "name": "escape"
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.5
   },
   {
    "op": "snapshot",

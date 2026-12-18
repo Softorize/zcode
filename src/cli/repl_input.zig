@@ -1891,6 +1891,21 @@ const builtin_suggestion_tables = [_][]const []const u8{
     repl_help.builtin_slash_names,
 };
 
+/// A sub-command row ("/add-dir list", "/mode planning", the argument form
+/// "/model ") stays out of the "/" menu until its command has been typed in
+/// full, so a bare "/" lists commands, not every variant of each. A query
+/// that names the sub-command itself ("/reviewer" for "/agent reviewer")
+/// still finds it.
+pub fn slashSubcommandHidden(query: []const u8, candidate: []const u8) bool {
+    const space = std.mem.indexOfScalar(u8, candidate, ' ') orelse return false;
+    const head = candidate[0..space];
+    if (std.mem.startsWith(u8, query, head) and (query.len == head.len or query[head.len] == ' ')) return false;
+    const rest = std.mem.trimStart(u8, candidate[space + 1 ..], " ");
+    const name_query = if (query.len > 0 and query[0] == '/') query[1..] else query;
+    if (name_query.len > 0 and rest.len >= name_query.len and std.ascii.startsWithIgnoreCase(rest, name_query)) return false;
+    return true;
+}
+
 fn tableContainsCommand(table: []const []const u8, cmd: []const u8) bool {
     for (table) |entry| {
         if (std.mem.eql(u8, entry, cmd)) return true;
@@ -1922,6 +1937,7 @@ const BuiltinSuggestionIter = struct {
             // offered them would be offering an unknown command.
             if (doctor_command.isHiddenCommand(cmd)) continue;
             if (!std.mem.startsWith(u8, cmd, self.query)) continue;
+            if (slashSubcommandHidden(self.query, cmd)) continue;
             // Cross-table dedupe: the curated table wins, so "/mode" is
             // listed once even though both tables name it.
             if (self.table_idx > 0 and tableContainsCommand(builtin_suggestion_tables[0], cmd)) continue;
@@ -2218,7 +2234,13 @@ test "repl-slash-03: the builtin menu offers every command that dispatches" {
         }
     }
     // Sanity: the merged set is the union of both tables, not just one.
-    try testing.expect(all.len > slash_autocomplete_commands.len);
+    // A bare "/" lists commands only, so count the curated table's commands
+    // and leave out its sub-command rows ("/advisor on").
+    var curated_commands: usize = 0;
+    for (slash_autocomplete_commands) |cmd| {
+        if (std.mem.indexOfScalar(u8, cmd, ' ') == null) curated_commands += 1;
+    }
+    try testing.expect(all.len > curated_commands);
 }
 
 test "repl-slash-03: prefix queries reach past the five-entry preview window" {
@@ -2239,6 +2261,32 @@ test "repl-slash-03: prefix queries reach past the five-entry preview window" {
 test "slashSuggestionAt returns indexed match beyond preview window" {
     try testing.expectEqualStrings("/mode planning", slashSuggestionAt("/mode ", 1).?);
     try testing.expect(slashSuggestionAt("/mode ", 99) == null);
+}
+
+test "a sub-command row is offered only once its command is typed" {
+    // A bare "/" lists commands, not their variants.
+    try testing.expect(slashSubcommandHidden("/", "/add-dir list"));
+    try testing.expect(slashSubcommandHidden("/", "/model "));
+    try testing.expect(slashSubcommandHidden("/add", "/add-dir list"));
+    try testing.expect(!slashSubcommandHidden("/", "/add-dir"));
+    // Typing the command reveals its sub-commands.
+    try testing.expect(!slashSubcommandHidden("/add-dir", "/add-dir list"));
+    try testing.expect(!slashSubcommandHidden("/add-dir l", "/add-dir list"));
+    try testing.expect(!slashSubcommandHidden("/model", "/model "));
+    // A longer command name is not the command being typed.
+    try testing.expect(slashSubcommandHidden("/models", "/model current"));
+    // Naming the sub-command itself finds it.
+    try testing.expect(!slashSubcommandHidden("/review", "/agent reviewer"));
+
+    var buf: [512][]const u8 = undefined;
+    for (collectAllSlashSuggestions("/", buf[0..])) |cmd| {
+        try testing.expect(std.mem.indexOfScalar(u8, cmd, ' ') == null);
+    }
+    var found_list = false;
+    for (collectAllSlashSuggestions("/add-dir", buf[0..])) |cmd| {
+        if (std.mem.eql(u8, cmd, "/add-dir list")) found_list = true;
+    }
+    try testing.expect(found_list);
 }
 
 test "printableAsciiChord normalises printable prompt keys" {
