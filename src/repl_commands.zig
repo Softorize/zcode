@@ -8,6 +8,9 @@ const build_options = @import("build_options");
 
 const repl = @import("cli/repl.zig");
 const repl_render_mod = @import("cli/repl_render.zig");
+const repl_answers = @import("repl_answers.zig");
+const repl_answer = @import("cli/repl_answer.zig");
+const repl_edit_mod = @import("cli/repl_edit.zig");
 const agents_mod = @import("core/agents.zig");
 const commands_mod = @import("core/commands.zig");
 const config_mod = @import("core/config.zig");
@@ -649,11 +652,11 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/agents")) {
-        return @as(?[]u8, try agents_mod.renderList(allocator, runtime.cwd, runtime.activeAgentName()));
+        return @as(?[]u8, try repl_answers.agents(allocator, runtime.cwd, runtime.activeAgentName()));
     }
 
     if (std.mem.eql(u8, command, "/hooks")) {
-        return @as(?[]u8, try hooks_mod.renderList(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.hooks(allocator, runtime.cwd));
     }
 
     if (std.mem.eql(u8, command, "/styles")) {
@@ -661,11 +664,11 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/skills")) {
-        return @as(?[]u8, try skills_mod.renderList(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.skills(allocator, runtime.cwd));
     }
 
     if (std.mem.eql(u8, command, "/style") or std.mem.eql(u8, command, "/style current")) {
-        return @as(?[]u8, try output_styles_mod.renderDetail(allocator, runtime.cwd, runtime.output_style));
+        return @as(?[]u8, try repl_answers.outputStyle(allocator, runtime.cwd, runtime.output_style));
     }
 
     if (std.mem.startsWith(u8, command, "/style ")) {
@@ -681,7 +684,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     // feature (below) has no reference-name collision, so only the bare form
     // needs to mirror /plugin's listing.
     if (std.mem.eql(u8, command, "/marketplace")) {
-        return @as(?[]u8, try plugins_mod.renderList(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.plugins(allocator, runtime.cwd));
     }
 
     if (std.mem.eql(u8, command, "/marketplace sources")) {
@@ -723,7 +726,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/plugins")) {
-        return @as(?[]u8, try plugins_mod.renderList(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.plugins(allocator, runtime.cwd));
     }
 
     if (std.mem.eql(u8, command, "/plugins marketplace")) {
@@ -908,7 +911,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         // Bare /plugin with no subcommand: list installed plugins.
         // Reference opens an interactive menu; zcode's non-interactive
         // equivalent is the list view.
-        return @as(?[]u8, try plugins_mod.renderList(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.plugins(allocator, runtime.cwd));
     }
 
     if (std.mem.startsWith(u8, command, "/plugin ")) {
@@ -1997,7 +2000,7 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
     }
 
     if (std.mem.eql(u8, command, "/memory") or std.mem.eql(u8, command, "/memory list")) {
-        return @as(?[]u8, try memory_mod.listWithWorkspace(allocator, runtime.cwd));
+        return @as(?[]u8, try repl_answers.memory(allocator, runtime.cwd));
     }
 
     // commands-21: reference /pause-memory (+ aliases /memory-pause,
@@ -3431,32 +3434,21 @@ fn runPermissionsCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, a
         // had configured appeared only if the user already knew to type
         // `/permissions list` -- the one subcommand nobody needs to be told
         // about. The rules are now part of the answer.
-        // The status block and the subcommand index are the preamble; the
-        // RULES go last, because a terminal transcript clips from the top
-        // and the rules are what the dialog exists to show. The status
-        // fields are packed onto fewer lines for the same reason -- the
-        // nine-line usage list this used to end with pushed everything
-        // above it off the screen.
-        const status = try std.fmt.allocPrint(
-            allocator,
-            "permissions:\n" ++
-                "  approval_mode: {s} | sandbox: {s} | strict_mode: {}\n" ++
-                "  auto_approve_high: {} | yolo_mode: {}\n" ++
-                "subcommands: list, lint, add, replace, remove, mode, add-dir, remove-dir, explain\n",
-            .{
-                runtime.cfg.approval_mode,
-                runtime.cfg.sandbox,
-                runtime.strict,
-                runtime.auto_approve_high,
-                runtime.yolo_mode,
-            },
-        );
-        defer allocator.free(status);
-
-        const rules = try formatPermissionRuleList(allocator, runtime);
-        defer allocator.free(rules);
-
-        return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ status, rules });
+        // The status rows and the subcommands are the preamble; the RULES
+        // go last, because a terminal transcript clips from the top and the
+        // rules are what the dialog exists to show.
+        var a = repl_answer.Answer.init(allocator);
+        defer a.deinit();
+        try a.title("Permissions");
+        try a.row("approval mode", runtime.cfg.approval_mode);
+        try a.row("sandbox", runtime.cfg.sandbox);
+        try a.row("strict mode", onOff(runtime.strict));
+        try a.row("auto-approve high-risk", onOff(runtime.auto_approve_high));
+        try a.row("yolo mode", onOff(runtime.yolo_mode));
+        try a.note(permission_subcommands_note);
+        try a.section("Rules");
+        try appendPermissionRules(&a, allocator, runtime);
+        return a.finish(allocator);
     }
 
     if (std.mem.eql(u8, args, "list")) {
@@ -3508,34 +3500,70 @@ fn permissionRulesPathForDisplay(runtime: *const AgentRuntime) []const u8 {
     return if (runtime.permission_rules_path.len > 0) runtime.permission_rules_path else "<unavailable>";
 }
 
+const permission_subcommands_note = "/permissions list" ++ repl_answer.SEP ++ "add" ++ repl_answer.SEP ++ "replace" ++
+    repl_answer.SEP ++ "remove" ++ repl_answer.SEP ++ "mode" ++ repl_answer.SEP ++ "add-dir" ++ repl_answer.SEP ++
+    "remove-dir" ++ repl_answer.SEP ++ "lint" ++ repl_answer.SEP ++ "explain";
+
+fn onOff(value: bool) []const u8 {
+    return if (value) "on" else "off";
+}
+
 fn formatPermissionRuleList(allocator: std.mem.Allocator, runtime: *const AgentRuntime) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
-    const writer = out.writer();
+    var a = repl_answer.Answer.init(allocator);
+    defer a.deinit();
+    try a.title("Permission rules");
+    try appendPermissionRules(&a, allocator, runtime);
+    return a.finish(allocator);
+}
 
-    try writer.print("permission rules: {d}\n", .{runtime.permission_rules.rules.items.len});
-    try writer.writeAll("precedence: deny wins, then ask, then allow\n");
-    try writer.print("file: {s}\n", .{permissionRulesPathForDisplay(runtime)});
-    if (runtime.permission_rules.rules.items.len == 0) {
-        try writer.writeAll("\nNo persistent permission rules are configured.");
-        return out.toOwnedSlice();
+/// One row per configured rule -- the action, the rule as it is spelled in
+/// settings, and where it comes from -- then the precedence, the rules
+/// file, and a hint when a rule can never match.
+fn appendPermissionRules(a: *repl_answer.Answer, allocator: std.mem.Allocator, runtime: *const AgentRuntime) !void {
+    const rules = runtime.permission_rules.rules.items;
+    if (rules.len == 0) try a.item("none configured");
+    for (rules) |*rule| {
+        var spelled_buf: [512]u8 = undefined;
+        const spelled = if (rule.args_contains.len > 0)
+            std.fmt.bufPrint(&spelled_buf, "{s}({s})", .{ rule.tool, rule.args_contains }) catch rule.tool
+        else
+            rule.tool;
+        var source_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+        const source = permissionRuleSource(&source_buf, rule);
+        var spelled_clip: [256]u8 = undefined;
+        var source_clip: [256]u8 = undefined;
+        try a.cells(&.{ rule.action.toString(), repl_answer.clip(&spelled_clip, spelled, 40), repl_answer.clip(&source_clip, source, 36) });
     }
+    try a.note("deny wins, then ask, then allow");
+    var file_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try a.note(std.fmt.bufPrint(&file_buf, "rules you add are kept in {s}", .{repl_edit_mod.displayPathInto(&path_buf, permissionRulesPathForDisplay(runtime))}) catch "");
 
-    for (runtime.permission_rules.rules.items, 0..) |rule, index| {
-        try writer.writeByte('\n');
-        try writePermissionRuleLine(writer, index, &rule);
-    }
-
-    // Append an unreachable-rule hint so users notice shadowed allow rules
-    // without having to run `/permissions lint` blindly.
-    const lint_buf = try allocator.alloc(shadow_detection_mod.Shadow, runtime.permission_rules.rules.items.len);
+    // Say so when an allow rule is shadowed, so nobody has to run
+    // `/permissions lint` blindly.
+    const lint_buf = try allocator.alloc(shadow_detection_mod.Shadow, rules.len);
     defer allocator.free(lint_buf);
-    const shadows = shadow_detection_mod.detect(runtime.permission_rules.rules.items, lint_buf);
+    const shadows = shadow_detection_mod.detect(rules, lint_buf);
     if (shadows.len > 0) {
-        try writer.print("\n\n{d} unreachable rule(s) - run /permissions lint", .{shadows.len});
+        var lint_note: [96]u8 = undefined;
+        try a.note(std.fmt.bufPrint(&lint_note, "{d} rule{s} can never match" ++ repl_answer.SEP ++ "run /permissions lint", .{ shadows.len, if (shadows.len == 1) "" else "s" }) catch "");
     }
+}
 
-    return out.toOwnedSlice();
+/// Where a rule comes from: its settings file (and line), shown relative to
+/// the workspace, or its scope when it has no file.
+fn permissionRuleSource(buf: []u8, rule: *const permission_rules_mod.Rule) []const u8 {
+    if (rule.source_path.len > 0) {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = repl_edit_mod.displayPathInto(&path_buf, rule.source_path);
+        // `path` may point into `path_buf`, so it is copied out either way.
+        if (rule.source_line > 0) return std.fmt.bufPrint(buf, "{s}:{d}", .{ path, rule.source_line }) catch "";
+        return std.fmt.bufPrint(buf, "{s}", .{path}) catch "";
+    }
+    return switch (rule.scope) {
+        .global => "global",
+        .workspace => "workspace",
+    };
 }
 
 /// `/permissions lint` reports allow rules made unreachable by a tool-wide deny
@@ -6820,7 +6848,9 @@ fn handleColorPalette(
     if (trimmed.len == 0) {
         const csv = try agent_color_mod.paletteCsv(allocator);
         defer allocator.free(csv);
-        return std.fmt.allocPrint(allocator, "Please provide a color. Available colors: {s}, default", .{csv});
+        const current = store.readColor(session_id) catch null;
+        defer if (current) |c| store.allocator.free(c);
+        return repl_answers.colorPalette(allocator, csv, current, null);
     }
 
     // Reset alias -> clear the stored color (delete the sidecar).
@@ -6838,7 +6868,9 @@ fn handleColorPalette(
     // Anything else -> invalid; show the palette.
     const csv = try agent_color_mod.paletteCsv(allocator);
     defer allocator.free(csv);
-    return std.fmt.allocPrint(allocator, "Invalid color \"{s}\". Available colors: {s}, default", .{ trimmed, csv });
+    const current = store.readColor(session_id) catch null;
+    defer if (current) |c| store.allocator.free(c);
+    return repl_answers.colorPalette(allocator, csv, current, trimmed);
 }
 
 fn handleEffortSet(allocator: std.mem.Allocator, runtime: *AgentRuntime, arg: []const u8) ![]u8 {
@@ -7145,19 +7177,21 @@ fn openKeybindingsInEditor(allocator: std.mem.Allocator) ![]u8 {
         .stdout_limit = .limited(8 * 1024),
         .stderr_limit = .limited(8 * 1024),
     }) catch |err| {
+        var shown_buf: [std.fs.max_path_bytes]u8 = undefined;
         return std.fmt.allocPrint(
             allocator,
-            "{s} {s}. Could not open in editor ({s}): {s}",
-            .{ if (created) "Created" else "Opened", path, editor, @errorName(err) },
+            "{s}{s}, but could not open it in {s} ({s})" ++ repl_answer.SEP ++ "set $VISUAL or $EDITOR to your editor",
+            .{ if (created) "created " else "", repl_edit_mod.displayPathInto(&shown_buf, path), editor, @errorName(err) },
         );
     };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
+    var shown_buf: [std.fs.max_path_bytes]u8 = undefined;
     return std.fmt.allocPrint(
         allocator,
         "{s} {s} in {s}",
-        .{ if (created) "Created" else "Opened", path, editor },
+        .{ if (created) "created" else "opened", repl_edit_mod.displayPathInto(&shown_buf, path), editor },
     );
 }
 
@@ -7529,13 +7563,7 @@ fn rescanPluginsAndReport(allocator: std.mem.Allocator, runtime: *AgentRuntime) 
 /// single iteration -- the user can edit ~/.zcode/config.toml and
 /// restart to change it persistently.
 fn renderSandboxStatus(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
-    return std.fmt.allocPrint(
-        allocator,
-        "sandbox profile: {s}\n" ++
-            "  known profiles: workspace-write, read-only, no-network, danger-full-access, none\n" ++
-            "  change: edit ~/.zcode/config.toml (key: sandbox) and restart zcode",
-        .{runtime.cfg.sandbox},
-    );
+    return repl_answers.sandbox(allocator, runtime.cfg.sandbox);
 }
 
 /// Claude Code's /pr-comments: fetch comments on the current
@@ -8261,20 +8289,7 @@ fn switchReplPreprocessor(allocator: std.mem.Allocator, runtime: *AgentRuntime, 
 fn renderReplMcpServers(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     const servers = try runtime.mcp.list();
     defer mcp_client.freeServers(allocator, servers);
-
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-
-    if (servers.len == 0) {
-        try out.writer().writeAll("No MCP servers configured.\n");
-    } else {
-        try out.writer().print("MCP servers ({d}):\n\n", .{servers.len});
-        for (servers, 0..) |server, i| {
-            try out.writer().print("{d}. {s}\n   transport: {s}\n", .{ i + 1, server.name, server.transport });
-        }
-    }
-
-    return out.toOwnedSlice();
+    return repl_answers.mcpServers(allocator, servers);
 }
 
 fn renderReplMcpTools(allocator: std.mem.Allocator, runtime: *AgentRuntime, server: []const u8) ![]u8 {
@@ -10980,11 +10995,11 @@ test "handleColorPalette persists a valid color, resets it, and lists palette on
         try testing.expectEqual(@as(?[]u8, null), try store.readColor(sid));
     }
 
-    // No argument also lists the palette with the "Please provide" prefix.
+    // No argument also lists the palette, under the current colour.
     {
         const msg = try handleColorPalette(allocator, &store, sid, "");
         defer allocator.free(msg);
-        try testing.expect(std.mem.startsWith(u8, msg, "Please provide a color."));
+        try testing.expect(std.mem.startsWith(u8, msg, "Session color\n  current  default\n"));
         try testing.expect(std.mem.indexOf(u8, msg, "red, blue, green, yellow, purple, orange, pink, cyan") != null);
     }
 }

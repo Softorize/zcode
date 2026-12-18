@@ -1,0 +1,80 @@
+{
+ "id": "slash-mcp-server",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "mcp_server.py": {
+    "copy": "../scenarios/mcp/.fixtures/mcp_server.py"
+   },
+   "mcp-cli.json": {
+    "json": {
+     "mcpServers": {
+      "benchtuisrv": {
+       "type": "stdio",
+       "command": "python3",
+       "args": [
+        "-I",
+        "-u",
+        "{WORKDIR}/mcp_server.py"
+       ],
+       "env": {
+        "BENCH_MCP_CAPS": "tools"
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 75
+  },
+  {
+   "op": "type",
+   "text": "/mcp"
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.0
+  },
+  {
+   "op": "quiet",
+   "seconds": 3.0,
+   "timeout_sec": 60
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "closed",
+   "quiet": 1.0
+  }
+ ],
+ "cli": {
+  "args": [
+   "--mcp-config",
+   "{WORKDIR}/mcp-cli.json"
+  ]
+ }
+}

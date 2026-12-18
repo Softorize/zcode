@@ -4,7 +4,7 @@
   "cols": 100,
   "rows": 40
  },
- "timeout_sec": 150,
+ "timeout_sec": 200,
  "setup": {
   "git_init": true
  },
@@ -17,8 +17,21 @@
    "timeout_sec": 60
   },
   {
-   "op": "submit",
+   "op": "type",
    "text": "/theme"
+  },
+  {
+   "op": "sleep",
+   "seconds": 2.0
+  },
+  {
+   "op": "quiet",
+   "seconds": 3.0,
+   "timeout_sec": 60
+  },
+  {
+   "op": "key",
+   "name": "enter"
   },
   {
    "op": "snapshot",
