@@ -1,0 +1,57 @@
+{
+ "id": "thinking",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "thinking": "The user wants me to think. Let me consider the options carefully before I answer.",
+    "text": "Here is my answer. MARKER-THINK-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Think."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-THINK-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  },
+  {
+   "op": "key",
+   "name": "ctrl-o"
+  },
+  {
+   "op": "snapshot",
+   "label": "transcript",
+   "quiet": 1.5
+  },
+  {
+   "op": "key",
+   "name": "ctrl-o"
+  },
+  {
+   "op": "snapshot",
+   "label": "back"
+  }
+ ]
+}

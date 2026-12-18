@@ -1,0 +1,40 @@
+{
+ "id": "ctrl-c",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "draft text"
+  },
+  {
+   "op": "key",
+   "name": "ctrl-c"
+  },
+  {
+   "op": "snapshot",
+   "label": "after-first"
+  },
+  {
+   "op": "key",
+   "name": "ctrl-c"
+  },
+  {
+   "op": "snapshot",
+   "label": "after-second"
+  }
+ ]
+}

@@ -1,0 +1,60 @@
+{
+ "id": "subagent",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "Delegating.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_a1",
+      "name": "Agent",
+      "input": {
+       "description": "Count the files",
+       "prompt": "Count files.",
+       "subagent_type": "general-purpose"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Sub answer.",
+    "stop_reason": "end_turn"
+   },
+   {
+    "type": "assistant",
+    "text": "The agent finished. MARKER-AGENT-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Delegate."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-AGENT-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

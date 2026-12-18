@@ -1,0 +1,43 @@
+{
+ "id": "narrow",
+ "term": {
+  "cols": 50,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "A reply that is long enough to wrap on a fifty column terminal, with a `code span` and **bold**. MARKER-MD-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "idle"
+  },
+  {
+   "op": "submit",
+   "text": "Hi."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MD-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "reply"
+  }
+ ]
+}

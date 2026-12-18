@@ -1,0 +1,36 @@
+{
+ "id": "api-error",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "http_error",
+    "status": 400,
+    "error_type": "invalid_request_error",
+    "message": "messages: something is wrong with this request"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Hello."
+  },
+  {
+   "op": "snapshot",
+   "label": "error",
+   "quiet": 4.0
+  }
+ ]
+}

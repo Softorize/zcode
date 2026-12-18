@@ -1,0 +1,69 @@
+{
+ "id": "todo",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_t1",
+      "name": "TodoWrite",
+      "input": {
+       "todos": [
+        {
+         "content": "Read the code",
+         "status": "completed",
+         "activeForm": "Reading the code"
+        },
+        {
+         "content": "Fix the bug",
+         "status": "in_progress",
+         "activeForm": "Fixing the bug"
+        },
+        {
+         "content": "Run the tests",
+         "status": "pending",
+         "activeForm": "Running the tests"
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Tasks planned. MARKER-TODO-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Plan tasks."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-TODO-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

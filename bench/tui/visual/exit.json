@@ -1,0 +1,38 @@
+{
+ "id": "exit",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Hi."
+  },
+  {
+   "op": "expect",
+   "value": "Done.",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/exit"
+  },
+  {
+   "op": "snapshot",
+   "label": "exited",
+   "quiet": 2.0
+  }
+ ]
+}

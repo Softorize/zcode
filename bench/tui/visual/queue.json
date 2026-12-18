@@ -1,0 +1,58 @@
+{
+ "id": "queue",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 800,
+    "text": "Slow reply. MARKER-Q-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Slow one."
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "type",
+   "text": "queued message"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "queued",
+   "quiet": 0.3
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-Q-END",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "after",
+   "quiet": 2.0
+  }
+ ]
+}

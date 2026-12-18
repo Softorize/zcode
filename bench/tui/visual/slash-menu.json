@@ -1,0 +1,44 @@
+{
+ "id": "slash-menu",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 120,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "type",
+   "text": "/"
+  },
+  {
+   "op": "snapshot",
+   "label": "slash"
+  },
+  {
+   "op": "type",
+   "text": "mo"
+  },
+  {
+   "op": "snapshot",
+   "label": "slash-mo"
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "snapshot",
+   "label": "after-esc"
+  }
+ ]
+}
