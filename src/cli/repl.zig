@@ -794,7 +794,11 @@ fn pushPermissionModeToRuntime(handler: Handler, allocator: std.mem.Allocator, m
 
 fn applyThemeSelection(options: *Options, setting: ui_theme.ThemeSetting) void {
     options.theme_setting = setting;
-    options.theme = ui_theme.resolveSetting(setting);
+    // Same depth rule as at startup (session_mgmt.replOptionsFromConfig): a
+    // truecolor theme picked on a 256- or 16-colour terminal (tmux) renders
+    // with its 16-colour counterpart, or its backgrounds would not survive.
+    const color_level = @import("../core/color_level.zig");
+    options.theme = color_level.applyLevelToTheme(ui_theme.resolveSetting(setting), color_level.resolveFromEnv());
     repl_panel.setActiveStyle(.fromOptions(options.*));
 }
 

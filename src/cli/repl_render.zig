@@ -786,7 +786,7 @@ pub fn renderBrandTranscriptRow(writer: anytype, lines: []const []const u8, idx:
             try writer.writeByte(' ');
             try writer.writeAll(line[repl_markdown.BOX_V.len..sign_at]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
-            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.pathAnsi(options) else repl_markdown.errorPrefixAnsi(options));
+            try writer.writeAll(if (line[sign_at] == '+') repl_markdown.addedAnsi(options) else repl_markdown.removedAnsi(options));
             try writer.writeAll(line[sign_at..]);
             try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte('\n');
@@ -881,7 +881,7 @@ fn paintToolCallRow(writer: anytype, line: []const u8, lines: []const []const u8
     const paren = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
     // Mint: zcode is acting. Rose: it failed. Sand: a decision is needed.
     const bullet_ansi = if (pending)
-        repl_markdown.warningAnsi(options)
+        repl_markdown.decisionAnsi(options)
     else if (toolBlockFailed(lines, idx))
         repl_markdown.errorPrefixAnsi(options)
     else
@@ -892,7 +892,7 @@ fn paintToolCallRow(writer: anytype, line: []const u8, lines: []const []const u8
     if (paren < rest.len) try paintRun(writer, repl_markdown.ANSI_DIM, rest[paren..]);
     if (pending) {
         try writer.writeAll("  ");
-        try paintRun(writer, repl_markdown.warningAnsi(options), repl_edit.APPROVAL_PENDING_SUFFIX[2..]);
+        try paintRun(writer, repl_markdown.decisionAnsi(options), repl_edit.APPROVAL_PENDING_SUFFIX[2..]);
     }
     try writer.writeByte('\n');
 }
@@ -906,7 +906,10 @@ fn paintRun(writer: anytype, ansi: []const u8, text: []const u8) !void {
 /// The text of one result row, after its connector or indent.
 fn paintToolResultText(writer: anytype, text: []const u8, name: []const u8, failed: bool, first_row: bool, options: anytype) !void {
     const rose = repl_markdown.errorPrefixAnsi(options);
-    const leaf = repl_markdown.pathAnsi(options);
+    // A diff's own pair: leaf and rose in the brand palette, blue and orange
+    // in the daltonized ones.
+    const added = repl_markdown.addedAnsi(options);
+    const removed = repl_markdown.removedAnsi(options);
     const muted = repl_markdown.ANSI_DIM;
     if (std.mem.startsWith(u8, text, repl_edit.FAILED_MARK)) return paintRun(writer, rose, text);
     if (std.mem.startsWith(u8, text, repl_edit.MORE_PREFIX) or std.mem.eql(u8, text, repl_edit.GAP_ROW)) return paintRun(writer, muted, text);
@@ -914,9 +917,9 @@ fn paintToolResultText(writer: anytype, text: []const u8, name: []const u8, fail
     // "+3 \xe2\x88\x921": what was added green, what was removed red.
     if (first_row) {
         if (changeSummarySplit(text)) |split| {
-            try paintRun(writer, leaf, text[0..split]);
+            try paintRun(writer, added, text[0..split]);
             try writer.writeByte(' ');
-            return paintRun(writer, rose, text[split + 1 ..]);
+            return paintRun(writer, removed, text[split + 1 ..]);
         }
     }
 
@@ -939,13 +942,13 @@ fn paintToolResultText(writer: anytype, text: []const u8, name: []const u8, fail
         if (diffRowSign(text)) |sign_at| {
             try paintRun(writer, muted, text[0..sign_at]);
             return switch (text[sign_at]) {
-                '+' => paintRun(writer, leaf, text[sign_at..]),
-                '-' => paintRun(writer, rose, text[sign_at..]),
+                '+' => paintRun(writer, added, text[sign_at..]),
+                '-' => paintRun(writer, removed, text[sign_at..]),
                 else => paintRun(writer, muted, text[sign_at..]),
             };
         }
-        if (text.len > 0 and text[0] == '+') return paintRun(writer, leaf, text);
-        if (text.len > 0 and text[0] == '-') return paintRun(writer, rose, text);
+        if (text.len > 0 and text[0] == '+') return paintRun(writer, added, text);
+        if (text.len > 0 and text[0] == '-') return paintRun(writer, removed, text);
     }
 
     // Under a failed call, what the tool said on the way out.
@@ -1003,8 +1006,8 @@ test "brand rows: a call's bullet is mint, rose when the call failed, sand while
     fbs = std.Io.Writer.fixed(&buf);
     try paintToolCallRow(&fbs, lines[6], &lines, 6, opts);
     const pending = buf[0..fbs.end];
-    try testing.expect(std.mem.startsWith(u8, pending, (comptime repl_markdown.warningAnsi(opts)) ++ bullet));
-    try testing.expect(std.mem.indexOf(u8, pending, (comptime repl_markdown.warningAnsi(opts)) ++ "needs approval") != null);
+    try testing.expect(std.mem.startsWith(u8, pending, (comptime repl_markdown.decisionAnsi(opts)) ++ bullet));
+    try testing.expect(std.mem.indexOf(u8, pending, (comptime repl_markdown.decisionAnsi(opts)) ++ "needs approval") != null);
 }
 
 test "brand rows: an indented row is a result only under a call" {
@@ -1023,8 +1026,9 @@ test "brand rows: an indented row is a result only under a call" {
 
 test "brand rows: an edit's counts and changed lines take leaf and rose" {
     const opts = .{ .color_enabled = true };
-    const leaf = comptime repl_markdown.pathAnsi(opts);
-    const rose = comptime repl_markdown.errorPrefixAnsi(opts);
+    const leaf = comptime repl_markdown.addedAnsi(opts);
+    const rose = comptime repl_markdown.removedAnsi(opts);
+    const failure = comptime repl_markdown.errorPrefixAnsi(opts);
     var buf: [512]u8 = undefined;
     var fbs = std.Io.Writer.fixed(&buf);
     try paintToolResultText(&fbs, "+3 " ++ repl_edit.MINUS_SIGN ++ "1", "Edit", false, true, opts);
@@ -1044,7 +1048,7 @@ test "brand rows: an edit's counts and changed lines take leaf and rose" {
     // Under a failed call, what the tool said is rose; its tail stays muted.
     fbs = std.Io.Writer.fixed(&buf);
     try paintToolResultText(&fbs, "No such file", "Bash", true, false, opts);
-    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], rose));
+    try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], failure));
     fbs = std.Io.Writer.fixed(&buf);
     try paintToolResultText(&fbs, repl_edit.MORE_PREFIX ++ "4 lines (ctrl+o to expand)", "Bash", true, false, opts);
     try testing.expect(std.mem.startsWith(u8, buf[0..fbs.end], repl_markdown.ANSI_DIM));
@@ -3325,6 +3329,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
     // as a full rounded box instead of the reference's borderLeft={false}
     // borderRight={false} plain-rule look.
     const use_legacy_labels = composerUsesLegacyChrome(options);
+    // NO_COLOR / dumb terminal: the placeholder, ghost text and rails go out
+    // as plain text, with no escape sequence at all.
+    const use_color = repl_markdown.shouldUseColor(options);
     const content_max: usize = if (cols > 4) cols - 4 else 1;
     var content_buf: [16 * 1024]u8 = undefined;
     const content = repl_input.formatInputPreview(prompt_label, input_text, &content_buf);
@@ -3426,9 +3433,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
     while (row < num_rows) : (row += 1) {
         try writer.print("\x1b[{d};1H\x1b[2K", .{first_row + row});
         if (use_legacy_labels) {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
             try writer.writeAll(repl_markdown.BOX_V);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
             try writer.writeByte(' ');
         } else if (skip + row > 0) {
             // Brand composer: a second line, or a wrapped one, hangs under
@@ -3447,16 +3454,16 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
                     if (room > 0) {
                         var placeholder_buf: [96]u8 = undefined;
                         const placeholder = clipEndInto(placeholder_buf[0..], placeholder_text, room);
-                        try writer.writeAll(repl_markdown.ANSI_DIM);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                         try writer.writeAll(placeholder);
-                        try writer.writeAll(repl_markdown.ANSI_RESET);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                         rendered_len += placeholder.len;
                     }
                 }
             } else if (row == 0 and skip > 0) {
-                try writer.writeAll(repl_markdown.ANSI_DIM);
+                if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                 try writer.writeAll(figures.ELLIPSIS);
-                try writer.writeAll(repl_markdown.ANSI_RESET);
+                if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                 if (chunk.len > 1) try renderStyledInputChunk(writer, content, row_info.start_offset + 1, chunk[1..], prompt_label.len, options);
                 rendered_len = chunk.len;
             } else {
@@ -3469,9 +3476,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
                     var ghost_buf: [128]u8 = undefined;
                     const ghost = clipEndInto(ghost_buf[0..], inline_ghost_text, room);
                     if (ghost.len > 0) {
-                        try writer.writeAll(repl_markdown.ANSI_DIM);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
                         try writer.writeAll(ghost);
-                        try writer.writeAll(repl_markdown.ANSI_RESET);
+                        if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
                         rendered_len += ghost.len;
                     }
                 }
@@ -3485,9 +3492,9 @@ fn renderMultiLineInput(writer: anytype, prompt_label: []const u8, input_text: [
 
         try writer.writeByte(' ');
         if (use_legacy_labels) {
-            try writer.writeAll(repl_markdown.ANSI_DIM);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_DIM);
             try writer.writeAll(repl_markdown.BOX_V);
-            try writer.writeAll(repl_markdown.ANSI_RESET);
+            if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
         }
     }
 }

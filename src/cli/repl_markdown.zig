@@ -10,27 +10,28 @@ pub const ANSI_ITALIC = "\x1b[3m";
 pub const ANSI_BOLD_ITALIC = "\x1b[1;3m";
 pub const ANSI_DIM = "\x1b[2m";
 pub const ANSI_UNDERLINE = "\x1b[4m";
-// Brand accent used by the welcome banner, the logo glyph, and any
-// other "this is zcode" visual hook. Truecolor so the hue is
-// consistent across modern terminals; 256-color emulators approximate
-// a nearby tone, which is an acceptable fallback.
+// Dark-palette copies of a few theme roles, for the handful of call sites
+// that have no options to resolve a theme from. They hold the brand's dark
+// tokens (see `core/ui_theme.zig`); anything that has options should call
+// the role accessors below instead so the light, daltonized and 16-colour
+// themes apply.
 pub const ANSI_BRAND_ACCENT = "\x1b[38;2;95;212;160m"; // #5FD4A0 mint
 pub const ANSI_BRAND_ACCENT_BOLD = "\x1b[1;38;2;95;212;160m";
-pub const ANSI_BRAND_ACCENT_DIM = "\x1b[38;2;58;128;98m"; // darker mint for rules
-pub const ANSI_LINK = "\x1b[38;5;75m\x1b[4m"; // Softer blue link
-pub const ANSI_PATH = "\x1b[38;5;114m";
-pub const ANSI_LIST = "\x1b[38;5;180m"; // Softer gold for list markers
-pub const ANSI_CODE_FENCE = "\x1b[38;5;240m";
-pub const ANSI_CODE_COMMENT = "\x1b[38;5;244m";
-pub const ANSI_CODE_KEYWORD = "\x1b[38;5;176m"; // Softer purple for keywords
-pub const ANSI_CODE_STRING = "\x1b[38;5;150m"; // Softer green for strings
-pub const ANSI_CODE_NUMBER = "\x1b[38;5;117m";
-pub const ANSI_STATUS_BG = "\x1b[48;5;236m\x1b[38;5;252m"; // Dark bg, light fg for status bar
-pub const ANSI_ERROR_PREFIX = "\x1b[38;5;203m"; // Soft red for errors
-pub const ANSI_PROMPT = "\x1b[38;5;75m\x1b[1m"; // Bold blue prompt
-pub const ANSI_HEADING_RULE = "\x1b[38;5;240m"; // Dim rule under H1
-pub const ANSI_APPROVE_HL = "\x1b[38;5;114m\x1b[1m"; // Green for selected approve
-pub const ANSI_DENY_HL = "\x1b[38;5;203m\x1b[1m"; // Red for selected deny
+pub const ANSI_BRAND_ACCENT_DIM = "\x1b[38;2;58;128;98m"; // #3A8062 mint-dim, for rules
+pub const ANSI_LINK = "\x1b[38;5;75m\x1b[4m"; // sky, links only
+pub const ANSI_PATH = "\x1b[38;5;114m"; // leaf
+pub const ANSI_LIST = "\x1b[38;2;138;154;165m"; // muted
+pub const ANSI_CODE_FENCE = "\x1b[38;2;42;57;66m"; // border
+pub const ANSI_CODE_COMMENT = "\x1b[38;2;138;154;165m"; // muted
+pub const ANSI_CODE_KEYWORD = "\x1b[38;5;176m"; // orchid, code keywords only
+pub const ANSI_CODE_STRING = "\x1b[38;5;114m"; // leaf
+pub const ANSI_CODE_NUMBER = "\x1b[38;5;180m"; // sand
+pub const ANSI_STATUS_BG = "\x1b[48;2;26;38;46m\x1b[38;2;230;237;241m"; // raised bar, text
+pub const ANSI_ERROR_PREFIX = "\x1b[38;2;217;95;114m"; // rose: failure, denial
+pub const ANSI_PROMPT = "\x1b[38;2;95;212;160m\x1b[1m"; // mint, bold
+pub const ANSI_HEADING_RULE = "\x1b[38;2;42;57;66m"; // border
+pub const ANSI_APPROVE_HL = "\x1b[38;2;95;212;160m\x1b[1m"; // mint, bold
+pub const ANSI_DENY_HL = "\x1b[38;2;217;95;114m\x1b[1m"; // rose, bold
 
 pub fn themeAnsi(options: anytype, comptime role: ui_theme.Role) []const u8 {
     return ui_theme.ansiForOptions(options, role);
@@ -119,6 +120,30 @@ pub fn borderAnsi(options: anytype) []const u8 {
     return themeAnsi(options, .border);
 }
 
+pub fn raisedBgAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .raised_bg);
+}
+
+pub fn surfaceBgAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .surface_bg);
+}
+
+pub fn mutedAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .muted);
+}
+
+pub fn decisionAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .decision);
+}
+
+pub fn addedAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .added);
+}
+
+pub fn removedAnsi(options: anytype) []const u8 {
+    return themeAnsi(options, .removed);
+}
+
 /// Headings are bold plain text in every theme, never coloured: H1 is also
 /// underlined, H3 and below are muted.
 pub fn headingAnsi(options: anytype, level: u8) []const u8 {
@@ -167,12 +192,20 @@ pub const MarkdownRenderState = struct {
 // This avoids circular dependencies
 pub fn shouldUseColor(options: anytype) bool {
     if (!options.color_enabled) return false;
+    // The session-wide switch (NO_COLOR, FORCE_COLOR=0, TERM=dumb,
+    // `ui_color_enabled = false`), so every surface agrees with the
+    // theme roles, which resolve to "" while it is off.
+    if (!ui_theme.colorEnabled()) return false;
     // Honour the NO_COLOR informal standard (https://no-color.org).
     // Any non-empty value disables colour, regardless of the
     // --color CLI flag or config, so users relying on NO_COLOR in
     // their shell environment aren't second-guessed.
     if (@import("../core/env.zig").getenv("NO_COLOR")) |v| {
         if (v.len > 0) return false;
+    }
+    // A dumb terminal cannot show SGR at all.
+    if (@import("../core/env.zig").getenv("TERM")) |term| {
+        if (std.mem.eql(u8, term, "dumb")) return false;
     }
     return std.c.isatty(std.Io.File.stdout().handle) != 0;
 }

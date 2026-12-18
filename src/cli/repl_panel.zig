@@ -183,7 +183,7 @@ pub const Panel = struct {
     pub fn title(self: *Panel, text_in: []const u8, tone: TitleTone) void {
         if (!self.begin()) return;
         self.styleOn(self.style.sgr(.bold));
-        if (tone == .decision) self.styleOn(self.style.sgr(.warning));
+        if (tone == .decision) self.styleOn(self.style.sgr(.decision));
         self.clipped(text_in);
         self.end();
     }
@@ -517,9 +517,9 @@ test "a decision title is bold sand, a plain title only bold" {
     var p = Panel.init(.{}, 80);
     p.title("Bash command", .decision);
     p.title("Settings", .plain);
-    try testing.expect(std.mem.indexOf(u8, p.row(0), ui_theme.ansi(.dark, .warning)) != null);
+    try testing.expect(std.mem.indexOf(u8, p.row(0), ui_theme.ansi(.dark, .decision)) != null);
     try testing.expect(std.mem.indexOf(u8, p.row(0), "\x1b[1m") != null);
-    try testing.expect(std.mem.indexOf(u8, p.row(1), ui_theme.ansi(.dark, .warning)) == null);
+    try testing.expect(std.mem.indexOf(u8, p.row(1), ui_theme.ansi(.dark, .decision)) == null);
     try testing.expect(std.mem.indexOf(u8, p.row(1), "\x1b[1m") != null);
 }
 
