@@ -749,6 +749,28 @@ fn renderBrandTranscriptRow(writer: anytype, line_raw: []const u8, cols: usize, 
         try writer.writeByte('\n');
         return true;
     }
+
+    // A request that failed ("× API error 400: ..."): the mark in rose, the
+    // message plain. What to do about it hangs under it as "  └" rows.
+    if (std.mem.startsWith(u8, line, figures.FAILED_MARK ++ " ")) {
+        try writer.writeAll(repl_markdown.errorPrefixAnsi(options));
+        try writer.writeAll(figures.FAILED_MARK);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeAll(line[figures.FAILED_MARK.len..]);
+        try writer.writeByte('\n');
+        return true;
+    }
+
+    // The collapsed thinking line ("∴ Thinking · ctrl+o to expand"): muted,
+    // and italic where the terminal has it.
+    if (std.mem.startsWith(u8, line, figures.THEREFORE ++ " ")) {
+        try writer.writeAll(repl_markdown.ANSI_DIM);
+        try writer.writeAll(repl_markdown.themeAnsi(options, .italic));
+        try writer.writeAll(line);
+        try writer.writeAll(repl_markdown.ANSI_RESET);
+        try writer.writeByte('\n');
+        return true;
+    }
     return false;
 }
 

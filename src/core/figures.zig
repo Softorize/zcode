@@ -160,6 +160,10 @@ pub const TEARDROP_ASTERISK: []const u8 = "\xe2\x9c\xbb";
 /// has already completed and is sitting in the transcript.
 pub const THEREFORE: []const u8 = "\xe2\x88\xb4";
 
+/// × U+00D7 MULTIPLICATION SIGN -- the brand's "failed" mark, painted rose
+/// in front of a request that did not complete (an API error).
+pub const FAILED_MARK: []const u8 = "\xc3\x97";
+
 /// ↯ U+21AF DOWNWARDS ZIGZAG ARROW -- "fast mode" indicator in
 /// the reference. We flip into fast mode via `/fast`; this glyph
 /// is the visual shorthand the reference paints next to the

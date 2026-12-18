@@ -1259,7 +1259,10 @@ fn appendThinkingIndicator(
     // use_color=false so we do not waste buffer space on SGR bytes the
     // transcript will discard. The renderer applies its own styling.
     thinking_render.renderThinkingCollapsed(&w, false) catch return;
-    transcript.appendText(allocator, w.buffered()) catch return;
+    // Its own block: a blank row above it, and no trailing blank line of
+    // its own (the reply below brings its separator).
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+    transcript.appendLine(allocator, std.mem.trimEnd(u8, w.buffered(), "\r\n")) catch return;
 
     if (show_full) {
         // The full block can be long; render line-by-line straight into
@@ -10278,6 +10281,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         spinner_state.bottom_margin = options.bottom_margin_rows;
         spinner_state.transcript = &transcript;
         spinner_state.transcript_allocator = allocator;
+        spinner_state.applyUiOptions(options);
 
         var live_scroll_scratch = std_io.StringBuilder.init(allocator);
         defer live_scroll_scratch.deinit();
@@ -10426,13 +10430,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 }
                 var err_buf: [512]u8 = undefined;
                 const msg = renderFriendlyError(&err_buf, err, options);
-                try appendTranscriptSectionLine(allocator, &transcript, "Error", msg);
+                try repl_agent_mod.appendFriendlyErrorNotice(allocator, &transcript, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
                 if (options.enable_thinking_summary) {
                     var summary_buf: [640]u8 = undefined;
                     const summary = spinner_state.summaryText(&summary_buf);
-                    if (summary.len > 0) try writer.print("thinking summary: {s}\n", .{summary});
+                    try repl_agent_mod.writeInlineThinkingSummary(writer, summary, options);
                 }
                 var err_buf: [512]u8 = undefined;
                 const msg = renderFriendlyError(&err_buf, err, options);
@@ -10565,6 +10569,17 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         defer allocator.free(output);
 
         if (use_fullscreen) {
+            // Streaming already left a copy of the closing text in the
+            // transcript; the final answer replaces it rather than
+            // following it. An interrupt or an API error is not an answer:
+            // what arrived before it stays, and the notice goes under it.
+            // This runs BEFORE the thinking line is appended, or the cut
+            // would take that line with it.
+            const turn_notice = repl_agent_mod.turnNoticeKind(output);
+            if (spinner_state.stream_persist_mark) |mark| {
+                if (turn_notice == .none and std.mem.trim(u8, output, " \r\n\t").len > 0) transcript.truncateTo(allocator, mark);
+                spinner_state.stream_persist_mark = null;
+            }
             if (options.enable_thinking_summary) {
                 try appendThinkingSummary(allocator, &transcript, &spinner_state);
                 // ui-render-04: persisted extended-thinking indicator.
@@ -10572,21 +10587,16 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // view. Gated behind the same thinking-summary toggle.
                 appendThinkingIndicator(allocator, &transcript, handler, options.show_transcript);
             }
-            // Streaming already left a copy of the closing text in the
-            // transcript; the final answer replaces it rather than
-            // following it.
-            if (spinner_state.stream_persist_mark) |mark| {
-                if (std.mem.trim(u8, output, " \r\n\t").len > 0) transcript.truncateTo(allocator, mark);
-                spinner_state.stream_persist_mark = null;
+            if (!try repl_agent_mod.appendTurnNotice(allocator, &transcript, output)) {
+                try appendAssistantTranscriptOutput(allocator, &transcript, output);
             }
-            try appendAssistantTranscriptOutput(allocator, &transcript, output);
             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
         } else {
             if (options.enable_thinking_summary) {
                 var summary_buf: [640]u8 = undefined;
                 const summary = spinner_state.summaryText(&summary_buf);
-                if (summary.len > 0) try writer.print("thinking summary: {s}\n", .{summary});
+                try repl_agent_mod.writeInlineThinkingSummary(writer, summary, options);
             }
             if (!use_fullscreen) {
                 try writer.writeAll("\x1b[2m" ++ figures.BOX_H ++ figures.BOX_H ++ " " ++ figures.BLACK_DIAMOND ++ " Assistant " ++ figures.BOX_H ++ figures.BOX_H ++ "\x1b[0m\n");

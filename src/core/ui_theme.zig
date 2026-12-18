@@ -119,7 +119,8 @@ const dark_palette = Palette{
     .code_string = "\x1b[38;5;150m",
     .code_number = "\x1b[38;5;117m",
     .status_bg = "\x1b[48;2;26;38;46m\x1b[38;2;230;237;241m",
-    .error_prefix = "\x1b[38;5;203m",
+    // Brand rose: failure, denial, removed lines.
+    .error_prefix = "\x1b[38;2;217;95;114m",
     // Brand: mint marks the prompt, the selected row and anything else
     // that means "your turn".
     .prompt = "\x1b[38;2;95;212;160m\x1b[1m",

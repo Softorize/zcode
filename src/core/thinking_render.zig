@@ -4,7 +4,7 @@
 //! extended-thinking in two states:
 //!
 //!   * Normal (non-transcript) view: a single dim-italic line
-//!     `∴ Thinking <ctrl+o to expand>`. The text itself is hidden; the
+//!     `∴ Thinking · ctrl+o to expand`. The text itself is hidden; the
 //!     `ctrl+o` hint points at the transcript toggle (`app:toggleTranscript`).
 //!   * Transcript / verbose view: the full thinking text rendered as an
 //!     indented (paddingLeft={2}) dim Markdown block.
@@ -33,17 +33,19 @@ const ANSI_RESET = "\x1b[0m";
 /// The collapsed-line label. The `ctrl+o` hint matches the transcript
 /// toggle's default binding (`repl_input.zig` `.toggle_transcript`).
 pub const COLLAPSED_LABEL = "Thinking";
-pub const EXPAND_HINT = "(ctrl+o to expand)";
+pub const EXPAND_HINT = "ctrl+o to expand";
 pub const REDACTED_LABEL = "Thinking (redacted)";
 
 /// Render the collapsed normal-view line:
-///   `∴ Thinking (ctrl+o to expand)`
-/// dim + italic when color is on. Emits a trailing newline so the
+///   `∴ Thinking · ctrl+o to expand`
+/// dim + italic when color is on. The hint is written the way every zcode
+/// hint is ("enter to confirm · esc to cancel"): after a middle dot, no
+/// brackets. Emits a trailing newline so the
 /// caller can append it as its own transcript line.
 pub fn renderThinkingCollapsed(writer: anytype, use_color: bool) !void {
     if (use_color) try writer.writeAll(ANSI_DIM_ITALIC);
     try writer.writeAll(figures.THEREFORE);
-    try writer.print(" {s} {s}", .{ COLLAPSED_LABEL, EXPAND_HINT });
+    try writer.print(" {s} \xc2\xb7 {s}", .{ COLLAPSED_LABEL, EXPAND_HINT });
     if (use_color) try writer.writeAll(ANSI_RESET);
     try writer.writeAll("\n");
 }

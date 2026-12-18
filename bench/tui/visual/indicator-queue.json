@@ -1,0 +1,96 @@
+{
+ "id": "indicator-queue",
+ "term": {
+  "cols": 100,
+  "rows": 30
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "slow",
+    "delay_ms": 1500,
+    "text": "Slow reply. MARKER-IQ-END",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Slow one."
+  },
+  {
+   "op": "sleep",
+   "seconds": 1.0
+  },
+  {
+   "op": "type",
+   "text": "first queued message"
+  },
+  {
+   "op": "sleep",
+   "seconds": 0.5
+  },
+  {
+   "op": "snapshot",
+   "label": "typing",
+   "quiet": 0.05
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "sleep",
+   "seconds": 0.5
+  },
+  {
+   "op": "snapshot",
+   "label": "queued",
+   "quiet": 0.05
+  },
+  {
+   "op": "key",
+   "name": "up"
+  },
+  {
+   "op": "sleep",
+   "seconds": 0.6
+  },
+  {
+   "op": "snapshot",
+   "label": "taken-back",
+   "quiet": 0.05
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "sleep",
+   "seconds": 0.3
+  },
+  {
+   "op": "snapshot",
+   "label": "interrupting",
+   "quiet": 0.02
+  },
+  {
+   "op": "sleep",
+   "seconds": 3.0
+  },
+  {
+   "op": "snapshot",
+   "label": "after",
+   "quiet": 1.0
+  }
+ ]
+}
