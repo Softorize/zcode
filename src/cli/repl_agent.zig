@@ -448,7 +448,9 @@ pub fn replEmitToolOutput(ctx: *anyopaque, tool_name: []const u8, tool_detail: [
     // rendered lines, so everything the card dropped was gone.
     {
         var label_buf: [256]u8 = undefined;
-        const label = if (tool_detail.len > 0)
+        // A todo call's detail is its items list, not something to title by.
+        const titled = tool_detail.len > 0 and !std.mem.eql(u8, repl_edit_mod.canonicalToolDisplayName(tool_name), "Todos");
+        const label = if (titled)
             std.fmt.bufPrint(&label_buf, "{s}({s})", .{ tool_name, tool_detail }) catch tool_name
         else
             tool_name;

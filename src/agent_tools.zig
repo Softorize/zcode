@@ -6974,6 +6974,12 @@ pub fn extractToolDetail(out: []u8, name: []const u8, args: []const u8) []const 
     if (matchesToolName(name, &.{ "WebSearch", "web_search" })) {
         if (tool_registry.getArg(args, "query") orelse tool_registry.getArg(args, "q")) |q| return clipInto(out, q, 120);
     }
+    if (isAgentRunTool(name)) {
+        if (tool_registry.getArg(args, "description")) |d| return clipInto(out, d, 120);
+    }
+    // An MCP tool's arguments are its server's business; the transcript
+    // shows them as given (the call row lays a JSON object out as `k: v`).
+    if (std.mem.startsWith(u8, name, "mcp__")) return clipInto(out, std.mem.trim(u8, args, " \t\r\n"), 240);
     return "";
 }
 
@@ -6982,13 +6988,22 @@ pub fn emitEditBlockFromTrace(reporter: repl.ProgressReporter, args: []const u8,
     const path = tool_registry.getArg(args, "path") orelse tool_registry.getArg(args, "file_path") orelse "unknown";
     const old_text = tool_registry.getArg(args, "find") orelse tool_registry.getArg(args, "old_string") orelse "";
     const new_text = tool_registry.getArg(args, "replace") orelse tool_registry.getArg(args, "new_string") orelse "";
-    // Parse start line from output like "edit ok: 1 replacement(s) at line 42"
+    // Parse start line from output like "edit ok: 1 replacement(s) in p at
+    // line 42\n--- ...". Only the digits: the mini diff follows on the next
+    // line, and parsing the whole tail failed every time, so every edit was
+    // shown as if it started at line 1.
     var start_line: usize = 1;
     if (std.mem.indexOf(u8, output, "at line ")) |idx| {
         const after = output[idx + 8 ..];
-        start_line = std.fmt.parseInt(usize, std.mem.trim(u8, after, " \t\r\n"), 10) catch 1;
+        var end: usize = 0;
+        while (end < after.len and std.ascii.isDigit(after[end])) end += 1;
+        start_line = std.fmt.parseInt(usize, after[0..end], 10) catch 1;
     }
     const success = std.mem.startsWith(u8, output, "edit ok");
+    // A failed edit has no change to show; what the tool said is the result.
+    if (!success) {
+        if (reporter.emit_tool_output) |emit_tool| return emit_tool(reporter.ctx, "Edit", path, output);
+    }
     emit_fn(reporter.ctx, path, old_text, new_text, start_line, success);
 }
 
@@ -7004,8 +7019,11 @@ pub fn emitWriteBlockFromTrace(reporter: repl.ProgressReporter, args: []const u8
         const content = tool_registry.getArg(args, "content") orelse tool_registry.getArg(args, "new_string");
         if (content) |text| {
             const success = toolActionSucceeded("Write", args, output);
-            emit_edit(reporter.ctx, path, "", text, 1, success);
-            return;
+            // A failed write wrote nothing; what the tool said is the result.
+            if (success or reporter.emit_tool_output == null) {
+                emit_edit(reporter.ctx, path, "", text, 1, success);
+                return;
+            }
         }
     }
     if (reporter.emit_tool_output) |emit_tool| {
@@ -7025,6 +7043,12 @@ pub fn emitToolTraceToReporter(reporter: repl.ProgressReporter, call_name: []con
             var detail_buf: [256]u8 = undefined;
             const detail = extractToolDetail(&detail_buf, call_name, call_args);
             emit_tool(reporter.ctx, call_name, detail, output);
+        }
+    } else if (matchesToolName(call_name, &.{ "TodoWrite", "todo_write" })) {
+        // The checklist shows the call's own items: the tool's reply lists
+        // the open ones only, so the items already done would be missing.
+        if (reporter.emit_tool_output) |emit_tool| {
+            emit_tool(reporter.ctx, call_name, tool_registry.getArg(call_args, "items") orelse "", output);
         }
     } else if (reporter.emit_tool_output) |emit_tool| {
         var detail_buf: [256]u8 = undefined;

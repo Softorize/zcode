@@ -6,7 +6,13 @@
  },
  "timeout_sec": 150,
  "setup": {
-  "git_init": true
+  "git_init": true,
+  "user_settings": {
+   "autoMemoryEnabled": false
+  },
+  "files": {
+   "main.py": "print('hi')\n"
+  }
  },
  "mock": {
   "turns": [
@@ -45,7 +51,12 @@
     "text": "The directory does not exist. MARKER-FAIL-DONE",
     "stop_reason": "end_turn"
    }
-  ]
+  ],
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  }
  },
  "steps": [
   {
@@ -55,6 +66,14 @@
   {
    "op": "submit",
    "text": "Run it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
   },
   {
    "op": "expect",

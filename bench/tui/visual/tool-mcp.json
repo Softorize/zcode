@@ -1,0 +1,123 @@
+{
+ "id": "tool-mcp",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 180,
+ "setup": {
+  "git_init": true,
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "mcp__benchtuisrv__echo"
+    ]
+   }
+  },
+  "files": {
+   "mcp_server.py": {
+    "copy": "../scenarios/mcp/.fixtures/mcp_server.py"
+   },
+   "mcp-cli.json": {
+    "json": {
+     "mcpServers": {
+      "benchtuisrv": {
+       "type": "stdio",
+       "command": "python3",
+       "args": [
+        "-I",
+        "-u",
+        "{WORKDIR}/mcp_server.py"
+       ],
+       "env": {
+        "BENCH_MCP_CAPS": "tools"
+       },
+       "alwaysLoad": true
+      }
+     }
+    }
+   }
+  }
+ },
+ "cli": {
+  "args": [
+   "--mcp-config",
+   "{WORKDIR}/mcp-cli.json"
+  ]
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "mcp__benchtuisrv__echo"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "tool_use": [
+     {
+      "id": "toolu_tui_mcp_1",
+      "name": "mcp__benchtuisrv__echo",
+      "input": {
+       "text": "BENCHTUI-MCP-ECHO-64"
+      }
+     }
+    ],
+    "stop_reason": "tool_use"
+   },
+   {
+    "type": "assistant",
+    "text": "BENCHTUI-MCP-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 75
+  },
+  {
+   "op": "submit",
+   "text": "/mcp"
+  },
+  {
+   "op": "expect",
+   "value": "benchtuisrv",
+   "timeout_sec": 60
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.5,
+   "timeout_sec": 45
+  },
+  {
+   "op": "key",
+   "name": "escape"
+  },
+  {
+   "op": "quiet",
+   "seconds": 1.0,
+   "timeout_sec": 30
+  },
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Echo the marker through the bench server."
+  },
+  {
+   "op": "expect",
+   "value": "BENCHTUI-MCP-DONE",
+   "timeout_sec": 90
+  },
+  {
+   "op": "snapshot",
+   "label": "done",
+   "quiet": 2.5
+  }
+ ]
+}

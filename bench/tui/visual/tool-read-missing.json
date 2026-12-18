@@ -1,0 +1,85 @@
+{
+ "id": "tool-read-missing",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "user_settings": {
+   "autoMemoryEnabled": false,
+   "permissions": {
+    "allow": [
+     "Bash",
+     "Edit",
+     "Write"
+    ]
+   }
+  },
+  "files": {
+   "main.py": "print('hi')\n"
+  }
+ },
+ "mock": {
+  "main_loop": {
+   "require_tools": [
+    "Bash"
+   ]
+  },
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_x1",
+      "name": "Read",
+      "input": {
+       "file_path": "{WORKDIR}/missing.txt"
+      }
+     },
+     {
+      "id": "toolu_x2",
+      "name": "Glob",
+      "input": {
+       "pattern": "**/*.nothing"
+      }
+     },
+     {
+      "id": "toolu_x3",
+      "name": "Grep",
+      "input": {
+       "pattern": "zzz-no-such-text"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Nothing there. MARKER-MISSING-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Go."
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-MISSING-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}
