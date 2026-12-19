@@ -166,10 +166,9 @@ def _zcode_spec(ctx, scenario, cols, rows, term):
     return Spec(
         name="zcode", binary=binary, argv=argv, env=env, layout=layout,
         headless_argv=headless,
-        # zcode's permission overlay is a left/right choice list whose
-        # affirmative entry is not first, so "allow" names the entry rather
-        # than a position: Right then Enter.  Esc declines.
-        permission_allow=["right", "enter"],
+        # zcode's permission prompt opens on "Yes", so Enter allows the
+        # call.  Esc declines.
+        permission_allow=["enter"],
         permission_deny=["escape"],
         # zcode's rewind menu opens with the most recent prompt already
         # selected, and then asks about the working tree as a single-key
@@ -178,9 +177,9 @@ def _zcode_spec(ctx, scenario, cols, rows, term):
         rewind_restore_code=["enter", "type:y"],
         # zcode adds a directory without asking, so there is nothing to answer.
         directory_trust_allow=[],
-        # zcode's approval overlay opens with "No" selected (its safety
-        # default) and its arrows cycle a 3-row list, so a positional answer
-        # would depend on that starting row.  It also binds a direct key per
+        # zcode's approval overlay opens with "Yes" selected and its arrows
+        # cycle a 3-row list, so a positional answer would depend on that
+        # starting row.  It also binds a direct key per
         # outcome -- y / a / n -- and "a" names the always-approve entry
         # outright, which is the same kind of adapter knowledge as the
         # "right, enter" above.

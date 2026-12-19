@@ -478,7 +478,8 @@ pub fn runInlineApprovalPrompt(message: []const u8, call: ?ApprovalCall) !Approv
     writeAllStdoutRaw("\x1b[?25l");
     defer writeAllStdoutRaw("\x1b[?25h");
 
-    var selected: usize = 2;
+    // Opens on "Yes", like the fullscreen dialog: Enter approves.
+    var selected: usize = 0;
     var painted: usize = 0;
     while (true) {
         painted = paintInlineApproval(&view, pending_row, selected, painted);
@@ -835,8 +836,8 @@ pub fn runApprovalOverlayLoop(message: []const u8, bottom_margin_rows: usize) !A
 /// Approval overlay loop with optional live permission-mode cycling. When
 /// `mode` is non-null, Shift+Tab (back-tab) cycles it in place via
 /// `permission_mode_cycle.getNext`, the header re-renders with the new mode's
-/// short label, and the loop continues -- the selected button is unchanged so
-/// the safety default (Deny) is preserved across cycles. The caller re-runs the
+/// short label, and the loop continues -- the selected option is unchanged
+/// across cycles. The caller re-runs the
 /// decision under the mutated mode after the overlay returns.
 pub fn runApprovalOverlayLoopWithMode(
     message: []const u8,
@@ -860,9 +861,10 @@ pub fn runApprovalOverlayLoopWithCall(
     const fd = std.Io.File.stdin().handle;
     // repl-ux-03: the reference vertical Yes / "don't ask again" / No list
     // has 3 rows (0=Yes, 1=Yes-and-don't-ask-again, 2=No), replacing the
-    // old 4-way Approve/Always/Deny/Cancel button bar. Default to "No" for
-    // safety, same invariant as the old default-to-Deny selection.
-    var selected: usize = 2;
+    // old 4-way Approve/Always/Deny/Cancel button bar. The dialog opens on
+    // "Yes", so Enter approves the call that was asked about; Esc and `n`
+    // still deny, and nothing is approved without a key press.
+    var selected: usize = 0;
 
     // Everything the dialog shows except the selection and the mode is
     // worked out once: an edit's preview reads the file.
@@ -881,7 +883,7 @@ pub fn runApprovalOverlayLoopWithCall(
             .right => selected = (selected + 1) % 3,
             .cycle_mode => {
                 // Cycle the permission mode in place; keep the selected button so
-                // the Deny safety default is not disturbed. No-op when the caller
+                // the selected option is not disturbed. No-op when the caller
                 // did not pass a mode pointer.
                 if (mode) |m| m.* = permission_mode_cycle.getNext(m.*, bypass_available);
             },
