@@ -568,7 +568,7 @@ pub fn beginRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail
     separateTranscriptBlock(t, alloc);
     const pos = t.end();
     t.appendLine(alloc, row) catch return false;
-    var call: SpinnerState.RunningCall = .{ .pos = pos, .separated = pos != before };
+    var call: SpinnerState.RunningCall = .{ .pos = pos, .separated = pos != before, .key = runningCallKey(tool_name, tool_detail) };
     const stored = t.lineAt(pos) orelse row;
     call.row_len = @min(stored.len, call.row_buf.len);
     @memcpy(call.row_buf[0..call.row_len], stored[0..call.row_len]);
@@ -577,24 +577,29 @@ pub fn beginRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail
     return true;
 }
 
+/// What identifies a running call between its begin and its end: the name and
+/// detail both are given.
+fn runningCallKey(tool_name: []const u8, tool_detail: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(tool_name);
+    hasher.update("\x1f");
+    hasher.update(tool_detail);
+    return hasher.final();
+}
+
 /// Forget the running call `tool_name`/`tool_detail` began, removing its row
-/// when no block took its place. True when the transcript changed.
+/// when no block took its place. True when the transcript changed. An end
+/// whose begin left no row (too many calls at once, nothing to show) matches
+/// nothing and changes nothing: it must not take another call's row away.
 pub fn endRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) bool {
     if (!state.use_fullscreen) return false;
-    var row_buf: [512]u8 = undefined;
-    var clean_buf: [512]u8 = undefined;
-    const row = storedLine(&clean_buf, runningCallRow(&row_buf, tool_name, tool_detail));
+    const key = runningCallKey(tool_name, tool_detail);
     state.write_mutex.lock(rt.io) catch {};
     defer state.write_mutex.unlock(rt.io);
     const calls = state.running_calls[0..state.running_call_count];
-    if (calls.len == 0) return false;
-    var idx: usize = calls.len - 1;
-    for (calls, 0..) |*call, i| {
-        if (std.mem.eql(u8, call.row(), row)) {
-            idx = i;
-            break;
-        }
-    }
+    const idx = for (calls, 0..) |*call, i| {
+        if (call.key == key) break i;
+    } else return false;
     const removed = !calls[idx].done and removeRunningRowLocked(state, idx);
     std.mem.copyForwards(SpinnerState.RunningCall, state.running_calls[idx .. state.running_call_count - 1], state.running_calls[idx + 1 .. state.running_call_count]);
     state.running_call_count -= 1;
@@ -1468,22 +1473,20 @@ test "calls that run together keep their own rows and each block lands on its ow
 
     testToolBlock(&state, "Grep", "alpha", "a.zig:1:alpha\n");
     replEndToolCall(@ptrCast(&state), "Grep", "alpha");
-    testToolBlock(&state, "Grep", "beta", "b.zig:2:beta\n");
+    testToolBlock(&state, "Grep", "beta", "b.zig:2:beta\nc.zig:5:beta\n");
     replEndToolCall(@ptrCast(&state), "Grep", "beta");
 
-    // alpha's result is under alpha, beta's under beta, and nothing twice.
-    try testing.expectEqualStrings(alpha, t.lines.items[0]);
-    try testing.expect(std.mem.find(u8, t.lines.items[1], "a.zig") != null or std.mem.find(u8, t.lines.items[1], "1") != null);
-    var alpha_rows: usize = 0;
-    var beta_at: ?usize = null;
-    for (t.lines.items, 0..) |line, i| {
-        if (std.mem.eql(u8, line, alpha)) alpha_rows += 1;
-        if (std.mem.eql(u8, line, beta)) beta_at = i;
-    }
-    try testing.expectEqual(@as(usize, 1), alpha_rows);
-    try testing.expect(beta_at.? > 1);
-    try testing.expectEqualStrings("", t.lines.items[beta_at.? - 1]);
-    try testing.expect(beta_at.? + 1 < t.lines.items.len);
+    // alpha's result is under alpha, beta's under beta, and nothing twice:
+    // the transcript is exactly the one the two blocks make when they are
+    // simply appended one after the other.
+    var appended = UiTranscript.init(testing.allocator, 0);
+    defer appended.deinit(testing.allocator);
+    var appended_state = testFullscreenState(&appended);
+    testToolBlock(&appended_state, "Grep", "alpha", "a.zig:1:alpha\n");
+    testToolBlock(&appended_state, "Grep", "beta", "b.zig:2:beta\nc.zig:5:beta\n");
+    try testing.expectEqualStrings(alpha, appended.lines.items[0]);
+    try expectTranscriptLines(&t, appended.lines.items);
+    try testing.expectEqual(@as(usize, 0), state.running_call_count);
 }
 
 test "the approval question turns the running row sand and gives it back" {
@@ -1529,6 +1532,41 @@ test "a call that leaves no block loses its row; so does one the turn never fini
     finishRunningCalls(&state);
     try expectTranscriptLines(&t, &.{"user line"});
     try testing.expectEqual(@as(usize, 0), state.running_call_count);
+}
+
+test "a call that got no row ends without taking another call's row away" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    // A sub-agent's row, then as many calls as there are slots for.
+    replBeginToolCall(@ptrCast(&state), "Agent", "Count the files");
+    var detail_bufs: [SpinnerState.MAX_RUNNING_CALLS][24]u8 = undefined;
+    var i: usize = 1;
+    while (i < SpinnerState.MAX_RUNNING_CALLS) : (i += 1) {
+        replBeginToolCall(@ptrCast(&state), "Read", try std.fmt.bufPrint(&detail_bufs[i], "file{d}.zig", .{i}));
+    }
+    try testing.expectEqual(SpinnerState.MAX_RUNNING_CALLS, state.running_call_count);
+    const rows_before = t.lines.items.len;
+    const newest_before = try testing.allocator.dupe(u8, t.lines.items[rows_before - 1]);
+    defer testing.allocator.free(newest_before);
+
+    // One call too many gets no row; its end must leave every other row,
+    // the newest (another call, still running) included, where it is.
+    replBeginToolCall(@ptrCast(&state), "Read", "one-too-many.zig");
+    replEndToolCall(@ptrCast(&state), "Read", "one-too-many.zig");
+    // So must the end of a call that had nothing to show.
+    replEndToolCall(@ptrCast(&state), "", "");
+    try testing.expectEqual(rows_before, t.lines.items.len);
+    try testing.expectEqual(SpinnerState.MAX_RUNNING_CALLS, state.running_call_count);
+    try testing.expectEqualStrings(newest_before, t.lines.items[rows_before - 1]);
+    try testing.expectEqualStrings(try testCallRow("Agent", "Count the files"), t.lines.items[0]);
+
+    // The calls that did get a row still end as theirs.
+    replEndToolCall(@ptrCast(&state), "Agent", "Count the files");
+    try testing.expectEqual(SpinnerState.MAX_RUNNING_CALLS - 1, state.running_call_count);
+    try testing.expect(!std.mem.eql(u8, t.lines.items[0], try testCallRow("Agent", "Count the files")));
+    finishRunningCalls(&state);
 }
 
 test "a block of another kind arriving mid-call does not take the call's row" {

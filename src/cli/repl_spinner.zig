@@ -399,6 +399,11 @@ pub const SpinnerState = struct {
     pub const RunningCall = struct {
         /// Lifetime position (`UiTranscript.end()` terms) of the call row.
         pos: usize,
+        /// Which call this is: the name and detail its begin was given
+        /// (`repl_agent.runningCallKey`). Its end is matched by this, not by
+        /// the row, which is laid out for the terminal's width at the time
+        /// and comes out different after a resize.
+        key: u64 = 0,
         /// A blank row was added above the call row for it, and goes with it.
         separated: bool,
         /// The call's block has taken the row's place (or the row is gone).
@@ -1056,8 +1061,12 @@ pub fn writeIndicatorLocked(state: *SpinnerState, w: *std.Io.Writer) !void {
     var notice_buf: [96]u8 = undefined;
     state.mutex.lock(rt.io) catch {};
     const queued_count = state.prompt_queue_count;
-    const draft_len = @min(state.queued_input_len, draft_buf.len);
-    @memcpy(draft_buf[0..draft_len], state.queued_input[0..draft_len]);
+    // The end of what was typed, when there is more than the copy holds:
+    // the composer row shows the end, where the newest key landed.
+    var draft_from = state.queued_input_len -| draft_buf.len;
+    while (draft_from < state.queued_input_len and (state.queued_input[draft_from] & 0xC0) == 0x80) draft_from += 1;
+    const draft_len = state.queued_input_len - draft_from;
+    @memcpy(draft_buf[0..draft_len], state.queued_input[draft_from..state.queued_input_len]);
     const notice_len: usize = if (state.notice_len > 0 and now_ns < state.notice_until_ns) state.notice_len else 0;
     @memcpy(notice_buf[0..notice_len], state.notice_buf[0..notice_len]);
     state.mutex.unlock(rt.io);
@@ -1097,8 +1106,10 @@ pub fn writeIndicatorLocked(state: *SpinnerState, w: *std.Io.Writer) !void {
     const input_row = top + 1;
     var cursor_col: usize = composerCursorCol("");
     if (draft_len > 0) {
+        // The end of the text when it is wider than the row: every key typed
+        // shows up, and the cursor after it is where the next one goes.
         var preview_buf: [384]u8 = undefined;
-        const preview = buildOneRowPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
+        const preview = buildOneRowTailPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
         try w.print("\x1b[{d};3H\x1b[K{s}", .{ input_row, preview });
         cursor_col = composerCursorCol(preview);
         state.input_row_painted = true;
@@ -2460,6 +2471,31 @@ pub fn buildOneRowPreview(out: []u8, input: []const u8, max_cols: usize) []const
     return out[0 .. fitted.len + PREVIEW_ELLIPSIS.len];
 }
 
+/// `buildOneRowPreview` for text that is being typed: when it is wider than
+/// `max_cols`, the END of it is kept, after `PREVIEW_ELLIPSIS`, instead of
+/// the start. The composer row shows what is typed during a turn this way,
+/// so the key just pressed is always on screen; cutting the end off, as
+/// `buildOneRowPreview` does, stopped echoing anything past the width.
+pub fn buildOneRowTailPreview(out: []u8, input: []const u8, max_cols: usize) []const u8 {
+    const whole = flattenToOneRow(out, input, max_cols);
+    if (!whole.truncated) return out[0..whole.len];
+    if (out.len <= PREVIEW_ELLIPSIS.len or max_cols < 2) return out[0..0];
+    const room = out[PREVIEW_ELLIPSIS.len..];
+    // Grow the tail a codepoint at a time from the end while it still fits
+    // in the cells left after the ellipsis.
+    var from = input.len;
+    var at = input.len;
+    while (at > 0) {
+        at -= 1;
+        while (at > 0 and (input[at] & 0xC0) == 0x80) at -= 1;
+        if (flattenToOneRow(room, input[at..], max_cols - 1).truncated) break;
+        from = at;
+    }
+    @memcpy(out[0..PREVIEW_ELLIPSIS.len], PREVIEW_ELLIPSIS);
+    const tail = flattenToOneRow(room, input[from..], max_cols - 1);
+    return out[0 .. PREVIEW_ELLIPSIS.len + tail.len];
+}
+
 /// How much of `input` fitted, and whether anything was left over. Both
 /// bounds matter: zero-width codepoints (combining marks, variation
 /// selectors) consume bytes without consuming columns, so `out` is what stops
@@ -3217,6 +3253,48 @@ test "a one-row preview is cut to the width it is given" {
     try testing.expectEqualStrings("short", buildOneRowPreview(&buf, "short", 20));
     // A degenerate width yields nothing rather than one stray byte.
     try testing.expectEqualStrings("", buildOneRowPreview(&buf, &long, 0));
+}
+
+test "a typed-ahead preview wider than the row keeps its end, where the newest key is" {
+    var buf: [256]u8 = undefined;
+    const typed = "the first words scroll away " ++ "and the last ones stay";
+    const preview = buildOneRowTailPreview(&buf, typed, 20);
+    try testing.expectEqualStrings(PREVIEW_ELLIPSIS ++ "and the last ones stay"[3..], preview);
+    try testing.expectEqual(@as(usize, 20), wcwidth.displayWidth(preview));
+    // Text that fits is shown whole, as `buildOneRowPreview` shows it.
+    try testing.expectEqualStrings("short", buildOneRowTailPreview(&buf, "short", 20));
+    // A multibyte tail is cut on a codepoint boundary, and a newline is a mark.
+    const wide = buildOneRowTailPreview(&buf, "\u{4e2d}\u{4e2d}\u{4e2d}\u{4e2d}", 6);
+    try testing.expect(std.unicode.utf8ValidateSlice(wide));
+    try testing.expectEqualStrings(PREVIEW_ELLIPSIS ++ "\u{4e2d}\u{4e2d}", wide);
+    try testing.expect(std.mem.findScalar(u8, buildOneRowTailPreview(&buf, "one\ntwo three four", 10), '\n') == null);
+    try testing.expectEqualStrings("", buildOneRowTailPreview(&buf, typed, 1));
+}
+
+test "a long typed-ahead draft shows its end on the composer row, with the cursor after it" {
+    var state: SpinnerState = .{};
+    state.use_fullscreen = true;
+    state.use_color = false;
+    // Longer than the row and than the indicator's copy of the draft.
+    var typed: [600]u8 = undefined;
+    for (&typed, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+    @memcpy(state.queued_input[0..typed.len], &typed);
+    state.queued_input_len = typed.len;
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeIndicatorLocked(&state, &w);
+    const seq = w.buffered();
+
+    const cols = queuedPreviewCols(terminalCols());
+    if (cols < 2) return error.SkipZigTest;
+    var want_buf: [384]u8 = undefined;
+    const want_text = try std.fmt.bufPrint(&want_buf, PREVIEW_ELLIPSIS ++ "{s}\x1b[", .{typed[typed.len - (cols - 1) ..]});
+    try testing.expect(std.mem.find(u8, seq, want_text) != null);
+    const input_row = composerTopRowFor(terminalRows(), state.bottom_margin, state.legacy_chrome) + 1;
+    var cursor_buf: [64]u8 = undefined;
+    const want_cursor = try std.fmt.bufPrint(&cursor_buf, "\x1b[{d};{d}H" ++ CURSOR_SHOW, .{ input_row, 3 + cols });
+    try testing.expect(std.mem.endsWith(u8, seq, want_cursor));
 }
 
 test "the queued preview's width leaves the composer's border and last column alone" {
