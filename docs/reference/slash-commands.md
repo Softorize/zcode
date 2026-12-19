@@ -92,14 +92,17 @@ default `/help` screen to keep it scannable.
 
 | Command | Description |
 | --- | --- |
-| `/mode [name]` | Show or set mode (execution|planning|brainstorm|review) *(extra)* |
+| `/mode [name]` | Show or set the mode: execution, planning, brainstorm or review *(extra)* |
 | `/density [full|clean]` | Show or set fullscreen UI density |
 | `/brief` | Toggle brief mode for the fullscreen transcript |
 | `/focus` | Toggle focus view: just the recent exchange, not the full scrollback |
 | `/vim` | Toggle vim editing for the fullscreen prompt *(extra)* |
 | `/tui [default|fullscreen]` | Show or report the terminal UI renderer |
 | `/plan <action>` | Plan actions: approve | discuss | cancel |
-| `/approve-plan` | Alias for /plan approve *(extra)* |
+| `/approve` | Approve the saved plan and run it *(extra)* |
+| `/approve-plan` | Same as /approve *(extra)* |
+| `/advisor [on|off]` | Advice only: zcode reads but changes nothing *(extra)* |
+| `/autofix-pr` | Review this branch against main and fix what is found *(extra)* |
 | `/yolo` | Open the auto-mode dialog (fullscreen) or toggle YOLO inline *(extra)* |
 | `/effort [level]` | Show or set reasoning effort (auto|low|medium|high|max) |
 | `/format json <schema>` | Enforce a JSON schema on the next response |
@@ -110,7 +113,7 @@ default `/help` screen to keep it scannable.
 | Command | Description |
 | --- | --- |
 | `/models` | List models for the active provider *(extra)* |
-| `/model` | Open model picker (fullscreen) |
+| `/model` | Choose the model |
 | `/model current` | Show active provider / model |
 | `/model <id>` | Switch active model (or provider/model) |
 | `/fast` | Toggle fast mode for the current model |

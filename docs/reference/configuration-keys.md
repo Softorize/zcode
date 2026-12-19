@@ -44,6 +44,7 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `ui_density` | string | `full`, `clean` |
 | `ui_leader_key` | string | any |
 | `ui_show_top_bar` | boolean | any |
+| `ui_mouse_capture` | boolean | any |
 | `ui_legacy_banner` | boolean | any |
 | `ui_legacy_footer` | boolean | any |
 | `ui_legacy_transcript` | boolean | any |
@@ -134,4 +135,4 @@ accept; unknown keys are reported as a warning and ignored. For what the keys
 | `reasoning_effort` | string | `auto`, `low`, `medium`, `high`, `xhigh`, `max`, `ultracode` |
 | `max_effort_level` | string | `low`, `medium`, `high`, `xhigh`, `max` |
 
-122 keys accepted.
+123 keys accepted.
