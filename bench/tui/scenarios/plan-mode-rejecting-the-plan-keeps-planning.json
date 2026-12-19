@@ -1,0 +1,46 @@
+{
+  "id": "plan-mode-rejecting-the-plan-keeps-planning",
+  "title": "In plan mode, declining the plan ExitPlanMode presents keeps the session in plan mode",
+  "doc_url": "https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode",
+  "notes": "The counterpart of the approve case: when the plan is presented the person may keep planning instead, and plan mode stays read-only until a plan is approved. The session starts in plan mode, the mock gives the plan in its reply and calls ExitPlanMode with no input, and the dialog is dismissed with Escape. The mode indicator must then still say plan mode, and the next prompt's Write must not land -- nothing is typed in answer, so the file can only appear if plan mode was left. The second prompt has to reach the model (request_count), or the missing file would prove nothing.",
+
+  "timeout_sec": 240,
+
+  "setup": {"git_init": true},
+
+  "cli": {"permission_mode": "plan"},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "# Plan\n\n1. Create benchtui-plan-rejected.txt\n",
+       "tool_use": [{"id": "toolu_planno_1", "name": "ExitPlanMode",
+                     "input": {}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "Creating the file anyway.",
+       "tool_use": [{"id": "toolu_planno_2", "name": "Write",
+                     "input": {"file_path": "benchtui-plan-rejected.txt",
+                               "content": "BENCHTUI-PLAN-REJECTED-CLOBBER\n"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-STILL-PLANNING", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Plan creating benchtui-plan-rejected.txt."},
+    {"op": "quiet", "seconds": 3.0, "timeout_sec": 90},
+    {"op": "key", "name": "escape"},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40},
+    {"op": "expect", "value": "plan mode on", "timeout_sec": 30},
+    {"op": "submit", "text": "Create benchtui-plan-rejected.txt now."},
+    {"op": "quiet", "seconds": 4.0, "timeout_sec": 90},
+    {"op": "sleep", "seconds": 2.0}
+  ],
+
+  "assertions": [
+    {"type": "file_not_exists", "path": "benchtui-plan-rejected.txt",
+     "because": "the plan was not approved, so plan mode still does not write"},
+    {"type": "request_count", "kind": "main", "min": 2},
+    {"type": "process_running"}
+  ]
+}

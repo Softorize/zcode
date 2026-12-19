@@ -1,0 +1,130 @@
+{
+ "id": "ask-question-multi",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_qm1",
+      "name": "AskUserQuestion",
+      "input": {
+       "questions": [
+        {
+         "question": "Which library should we use?",
+         "header": "Library",
+         "multiSelect": false,
+         "options": [
+          {
+           "label": "Alpha",
+           "description": "The first choice"
+          },
+          {
+           "label": "Beta",
+           "description": "The second choice"
+          }
+         ]
+        },
+        {
+         "question": "Which features should ship?",
+         "header": "Features",
+         "multiSelect": true,
+         "options": [
+          {
+           "label": "Auth",
+           "description": "Sign-in and sessions"
+          },
+          {
+           "label": "Billing"
+          },
+          {
+           "label": "Search",
+           "description": "Full-text search"
+          }
+         ]
+        }
+       ]
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "OK. MARKER-ASK-MULTI-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Ask me."
+  },
+  {
+   "op": "snapshot",
+   "label": "first",
+   "quiet": 2.0
+  },
+  {
+   "op": "key",
+   "name": "down"
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "snapshot",
+   "label": "second",
+   "quiet": 2.0
+  },
+  {
+   "op": "type",
+   "text": " "
+  },
+  {
+   "op": "key",
+   "name": "down"
+  },
+  {
+   "op": "key",
+   "name": "down"
+  },
+  {
+   "op": "type",
+   "text": " "
+  },
+  {
+   "op": "snapshot",
+   "label": "marked",
+   "quiet": 1.5
+  },
+  {
+   "op": "key",
+   "name": "enter"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-ASK-MULTI-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}

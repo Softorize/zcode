@@ -8,6 +8,7 @@ const env = @import("../core/env.zig");
 const figures = @import("../core/figures.zig");
 const ui_theme = @import("../core/ui_theme.zig");
 const wcwidth = @import("../core/wcwidth.zig");
+const ask_presentation = @import("../core/ask_presentation.zig");
 
 /// Whether diff-content syntax highlighting is enabled, gated by
 /// CLAUDE_CODE_SYNTAX_HIGHLIGHT (parity with the reference's
@@ -180,6 +181,16 @@ pub fn refusalReason(buf: []u8, output: []const u8) []const u8 {
     }
     // ExitPlanMode outside plan mode.
     if (std.mem.indexOf(u8, text, "only valid while planning") != null) return "not in planning mode";
+    // An AskUserQuestion question dismissed with esc: its `question=` line
+    // comes right before the note, and is what was left unanswered.
+    if (std.mem.indexOf(u8, text, ask_presentation.DECLINED_NOTE)) |at| {
+        const marker = "question=";
+        if (std.mem.lastIndexOf(u8, text[0..at], marker)) |q_at| {
+            const question = firstLine(text[q_at + marker.len .. at]);
+            if (question.len > 0) return std.fmt.bufPrint(buf, "not answered: {s}", .{question}) catch "not answered";
+        }
+        return "not answered";
+    }
     var line = firstLine(text);
     if (repl_markdown.startsWithIgnoreCase(line, "error: ")) line = line["error: ".len..];
     const sentence = firstSentence(line);
@@ -196,7 +207,8 @@ const MAX_EDIT_ROWS: usize = 16;
 const MAX_WRITE_ROWS: usize = 10;
 const EDIT_CONTEXT_LINES: usize = 2;
 const MAX_EDIT_LINES: usize = 256;
-const LCS_MAX_LINES: usize = 96;
+/// Most lines a side `lineDiff` diffs exactly (see there).
+pub const LCS_MAX_LINES: usize = 96;
 
 pub fn formatEditBlock(out: *[8192]u8, path: []const u8, old_text: []const u8, new_text: []const u8, start_line: usize, success: bool) []const u8 {
     var fbs = std.Io.Writer.fixed(out);
@@ -611,6 +623,9 @@ fn writeToolOutputBlock(w: *std.Io.Writer, tool_name: []const u8, tool_detail: [
     if (std.mem.eql(u8, name, "Edit")) return writeFailedEditBlock(w, tool_detail, output, cols);
     if (std.mem.eql(u8, name, "Agent")) return writeAgentBlock(w, tool_detail, output, cols);
     if (std.mem.eql(u8, name, "Todos")) return writeTodoBlock(w, tool_detail, output, cols);
+    if (std.mem.eql(u8, name, "AskUserQuestion")) {
+        if (try writeAskAnswersBlock(w, output, cols)) return;
+    }
     if (std.mem.eql(u8, name, "TaskList")) {
         if (try writeTaskListBlock(w, output, cols)) return;
     }
@@ -1014,7 +1029,40 @@ fn writeTodoBlock(w: *std.Io.Writer, items_json: []const u8, output: []const u8,
     if (r.rows == 0) try r.row("no open items", .neutral);
 }
 
-/// Checklist rows from a TodoWrite `items` argument: an array of strings or
+/// AskUserQuestion's answers, one row per question: the question, then
+/// what was picked. False when the output is not a list of answered
+/// questions (a refusal, a dismissed question), so the caller shows it as
+/// it is.
+fn writeAskAnswersBlock(w: *std.Io.Writer, output: []const u8, cols: usize) !bool {
+    var pairs: [8]struct { question: []const u8, answer: []const u8 } = undefined;
+    var count: usize = 0;
+    var pending_question: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, output, " \t\r\n"), '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "question=")) {
+            if (pending_question != null) return false;
+            pending_question = line["question=".len..];
+        } else if (std.mem.startsWith(u8, line, "answer=")) {
+            const question = pending_question orelse return false;
+            if (count == pairs.len) return false;
+            pairs[count] = .{ .question = question, .answer = line["answer=".len..] };
+            count += 1;
+            pending_question = null;
+        } else return false;
+    }
+    if (count == 0 or pending_question != null) return false;
+    try writeCallRow(w, "AskUserQuestion", "", cols, .end, .ok);
+    var r: Results = .{ .w = w, .cols = cols };
+    for (pairs[0..count]) |pair| {
+        var row_buf: [1024]u8 = undefined;
+        const text = std.fmt.bufPrint(&row_buf, "{s} " ++ figures.ARROW_RIGHT ++ " {s}", .{ pair.question, pair.answer }) catch pair.answer;
+        try r.row(text, .neutral);
+    }
+    return true;
+}
+
+/// Checklist rows from a TodoWrite `todos` (or older `items`) argument: an array of strings or
 /// of objects with content/text/title and a status. False when it is not
 /// one, so the caller can fall back to the tool's output.
 fn writeChecklistFromJson(r: *Results, items_json: []const u8) !bool {
@@ -2828,9 +2876,24 @@ test "a refused call: rose call row and why it did not run" {
     );
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("not run: the workspace has no source files", refusalReason(&buf, "[BLOCKED] tool=Bash cannot run: the workspace has no source files. Exploration tools are blocked."));
-    try testing.expectEqualStrings("missing required 'items' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'items' argument for TodoWrite"));
+    try testing.expectEqualStrings("missing required 'todos' argument for TodoWrite", refusalReason(&buf, "Error: missing required 'todos' argument for TodoWrite"));
     try testing.expectEqualStrings("not in planning mode", refusalReason(&buf, "ExitPlanMode is only valid while planning. Enter planning mode first."));
     try testing.expectEqualStrings("not run", refusalReason(&buf, "  "));
+}
+
+test "a dismissed AskUserQuestion reads as the question not answered, not as the tool's raw lines" {
+    var out: [8192]u8 = undefined;
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " AskUserQuestion\n" ++ RESULT_FIRST_PREFIX ++ FAILED_MARK ++ " not answered: Which library should we use?\n",
+        testPlainRows(&plain_buf, formatRefusedToolBlock(&out, "AskUserQuestion", "", "question=Which library should we use?\nerror=" ++ ask_presentation.DECLINED_NOTE)),
+    );
+    // Dismissed at the second question: that one is named.
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "not answered: Which features should ship?",
+        refusalReason(&buf, "question=Which library should we use?\nanswer=Beta\nquestion=Which features should ship?\nerror=" ++ ask_presentation.DECLINED_NOTE),
+    );
 }
 
 test "Edit: the lines around the change come from the file, numbered as in the file" {
@@ -2907,6 +2970,21 @@ test "Todos: the call's items render as a checklist, done ones included" {
             RESULT_NEXT_PREFIX ++ TODO_PENDING_MARK ++ " Run the tests\n",
         testPlainRows(&plain_buf, block),
     );
+}
+
+test "AskUserQuestion: each answered question is one row, question then answer" {
+    var out: [8192]u8 = undefined;
+    const block = formatToolOutputBlock(&out, "AskUserQuestion", "", "question=Which library should we use?\nanswer=Beta\nquestion=Which features should ship?\nanswer=Auth, Search");
+    var plain_buf: [8192]u8 = undefined;
+    try testing.expectEqualStrings(
+        test_bullet ++ " AskUserQuestion\n" ++
+            RESULT_FIRST_PREFIX ++ "Which library should we use? " ++ figures.ARROW_RIGHT ++ " Beta\n" ++
+            RESULT_NEXT_PREFIX ++ "Which features should ship? " ++ figures.ARROW_RIGHT ++ " Auth, Search\n",
+        testPlainRows(&plain_buf, block),
+    );
+    // A dismissed question is not an answer: shown as the tool said it.
+    const declined = formatToolOutputBlock(&out, "AskUserQuestion", "", "question=Which library?\nerror=the user declined to answer; do not assume an answer");
+    try testing.expect(std.mem.indexOf(u8, declined, figures.ARROW_RIGHT) == null);
 }
 
 test "Todos: without the call's items the tool's open list still reads as a checklist" {

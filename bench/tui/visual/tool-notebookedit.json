@@ -1,0 +1,66 @@
+{
+ "id": "tool-notebookedit",
+ "term": {
+  "cols": 100,
+  "rows": 40
+ },
+ "timeout_sec": 150,
+ "setup": {
+  "git_init": true,
+  "files": {
+   "analysis.ipynb": "{\"cells\": [{\"id\": \"aaa111\", \"cell_type\": \"code\", \"metadata\": {}, \"execution_count\": null, \"outputs\": [], \"source\": [\"x = 1\\n\", \"print(x)\\n\"]}, {\"id\": \"bbb222\", \"cell_type\": \"markdown\", \"metadata\": {}, \"source\": [\"# Notes\\n\"]}], \"metadata\": {}, \"nbformat\": 4, \"nbformat_minor\": 5}"
+  }
+ },
+ "mock": {
+  "turns": [
+   {
+    "type": "assistant",
+    "text": "I'll update the cell.",
+    "stop_reason": "tool_use",
+    "tool_use": [
+     {
+      "id": "toolu_nb1",
+      "name": "NotebookEdit",
+      "input": {
+       "notebook_path": "analysis.ipynb",
+       "cell_id": "aaa111",
+       "new_source": "x = 2\nprint(x * 10)\n"
+      }
+     }
+    ]
+   },
+   {
+    "type": "assistant",
+    "text": "Updated. MARKER-NOTEBOOK-DONE",
+    "stop_reason": "end_turn"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "Update it."
+  },
+  {
+   "op": "snapshot",
+   "label": "permission",
+   "quiet": 2.0
+  },
+  {
+   "op": "permission_allow"
+  },
+  {
+   "op": "expect",
+   "value": "MARKER-NOTEBOOK-DONE",
+   "timeout_sec": 60
+  },
+  {
+   "op": "snapshot",
+   "label": "done"
+  }
+ ]
+}
