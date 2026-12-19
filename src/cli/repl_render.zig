@@ -1039,6 +1039,93 @@ fn isThinkingBlockRow(lines: []const []const u8, idx: usize) bool {
     return false;
 }
 
+// ── A thinking block's reasoning: muted italic, word-wrapped, two cells in ──
+//
+// The reasoning under a thinking block's title (the full text, shown with
+// the transcript) gets the treatment of the collapsed "∴ Thinking" line:
+// muted and italic. A line wider than the terminal used to be cut at the
+// edge, mid-word, and its later rows started at column 0; it is word-wrapped
+// now, every row two cells in like the first. Layout, not colour: with
+// colour off the rows are the same, only unstyled, so the row count the
+// transcript keeps (`transcriptLineRows`) is the one painted.
+
+/// Every reasoning row starts this far in.
+pub const THINKING_INDENT = "  ";
+
+/// Whether `lines[idx]` is reasoning text under a thinking block's title
+/// that this terminal is wide enough to wrap under its indent.
+fn thinkingBodyWraps(lines: []const []const u8, idx: usize, cols: usize) bool {
+    const line = lines[idx];
+    return cols > THINKING_INDENT.len + 8 and line.len > THINKING_INDENT.len and
+        std.mem.startsWith(u8, line, THINKING_INDENT) and isThinkingBlockRow(lines, idx);
+}
+
+fn thinkingWrappedRows(line: []const u8, cols: usize) usize {
+    return wordWrappedRowCount(line[THINKING_INDENT.len..], cols - THINKING_INDENT.len);
+}
+
+/// Rows `row_from..row_to` of a reasoning line, each ending in a newline.
+fn renderThinkingWrappedRows(writer: anytype, line: []const u8, cols: usize, row_from: usize, row_to: usize, options: anytype) !void {
+    const color = repl_markdown.shouldUseColor(options);
+    try writeThinkingRows(writer, line, cols, row_from, row_to, if (color) repl_markdown.themeAnsi(options, .italic) else null);
+}
+
+/// `renderThinkingWrappedRows` with the style decided: muted plus `italic`
+/// (the theme's italic, which may be empty), or no escapes at all for null.
+fn writeThinkingRows(writer: anytype, line: []const u8, cols: usize, row_from: usize, row_to: usize, italic: ?[]const u8) !void {
+    const text = line[THINKING_INDENT.len..];
+    const width = cols - THINKING_INDENT.len;
+    var at: usize = 0;
+    var r: usize = 0;
+    while (at < text.len and r < row_to) : (r += 1) {
+        const row = wordWrapRow(text, at, width);
+        if (r >= row_from) {
+            try writer.writeAll(THINKING_INDENT);
+            if (italic) |it| {
+                try writer.writeAll(repl_markdown.ANSI_DIM);
+                try writer.writeAll(it);
+            }
+            try writer.writeAll(text[at..row.end]);
+            if (italic != null) try writer.writeAll(repl_markdown.ANSI_RESET);
+            try writer.writeByte('\n');
+        }
+        if (row.next <= at) break;
+        at = row.next;
+    }
+}
+
+test "reasoning wider than the terminal wraps at words, every row two cells in, muted italic" {
+    const lines = [_][]const u8{
+        "",
+        THINKING_HEADER,
+        "  The failing case is a nested list inside a block quote, which closes too early.",
+    };
+    try testing.expect(thinkingBodyWraps(&lines, 2, 40));
+    try testing.expect(!thinkingBodyWraps(&lines, 1, 40));
+    const rows = thinkingWrappedRows(lines[2], 40);
+    try testing.expectEqual(@as(usize, 3), rows);
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try renderThinkingWrappedRows(buf.writer(), lines[2], 40, 0, rows, .{ .color_enabled = false });
+    try testing.expectEqualStrings(
+        "  The failing case is a nested list\n" ++
+            "  inside a block quote, which closes too\n" ++
+            "  early.\n",
+        buf.items(),
+    );
+
+    var styled = std_io.StringBuilder.init(testing.allocator);
+    defer styled.deinit();
+    try writeThinkingRows(styled.writer(), lines[2], 40, 1, 2, "\x1b[3m");
+    try testing.expect(std.mem.startsWith(u8, styled.items(), THINKING_INDENT ++ repl_markdown.ANSI_DIM ++ "\x1b[3m"));
+    try testing.expect(std.mem.find(u8, styled.items(), "inside a block quote, which closes too") != null);
+    try testing.expect(std.mem.endsWith(u8, styled.items(), repl_markdown.ANSI_RESET ++ "\n"));
+
+    // The transcript counts the rows the painter draws.
+    try testing.expectEqual(rows, transcriptLineRows(&lines, 2, 40, .{}, .{ .color_enabled = false }));
+}
+
 test "a thinking block's title and reasoning rows are recognised" {
     const lines = [_][]const u8{ "", THINKING_HEADER, "  first thought", "", "  second thought", "plain", "  indented" };
     try testing.expect(isThinkingBlockRow(&lines, 1));
@@ -1239,6 +1326,7 @@ const ReportWrap = struct {
 /// own count, otherwise the line's ordinary one.
 fn transcriptLineRows(lines: []const []const u8, idx: usize, cols: usize, decor_state: TranscriptDecorState, options: anytype) usize {
     if (!decor_state.in_assistant_block and !decor_state.in_user_block) {
+        if (thinkingBodyWraps(lines, idx, cols)) return thinkingWrappedRows(lines[idx], cols);
         var wrap: ReportWrap = .{};
         if (wrap.build(lines, idx, cols, options)) return wrap.rows();
     }
@@ -1938,7 +2026,10 @@ fn renderFullScreenInternal(
                 } else {
                     const render_kind = repl_markdown.classifyLineRenderKind(line, &md_state);
                     var report_wrap: ReportWrap = .{};
-                    if (!decor_state.in_assistant_block and report_wrap.build(transcript.lines.items, line_idx, cols, options)) {
+                    if (!decor_state.in_assistant_block and thinkingBodyWraps(transcript.lines.items, line_idx, cols)) {
+                        // Reasoning under a thinking block's title.
+                        try renderThinkingWrappedRows(writer, line, cols, row_from, row_to, options);
+                    } else if (!decor_state.in_assistant_block and report_wrap.build(transcript.lines.items, line_idx, cols, options)) {
                         // A report row wider than the terminal, wrapped
                         // under its value column.
                         try report_wrap.paint(writer, row_from, row_to);
@@ -2049,12 +2140,14 @@ fn renderFullScreenInternal(
         try renderStatusLine(writer, options, mode, offset, max_off, hint, cols);
     }
 
-    if (show_prompt) {
-        // Place cursor at the input_cursor position within the rendered input
-        const cursor_pos = computeMultilineCursorPosition(composer_label, composer_text, composer_cursor, cols, input_rows, composerUsesLegacyChrome(options));
-        const target_row = input_first_row + cursor_pos.row;
-        try writer.print("\x1b[{d};{d}H", .{ target_row, cursor_pos.col });
-    }
+    // Place cursor at the input_cursor position within the rendered input.
+    // While a turn runs (no prompt) the composer is empty and the cursor
+    // still belongs in it, not after the status line text, which is where
+    // the last write above leaves it; the working indicator then moves it
+    // after whatever has been typed ahead.
+    const cursor_pos = computeMultilineCursorPosition(composer_label, composer_text, if (show_prompt) composer_cursor else 0, cols, input_rows, composerUsesLegacyChrome(options));
+    const target_row = input_first_row + cursor_pos.row;
+    try writer.print("\x1b[{d};{d}H", .{ target_row, cursor_pos.col });
 
     // DEC 2026: close the synchronized update so the terminal flushes the
     // assembled frame in one shot.
@@ -2411,14 +2504,14 @@ fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize,
     var warning_buf: [96]u8 = undefined;
     const warning = computeContextLowWarning(&warning_buf, options);
     const notice: []const u8 = if (@hasField(O, "status_notice")) options.status_notice else "";
+    var custom_buf: [1024]u8 = undefined;
+    const custom: []const u8 = if (@hasField(O, "status_line_text")) statusLineRowText(&custom_buf, options.status_line_text) else "";
     const override: []const u8 = if (notice.len > 0)
         notice
     else if (warning.len > 0)
         warning
     else if (@hasField(O, "queued_prompt_notice") and options.queued_prompt_notice.len > 0)
         options.queued_prompt_notice
-    else if (@hasField(O, "status_line_text") and options.status_line_text.len > 0)
-        options.status_line_text
     else
         "";
 
@@ -2446,6 +2539,24 @@ fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize,
 
     const panel_open = @hasField(O, "shortcuts_panel_visible") and options.shortcuts_panel_visible;
     const hint = if (panel_open) "? to close" else "? for shortcuts";
+
+    // A status line command's output takes the place of the details, after
+    // the mode: muted, cut to the row, and the hint only when there is room
+    // left for it.
+    if (custom.len > 0) {
+        // Cut with an ellipsis rather than mid-word at the last column.
+        const room = cols -| (used + @as(usize, if (used > 0) 5 else 0));
+        var cut_buf: [1024]u8 = undefined;
+        const shown = if (footerCells(custom) > room and room > 1) blk: {
+            const fit = utf8RowBoundary(custom, 0, room - 1);
+            // No dangling separator before the ellipsis.
+            var head = std.mem.trimEnd(u8, custom[0..fit.end_byte], " ");
+            if (std.mem.endsWith(u8, head, "\xc2\xb7")) head = std.mem.trimEnd(u8, head[0 .. head.len - 2], " ");
+            break :blk std.fmt.bufPrint(&cut_buf, "{s}" ++ figures.ELLIPSIS, .{head}) catch custom;
+        } else custom;
+        try writeStatusPiece(writer, &used, cols, shown, repl_markdown.ANSI_DIM, use_color);
+        return writeStatusHint(writer, used, cols, hint, use_color);
+    }
     // Keep room for the hint plus a two-cell gap; a detail that would
     // crowd it out is left off.
     const detail_limit = if (cols > hint.len + 2) cols - hint.len - 2 else cols;
@@ -2460,6 +2571,12 @@ fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize,
         try writeStatusPiece(writer, &used, cols, detail, repl_markdown.ANSI_DIM, use_color);
     }
 
+    try writeStatusHint(writer, used, cols, hint, use_color);
+}
+
+/// The shortcuts hint, right-aligned, when it fits after `used` cells with a
+/// two-cell gap; on an otherwise empty row, as much of it as fits.
+fn writeStatusHint(writer: anytype, used: usize, cols: usize, hint: []const u8, use_color: bool) !void {
     if (used + 2 + hint.len <= cols) {
         var pad = cols - used - hint.len;
         while (pad > 0) : (pad -= 1) try writer.writeByte(' ');
@@ -2471,6 +2588,41 @@ fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize,
         try writer.writeAll(hint[0..@min(hint.len, cols)]);
         if (use_color) try writer.writeAll(repl_markdown.ANSI_RESET);
     }
+}
+
+/// A status line command's output as the status row shows it: its first
+/// line, with the script's escape sequences and control bytes taken out.
+/// The status row is the terminal's last row, so a newline written there
+/// scrolls the whole frame up a row, and an escape sequence would be
+/// counted as cells (and cut the text short) and paint colours that are not
+/// the theme's.
+pub fn statusLineRowText(out: []u8, raw: []const u8) []const u8 {
+    const first = std.mem.sliceTo(std.mem.trim(u8, raw, " \t\r\n"), '\n');
+    var plain_buf: [1024]u8 = undefined;
+    const plain = repl_markdown.stripAnsiInto(&plain_buf, first);
+    var n: usize = 0;
+    for (plain) |ch| {
+        if (n >= out.len) break;
+        if (ch == '\t') {
+            out[n] = ' ';
+        } else if (ch < 0x20 or ch == 0x7f) {
+            continue;
+        } else {
+            out[n] = ch;
+        }
+        n += 1;
+    }
+    return std.mem.trim(u8, out[0..n], " ");
+}
+
+test "a status line command's output is one plain row" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "~/projects/guests \xc2\xb7 main \xc2\xb7 glm-5.3-flash",
+        statusLineRowText(&buf, "\x1b[36m~/projects/guests\x1b[0m \xc2\xb7 main \xc2\xb7 glm-5.3-flash\nsecond line\n"),
+    );
+    try testing.expectEqualStrings("a b", statusLineRowText(&buf, "a\tb\x07\r\n"));
+    try testing.expectEqualStrings("", statusLineRowText(&buf, "\n\n"));
 }
 
 fn renderPromptFooter(writer: anytype, options: anytype, mode: anytype, cols: usize, input_text: []const u8) !void {
@@ -4475,6 +4627,24 @@ test "renderFullScreen writes to an ArrayList.Managed writer" {
     // No sync-output field => frame is NOT wrapped in BSU/ESU.
     try testing.expect(std.mem.indexOf(u8, buf.items(), terminal_caps.BSU) == null);
     try testing.expect(std.mem.indexOf(u8, buf.items(), terminal_caps.ESU) == null);
+
+    // Mid-turn (no prompt) the frame still ends with the cursor in the
+    // composer, right of the prompt glyph -- not after the status line text,
+    // where its last write leaves it.
+    // This layout (no `legacy_footer` field): status row, a gutter, the
+    // footer, a gutter, the lower rule, then the one input row above it.
+    const rows = repl_spinner.terminalRows();
+    const gutter = bottomChromeGutterRows(rows);
+    const status_row = rows - repl_spinner.boundedBottomMarginRows(rows, 2);
+    const footer_row = status_row - gutter - 1;
+    const input_row = footer_row - gutter - 1 - 1;
+    // The last write is a cursor move to that row; the column is right of
+    // the label, which this legacy layout draws inside a rail.
+    const frame = buf.items();
+    const last_csi = std.mem.findLast(u8, frame, "\x1b[").?;
+    var want_buf: [32]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, frame[last_csi..], try std.fmt.bufPrint(&want_buf, "\x1b[{d};", .{input_row})));
+    try testing.expect(std.mem.endsWith(u8, frame, "H"));
 }
 
 test "renderFullScreen wraps frame in BSU/ESU when synchronized output enabled" {
@@ -5847,16 +6017,27 @@ test "renderStatusLine (legacy_footer=true) keeps rendering the old ready/versio
     try testing.expect(std.mem.indexOf(u8, buf.items(), "ready") != null);
 }
 
-test "config-layout-16: a configured statusLine command's output replaces the default '? for shortcuts' hint" {
+test "config-layout-16: a configured statusLine command's output is shown, and the '? for shortcuts' hint only with room" {
     var buf = std_io.StringBuilder.init(testing.allocator);
     defer buf.deinit();
 
+    // The brand status row: the output takes the details' place, and the
+    // hint stays when the row has room for it.
     try renderDefaultFooterLine(buf.writer(), .{
         .status_line_text = @as([]const u8, "hi"),
         .color_enabled = false,
     }, 80);
 
-    try testing.expect(std.mem.indexOf(u8, buf.items(), "hi") != null);
+    try testing.expect(std.mem.startsWith(u8, buf.items(), "hi"));
+    try testing.expect(std.mem.endsWith(u8, buf.items(), "? for shortcuts"));
+
+    // No room: the output keeps the row, the hint goes.
+    buf.clearRetainingCapacity();
+    try renderDefaultFooterLine(buf.writer(), .{
+        .status_line_text = @as([]const u8, "a status line as wide as the row"),
+        .color_enabled = false,
+    }, 40);
+    try testing.expect(std.mem.startsWith(u8, buf.items(), "a status line as wide as the row"));
     try testing.expect(std.mem.indexOf(u8, buf.items(), "? for shortcuts") == null);
 }
 
@@ -6410,6 +6591,36 @@ test "composer: continuation rows hang under the text, and the cursor follows" {
     // The legacy composer keeps its own geometry.
     const legacy_pos = computeMultilineCursorPosition(">", "a\nb", 3, 80, 3, true);
     try testing.expectEqual(@as(usize, 4), legacy_pos.col);
+}
+
+test "status line: a status line command's output follows the mode, is cut to the row, and keeps the hint only with room" {
+    const out = "\x1b[36m~/projects/guests\x1b[0m \xc2\xb7 main \xc2\xb7 glm-5.3-flash\nsecond line\n";
+    const chip = "\xe2\x96\xb8\xe2\x96\xb8 accept edits on";
+    const opts = .{ .color_enabled = false, .legacy_footer = false, .status_line_text = @as([]const u8, out), .live_permission_mode = permission_decision.Mode.acceptEdits };
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+
+    // Wide: the mode, the script's first line, plain, and the hint.
+    try renderBrandStatusLine(buf.writer(), opts, 100, "");
+    try testing.expect(std.mem.startsWith(u8, buf.items(), chip ++ "  \xc2\xb7  ~/projects/guests \xc2\xb7 main \xc2\xb7 glm-5.3-flash"));
+    try testing.expect(std.mem.endsWith(u8, buf.items(), "? for shortcuts"));
+    try testing.expectEqual(@as(usize, 100), footerCells(buf.items()));
+    try testing.expect(std.mem.indexOfScalar(u8, buf.items(), '\n') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, buf.items(), 0x1b) == null);
+
+    // Narrow: no room for the hint; the output is cut with an ellipsis and
+    // never runs past the row.
+    buf.clearRetainingCapacity();
+    try renderBrandStatusLine(buf.writer(), opts, 50, "");
+    try testing.expect(std.mem.startsWith(u8, buf.items(), chip));
+    try testing.expect(std.mem.endsWith(u8, buf.items(), figures.ELLIPSIS));
+    try testing.expect(std.mem.indexOf(u8, buf.items(), "shortcuts") == null);
+    try testing.expect(footerCells(buf.items()) <= 50);
+
+    // A notice still takes the row over.
+    buf.clearRetainingCapacity();
+    try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .legacy_footer = false, .status_line_text = @as([]const u8, out), .status_notice = @as([]const u8, "press ctrl+c again to exit") }, 100, "");
+    try testing.expectEqualStrings("press ctrl+c again to exit", buf.items());
 }
 
 test "status line: exit notices, shell and memory modes, and the open shortcuts panel" {

@@ -114,17 +114,24 @@ pub const UiTranscript = struct {
     }
 
     pub fn appendLine(self: *UiTranscript, allocator: std.mem.Allocator, line: []const u8) !void {
+        const owned = try ownLine(allocator, line);
+        errdefer allocator.free(owned);
+        try self.lines.append(owned);
+        self.evictOverflow(allocator);
+    }
+
+    /// `line` as the transcript keeps it: sanitized, in memory of its own.
+    fn ownLine(allocator: std.mem.Allocator, line: []const u8) ![]u8 {
         const trimmed = std.mem.trimEnd(u8, line, "\r");
         // Dynamically size the sanitization buffer to avoid overflow on long lines.
         const buf_len = @max(@as(usize, 2048), trimmed.len + 1);
         const clean_buf = try allocator.alloc(u8, buf_len);
         defer allocator.free(clean_buf);
         const clean = sanitizeText(trimmed, clean_buf);
-        const owned = if (clean.len == 0)
-            try allocator.dupe(u8, "")
-        else
-            try allocator.dupe(u8, clean);
-        try self.lines.append(owned);
+        return allocator.dupe(u8, clean);
+    }
+
+    fn evictOverflow(self: *UiTranscript, allocator: std.mem.Allocator) void {
         if (self.max_lines > 0 and self.lines.items.len > self.max_lines) {
             const overflow = self.lines.items.len - self.max_lines;
             var i: usize = 0;
@@ -134,6 +141,36 @@ pub const UiTranscript = struct {
             }
             self.evicted += overflow;
         }
+    }
+
+    /// The line at lifetime position `pos`, or null once it has left.
+    pub fn lineAt(self: *const UiTranscript, pos: usize) ?[]const u8 {
+        if (pos < self.evicted or pos - self.evicted >= self.lines.items.len) return null;
+        return self.lines.items[pos - self.evicted];
+    }
+
+    /// Replace the `remove` lines from lifetime position `pos` on with
+    /// `new_lines` (kept the way `appendLine` keeps a line). Every line after
+    /// them moves by the difference, so a position recorded past `pos` has
+    /// to be moved with it. False, with nothing changed, when the range is
+    /// no longer (or not yet) all in the transcript.
+    pub fn spliceLines(self: *UiTranscript, allocator: std.mem.Allocator, pos: usize, remove: usize, new_lines: []const []const u8) !bool {
+        if (pos < self.evicted) return false;
+        const at = pos - self.evicted;
+        if (at + remove > self.lines.items.len) return false;
+        const owned = try allocator.alloc([]u8, new_lines.len);
+        defer allocator.free(owned);
+        var made: usize = 0;
+        errdefer for (owned[0..made]) |line| allocator.free(line);
+        for (new_lines) |line| {
+            owned[made] = try ownLine(allocator, line);
+            made += 1;
+        }
+        if (new_lines.len > remove) try self.lines.ensureUnusedCapacity(new_lines.len - remove);
+        for (self.lines.items[at .. at + remove]) |line| allocator.free(line);
+        self.lines.replaceRangeAssumeCapacity(at, remove, owned);
+        self.evictOverflow(allocator);
+        return true;
     }
 
     /// Drop the lines a `LineSpan` names, and report how many were still
@@ -349,6 +386,30 @@ pub const SpinnerState = struct {
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     notice_until_ns: i128 = 0,
+    /// Fullscreen: the tool calls whose call row is in the transcript while
+    /// they run (`repl_agent.replBeginToolCall`), oldest first. A call's
+    /// block takes its row's place when it finishes. Guarded by
+    /// `write_mutex`.
+    running_calls: [MAX_RUNNING_CALLS]RunningCall = undefined,
+    running_call_count: usize = 0,
+
+    pub const MAX_RUNNING_CALLS: usize = 16;
+
+    /// One running call's row in the transcript.
+    pub const RunningCall = struct {
+        /// Lifetime position (`UiTranscript.end()` terms) of the call row.
+        pos: usize,
+        /// A blank row was added above the call row for it, and goes with it.
+        separated: bool,
+        /// The call's block has taken the row's place (or the row is gone).
+        done: bool = false,
+        row_buf: [512]u8 = undefined,
+        row_len: usize = 0,
+
+        pub fn row(self: *const RunningCall) []const u8 {
+            return self.row_buf[0..self.row_len];
+        }
+    };
 
     pub const StreamFilterState = struct {
         mode: enum { unknown, json, passthrough, skip_json_block } = .unknown,
@@ -586,6 +647,7 @@ pub const SpinnerState = struct {
         self.input_row_painted = false;
         self.inline_stream_open = false;
         self.notice_len = 0;
+        self.running_call_count = 0;
     }
 
     /// Copy what the indicator needs from the REPL's options: the theme, the
@@ -892,7 +954,7 @@ fn spinnerMain(done: *std.atomic.Value(bool), state: *SpinnerState, fixed_input_
 
     while (!done.load(.acquire)) {
         // Keys first: Esc and Ctrl+C must work in every state of the turn.
-        pollInputDuringThinking(state);
+        _ = drainInputDuringThinking(state);
         // A scroll is applied by the live redraw callback itself.
         _ = state.scroll_render_needed.swap(false, .acquire);
 
@@ -951,8 +1013,33 @@ fn indicatorGlyph(frame_idx: usize, elapsed_ms: u64) IndicatorGlyph {
 /// fullscreen, the current line inline. In fullscreen the composer's input
 /// row also shows what the user is typing ahead, or that messages are
 /// queued, because the composer itself is not reading keys while a turn
-/// runs. Caller holds `write_mutex`.
+/// runs, and the cursor is left after that text. Caller holds `write_mutex`.
 pub fn paintIndicatorLocked(state: *SpinnerState) void {
+    var seq_buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&seq_buf);
+    writeIndicatorLocked(state, &w) catch return;
+    const seq = w.buffered();
+    _ = std.c.write(std.Io.File.stdout().handle, seq.ptr, seq.len);
+}
+
+/// Hide and show the terminal cursor around a paint, so it never shows on a
+/// row the paint passes through on its way to the composer.
+pub const CURSOR_HIDE = "\x1b[?25l";
+pub const CURSOR_SHOW = "\x1b[?25h";
+
+/// The column (1-based) the terminal cursor takes on the composer's input
+/// row while a turn runs: after the typed-ahead text, which starts in
+/// column 3, right of the prompt glyph and its space.
+pub fn composerCursorCol(draft_preview: []const u8) usize {
+    return 3 + wcwidth.displayWidth(draft_preview);
+}
+
+/// `paintIndicatorLocked`'s bytes, written to `w` rather than the terminal:
+/// the live redraw puts them inside the frame it has just rendered, so the
+/// frame lands with the indicator, the typed-ahead text and the cursor in
+/// place instead of an empty composer for a moment. Caller holds
+/// `write_mutex`.
+pub fn writeIndicatorLocked(state: *SpinnerState, w: *std.Io.Writer) !void {
     const now_ns = clock.nowNanos();
     const started_ns = state.startedTimestampNs();
     const elapsed_ms: u64 = if (now_ns > started_ns)
@@ -995,54 +1082,123 @@ pub fn paintIndicatorLocked(state: *SpinnerState) void {
         .hint = if (cancelling) "ctrl+c to force quit" else "esc to interrupt",
     }, state.theme, state.use_color);
 
-    const stdout_handle = std.Io.File.stdout().handle;
-    var seq_buf: [2048]u8 = undefined;
-    var w = std.Io.Writer.fixed(&seq_buf);
     if (!state.use_fullscreen) {
-        w.print("\r{s}\x1b[K", .{row}) catch return;
-        const line = w.buffered();
-        _ = std.c.write(stdout_handle, line.ptr, line.len);
+        try w.print("\r{s}\x1b[K", .{row});
         return;
     }
 
     const top = composerTopRowFor(terminalRows(), state.bottom_margin, state.legacy_chrome);
-    w.print("\x1b7\x1b[{d};1H\x1b[2K{s}", .{ indicatorRowFor(top), row }) catch return;
+    try w.writeAll(CURSOR_HIDE);
+    try w.print("\x1b[{d};1H\x1b[2K{s}", .{ indicatorRowFor(top), row });
 
     // The input row: typed-ahead text first (a take-back puts several
     // newline-joined messages there, so it is flattened to one row), then
     // the queued hint, else take back whatever was painted there before.
     const input_row = top + 1;
+    var cursor_col: usize = composerCursorCol("");
     if (draft_len > 0) {
         var preview_buf: [384]u8 = undefined;
         const preview = buildOneRowPreview(&preview_buf, draft_buf[0..draft_len], queuedPreviewCols(cols));
-        w.print("\x1b[{d};3H\x1b[K{s}", .{ input_row, preview }) catch return;
+        try w.print("\x1b[{d};3H\x1b[K{s}", .{ input_row, preview });
+        cursor_col = composerCursorCol(preview);
         state.input_row_painted = true;
     } else if (queued_count > 0) {
         var hint_buf: [96]u8 = undefined;
         const hint = queuedMessagesHint(&hint_buf, queued_count);
         const dim = if (state.use_color) ui_theme.ansi(state.theme, .dim) else "";
         const reset = if (state.use_color) ui_theme.ansi(state.theme, .reset) else "";
-        w.print("\x1b[{d};3H\x1b[K{s}{s}{s}", .{ input_row, dim, hint, reset }) catch return;
+        try w.print("\x1b[{d};3H\x1b[K{s}{s}{s}", .{ input_row, dim, hint, reset });
         state.input_row_painted = true;
     } else if (state.input_row_painted) {
-        w.print("\x1b[{d};3H\x1b[K", .{input_row}) catch return;
+        try w.print("\x1b[{d};3H\x1b[K", .{input_row});
         state.input_row_painted = false;
     }
-    w.writeAll("\x1b8") catch return;
-    const seq = w.buffered();
-    _ = std.c.write(stdout_handle, seq.ptr, seq.len);
+    // The cursor belongs in the composer, after what has been typed: never
+    // on the indicator row or at the end of the status line, where the
+    // frame's last write leaves it.
+    try w.print("\x1b[{d};{d}H", .{ input_row, cursor_col });
+    try w.writeAll(CURSOR_SHOW);
 }
 
+/// Wait out one indicator frame, answering keys the moment they arrive.
+///
+/// The wait is on stdin itself (`poll(2)` with the step as its timeout), not
+/// a sleep followed by a look: a key wakes the thread at once, and its echo
+/// is painted before the frame is over (`drainInputDuringThinking`). It used
+/// to sleep first and then echo only with the next indicator frame, so a key
+/// typed during a turn reached the composer up to 155 ms late, by a delay
+/// that changed from key to key. The step bounds how long `done` can go
+/// unnoticed.
 fn sleepWithInputPolling(done: *std.atomic.Value(bool), state: *SpinnerState, duration_ns: u64) void {
-    var slept_ns: u64 = 0;
-    while (slept_ns < duration_ns and !done.load(.acquire)) {
-        const remaining = duration_ns - slept_ns;
-        const step = @min(THINKING_INPUT_POLL_INTERVAL_NS, remaining);
-        clock.sleepNanos(step);
-        slept_ns += step;
-        pollInputDuringThinking(state);
+    const started = clock.nowNanos();
+    while (!done.load(.acquire)) {
+        const elapsed: u64 = @intCast(@max(0, clock.nowNanos() - started));
+        if (elapsed >= duration_ns) break;
+        const step = @min(THINKING_INPUT_POLL_INTERVAL_NS, duration_ns - elapsed);
+        if (!stdinReadableWithin(step)) continue;
+        // Readable but nothing to read: end of input, or a hangup. Sleep the
+        // step instead of spinning on a descriptor that stays readable.
+        if (drainInputDuringThinking(state) == 0) clock.sleepNanos(step);
     }
 }
+
+/// Whether stdin has something to read (or has hung up) within `timeout_ns`.
+fn stdinReadableWithin(timeout_ns: u64) bool {
+    var fds = [1]std.posix.pollfd{.{
+        .fd = std.Io.File.stdin().handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const timeout_ms: i32 = @intCast(@max(1, @min(timeout_ns / std.time.ns_per_ms, 1000)));
+    const ready = std.posix.poll(&fds, timeout_ms) catch {
+        clock.sleepNanos(timeout_ns);
+        return false;
+    };
+    return ready != 0;
+}
+
+/// The most keys one drain handles before the indicator gets its turn: a
+/// paste is a few kilobytes, and Esc must not wait behind all of it.
+const MAX_KEYS_PER_DRAIN: usize = 512;
+
+/// Handle every key already waiting, then paint the composer row once if any
+/// of them changed what it shows. Returns how many keys were handled.
+///
+/// Echo is painted here, as soon as the keys are read, and not left to the
+/// next indicator frame: what the user types reaches the screen in the time
+/// it takes to read it, whatever the turn is doing.
+fn drainInputDuringThinking(state: *SpinnerState) usize {
+    var handled: usize = 0;
+    var repaint = false;
+    while (handled < MAX_KEYS_PER_DRAIN) {
+        switch (pollInputDuringThinking(state)) {
+            .idle, .eof => break,
+            .handled => handled += 1,
+            .repaint => {
+                handled += 1;
+                repaint = true;
+            },
+        }
+    }
+    if (repaint and state.use_fullscreen and state.indicator_active.load(.acquire)) {
+        state.write_mutex.lock(rt.io) catch {};
+        paintIndicatorLocked(state);
+        state.write_mutex.unlock(rt.io);
+    }
+    return handled;
+}
+
+/// What one look at stdin found.
+const InputPoll = enum {
+    /// Nothing to read.
+    idle,
+    /// End of input: stdin is readable and gives nothing.
+    eof,
+    /// A key was read and dealt with.
+    handled,
+    /// A key changed what the composer row or the indicator shows.
+    repaint,
+};
 
 /// Does this key, pressed while the agent is working, abort the in-flight
 /// turn?
@@ -1122,18 +1278,18 @@ fn pollStdinReadable(ctx: *anyopaque, timeout_ms: i32) bool {
 /// Non-blocking poll of stdin for ESC, Ctrl+C, arrow keys, and typed text
 /// while the agent is working. Called from both the idle (spinner) path
 /// and the streaming path so interrupts work in all thinking states.
-fn pollInputDuringThinking(state: *SpinnerState) void {
+fn pollInputDuringThinking(state: *SpinnerState) InputPoll {
     var poll_fds = [1]std.posix.pollfd{.{
         .fd = std.Io.File.stdin().handle,
         .events = std.posix.POLL.IN,
         .revents = 0,
     }};
     const ready = std.posix.poll(&poll_fds, 0) catch 0;
-    if (ready == 0) return;
+    if (ready == 0) return .idle;
 
     var byte: [1]u8 = undefined;
     const n = std.posix.read(std.Io.File.stdin().handle, &byte) catch 0;
-    if (n == 0) return;
+    if (n == 0) return .eof;
     logSpinnerByte("spinner", byte[0]);
 
     var is_cancel_key = byte[0] == 0x03; // Ctrl+C (raw)
@@ -1154,7 +1310,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
         // lives: a line written at the cursor lands wherever the last paint
         // left it, over the composer or the status line.
         state.setNotice("Moving the command to the background" ++ PREVIEW_ELLIPSIS, 2_000);
-        return;
+        return .repaint;
     }
 
     if (is_escape) {
@@ -1233,7 +1389,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
                     // indicator repaints on its next frame; that is the
                     // whole notice.
                     state.queued_input_submitted.store(false, .release);
-                    return;
+                    return .repaint;
                 }
             }
             if (seq_n >= 2 and seq_buf[0] == '[') {
@@ -1338,7 +1494,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             }) catch {};
             std.process.exit(130);
         }
-        return;
+        return .handled;
     }
 
     if (thinkingKeyInterruptsTurn(is_cancel_key, is_bare_escape)) {
@@ -1382,7 +1538,7 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             paintIndicatorLocked(state);
             state.write_mutex.unlock(rt.io);
         }
-        return;
+        return .handled;
     }
 
     if (byte[0] == '\r' or byte[0] == '\n') {
@@ -1437,7 +1593,11 @@ fn pollInputDuringThinking(state: *SpinnerState) void {
             state.queued_input_len += 1;
         }
         state.mutex.unlock(rt.io);
+    } else {
+        return .handled;
     }
+    // Enter, Ctrl+U, Backspace or a typed byte: the composer row changed.
+    return .repaint;
 }
 
 pub fn clearSpinnerLine(fixed_input_border: bool, bottom_margin_rows: usize, legacy_chrome: bool) void {
@@ -2693,6 +2853,57 @@ test "the indicator sits on the row of air above the composer the renderer draws
     try testing.expectEqual(@as(usize, 34), composerTopRowFor(40, 0, true));
     // Never row 0.
     try testing.expectEqual(@as(usize, 1), indicatorRowFor(composerTopRowFor(3, 0, false)));
+}
+
+test "while a turn runs the cursor is left in the composer, after what was typed ahead" {
+    var state: SpinnerState = .{};
+    state.use_fullscreen = true;
+    state.use_color = false;
+    const typed = "fix the l\xc3\xa9xer";
+    @memcpy(state.queued_input[0..typed.len], typed);
+    state.queued_input_len = typed.len;
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeIndicatorLocked(&state, &w);
+    const seq = w.buffered();
+
+    const input_row = composerTopRowFor(terminalRows(), state.bottom_margin, state.legacy_chrome) + 1;
+    var want_buf: [64]u8 = undefined;
+    // Column 3 is where the text starts; 13 cells of it ("é" is one cell).
+    const want = try std.fmt.bufPrint(&want_buf, "\x1b[{d};{d}H" ++ CURSOR_SHOW, .{ input_row, 3 + 13 });
+    try testing.expect(std.mem.endsWith(u8, seq, want));
+    // Hidden while the paint passes the indicator row, so it never shows there.
+    try testing.expect(std.mem.startsWith(u8, seq, CURSOR_HIDE));
+    // No save/restore: that put it back wherever the frame had left it, the
+    // end of the status line.
+    try testing.expect(std.mem.find(u8, seq, "\x1b8") == null);
+    try testing.expect(state.input_row_painted);
+}
+
+test "with nothing typed the cursor waits at the start of the composer's input row" {
+    var state: SpinnerState = .{};
+    state.use_fullscreen = true;
+    state.use_color = false;
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeIndicatorLocked(&state, &w);
+    const input_row = composerTopRowFor(terminalRows(), state.bottom_margin, state.legacy_chrome) + 1;
+    var want_buf: [64]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "\x1b[{d};3H" ++ CURSOR_SHOW, .{input_row});
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), want));
+    try testing.expectEqual(@as(usize, 3), composerCursorCol(""));
+}
+
+test "inline mode's indicator stays on the current line and leaves the cursor alone" {
+    var state: SpinnerState = .{};
+    state.use_fullscreen = false;
+    state.use_color = false;
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeIndicatorLocked(&state, &w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "\r"));
+    try testing.expect(std.mem.find(u8, w.buffered(), CURSOR_SHOW) == null);
 }
 
 test "sanitizePromptText keeps multiline content" {

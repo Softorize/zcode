@@ -55,6 +55,7 @@ const figures = @import("../core/figures.zig");
 const thinking_render = @import("../core/thinking_render.zig");
 const memory_mod = @import("../core/memory.zig");
 const status_line_mod = @import("../core/status_line.zig");
+const repl_status_job_mod = @import("repl_status_job.zig");
 const paths_mod = @import("../core/paths.zig");
 const trust_mod = @import("../core/trust.zig");
 const trust_capabilities_mod = @import("../core/trust_capabilities.zig");
@@ -118,6 +119,13 @@ pub const ProgressReporter = struct {
     /// A tool call that never ran (denied, refused by a guard, rejected
     /// arguments): `output` is what the refusal told the model.
     emit_tool_refusal: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void = null,
+    /// A tool call is about to run: `tool_detail` is what its block will be
+    /// titled by (the detail `emit_tool_output` will get). The REPL shows the
+    /// call's row from this moment on, and its block takes the row's place.
+    begin_tool_call: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8) void = null,
+    /// The call `begin_tool_call` announced is over, its block (if any)
+    /// emitted. Same arguments as the begin.
+    end_tool_call: ?*const fn (ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8) void = null,
 
     /// The cancel reason for this turn, defaulting to `.hard` when no getter
     /// is wired. Keeps the abort path agnostic about whether the reporter
@@ -454,6 +462,11 @@ fn replApprovalSetPending(ctx: *anyopaque, tool_name: []const u8, input: []const
     ui.pending_name_len = tool_name.len;
 }
 
+/// Write a short control sequence straight to the terminal.
+fn writeStdoutSeq(seq: []const u8) void {
+    _ = std.c.write(std.Io.File.stdout().handle, seq.ptr, seq.len);
+}
+
 /// Repaint the whole frame -- transcript, composer, status line -- in the
 /// middle of a turn. A dialog opens on, and closes back to, the canonical
 /// layout this way, even after streamed output has scrolled the screen.
@@ -498,6 +511,11 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         null;
 
     const decision = if (ui.use_fullscreen) blk: {
+        // No cursor while the dialog is open: it answers keys of its own and
+        // has no text field, and the cursor would otherwise sit wherever the
+        // last paint left it -- the end of the status line.
+        writeStdoutSeq(repl_spinner_mod.CURSOR_HIDE);
+        errdefer writeStdoutSeq(repl_spinner_mod.CURSOR_SHOW);
         // The call waits in the transcript with a sand bullet while the
         // dialog is open; its real block replaces the row once it runs (or
         // says why it did not).
@@ -515,8 +533,12 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         break :blk d;
     } else try repl_overlay_mod.runInlineApprovalPrompt(message, call);
     // Repaint with the dialog gone: the pending row and the reserved rows
-    // are released by the defers above, before this frame is drawn.
-    if (ui.use_fullscreen) redrawFrameMidTurn(ui.spinner_state);
+    // are released by the defers above, before this frame is drawn. The
+    // frame leaves the cursor in the composer, where it shows again.
+    if (ui.use_fullscreen) {
+        redrawFrameMidTurn(ui.spinner_state);
+        writeStdoutSeq(repl_spinner_mod.CURSOR_SHOW);
+    }
 
     return switch (decision) {
         .approve => .approve,
@@ -533,7 +555,10 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
     defer if (was_active) ui.spinner.start(ui.spinner_state, ui.use_fullscreen, ui.bottom_margin_rows, ui.spinner_enabled);
 
     if (ui.use_fullscreen) {
-        // As for an approval: the transcript ends above the dialog.
+        // As for an approval: the transcript ends above the dialog, and the
+        // cursor is hidden while it is open.
+        writeStdoutSeq(repl_spinner_mod.CURSOR_HIDE);
+        errdefer writeStdoutSeq(repl_spinner_mod.CURSOR_SHOW);
         repl_render_mod.setDialogReservedRows(repl_overlay_mod.askUserPanelRows(question, choices, ui.bottom_margin_rows));
         redrawFrameMidTurn(ui.spinner_state);
         const answer = blk: {
@@ -541,6 +566,7 @@ fn replAskUserPrompt(ctx: *anyopaque, allocator: std.mem.Allocator, question: []
             break :blk try repl_overlay_mod.runAskUserOverlayLoop(allocator, question, choices, ui.bottom_margin_rows);
         };
         redrawFrameMidTurn(ui.spinner_state);
+        writeStdoutSeq(repl_spinner_mod.CURSOR_SHOW);
         return answer;
     }
     return repl_overlay_mod.runInlineAskUserPrompt(allocator, question, choices);
@@ -681,6 +707,23 @@ fn liveScrollRedraw(ctx: *anyopaque, delta: i32) void {
         }
         return;
     };
+
+    // While the working indicator runs, the frame ends with it: the indicator
+    // row, what has been typed ahead on the composer row and the cursor after
+    // it, inside the same synchronized update. Painted afterwards, as a write
+    // of its own, every repaint showed an empty composer for a moment.
+    if (lsc.spinner_state.indicator_active.load(.acquire)) {
+        var indicator_buf: [2048]u8 = undefined;
+        var iw = std.Io.Writer.fixed(&indicator_buf);
+        if (repl_spinner_mod.writeIndicatorLocked(lsc.spinner_state, &iw)) |_| {
+            const frame = lsc.scratch.items();
+            const sync_end = terminal_caps_mod.ESU;
+            const closed = std.mem.endsWith(u8, frame, sync_end);
+            if (closed) lsc.scratch.shrinkRetainingCapacity(frame.len - sync_end.len);
+            lsc.scratch.appendSlice(iw.buffered()) catch {};
+            if (closed) lsc.scratch.appendSlice(sync_end) catch {};
+        } else |_| {}
+    }
 
     if (trace) {
         var trace_buf: [128]u8 = undefined;
@@ -7606,6 +7649,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var status_line_text_owned: ?[]u8 = null;
     defer if (status_line_text_owned) |b| allocator.free(b);
     var status_line_next_refresh_ms: i64 = 0;
+    // The command runs on a thread of its own, so no key waits for it.
+    var status_line_job = repl_status_job_mod.StatusLineJob.init(allocator);
+    defer status_line_job.deinit();
     // repl-ux-05: once-per-session budget for the "Press up to edit queued
     // messages" placeholder hint, ticked at most once per second (piggy-
     // backing the existing footer-state refresh cadence below) and only
@@ -7686,6 +7732,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             }
         } else if (use_fullscreen) {
             while (true) {
+                // What the status line command printed, once it is done.
+                if (status_line_job.collect()) |done| {
+                    if (status_line_text_owned) |old| allocator.free(old);
+                    status_line_text_owned = done.output;
+                    options.status_line_text = status_line_text_owned orelse "";
+                }
                 // repl-ux-01: keep the footer's persistent permission-mode
                 // chip in sync with the live cycle var every render tick
                 // (Shift+Tab in the idle composer, or inside the approval
@@ -7744,11 +7796,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     }
                     if (status_line_cfg) |cfg| {
                         if (status_line_paths) |paths_set| {
-                            if (now_ms >= status_line_next_refresh_ms) {
+                            if (now_ms >= status_line_next_refresh_ms and !status_line_job.running()) {
                                 const refresh_s: i64 = if (cfg.refresh_interval_s) |r| @max(r, 1) else 1;
                                 status_line_next_refresh_ms = now_ms + refresh_s * 1000;
-                                const rendered = status_line_mod.run(
-                                    allocator,
+                                _ = status_line_job.start(
                                     cfg,
                                     options.status_workspace,
                                     paths_set.zcode_home,
@@ -7761,10 +7812,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                                         .version = options.app_version,
                                     },
                                     2000,
-                                ) catch null;
-                                if (status_line_text_owned) |old| allocator.free(old);
-                                status_line_text_owned = rendered;
-                                options.status_line_text = status_line_text_owned orelse "";
+                                );
                             }
                         }
                     }
@@ -7949,6 +7997,17 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     }
                     break :blk null;
                 };
+                // While the status line command runs, wait for a key or for
+                // the command, whichever comes first: a key is read at once,
+                // and a finished command repaints the status line without
+                // one.
+                if (status_line_job.running() and repl_input_mod.pendingPushBack().len == 0) {
+                    while (!status_line_job.finished() and !repl_status_job_mod.stdinReadableWithin(25)) {}
+                    if (status_line_job.finished() and !repl_status_job_mod.stdinReadableWithin(0)) {
+                        prompt_frame_current = false;
+                        continue;
+                    }
+                }
                 const ev = try readFullScreenInputEventCursorWithBindings(
                     &input_buf,
                     &input_cursor,
@@ -10918,6 +10977,8 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             .is_cancelled = replIsCancelled,
             .cancel_reason = replCancelReason,
             .emit_tool_refusal = repl_agent_mod.replEmitToolRefusal,
+            .begin_tool_call = repl_agent_mod.replBeginToolCall,
+            .end_tool_call = repl_agent_mod.replEndToolCall,
         };
 
         var spinner = ThinkingSpinner{};
@@ -10982,6 +11043,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         const permission_mode_before_turn = permission_mode;
         const output = handler.call(handler.ctx, allocator, line, reporter, mode) catch |err| {
             spinner.stop();
+            repl_agent_mod.finishRunningCalls(&spinner_state);
             emitTurnProgressClear(writer);
             if (permission_mode_active and permission_mode != permission_mode_before_turn) {
                 pushPermissionModeToRuntime(handler, allocator, permission_mode);
@@ -11007,6 +11069,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             continue;
         };
         spinner.stop();
+        repl_agent_mod.finishRunningCalls(&spinner_state);
         emitTurnProgressClear(writer);
         // sessions-12: capture whether the user cancelled this turn mid-flight
         // (Esc Esc sets cancel_requested). On cancel we pop the prompt we just

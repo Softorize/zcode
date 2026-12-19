@@ -54,7 +54,7 @@ pub fn replEmitEditBlock(ctx: *anyopaque, path: []const u8, old_text: []const u8
     const block = formatEditBlock(&block_buf, path, old_text, new_text, start_line, success);
     if (block.len == 0) return;
 
-    persistBlockToTranscript(state, block);
+    persistCallBlock(state, block, "");
     paintBlock(state, "", block);
 }
 
@@ -464,26 +464,317 @@ pub fn replEmitToolRefusal(ctx: *anyopaque, tool_name: []const u8, tool_detail: 
     persistToolBlockDeduped(state, tool_name, output, block);
 }
 
+/// Where `showPendingToolCall` put the pending row.
+pub const PendingToolRow = struct {
+    /// The pending row's position: the transcript mark to truncate back to,
+    /// or, when `running`, the running call row it stands in for.
+    mark: usize,
+    running: bool = false,
+};
+
 /// Fullscreen: show the call the approval dialog is about as a call row
-/// with a sand bullet ("● Name(args)  needs approval"), under what the turn
-/// has shown so far. Returns the transcript mark `dropPendingToolCall` takes
-/// once the decision is made, or null when nothing was added. The call's
-/// real block (its result, or why it did not run) replaces the row.
-pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) ?usize {
+/// with a sand bullet ("● Name(args)  needs approval"). A call that already
+/// shows its running row (`replBeginToolCall`) is that row, so the row
+/// itself turns sand; otherwise the pending row goes under what the turn
+/// has shown so far. Returns what `dropPendingToolCall` takes once the
+/// decision is made, or null when nothing was shown. The call's real block
+/// (its result, or why it did not run) replaces the row.
+pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) ?PendingToolRow {
     if (!state.use_fullscreen or tool_name.len == 0) return null;
     var row_buf: [1024]u8 = undefined;
     const row = repl_edit_mod.formatPendingToolCall(&row_buf, tool_name, tool_detail);
     if (row.len == 0) return null;
-    return persistBlockMarked(state, row);
+    in_place: {
+        const t = state.transcript orelse break :in_place;
+        const alloc = state.transcript_allocator orelse break :in_place;
+        state.write_mutex.lock(rt.io) catch {};
+        defer state.write_mutex.unlock(rt.io);
+        const idx = newestOpenRunningCallLocked(state) orelse break :in_place;
+        const call = &state.running_calls[idx];
+        // A sub-agent's calls ask while its Agent row runs: that row is not
+        // the call being asked about.
+        if (std.mem.eql(u8, callRowName(call.row()) orelse "", "Agent")) break :in_place;
+        var clean_buf: [512]u8 = undefined;
+        const clean = stripAnsiStackBuf(row, &clean_buf);
+        if (t.spliceLines(alloc, call.pos, 1, &.{clean}) catch false) return .{ .mark = call.pos, .running = true };
+    }
+    const mark = persistBlockMarked(state, row) orelse return null;
+    return .{ .mark = mark };
 }
 
-/// Take the pending row `showPendingToolCall` added back out.
-pub fn dropPendingToolCall(state: *SpinnerState, mark: usize) void {
+/// Take the pending row `showPendingToolCall` showed back out: the running
+/// row comes back in its place, or the appended row goes.
+pub fn dropPendingToolCall(state: *SpinnerState, pending: PendingToolRow) void {
     const t = state.transcript orelse return;
     const alloc = state.transcript_allocator orelse return;
     state.write_mutex.lock(rt.io) catch {};
     defer state.write_mutex.unlock(rt.io);
-    t.truncateTo(alloc, mark);
+    if (!pending.running) return t.truncateTo(alloc, pending.mark);
+    for (state.running_calls[0..state.running_call_count]) |*call| {
+        if (call.pos != pending.mark or call.done) continue;
+        _ = t.spliceLines(alloc, call.pos, 1, &.{call.row()}) catch false;
+        return;
+    }
+}
+
+// ── A tool call's row while it runs (fullscreen) ──
+//
+// The moment a call starts, its row "● Name(args)" is in the transcript with
+// a mint bullet; when it finishes, its block takes the row's place, so the
+// same row gets its result rows under it (and a rose bullet and a "✗ why"
+// row when it failed or was refused). Before, a call that ran without asking
+// had no row at all until it was over.
+
+/// The call row the block of a call to `tool_name` with `tool_detail` opens
+/// with, plain, the way the transcript keeps it: what the call shows while it
+/// runs is the row its block will keep.
+pub fn runningCallRow(out: *[512]u8, tool_name: []const u8, tool_detail: []const u8) []const u8 {
+    var block_buf: [8192]u8 = undefined;
+    const block = formatToolOutputBlock(&block_buf, tool_name, tool_detail, "");
+    const first = block[0 .. std.mem.findScalar(u8, block, '\n') orelse block.len];
+    return stripAnsiStackBuf(first, out);
+}
+
+/// `ProgressReporter.begin_tool_call`: show the call's row now.
+pub fn replBeginToolCall(ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8) void {
+    const state: *SpinnerState = @ptrCast(@alignCast(ctx));
+    if (beginRunningCall(state, tool_name, tool_detail)) repaintTurnFrame(state);
+}
+
+/// `ProgressReporter.end_tool_call`: the call is over. Its block normally
+/// took its row's place already; a call that produced no block loses the
+/// row, which would otherwise claim it is still running.
+pub fn replEndToolCall(ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8) void {
+    const state: *SpinnerState = @ptrCast(@alignCast(ctx));
+    if (endRunningCall(state, tool_name, tool_detail)) repaintTurnFrame(state);
+}
+
+/// Put the running row of a call at the end of the transcript and remember
+/// where it is. False when nothing was added.
+pub fn beginRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) bool {
+    if (!state.use_fullscreen or tool_name.len == 0) return false;
+    var row_buf: [512]u8 = undefined;
+    const row = runningCallRow(&row_buf, tool_name, tool_detail);
+    if (row.len == 0) return false;
+    const t = state.transcript orelse return false;
+    const alloc = state.transcript_allocator orelse return false;
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    if (state.running_call_count >= SpinnerState.MAX_RUNNING_CALLS) return false;
+    // Like any block: a reply streaming now ends above it, and survives.
+    if (state.live_block_start != null) finishLiveStreamBlockLocked(state);
+    state.stream_persist_mark = null;
+    const before = t.end();
+    separateTranscriptBlock(t, alloc);
+    const pos = t.end();
+    t.appendLine(alloc, row) catch return false;
+    var call: SpinnerState.RunningCall = .{ .pos = pos, .separated = pos != before };
+    const stored = t.lineAt(pos) orelse row;
+    call.row_len = @min(stored.len, call.row_buf.len);
+    @memcpy(call.row_buf[0..call.row_len], stored[0..call.row_len]);
+    state.running_calls[state.running_call_count] = call;
+    state.running_call_count += 1;
+    return true;
+}
+
+/// Forget the running call `tool_name`/`tool_detail` began, removing its row
+/// when no block took its place. True when the transcript changed.
+pub fn endRunningCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) bool {
+    if (!state.use_fullscreen) return false;
+    var row_buf: [512]u8 = undefined;
+    var clean_buf: [512]u8 = undefined;
+    const row = storedLine(&clean_buf, runningCallRow(&row_buf, tool_name, tool_detail));
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    const calls = state.running_calls[0..state.running_call_count];
+    if (calls.len == 0) return false;
+    var idx: usize = calls.len - 1;
+    for (calls, 0..) |*call, i| {
+        if (std.mem.eql(u8, call.row(), row)) {
+            idx = i;
+            break;
+        }
+    }
+    const removed = !calls[idx].done and removeRunningRowLocked(state, idx);
+    std.mem.copyForwards(SpinnerState.RunningCall, state.running_calls[idx .. state.running_call_count - 1], state.running_calls[idx + 1 .. state.running_call_count]);
+    state.running_call_count -= 1;
+    return removed;
+}
+
+/// End of the turn: a call row still claiming to run belongs to a call that
+/// never finished (the turn failed under it); take it out.
+pub fn finishRunningCalls(state: *SpinnerState) void {
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    var i = state.running_call_count;
+    while (i > 0) {
+        i -= 1;
+        if (!state.running_calls[i].done) _ = removeRunningRowLocked(state, i);
+    }
+    state.running_call_count = 0;
+}
+
+/// The name on a call row ("● Name(args)" -> "Name"), or null.
+fn callRowName(line: []const u8) ?[]const u8 {
+    const bullet = figures.toolCallGlyph();
+    if (!std.mem.startsWith(u8, line, bullet) or line.len <= bullet.len + 1 or line[bullet.len] != ' ') return null;
+    const rest = line[bullet.len + 1 ..];
+    return rest[0 .. std.mem.findScalar(u8, rest, '(') orelse rest.len];
+}
+
+/// `line` the way `UiTranscript.appendLine` keeps it.
+fn storedLine(out: *[512]u8, line: []const u8) []const u8 {
+    return repl_spinner_mod.sanitizeText(std.mem.trimEnd(u8, line, "\r"), out);
+}
+
+fn newestOpenRunningCallLocked(state: *SpinnerState) ?usize {
+    var i = state.running_call_count;
+    while (i > 0) {
+        i -= 1;
+        if (!state.running_calls[i].done) return i;
+    }
+    return null;
+}
+
+/// The running call a block with first row `first_line` belongs to: the
+/// oldest open one showing that very row, else the newest open one of the
+/// same tool (a hook may have rewritten the arguments), else none.
+fn matchRunningCallLocked(state: *SpinnerState, first_line: []const u8) ?usize {
+    var clean_buf: [512]u8 = undefined;
+    const row = storedLine(&clean_buf, first_line);
+    const calls = state.running_calls[0..state.running_call_count];
+    for (calls, 0..) |*call, i| {
+        if (!call.done and std.mem.eql(u8, call.row(), row)) return i;
+    }
+    const name = callRowName(row) orelse return null;
+    var i = calls.len;
+    while (i > 0) {
+        i -= 1;
+        if (calls[i].done) continue;
+        if (std.mem.eql(u8, callRowName(calls[i].row()) orelse continue, name)) return i;
+    }
+    return null;
+}
+
+/// Move every transcript position recorded after `pos` by `delta` rows:
+/// the running calls', and the streamed reply's marks.
+fn shiftRunningCallsLocked(state: *SpinnerState, pos: usize, delta: isize) void {
+    for (state.running_calls[0..state.running_call_count]) |*call| {
+        if (call.pos > pos) call.pos = shifted(call.pos, delta);
+    }
+    if (state.stream_persist_mark) |mark| {
+        if (mark > pos) state.stream_persist_mark = shifted(mark, delta);
+    }
+    if (state.live_block_start) |start| {
+        if (start > pos) state.live_block_start = shifted(start, delta);
+    }
+}
+
+fn shifted(at: usize, delta: isize) usize {
+    return @intCast(@max(0, @as(isize, @intCast(at)) + delta));
+}
+
+/// Take running call `idx`'s row out of the transcript, with the blank row
+/// that was added above it; when the row was the one between two blank rows,
+/// one of them goes too, so the blocks around it keep one blank row between
+/// them. Caller holds `write_mutex`.
+fn removeRunningRowLocked(state: *SpinnerState, idx: usize) bool {
+    const t = state.transcript orelse return false;
+    const alloc = state.transcript_allocator orelse return false;
+    const call = &state.running_calls[idx];
+    call.done = true;
+    var start = call.pos;
+    var count: usize = 1;
+    if (call.separated) {
+        start -= 1;
+        count += 1;
+    } else if (t.lineAt(call.pos + 1)) |after| {
+        if (after.len == 0) count += 1;
+    }
+    if (!(t.spliceLines(alloc, start, count, &.{}) catch false)) return false;
+    // A call whose separator was the blank row just removed now sits right
+    // under the blank row above the one that went.
+    for (state.running_calls[0..state.running_call_count]) |*other| {
+        if (other.pos == start + count and count == 2 and !call.separated) other.separated = false;
+    }
+    shiftRunningCallsLocked(state, call.pos, -@as(isize, @intCast(count)));
+    return true;
+}
+
+/// A call's block, into the transcript. A call that showed its running row
+/// gets the block in that row's place -- the row stays, its result rows come
+/// under it, and nothing is drawn twice; any other block is appended. The
+/// `preface` (how often the block before it repeated) goes above the block,
+/// as a block of its own.
+fn persistCallBlock(state: *SpinnerState, block: []const u8, preface: []const u8) void {
+    if (!state.use_fullscreen) {
+        state.stream_persist_mark = null;
+        return;
+    }
+    const t = state.transcript orelse return;
+    const alloc = state.transcript_allocator orelse return;
+
+    var store: [16 * 1024]u8 = undefined;
+    var used: usize = 0;
+    var lines: [256][]const u8 = undefined;
+    var count: usize = 0;
+    collectPlainLines(preface, &store, &used, &lines, &count);
+    const preface_rows = count;
+    if (preface_rows > 0 and count < lines.len) {
+        lines[count] = "";
+        count += 1;
+    }
+    const block_start = count;
+    collectPlainLines(block, &store, &used, &lines, &count);
+
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    if (state.live_block_start != null) finishLiveStreamBlockLocked(state);
+    state.stream_persist_mark = null;
+
+    if (count > block_start) {
+        if (matchRunningCallLocked(state, lines[block_start])) |idx| {
+            const call = &state.running_calls[idx];
+            call.done = true;
+            if (t.spliceLines(alloc, call.pos, 1, lines[0..count]) catch false) {
+                shiftRunningCallsLocked(state, call.pos, @as(isize, @intCast(count)) - 1);
+                return;
+            }
+        }
+    }
+    if (preface_rows > 0) {
+        separateTranscriptBlock(t, alloc);
+        for (lines[0..preface_rows]) |line| t.appendLine(alloc, line) catch {};
+    }
+    separateTranscriptBlock(t, alloc);
+    for (lines[block_start..count]) |line| t.appendLine(alloc, line) catch {};
+}
+
+/// The non-empty lines of `text` without escape sequences, into `lines`.
+fn collectPlainLines(text: []const u8, store: []u8, used: *usize, lines: [][]const u8, count: *usize) void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (count.* >= lines.len or store.len - used.* < 512) return;
+        var clean_buf: [512]u8 = undefined;
+        const clean = stripAnsiStackBuf(line, &clean_buf);
+        @memcpy(store[used.*..][0..clean.len], clean);
+        lines[count.*] = store[used.*..][0..clean.len];
+        used.* += clean.len;
+        count.* += 1;
+    }
+}
+
+/// A duplicate block is not shown: the call it belongs to loses its row.
+fn dropRunningCallForBlock(state: *SpinnerState, block: []const u8) bool {
+    if (!state.use_fullscreen) return false;
+    const first = block[0 .. std.mem.findScalar(u8, block, '\n') orelse block.len];
+    var clean_buf: [512]u8 = undefined;
+    const plain = stripAnsiStackBuf(first, &clean_buf);
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    const idx = matchRunningCallLocked(state, plain) orelse return false;
+    return removeRunningRowLocked(state, idx);
 }
 
 fn persistToolBlockDeduped(state: *SpinnerState, tool_name: []const u8, output: []const u8, block: []const u8) void {
@@ -518,6 +809,7 @@ fn persistToolBlockDeduped(state: *SpinnerState, tool_name: []const u8, output: 
     const block_hash = hasher.final();
     if (block_hash == state.last_tool_block_hash and state.last_tool_block_hash != 0) {
         state.last_tool_block_repeats += 1;
+        if (dropRunningCallForBlock(state, block)) repaintTurnFrame(state);
         return;
     }
 
@@ -537,14 +829,11 @@ fn persistToolBlockDeduped(state: *SpinnerState, tool_name: []const u8, output: 
             },
         ) catch "";
         dedupe_marker_len = marker.len;
-        if (marker.len > 0) {
-            persistBlockToTranscript(state, marker);
-        }
     }
     state.last_tool_block_hash = block_hash;
     state.last_tool_block_repeats = 0;
 
-    persistBlockToTranscript(state, block);
+    persistCallBlock(state, block, dedupe_marker_buf[0..dedupe_marker_len]);
     paintBlock(state, dedupe_marker_buf[0..dedupe_marker_len], block);
 }
 
@@ -559,7 +848,7 @@ pub fn replEmitDiffBlock(ctx: *anyopaque, diff_text: []const u8) void {
     const block = formatDiffBlock(&block_buf, diff_text);
     if (block.len == 0) return;
 
-    persistBlockToTranscript(state, block);
+    persistCallBlock(state, block, "");
     paintBlock(state, "", block);
 }
 
@@ -1115,4 +1404,168 @@ test "a failed turn's friendly error splits into what happened and what to do" {
         figures.FAILED_MARK ++ " Rate limit reached for anthropic.",
         "  " ++ figures.CONNECTOR ++ "  Wait briefly and retry.",
     });
+}
+
+// ── A tool call's row while it runs ──
+
+fn testCallRow(name: []const u8, detail: []const u8) ![]const u8 {
+    const S = struct {
+        var buf: [4][512]u8 = undefined;
+        var next: usize = 0;
+    };
+    const slot = &S.buf[S.next % S.buf.len];
+    S.next += 1;
+    return runningCallRow(slot, name, detail);
+}
+
+fn testToolBlock(state: *SpinnerState, name: []const u8, detail: []const u8, output: []const u8) void {
+    replEmitToolOutput(@ptrCast(state), name, detail, output);
+}
+
+test "a call's row is in the transcript the moment it starts, and its block takes that row's place" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try t.appendLine(testing.allocator, "user line");
+    var state = testFullscreenState(&t);
+
+    const row = try testCallRow("Bash", "sleep 4; echo checked");
+    try testing.expectEqualStrings(figures.BLACK_CIRCLE ++ " Bash(sleep 4; echo checked)", row);
+
+    replBeginToolCall(@ptrCast(&state), "Bash", "sleep 4; echo checked");
+    try expectTranscriptLines(&t, &.{ "user line", "", row });
+
+    testToolBlock(&state, "Bash", "sleep 4; echo checked", "checked\n[exit_code=0]");
+    replEndToolCall(@ptrCast(&state), "Bash", "sleep 4; echo checked");
+    // One call row, with its result under it: not a second row.
+    try expectTranscriptLines(&t, &.{ "user line", "", row, "  " ++ figures.CONNECTOR ++ "  checked" });
+    try testing.expectEqual(@as(usize, 0), state.running_call_count);
+}
+
+test "a refused call's row becomes the failed block: the same row, then why" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    replBeginToolCall(@ptrCast(&state), "Bash", "rm -rf build");
+    replEmitToolRefusal(@ptrCast(&state), "Bash", "rm -rf build", "denied by user");
+    replEndToolCall(@ptrCast(&state), "Bash", "rm -rf build");
+    try expectTranscriptLines(&t, &.{
+        figures.BLACK_CIRCLE ++ " Bash(rm -rf build)",
+        "  " ++ figures.CONNECTOR ++ "  " ++ repl_edit_mod.FAILED_MARK ++ " denied",
+    });
+}
+
+test "calls that run together keep their own rows and each block lands on its own" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    replBeginToolCall(@ptrCast(&state), "Grep", "alpha");
+    replBeginToolCall(@ptrCast(&state), "Grep", "beta");
+    const alpha = try testCallRow("Grep", "alpha");
+    const beta = try testCallRow("Grep", "beta");
+    try expectTranscriptLines(&t, &.{ alpha, "", beta });
+
+    testToolBlock(&state, "Grep", "alpha", "a.zig:1:alpha\n");
+    replEndToolCall(@ptrCast(&state), "Grep", "alpha");
+    testToolBlock(&state, "Grep", "beta", "b.zig:2:beta\n");
+    replEndToolCall(@ptrCast(&state), "Grep", "beta");
+
+    // alpha's result is under alpha, beta's under beta, and nothing twice.
+    try testing.expectEqualStrings(alpha, t.lines.items[0]);
+    try testing.expect(std.mem.find(u8, t.lines.items[1], "a.zig") != null or std.mem.find(u8, t.lines.items[1], "1") != null);
+    var alpha_rows: usize = 0;
+    var beta_at: ?usize = null;
+    for (t.lines.items, 0..) |line, i| {
+        if (std.mem.eql(u8, line, alpha)) alpha_rows += 1;
+        if (std.mem.eql(u8, line, beta)) beta_at = i;
+    }
+    try testing.expectEqual(@as(usize, 1), alpha_rows);
+    try testing.expect(beta_at.? > 1);
+    try testing.expectEqualStrings("", t.lines.items[beta_at.? - 1]);
+    try testing.expect(beta_at.? + 1 < t.lines.items.len);
+}
+
+test "the approval question turns the running row sand and gives it back" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    replBeginToolCall(@ptrCast(&state), "Bash", "make install");
+    const row = try testCallRow("Bash", "make install");
+    const pending = showPendingToolCall(&state, "Bash", "make install").?;
+    try testing.expect(pending.running);
+    // Still one row: the call's own, now waiting for a decision.
+    try testing.expectEqual(@as(usize, 1), t.lines.items.len);
+    try testing.expect(std.mem.endsWith(u8, t.lines.items[0], repl_edit_mod.APPROVAL_PENDING_SUFFIX));
+
+    dropPendingToolCall(&state, pending);
+    try expectTranscriptLines(&t, &.{row});
+
+    // Without a running row, the pending row is appended and taken out again.
+    var t2 = UiTranscript.init(testing.allocator, 0);
+    defer t2.deinit(testing.allocator);
+    try t2.appendLine(testing.allocator, "user line");
+    var state2 = testFullscreenState(&t2);
+    const appended = showPendingToolCall(&state2, "Bash", "make install").?;
+    try testing.expect(!appended.running);
+    try testing.expectEqual(@as(usize, 3), t2.lines.items.len);
+    dropPendingToolCall(&state2, appended);
+    try expectTranscriptLines(&t2, &.{"user line"});
+}
+
+test "a call that leaves no block loses its row; so does one the turn never finished" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    try t.appendLine(testing.allocator, "user line");
+    var state = testFullscreenState(&t);
+
+    replBeginToolCall(@ptrCast(&state), "Bash", "true");
+    replEndToolCall(@ptrCast(&state), "Bash", "true");
+    try expectTranscriptLines(&t, &.{"user line"});
+
+    replBeginToolCall(@ptrCast(&state), "Bash", "sleep 100");
+    replBeginToolCall(@ptrCast(&state), "Read", "src/main.zig");
+    finishRunningCalls(&state);
+    try expectTranscriptLines(&t, &.{"user line"});
+    try testing.expectEqual(@as(usize, 0), state.running_call_count);
+}
+
+test "a block of another kind arriving mid-call does not take the call's row" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+
+    replBeginToolCall(@ptrCast(&state), "mcp__docs__search", "{\"q\":\"x\"}");
+    const row = t.lines.items[0];
+    var row_copy: [512]u8 = undefined;
+    @memcpy(row_copy[0..row.len], row);
+    // A server notification while the call runs: a block of its own.
+    testToolBlock(&state, "MCP", "notifications/progress", "{}");
+    try testing.expectEqualStrings(row_copy[0..row.len], t.lines.items[0]);
+    try testing.expectEqual(@as(usize, 1), state.running_call_count);
+    try testing.expect(!state.running_calls[0].done);
+}
+
+test "inline mode keeps no running rows" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    var state = testFullscreenState(&t);
+    state.use_fullscreen = false;
+    try testing.expect(!beginRunningCall(&state, "Bash", "ls"));
+    try testing.expectEqual(@as(usize, 0), t.lines.items.len);
+}
+
+test "UiTranscript.spliceLines replaces a range by lifetime position" {
+    var t = UiTranscript.init(testing.allocator, 0);
+    defer t.deinit(testing.allocator);
+    for ([_][]const u8{ "a", "b", "c" }) |line| try t.appendLine(testing.allocator, line);
+    try testing.expect(try t.spliceLines(testing.allocator, 1, 1, &.{ "b1", "b2" }));
+    try expectTranscriptLines(&t, &.{ "a", "b1", "b2", "c" });
+    try testing.expect(try t.spliceLines(testing.allocator, 0, 2, &.{}));
+    try expectTranscriptLines(&t, &.{ "b2", "c" });
+    try testing.expect(!try t.spliceLines(testing.allocator, 1, 5, &.{"x"}));
+    // A position that has left from the front is not there to replace.
+    t.clear(testing.allocator);
+    try testing.expect(!try t.spliceLines(testing.allocator, 0, 1, &.{"x"}));
 }

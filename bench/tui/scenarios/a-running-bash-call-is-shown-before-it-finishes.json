@@ -1,0 +1,48 @@
+{
+  "id": "a-running-bash-call-is-shown-before-it-finishes",
+  "title": "A tool call that runs without asking is on screen while it runs, not only once it is over",
+  "doc_url": "https://code.claude.com/docs/en/interactive-mode",
+  "notes": "Documented: 'Esc | Interrupt Claude, or close a dialog | Stop the current response or tool call mid-turn so you can redirect', and 'Press Ctrl+B to move a regular Bash tool invocation to the background'. Both act on a tool call while it runs, which the user can only do for a call they can see. The command starts with a token the scenario planted and then sleeps; the token has to be on the screen well before the sleep ends, and the file the command writes last must not exist yet at that moment, so a CLI that paints the call only once it has finished fails. What the finished call looks like afterwards is not asserted: the reference folds it into a one-line summary, which the docs leave open. The command is allowed by a user-scope rule so the call does not wait on a permission question, which would show the call for a different reason; the workspace has a source file so no empty-workspace guard stands between the model and the command.",
+
+  "timeout_sec": 200,
+
+  "setup": {
+    "git_init": true,
+    "files": {"main.py": "print('hello')\n"},
+    "user_settings": {
+      "autoMemoryEnabled": false,
+      "permissions": {"allow": ["Bash"]}
+    }
+  },
+
+  "mock": {
+    "main_loop": {"require_tools": ["Bash"]},
+    "turns": [
+      {"type": "assistant", "text": "Starting the slow command.",
+       "tool_use": [{"id": "toolu_rr_1", "name": "Bash",
+                     "input": {"command": "echo BENCHTUI-RUNROW-38 > /dev/null; sleep 8; printf 'BENCHTUI-RUNROW-DONE-47\\n' > benchtui-runrow-done.txt",
+                               "description": "A slow command"}}],
+       "stop_reason": "tool_use"},
+      {"type": "assistant", "text": "BENCHTUI-RUNROW-TURN-OVER", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "submit", "text": "Run the slow command for me."},
+    {"op": "expect", "value": "BENCHTUI-RUNROW-38", "where": "screen", "timeout_sec": 5},
+    {"op": "expect_no_file", "path": "benchtui-runrow-done.txt"},
+    {"op": "expect_file", "path": "benchtui-runrow-done.txt", "timeout_sec": 90},
+    {"op": "expect", "value": "BENCHTUI-RUNROW-TURN-OVER", "timeout_sec": 60},
+    {"op": "quiet", "seconds": 1.0, "timeout_sec": 30}
+  ],
+
+  "assertions": [
+    {"type": "output_contains", "value": "BENCHTUI-RUNROW-38",
+     "because": "the running call was on the screen"},
+    {"type": "file_contains", "path": "benchtui-runrow-done.txt", "value": "BENCHTUI-RUNROW-DONE-47",
+     "because": "the command ran to completion after being shown"},
+    {"type": "process_running",
+     "because": "the session carried on after the call"}
+  ]
+}

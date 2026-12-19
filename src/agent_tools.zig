@@ -7082,6 +7082,43 @@ pub fn emitToolTraceToReporter(reporter: repl.ProgressReporter, call_name: []con
     }
 }
 
+/// The detail a call's block is titled by: what `emitToolTraceToReporter`
+/// passes for it (the path of an edit, a todo call's items, otherwise
+/// `extractToolDetail`). A slice of `call_args` or of `buf`.
+fn callBlockDetail(buf: []u8, call_name: []const u8, call_args: []const u8) []const u8 {
+    if (matchesToolName(call_name, &.{ "file_edit", "Edit", "edit", "file_write", "Write", "write" })) {
+        return tool_registry.getArg(call_args, "path") orelse tool_registry.getArg(call_args, "file_path") orelse "unknown";
+    }
+    if (matchesToolName(call_name, &.{ "TodoWrite", "todo_write" })) {
+        return tool_registry.getArg(call_args, "items") orelse "";
+    }
+    return extractToolDetail(buf, call_name, call_args);
+}
+
+/// Calls that get no running row: a question is a dialog of its own, and a
+/// mode switch is not work the user waits on.
+fn hasRunningRow(call_name: []const u8) bool {
+    return !isAskUserQuestionTool(call_name) and !isModeControlTool(call_name);
+}
+
+/// The call is about to run: the REPL shows its row from now on, and the
+/// block `emitToolTraceToReporter` (or the refusal) emits for it takes the
+/// row's place.
+pub fn emitToolStartToReporter(reporter: repl.ProgressReporter, call_name: []const u8, call_args: []const u8) void {
+    const begin = reporter.begin_tool_call orelse return;
+    if (!hasRunningRow(call_name)) return;
+    var detail_buf: [256]u8 = undefined;
+    begin(reporter.ctx, call_name, callBlockDetail(&detail_buf, call_name, call_args));
+}
+
+/// The call `emitToolStartToReporter` announced is over.
+pub fn emitToolEndToReporter(reporter: repl.ProgressReporter, call_name: []const u8, call_args: []const u8) void {
+    const end = reporter.end_tool_call orelse return;
+    if (!hasRunningRow(call_name)) return;
+    var detail_buf: [256]u8 = undefined;
+    end(reporter.ctx, call_name, callBlockDetail(&detail_buf, call_name, call_args));
+}
+
 /// A call that did not run (the user denied it, a rule or guard refused it,
 /// its arguments were rejected) still belongs in the transcript: the call
 /// and why it did not run. `output` is what the refusal told the model.
