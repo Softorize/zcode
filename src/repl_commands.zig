@@ -1585,6 +1585,11 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
         return @as(?[]u8, try renderReplModelPickerData(allocator, runtime));
     }
 
+    // The model the next request goes to, for the status line: "provider\nmodel".
+    if (std.mem.eql(u8, command, "__active_model")) {
+        return @as(?[]u8, try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ runtime.active_provider, runtime.active_model }));
+    }
+
     if (std.mem.eql(u8, command, "__rewind_picker_data")) {
         return @as(?[]u8, try renderRewindPickerData(allocator, runtime));
     }
@@ -6260,11 +6265,15 @@ fn handleRewindToHistoryIndex(allocator: std.mem.Allocator, runtime: *AgentRunti
         return allocator.dupe(u8, "rewind failed: selection is not a user prompt");
     }
 
-    const dropped_total = runtime.history.len() - history_index;
     var dropped_assistant: usize = 0;
+    var dropped_user: usize = 0;
     var idx = history_index;
     while (idx < runtime.history.len()) : (idx += 1) {
-        if (runtime.history.at(idx).role == .assistant) dropped_assistant += 1;
+        switch (runtime.history.at(idx).role) {
+            .assistant => dropped_assistant += 1,
+            .user => dropped_user += 1,
+            else => {},
+        }
     }
 
     runtime.history.truncateFrom(history_index);
@@ -6274,11 +6283,13 @@ fn handleRewindToHistoryIndex(allocator: std.mem.Allocator, runtime: *AgentRunti
     const w = out.writer();
     var dropped_buf: [96]u8 = undefined;
     try answer_text.title(w, "Conversation rewound");
-    try answer_text.row(w, "dropped", 7, std.fmt.bufPrint(&dropped_buf, "{d} repl{s}, {d} history entr{s}", .{
+    // Counted in what the user sees: prompts and replies, not the
+    // history's internal entries.
+    try answer_text.row(w, "dropped", 7, std.fmt.bufPrint(&dropped_buf, "{d} prompt{s}, {d} repl{s}", .{
+        dropped_user,
+        if (dropped_user == 1) "" else "s",
         dropped_assistant,
         if (dropped_assistant == 1) "y" else "ies",
-        dropped_total,
-        if (dropped_total == 1) "y" else "ies",
     }) catch "");
     try answer_text.note(w, "it went back to before the prompt you picked; the session snapshot on disk is unchanged");
     return out.toOwnedSlice();
@@ -8700,7 +8711,9 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, fast_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode on: switched to {s} ({d}k context)", .{ fast_model, ctx_win / 1000 }));
+        // A command's answer (core/answer_text.zig): what happened as the
+        // title, the model now in use and the way back as the note.
+        return @as(?[]u8, try std.fmt.allocPrint(allocator, "Fast mode on\n  now using {s} ({d}k context) \xc2\xb7 /fast turns it off", .{ fast_model, ctx_win / 1000 }));
     } else if (!should_enable and is_fast) {
         // Switch to quality model for the current provider
         const quality_model = qualityModelForProvider(runtime.active_provider);
@@ -8708,7 +8721,7 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, quality_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode off: switched to {s} ({d}k context)", .{ quality_model, ctx_win / 1000 }));
+        return @as(?[]u8, try std.fmt.allocPrint(allocator, "Fast mode off\n  now using {s} ({d}k context) \xc2\xb7 /fast turns it on", .{ quality_model, ctx_win / 1000 }));
     }
 
     return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode {s}: {s}", .{ if (is_fast) "on" else "off", runtime.active_model }));

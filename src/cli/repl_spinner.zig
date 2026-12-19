@@ -334,6 +334,13 @@ pub const SpinnerState = struct {
     /// Inline mode: the reply has started writing on the indicator's line,
     /// which was cleared for it first. Guarded by `write_mutex`.
     inline_stream_open: bool = false,
+    /// Inline mode: reply text reached the screen since the turn started or
+    /// since the last tool block, so the turn's closing answer is already
+    /// there and must not be printed a second time. Guarded by `write_mutex`.
+    inline_streamed_text: bool = false,
+    /// Inline mode: the next streamed byte starts a screen line, so it gets
+    /// the reply's gutter. Guarded by `write_mutex`.
+    inline_reply_line_start: bool = true,
     /// A short-lived phrase that replaces the indicator's verb phrase until
     /// `notice_until_ns` (Ctrl+B's "moving the command to the background").
     notice_buf: [96]u8 = @splat(0),
@@ -542,6 +549,8 @@ pub const SpinnerState = struct {
         self.tool_use_count = 0;
         self.stream_transcript_len = 0;
         self.stream_token_count = 0;
+        self.inline_streamed_text = false;
+        self.inline_reply_line_start = true;
         self.live_scroll_offset = 0;
         self.queued_input_len = 0;
         // NOTE: prompt_queue is INTENTIONALLY not cleared here.
@@ -1509,6 +1518,8 @@ pub fn indicatorPhrase(latest: []const u8, out: []u8) IndicatorPhrase {
         return .{ .text = "Waiting for background commands" ++ ELLIPSIS };
     }
     if (std.mem.endsWith(u8, latest, "memories...")) return .{ .text = "Updating memory" ++ ELLIPSIS };
+    // The reply is on screen; what is left is bookkeeping, not the answer.
+    if (std.mem.startsWith(u8, latest, "saving session state")) return .{ .text = "Saving the session" ++ ELLIPSIS };
     if (std.mem.find(u8, latest, "switching to fallback") != null) return .{ .text = "Switching to the fallback model" ++ ELLIPSIS };
     return .{ .text = "Working" ++ ELLIPSIS };
 }
@@ -2630,6 +2641,7 @@ test "the indicator phrase names what is happening and never a model" {
     var buf: [128]u8 = undefined;
     try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("calling model anthropic/claude-sonnet-4-5-20250929", &buf).text);
     try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("capturing user request", &buf).text);
+    try testing.expectEqualStrings("Saving the session\xe2\x80\xa6", indicatorPhrase("saving session state", &buf).text);
     try testing.expectEqualStrings("Working\xe2\x80\xa6", indicatorPhrase("working", &buf).text);
     try testing.expectEqualStrings("Reading calc.py\xe2\x80\xa6", indicatorPhrase("running tool Read: read /tmp/work/src/calc.py", &buf).text);
     try testing.expectEqualStrings("Reading\xe2\x80\xa6", indicatorPhrase("running tool Read: read file", &buf).text);

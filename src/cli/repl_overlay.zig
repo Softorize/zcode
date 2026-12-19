@@ -364,6 +364,9 @@ fn sanitizeText(input: []const u8, out: []u8) []const u8 {
 }
 
 fn readOneByte(fd: std.posix.fd_t) !u8 {
+    // A byte handed back by the prompt's decoder (or by a picker that read
+    // one key too far) comes first, so the two readers never reorder keys.
+    if (repl_input.pendingPushBack().len > 0) return repl_input.readOneByte(fd);
     var byte: [1]u8 = undefined;
     while (true) {
         const n = std.posix.read(fd, &byte) catch |err| switch (err) {
@@ -706,6 +709,19 @@ pub const ApprovalCall = struct {
     /// inside it is shown relative to it.
     cwd: []const u8 = "",
 };
+
+/// What the transcript's call row says in its parentheses for a call that
+/// waits for approval: a shell call's command, a file tool's path, nothing
+/// for the rest.
+pub fn approvalCallDetail(call: ApprovalCall) []const u8 {
+    if (isToolNamed(call.tool_name, &.{ "Bash", "bash", "shell" })) {
+        return std.mem.trim(u8, arg_parse.getArg(call.args, "command") orelse "", " \t\r\n");
+    }
+    if (isToolNamed(call.tool_name, &.{ "Edit", "edit", "file_edit", "Write", "write", "file_write", "Read", "read", "file_read" })) {
+        return arg_parse.primaryPathArg(call.args) orelse "";
+    }
+    return "";
+}
 
 /// Most content rows (command lines or changed lines) an approval shows: the
 /// transcript's edit block stops at the same count.
@@ -2023,7 +2039,7 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&poll_fds, 30) catch 0;
+            const ready = if (repl_input.pendingPushBack().len > 0) 1 else std.posix.poll(&poll_fds, 30) catch 0;
             if (ready == 0) return .{ .event = .cancel, .chord = "escape" };
 
             const second = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
@@ -2035,7 +2051,25 @@ fn readPickerKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !PickerKey {
                 drainStringTerminated(fd);
                 return .{ .event = .none };
             }
-            if (second != '[') return .{ .event = .cancel, .chord = "escape" };
+            // SS3 arrows (`ESC O A` / `ESC O B`), sent by terminals in
+            // application-cursor mode.
+            if (second == 'O') {
+                const final = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
+                return switch (final) {
+                    'A' => .{ .event = .up, .chord = "up" },
+                    'B' => .{ .event = .down, .chord = "down" },
+                    else => .{ .event = .none },
+                };
+            }
+            if (second != '[') {
+                // The Escape was a key of its own and the byte behind it
+                // starts the next one (a fast `esc` then `up` arrives as
+                // `ESC ESC [ A`). Hand it back so whoever reads next -- this
+                // picker or the prompt once the picker closes -- decodes it
+                // whole, instead of the prompt typing the `[A` left over.
+                repl_input.unreadByte(second);
+                return .{ .event = .cancel, .chord = "escape" };
+            }
 
             var seq: [32]u8 = undefined;
             seq[0] = readOneByte(fd) catch return .{ .event = .none };
@@ -2679,7 +2713,7 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&poll_fds, 30) catch 0;
+            const ready = if (repl_input.pendingPushBack().len > 0) 1 else std.posix.poll(&poll_fds, 30) catch 0;
             if (ready == 0) return .{ .event = .cancel, .chord = "escape" };
 
             const second = readOneByte(fd) catch return .{ .event = .cancel, .chord = "escape" };
@@ -2689,7 +2723,12 @@ fn readTranscriptKey(fd: std.posix.fd_t, chord_buf: *[24]u8) !TranscriptKey {
                 drainStringTerminated(fd);
                 return .{ .event = .none };
             }
-            if (second != '[') return .{ .event = .cancel, .chord = "escape" };
+            if (second != '[') {
+                // See readPickerKey: the byte behind a bare Escape is the
+                // next key's, not this one's.
+                repl_input.unreadByte(second);
+                return .{ .event = .cancel, .chord = "escape" };
+            }
 
             var seq: [32]u8 = undefined;
             seq[0] = readOneByte(fd) catch return .{ .event = .none };
@@ -3395,13 +3434,10 @@ fn buildStylePickerPanel(
         var row: usize = 0;
         while (row < visible and start + row < filtered.len) : (row += 1) {
             const item = data.items[filtered[start + row]];
-            const is_current = std.ascii.eqlIgnoreCase(item.name, data.current_style);
+            // Name, then the muted description: no scope or "current"
+            // tag (the subject row already names the current style).
             var summary_buf: [256]u8 = undefined;
-            var desc_buf: [320]u8 = undefined;
-            const desc = std.fmt.bufPrint(&desc_buf, "{s}" ++ repl_panel.HINT_SEP ++ "{s}", .{
-                if (is_current) "current" else styleScopeLabel(item.scope),
-                repl_answer.summary(&summary_buf, item.description, 200),
-            }) catch item.description;
+            const desc = repl_answer.summary(&summary_buf, item.description, 200);
             panel.option(.{ .label = item.name, .description = desc, .label_cells = label_cells, .selected = start + row == selected });
         }
     }
@@ -3413,7 +3449,7 @@ fn buildStylePickerPanel(
 
 const repl_answer = @import("repl_answer.zig");
 
-test "style picker panel: title, current style, aligned options with scope, keys" {
+test "style picker panel: title, current style, aligned options, keys" {
     var items = [_]output_styles.OutputStyle{
         .{ .name = @constCast("default"), .description = @constCast("Default style. More words."), .prompt = @constCast(""), .scope = .builtin, .source_path = @constCast("") },
         .{ .name = @constCast("explanatory"), .description = @constCast("Explains choices."), .prompt = @constCast(""), .scope = .user, .source_path = @constCast("") },
@@ -3429,8 +3465,8 @@ test "style picker panel: title, current style, aligned options with scope, keys
             "Output style\n" ++
             "current: default\n" ++
             "\n" ++
-            "  default      current" ++ repl_panel.HINT_SEP ++ "Default style.\n" ++
-            repl_panel.POINTER ++ " explanatory  user" ++ repl_panel.HINT_SEP ++ "Explains choices.\n" ++
+            "  default      Default style.\n" ++
+            repl_panel.POINTER ++ " explanatory  Explains choices.\n" ++
             "\n" ++
             "enter to select" ++ repl_panel.HINT_SEP ++ "esc to cancel" ++ repl_panel.HINT_SEP ++ "type to filter\n" ++
             rule ++ "\n",
@@ -4321,13 +4357,10 @@ fn buildThemePickerPanel(
 
     var label_cells: usize = 0;
     for (theme_picker_entries) |entry| label_cells = @max(label_cells, entry.label.len);
+    // Name, then the muted description, no "current" tag: the subject row
+    // above already names the current theme.
     for (theme_picker_entries, 0..) |entry, i| {
-        var desc_buf: [64]u8 = undefined;
-        const desc = if (entry.setting == data.current_setting)
-            std.fmt.bufPrint(&desc_buf, "{s}" ++ repl_panel.HINT_SEP ++ "current", .{entry.desc}) catch entry.desc
-        else
-            entry.desc;
-        panel.option(.{ .label = entry.label, .description = desc, .label_cells = label_cells, .selected = i == selected });
+        panel.option(.{ .label = entry.label, .description = entry.desc, .label_cells = label_cells, .selected = i == selected });
     }
 
     if (show_preview) {
@@ -4350,7 +4383,7 @@ test "theme picker panel: title, current theme, seven options in order, preview,
             "current: dark" ++ repl_panel.HINT_SEP ++ "syntax highlighting on\n" ++
             "\n" ++
             "  Auto              follow the terminal\n" ++
-            "  Dark              default" ++ repl_panel.HINT_SEP ++ "current\n" ++
+            "  Dark              default\n" ++
             repl_panel.POINTER ++ " Light             bright\n" ++
             "  Dark Daltonized   colorblind-friendly\n" ++
             "  Light Daltonized  colorblind-friendly\n" ++
@@ -4382,8 +4415,14 @@ fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, 
     const reset = if (st.color) "\x1b[0m" else "";
     var buf: [512]u8 = undefined;
 
-    const prompt = std.fmt.bufPrint(&buf, "  {s}" ++ repl_panel.POINTER ++ "{s} /theme {s}", .{
-        st.sgr(.brand_accent), reset, ui_theme.formatThemeSetting(setting),
+    // The user's message as the transcript paints it: the raised bar with a
+    // muted prompt glyph, out to the panel's edge.
+    const prompt_text = std.fmt.bufPrint(buf[256..], " /theme {s}", .{ui_theme.formatThemeSetting(setting)}) catch "";
+    const bar_cells = 1 + prompt_text.len;
+    const pad = (panel.width -| 2) -| bar_cells;
+    var pad_buf: [256]u8 = @splat(' ');
+    const prompt = std.fmt.bufPrint(buf[0..256], "  {s}{s}" ++ repl_panel.POINTER ++ "{s}{s}{s}{s}", .{
+        st.sgr(.status_bg), st.sgr(.dim), if (st.color) "\x1b[22m" else "", prompt_text, if (st.color) pad_buf[0..@min(pad, pad_buf.len)] else "", reset,
     }) catch "";
     panel.painted(prompt);
 
@@ -4400,14 +4439,14 @@ fn appendThemePreview(panel: *repl_panel.Panel, setting: ui_theme.ThemeSetting, 
     const removed = std.fmt.bufPrint(&buf, "  {s}     12{s} {s}- return 41;{s}", .{ st.sgr(.dim), reset, st.sgr(.removed), reset }) catch "";
     panel.painted(removed);
 
+    // Only the keyword takes a syntax colour, as in the transcript: a number
+    // in sand would borrow the colour that means a decision is needed.
     const code = if (syntax_highlighting)
-        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ {s}{s}return{s}{s} {s}42{s}{s};{s}", .{
+        std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ {s}{s}return{s}{s} 42;{s}", .{
             st.sgr(.dim),          reset,
             st.sgr(.added),        reset,
             st.sgr(.code_keyword), reset,
-            st.sgr(.added),        st.sgr(.code_number),
-            reset,                 st.sgr(.added),
-            reset,
+            st.sgr(.added),        reset,
         }) catch ""
     else
         std.fmt.bufPrint(&buf, "  {s}     12{s} {s}+ return 42;{s}", .{ st.sgr(.dim), reset, st.sgr(.added), reset }) catch "";
@@ -4658,7 +4697,7 @@ fn appendRepeatStr(buf: []u8, pos: *usize, s: []const u8, count: usize) void {
 /// line itself, the composer's two rules and its one search row, plus the
 /// extra input rows a multi-line draft had (blanked while searching).
 fn historySearchOverlayRows(composer_rows: usize) usize {
-    return 3 + @max(composer_rows, 1);
+    return 3 + @max(composer_rows, 1) + HISTORY_MENU_MAX_ROWS;
 }
 
 pub fn runHistorySearchOverlayLoop(
@@ -4730,14 +4769,15 @@ pub fn runHistorySearchOverlayLoop(
     }
 }
 
-/// Brand history search: the search takes the composer's place. Its row
-/// reads `search: ` (muted) and the selected prompt, with the part that
-/// matches what was typed in mint; the status line under it counts the
-/// matches and names the keys. No box, no list.
+/// Brand history search: a menu, like the slash and @ menus. The matching
+/// prompts are rows above the composer -- `❯ prompt` in mint for the
+/// selected one, `  prompt` for the rest, with what was typed in bold --
+/// and the composer keeps its mint `❯`, showing what is typed. The status
+/// line under it counts the matches and names the keys.
 fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, selected: usize, filter: []const u8, bottom_margin_rows: usize) void {
     const rows = terminalRows();
     const cols = terminalCols();
-    if (cols == 0 or rows < 4) return;
+    if (cols < 4 or rows < 4) return;
     const margin = boundedBottomMarginRows(rows, bottom_margin_rows);
     const status_row = if (rows > margin) rows - margin else 1;
     if (status_row < 4) return;
@@ -4748,6 +4788,7 @@ fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, 
     const theme = data.theme;
     const reset = ui_theme.ansi(theme, .reset);
     const muted = ui_theme.ansi(theme, .dim);
+    const bold = ui_theme.ansi(theme, .bold);
     const mint = ui_theme.ansi(theme, .brand_accent);
     const mint_bold = ui_theme.ansi(theme, .brand_accent_bold);
     const mint_dim = ui_theme.ansi(theme, .brand_accent_dim);
@@ -4764,37 +4805,58 @@ fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, 
         appendLiteral(&seq, &pos, "\x1b[2K");
     }
 
+    // The menu. Its height is fixed for the whole search (the most rows it
+    // can need), so a shorter list never leaves stale rows behind.
+    const menu_rows = historySearchMenuRows(data.items.len, top_rule_row);
+    const menu_top = top_rule_row - menu_rows;
+    const shown = @min(filtered.len, menu_rows);
+    const sel = if (filtered.len == 0) 0 else @min(selected, filtered.len - 1);
+    var first: usize = 0;
+    if (sel + 1 > shown) first = sel + 1 - shown;
+    var r: usize = 0;
+    while (r < menu_rows) : (r += 1) {
+        appendCursorTo(&seq, &pos, menu_top + r);
+        appendLiteral(&seq, &pos, "\x1b[2K");
+        // Rows fill from the bottom up, next to the composer.
+        const blank_rows = menu_rows - shown;
+        if (r < blank_rows) continue;
+        const idx = first + (r - blank_rows);
+        if (idx >= filtered.len) continue;
+        var preview_buf: [512]u8 = undefined;
+        const preview = historySearchPreview(preview_buf[0..], data.items[filtered[idx]].prompt);
+        const room = cols -| 2;
+        if (idx == sel) {
+            appendLiteral(&seq, &pos, mint);
+            appendLiteral(&seq, &pos, "\xe2\x9d\xaf ");
+            _ = writeHistorySearchMatch(&seq, &pos, preview, "", room, "", "");
+            appendLiteral(&seq, &pos, reset);
+        } else {
+            appendLiteral(&seq, &pos, "  ");
+            _ = writeHistorySearchMatch(&seq, &pos, preview, filter, room, bold, reset);
+        }
+    }
+
     appendCursorTo(&seq, &pos, top_rule_row);
     appendLiteral(&seq, &pos, "\x1b[2K");
     appendLiteral(&seq, &pos, mint);
     appendRepeatStr(&seq, &pos, "\xe2\x94\x80", cols);
     appendLiteral(&seq, &pos, reset);
 
-    // The search row.
-    const label = "search: ";
+    // The composer row: the mint prompt and what has been typed.
     appendCursorTo(&seq, &pos, search_row);
     appendLiteral(&seq, &pos, "\x1b[2K");
-    appendLiteral(&seq, &pos, muted);
-    appendLiteral(&seq, &pos, label[0..@min(label.len, cols)]);
+    appendLiteral(&seq, &pos, mint_bold);
+    appendLiteral(&seq, &pos, "\xe2\x9d\xaf");
     appendLiteral(&seq, &pos, reset);
-    var cursor_col: usize = @min(label.len, cols) + 1;
-    const room = cols -| label.len -| 1;
-    if (filtered.len == 0) {
-        const typed = historySearchClip(filter, room);
-        appendLiteral(&seq, &pos, typed);
-        cursor_col += historySearchCells(typed);
-        const no_match = "  no matching prompt";
-        const left = room -| historySearchCells(typed);
-        if (left > no_match.len) {
-            appendLiteral(&seq, &pos, muted);
-            appendLiteral(&seq, &pos, no_match);
-            appendLiteral(&seq, &pos, reset);
-        }
-    } else {
-        const item = data.items[filtered[@min(selected, filtered.len - 1)]];
-        var preview_buf: [512]u8 = undefined;
-        const preview = historySearchPreview(preview_buf[0..], item.prompt);
-        cursor_col += writeHistorySearchMatch(&seq, &pos, preview, filter, room, mint_bold, reset);
+    appendLiteral(&seq, &pos, " ");
+    const typed = historySearchClip(filter, cols -| 3);
+    appendLiteral(&seq, &pos, typed);
+    const cursor_col: usize = 3 + historySearchCells(typed);
+    if (filter.len == 0) {
+        const placeholder = "search earlier prompts";
+        appendLiteral(&seq, &pos, muted);
+        appendLiteral(&seq, &pos, historySearchClip(placeholder, cols -| 3));
+        appendLiteral(&seq, &pos, reset);
     }
 
     appendCursorTo(&seq, &pos, bottom_rule_row);
@@ -4810,15 +4872,15 @@ fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, 
     const count = if (filtered.len == 0)
         "no match"
     else
-        std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ @min(selected, filtered.len - 1) + 1, filtered.len }) catch "";
+        std.fmt.bufPrint(&count_buf, "{d} of {d}", .{ sel + 1, filtered.len }) catch "";
     const keys = if (filtered.len == 0)
-        [_][]const u8{ "backspace to edit", "ctrl+c cancel", "" }
+        [_][]const u8{ "backspace to edit", "esc to cancel", "" }
     else
-        [_][]const u8{ "ctrl+r older", "enter use", "ctrl+c cancel" };
+        [_][]const u8{ "ctrl+r older", "enter to use", "esc to cancel" };
     appendLiteral(&seq, &pos, muted);
-    const shown = historySearchClip(count, cols);
-    appendLiteral(&seq, &pos, shown);
-    var used = historySearchCells(shown);
+    const count_shown = historySearchClip(count, cols);
+    appendLiteral(&seq, &pos, count_shown);
+    var used = historySearchCells(count_shown);
     // Each key hint goes on whole or not at all.
     for (keys) |piece| {
         if (piece.len == 0) continue;
@@ -4834,6 +4896,33 @@ fn renderHistorySearchOverlay(data: HistorySearchData, filtered: []const usize, 
     var col_buf: [16]u8 = undefined;
     appendLiteral(&seq, &pos, std.fmt.bufPrint(&col_buf, "\x1b[{d}G", .{@min(cursor_col, cols)}) catch "");
     _ = std.c.write(std.Io.File.stdout().handle, (seq[0..pos]).ptr, (seq[0..pos]).len);
+}
+
+/// The history menu's height: one row per earlier prompt, at most
+/// `HISTORY_MENU_MAX_ROWS`, and never past the top of the screen.
+const HISTORY_MENU_MAX_ROWS: usize = 5;
+fn historySearchMenuRows(item_count: usize, top_rule_row: usize) usize {
+    return @min(@min(item_count, HISTORY_MENU_MAX_ROWS), top_rule_row -| 1);
+}
+
+test "a picker's Escape hands back the key typed right after it" {
+    // `esc` then `up`, fast: ESC ESC [ A in one burst. The first read is the
+    // Escape; the up key is read whole after it, nothing typed into the draft.
+    repl_input.clearPushBack();
+    defer repl_input.clearPushBack();
+    repl_input.pushBackBytes("\x1b\x1b[A");
+    var chord_buf: [24]u8 = undefined;
+    const first = try readPickerKey(-1, &chord_buf);
+    try std.testing.expectEqual(PickerEvent.cancel, first.event);
+    const second = try readPickerKey(-1, &chord_buf);
+    try std.testing.expectEqual(PickerEvent.up, second.event);
+    try std.testing.expectEqual(@as(usize, 0), repl_input.pendingPushBack().len);
+}
+
+test "history search menu: one row per prompt, at most five, never off screen" {
+    try std.testing.expectEqual(@as(usize, 2), historySearchMenuRows(2, 30));
+    try std.testing.expectEqual(@as(usize, 5), historySearchMenuRows(40, 30));
+    try std.testing.expectEqual(@as(usize, 2), historySearchMenuRows(40, 3));
 }
 
 /// Cells `text` takes, one per codepoint (prompt previews are flattened to

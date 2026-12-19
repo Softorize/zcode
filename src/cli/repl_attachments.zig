@@ -261,8 +261,8 @@ pub fn formatDisplayToken(raw_token: []const u8, token: Token, store: ?*const St
         return out[0..1];
     }
     if (width == 2) {
-        out[0] = '[';
-        out[1] = ']';
+        out[0] = ' ';
+        out[1] = ' ';
         return out[0..2];
     }
 
@@ -275,19 +275,15 @@ pub fn formatDisplayToken(raw_token: []const u8, token: Token, store: ?*const St
         }
         break :blk chipLabel(token.kind, ordinal, label_buf[0..]);
     };
+    // A chip, not a tag: the label padded with a space each side (the
+    // composer paints it on the raised background), no brackets.
     const inner = width - 2;
     const used_label = if (label.len > inner) label[0..inner] else label;
 
-    out[0] = '[';
+    out[0] = ' ';
     if (used_label.len > 0) @memcpy(out[1 .. 1 + used_label.len], used_label);
     var fill_start = 1 + used_label.len;
-    while (fill_start < width - 1) : (fill_start += 1) {
-        out[fill_start] = switch (token.kind) {
-            .image => '=',
-            .pasted_text => '-',
-        };
-    }
-    out[width - 1] = ']';
+    while (fill_start < width) : (fill_start += 1) out[fill_start] = ' ';
     return out[0..width];
 }
 
@@ -447,8 +443,8 @@ test "formatDisplayToken preserves width" {
     const token = tokenAt(raw, 2).?;
     const display = formatDisplayToken(raw, token, null, 2, out[0..]);
     try testing.expectEqual(raw.len, display.len);
-    try testing.expectEqual(@as(u8, '['), display[0]);
-    try testing.expectEqual(@as(u8, ']'), display[display.len - 1]);
+    // No bracket tag: the label with a space each side.
+    try testing.expectEqualStrings(" Image #2  ", display);
 }
 
 test "compilePrompt expands structured attachment tokens to file mentions" {

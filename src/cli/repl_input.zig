@@ -856,7 +856,7 @@ fn unreadBytes(bytes: []const u8) void {
     pushback_pos = 0;
 }
 
-fn unreadByte(byte: u8) void {
+pub fn unreadByte(byte: u8) void {
     unreadBytes(&[_]u8{byte});
 }
 

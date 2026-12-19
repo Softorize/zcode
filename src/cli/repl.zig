@@ -300,6 +300,9 @@ pub const Options = struct {
     prompt_strip_selection: ?usize = null,
     footer_rows: []const repl_footer_mod.Row = &.{},
     footer_row_selection: ?usize = null,
+    /// The user closed the slash/@ menu with Esc; nothing may paint one for
+    /// this draft.
+    suggestion_menu_dismissed: bool = false,
     attachment_store: ?*const repl_attachments_mod.Store = null,
     reference_suggestions: []const ReferenceSuggestion = &.{},
     reference_suggestion_selection: usize = 0,
@@ -492,8 +495,17 @@ fn replApprovalPrompt(ctx: *anyopaque, message: []const u8) !types.ApprovalRespo
         null;
 
     const decision = if (ui.use_fullscreen) blk: {
+        // The call the dialog asks about stands in the transcript above it.
+        const pending_mark: ?usize = if (call) |c|
+            repl_agent_mod.showPendingToolCall(ui.spinner_state, c.tool_name, repl_overlay_mod.approvalCallDetail(c))
+        else
+            null;
         redrawFrameMidTurn(ui.spinner_state);
-        const d = try repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available);
+        const d = repl_overlay_mod.runApprovalOverlayLoopWithCall(message, call, ui.bottom_margin_rows, ui.permission_mode, ui.bypass_available) catch |err| {
+            if (pending_mark) |mark| repl_agent_mod.clearPendingToolCall(ui.spinner_state, mark);
+            return err;
+        };
+        if (pending_mark) |mark| repl_agent_mod.clearPendingToolCall(ui.spinner_state, mark);
         redrawFrameMidTurn(ui.spinner_state);
         break :blk d;
     } else try repl_overlay_mod.runInlineApprovalPrompt(message);
@@ -1216,7 +1228,16 @@ fn appendSlashCommandOutput(allocator: std.mem.Allocator, transcript: *UiTranscr
 
 fn isModelReplyCommand(command: []const u8) bool {
     return std.mem.eql(u8, command, "/init") or std.mem.eql(u8, command, "/review") or
-        std.mem.startsWith(u8, command, "/review ");
+        std.mem.startsWith(u8, command, "/review ") or
+        // /statusline hands the model a prompt too, and answers with its reply.
+        std.mem.eql(u8, command, "/statusline") or std.mem.startsWith(u8, command, "/statusline ");
+}
+
+test "commands that answer with the model's reply" {
+    try std.testing.expect(isModelReplyCommand("/statusline"));
+    try std.testing.expect(isModelReplyCommand("/statusline show the branch"));
+    try std.testing.expect(isModelReplyCommand("/review"));
+    try std.testing.expect(!isModelReplyCommand("/status"));
 }
 
 /// A short answer of the `core/answer_text.zig` shape -- a title and notes
@@ -1330,6 +1351,128 @@ fn appendTranscriptSectionText(allocator: std.mem.Allocator, transcript: *UiTran
     try transcript.appendText(allocator, text);
 }
 
+/// Inline mode: the terminal echoed what was typed after the `❯` prompt. Put
+/// the transcript's user-message bar over that echo, with one blank row
+/// under it, so the inline conversation reads like the fullscreen one.
+/// Only when both ends are a terminal (piped input is never echoed) and
+/// colour is on (the bar is a background colour).
+fn rewriteInlineEcho(writer: anytype, typed: []const u8, line: []const u8, options: Options) !void {
+    if (!shouldUseColor(options)) return;
+    if (std.c.isatty(std.Io.File.stdin().handle) == 0 or std.c.isatty(std.Io.File.stdout().handle) == 0) return;
+    const cols = repl_spinner_mod.terminalCols();
+    if (cols < 4) return;
+    const rows = inlineEchoRows(typed, cols);
+    var seq_buf: [32]u8 = undefined;
+    try writer.writeAll(std.fmt.bufPrint(&seq_buf, "\x1b[{d}A\r\x1b[J", .{rows}) catch return);
+    try repl_render_mod.writeUserMessageBar(writer, line, cols, options);
+    try writer.writeByte('\n');
+}
+
+/// The status line's answer to a command zcode does not have: which one, and
+/// where the commands are listed.
+fn unknownCommandNotice(buf: []u8, line: []const u8) []const u8 {
+    const name = std.mem.sliceTo(std.mem.trim(u8, line, " \t"), ' ');
+    const shown = if (name.len > 48) name[0..48] else name;
+    return std.fmt.bufPrint(buf, "{s} is not a zcode command \xc2\xb7 / lists commands", .{shown}) catch "unknown command \xc2\xb7 / lists commands";
+}
+
+test "an unknown command's notice names it and says where the commands are" {
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("/todos is not a zcode command \xc2\xb7 / lists commands", unknownCommandNotice(&buf, "/todos"));
+    try std.testing.expectEqualStrings("/todos is not a zcode command \xc2\xb7 / lists commands", unknownCommandNotice(&buf, "/todos extra args"));
+}
+
+/// What the transcript says when a plan review is closed without approving:
+/// what happened, then what to do next. Hangs under the plan's reply.
+const PLAN_NOT_APPROVED_NOTE = "  " ++ figures.CONNECTOR ++ "  plan not approved " ++ "\xc2\xb7" ++ " ask for changes, or plan again";
+
+/// `path` shown relative to `workspace` when it lies inside it.
+fn workspaceRelativePath(path: []const u8, workspace: []const u8) []const u8 {
+    if (workspace.len == 0 or !std.mem.startsWith(u8, path, workspace)) return path;
+    const rest = path[workspace.len..];
+    if (rest.len > 1 and rest[0] == '/') return rest[1..];
+    return path;
+}
+
+test "plan paths read relative to the workspace" {
+    try std.testing.expectEqualStrings(".zcode/plans/a.md", workspaceRelativePath("/w/p/.zcode/plans/a.md", "/w/p"));
+    try std.testing.expectEqualStrings("/elsewhere/a.md", workspaceRelativePath("/elsewhere/a.md", "/w/p"));
+    try std.testing.expectEqualStrings("/w/pq/a.md", workspaceRelativePath("/w/pq/a.md", "/w/p"));
+}
+
+/// Inline mode: a reply that did not stream, in the reply's shape -- a bold
+/// `● ` before its first line, two cells of hanging indent on the rest.
+fn writeInlineReplyText(allocator: std.mem.Allocator, writer: anytype, text: []const u8, options: Options) !void {
+    var styled: std.Io.Writer.Allocating = .init(allocator);
+    defer styled.deinit();
+    try writeStyledText(&styled.writer, text, options);
+    const body = std.mem.trimEnd(u8, styled.written(), "\n");
+    var bullet_pending = true;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |row| {
+        var plain_buf: [512]u8 = undefined;
+        const visible = if (row.len <= plain_buf.len) repl_markdown_mod.stripAnsiInto(&plain_buf, row) else row;
+        if (std.mem.trim(u8, visible, " \t\r").len > 0) {
+            if (bullet_pending) {
+                bullet_pending = false;
+                if (shouldUseColor(options)) try writer.writeAll(ANSI_BOLD ++ figures.BLACK_CIRCLE ++ ANSI_RESET ++ " ") else try writer.writeAll(figures.BLACK_CIRCLE ++ " ");
+            } else {
+                try writer.writeAll("  ");
+            }
+        }
+        try writer.writeAll(row);
+        try writer.writeByte('\n');
+    }
+}
+
+/// Screen rows the terminal used to echo `❯ ` and `typed` at `cols` columns.
+fn inlineEchoRows(typed: []const u8, cols: usize) usize {
+    const cells = 2 + (std.unicode.utf8CountCodepoints(typed) catch typed.len);
+    return @max(@as(usize, 1), (cells + cols - 1) / @max(cols, 1));
+}
+
+test "inline echo rows count the prompt and the wrap" {
+    try std.testing.expectEqual(@as(usize, 1), inlineEchoRows("hi", 80));
+    try std.testing.expectEqual(@as(usize, 1), inlineEchoRows("", 80));
+    try std.testing.expectEqual(@as(usize, 2), inlineEchoRows("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 80));
+}
+
+/// A `!cmd` run, as the transcript shows it: the same `● Bash(cmd)` call
+/// row and `  └  output` result rows a shell call the model made gets,
+/// one blank row above it. Stored plain; the renderer paints the shape.
+fn appendBashInputBlock(allocator: std.mem.Allocator, transcript: *UiTranscript, command: []const u8, stdout: []const u8, stderr: []const u8) !void {
+    const err_text = std.mem.trim(u8, stderr, " \t\r\n");
+    const output = if (err_text.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}\n[stderr]\n{s}\n", .{ stdout, err_text })
+    else
+        try allocator.dupe(u8, stdout);
+    defer allocator.free(output);
+    var block_buf: [8192]u8 = undefined;
+    const block = repl_edit_mod.formatToolOutputBlock(&block_buf, "Bash", command, output);
+    if (block.len == 0) return;
+    repl_agent_mod.separateTranscriptBlock(transcript, allocator);
+    var it = std.mem.splitScalar(u8, block, '\n');
+    while (it.next()) |row| {
+        if (row.len == 0) continue;
+        var clean_buf: [2048]u8 = undefined;
+        if (row.len > clean_buf.len) continue;
+        try transcript.appendLine(allocator, repl_markdown_mod.stripAnsiInto(&clean_buf, row));
+    }
+}
+
+test "a !cmd run shows as a Bash call with its output under it" {
+    const allocator = std.testing.allocator;
+    var transcript = UiTranscript.init(allocator, 100);
+    defer transcript.deinit(allocator);
+    try transcript.appendLine(allocator, "you said");
+    try appendBashInputBlock(allocator, &transcript, "echo hi-from-shell", "hi-from-shell\n", "");
+    const lines = transcript.lines.items;
+    try std.testing.expectEqualStrings("", lines[1]);
+    try std.testing.expect(std.mem.startsWith(u8, lines[2], (comptime figures.toolCallGlyph()) ++ " Bash(echo hi-from-shell)"));
+    try std.testing.expectEqualStrings(repl_edit_mod.RESULT_FIRST_PREFIX ++ "hi-from-shell", lines[3]);
+    for (lines) |line| try std.testing.expect(std.mem.indexOf(u8, line, "bash-") == null);
+}
+
 fn appendAssistantTranscriptOutput(allocator: std.mem.Allocator, transcript: *UiTranscript, text: []const u8) !void {
     // Shared with the one-shot render path in main.zig so both modes
     // apply the same envelope-stripping discipline. Returns an empty
@@ -1373,9 +1516,12 @@ fn appendThinkingIndicator(
     // transcript will discard. The renderer applies its own styling.
     thinking_render.renderThinkingCollapsed(&w, false) catch return;
     // Its own block: a blank row above it, and no trailing blank line of
-    // its own (the reply below brings its separator).
+    // its own (the reply below brings its separator). With the reasoning
+    // shown under it, the header is just its title: an "expand" hint over
+    // text that is already there pointed at a key that had nothing to do.
     repl_agent_mod.separateTranscriptBlock(transcript, allocator);
-    transcript.appendLine(allocator, std.mem.trimEnd(u8, w.buffered(), "\r\n")) catch return;
+    const header = if (show_full) repl_render_mod.THINKING_HEADER else std.mem.trimEnd(u8, w.buffered(), "\r\n");
+    transcript.appendLine(allocator, header) catch return;
 
     if (show_full) {
         // The full block can be long; render line-by-line straight into
@@ -3567,6 +3713,44 @@ fn fetchCompactFooterState(
     return out[0..take];
 }
 
+/// Point the status line's model (and provider) at the runtime's active
+/// one. Left as it was when the runtime cannot say.
+fn refreshStatusModel(allocator: std.mem.Allocator, handler: Handler, options: *Options, model_buf: []u8, provider_buf: []u8) void {
+    const cmd_cb = handler.command orelse return;
+    const maybe_output = cmd_cb(handler.ctx, allocator, "__active_model") catch return;
+    const raw = maybe_output orelse return;
+    defer allocator.free(raw);
+    const active = parseActiveModel(raw) orelse return;
+    if (active.model.len > model_buf.len or active.provider.len > provider_buf.len) return;
+    if (!std.mem.eql(u8, options.status_model, active.model)) {
+        @memcpy(model_buf[0..active.model.len], active.model);
+        options.status_model = model_buf[0..active.model.len];
+    }
+    if (!std.mem.eql(u8, options.status_provider, active.provider)) {
+        @memcpy(provider_buf[0..active.provider.len], active.provider);
+        options.status_provider = provider_buf[0..active.provider.len];
+    }
+}
+
+/// "provider\nmodel" (the `__active_model` answer), split; null when either
+/// half is missing.
+fn parseActiveModel(raw: []const u8) ?struct { provider: []const u8, model: []const u8 } {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return null;
+    const provider = std.mem.trim(u8, trimmed[0..nl], " \t\r");
+    const model = std.mem.trim(u8, trimmed[nl + 1 ..], " \t\r");
+    if (provider.len == 0 or model.len == 0) return null;
+    return .{ .provider = provider, .model = model };
+}
+
+test "the status line's model follows the runtime's answer" {
+    const active = parseActiveModel("local\nqwen2.5-coder\n").?;
+    try std.testing.expectEqualStrings("local", active.provider);
+    try std.testing.expectEqualStrings("qwen2.5-coder", active.model);
+    try std.testing.expect(parseActiveModel("anthropic") == null);
+    try std.testing.expect(parseActiveModel("\nmodel") == null);
+}
+
 fn copyTrimmedInto(out: []u8, raw: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or out.len == 0) return "";
@@ -3820,6 +4004,31 @@ fn appendCommandFooterRows(
     if (suggestions.len > 0) {
         footer_rows.selected_index = start_index + @min(selection, suggestions.len - 1);
     }
+}
+
+/// The key a dismissed suggestion menu is remembered by: the draft it was
+/// closed on.
+fn suggestionMenuKey(input: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x6d656e75, input);
+}
+
+/// Whether the slash/@ menu the user closed with Esc should stay closed:
+/// true while the draft is still the one it was closed on. Any edit forgets
+/// the dismissal, so typing opens the menu again.
+fn suggestionMenuStillDismissed(dismissed: *?u64, input: []const u8) bool {
+    const key = dismissed.* orelse return false;
+    if (key == suggestionMenuKey(input)) return true;
+    dismissed.* = null;
+    return false;
+}
+
+test "an Esc-closed suggestion menu stays closed until the draft changes" {
+    var dismissed: ?u64 = suggestionMenuKey("/mo");
+    try std.testing.expect(suggestionMenuStillDismissed(&dismissed, "/mo"));
+    try std.testing.expect(suggestionMenuStillDismissed(&dismissed, "/mo"));
+    try std.testing.expect(!suggestionMenuStillDismissed(&dismissed, "/mod"));
+    try std.testing.expectEqual(@as(?u64, null), dismissed);
+    try std.testing.expect(!suggestionMenuStillDismissed(&dismissed, "/mo"));
 }
 
 fn syncCommandSuggestionSelection(suggestions: *const CommandSuggestionSet, selection: *usize, touched: *bool) usize {
@@ -4603,7 +4812,12 @@ fn runRewindSelectorUi(
     try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor.*);
     try replaceInputFromPromptText(allocator, input_buf, input_cursor, attachments, selected.prompt);
     prompt_history.resetBrowse(allocator);
-    setHint(input_hint_buf, input_hint_len, "rewind restored the selected prompt into the editor");
+    // The composer shows the restored prompt; the status line keeps its
+    // model and branch instead of saying so. The turns the rewind dropped
+    // leave the screen too, so it shows the conversation that is left.
+    _ = input_hint_buf;
+    clearHint(input_hint_len);
+    dropRewoundTurns(allocator, transcript, selected.prompt);
 
     if (maybe_output) |output| {
         defer allocator.free(output);
@@ -4613,6 +4827,80 @@ fn runRewindSelectorUi(
     }
 
     try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
+}
+
+/// Take the rewound conversation off the screen: everything from the user
+/// message the rewind went back to (its last occurrence) onwards. Nothing
+/// is dropped when that message is no longer in the transcript.
+fn dropRewoundTurns(allocator: std.mem.Allocator, transcript: *UiTranscript, prompt: []const u8) void {
+    const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+    const first = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
+    if (first.len == 0) return;
+    const items = transcript.lines.items;
+    var i = items.len;
+    while (i > 0) {
+        i -= 1;
+        if (!std.mem.eql(u8, items[i], repl_render_mod.transcriptUserBlockStartMarker())) continue;
+        if (i + 1 >= items.len or !std.mem.eql(u8, std.mem.trimEnd(u8, items[i + 1], " \r"), first)) continue;
+        var cut = i;
+        if (cut > 0 and parseTranscriptDividerLabelLocal(items[cut - 1]) != null) cut -= 1;
+        while (cut > 0 and items[cut - 1].len == 0) cut -= 1;
+        // The `/rewind` the user typed stays: it is what the answer below
+        // it answers. Only the turns it went back over leave.
+        var keep_from = items.len;
+        var j = items.len;
+        while (j > i + 1) {
+            j -= 1;
+            if (!std.mem.eql(u8, items[j], repl_render_mod.transcriptUserBlockStartMarker())) continue;
+            if (j + 1 < items.len and std.mem.startsWith(u8, items[j + 1], "/rewind")) {
+                keep_from = j;
+                if (keep_from > 0 and parseTranscriptDividerLabelLocal(items[keep_from - 1]) != null) keep_from -= 1;
+            }
+            break;
+        }
+        var kept: std.ArrayList([]u8) = .empty;
+        defer {
+            for (kept.items) |line| allocator.free(line);
+            kept.deinit(allocator);
+        }
+        for (items[keep_from..]) |line| {
+            const copy = allocator.dupe(u8, line) catch return;
+            kept.append(allocator, copy) catch {
+                allocator.free(copy);
+                return;
+            };
+        }
+        transcript.truncateTo(allocator, transcript.evicted + cut);
+        for (kept.items) |line| transcript.appendLine(allocator, line) catch return;
+        return;
+    }
+}
+
+test "a rewind takes the dropped turns off the screen" {
+    const allocator = std.testing.allocator;
+    var transcript = UiTranscript.init(allocator, 100);
+    defer transcript.deinit(allocator);
+    try appendInputLine(allocator, &transcript, ">", "first", false);
+    try transcript.appendLine(allocator, "first answer");
+    try appendInputLine(allocator, &transcript, ">", "second", false);
+    try transcript.appendLine(allocator, "second answer");
+    try appendInputLine(allocator, &transcript, ">", "/rewind", false);
+    dropRewoundTurns(allocator, &transcript, "second");
+    // What is left: the first turn, then the /rewind echo the answer hangs
+    // under. The second turn is gone.
+    for (transcript.lines.items) |line| {
+        try std.testing.expect(!std.mem.eql(u8, line, "second"));
+        try std.testing.expect(!std.mem.eql(u8, line, "second answer"));
+    }
+    const lines = transcript.lines.items;
+    try std.testing.expectEqualStrings("/rewind", lines[lines.len - 2]);
+    const joined = try std.mem.join(allocator, "\n", lines);
+    defer allocator.free(joined);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "first answer") != null);
+    // A prompt that is not on screen leaves the transcript alone.
+    const before = transcript.lines.items.len;
+    dropRewoundTurns(allocator, &transcript, "never typed");
+    try std.testing.expectEqual(before, transcript.lines.items.len);
 }
 
 /// What a rewind did, as an answer. The conversation-only rewind already
@@ -5546,9 +5834,10 @@ fn runModelPickerUi(
                 try transcript.appendLine(allocator, "model switched");
             }
         } else {
+            // A command's answer: bold title, muted note.
             var kept_buf: [320]u8 = undefined;
-            const kept = std.fmt.bufPrint(&kept_buf, "model unchanged: {s}", .{picker.active_model}) catch "model unchanged";
-            try transcript.appendLine(allocator, kept);
+            const kept = std.fmt.bufPrint(&kept_buf, "{s} is still in use", .{picker.active_model}) catch "the model is still in use";
+            try appendAnswerNotes(allocator, transcript, "Model unchanged", &.{kept});
         }
 
         try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
@@ -5684,9 +5973,9 @@ fn runThemePickerUi(
         if (result.setting == before_setting and result.syntax_highlighting == before_syntax) {
             try transcript.appendLine(allocator, "theme unchanged");
         }
-    } else {
-        try transcript.appendLine(allocator, "theme change canceled");
     }
+    // Closed with esc: nothing changed and nothing is said, as with the
+    // other pickers.
 
     try renderFullScreen(writer, transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len.*], mode, options.*);
 }
@@ -6392,8 +6681,9 @@ fn appendWelcomeBanner(allocator: std.mem.Allocator, transcript: *UiTranscript, 
     if (options.status_workspace.len > 0 and onboarding_mod.shouldShowProjectOnboarding(allocator, options.status_workspace)) {
         onboarding_mod.incrementSeenCount(allocator, options.status_workspace);
     }
-
-    try transcript.appendLine(allocator, "");
+    // No blank row of its own under the banner: the block that follows
+    // brings one (the first user message's bar, a notice), so there is
+    // exactly one between them.
 }
 
 /// Render the launch dashboard into the fullscreen transcript. It follows
@@ -6556,8 +6846,8 @@ fn appendReleaseNotesOnStartup(allocator: std.mem.Allocator, transcript: *UiTran
         changelog_mod.stripBuildMetadata(options.app_version),
     }) catch return;
     defer allocator.free(line);
-    transcript.appendLine(allocator, line) catch {};
     transcript.appendLine(allocator, "") catch {};
+    transcript.appendLine(allocator, line) catch {};
 }
 
 /// Write the startup release-notes notice to the non-fullscreen / piped
@@ -6669,20 +6959,25 @@ fn writeWelcomeHeader(allocator: std.mem.Allocator, writer: anytype, options: Op
     defer for (lines) |line| allocator.free(line);
 
     try writer.writeAll("\n");
-    const row_is_bold = [3]bool{ true, false, false };
+    // Laid out like the fullscreen banner: one cell in, the mint mark, then
+    // `zcode` bold with the version muted, and the muted model and cwd rows.
     for (0..3) |i| {
         const glyph_row = figures.CONDENSED_LOGO_ROWS[i];
         if (color) {
-            try writer.print("  {s}{s}{s}  {s}{s}{s}\n", .{
+            const name_len: usize = if (i == 0) (std.mem.indexOfScalar(u8, lines[i], ' ') orelse lines[i].len) else 0;
+            try writer.print(" {s}{s}{s}  {s}{s}{s}{s}{s}{s}\n", .{
                 repl_markdown_mod.brandAccentAnsi(options),
                 glyph_row,
                 ANSI_RESET,
-                if (row_is_bold[i]) ANSI_BOLD else ANSI_DIM,
-                lines[i],
+                ANSI_BOLD,
+                lines[i][0..name_len],
+                ANSI_RESET,
+                ANSI_DIM,
+                lines[i][name_len..],
                 ANSI_RESET,
             });
         } else {
-            try writer.print("  {s}  {s}\n", .{ glyph_row, lines[i] });
+            try writer.print(" {s}  {s}\n", .{ glyph_row, lines[i] });
         }
     }
 
@@ -7012,17 +7307,19 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     defer @import("../core/prevent_sleep.zig").forceStopPreventSleep();
 
     // Small-terminal check: fullscreen + overlays need at least
-    // ~60x20 to render without corruption. Below that we silently
+    // ~40x16 to render without corruption. Below that we silently
     // downgrade to the inline / non-fullscreen UI so the user gets
     // a readable session instead of ANSI noise. The warning goes
     // out via std.log so it's visible under --verbose but doesn't
     // clutter the banner on normal runs.
-    const MIN_COLS: usize = 60;
-    const MIN_ROWS: usize = 20;
+    // The brand frame (banner, transcript, composer with both rules, status
+    // line) lays out down to 40x16; a 50-column split pane keeps it.
+    const MIN_COLS: usize = 40;
+    const MIN_ROWS: usize = 16;
     const cols_now = terminalCols();
     const rows_now = terminalRows();
     if ((cols_now > 0 and cols_now < MIN_COLS) or (rows_now > 0 and rows_now < MIN_ROWS)) {
-        std.log.warn("zcode: terminal is {d}x{d}; fullscreen UI needs at least {d}x{d}. Falling back to inline mode.", .{ cols_now, rows_now, MIN_COLS, MIN_ROWS });
+        std.log.info("zcode: terminal is {d}x{d}; fullscreen UI needs at least {d}x{d}. Falling back to inline mode.", .{ cols_now, rows_now, MIN_COLS, MIN_ROWS });
         options.enable_fullscreen = false;
         options.enable_alt_screen = false;
         options.enable_synchronized_output = false;
@@ -7143,6 +7440,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     var reference_suggestion_selection: usize = 0;
     var reference_suggestion_selection_touched = false;
     var starter_suggestion_selection: usize = 0;
+    // Esc closes an open slash or @ menu: the draft it was closed on is
+    // remembered (as a hash) and the menu stays shut until the draft changes.
+    var suggestion_menu_dismissed: ?u64 = null;
+    var status_model_buf: [160]u8 = undefined;
+    var status_provider_buf: [64]u8 = undefined;
     var runtime_hint_buf: [320]u8 = undefined;
     var runtime_hint_len: usize = 0;
     setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
@@ -7344,6 +7646,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 // (Shift+Tab in the idle composer, or inside the approval
                 // overlay via the shared pointer, can change it between ticks).
                 options.live_permission_mode = permission_mode;
+                // The status line names the model the next request goes to,
+                // which /model, /fast and the model picker can change.
+                refreshStatusModel(allocator, handler, &options, &status_model_buf, &status_provider_buf);
                 var merged_hint_buf: [320]u8 = undefined;
                 var default_input_hint_buf: [128]u8 = undefined;
                 const live_input_hint = if (input_hint_len > 0)
@@ -7361,7 +7666,8 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     file_suggestion_data = repl_quick_open_mod.buildData(allocator, options.status_workspace, 8000) catch null;
                 }
 
-                const reference_suggestions = collectReferenceSuggestions(
+                const menu_dismissed = suggestionMenuStillDismissed(&suggestion_menu_dismissed, input_buf.items());
+                const reference_suggestions = if (menu_dismissed) ReferenceSuggestions{} else collectReferenceSuggestions(
                     if (file_suggestion_data) |data| data.items else &.{},
                     &dynamic_reference_suggestions,
                     input_buf.items(),
@@ -7464,7 +7770,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_mcp");
                     dynamic_command_suggestions.appendFromCommand(allocator, handler, "__prompt_suggestion_shell_bins");
                 }
-                const command_suggestions = collectCommandSuggestions(input_buf.items(), &dynamic_command_suggestions);
+                const command_suggestions = if (menu_dismissed) CommandSuggestionSet{} else collectCommandSuggestions(input_buf.items(), &dynamic_command_suggestions);
                 const slash_suggestion_count = syncCommandSuggestionSelection(
                     &command_suggestions,
                     &slash_suggestion_selection,
@@ -7515,6 +7821,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 options.prompt_strip_selection = prompt_surface_selection;
                 options.footer_rows = footer_rows.visible();
                 options.footer_row_selection = footer_rows.selected_index;
+                options.suggestion_menu_dismissed = menu_dismissed;
                 options.reference_suggestions = reference_suggestions.visible();
                 options.reference_suggestion_selection = reference_suggestion_selection;
                 options.stashed_prompt_available = stashed_prompt != null;
@@ -7733,8 +8040,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                                     "large paste stored as {s}",
                                     .{std.fs.path.basename(path)},
                                 ) catch "large paste stored";
+                                // Said once, in the status line. A notice
+                                // above the composer said it again and
+                                // outlived the prompt it belonged to.
                                 setHint(&input_hint_buf, &input_hint_len, hint);
-                                pushPromptNotice(&prompt_notifications, "Paste stored", std.fs.path.basename(path), "paste", .plain);
                                 resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
                                 interrupt_count = 0;
                                 continue;
@@ -7811,8 +8120,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         idle_last_escape_ms = escape_now_ms;
 
                         switch (escape_decision.outcome) {
-                            .none => {},
-                            .show_hint => setHint(&input_hint_buf, &input_hint_len, "Esc again to clear"),
+                            // Esc also dismisses a notice left in the
+                            // status line, which then shows model and branch.
+                            .none => clearHint(&input_hint_len),
+                            .show_hint => setHint(&input_hint_buf, &input_hint_len, "esc again to clear"),
                             .clear_input => {
                                 try prompt_undo.snapshot(allocator, input_buf.items(), input_cursor);
                                 // "Esc + Esc ... when the prompt input
@@ -7949,6 +8260,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         continue;
                     },
                     .prompt_exit => {
+                        // Esc on an open slash or @ menu closes the menu and
+                        // keeps the draft; the next Esc is the composer's own.
+                        if (prompt_surface_selection == null and (slash_suggestion_count > 0 or reference_suggestion_count > 0)) {
+                            suggestion_menu_dismissed = suggestionMenuKey(input_buf.items());
+                            resetSlashSuggestionSelection(&slash_suggestion_selection, &slash_suggestion_selection_touched);
+                            resetReferenceSuggestionSelection(&reference_suggestion_selection, &reference_suggestion_selection_touched);
+                        }
                         prompt_surface_selection = null;
                         clearHint(&input_hint_len);
                         continue;
@@ -9290,7 +9608,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             input_buf.clearRetainingCapacity();
                             input_cursor = 0;
                             prompt_history.resetBrowse(allocator);
-                            setHint(&input_hint_buf, &input_hint_len, "unknown command");
+                            // Which command, and what to do instead.
+                            var unknown_buf: [160]u8 = undefined;
+                            setHint(&input_hint_buf, &input_hint_len, unknownCommandNotice(&unknown_buf, line));
                             continue;
                         }
                         if (std.mem.eql(u8, line, "/transcript")) {
@@ -9484,7 +9804,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 }
             }
         } else {
-            try writer.print("{s} ", .{options.prompt_label});
+            try repl_render_mod.writeInlinePrompt(writer, options.prompt_label, options);
             line_buf.clearRetainingCapacity();
             try std_io.streamUntilDelimiter(line_buf.writer(), '\n', 16 * 1024);
 
@@ -9493,6 +9813,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             const line = sanitizeText(raw_line, line_clean_buf[0..]);
             if (line.len == 0) continue;
             owned_line = try allocator.dupe(u8, line);
+            try rewriteInlineEcho(writer, std.mem.trimEnd(u8, line_buf.items(), "\r\n"), line, options);
         }
 
         var line = owned_line.?;
@@ -9528,12 +9849,13 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
         if (use_fullscreen) {
             setHint(&runtime_hint_buf, &runtime_hint_len, "running: processing turn");
             scroll_offset = 0;
-            // First-input handoff: the welcome banner (cheat-sheet,
-            // safety row, starter tip) takes ~25 rows. After the
-            // user has committed to a prompt we drop it so the
-            // conversation owns the screen.
+            // First-input handoff: the legacy welcome card (cheat-sheet,
+            // safety row, starter tip) takes ~25 rows, so it is dropped
+            // once the user commits to a prompt. The brand banner is the
+            // transcript's first zone -- three rows, shown once at the
+            // top -- and stays; it scrolls away like everything else.
             if (welcome_active) {
-                transcript.clear(allocator);
+                if (options.legacy_banner) transcript.clear(allocator);
                 welcome_active = false;
             }
             if (transformed_from_command and options.yolo_mode and std.mem.startsWith(u8, line, "Execute the approved implementation plan now.")) {
@@ -9792,7 +10114,11 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             );
 
             if (use_fullscreen) {
-                try appendTranscriptSectionText(allocator, &transcript, "Bash Input", framing);
+                // On screen the command reads like any other shell call:
+                // `● Bash(cmd)` with its output hanging under it. The
+                // framing with its tags is what the model is given, not
+                // something to show the user.
+                try appendBashInputBlock(allocator, &transcript, bash_command, capture.stdout, capture.stderr);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
                 // repl-slash-04: the output was already streamed to the
@@ -9883,9 +10209,12 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 mode = parsed;
                 setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
                 if (use_fullscreen) {
+                    // A command's answer: a bold title and a muted note of
+                    // what to do next (the status line carries the chip).
                     var mode_buf: [128]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&mode_buf, "mode switched to {s}", .{modeLabel(mode)}) catch "mode switched";
+                    const msg = std.fmt.bufPrint(&mode_buf, "Switched to {s} mode", .{modeLabel(mode)}) catch "Mode switched";
                     try transcript.appendLine(allocator, msg);
+                    try transcript.appendLine(allocator, if (mode == .execution) "  /mode planning plans before acting" else "  /mode execution switches back");
                     try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                 } else {
                     try writer.print("mode switched to {s}\n", .{modeLabel(mode)});
@@ -10145,10 +10474,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         clearOwnedOptional(allocator, &latest_plan_path);
                         setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
                         if (use_fullscreen) {
-                            try transcript.appendLine(allocator, "plan approval canceled. latest saved plan reference cleared.");
+                            try transcript.appendLine(allocator, PLAN_NOT_APPROVED_NOTE);
                             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                         } else {
-                            try writer.writeAll("plan approval canceled. latest saved plan reference cleared.\n");
+                            try writer.writeAll("plan not approved \xc2\xb7 ask for changes, or plan again\n");
                         }
                         continue;
                     },
@@ -10235,10 +10564,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     clearOwnedOptional(allocator, &latest_plan_path);
                     setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
                     if (use_fullscreen) {
-                        try transcript.appendLine(allocator, "plan approval canceled. latest saved plan reference cleared.");
+                        try transcript.appendLine(allocator, PLAN_NOT_APPROVED_NOTE);
                         try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                     } else {
-                        try writer.writeAll("plan approval canceled. latest saved plan reference cleared.\n");
+                        try writer.writeAll("plan not approved \xc2\xb7 ask for changes, or plan again\n");
                     }
                     continue;
                 },
@@ -10598,11 +10927,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                 try repl_agent_mod.appendFriendlyErrorNotice(allocator, &transcript, msg);
                 try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
             } else {
-                if (options.enable_thinking_summary) {
-                    var summary_buf: [640]u8 = undefined;
-                    const summary = spinner_state.summaryText(&summary_buf);
-                    try repl_agent_mod.writeInlineThinkingSummary(writer, summary, options);
-                }
                 var err_buf: [512]u8 = undefined;
                 const msg = renderFriendlyError(&err_buf, err, options);
                 try writer.print("{s}\n", .{msg});
@@ -10697,7 +11021,7 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                     replaceInput(&input_buf, restored) catch {};
                     input_cursor = input_buf.items().len;
                 }
-                setHint(&input_hint_buf, &input_hint_len, "interrupted prompt restored - edit or resubmit");
+                setHint(&input_hint_buf, &input_hint_len, "interrupted prompt restored \xc2\xb7 edit or resubmit");
                 syncVimUiState(&options, &vim_state, &input_buf, &input_cursor);
             }
         }
@@ -10758,17 +11082,14 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
         } else {
-            if (options.enable_thinking_summary) {
-                var summary_buf: [640]u8 = undefined;
-                const summary = spinner_state.summaryText(&summary_buf);
-                try repl_agent_mod.writeInlineThinkingSummary(writer, summary, options);
-            }
-            if (!use_fullscreen) {
-                try writer.writeAll("\x1b[2m" ++ figures.BOX_H ++ figures.BOX_H ++ " " ++ figures.BLACK_DIAMOND ++ " Assistant " ++ figures.BOX_H ++ figures.BOX_H ++ "\x1b[0m\n");
-            }
-            try writeStyledText(writer, output, options);
-            if (!std.mem.endsWith(u8, output, "\n")) {
-                try writer.writeByte('\n');
+            // The reply streamed onto the screen already; printing the final
+            // text under a divider showed it twice. Only an answer that did
+            // not stream (or whose stream ended before a tool block) is
+            // written here. The activity trace that used to come first is
+            // gone, as it is from the fullscreen transcript: it named the
+            // provider and model and read as machine output.
+            if (!spinner_state.inline_streamed_text) {
+                try writeInlineReplyText(allocator, writer, output, options);
             }
         }
 
@@ -10814,8 +11135,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             try setOwnedOptional(allocator, &latest_plan_path, plan_path);
 
             if (use_fullscreen) {
+                // Hangs under the reply it came from, muted, with the path
+                // relative to the workspace when it is inside it.
                 var msg_buf: [512]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "plan saved: {s}", .{plan_path}) catch "plan saved";
+                const msg = std.fmt.bufPrint(&msg_buf, "  " ++ figures.CONNECTOR ++ "  plan saved to {s}", .{workspaceRelativePath(plan_path, options.status_workspace)}) catch "plan saved";
                 try transcript.appendLine(allocator, msg);
             } else {
                 if (!options.yolo_mode) {
@@ -10876,10 +11199,10 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                         clearOwnedOptional(allocator, &latest_plan_path);
                         setHint(&runtime_hint_buf, &runtime_hint_len, "idle: waiting for your input");
                         if (use_fullscreen) {
-                            try transcript.appendLine(allocator, "plan approval canceled. latest saved plan reference cleared.");
+                            try transcript.appendLine(allocator, PLAN_NOT_APPROVED_NOTE);
                             try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
                         } else {
-                            try writer.writeAll("plan approval canceled. latest saved plan reference cleared.\n");
+                            try writer.writeAll("plan not approved \xc2\xb7 ask for changes, or plan again\n");
                         }
                         continue;
                     },
