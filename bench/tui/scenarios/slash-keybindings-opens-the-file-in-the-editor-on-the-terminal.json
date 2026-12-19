@@ -1,0 +1,52 @@
+{
+  "id": "slash-keybindings-opens-the-file-in-the-editor-on-the-terminal",
+  "title": "/keybindings hands the terminal to $EDITOR, the edit lands in the file, and the session comes back",
+  "doc_url": "https://code.claude.com/docs/en/keybindings",
+  "notes": "Documented: '/keybindings | Open or create your keybindings configuration file', and 'Run /keybindings to create or open your configuration file at ~/.claude/keybindings.json' (the config dir, here {CONFIG_DIR}). The editor is a shell script the scenario installs and points $EDITOR/$VISUAL at. It refuses to run without a terminal on stdin and stdout (exit 3, file untouched) -- the stand-in for vim or nano, which draw on the terminal and read keys from it -- and otherwise prints a planted token on the terminal, holds it for a few seconds, rewrites the file with a planted marker and exits 0. The oracle is a chain only a real hand-off satisfies: the token appears on the screen (the editor's output reached the terminal, not a pipe), the line discipline is cooked while the editor runs (echo and canonical mode on: the CLI let go of the terminal), it is raw again afterwards and the token is gone (the CLI took the terminal back and repainted), the file carries the editor's marker, and a prompt typed afterwards goes out as a request (the session survived). A CLI that captures the editor's output fails on the first link and leaves the file unedited.",
+
+  "timeout_sec": 220,
+
+  "setup": {
+    "git_init": true,
+    "files": {
+      "benchtui-kb-editor.sh": {
+        "text": "#!/bin/sh\nif [ -t 0 ] && [ -t 1 ]; then\n  printf 'BENCHTUIKBSCREEN81\\n'\n  sleep 4\n  printf '{\"bindings\": [], \"_note\": \"BENCHTUIKBEDITED82\"}\\n' > \"$1\"\n  exit 0\nfi\nexit 3\n",
+        "mode": "0755"
+      }
+    }
+  },
+
+  "cli": {"env": {"EDITOR": "{WORKDIR}/benchtui-kb-editor.sh",
+                  "VISUAL": "{WORKDIR}/benchtui-kb-editor.sh"}},
+
+  "mock": {
+    "turns": [
+      {"type": "assistant", "text": "BENCHTUI-KB-REPLY-84", "stop_reason": "end_turn"}
+    ]
+  },
+
+  "steps": [
+    {"op": "ready", "timeout_sec": 60},
+    {"op": "type", "text": "/keybindings"},
+    {"op": "sleep", "seconds": 1.5},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 8},
+    {"op": "key", "name": "enter"},
+    {"op": "expect", "value": "BENCHTUIKBSCREEN81", "where": "screen", "timeout_sec": 30},
+    {"op": "expect_termios", "echo": true, "icanon": true, "timeout_sec": 10},
+    {"op": "expect_termios", "echo": false, "icanon": false, "timeout_sec": 40},
+    {"op": "expect_gone", "value": "BENCHTUIKBSCREEN81", "timeout_sec": 30},
+    {"op": "quiet", "seconds": 1.5, "timeout_sec": 30},
+    {"op": "submit", "text": "BENCHTUIKBAFTER83"},
+    {"op": "expect", "value": "BENCHTUI-KB-REPLY-84", "timeout_sec": 90},
+    {"op": "quiet", "seconds": 2.0, "timeout_sec": 40}
+  ],
+
+  "assertions": [
+    {"type": "file_contains", "path": "{CONFIG_DIR}/keybindings.json", "value": "BENCHTUIKBEDITED82",
+     "because": "the editor got the file and its write landed"},
+    {"type": "request_count", "kind": "main", "equals": 1},
+    {"type": "request_marker", "where": "messages", "value": "BENCHTUIKBAFTER83",
+     "because": "the session took the terminal back and still answers"},
+    {"type": "process_running"}
+  ]
+}

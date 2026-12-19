@@ -41,6 +41,7 @@ pub const repl_attachments_mod = @import("repl_attachments.zig");
 const wcwidth = @import("../core/wcwidth.zig");
 pub const repl_quick_open_mod = @import("repl_quick_open.zig");
 pub const repl_prompt_editor_mod = @import("repl_prompt_editor.zig");
+pub const repl_external_editor_mod = @import("repl_external_editor.zig");
 pub const repl_text_paste_mod = @import("repl_text_paste.zig");
 pub const repl_interactive_shell_mod = @import("repl_interactive_shell.zig");
 pub const bash_input_framing_mod = @import("../core/bash_input_framing.zig");
@@ -1298,6 +1299,11 @@ fn writeAltScreenThenOutput(writer: anytype, use_fullscreen: bool, output: ?[]co
 // never run. Referencing the module here puts them back in the binary.
 test {
     _ = repl_suspend_mod;
+    // The editor hand-off and the three places that start an editor from
+    // here are reached the same way.
+    _ = repl_external_editor_mod;
+    _ = repl_prompt_editor_mod;
+    _ = repl_quick_open_mod;
 }
 
 test "writeAltScreenThenOutput leaves the alt screen before writing output (commands-12)" {
@@ -1798,6 +1804,49 @@ fn renderFullScreen(
     options: Options,
 ) !void {
     return repl_render_mod.renderFullScreen(writer, transcript, show_prompt, input_text, scroll_offset, hint, mode, options);
+}
+
+/// The full-screen session as `repl_external_editor` sees it: pointers into
+/// `run`'s state, so that once an editor hands the terminal back the whole
+/// frame can be repainted from wherever the editor was started -- a slash
+/// command or an overlay as much as the composer -- with the editor's failure
+/// notice, if any, as the status line's notice.
+fn EditorFrame(comptime Writer: type) type {
+    return struct {
+        writer: Writer,
+        transcript: *const UiTranscript,
+        input_buf: *const std_io.StringBuilder,
+        input_hint_buf: *[320]u8,
+        input_hint_len: *usize,
+        runtime_hint_buf: *const [320]u8,
+        runtime_hint_len: *const usize,
+        scroll_offset: *const usize,
+        mode: *const SessionMode,
+        options: *const Options,
+
+        const Self = @This();
+
+        fn frame(self: *Self) repl_external_editor_mod.Frame {
+            return .{ .ctx = self, .repaint = repaint };
+        }
+
+        fn repaint(ctx: *anyopaque, notice: ?[]const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (notice) |text| setHint(self.input_hint_buf, self.input_hint_len, text);
+            var options = self.options.*;
+            options.status_notice = self.input_hint_buf[0..self.input_hint_len.*];
+            renderFullScreen(
+                self.writer,
+                self.transcript,
+                true,
+                self.input_buf.items(),
+                self.scroll_offset.*,
+                self.runtime_hint_buf[0..self.runtime_hint_len.*],
+                self.mode.*,
+                options,
+            ) catch {};
+        }
+    };
 }
 
 fn renderPromptFrame(
@@ -4545,8 +4594,6 @@ fn runQuickOpenUi(
     runtime_hint_buf: *[320]u8,
     runtime_hint_len: *usize,
     scroll_offset: *usize,
-    raw_mode: *TerminalRawMode,
-    fullscreen_active: *bool,
     mode: SessionMode,
     options: Options,
 ) !void {
@@ -4583,21 +4630,10 @@ fn runQuickOpenUi(
             clearHint(input_hint_len);
         },
         .open_in_editor => {
-            raw_mode.disable();
-            if (fullscreen_active.*) {
-                try leaveAltScreen(writer);
-                fullscreen_active.* = false;
-            }
-
-            const message = try repl_quick_open_mod.openInEditor(allocator, options.status_workspace, path);
+            // The terminal hand-off and a failed editor's notice are
+            // `repl_external_editor.open`'s; only an opened file adds a line.
+            const message = try repl_quick_open_mod.openInEditor(allocator, options.status_workspace, path) orelse return;
             defer allocator.free(message);
-
-            if (options.enable_alt_screen) {
-                enterAltScreen(writer) catch {};
-                fullscreen_active.* = true;
-            }
-            raw_mode.enable();
-
             try transcript.appendLine(allocator, message);
             try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset.*, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         },
@@ -4617,8 +4653,6 @@ fn runGlobalSearchUi(
     runtime_hint_buf: *[320]u8,
     runtime_hint_len: *usize,
     scroll_offset: *usize,
-    raw_mode: *TerminalRawMode,
-    fullscreen_active: *bool,
     mode: SessionMode,
     options: Options,
 ) !void {
@@ -4650,26 +4684,13 @@ fn runGlobalSearchUi(
             clearHint(input_hint_len);
         },
         .open_in_editor => {
-            raw_mode.disable();
-            if (fullscreen_active.*) {
-                try leaveAltScreen(writer);
-                fullscreen_active.* = false;
-            }
-
             const message = try repl_quick_open_mod.openInEditorAtLine(
                 allocator,
                 options.status_workspace,
                 result.path,
                 result.line,
-            );
+            ) orelse return;
             defer allocator.free(message);
-
-            if (options.enable_alt_screen) {
-                enterAltScreen(writer) catch {};
-                fullscreen_active.* = true;
-            }
-            raw_mode.enable();
-
             try transcript.appendLine(allocator, message);
             try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset.*, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         },
@@ -5419,8 +5440,6 @@ fn runExternalEditorUi(
     runtime_hint_buf: *[320]u8,
     runtime_hint_len: *usize,
     scroll_offset: *usize,
-    raw_mode: *TerminalRawMode,
-    fullscreen_active: *bool,
     mode: SessionMode,
     options: Options,
 ) !void {
@@ -5431,21 +5450,13 @@ fn runExternalEditorUi(
     const editor_initial_text = try repl_attachments_mod.compilePrompt(allocator, input_buf.items(), attachments);
     defer allocator.free(editor_initial_text);
 
-    raw_mode.disable();
-    if (fullscreen_active.*) {
-        try leaveAltScreen(writer);
-        fullscreen_active.* = false;
-    }
-
+    // The terminal hand-off -- the session stepping aside for the editor and
+    // back, the frame repainted, the rose notice when the editor fails -- is
+    // `repl_external_editor.open`'s, inside this call.
     const edit_result = repl_prompt_editor_mod.editPromptInExternalEditor(allocator, editor_initial_text) catch |err| {
-        if (options.enable_alt_screen) {
-            enterAltScreen(writer) catch {};
-            fullscreen_active.* = true;
-        }
-        raw_mode.enable();
-
+        // The draft could not be written out or read back in.
         var err_buf: [160]u8 = undefined;
-        const hint = std.fmt.bufPrint(&err_buf, "external editor failed: {s}", .{@errorName(err)}) catch "external editor failed";
+        const hint = std.fmt.bufPrint(&err_buf, figures.FAILED_MARK ++ " the draft could not be handed to the editor: {s}  \xc2\xb7  your draft is unchanged", .{@errorName(err)}) catch figures.FAILED_MARK ++ " the draft could not be handed to the editor";
         setHint(input_hint_buf, input_hint_len, hint);
         try renderFullScreen(writer, transcript, true, input_buf.items(), scroll_offset.*, runtime_hint_buf[0..runtime_hint_len.*], mode, options);
         return;
@@ -5454,14 +5465,11 @@ fn runExternalEditorUi(
         var result = edit_result;
         result.deinit(allocator);
     }
+    // The editor failed: the draft stays as it was, and the status line
+    // already says what was run and what happened.
+    const edited_text = edit_result.text orelse return;
 
-    if (options.enable_alt_screen) {
-        enterAltScreen(writer) catch {};
-        fullscreen_active.* = true;
-    }
-    raw_mode.enable();
-
-    const materialized_text = try materializePromptForInput(allocator, edit_result.text, attachments);
+    const materialized_text = try materializePromptForInput(allocator, edited_text, attachments);
     defer allocator.free(materialized_text);
 
     if (!std.mem.eql(u8, input_buf.items(), materialized_text) or input_cursor.* != input_buf.items().len) {
@@ -6263,8 +6271,6 @@ fn runCommandPaletteUi(
     runtime_hint_buf: *[320]u8,
     runtime_hint_len: *usize,
     scroll_offset: *usize,
-    raw_mode: *TerminalRawMode,
-    fullscreen_active: *bool,
     mode: SessionMode,
     options: *Options,
     handler: Handler,
@@ -6333,11 +6339,11 @@ fn runCommandPaletteUi(
         return;
     }
     if (std.mem.eql(u8, selected, "quick_open")) {
-        try runQuickOpenUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, raw_mode, fullscreen_active, mode, options.*);
+        try runQuickOpenUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, mode, options.*);
         return;
     }
     if (std.mem.eql(u8, selected, "global_search")) {
-        try runGlobalSearchUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, raw_mode, fullscreen_active, mode, options.*);
+        try runGlobalSearchUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, mode, options.*);
         return;
     }
     if (std.mem.eql(u8, selected, "tasks")) {
@@ -6374,8 +6380,6 @@ fn runCommandPaletteUi(
             runtime_hint_buf,
             runtime_hint_len,
             scroll_offset,
-            raw_mode,
-            fullscreen_active,
             mode,
             options,
             handler,
@@ -6398,8 +6402,6 @@ fn runRuntimePanelUi(
     runtime_hint_buf: *[320]u8,
     runtime_hint_len: *usize,
     scroll_offset: *usize,
-    raw_mode: *TerminalRawMode,
-    fullscreen_active: *bool,
     mode: SessionMode,
     options: *Options,
     handler: Handler,
@@ -6453,7 +6455,7 @@ fn runRuntimePanelUi(
         return;
     }
     if (std.mem.eql(u8, selected, "quick_open")) {
-        try runQuickOpenUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, raw_mode, fullscreen_active, mode, options.*);
+        try runQuickOpenUi(allocator, writer, transcript, input_buf, input_cursor, prompt_history, prompt_undo, input_hint_buf, input_hint_len, runtime_hint_buf, runtime_hint_len, scroll_offset, mode, options.*);
         return;
     }
 }
@@ -7499,6 +7501,28 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
     }
     var scroll_offset: usize = 0;
     var mode: SessionMode = .execution;
+    // Everything that starts the user's editor (ctrl+g, quick open, the
+    // transcript viewer's `v`, /keybindings) hands it the terminal through
+    // repl_external_editor, which steps this session aside and back the way
+    // ctrl+z's suspend does and then has the whole frame repainted here.
+    var editor_frame: EditorFrame(@TypeOf(writer)) = .{
+        .writer = writer,
+        .transcript = &transcript,
+        .input_buf = &input_buf,
+        .input_hint_buf = &input_hint_buf,
+        .input_hint_len = &input_hint_len,
+        .runtime_hint_buf = &runtime_hint_buf,
+        .runtime_hint_len = &runtime_hint_len,
+        .scroll_offset = &scroll_offset,
+        .mode = &mode,
+        .options = &options,
+    };
+    repl_external_editor_mod.attach(.{
+        .raw_mode = &raw_mode,
+        .fullscreen_active = &fullscreen_active,
+        .frame = if (use_fullscreen) editor_frame.frame() else null,
+    });
+    defer repl_external_editor_mod.detach();
     // P3 (PRD #534): live permission mode for Shift+Tab cycling inside the
     // approval overlay. Seeded from the config's approval_mode only when it
     // names a mode the permission engine actually resolves; legacy
@@ -8908,8 +8932,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             &runtime_hint_buf,
                             &runtime_hint_len,
                             &scroll_offset,
-                            &raw_mode,
-                            &fullscreen_active,
                             mode,
                             options,
                         );
@@ -8980,8 +9002,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             &runtime_hint_buf,
                             &runtime_hint_len,
                             &scroll_offset,
-                            &raw_mode,
-                            &fullscreen_active,
                             mode,
                             options,
                         );
@@ -9002,8 +9022,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             &runtime_hint_buf,
                             &runtime_hint_len,
                             &scroll_offset,
-                            &raw_mode,
-                            &fullscreen_active,
                             mode,
                             options,
                         );
@@ -9075,8 +9093,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             &runtime_hint_buf,
                             &runtime_hint_len,
                             &scroll_offset,
-                            &raw_mode,
-                            &fullscreen_active,
                             mode,
                             &options,
                             handler,
@@ -9146,8 +9162,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                             &runtime_hint_buf,
                             &runtime_hint_len,
                             &scroll_offset,
-                            &raw_mode,
-                            &fullscreen_active,
                             mode,
                             &options,
                             handler,
@@ -9688,8 +9702,6 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
                                 &runtime_hint_buf,
                                 &runtime_hint_len,
                                 &scroll_offset,
-                                &raw_mode,
-                                &fullscreen_active,
                                 mode,
                                 options,
                             );
@@ -10719,31 +10731,9 @@ pub fn run(allocator: std.mem.Allocator, _: anytype, writer: anytype, handler: H
             continue;
         }
 
-        // /keybindings opens the user's editor, which needs the terminal: the
-        // full-screen view steps aside (normal screen, cooked mode) while it
-        // runs and comes back when it exits, like ctrl+g's prompt editor.
-        if (use_fullscreen and std.mem.eql(u8, line, "/keybindings")) {
-            if (handler.command) |cmd_cb| {
-                raw_mode.disable();
-                if (fullscreen_active) {
-                    leaveAltScreen(writer) catch {};
-                    fullscreen_active = false;
-                }
-                const maybe_output = cmd_cb(handler.ctx, allocator, line) catch null;
-                if (options.enable_alt_screen) {
-                    enterAltScreen(writer) catch {};
-                    fullscreen_active = true;
-                }
-                raw_mode.enable();
-                if (maybe_output) |output| {
-                    defer allocator.free(output);
-                    try appendSlashCommandOutput(allocator, &transcript, line, output);
-                }
-                try renderFullScreen(writer, &transcript, true, "", scroll_offset, runtime_hint_buf[0..runtime_hint_len], mode, options);
-                continue;
-            }
-        }
-
+        // /keybindings opens the user's editor like any other command: the
+        // terminal hand-off (and the frame repaint after it) happens inside
+        // `repl_external_editor.open`, which the command goes through.
         if (!transformed_from_command and std.mem.startsWith(u8, line, "/")) {
             if (handler.command) |cmd_cb| {
                 const maybe_output = cmd_cb(handler.ctx, allocator, line) catch |err| {

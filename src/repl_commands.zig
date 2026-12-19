@@ -7477,25 +7477,24 @@ fn openKeybindingsInEditor(allocator: std.mem.Allocator) ![]u8 {
         return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file", shown, null, "open it in your editor; /reload applies your changes");
     }
 
-    // Pick an editor: $VISUAL beats $EDITOR beats `vi`.
-    var editor_buf: [256]u8 = undefined;
-    const editor = pickEditor(&editor_buf);
-
-    // The editor gets the terminal itself: stdin, stdout and stderr are
-    // inherited, and zcode waits until it exits. (The full-screen view
-    // steps aside first, in `repl.zig`.) Capturing its output instead left
-    // it drawing into a pipe and waiting for keys that never came.
-    const term = runEditorOnTerminal(allocator, editor, path) catch {
-        return keybindingsAnswer(allocator, "Could not start the editor", shown, editor, "set $VISUAL or $EDITOR to your editor, then run /keybindings again");
-    };
-    const ok = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) {
-        return keybindingsAnswer(allocator, "The editor exited with an error", shown, editor, "changes you saved are kept; /reload applies them");
+    // $VISUAL beats $EDITOR beats `vi`. The editor gets the terminal itself
+    // -- the full-screen view steps aside while it runs and comes back when
+    // it exits, with a status-line notice if it failed -- through the one
+    // helper every editor launch goes through.
+    const external_editor = @import("cli/repl_external_editor.zig");
+    const editor = external_editor.pickEditor();
+    const outcome = external_editor.open(allocator, .{ .editor = editor, .path = path });
+    const shown_editor = external_editor.displayName(editor);
+    switch (outcome) {
+        .closed => return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file closed", shown, shown_editor, "/reload applies your changes"),
+        .start_failed => return keybindingsAnswer(allocator, "Could not start the editor", shown, shown_editor, "set $VISUAL or $EDITOR to your editor, then run /keybindings again"),
+        // The shell's "not found" (127) and "not executable" (126).
+        .exited => |code| if (code == 126 or code == 127) {
+            return keybindingsAnswer(allocator, "Could not start the editor", shown, shown_editor, "set $VISUAL or $EDITOR to your editor, then run /keybindings again");
+        },
+        .signaled => {},
     }
-    return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file closed", shown, editor, "/reload applies your changes");
+    return keybindingsAnswer(allocator, "The editor exited with an error", shown, shown_editor, "changes you saved are kept; /reload applies them");
 }
 
 /// The answer /keybindings gives: a title, the file (and the editor, when
@@ -7521,34 +7520,6 @@ fn trimTrailingNewlineOwned(allocator: std.mem.Allocator, text: []u8) ![]u8 {
     return allocator.dupe(u8, trimmed);
 }
 
-/// Run `editor path` through the shell (so `$EDITOR` may carry arguments,
-/// as in `code --wait`) on the terminal zcode was started on, and wait for
-/// it.
-fn runEditorOnTerminal(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) !std.process.Child.Term {
-    const command = try buildEditorShellCommand(allocator, editor, path);
-    defer allocator.free(command);
-    var child = try std.process.spawn(rt.io, .{ .argv = &.{ "/bin/sh", "-c", command } });
-    return child.wait(rt.io);
-}
-
-fn buildEditorShellCommand(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    errdefer out.deinit();
-    try out.appendSlice(editor);
-    try out.appendSlice(" '");
-    for (path) |ch| {
-        if (ch == '\'') try out.appendSlice("'\"'\"'") else try out.append(ch);
-    }
-    try out.append('\'');
-    return out.toOwnedSlice();
-}
-
-test "keybindings: the editor command quotes the path for the shell" {
-    const cmd = try buildEditorShellCommand(std.testing.allocator, "code --wait", "/tmp/it's here/keybindings.json");
-    defer std.testing.allocator.free(cmd);
-    try std.testing.expectEqualStrings("code --wait '/tmp/it'\"'\"'s here/keybindings.json'", cmd);
-}
-
 test "keybindings: the answer names the file, the editor and what to do next" {
     const out = try keybindingsAnswer(std.testing.allocator, "Keybindings file closed", "~/.zcode/keybindings.json", "nano", "/reload applies your changes");
     defer std.testing.allocator.free(out);
@@ -7556,22 +7527,6 @@ test "keybindings: the answer names the file, the editor and what to do next" {
         "Keybindings file closed\n  file    ~/.zcode/keybindings.json\n  editor  nano\n  /reload applies your changes",
         out,
     );
-}
-
-fn pickEditor(buf: *[256]u8) []const u8 {
-    if (@import("core/env.zig").getenv("VISUAL")) |v| {
-        if (v.len > 0 and v.len < buf.len) {
-            @memcpy(buf[0..v.len], v);
-            return buf[0..v.len];
-        }
-    }
-    if (@import("core/env.zig").getenv("EDITOR")) |e| {
-        if (e.len > 0 and e.len < buf.len) {
-            @memcpy(buf[0..e.len], e);
-            return buf[0..e.len];
-        }
-    }
-    return "vi";
 }
 
 /// Default keybindings template written on first /keybindings.

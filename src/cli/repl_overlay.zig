@@ -20,6 +20,7 @@ const repl_help = @import("repl_help.zig");
 const repl_panel = @import("repl_panel.zig");
 const repl_render = @import("repl_render.zig");
 const repl_edit = @import("repl_edit.zig");
+const external_editor = @import("repl_external_editor.zig");
 const arg_parse = @import("../tools/arg_parse.zig");
 const ask_presentation = @import("../core/ask_presentation.zig");
 const bash_segment_permission = @import("../core/bash_segment_permission.zig");
@@ -2875,38 +2876,6 @@ fn findCurrentTranscriptMatch(matches: []const usize, line_idx: usize) ?usize {
     return null;
 }
 
-fn pickTranscriptEditor() []const u8 {
-    if (@import("../core/env.zig").getenv("VISUAL")) |value| {
-        if (value.len > 0) return value;
-    }
-    if (@import("../core/env.zig").getenv("EDITOR")) |value| {
-        if (value.len > 0) return value;
-    }
-    return "vi";
-}
-
-fn appendSingleQuotedShell(out: *std_io.StringBuilder, text: []const u8) !void {
-    try out.append('\'');
-    for (text) |ch| {
-        if (ch == '\'') {
-            try out.appendSlice("'\"'\"'");
-        } else {
-            try out.append(ch);
-        }
-    }
-    try out.append('\'');
-}
-
-fn buildTranscriptEditorCommand(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-
-    try out.appendSlice(editor);
-    try out.append(' ');
-    try appendSingleQuotedShell(&out, path);
-    return try out.toOwnedSlice();
-}
-
 fn writeTranscriptToTempFile(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     const tmp_dir = @import("../core/env.zig").getenv("TMPDIR") orelse "/tmp";
 
@@ -2932,29 +2901,20 @@ fn writeTranscriptToTempFile(allocator: std.mem.Allocator, text: []const u8) ![]
     return error.PathAlreadyExists;
 }
 
+/// The viewer's `v`: write the transcript to a file and open it in the user's
+/// editor, on the terminal (`repl_external_editor.open` steps the session
+/// aside and back, repaints the frame under this overlay, and leaves the
+/// status-line notice when the editor fails). The file stays either way.
 fn openTranscriptInExternalEditor(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     const path = try writeTranscriptToTempFile(allocator, text);
     defer allocator.free(path);
 
-    const editor = pickTranscriptEditor();
-    const command = try buildTranscriptEditorCommand(allocator, editor, path);
-    defer allocator.free(command);
-
-    const result = try std.process.run(allocator, rt.io, .{
-        .argv = &.{ "/bin/sh", "-lc", command },
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    return switch (result.term) {
-        .exited => |code| if (code == 0)
-            std.fmt.allocPrint(allocator, "transcript saved to {s} and opened in {s}", .{ path, editor })
-        else
-            std.fmt.allocPrint(allocator, "transcript saved to {s} (editor exited {d})", .{ path, code }),
-        else => std.fmt.allocPrint(allocator, "transcript saved to {s} (editor terminated abnormally)", .{path}),
-    };
+    const editor = external_editor.pickEditor();
+    const outcome = external_editor.open(allocator, .{ .editor = editor, .path = path });
+    return if (outcome.ok())
+        allocator.print("transcript saved to {s} and opened in {s}", .{ path, external_editor.displayName(editor) })
+    else
+        allocator.print("transcript saved to {s}", .{path});
 }
 
 fn dumpTranscriptToScrollback(text: []const u8) void {
@@ -8040,4 +8000,40 @@ test "feedback panel: the rating list labels its ends, the note reads as input" 
     var coloured = repl_panel.Panel.init(.{}, 60);
     buildFeedbackPanel(&coloured, .{ .rating = 4 });
     try testing.expect(std.mem.indexOf(u8, coloured.row(1), ui_theme.ansi(.dark, .decision)) == null);
+}
+
+test "the transcript viewer's v hands the saved transcript to the editor, and says so only when it opened" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../core/test_helpers.zig").tmpDirCwd(allocator, &tmp);
+    defer allocator.free(dir);
+    try env.setOverride("TMPDIR", dir);
+
+    // An "editor" that copies what it is handed next to it, as proof it got
+    // the file.
+    const copy_cmd = try allocator.print("sh -c 'cp \"$0\" \"{s}/seen.txt\"'", .{dir});
+    defer allocator.free(copy_cmd);
+    try env.setOverride("VISUAL", copy_cmd);
+    const opened = try openTranscriptInExternalEditor(allocator, "line one\nline two\n");
+    defer allocator.free(opened);
+    try testing.expect(std.mem.startsWith(u8, opened, "transcript saved to "));
+    try testing.expect(std.mem.find(u8, opened, " and opened in sh -c") != null);
+    const seen_path = try std.fs.path.join(allocator, &.{ dir, "seen.txt" });
+    defer allocator.free(seen_path);
+    const seen = try std.Io.Dir.cwd().readFileAlloc(rt.io, seen_path, allocator, .limited(4096));
+    defer allocator.free(seen);
+    try testing.expectEqualStrings("line one\nline two\n", seen);
+
+    // An editor that fails: the file is still there, and the viewer does not
+    // claim it was opened (the status line carries the failure).
+    try env.setOverride("VISUAL", "false");
+    const failed = try openTranscriptInExternalEditor(allocator, "x");
+    defer allocator.free(failed);
+    try testing.expect(std.mem.startsWith(u8, failed, "transcript saved to "));
+    try testing.expect(std.mem.find(u8, failed, "opened") == null);
 }

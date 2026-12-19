@@ -2392,6 +2392,16 @@ fn renderDefaultFooterLine(writer: anytype, options: anytype, cols: usize) !void
     return renderBrandStatusLine(writer, options, cols, "");
 }
 
+/// The colour of whatever stands in for the status line's details: rose for
+/// the context-low warning and for a notice that opens with the failed mark
+/// (an editor that would not start or exited non-zero), muted for every
+/// other notice.
+fn statusOverrideAnsi(options: anytype, override: []const u8, warning: []const u8, notice: []const u8) []const u8 {
+    const is_warning = warning.len > 0 and override.ptr == warning.ptr;
+    const is_failure = notice.len > 0 and override.ptr == notice.ptr and std.mem.startsWith(u8, notice, figures.FAILED_MARK ++ " ");
+    return if (is_warning or is_failure) repl_markdown.errorPrefixAnsi(options) else repl_markdown.ANSI_DIM;
+}
+
 fn renderBrandStatusLine(writer: anytype, options: anytype, cols: usize, input_text: []const u8) !void {
     return renderBrandStatusLineWithMode(writer, options, cols, input_text, {});
 }
@@ -2438,9 +2448,7 @@ fn renderBrandStatusLineWithMode(writer: anytype, options: anytype, cols: usize,
     try writeStatusPiece(writer, &used, cols, composerModeChip(input_text, options) orelse "", repl_markdown.brandAccentAnsi(options), use_color);
 
     if (override.len > 0) {
-        const is_warning = warning.len > 0 and override.ptr == warning.ptr;
-        const tone: []const u8 = if (is_warning) repl_markdown.errorPrefixAnsi(options) else repl_markdown.ANSI_DIM;
-        try writeStatusPiece(writer, &used, cols, override, tone, use_color);
+        try writeStatusPiece(writer, &used, cols, override, statusOverrideAnsi(options, override, warning, notice), use_color);
         return;
     }
 
@@ -6451,4 +6459,22 @@ test "status line: exit notices, shell and memory modes, and the open shortcuts 
         try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .shortcuts_panel_visible = true }, cols, "");
         try testing.expect(std.mem.endsWith(u8, buf.items(), "? to close"));
     }
+}
+
+test "status line: a failure notice is rose, an ordinary notice muted" {
+    const opts = .{ .color_enabled = true };
+    const failed = figures.FAILED_MARK ++ " vim exited with code 1  \xc2\xb7  your draft is unchanged";
+    try testing.expectEqualStrings(comptime repl_markdown.errorPrefixAnsi(opts), statusOverrideAnsi(opts, failed, "", failed));
+    const edited = "edited in vim";
+    try testing.expectEqualStrings(repl_markdown.ANSI_DIM, statusOverrideAnsi(opts, edited, "", edited));
+    const warning = "context low";
+    try testing.expectEqualStrings(comptime repl_markdown.errorPrefixAnsi(opts), statusOverrideAnsi(opts, warning, warning, ""));
+    // A custom status line is not a notice, whatever it starts with.
+    try testing.expectEqualStrings(repl_markdown.ANSI_DIM, statusOverrideAnsi(opts, failed, "", ""));
+
+    // The notice itself is shown whole.
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try renderBrandStatusLine(buf.writer(), .{ .color_enabled = false, .status_notice = @as([]const u8, failed) }, 80, "");
+    try testing.expectEqualStrings(failed, buf.items());
 }

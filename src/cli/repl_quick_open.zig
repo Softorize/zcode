@@ -3,6 +3,7 @@ const std_io = @import("../core/std_io.zig");
 const rt = @import("zcode_runtime");
 const paths = @import("../core/paths.zig");
 const parse_helpers = @import("../core/parse_helpers.zig");
+const external_editor = @import("repl_external_editor.zig");
 
 pub const MAX_ITEMS_DEFAULT: usize = 8000;
 pub const MAX_PREVIEW_BYTES: usize = 32 * 1024;
@@ -122,51 +123,31 @@ pub fn openInEditor(
     allocator: std.mem.Allocator,
     workspace: []const u8,
     rel_path: []const u8,
-) ![]u8 {
+) !?[]u8 {
     return openInEditorAtLine(allocator, workspace, rel_path, null);
 }
 
+/// Open a workspace file in the user's editor, on the terminal (see
+/// `repl_external_editor.open`). Returns the transcript line for a file that
+/// was opened, or null when the editor failed -- the status line already
+/// carries the notice saying what was run and what happened.
 pub fn openInEditorAtLine(
     allocator: std.mem.Allocator,
     workspace: []const u8,
     rel_path: []const u8,
     line: ?usize,
-) ![]u8 {
+) !?[]u8 {
     const abs_path = try std.fs.path.resolve(allocator, &.{ workspace, rel_path });
     defer allocator.free(abs_path);
 
-    var editor_buf: [256]u8 = undefined;
-    const editor = pickEditor(&editor_buf);
-    const shell_command = try buildOpenEditorCommand(allocator, editor, abs_path, line);
-    defer allocator.free(shell_command);
+    const editor = external_editor.pickEditor();
+    const outcome = external_editor.open(allocator, .{ .editor = editor, .path = abs_path, .line = line });
+    if (!outcome.ok()) return null;
 
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ "/bin/sh", "-lc", shell_command },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch |err| {
-        return std.fmt.allocPrint(
-            allocator,
-            "quick open: could not launch editor ({s}): {s}",
-            .{ editor, @errorName(err) },
-        );
-    };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    const location = if (line) |line_no|
-        try std.fmt.allocPrint(allocator, "{s}:{d}", .{ rel_path, line_no })
-    else
-        try allocator.dupe(u8, rel_path);
-    defer allocator.free(location);
-
-    return switch (result.term) {
-        .exited => |code| if (code == 0)
-            std.fmt.allocPrint(allocator, "opened {s} in {s}", .{ location, editor })
-        else
-            std.fmt.allocPrint(allocator, "quick open: editor exited with code {d} ({s})", .{ code, editor }),
-        else => std.fmt.allocPrint(allocator, "quick open: editor terminated abnormally ({s})", .{editor}),
-    };
+    if (line) |line_no| {
+        return try allocator.print("opened {s}:{d} in {s}", .{ rel_path, line_no, external_editor.displayName(editor) });
+    }
+    return try allocator.print("opened {s} in {s}", .{ rel_path, external_editor.displayName(editor) });
 }
 
 fn collectGitItems(
@@ -457,118 +438,6 @@ fn truncatePreviewText(
     return try out.toOwnedSlice();
 }
 
-fn pickEditor(buf: *[256]u8) []const u8 {
-    if (@import("../core/env.zig").getenv("VISUAL")) |v| {
-        if (v.len > 0 and v.len < buf.len) {
-            @memcpy(buf[0..v.len], v);
-            return buf[0..v.len];
-        }
-    }
-    if (@import("../core/env.zig").getenv("EDITOR")) |e| {
-        if (e.len > 0 and e.len < buf.len) {
-            @memcpy(buf[0..e.len], e);
-            return buf[0..e.len];
-        }
-    }
-    return "vi";
-}
-
-fn buildOpenEditorCommand(
-    allocator: std.mem.Allocator,
-    editor: []const u8,
-    abs_path: []const u8,
-    line: ?usize,
-) ![]u8 {
-    var out = std_io.StringBuilder.init(allocator);
-    defer out.deinit();
-
-    try out.appendSlice(editor);
-
-    if (line) |line_no| {
-        const basename = editorBaseName(editor);
-        if (usesGotoFlag(basename)) {
-            const location = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ abs_path, line_no });
-            defer allocator.free(location);
-            try out.appendSlice(" -g ");
-            try appendSingleQuoted(&out, location);
-            return try out.toOwnedSlice();
-        }
-
-        if (usesPathLineLocation(basename)) {
-            const location = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ abs_path, line_no });
-            defer allocator.free(location);
-            try out.append(' ');
-            try appendSingleQuoted(&out, location);
-            return try out.toOwnedSlice();
-        }
-
-        if (usesLineFlag(basename)) {
-            var line_buf: [24]u8 = undefined;
-            const line_arg = std.fmt.bufPrint(&line_buf, "+{d}", .{line_no}) catch "+1";
-            try out.append(' ');
-            try out.appendSlice(line_arg);
-            try out.append(' ');
-            try appendSingleQuoted(&out, abs_path);
-            return try out.toOwnedSlice();
-        }
-
-        if (std.mem.eql(u8, basename, "mate")) {
-            var line_buf: [32]u8 = undefined;
-            const line_arg = std.fmt.bufPrint(&line_buf, "{d}", .{line_no}) catch "1";
-            try out.appendSlice(" -l ");
-            try out.appendSlice(line_arg);
-            try out.append(' ');
-            try appendSingleQuoted(&out, abs_path);
-            return try out.toOwnedSlice();
-        }
-    }
-
-    try out.append(' ');
-    try appendSingleQuoted(&out, abs_path);
-    return try out.toOwnedSlice();
-}
-
-fn appendSingleQuoted(out: *std_io.StringBuilder, text: []const u8) !void {
-    try out.append('\'');
-    for (text) |ch| {
-        if (ch == '\'') {
-            try out.appendSlice("'\"'\"'");
-        } else {
-            try out.append(ch);
-        }
-    }
-    try out.append('\'');
-}
-
-fn editorBaseName(editor: []const u8) []const u8 {
-    const trimmed = std.mem.trimStart(u8, editor, " \t");
-    const end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
-    const token = trimmed[0..end];
-    return if (std.mem.lastIndexOfScalar(u8, token, '/')) |idx| token[idx + 1 ..] else token;
-}
-
-fn usesGotoFlag(basename: []const u8) bool {
-    return std.mem.eql(u8, basename, "code") or
-        std.mem.eql(u8, basename, "codium") or
-        std.mem.eql(u8, basename, "cursor") or
-        std.mem.eql(u8, basename, "windsurf");
-}
-
-fn usesPathLineLocation(basename: []const u8) bool {
-    return std.mem.eql(u8, basename, "subl") or
-        std.mem.eql(u8, basename, "zed") or
-        std.mem.eql(u8, basename, "hx") or
-        std.mem.eql(u8, basename, "helix");
-}
-
-fn usesLineFlag(basename: []const u8) bool {
-    return std.mem.eql(u8, basename, "vi") or
-        std.mem.eql(u8, basename, "vim") or
-        std.mem.eql(u8, basename, "nvim") or
-        std.mem.eql(u8, basename, "nano") or
-        std.mem.eql(u8, basename, "emacs");
-}
-
 const testing = std.testing;
 
 test "matchIgnoreGlob handles extension and basename patterns" {
@@ -588,16 +457,21 @@ test "containsBinaryBytes detects nul" {
     try testing.expect(!containsBinaryBytes("plain text"));
 }
 
-test "buildOpenEditorCommand adds goto flag for code-family editors" {
-    const command = try buildOpenEditorCommand(testing.allocator, "code --wait", "/tmp/demo.zig", 17);
-    defer testing.allocator.free(command);
-    try testing.expectEqualStrings("code --wait -g '/tmp/demo.zig:17'", command);
-}
+test "opening a file reports where it went, and a failed editor reports nothing here" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const env = @import("../core/env.zig");
+    env.clearOverrides();
+    defer env.clearOverrides();
 
-test "buildOpenEditorCommand adds line flag for vim-family editors" {
-    const command = try buildOpenEditorCommand(testing.allocator, "nvim", "/tmp/has space/demo.zig", 9);
-    defer testing.allocator.free(command);
-    try testing.expectEqualStrings("nvim +9 '/tmp/has space/demo.zig'", command);
+    try env.setOverride("VISUAL", "true");
+    const opened = (try openInEditorAtLine(testing.allocator, "/tmp", "src/main.zig", 17)).?;
+    defer testing.allocator.free(opened);
+    try testing.expectEqualStrings("opened src/main.zig:17 in true", opened);
+
+    // The failure is the status line's notice (repl_external_editor), not a
+    // transcript line.
+    try env.setOverride("VISUAL", "false");
+    try testing.expect((try openInEditor(testing.allocator, "/tmp", "src/main.zig")) == null);
 }
 
 test "zcode's trust marker is never offered as a file" {
