@@ -3433,7 +3433,7 @@ fn renderTranscriptOverlay(
         const is_match = query.len > 0 and @import("../core/parse_helpers.zig").containsIgnoreCase(line_text, query);
 
         if (is_current_match) {
-            appendParts(&seq, &pos, .{ ovl(.overlay_active), ">", ovl(.reset), " " });
+            appendParts(&seq, &pos, .{ ovl(.overlay_active), repl_panel.POINTER, ovl(.reset), " " });
         } else if (is_match) {
             appendParts(&seq, &pos, .{ ovl(.overlay_search), "•", ovl(.reset), " " });
         } else {
@@ -3444,7 +3444,9 @@ fn renderTranscriptOverlay(
         const sanitized = sanitizeText(line_text, sanitized_buf[0..]);
         const clipped = if (sanitized.len > text_width) sanitized[0..text_width] else sanitized;
 
-        if (query.len > 0 and is_match) {
+        // The match is shown in reverse video: an attribute, so not on a
+        // terminal that takes no styling at all.
+        if (query.len > 0 and is_match and repl_panel.activeStyle().styled()) {
             var highlight_buf: [2048]u8 = undefined;
             var stream = std.Io.Writer.fixed(&highlight_buf);
             format.writeHighlightedMatch(&stream, clipped, query) catch {
@@ -3831,12 +3833,16 @@ fn helpOverlayBodyRows(room: usize, data: HelpOverlayData, active: HelpOverlayTa
 /// The tab row: the open tab in the accent, the others muted, no brackets.
 /// Without colour the accent cannot say which tab is open, so the open tab
 /// is behind the pointer instead, as a selected option is.
+/// The pointer column takes two cells a tab, so the gaps between tabs close
+/// up to one cell then: the row stays 38 cells, inside the panel of a
+/// 40-column terminal, the narrowest zcode lays out for.
 fn helpOverlayTabRow(out: []u8, style: repl_panel.Style, active: HelpOverlayTab) []const u8 {
     var pos: usize = 0;
     const tabs = [_]HelpOverlayTab{ .general, .commands, .custom };
+    const pointed = !style.colored();
     for (tabs, 0..) |tab, i| {
-        if (i > 0) appendLiteral(out, &pos, "   ");
-        if (!style.colored()) appendLiteral(out, &pos, if (tab == active) repl_panel.POINTER ++ " " else "  ");
+        if (i > 0) appendLiteral(out, &pos, if (pointed) " " else "   ");
+        if (pointed) appendLiteral(out, &pos, if (tab == active) repl_panel.POINTER ++ " " else "  ");
         appendLiteral(out, &pos, if (tab == active) style.sgr(.brand_accent) else style.sgr(.dim));
         appendLiteral(out, &pos, tab.label());
         appendLiteral(out, &pos, style.sgr(.reset));
@@ -4864,7 +4870,8 @@ fn containsFilter(haystack: []const u8, filter: []const u8) bool {
 /// existing append* helpers because repl_overlay.zig writes into a
 /// fixed-size byte buffer rather than a std writer.
 fn writeHighlightedMatchToBuf(buf: []u8, pos: *usize, text: []const u8, query: []const u8) void {
-    if (query.len == 0 or query.len > text.len) {
+    // Reverse video is an attribute: none on a terminal that takes no styling.
+    if (query.len == 0 or query.len > text.len or !repl_panel.activeStyle().styled()) {
         appendLiteral(buf, pos, text);
         return;
     }
@@ -7239,7 +7246,7 @@ test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
         rule ++ "\n" ++
             "zcode v1.2.3\n" ++
             // Without colour the open tab is the one behind the pointer.
-            "  general   " ++ repl_panel.POINTER ++ " commands     custom-commands\n" ++
+            "  general " ++ repl_panel.POINTER ++ " commands   custom-commands\n" ++
             "\n" ++
             "  /help                 Show this screen\n" ++
             "\n" ++
@@ -7260,6 +7267,26 @@ test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {
     try testing.expectEqualStrings("general   commands   custom-commands", repl_markdown.stripAnsiInto(&plain_buf, tabs));
     try testing.expect(std.mem.indexOf(u8, styled.row(5), "\x1b[2msearch history") != null);
     try testing.expect(std.mem.indexOf(u8, styled.row(4), "\x1b[1mKeyboard basics") != null);
+}
+
+test "help tab row fits a 40-column terminal with and without colour" {
+    // The panel of a 40-column terminal is 39 cells wide; a wider row wraps
+    // onto the next one and loses its tail.
+    const narrow = repl_panel.Panel.init(.{}, 40).width;
+    for ([_]repl_panel.Style{ .{}, .{ .color = false }, repl_panel.Style.plain }) |style| {
+        for ([_]HelpOverlayTab{ .general, .commands, .custom }) |active| {
+            var row_buf: [256]u8 = undefined;
+            var plain_buf: [256]u8 = undefined;
+            const plain = repl_markdown.stripAnsiInto(&plain_buf, helpOverlayTabRow(&row_buf, style, active));
+            try testing.expect(wcwidth.displayWidth(plain) <= narrow);
+        }
+    }
+    var row_buf: [256]u8 = undefined;
+    var plain_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        repl_panel.POINTER ++ " general   commands   custom-commands",
+        repl_markdown.stripAnsiInto(&plain_buf, helpOverlayTabRow(&row_buf, .{ .color = false }, .general)),
+    );
 }
 
 test "applyModeCycles equals getNext applied N times" {

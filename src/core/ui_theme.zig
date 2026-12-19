@@ -1066,6 +1066,31 @@ const painter_sources = [_]PainterSource{
     .{ .path = "src/cli/repl_tool_detail.zig", .source = @embedFile("../cli/repl_tool_detail.zig") },
     .{ .path = "src/cli/repl_vim.zig", .source = @embedFile("../cli/repl_vim.zig") },
     .{ .path = "src/cli/worktree_launch.zig", .source = @embedFile("../cli/worktree_launch.zig") },
+    .{ .path = "src/cli/ink_components/alternate_screen.zig", .source = @embedFile("../cli/ink_components/alternate_screen.zig") },
+    .{ .path = "src/cli/ink_components/assistant_messages.zig", .source = @embedFile("../cli/ink_components/assistant_messages.zig") },
+    .{ .path = "src/cli/ink_components/batch11.zig", .source = @embedFile("../cli/ink_components/batch11.zig") },
+    .{ .path = "src/cli/ink_components/batch12.zig", .source = @embedFile("../cli/ink_components/batch12.zig") },
+    .{ .path = "src/cli/ink_components/batch13.zig", .source = @embedFile("../cli/ink_components/batch13.zig") },
+    .{ .path = "src/cli/ink_components/batch14.zig", .source = @embedFile("../cli/ink_components/batch14.zig") },
+    .{ .path = "src/cli/ink_components/batch15.zig", .source = @embedFile("../cli/ink_components/batch15.zig") },
+    .{ .path = "src/cli/ink_components/batch16.zig", .source = @embedFile("../cli/ink_components/batch16.zig") },
+    .{ .path = "src/cli/ink_components/batch6.zig", .source = @embedFile("../cli/ink_components/batch6.zig") },
+    .{ .path = "src/cli/ink_components/box.zig", .source = @embedFile("../cli/ink_components/box.zig") },
+    .{ .path = "src/cli/ink_components/button.zig", .source = @embedFile("../cli/ink_components/button.zig") },
+    .{ .path = "src/cli/ink_components/contexts.zig", .source = @embedFile("../cli/ink_components/contexts.zig") },
+    .{ .path = "src/cli/ink_components/dialogs.zig", .source = @embedFile("../cli/ink_components/dialogs.zig") },
+    .{ .path = "src/cli/ink_components/error_overview.zig", .source = @embedFile("../cli/ink_components/error_overview.zig") },
+    .{ .path = "src/cli/ink_components/link.zig", .source = @embedFile("../cli/ink_components/link.zig") },
+    .{ .path = "src/cli/ink_components/newline.zig", .source = @embedFile("../cli/ink_components/newline.zig") },
+    .{ .path = "src/cli/ink_components/no_select.zig", .source = @embedFile("../cli/ink_components/no_select.zig") },
+    .{ .path = "src/cli/ink_components/raw_ansi.zig", .source = @embedFile("../cli/ink_components/raw_ansi.zig") },
+    .{ .path = "src/cli/ink_components/scrollbox.zig", .source = @embedFile("../cli/ink_components/scrollbox.zig") },
+    .{ .path = "src/cli/ink_components/spacer.zig", .source = @embedFile("../cli/ink_components/spacer.zig") },
+    .{ .path = "src/cli/ink_components/spinner.zig", .source = @embedFile("../cli/ink_components/spinner.zig") },
+    .{ .path = "src/cli/ink_components/status_indicators.zig", .source = @embedFile("../cli/ink_components/status_indicators.zig") },
+    .{ .path = "src/cli/ink_components/text.zig", .source = @embedFile("../cli/ink_components/text.zig") },
+    .{ .path = "src/cli/ink_components/tool_messages.zig", .source = @embedFile("../cli/ink_components/tool_messages.zig") },
+    .{ .path = "src/cli/ink_components/user_messages.zig", .source = @embedFile("../cli/ink_components/user_messages.zig") },
     .{ .path = "src/repl_commands.zig", .source = @embedFile("../repl_commands.zig") },
     .{ .path = "src/repl_commands_parity.zig", .source = @embedFile("../repl_commands_parity.zig") },
     .{ .path = "src/core/assistant_render.zig", .source = @embedFile("assistant_render.zig") },
@@ -1159,17 +1184,22 @@ test "the UI sources spell no colour: every colour is a theme role" {
 
 test "every file under src/cli is scanned for colour literals" {
     // Run from the repository root (as `zig build test` is), the directory
-    // listing must match `painter_sources`; from anywhere else there is
-    // nothing to compare against.
+    // listing -- subdirectories included -- must match `painter_sources`;
+    // from anywhere else there is nothing to compare against.
     const io = testing.io;
     var dir = std.Io.Dir.cwd().openDir(io, "src/cli", .{ .iterate = true }) catch return;
     defer dir.close(io);
-    var it = dir.iterate();
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
     var missing = false;
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+    var seen: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        seen += 1;
         var path_buf: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "src/cli/{s}", .{entry.name});
+        const path = try std.fmt.bufPrint(&path_buf, "src/cli/{s}", .{entry.path});
+        // The listing spells nested paths with the host's separator.
+        std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
         var listed = false;
         for (painter_sources) |file| {
             if (std.mem.eql(u8, file.path, path)) listed = true;
@@ -1180,4 +1210,10 @@ test "every file under src/cli is scanned for colour literals" {
         }
     }
     try testing.expect(!missing);
+    // The walk saw the tree: every listed src/cli file is on disk.
+    var listed_cli: usize = 0;
+    for (painter_sources) |file| {
+        if (std.mem.startsWith(u8, file.path, "src/cli/")) listed_cli += 1;
+    }
+    try testing.expectEqual(listed_cli, seen);
 }
