@@ -1,5 +1,5 @@
 {
-  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing. The round-25 ids (the 24 added with this round) were measured on reference 2.1.337; the 66 before them were taken on 2.1.333 and were not re-run, so reference_version names the newer binary that the latest measurements used. a-running-bash-call-is-shown-before-it-finishes, the two resize ids and the inline-view Esc id were measured on 2.1.353.",
+  "_comment": "Which interactive scenarios the reference CLI passes, so a zcode failure can be told apart from a broken scenario. Ids and pass/fail only -- no request bodies, no screen text, nothing model-facing. The round-25 ids (the 24 added with this round) were measured on reference 2.1.337; the 66 before them were taken on 2.1.333 and were not re-run, so reference_version names the newer binary that the latest measurements used. a-running-bash-call-is-shown-before-it-finishes, the two resize ids and the inline-view Esc id were measured on 2.1.353. The two plan-mode ids and no-color-paints-dialogs-and-diffs-without-colour were measured on 2.1.353 too; the reference fails plan-mode-approving-the-plan-leaves-plan-mode (it reads the plan from a randomly named file the mock cannot write first) and the NO_COLOR one (it still colours its diff), so both stay outside the parity score.",
   "reference_version": "2.1.337",
   "scenarios": {
     "a-long-single-line-prompt-wraps-and-is-sent-intact": {
@@ -134,6 +134,9 @@
     "no-color-dumb-terminal-emits-no-styling": {
       "status": "pass"
     },
+    "no-color-paints-dialogs-and-diffs-without-colour": {
+      "status": "fail"
+    },
     "one-prompt-makes-one-model-request-by-default": {
       "status": "pass"
     },
@@ -152,7 +155,13 @@
     "piped-stdin-with-a-tty-stdout-answers-once": {
       "status": "pass"
     },
+    "plan-mode-approving-the-plan-leaves-plan-mode": {
+      "status": "fail"
+    },
     "plan-mode-does-not-write": {
+      "status": "pass"
+    },
+    "plan-mode-rejecting-the-plan-keeps-planning": {
       "status": "pass"
     },
     "pretooluse-hook-denies-a-write-in-a-session": {
