@@ -8136,7 +8136,7 @@ test "approval panel wraps a long don't-ask-again label onto a second row" {
         "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
         .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
     );
-    var panel = repl_panel.Panel.init(.{ .color = false }, 100);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 100);
     buildApprovalPanel(&panel, &view, 0, null, 30);
     var buf: [4096]u8 = undefined;
     const text = panelText(&buf, &panel);
@@ -8148,7 +8148,7 @@ test "approval panel wraps a long don't-ask-again label onto a second row" {
     // A 50-column terminal takes a third row for two rules' names.
     var narrow_view: ApprovalView = undefined;
     narrow_view.init("Bash [MEDIUM]: mkdir -p out && touch out/marker.txt", .{ .tool_name = "Bash", .args = "command=mkdir -p out && touch out/marker.txt" });
-    var narrow = repl_panel.Panel.init(.{ .color = false }, 50);
+    var narrow = repl_panel.Panel.init(repl_panel.Style.plain, 50);
     buildApprovalPanel(&narrow, &narrow_view, 2, null, 30);
     var narrow_buf: [4096]u8 = undefined;
     const narrow_text = panelText(&narrow_buf, &narrow);
@@ -8164,7 +8164,7 @@ test "approval panel cuts the label rather than wrap it when the room has no row
         "Bash [MEDIUM]: mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt",
         .{ .tool_name = "Bash", .args = "command=mkdir -p some/rather/long/output/directory && touch some/rather/long/output/directory/marker.txt" },
     );
-    var panel = repl_panel.Panel.init(.{ .color = false }, 100);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 100);
     buildApprovalPanel(&panel, &view, 0, null, 6);
     // The rows the dialog has, all of them: the top rule and the title are
     // not pushed off by the label's second row.
@@ -8540,7 +8540,7 @@ test "ask panel: header as subject with the question's place, muted descriptions
     defer ask_presentation.clear();
     var details: ask_presentation.Details = .{};
     try testing.expect(ask_presentation.lookup("Which features?", &details));
-    var panel = repl_panel.Panel.init(.{ .color = false }, 80);
+    var panel = repl_panel.Panel.init(repl_panel.Style.plain, 80);
     const choices = [_][]const u8{ "Auth", "Billing", "Search" };
     buildAskUserPanel(&panel, "Which features?", &choices, &details, 0, 0b101, 30);
     var buf: [4096]u8 = undefined;

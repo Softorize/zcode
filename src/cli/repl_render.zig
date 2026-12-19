@@ -1106,8 +1106,9 @@ fn thinkingWrappedRows(line: []const u8, cols: usize) usize {
 
 /// Rows `row_from..row_to` of a reasoning line, each ending in a newline.
 fn renderThinkingWrappedRows(writer: anytype, line: []const u8, cols: usize, row_from: usize, row_to: usize, options: anytype) !void {
-    const color = repl_markdown.shouldUseColor(options);
-    try writeThinkingRows(writer, line, cols, row_from, row_to, if (color) repl_markdown.themeAnsi(options, .italic) else null);
+    // Muted italic is attributes, not colour: it stays under NO_COLOR.
+    const styled = repl_markdown.shouldStyle(options);
+    try writeThinkingRows(writer, line, cols, row_from, row_to, if (styled) repl_markdown.themeAnsi(options, .italic) else null);
 }
 
 /// `renderThinkingWrappedRows` with the style decided: muted plus `italic`
