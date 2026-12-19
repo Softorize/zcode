@@ -1,0 +1,30 @@
+{
+ "id": "slash-doctor-w60",
+ "term": {
+  "cols": 60,
+  "rows": 40
+ },
+ "timeout_sec": 200,
+ "setup": {
+  "git_init": true
+ },
+ "mock": {
+  "turns": []
+ },
+ "steps": [
+  {
+   "op": "ready",
+   "timeout_sec": 60
+  },
+  {
+   "op": "submit",
+   "text": "/doctor"
+  },
+  {
+   "op": "snapshot",
+   "label": "open",
+   "quiet": 2.5
+  }
+ ],
+ "notes": "A report wider than the terminal: rows wrap at spaces under the value column instead of running on from column 0."
+}

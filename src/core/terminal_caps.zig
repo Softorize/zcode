@@ -305,30 +305,25 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
     const env_cells = answer_text.keyCells(&env_keys);
     try answer_text.title(w, "Terminal setup");
     try answer_text.row(w, "TERM", env_cells, term);
-    try answer_text.row(w, "COLORTERM", env_cells, if (colorterm.len > 0) colorterm else "(unset)");
-    try answer_text.row(w, "LANG", env_cells, lang);
-    try answer_text.row(w, "TERM_PROGRAM", env_cells, term_program);
+    try answer_text.row(w, "COLORTERM", env_cells, if (colorterm.len > 0) colorterm else "not set");
+    try answer_text.row(w, "LANG", env_cells, if (lang_opt == null) "not set" else lang);
+    try answer_text.row(w, "TERM_PROGRAM", env_cells, if (tp_opt == null) "none" else term_program);
 
-    const cap_keys = [_][]const u8{ "truecolor", "256 colours", "UTF-8 locale", "OSC-8 hyperlinks" };
+    const cap_keys = [_][]const u8{ "truecolor", "256 colors", "UTF-8 locale", "OSC-8 hyperlinks" };
     const cap_cells = answer_text.keyCells(&cap_keys);
     try answer_text.blank(w);
     try answer_text.title(w, "Capabilities");
     try answer_text.row(w, "truecolor", cap_cells, bool_str(is_truecolor));
-    try answer_text.row(w, "256 colours", cap_cells, bool_str(is_256 or is_truecolor));
+    try answer_text.row(w, "256 colors", cap_cells, bool_str(is_256 or is_truecolor));
     try answer_text.row(w, "UTF-8 locale", cap_cells, bool_str(is_utf8));
     try answer_text.row(w, "OSC-8 hyperlinks", cap_cells, bool_str(hyperlinks_ok));
-    if (!is_truecolor) {
-        try answer_text.note(w, "set COLORTERM=truecolor in your shell rc for 24-bit colour");
-    }
-    if (!is_utf8) {
-        try answer_text.note(w, "set LANG=en_US.UTF-8 (or your locale with UTF-8) so zcode can draw unicode");
-    }
-    if (!is_256 and !is_truecolor) {
-        try answer_text.note(w, "set TERM=xterm-256color (in tmux: tmux-256color)");
-    }
-    if (!hyperlinks_ok) {
-        try answer_text.note(w, "file:line links show as plain text here; /files still copies paths");
-    }
+    // What to do about a gap: hints after the table, at column 0 after a
+    // blank row, one line each (the transcript wraps them to the width).
+    var hinted = false;
+    if (!is_truecolor) try capabilityHint(w, &hinted, "set COLORTERM=truecolor in your shell rc for 24-bit color");
+    if (!is_utf8) try capabilityHint(w, &hinted, "set LANG=en_US.UTF-8 (or your locale with UTF-8) so zcode can draw unicode");
+    if (!is_256 and !is_truecolor) try capabilityHint(w, &hinted, "set TERM=xterm-256color (in tmux: tmux-256color)");
+    if (!hyperlinks_ok) try capabilityHint(w, &hinted, "file:line links show as plain text here; /files still copies paths");
 
     try writeNewlineKeySetup(w, term_program, supportsExtendedKeys());
 
@@ -343,32 +338,37 @@ pub fn render(allocator: std.mem.Allocator) ![]u8 {
 /// user's editor/terminal config from a REPL command; the snippet is printed
 /// so the change stays theirs.
 fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !void {
-    const keys = [_][]const u8{ "Ctrl+J", "\\ then Enter", "Option/Alt+Enter", "Shift+Enter" };
+    // Key names as the brand writes them everywhere else: lower case.
+    const keys = [_][]const u8{ "ctrl+j", "\\ then enter", "option/alt+enter", "shift+enter" };
     const cells = answer_text.keyCells(&keys);
     try answer_text.blank(w);
     try answer_text.title(w, "Newline keys");
-    try answer_text.row(w, "Ctrl+J", cells, "always works, no terminal setup needed");
-    try answer_text.row(w, "\\ then Enter", cells, "always works: the trailing backslash becomes a newline");
-    try answer_text.row(w, "Option/Alt+Enter", cells, "works where the terminal sends ESC then CR");
-    try answer_text.row(w, "Shift+Enter", cells, "needs a terminal that reports a modified Enter");
+    try answer_text.row(w, "ctrl+j", cells, "always works, no terminal setup needed");
+    try answer_text.row(w, "\\ then enter", cells, "always works: the trailing backslash becomes a newline");
+    try answer_text.row(w, "option/alt+enter", cells, "works where the terminal sends ESC then CR");
+    try answer_text.row(w, "shift+enter", cells, "needs a terminal that reports a modified enter");
 
+    // What to do next: one hint at column 0 after a blank row, and a
+    // config snippet (when there is one for this terminal) indented under
+    // it. The transcript wraps the hint to the width; it is not wrapped by
+    // hand here.
+    try w.writeByte('\n');
     if (extended) {
         var note_buf: [160]u8 = undefined;
-        try answer_text.note(w, std.fmt.bufPrint(
+        try w.writeAll(std.fmt.bufPrint(
             &note_buf,
-            "{s} reports modified keys, so Shift+Enter already works here",
+            "{s} reports modified keys, so shift+enter already works here\n",
             .{if (term_program.len > 0 and !std.mem.eql(u8, term_program, "(none)")) term_program else "this terminal"},
-        ) catch "this terminal reports modified keys, so Shift+Enter already works here");
+        ) catch "this terminal reports modified keys, so shift+enter already works here\n");
         return;
     }
 
-    try answer_text.note(w, "this terminal does not report a modified Enter; to turn Shift+Enter on:");
     if (std.ascii.eqlIgnoreCase(term_program, "vscode") or
         std.ascii.eqlIgnoreCase(term_program, "cursor") or
         std.ascii.eqlIgnoreCase(term_program, "windsurf"))
     {
         try w.writeAll(
-            \\  add to keybindings.json (Preferences: Open Keyboard Shortcuts (JSON)):
+            \\this terminal does not report a modified enter; to turn shift+enter on, add to keybindings.json (Preferences: Open Keyboard Shortcuts (JSON)):
             \\    {
             \\      "key": "shift+enter",
             \\      "command": "workbench.action.terminal.sendSequence",
@@ -381,9 +381,7 @@ fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !v
     }
     if (std.ascii.eqlIgnoreCase(term_program, "Apple_Terminal")) {
         try w.writeAll(
-            \\  Terminal.app has no modified-Enter reporting. Settings > Profiles >
-            \\  Keyboard > + and map shift-Enter to the escape sequence \033\r,
-            \\  or just use Ctrl+J.
+            \\Terminal.app does not report a modified enter; in Settings > Profiles > Keyboard, add shift+enter sending the escape sequence \033\r, or use ctrl+j
             \\
         );
         return;
@@ -392,7 +390,7 @@ fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !v
         std.ascii.eqlIgnoreCase(term_program, "alacritty"))
     {
         try w.writeAll(
-            \\  add to ~/.config/alacritty/alacritty.toml:
+            \\this terminal does not report a modified enter; to turn shift+enter on, add to ~/.config/alacritty/alacritty.toml:
             \\    [[keyboard.bindings]]
             \\    key = "Enter"
             \\    mods = "Shift"
@@ -402,10 +400,17 @@ fn writeNewlineKeySetup(w: anytype, term_program: []const u8, extended: bool) !v
         return;
     }
     try w.writeAll(
-        \\  map Shift+Enter to the escape sequence ESC CR (\033\r) in your
-        \\  terminal's key bindings, or use Ctrl+J, which needs no setup.
+        \\this terminal does not report a modified enter; map shift+enter to the escape sequence ESC CR (\033\r) in its key bindings, or use ctrl+j, which needs no setup
         \\
     );
+}
+
+/// One capability hint: the first after a blank row.
+fn capabilityHint(w: anytype, hinted: *bool, text: []const u8) !void {
+    if (!hinted.*) try w.writeByte('\n');
+    hinted.* = true;
+    try w.writeAll(text);
+    try w.writeByte('\n');
 }
 
 fn bool_str(b: bool) []const u8 {
@@ -599,9 +604,13 @@ test "repl-slash-02: /terminal-setup tells the user which keys insert a newline"
     try writeNewlineKeySetup(out.writer(), "(none)", false);
     const text = out.items();
     // The two keys that need no terminal support at all must both be named.
-    try std.testing.expect(std.mem.indexOf(u8, text, "Ctrl+J") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "Enter") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "Option/Alt+Enter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ctrl+j") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "enter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "option/alt+enter") != null);
+    // The hint is one line at column 0, not hand-wrapped rows that read as
+    // part of the table.
+    try std.testing.expect(std.mem.indexOf(u8, text, "\n\nthis terminal does not report a modified enter; map shift+enter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  terminal's key bindings") == null);
 }
 
 test "repl-slash-02: /terminal-setup prints the VS Code sendSequence snippet" {

@@ -3810,11 +3810,19 @@ fn helpOverlayLinesForTab(data: HelpOverlayData, tab: HelpOverlayTab) []const re
 /// title, the tab row, a blank row on each side of the body, and the hint.
 const HELP_PANEL_CHROME_ROWS: usize = 7;
 
-/// Body rows the /help panel shows in `room` rows: as many as the longest
-/// tab needs, so switching tabs never changes the panel's height.
-fn helpOverlayBodyRows(room: usize, data: HelpOverlayData) usize {
-    const longest = @max(data.general_lines.len, @max(data.command_lines.len, data.custom_lines.len));
-    return @max(@min(room -| HELP_PANEL_CHROME_ROWS, longest), 1);
+/// Body rows the /help panel shows in `room` rows: as many as the open tab
+/// needs and no more. The panel takes the composer's place and grows only
+/// as far as its content, so a short tab leaves the transcript in view
+/// instead of a column of empty rows.
+fn helpOverlayBodyRows(room: usize, data: HelpOverlayData, active: HelpOverlayTab, cols: usize) usize {
+    // Rows, not lines: on a narrow terminal the intro wraps, and counting it
+    // as one row would push the last line (the docs link) out of the panel.
+    var rows: usize = 0;
+    for (helpOverlayLinesForTab(data, active)) |line| {
+        var probe = repl_panel.Panel.init(.{ .color = false }, cols);
+        rows += appendHelpLine(&probe, line, 8);
+    }
+    return @max(@min(room -| HELP_PANEL_CHROME_ROWS, rows), 1);
 }
 
 /// The tab row: the open tab in the accent, the others muted, no brackets.
@@ -3845,6 +3853,21 @@ fn appendHelpLine(panel: *repl_panel.Panel, line: repl_help.HelpOverlayLine, max
     }
     const indent = line.text.len - std.mem.trimStart(u8, line.text, " ").len;
     const rest = line.text[indent..];
+    // A link is sky, the one place the brand uses it.
+    if (std.mem.indexOf(u8, rest, "https://")) |url_at| {
+        const url_end = std.mem.indexOfScalarPos(u8, rest, url_at, ' ') orelse rest.len;
+        if (wcwidth.displayWidth(rest) <= panel.width) {
+            var row_buf: [512]u8 = undefined;
+            var pos: usize = 0;
+            appendLiteral(&row_buf, &pos, rest[0..url_at]);
+            appendLiteral(&row_buf, &pos, panel.style.sgr(.link));
+            appendLiteral(&row_buf, &pos, rest[url_at..url_end]);
+            if (panel.style.color) appendLiteral(&row_buf, &pos, "\x1b[0m");
+            appendLiteral(&row_buf, &pos, rest[url_end..]);
+            panel.painted(row_buf[0..pos]);
+            return 1;
+        }
+    }
     if (std.mem.indexOf(u8, rest, "  ")) |gap| {
         var desc_at = gap;
         while (desc_at < rest.len and rest[desc_at] == ' ') desc_at += 1;
@@ -3902,7 +3925,7 @@ pub fn runHelpOverlayLoop(data: HelpOverlayData, bottom_margin_rows: usize, bind
     var surface = repl_panel.Surface{ .bottom_margin_rows = bottom_margin_rows };
 
     while (true) {
-        const body_rows = helpOverlayBodyRows(helpRoom(bottom_margin_rows), data);
+        const body_rows = helpOverlayBodyRows(helpRoom(bottom_margin_rows), data, active, terminalCols());
         const lines = helpOverlayLinesForTab(data, active);
         const max_scroll = if (lines.len > body_rows) lines.len - body_rows else 0;
         if (scroll > max_scroll) scroll = max_scroll;
@@ -7173,14 +7196,21 @@ test "HelpOverlayTab.label matches the reference's tab names" {
     try testing.expectEqualStrings("custom-commands", HelpOverlayTab.custom.label());
 }
 
-test "helpOverlayBodyRows fits the longest tab in the room left by the frame" {
+test "helpOverlayBodyRows fits the open tab in the room left by the frame" {
     var many: [50]repl_help.HelpOverlayLine = @splat(.{ .text = "x" });
     const few = [_]repl_help.HelpOverlayLine{ .{ .text = "a" }, .{ .text = "b" } };
     const data = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &many, .custom_lines = &few };
-    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(37, data));
+    // The open tab's lines, up to the room left by the frame: a short tab
+    // gives a short panel, not a tall one padded with blank rows.
+    try testing.expectEqual(@as(usize, 30), helpOverlayBodyRows(37, data, .commands, 80));
+    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, data, .general, 80));
     const small = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &few, .command_lines = &few, .custom_lines = &few };
-    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, small));
-    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4, data));
+    try testing.expectEqual(@as(usize, 2), helpOverlayBodyRows(37, small, .commands, 80));
+    try testing.expectEqual(@as(usize, 1), helpOverlayBodyRows(4, data, .commands, 80));
+    // A line that wraps counts every row it takes.
+    const long = [_]repl_help.HelpOverlayLine{ .{ .text = "one two three four five six seven eight nine ten" }, .{ .text = "b" } };
+    const wrapping = HelpOverlayData{ .app_name = "zcode", .app_version = "1", .general_lines = &long, .command_lines = &few, .custom_lines = &few };
+    try testing.expectEqual(@as(usize, 3), helpOverlayBodyRows(37, wrapping, .general, 30));
 }
 
 test "help panel: rules, title, unbracketed tabs, muted descriptions, keys" {

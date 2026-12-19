@@ -1370,15 +1370,26 @@ pub fn replCommandCallback(ctx: *anyopaque, allocator: std.mem.Allocator, comman
             return @as(?[]u8, try out.toOwnedSlice());
         }
         const instructions = parseCompactInstructions(command);
+        const turns_before = runtime.history.len();
         try runtime.forceCompactionWithInstructions("manual", instructions);
         // ui-render-05 + brand book: say what happened ("Conversation
         // compacted") and where the earlier turns went, as a plain answer
         // the transcript styles (no SGR here: the REPL's sanitizer strips it,
-        // and the non-fullscreen path prints it as written).
+        // and the non-fullscreen path prints it as written). With no turns
+        // there was nothing to summarise, and a vetoed or no-op compaction
+        // left the conversation as it was: neither may claim a summary.
         var out = std_io.StringBuilder.init(allocator);
         errdefer out.deinit();
-        try answer_text.title(out.writer(), compaction_mod.COMPACT_BOUNDARY_BODY);
-        try answer_text.note(out.writer(), "a summary now stands in for the earlier turns \xc2\xb7 ctrl+o for history");
+        if (turns_before == 0) {
+            try answer_text.title(out.writer(), "Nothing to compact");
+            try answer_text.note(out.writer(), "the conversation has no turns yet");
+        } else if (!runtime.last_forced_compaction_applied) {
+            try answer_text.title(out.writer(), "Nothing was compacted");
+            try answer_text.note(out.writer(), "the conversation is as it was; a PreCompact hook may have stopped it");
+        } else {
+            try answer_text.title(out.writer(), compaction_mod.COMPACT_BOUNDARY_BODY);
+            try answer_text.note(out.writer(), "a summary now stands in for the earlier turns \xc2\xb7 ctrl+o for history");
+        }
         return @as(?[]u8, try out.toOwnedSlice());
     }
 
@@ -4428,25 +4439,25 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
     const rg_ok = rg_snap != null and rg_snap.?.working;
     const shell_sandbox_ok = shellSandboxReady(runtime.cfg.sandbox);
 
-    if (!git_ok) try writeDoctorCheck(out, &summary, .fail, "git", "not found on PATH", "Install git; zcode uses it for diffs, status, commits, PR context, and review.");
-    if (!rg_ok) try writeDoctorCheck(out, &summary, .fail, "ripgrep", "not working", "Install a working `rg`; Grep and repository search quality depend on it.");
-    if (!curl_ok) try writeDoctorCheck(out, &summary, .fail, "curl", "not found on PATH", "Install curl or configure a provider path that does not require curl-backed probes.");
-    if (!shell_sandbox_ok) try writeDoctorCheck(out, &summary, .fail, "shell sandbox", "enforced backend unavailable", "Install sandbox-exec/bwrap or switch to a supported sandbox profile; avoid unsafe legacy fallback.");
+    if (!git_ok) try writeDoctorCheck(out, &summary, .fail, "git", "not found on PATH", "install git; zcode uses it for diffs, status, commits, PR context and review");
+    if (!rg_ok) try writeDoctorCheck(out, &summary, .fail, "ripgrep", "not working", "install a working rg; Grep and repository search depend on it");
+    if (!curl_ok) try writeDoctorCheck(out, &summary, .fail, "curl", "not found on PATH", "install curl, or configure a provider path that does not need curl-backed probes");
+    if (!shell_sandbox_ok) try writeDoctorCheck(out, &summary, .fail, "shell sandbox", "enforced backend unavailable", "install sandbox-exec or bwrap, or switch to a supported sandbox profile; avoid the unsafe legacy fallback");
 
     if (std.mem.eql(u8, runtime.cfg.sandbox, "danger-full-access")) {
-        try writeDoctorCheck(out, &summary, .warn, "sandbox", "danger-full-access disables isolation", "Use workspace-write or read-only for normal enterprise operation.");
+        try writeDoctorCheck(out, &summary, .warn, "sandbox", "danger-full-access disables isolation", "use workspace-write or read-only for normal enterprise operation");
     } else if (sandbox_mod.allowLegacyUnisolatedShell() and sandbox_mod.shellSandboxActive(runtime.cfg.sandbox) and !sandbox_mod.hasShellSandboxBackend(runtime.cfg.sandbox)) {
-        try writeDoctorCheck(out, &summary, .warn, "shell sandbox", "legacy unisolated fallback enabled", "Unset ZCODE_ALLOW_UNISOLATED_SHELL after installing a real shell sandbox backend.");
+        try writeDoctorCheck(out, &summary, .warn, "shell sandbox", "legacy unisolated fallback enabled", "unset ZCODE_ALLOW_UNISOLATED_SHELL after installing a real shell sandbox backend");
     }
 
     if (runtime.cfg.session_retention_days == 0) {
-        try writeDoctorCheck(out, &summary, .warn, "retention", "sessions never expire", "Set session_retention_days in config or managed policy.");
+        try writeDoctorCheck(out, &summary, .warn, "retention", "sessions never expire", "set session_retention_days in ~/.zcode/config.toml or managed policy to prune them");
     }
     if (runtime.cfg.tool_output_artifact_threshold_bytes == 0) {
-        try writeDoctorCheck(out, &summary, .warn, "tool artifacts", "large-output artifacting disabled", "Set tool_output_artifact_threshold_bytes to a positive value, for example 65536.");
+        try writeDoctorCheck(out, &summary, .warn, "tool artifacts", "large-output artifacting disabled", "set tool_output_artifact_threshold_bytes to a positive value, for example 65536");
     }
     if (runtime.permission_rules.rules.items.len == 0) {
-        try writeDoctorCheck(out, &summary, .warn, "permissions", "no persistent permission rules configured", "Use `/permissions add` to persist explicit allow/deny/ask rules for high-risk tools.");
+        try writeDoctorCheck(out, &summary, .warn, "permissions", "no persistent permission rules configured", "use /permissions add to keep explicit allow, deny or ask rules for high-risk tools");
     } else {
         // Unreachable-rule detection: flag content-keyed allow rules shadowed by
         // a tool-wide deny/ask for the same tool.
@@ -4455,25 +4466,25 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
         const shadows = shadow_detection_mod.detect(runtime.permission_rules.rules.items, lint_buf);
         if (shadows.len > 0) {
             const shadow_status = try std.fmt.allocPrint(out.arena(), "{d} unreachable permission rule(s)", .{shadows.len});
-            try writeDoctorCheck(out, &summary, .warn, "permissions", shadow_status, "Run `/permissions lint` to see which allow rules are shadowed by tool-wide deny/ask rules.");
+            try writeDoctorCheck(out, &summary, .warn, "permissions", shadow_status, "run /permissions lint to see which allow rules a tool-wide deny or ask rule shadows");
         }
     }
     if (std.mem.indexOf(u8, build_options.app_version, "dirty") != null) {
-        try writeDoctorCheck(out, &summary, .warn, "version", "dirty build", "Use a clean, signed release build for enterprise rollout.");
+        try writeDoctorCheck(out, &summary, .warn, "version", "dirty build", "use a clean, signed release build for enterprise rollout");
     }
 
     var ide = ide_detect.detect(allocator) catch null;
     defer if (ide) |*det| det.deinit(allocator);
     if (ide) |det| {
         if (det.kind == .unknown) {
-            try writeDoctorCheck(out, &summary, .warn, "IDE bridge", "no recognized editor or terminal integration", "Run `/ide` and install the VS Code extension if editor callbacks are needed.");
+            try writeDoctorCheck(out, &summary, .warn, "IDE bridge", "no recognized editor or terminal integration", "run /ide and install the VS Code extension if you need editor callbacks");
         }
     } else {
-        try writeDoctorCheck(out, &summary, .warn, "IDE bridge", "detection failed", "Run `/ide` from the target terminal to inspect environment variables.");
+        try writeDoctorCheck(out, &summary, .warn, "IDE bridge", "detection failed", "run /ide from the target terminal to inspect its environment variables");
     }
 
     if (keychain_mod.Backend.detect() == .file_fallback) {
-        try writeDoctorCheck(out, &summary, .warn, "keychain", "using file fallback backend", "Prefer OS keychain backends for developer workstations; file fallback is for CI/minimal hosts.");
+        try writeDoctorCheck(out, &summary, .warn, "keychain", "using file fallback backend", "prefer the OS keychain on developer workstations; the file fallback is for CI and minimal hosts");
     }
 
     if (git_ok) try writeDoctorCheck(out, &summary, .pass, "git", "available", "");
@@ -4507,8 +4518,8 @@ fn writeRankedDoctorChecks(allocator: std.mem.Allocator, runtime: *AgentRuntime,
                 &summary,
                 .warn,
                 "shell sandbox",
-                "off -- Bash commands are not confined by the OS sandbox",
-                "Opt in with sandbox.enabled in settings.json, or pass --sandbox <profile>; zcode's own permission rules and profile refusals still apply either way.",
+                "off \xc2\xb7 Bash commands are not confined by the OS sandbox",
+                "opt in with sandbox.enabled in settings.json or --sandbox <profile>; zcode's permission rules and profile refusals apply either way",
             );
         }
     }
@@ -4632,7 +4643,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
         const gh_status = git_extra.ghAuthStatus(allocator);
         try report.row("gh", switch (gh_status) {
             .authenticated => "installed, authenticated",
-            .not_authenticated => "warn \xc2\xb7 installed, not authenticated\nrun `gh auth login` for /pr and /issue",
+            .not_authenticated => "warn \xc2\xb7 installed, not authenticated\nrun gh auth login for /pr and /issue",
             .not_installed => "installed", // unreachable in practice (which found it)
         });
     } else {
@@ -4659,7 +4670,7 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
         const ollama_url = try std.fmt.allocPrint(allocator, "{s}/api/tags", .{runtime.cfg.local_base_url});
         defer allocator.free(ollama_url);
         const ollama_ok = checkCommand(allocator, &.{ "curl", "-s", "--max-time", "3", ollama_url });
-        try report.row("ollama", if (ollama_ok) "reachable" else "fail \xc2\xb7 not reachable\ncheck that `ollama serve` is running");
+        try report.row("ollama", if (ollama_ok) "reachable" else "fail \xc2\xb7 not reachable\ncheck that ollama serve is running");
     } else {
         try report.rowFmt("connectivity", "not probed for the cloud provider {s}; check its API key env var", .{runtime.active_provider});
     }
@@ -4787,11 +4798,11 @@ fn runDoctorDiagnostics(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![
     const sessions_dir = runtime.store.sessions_dir;
     const stats = sessionStorageStats(allocator, sessions_dir) catch SessionStats{};
     var size_buf: [32]u8 = undefined;
-    try report.rowFmt("on disk", "{d} file(s), {s}", .{ stats.file_count, format_mod_local.formatFileSize(&size_buf, stats.total_bytes) });
+    try report.rowFmt("on disk", "{d} {s}, {s}", .{ stats.file_count, if (stats.file_count == 1) "file" else "files", format_mod_local.formatFileSize(&size_buf, stats.total_bytes) });
     try report.row("directory", sessions_dir);
-    if (runtime.cfg.session_retention_days == 0) {
-        try report.row("retention", "warn \xc2\xb7 sessions never expire\nset session_retention_days in ~/.zcode/config.toml to prune them");
-    } else {
+    // Sessions that never expire are already a warning under Checks, with
+    // what to do about it; saying it twice only adds a second fix line.
+    if (runtime.cfg.session_retention_days > 0) {
         try report.rowFmt("retention", "{d} days", .{runtime.cfg.session_retention_days});
     }
 
@@ -6539,20 +6550,28 @@ fn switchReplModel(allocator: std.mem.Allocator, runtime: *AgentRuntime, request
         std.log.warn("failed to persist model to config: {s}", .{@errorName(err)});
     };
 
+    // The answer: what happened as a title, the model and the window zcode
+    // now budgets with as rows, where the choice went as a note.
     var msg_out = std_io.StringBuilder.init(allocator);
     defer msg_out.deinit();
-    try msg_out.writer().print(
-        "switched to {s}/{s} (context: {d}k, saved to config)",
-        .{ runtime.active_provider, runtime.active_model, @constCast(runtime.cfg).model_context_window / 1000 },
-    );
+    const mw = msg_out.writer();
+    try answer_text.title(mw, "Model switched");
+    const keys = [_][]const u8{ "model", "context" };
+    const cells = answer_text.keyCells(&keys);
+    var model_buf: [512]u8 = undefined;
+    try answer_text.row(mw, "model", cells, std.fmt.bufPrint(&model_buf, "{s}/{s}", .{ runtime.active_provider, runtime.active_model }) catch runtime.active_model);
+    var ctx_buf: [32]u8 = undefined;
+    try answer_text.row(mw, "context", cells, std.fmt.bufPrint(&ctx_buf, "{d}k", .{@constCast(runtime.cfg).model_context_window / 1000}) catch "?");
+    try answer_text.note(mw, "saved to config");
 
     // Surface a retirement warning when the newly-switched-to model is on the
     // deprecation table for the active provider. Rare path, so a stack buffer
     // formats the static warning without allocating on the hot path.
     var dep_buf: [256]u8 = undefined;
     if (deprecation.getModelDeprecationWarning(&dep_buf, runtime.active_model, runtime.active_provider)) |warning| {
-        try msg_out.writer().print("\n{s}", .{warning});
+        try answer_text.note(mw, warning);
     }
+    while (msg_out.items().len > 0 and msg_out.items()[msg_out.items().len - 1] == '\n') _ = msg_out.pop();
 
     return try msg_out.toOwnedSlice();
 }
@@ -7421,15 +7440,18 @@ fn openKeybindingsInEditor(allocator: std.mem.Allocator) ![]u8 {
     const path = try keybindings_mod.keybindingsPath(allocator);
     defer allocator.free(path);
 
+    var shown_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const shown = repl_edit_mod.displayPathInto(&shown_buf, path);
+
     // Ensure the parent directory exists.
     if (std.fs.path.dirname(path)) |parent| {
         std.Io.Dir.cwd().createDirPath(rt.io, parent) catch |err| switch (err) {
             error.PathAlreadyExists => {},
-            else => return std.fmt.allocPrint(
-                allocator,
-                "keybindings: could not create parent directory ({s})",
-                .{@errorName(err)},
-            ),
+            else => {
+                var why_buf: [128]u8 = undefined;
+                const why = std.fmt.bufPrint(&why_buf, "its folder could not be created ({s})", .{@errorName(err)}) catch "its folder could not be created";
+                return keybindingsAnswer(allocator, "Could not create the keybindings file", shown, null, why);
+            },
         };
     }
 
@@ -7441,37 +7463,98 @@ fn openKeybindingsInEditor(allocator: std.mem.Allocator) ![]u8 {
         created = true;
     } else |err| switch (err) {
         error.PathAlreadyExists => {},
-        else => return std.fmt.allocPrint(
-            allocator,
-            "keybindings: could not create {s} ({s})",
-            .{ path, @errorName(err) },
-        ),
+        else => {
+            var why_buf: [128]u8 = undefined;
+            const why = std.fmt.bufPrint(&why_buf, "check the folder's permissions ({s})", .{@errorName(err)}) catch "check the folder's permissions";
+            return keybindingsAnswer(allocator, "Could not create the keybindings file", shown, null, why);
+        },
+    }
+
+    // An editor needs the terminal: its screen goes to stdout and the keys
+    // come from stdin. With no terminal on both ends (print mode, a pipe)
+    // there is nobody to edit with, so say where the file is instead.
+    if (std.c.isatty(std.Io.File.stdin().handle) == 0 or std.c.isatty(std.Io.File.stdout().handle) == 0) {
+        return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file", shown, null, "open it in your editor; /reload applies your changes");
     }
 
     // Pick an editor: $VISUAL beats $EDITOR beats `vi`.
     var editor_buf: [256]u8 = undefined;
     const editor = pickEditor(&editor_buf);
 
-    const result = std.process.run(allocator, rt.io, .{
-        .argv = &.{ editor, path },
-        .stdout_limit = .limited(8 * 1024),
-        .stderr_limit = .limited(8 * 1024),
-    }) catch |err| {
-        var shown_buf: [std.fs.max_path_bytes]u8 = undefined;
-        return std.fmt.allocPrint(
-            allocator,
-            "{s}{s}, but could not open it in {s} ({s})" ++ repl_answer.SEP ++ "set $VISUAL or $EDITOR to your editor",
-            .{ if (created) "created " else "", repl_edit_mod.displayPathInto(&shown_buf, path), editor, @errorName(err) },
-        );
+    // The editor gets the terminal itself: stdin, stdout and stderr are
+    // inherited, and zcode waits until it exits. (The full-screen view
+    // steps aside first, in `repl.zig`.) Capturing its output instead left
+    // it drawing into a pipe and waiting for keys that never came.
+    const term = runEditorOnTerminal(allocator, editor, path) catch {
+        return keybindingsAnswer(allocator, "Could not start the editor", shown, editor, "set $VISUAL or $EDITOR to your editor, then run /keybindings again");
     };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        return keybindingsAnswer(allocator, "The editor exited with an error", shown, editor, "changes you saved are kept; /reload applies them");
+    }
+    return keybindingsAnswer(allocator, if (created) "Keybindings file created" else "Keybindings file closed", shown, editor, "/reload applies your changes");
+}
 
-    var shown_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return std.fmt.allocPrint(
-        allocator,
-        "{s} {s} in {s}",
-        .{ if (created) "created" else "opened", repl_edit_mod.displayPathInto(&shown_buf, path), editor },
+/// The answer /keybindings gives: a title, the file (and the editor, when
+/// one ran) as rows, and what to do next.
+fn keybindingsAnswer(allocator: std.mem.Allocator, title: []const u8, file: []const u8, editor: ?[]const u8, next: []const u8) ![]u8 {
+    var buf = std_io.StringBuilder.init(allocator);
+    errdefer buf.deinit();
+    const w = buf.writer();
+    try answer_text.title(w, title);
+    const keys = [_][]const u8{ "file", "editor" };
+    const cells = answer_text.keyCells(if (editor != null) &keys else keys[0..1]);
+    try answer_text.row(w, "file", cells, file);
+    if (editor) |e| try answer_text.row(w, "editor", cells, e);
+    try answer_text.note(w, next);
+    const out = try buf.toOwnedSlice();
+    return trimTrailingNewlineOwned(allocator, out);
+}
+
+fn trimTrailingNewlineOwned(allocator: std.mem.Allocator, text: []u8) ![]u8 {
+    const trimmed = std.mem.trimEnd(u8, text, "\n");
+    if (trimmed.len == text.len) return text;
+    defer allocator.free(text);
+    return allocator.dupe(u8, trimmed);
+}
+
+/// Run `editor path` through the shell (so `$EDITOR` may carry arguments,
+/// as in `code --wait`) on the terminal zcode was started on, and wait for
+/// it.
+fn runEditorOnTerminal(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) !std.process.Child.Term {
+    const command = try buildEditorShellCommand(allocator, editor, path);
+    defer allocator.free(command);
+    var child = try std.process.spawn(rt.io, .{ .argv = &.{ "/bin/sh", "-c", command } });
+    return child.wait(rt.io);
+}
+
+fn buildEditorShellCommand(allocator: std.mem.Allocator, editor: []const u8, path: []const u8) ![]u8 {
+    var out = std_io.StringBuilder.init(allocator);
+    errdefer out.deinit();
+    try out.appendSlice(editor);
+    try out.appendSlice(" '");
+    for (path) |ch| {
+        if (ch == '\'') try out.appendSlice("'\"'\"'") else try out.append(ch);
+    }
+    try out.append('\'');
+    return out.toOwnedSlice();
+}
+
+test "keybindings: the editor command quotes the path for the shell" {
+    const cmd = try buildEditorShellCommand(std.testing.allocator, "code --wait", "/tmp/it's here/keybindings.json");
+    defer std.testing.allocator.free(cmd);
+    try std.testing.expectEqualStrings("code --wait '/tmp/it'\"'\"'s here/keybindings.json'", cmd);
+}
+
+test "keybindings: the answer names the file, the editor and what to do next" {
+    const out = try keybindingsAnswer(std.testing.allocator, "Keybindings file closed", "~/.zcode/keybindings.json", "nano", "/reload applies your changes");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(
+        "Keybindings file closed\n  file    ~/.zcode/keybindings.json\n  editor  nano\n  /reload applies your changes",
+        out,
     );
 }
 
@@ -8116,11 +8199,13 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
     else
         0.0;
 
-    // A Unicode usage bar (`████████░░░░░░░░░░░░`) so the user gets an
+    // A usage meter (`━━━━━─────────────────`) so the user gets an
     // at-a-glance view of context utilisation. Ported from
     // claude-code-main/src/components/ContextVisualization.tsx with the
     // React/Ink chrome stripped down to a flat byte buffer; it sits under
-    // the percentage, on the value column.
+    // the percentage, on the value column. The transcript paints the used
+    // part mint and the track in the border colour (`repl_report`'s meter
+    // row), the brand's only rule glyph.
     const pct_u8: u8 = @intCast(@min(100, @as(usize, @intFromFloat(pct))));
     var bar_buf: [24 * 3]u8 = undefined;
     var bar_len: usize = 0;
@@ -8129,7 +8214,7 @@ fn renderUsageSummary(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
         const filled = (bar_cells * @as(usize, pct_u8)) / 100;
         var i: usize = 0;
         while (i < bar_cells) : (i += 1) {
-            const glyph = if (i < filled) "\xe2\x96\x88" else "\xe2\x96\x91";
+            const glyph = if (i < filled) "\xe2\x94\x81" else "\xe2\x94\x80";
             @memcpy(bar_buf[bar_len..][0..glyph.len], glyph);
             bar_len += glyph.len;
         }
@@ -8795,9 +8880,7 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, fast_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        // A command's answer (core/answer_text.zig): what happened as the
-        // title, the model now in use and the way back as the note.
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "Fast mode on\n  now using {s} ({d}k context) \xc2\xb7 /fast turns it off", .{ fast_model, ctx_win / 1000 }));
+        return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode on", fast_model, ctx_win, "/fast off goes back to the quality model"));
     } else if (!should_enable and is_fast) {
         // Switch to quality model for the current provider
         const quality_model = qualityModelForProvider(runtime.active_provider);
@@ -8805,10 +8888,41 @@ fn handleFastCommand(allocator: std.mem.Allocator, runtime: *AgentRuntime, comma
         allocator.free(runtime.active_model);
         runtime.active_model = try allocator.dupe(u8, quality_model);
         @constCast(runtime.cfg).model_context_window = ctx_win;
-        return @as(?[]u8, try std.fmt.allocPrint(allocator, "Fast mode off\n  now using {s} ({d}k context) \xc2\xb7 /fast turns it on", .{ quality_model, ctx_win / 1000 }));
+        return @as(?[]u8, try fastModeAnswer(allocator, "Fast mode off", quality_model, ctx_win, "/fast on switches to the faster model"));
     }
 
-    return @as(?[]u8, try std.fmt.allocPrint(allocator, "fast mode {s}: {s}", .{ if (is_fast) "on" else "off", runtime.active_model }));
+    return @as(?[]u8, try fastModeAnswer(
+        allocator,
+        if (is_fast) "Fast mode is already on" else "Fast mode is already off",
+        runtime.active_model,
+        @constCast(runtime.cfg).model_context_window,
+        if (is_fast) "/fast off goes back to the quality model" else "/fast on switches to the faster model",
+    ));
+}
+
+/// /fast's answer: what changed as a title, the model and its window as
+/// rows, and the way back as a note.
+fn fastModeAnswer(allocator: std.mem.Allocator, title: []const u8, model: []const u8, window: u64, next: []const u8) ![]u8 {
+    var buf = std_io.StringBuilder.init(allocator);
+    errdefer buf.deinit();
+    const w = buf.writer();
+    try answer_text.title(w, title);
+    const keys = [_][]const u8{ "model", "context" };
+    const cells = answer_text.keyCells(&keys);
+    try answer_text.row(w, "model", cells, model);
+    var ctx_buf: [32]u8 = undefined;
+    try answer_text.row(w, "context", cells, std.fmt.bufPrint(&ctx_buf, "{d}k", .{window / 1000}) catch "?");
+    try answer_text.note(w, next);
+    return trimTrailingNewlineOwned(allocator, try buf.toOwnedSlice());
+}
+
+test "/fast answers with a title, the model and window as rows, and the way back" {
+    const out = try fastModeAnswer(std.testing.allocator, "Fast mode off", "claude-opus-4-6", 200_000, "/fast on switches to the faster model");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings(
+        "Fast mode off\n  model    claude-opus-4-6\n  context  200k\n  /fast on switches to the faster model",
+        out,
+    );
 }
 
 fn fastModelForProvider(provider: []const u8) []const u8 {
@@ -9030,9 +9144,13 @@ fn handlePromptInspectCommand(allocator: std.mem.Allocator, runtime: *AgentRunti
 /// Code. `arena` owns every field/section returned (freed by the caller's
 /// arena teardown, not individually).
 fn buildStatusSections(arena: std.mem.Allocator, runtime: *AgentRuntime) ![]repl_render_mod.StatusSection {
-    const boolStr = struct {
+    // Values read as words, the way /permissions shows the same settings
+    // ("strict mode  off"): on/off, set/not set, none -- never a raw
+    // `true`/`false` or a `<none>` placeholder. Keys are lower case like
+    // every other slash screen's.
+    const onOffWord = struct {
         fn f(v: bool) []const u8 {
-            return if (v) "true" else "false";
+            return if (v) "on" else "off";
         }
     }.f;
     const numStr = struct {
@@ -9040,50 +9158,55 @@ fn buildStatusSections(arena: std.mem.Allocator, runtime: *AgentRuntime) ![]repl
             return std.fmt.allocPrint(a, "{d}", .{v}) catch "?";
         }
     }.f;
+    const tokensStr = struct {
+        fn f(a: std.mem.Allocator, v: anytype) []const u8 {
+            return std.fmt.allocPrint(a, "{d} tokens", .{v}) catch "?";
+        }
+    }.f;
 
     const metrics = runtime.statusMetrics();
     const pre_settings = runtime.resolvedPreprocessorSettings();
 
     const version_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Version", .value = build_options.app_version },
+        .{ .label = "version", .value = build_options.app_version },
     });
     const model_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Provider", .value = runtime.active_provider },
-        .{ .label = "Model", .value = runtime.active_model },
-        .{ .label = "Active agent", .value = runtime.activeAgentName() orelse "<none>" },
-        .{ .label = "Default provider", .value = runtime.cfg.default_provider },
-        .{ .label = "Default model", .value = runtime.cfg.default_model },
-        .{ .label = "Fallback provider", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_provider, "<none>") },
-        .{ .label = "Fallback model", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_model, "<none>") },
+        .{ .label = "provider", .value = runtime.active_provider },
+        .{ .label = "model", .value = runtime.active_model },
+        .{ .label = "active agent", .value = runtime.activeAgentName() orelse "none" },
+        .{ .label = "default provider", .value = runtime.cfg.default_provider },
+        .{ .label = "default model", .value = runtime.cfg.default_model },
+        .{ .label = "fallback provider", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_provider, "none") },
+        .{ .label = "fallback model", .value = agent_runtime.displayValueOr(runtime.cfg.fallback_model, "none") },
     });
     const safety_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Approval mode", .value = runtime.cfg.approval_mode },
-        .{ .label = "Sandbox", .value = runtime.cfg.sandbox },
-        .{ .label = "Strict", .value = boolStr(runtime.strict) },
-        .{ .label = "Yolo mode", .value = boolStr(runtime.yolo_mode) },
+        .{ .label = "approval mode", .value = runtime.cfg.approval_mode },
+        .{ .label = "sandbox", .value = runtime.cfg.sandbox },
+        .{ .label = "strict mode", .value = onOffWord(runtime.strict) },
+        .{ .label = "yolo mode", .value = onOffWord(runtime.yolo_mode) },
     });
     const provider_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Base URL", .value = agent_runtime.displayValueOr(runtime.cfg.provider_base_url, "<env/default>") },
-        .{ .label = "API key configured", .value = boolStr(runtime.cfg.provider_api_key.len > 0) },
-        .{ .label = "Timeout (ms)", .value = numStr(arena, runtime.cfg.provider_timeout_ms) },
-        .{ .label = "Retry count", .value = numStr(arena, runtime.cfg.provider_retry_count) },
+        .{ .label = "base url", .value = agent_runtime.displayValueOr(runtime.cfg.provider_base_url, "default") },
+        .{ .label = "api key", .value = if (runtime.cfg.provider_api_key.len > 0) "set" else "not set" },
+        .{ .label = "timeout", .value = std.fmt.allocPrint(arena, "{d} ms", .{runtime.cfg.provider_timeout_ms}) catch "?" },
+        .{ .label = "retries", .value = numStr(arena, runtime.cfg.provider_retry_count) },
     });
     const preprocessor_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Enabled", .value = boolStr(runtime.preprocessor_enabled) },
-        .{ .label = "Provider", .value = agent_runtime.displayValueOr(pre_settings.provider, "<none>") },
-        .{ .label = "Model", .value = agent_runtime.displayValueOr(pre_settings.model, "<none>") },
+        .{ .label = "preprocessor", .value = onOffWord(runtime.preprocessor_enabled) },
+        .{ .label = "provider", .value = agent_runtime.displayValueOr(pre_settings.provider, "none") },
+        .{ .label = "model", .value = agent_runtime.displayValueOr(pre_settings.model, "none") },
     });
     const ui_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Fullscreen", .value = boolStr(runtime.cfg.ui_fullscreen) },
-        .{ .label = "Theme", .value = runtime.cfg.ui_theme },
-        .{ .label = "Color", .value = boolStr(runtime.cfg.ui_color_enabled) },
-        .{ .label = "Vim mode", .value = boolStr(runtime.cfg.ui_vim_mode) },
-        .{ .label = "Brief mode", .value = boolStr(runtime.cfg.ui_brief_mode) },
+        .{ .label = "fullscreen", .value = onOffWord(runtime.cfg.ui_fullscreen) },
+        .{ .label = "theme", .value = runtime.cfg.ui_theme },
+        .{ .label = "color", .value = onOffWord(runtime.cfg.ui_color_enabled) },
+        .{ .label = "vim mode", .value = onOffWord(runtime.cfg.ui_vim_mode) },
+        .{ .label = "brief mode", .value = onOffWord(runtime.cfg.ui_brief_mode) },
     });
     const session_fields = try arena.dupe(repl_render_mod.StatusField, &[_]repl_render_mod.StatusField{
-        .{ .label = "Last prompt tokens", .value = numStr(arena, metrics.last_prompt_tokens) },
-        .{ .label = "Total input tokens", .value = numStr(arena, metrics.total_input_tokens) },
-        .{ .label = "Total output tokens", .value = numStr(arena, metrics.total_output_tokens) },
+        .{ .label = "last prompt", .value = tokensStr(arena, metrics.last_prompt_tokens) },
+        .{ .label = "input total", .value = tokensStr(arena, metrics.total_input_tokens) },
+        .{ .label = "output total", .value = tokensStr(arena, metrics.total_output_tokens) },
     });
 
     return arena.dupe(repl_render_mod.StatusSection, &[_]repl_render_mod.StatusSection{
@@ -10940,7 +11063,7 @@ test "__sessions_overlay_data includes message_count for the session switcher (s
     try testing.expect(std.mem.indexOf(u8, out.?, "\"message_count\"") != null);
 }
 
-test "/status renders a sectioned Title-Case panel, not a snake_case dump" {
+test "/status renders a sectioned panel, not a snake_case dump" {
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10956,9 +11079,13 @@ test "/status renders a sectioned Title-Case panel, not a snake_case dump" {
     try testing.expect(out != null);
     defer allocator.free(out.?);
 
-    try testing.expect(std.mem.indexOf(u8, out.?, "Version") != null);
-    try testing.expect(std.mem.indexOf(u8, out.?, "\n  Provider  ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "\n  version  ") != null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "\n  provider  ") != null);
     try testing.expect(std.mem.indexOf(u8, out.?, "/status raw") != null);
+    // Values read as words, never raw booleans or placeholders.
+    try testing.expect(std.mem.indexOf(u8, out.?, "<none>") == null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "  false") == null);
+    try testing.expect(std.mem.indexOf(u8, out.?, "  true") == null);
     // No leftover snake_case dump keys on the human-readable path.
     try testing.expect(std.mem.indexOf(u8, out.?, "provider=") == null);
     try testing.expect(std.mem.indexOf(u8, out.?, "ui_status_show_workspace=") == null);
@@ -11146,14 +11273,14 @@ test "bare /config shares the /status panel heading style" {
     // just a title prefix -- aligned "  Label  value" rows and named
     // section headers, not the old `cfg.renderAll` snake_case-with-
     // comment-header dump (`# GroupName` + `snake_case_key={value}`).
-    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  Version  ") != null);
-    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  Provider  ") != null);
+    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  version  ") != null);
+    try testing.expect(std.mem.indexOf(u8, config_out.?, "\n  provider  ") != null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "Model") != null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "version=") == null);
     try testing.expect(std.mem.indexOf(u8, config_out.?, "# ") == null);
 
     // Both panels are rendered by the exact same section-title vocabulary.
-    inline for (.{ "Version", "Model", "Safety", "Provider", "Preprocessor", "UI", "Session" }) |section_title| {
+    inline for (.{ "version", "Model", "Safety", "Provider", "Preprocessor", "UI", "Session" }) |section_title| {
         try testing.expect(std.mem.indexOf(u8, status_out.?, section_title) != null);
         try testing.expect(std.mem.indexOf(u8, config_out.?, section_title) != null);
     }

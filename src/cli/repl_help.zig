@@ -7,6 +7,7 @@ const doctor_command = @import("../core/doctor_command.zig");
 const commands_mod = @import("../core/commands.zig");
 const skills_mod = @import("../core/skills.zig");
 const display_safe = @import("../core/display_safe.zig");
+const wcwidth = @import("../core/wcwidth.zig");
 const rt = @import("zcode_runtime");
 
 const command_list_format = @import("../core/command_list_format.zig");
@@ -377,7 +378,7 @@ const overview_display_customize = [_]HelpEntry{
 };
 
 const OVERVIEW_GROUPS = [_]HelpGroup{
-    .{ .title = "Start Work", .entries = &overview_start_work },
+    .{ .title = "Start work", .entries = &overview_start_work },
     .{ .title = "Search & navigate", .entries = &overview_search_navigate },
     .{ .title = "Runtime & review", .entries = &overview_runtime_review },
     .{ .title = "Display & customize", .entries = &overview_display_customize },
@@ -514,7 +515,7 @@ pub fn writeKeysScreen(writer: anytype, use_color: bool) !void {
 /// and executes commands -- right from your terminal.", cc_strings.txt,
 /// immediately followed by a bold "Shortcuts" heading) -- reworded to say
 /// zcode instead of pasting the Anthropic-authored sentence verbatim.
-const HELP_INTRO = "zcode understands your codebase, makes edits with your permission, and executes commands -- right from your terminal.";
+const HELP_INTRO = "zcode reads your codebase, edits files with your permission and runs commands in your terminal.";
 
 /// repl-ux-06: mirrors the reference's closing "For more help:" + docs
 /// link row (cc_strings.txt: "For more help:" -> Link to
@@ -916,44 +917,236 @@ pub const HelpOverlayLine = struct {
     is_section: bool = false,
 };
 
-/// Column width for the overlay's own "/usage  desc" pairs. Narrower
-/// than the transcript catalog's USAGE_COLUMN (34) since the overlay
-/// dialog itself eats some of the terminal's width with its border.
-const OVERLAY_USAGE_COLUMN: usize = 22;
+/// A custom command or skill as /help lists it: the name to type and one
+/// sentence about it.
+pub const ListedEntry = struct { usage: []const u8, desc: []const u8 };
 
-fn formatHelpOverlayEntryLine(allocator: std.mem.Allocator, usage: []const u8, desc: []const u8) ![]u8 {
-    // Two spaces at least between the usage and the description: the
-    // panel tells the two columns apart by that gap.
-    if (usage.len + 2 > OVERLAY_USAGE_COLUMN or desc.len == 0) {
-        return std.fmt.allocPrint(allocator, "{s}  {s}", .{ usage, desc });
+pub const CustomEntries = struct {
+    commands: []ListedEntry = &.{},
+    skills: []ListedEntry = &.{},
+};
+
+/// The workspace's own commands and skills at `cwd`, as /help lists them.
+/// Every string is allocated from `allocator`: pass an arena. A file that
+/// fails to load leaves its group empty rather than failing /help.
+pub fn collectCustomEntries(allocator: std.mem.Allocator, cwd: []const u8) !CustomEntries {
+    var out: CustomEntries = .{};
+    if (commands_mod.list(allocator, cwd)) |commands| {
+        var list = std.array_list.Managed(ListedEntry).init(allocator);
+        for (commands) |command| {
+            if (!command.user_invocable) continue;
+            const usage = if (command.argument_hint.len > 0)
+                try std.fmt.allocPrint(allocator, "/{s} {s}", .{ command.name, try display_safe.sanitize(allocator, command.argument_hint) })
+            else
+                try std.fmt.allocPrint(allocator, "/{s}", .{command.name});
+            const desc = firstSentence(try display_safe.sanitize(allocator, command.description));
+            try list.append(.{ .usage = usage, .desc = desc });
+        }
+        out.commands = try list.toOwnedSlice();
+    } else |_| {}
+    if (skills_mod.list(allocator, cwd)) |skills| {
+        var list = std.array_list.Managed(ListedEntry).init(allocator);
+        for (skills) |skill| {
+            if (!skill.user_invocable) continue;
+            // settings.json `skillOverrides: off` -- the one state the docs
+            // hide from the `/` menu as well as from the model.
+            if (!skill.listing_visibility.listedToUser()) continue;
+            const usage = try std.fmt.allocPrint(allocator, "/{s}", .{skill.name});
+            const desc = firstSentence(try display_safe.sanitize(allocator, skill.description));
+            try list.append(.{ .usage = usage, .desc = desc });
+        }
+        out.skills = try list.toOwnedSlice();
+    } else |_| {}
+    return out;
+}
+
+/// The first sentence of a description, on one line. A skill's description
+/// is often written for the model ("Use this skill when ...") and runs on
+/// for a paragraph; a list shows what it is, not when to trigger it.
+fn firstSentence(text_in: []const u8) []const u8 {
+    var text = std.mem.trim(u8, text_in, " \t\r\n");
+    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| text = std.mem.trimEnd(u8, text[0..nl], " \t\r");
+    if (std.mem.indexOf(u8, text, ". ")) |dot| text = text[0 .. dot + 1];
+    return text;
+}
+
+/// /help in the inline (not full-screen) view: a bold title, a bold
+/// heading per group, and a row per command -- the name, then its
+/// description muted on a column every row shares, wrapped at spaces to
+/// the terminal with the continuation hanging under that column. On a
+/// terminal too narrow for two columns the description goes under the
+/// name instead. No tags, no decoration.
+pub fn writeInlineHelp(writer: anytype, allocator: std.mem.Allocator, cwd: []const u8, use_color: bool, cols: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Section = struct { title: []const u8, entries: []const ListedEntry };
+    var sections = std.array_list.Managed(Section).init(a);
+    for (OVERVIEW_GROUPS) |group| {
+        var list = std.array_list.Managed(ListedEntry).init(a);
+        for (group.entries) |entry| {
+            if (!overlayEntryVisible(entry)) continue;
+            var name = std_io.StringBuilder.init(a);
+            try writeKeyName(name.writer(), entry.usage);
+            try list.append(.{ .usage = name.items(), .desc = entry.desc });
+        }
+        if (list.items.len > 0) try sections.append(.{ .title = group.title, .entries = list.items });
     }
+    const custom = collectCustomEntries(a, cwd) catch CustomEntries{};
+    if (custom.commands.len > 0) try sections.append(.{ .title = "Custom commands", .entries = custom.commands });
+    if (custom.skills.len > 0) try sections.append(.{ .title = "Skills", .entries = custom.skills });
+
+    const width = if (cols >= 20) cols else 80;
+    var widest: usize = 0;
+    for (sections.items) |section| {
+        for (section.entries) |e| widest = @max(widest, wcwidth.displayWidth(e.usage));
+    }
+    // The description column fits the names, up to two fifths of the
+    // width; a longer name puts its description on the row under it. Two
+    // columns only while the description keeps a readable width.
+    var column = 2 + widest + 2;
+    if (column > width * 2 / 5) column = width * 2 / 5;
+    const stacked = width -| column < 24;
+
+    try writeInlineStyled(writer, use_color, ANSI_BOLD, "zcode help");
+    try writer.writeByte('\n');
+    for (sections.items) |section| {
+        try writer.writeByte('\n');
+        try writeInlineStyled(writer, use_color, ANSI_BOLD, section.title);
+        try writer.writeByte('\n');
+        for (section.entries) |e| {
+            try writer.writeAll("  ");
+            try writer.writeAll(e.usage);
+            const used = 2 + wcwidth.displayWidth(e.usage);
+            if (e.desc.len == 0) {
+                try writer.writeByte('\n');
+                continue;
+            }
+            if (stacked) {
+                try writer.writeByte('\n');
+                try writeWrappedMuted(writer, use_color, e.desc, 4, width, 4);
+            } else if (used + 2 > column) {
+                try writer.writeByte('\n');
+                try writeWrappedMuted(writer, use_color, e.desc, column, width, column);
+            } else {
+                try writer.splatByteAll(' ', column - used);
+                try writeWrappedMuted(writer, use_color, e.desc, column, width, 0);
+            }
+        }
+    }
+    try writer.writeByte('\n');
+    try writeWrappedMuted(writer, use_color, "any other input runs an agent turn \xc2\xb7 /help commands lists every command", 0, width, 0);
+    try writer.writeByte('\n');
+}
+
+fn writeInlineStyled(writer: anytype, use_color: bool, sgr: []const u8, text: []const u8) !void {
+    if (use_color) try writer.writeAll(sgr);
+    try writer.writeAll(text);
+    if (use_color) try writer.writeAll(ANSI_RESET);
+}
+
+/// `text`, muted, broken at spaces into rows that end by `width`: the first
+/// row starts `first_pad` cells after the cursor (the caller has already
+/// moved it to `column` otherwise), the rest are indented `column` cells.
+fn writeWrappedMuted(writer: anytype, use_color: bool, text: []const u8, column: usize, width: usize, first_pad: usize) !void {
+    const avail = @max(width -| column, 8);
+    var rest = std.mem.trim(u8, text, " ");
+    var first = true;
+    while (rest.len > 0) {
+        if (first) {
+            try writer.splatByteAll(' ', first_pad);
+        } else {
+            try writer.splatByteAll(' ', column);
+        }
+        first = false;
+        var end = rest.len;
+        if (wcwidth.displayWidth(rest) > avail) {
+            const fit = wcwidth.truncateToWidth(rest, avail);
+            end = if (std.mem.lastIndexOfScalar(u8, fit, ' ')) |space| (if (space > 0) space else fit.len) else fit.len;
+            if (end == 0) end = @max(fit.len, 1);
+        }
+        try writeInlineStyled(writer, use_color, ANSI_DIM, std.mem.trimEnd(u8, rest[0..end], " "));
+        try writer.writeByte('\n');
+        rest = std.mem.trimStart(u8, rest[end..], " ");
+    }
+}
+
+/// The overlay's description column never starts further in than this;
+/// a longer name pushes only its own description to the right.
+const OVERLAY_USAGE_COLUMN_MAX: usize = 28;
+
+/// The description column for a tab's `usages`: the widest name plus the
+/// two-space gap the panel tells the columns apart by, so every row of a
+/// tab lines up (capped at `OVERLAY_USAGE_COLUMN_MAX`).
+fn overlayUsageColumn(usages: []const []const u8) usize {
+    var widest: usize = 0;
+    for (usages) |usage| {
+        const cells = wcwidth.displayWidth(usage);
+        if (cells + 2 <= OVERLAY_USAGE_COLUMN_MAX) widest = @max(widest, cells);
+    }
+    return widest + 2;
+}
+
+fn formatHelpOverlayEntryLine(allocator: std.mem.Allocator, usage_in: []const u8, desc: []const u8, column: usize) ![]u8 {
     var buf = std_io.StringBuilder.init(allocator);
     defer buf.deinit();
-    try buf.writer().writeAll(usage);
-    var pad: usize = OVERLAY_USAGE_COLUMN - usage.len;
+    try writeKeyName(buf.writer(), usage_in);
+    if (desc.len == 0) return buf.toOwnedSlice();
+    // Two spaces at least between the usage and the description: the
+    // panel tells the two columns apart by that gap.
+    const cells = wcwidth.displayWidth(usage_in);
+    var pad: usize = if (cells + 2 <= column) column - cells else 2;
     while (pad > 0) : (pad -= 1) try buf.writer().writeByte(' ');
     try buf.writer().writeAll(desc);
     return buf.toOwnedSlice();
 }
+
+/// A key or command name as the brand writes keys: lower case (`ctrl+x h`,
+/// like every dialog's hint row). A slash command keeps its spelling.
+fn writeKeyName(w: anytype, usage: []const u8) !void {
+    if (usage.len > 0 and usage[0] == '/') return w.writeAll(usage);
+    for (usage) |ch| try w.writeByte(std.ascii.toLower(ch));
+}
+
+const GENERAL_KEYS = [_][2][]const u8{
+    .{ "?", "open the shortcuts panel (on an empty prompt)" },
+    .{ "ctrl+x h", "open the command palette" },
+    .{ "tab", "complete commands and paths" },
+    .{ "shift+enter", "new line (ctrl+j in any terminal)" },
+    .{ "shift+tab", "switch the mode shown in the status line" },
+    .{ "ctrl+c twice", "exit" },
+};
+
+/// The General tab's key column: the widest key plus the gap, so a narrow
+/// terminal keeps room for the descriptions.
+const GENERAL_KEY_COLUMN: usize = blk: {
+    var widest: usize = 0;
+    for (GENERAL_KEYS) |pair| widest = @max(widest, pair[0].len);
+    break :blk widest + 2;
+};
+
+const GENERAL_LINES = blk: {
+    var lines: [GENERAL_KEYS.len + 6]HelpOverlayLine = undefined;
+    lines[0] = .{ .text = HELP_INTRO };
+    lines[1] = .{ .text = "" };
+    lines[2] = .{ .text = "Keyboard basics", .is_section = true };
+    for (GENERAL_KEYS, 0..) |pair, i| {
+        lines[3 + i] = .{ .text = "  " ++ pair[0] ++ comptime_str.repeat(" ", GENERAL_KEY_COLUMN - pair[0].len) ++ pair[1] };
+    }
+    lines[3 + GENERAL_KEYS.len] = .{ .text = "" };
+    lines[4 + GENERAL_KEYS.len] = .{ .text = "More help: " ++ HELP_DOCS_URL };
+    lines[5 + GENERAL_KEYS.len] = .{ .text = "" };
+    break :blk lines;
+};
 
 /// The overlay's General tab: a short intro, a handful of the most-used
 /// shortcuts, and a docs pointer -- deliberately short (the full
 /// shortcut reference stays reachable at `/help keys`). 'static, no
 /// allocation needed.
 pub fn helpOverlayGeneralLines() []const HelpOverlayLine {
-    return &[_]HelpOverlayLine{
-        .{ .text = HELP_INTRO },
-        .{ .text = "" },
-        .{ .text = "Keyboard basics", .is_section = true },
-        .{ .text = "  ?                    open the shortcuts panel (on an empty prompt)" },
-        .{ .text = "  ctrl+x h             open the command palette" },
-        .{ .text = "  tab                  complete commands and paths" },
-        .{ .text = "  shift+enter          new line (ctrl+j in any terminal)" },
-        .{ .text = "  shift+tab            cycle modes (execution, planning, brainstorm)" },
-        .{ .text = "  ctrl+c twice         exit" },
-        .{ .text = "" },
-        .{ .text = "More help: " ++ HELP_DOCS_URL },
-    };
+    // The trailing blank is only there to keep the array's length simple.
+    return GENERAL_LINES[0 .. GENERAL_LINES.len - 1];
 }
 
 /// The overlay's Commands tab: every non-removed, non-hidden `GROUPS`
@@ -967,27 +1160,42 @@ pub fn buildHelpOverlayCommandLines(allocator: std.mem.Allocator) ![]HelpOverlay
     var list = std.array_list.Managed(HelpOverlayLine).init(allocator);
     errdefer list.deinit();
 
+    var usages = std.array_list.Managed([]const u8).init(allocator);
+    defer usages.deinit();
+    for (GROUPS) |group| {
+        for (group.entries) |entry| {
+            if (!overlayEntryVisible(entry)) continue;
+            try usages.append(entry.usage);
+        }
+    }
+    const column = overlayUsageColumn(usages.items);
+
     for (GROUPS) |group| {
         var any_visible = false;
         for (group.entries) |entry| {
-            if (removed_commands.isRemoved(entry.usage)) continue;
-            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
-            if (entry.is_hidden) continue;
+            if (!overlayEntryVisible(entry)) continue;
             any_visible = true;
             break;
         }
         if (!any_visible) continue;
 
+        // A blank row between one group's last command and the next
+        // group's heading.
+        if (list.items.len > 0) try list.append(.{ .text = "" });
         try list.append(.{ .text = group.title, .is_section = true });
         for (group.entries) |entry| {
-            if (removed_commands.isRemoved(entry.usage)) continue;
-            if (doctor_command.isHiddenCommand(entry.usage)) continue; // DISABLE_DOCTOR_COMMAND
-            if (entry.is_hidden) continue;
-            const line = try formatHelpOverlayEntryLine(allocator, entry.usage, entry.desc);
+            if (!overlayEntryVisible(entry)) continue;
+            const line = try formatHelpOverlayEntryLine(allocator, entry.usage, entry.desc, column);
             try list.append(.{ .text = line });
         }
     }
     return list.toOwnedSlice();
+}
+
+fn overlayEntryVisible(entry: HelpEntry) bool {
+    if (removed_commands.isRemoved(entry.usage)) return false;
+    if (doctor_command.isHiddenCommand(entry.usage)) return false; // DISABLE_DOCTOR_COMMAND
+    return !entry.is_hidden;
 }
 
 /// The overlay's Custom tab: the workspace's user/project commands and
@@ -1001,40 +1209,22 @@ pub fn buildHelpOverlayCustomLines(allocator: std.mem.Allocator, cwd: []const u8
     var list = std.array_list.Managed(HelpOverlayLine).init(allocator);
     errdefer list.deinit();
 
-    if (commands_mod.list(allocator, cwd)) |commands| {
-        defer commands_mod.freeList(allocator, commands);
-        var header = false;
-        for (commands) |command| {
-            if (!command.user_invocable) continue;
-            if (!header) {
-                try list.append(.{ .text = "Custom commands", .is_section = true });
-                header = true;
-            }
-            const usage = try std.fmt.allocPrint(allocator, "/{s}", .{command.name});
-            const safe_desc = try display_safe.sanitize(allocator, command.description);
-            const line = try formatHelpOverlayEntryLine(allocator, usage, safe_desc);
-            try list.append(.{ .text = line });
-        }
-    } else |_| {}
+    const custom = try collectCustomEntries(allocator, cwd);
+    var usages = std.array_list.Managed([]const u8).init(allocator);
+    defer usages.deinit();
+    for (custom.commands) |e| try usages.append(e.usage);
+    for (custom.skills) |e| try usages.append(e.usage);
+    const column = overlayUsageColumn(usages.items);
 
-    if (skills_mod.list(allocator, cwd)) |skills| {
-        defer skills_mod.freeList(allocator, skills);
-        var header = false;
-        for (skills) |skill| {
-            if (!skill.user_invocable) continue;
-            // settings.json `skillOverrides: off` -- the one state the docs hide
-            // from the `/` menu as well as from the model.
-            if (!skill.listing_visibility.listedToUser()) continue;
-            if (!header) {
-                try list.append(.{ .text = "Skills", .is_section = true });
-                header = true;
-            }
-            const usage = try std.fmt.allocPrint(allocator, "/{s}", .{skill.name});
-            const safe_desc = try display_safe.sanitize(allocator, skill.description);
-            const line = try formatHelpOverlayEntryLine(allocator, usage, safe_desc);
-            try list.append(.{ .text = line });
-        }
-    } else |_| {}
+    if (custom.commands.len > 0) {
+        try list.append(.{ .text = "Custom commands", .is_section = true });
+        for (custom.commands) |e| try list.append(.{ .text = try formatHelpOverlayEntryLine(allocator, e.usage, e.desc, column) });
+    }
+    if (custom.skills.len > 0) {
+        if (list.items.len > 0) try list.append(.{ .text = "" });
+        try list.append(.{ .text = "Skills", .is_section = true });
+        for (custom.skills) |e| try list.append(.{ .text = try formatHelpOverlayEntryLine(allocator, e.usage, e.desc, column) });
+    }
 
     if (list.items.len == 0) {
         try list.append(.{ .text = "No custom commands found" });
@@ -1093,7 +1283,7 @@ test "help plaintext opens with the app description and closes with a docs link"
     const plaintext = try buildPlaintext(testing.allocator);
     defer testing.allocator.free(plaintext);
 
-    try testing.expect(std.mem.indexOf(u8, plaintext, "understands your codebase, makes edits with your permission") != null);
+    try testing.expect(std.mem.indexOf(u8, plaintext, "reads your codebase, edits files with your permission") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "For more help:") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "https://github.com/Softorize/zcode") != null);
     // The description names zcode, never Claude Code / Anthropic.
@@ -1204,7 +1394,7 @@ test "help overview plaintext surfaces task-first controls" {
     const plaintext = try buildOverviewPlaintext(testing.allocator);
     defer testing.allocator.free(plaintext);
 
-    try testing.expect(std.mem.indexOf(u8, plaintext, "Start Work") != null);
+    try testing.expect(std.mem.indexOf(u8, plaintext, "Start work") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "Ctrl+X H") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "Ctrl+X S") != null);
     try testing.expect(std.mem.indexOf(u8, plaintext, "/help commands") != null);
@@ -1464,4 +1654,77 @@ test "a command's description comes from its own usage line, not a longer comman
     try testing.expectEqualStrings("Show active provider / model", descriptionForUsagePrefix("/model current").?);
     // No bare "/agent" line: the generic form describes it, not a sub-command.
     try testing.expectEqualStrings("Activate an agent for this session", descriptionForUsagePrefix("/agent").?);
+}
+
+test "inline /help wraps under the description column and carries no tags" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(rt.io, ".zcode/commands");
+    try tmp.dir.writeFile(rt.io, .{
+        .sub_path = ".zcode/commands/deploy.md",
+        .data =
+        \\---
+        \\description: Deploy the app to the staging cluster and wait for every health check to pass. Then report.
+        \\---
+        \\Deploy it
+        ,
+    });
+    const cwd = try @import("../core/test_helpers.zig").tmpDirCwd(testing.allocator, &tmp);
+    defer testing.allocator.free(cwd);
+    // Only this workspace's commands and the bundled skills: not whatever
+    // the machine running the test has installed under its home.
+    const env = @import("../core/env.zig");
+    defer env.clearOverrides();
+    try env.setOverride("HOME", cwd);
+    try env.setOverride("XDG_CONFIG_HOME", "");
+
+    var buf = std_io.StringBuilder.init(testing.allocator);
+    defer buf.deinit();
+    try writeInlineHelp(buf.writer(), testing.allocator, cwd, false, 50);
+    const out = buf.items();
+    try testing.expect(std.mem.indexOf(u8, out, "(builtin)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "(workspace)") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "Then report") == null); // first sentence only
+    // Every row fits, so the terminal never hard-wraps one mid-word, and a
+    // description that runs on continues indented under its column.
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var after_deploy = false;
+    var saw_deploy = false;
+    while (lines.next()) |line| {
+        if (wcwidth.displayWidth(line) > 50) {
+            std.debug.print("row wider than 50 cells: \"{s}\"\n", .{line});
+            return error.TestUnexpectedResult;
+        }
+        if (after_deploy) {
+            if (!std.mem.startsWith(u8, line, "    ")) {
+                std.debug.print("description did not hang under its column: \"{s}\"\n", .{line});
+                return error.TestUnexpectedResult;
+            }
+            after_deploy = false;
+        }
+        if (std.mem.startsWith(u8, line, "  /deploy")) {
+            after_deploy = true;
+            saw_deploy = true;
+        }
+    }
+    try testing.expect(saw_deploy);
+    // Key names are lower case, like every hint row.
+    try testing.expect(std.mem.indexOf(u8, out, "Ctrl+X") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "ctrl+x h") != null);
+}
+
+test "every row of an overlay tab starts its description on the same column" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const lines = try buildHelpOverlayCommandLines(arena.allocator());
+    var column: ?usize = null;
+    for (lines) |line| {
+        if (line.is_section or line.text.len == 0) continue;
+        const gap = std.mem.indexOf(u8, line.text, "  ") orelse continue;
+        if (gap + 2 > OVERLAY_USAGE_COLUMN_MAX) continue; // a name past the cap
+        var at = gap;
+        while (at < line.text.len and line.text[at] == ' ') at += 1;
+        if (column) |c| try testing.expectEqual(c, at) else column = at;
+    }
+    try testing.expect(column != null);
 }

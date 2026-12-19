@@ -93,7 +93,9 @@ pub fn renderStats(
     summaries: []const SessionSummary,
 ) ![]u8 {
     if (summaries.len == 0) {
-        return allocator.dupe(u8, "no sessions on disk yet: stats count the sessions zcode has saved on this machine.");
+        // The slash-screen shape: what is there as a bold title, why and
+        // what changes it as a muted note.
+        return allocator.dupe(u8, "No saved sessions\n  stats count the sessions zcode saves on this machine; one appears here once it has a turn");
     }
 
     var total_turns: usize = 0;
@@ -235,7 +237,7 @@ fn makeSummary(
 test "renderStats on empty summaries shows an explanatory line" {
     const out = try renderStats(testing.allocator, &.{});
     defer testing.allocator.free(out);
-    try testing.expect(std.mem.indexOf(u8, out, "no sessions on disk") != null);
+    try testing.expect(std.mem.startsWith(u8, out, "No saved sessions\n  "));
 }
 
 test "renderStats aggregates turn counts and averages" {
