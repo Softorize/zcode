@@ -7240,6 +7240,82 @@ fn clearedAnswer(allocator: std.mem.Allocator, cleared_turns: usize, old_id: []c
 const RELEASE_NOTES_VERSIONS: usize = 5;
 const RELEASE_NOTES_PER_VERSION: usize = 6;
 
+/// Longest note /release-notes shows before it cuts the note at a word.
+const RELEASE_NOTE_MAX_BYTES: usize = 240;
+
+/// One note as /release-notes shows it: its first sentence (a changelog
+/// note can run for a paragraph), without the bookkeeping a note may carry
+/// in parentheses after its label ("Fixed (0.12.110, found by ...): x" reads
+/// "Fixed: x"), and cut at a word with an ellipsis when still too long.
+fn releaseNoteSummary(out: []u8, note_in: []const u8) []const u8 {
+    var note = std.mem.trim(u8, note_in, " \t");
+    var label: []const u8 = "";
+    // "Label (aside): text" -> "Label: text".
+    if (std.mem.indexOf(u8, note, " (")) |open| {
+        const word = note[0..open];
+        const is_word = word.len > 0 and word.len <= 16 and for (word) |ch| {
+            if (!std.ascii.isAlphabetic(ch)) break false;
+        } else true;
+        if (is_word) {
+            if (std.mem.indexOfPos(u8, note, open, "):")) |close| {
+                label = word;
+                note = note[close + 1 ..];
+            }
+        }
+    }
+    // The first sentence: up to a full stop and a space, unless the full
+    // stop ends an abbreviation ("e.g. this") or a single letter.
+    var end = note.len;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, note, i, ". ")) |dot| {
+        const word_start = if (std.mem.lastIndexOfScalar(u8, note[0..dot], ' ')) |sp| sp + 1 else 0;
+        const word = std.mem.trimStart(u8, note[word_start..dot], "(\"'`");
+        const abbreviation = word.len <= 1 or for ([_][]const u8{ "e.g", "i.e", "etc", "vs", "cf", "approx" }) |abbr| {
+            if (std.ascii.eqlIgnoreCase(word, abbr)) break true;
+        } else false;
+        if (!abbreviation) {
+            end = dot + 1;
+            break;
+        }
+        i = dot + 1;
+    }
+    var w = std.Io.Writer.fixed(out);
+    w.writeAll(label) catch return note_in;
+    const sentence = note[0..end];
+    const room = (out.len -| label.len) -| 8;
+    const limit = @min(room, RELEASE_NOTE_MAX_BYTES -| label.len);
+    if (sentence.len <= limit) {
+        w.writeAll(sentence) catch return note_in;
+    } else {
+        var cut = limit;
+        while (cut > 0 and sentence[cut] != ' ') cut -= 1;
+        if (cut == 0) cut = limit;
+        // Never split a UTF-8 sequence.
+        while (cut > 0 and (sentence[cut] & 0xC0) == 0x80) cut -= 1;
+        w.writeAll(std.mem.trimEnd(u8, sentence[0..cut], " ,;:-")) catch return note_in;
+        w.writeAll(" \xe2\x80\xa6") catch return note_in;
+    }
+    return w.buffered();
+}
+
+test "a release note is shown as its first sentence, without the aside after its label" {
+    var buf: [RELEASE_NOTE_MAX_BYTES + 8]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Fixed: on Linux, a deny entry is now enforced.",
+        releaseNoteSummary(&buf, "Fixed (0.12.110, found by this round's own ubuntu-latest parity job): on Linux, a deny entry is now enforced. bwrap has no glob primitive."),
+    );
+    try std.testing.expectEqualStrings(
+        "Synchronized CLI and VS Code extension versions.",
+        releaseNoteSummary(&buf, "Synchronized CLI and VS Code extension versions."),
+    );
+    // "e.g. x" does not end the sentence.
+    try std.testing.expectEqualStrings("Faster, e.g. on big repos.", releaseNoteSummary(&buf, "Faster, e.g. on big repos. More detail."));
+    const long = comptime_str.repeat("word ", 80);
+    const cut = releaseNoteSummary(&buf, long);
+    try std.testing.expect(cut.len <= RELEASE_NOTE_MAX_BYTES + 4);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "word \xe2\x80\xa6"));
+}
+
 fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u8 {
     _ = runtime;
 
@@ -7266,7 +7342,10 @@ fn renderReleaseNotes(allocator: std.mem.Allocator, runtime: *AgentRuntime) ![]u
             for (entries[0..@min(entries.len, RELEASE_NOTES_VERSIONS)]) |entry| {
                 try report.section(entry.version);
                 const shown = @min(entry.notes.len, RELEASE_NOTES_PER_VERSION);
-                for (entry.notes[0..shown]) |note| try report.bullet(note);
+                for (entry.notes[0..shown]) |note| {
+                    var summary_buf: [RELEASE_NOTE_MAX_BYTES + 8]u8 = undefined;
+                    try report.bullet(releaseNoteSummary(&summary_buf, note));
+                }
                 if (entry.notes.len > shown) {
                     try report.textFmt("{s} {d} more", .{ "\xe2\x80\xa6", entry.notes.len - shown });
                 }

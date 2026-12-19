@@ -70,11 +70,13 @@ pub fn parseChangelog(allocator: std.mem.Allocator, content: []const u8) ![]Vers
         current_notes.deinit();
     }
 
+    var in_bullet = false;
     var line_iter = std.mem.splitScalar(u8, content, '\n');
     while (line_iter.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
 
         if (std.mem.startsWith(u8, line, "## ")) {
+            in_bullet = false;
             // End of previous section -- flush if it has notes.
             if (current_version) |version| {
                 if (current_notes.items.len > 0) {
@@ -114,9 +116,24 @@ pub fn parseChangelog(allocator: std.mem.Allocator, content: []const u8) ![]Vers
         // line.trim().startsWith('- '), which matches both
         // top-level and nested bullets -- we do the same.
         const trimmed = std.mem.trim(u8, line, " \t");
-        if (trimmed.len < 2) continue;
-        if (trimmed[0] != '-' or trimmed[1] != ' ') continue;
+        const is_bullet = trimmed.len >= 2 and trimmed[0] == '-' and trimmed[1] == ' ';
+        // An indented line under a bullet continues it: a bullet wrapped in
+        // the source is one note, not its first line. Taking the first line
+        // only cut every wrapped note off mid-sentence.
+        if (!is_bullet) {
+            const indented = line.len > 0 and (line[0] == ' ' or line[0] == '\t');
+            if (in_bullet and indented and trimmed.len > 0 and current_notes.items.len > 0) {
+                const last = &current_notes.items[current_notes.items.len - 1];
+                const joined = try std.mem.concat(allocator, u8, &.{ last.*, " ", trimmed });
+                allocator.free(last.*);
+                last.* = joined;
+            } else {
+                in_bullet = false;
+            }
+            continue;
+        }
         const bullet = std.mem.trim(u8, trimmed[2..], " \t");
+        in_bullet = bullet.len > 0;
         if (bullet.len == 0) continue;
         try current_notes.append(try allocator.dupe(u8, bullet));
     }
@@ -374,6 +391,27 @@ test "parseChangelog captures bullets under sub-headings" {
     try testing.expectEqualStrings("bump crypto", entries[0].notes[0]);
     try testing.expectEqualStrings("patch auth", entries[0].notes[1]);
     try testing.expectEqualStrings("circuit breaker", entries[0].notes[2]);
+}
+
+test "parseChangelog joins a bullet wrapped over several source lines" {
+    const content =
+        \\## Unreleased
+        \\
+        \\- Fixed: the sandbox now has the documented protected paths -- the
+        \\  writes it refuses even inside a writable directory.
+        \\  - a nested note
+        \\- Second note
+        \\
+        \\A paragraph after the list.
+        \\  indented text that is not a bullet's
+    ;
+    const entries = try parseChangelog(testing.allocator, content);
+    defer freeEntries(testing.allocator, entries);
+
+    try testing.expectEqual(@as(usize, 3), entries[0].notes.len);
+    try testing.expectEqualStrings("Fixed: the sandbox now has the documented protected paths -- the writes it refuses even inside a writable directory.", entries[0].notes[0]);
+    try testing.expectEqualStrings("a nested note", entries[0].notes[1]);
+    try testing.expectEqualStrings("Second note", entries[0].notes[2]);
 }
 
 test "parseChangelog drops versions with no bullets" {

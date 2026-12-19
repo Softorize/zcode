@@ -245,6 +245,17 @@ pub fn inputContentRows(input_text: []const u8, cols: usize) usize {
 /// a bespoke turn-boundary content filter.
 const FOCUS_MODE_MAX_WINDOW_ROWS: usize = 12;
 
+/// Rows a dialog painted over the composer area takes, while one is open
+/// mid-turn (0 otherwise). The transcript window ends a blank row above the
+/// dialog, so the newest rows -- the context for the question -- stay in
+/// view, rather than the window keeping its usual size and the dialog
+/// covering its tail.
+var dialog_reserved_rows = std.atomic.Value(usize).init(0);
+
+pub fn setDialogReservedRows(rows: usize) void {
+    dialog_reserved_rows.store(rows, .release);
+}
+
 pub fn transcriptWindowRows(total_rows: usize, options: anytype) usize {
     const margin = repl_spinner.boundedBottomMarginRows(total_rows, options.bottom_margin_rows);
     const panel_gap = inputPanelGapRows(total_rows);
@@ -252,10 +263,14 @@ pub fn transcriptWindowRows(total_rows: usize, options: anytype) usize {
     const compact_chrome = @hasField(@TypeOf(options), "legacy_footer") and !options.legacy_footer;
     // Compact brand chrome: two rules, one input row, the status line and
     // one row of air above the composer.
-    const reserved = if (compact_chrome)
+    const chrome_reserved = if (compact_chrome)
         5 + margin + topContextBarRows(options)
     else
         7 + chrome_gaps + panel_gap + margin + topContextBarRows(options); // input panel + footer + status + gutters + top bar + margin
+    // An open dialog: its rows, the status line under it, a blank row above it.
+    const dialog_rows = dialog_reserved_rows.load(.acquire);
+    const dialog_reserved = if (dialog_rows > 0) dialog_rows + 2 + margin + topContextBarRows(options) else 0;
+    const reserved = @max(chrome_reserved, dialog_reserved);
     const available = if (total_rows <= reserved) 1 else total_rows - reserved;
     if (@hasField(@TypeOf(options), "focus_mode") and options.focus_mode) {
         return @min(available, FOCUS_MODE_MAX_WINDOW_ROWS);
@@ -505,7 +520,79 @@ fn visualRowsForTranscriptLineWithState(line: []const u8, cols: usize, decor_sta
     if (isTranscriptUserBlockStart(line) or isTranscriptUserBlockEnd(line)) return 0;
     if (decor_state.in_assistant_block) return assistantVisibleRowsForLine(line, cols, decor_state, options);
     if (decor_state.in_user_block) return wrappedRowsForLine(line, userInnerWidthForOptions(cols));
+    if (bulletHangs(line, cols)) return bulletWrappedRows(line, cols);
     return wrappedRowsForLine(line, cols);
+}
+
+// ── A report bullet ("  · text") wraps under its text ──
+//
+// A slash command's bullet used to be cut at the terminal edge like any
+// other plain line, so its second row started at column 0 (or 1), under the
+// bullet. It is word-wrapped instead, every later row indented to line up
+// with the text after "· ".
+
+const BULLET_HANG = "    ";
+
+fn bulletHangs(line: []const u8, cols: usize) bool {
+    return cols > BULLET_HANG.len + 8 and repl_report.isBulletRow(line) and footerCells(line) > cols;
+}
+
+/// Where the row of `text` that starts at `start` ends when `text` is
+/// word-wrapped to `width` cells, and where the next row starts: after the
+/// last space that fits (the spaces are dropped), or a hard cut inside a
+/// word too long for a row.
+fn wordRowEnd(text: []const u8, start: usize, width: usize) struct { end: usize, next: usize } {
+    const info = utf8RowBoundary(text, start, width);
+    if (info.end_byte >= text.len) return .{ .end = text.len, .next = text.len };
+    var cut = info.end_byte;
+    if (text[cut] != ' ') {
+        if (std.mem.lastIndexOfScalar(u8, text[start..info.end_byte], ' ')) |space| {
+            if (space > 0) cut = start + space;
+        }
+    }
+    var next = cut;
+    while (next < text.len and text[next] == ' ') next += 1;
+    if (next == start) next = info.end_byte;
+    return .{ .end = cut, .next = next };
+}
+
+fn bulletWrappedRows(line: []const u8, cols: usize) usize {
+    const text = line[repl_report.BULLET_PREFIX.len..];
+    const width = cols - BULLET_HANG.len;
+    var rows: usize = 0;
+    var at: usize = 0;
+    while (at < text.len and rows < 512) : (rows += 1) {
+        const row = wordRowEnd(text, at, width);
+        if (row.next <= at) break;
+        at = row.next;
+    }
+    return @max(rows, 1);
+}
+
+fn renderBulletWrappedRows(
+    writer: anytype,
+    line: []const u8,
+    cols: usize,
+    row_from: usize,
+    row_to: usize,
+    state: *repl_markdown.MarkdownRenderState,
+    options: anytype,
+) !void {
+    const prefix = line[0..repl_report.BULLET_PREFIX.len];
+    const text = line[prefix.len..];
+    const width = cols - BULLET_HANG.len;
+    var at: usize = 0;
+    var row_idx: usize = 0;
+    while (row_idx < row_to and at < text.len) : (row_idx += 1) {
+        const row = wordRowEnd(text, at, width);
+        if (row_idx >= row_from) {
+            try writer.writeAll(if (row_idx == 0) prefix else BULLET_HANG);
+            try repl_markdown.writeStyledLine(writer, text[at..row.end], options, state);
+            try writer.writeByte('\n');
+        }
+        if (row.next <= at) break;
+        at = row.next;
+    }
 }
 
 pub fn visualRowsForTranscriptLine(line: []const u8, cols: usize) usize {
@@ -1010,7 +1097,8 @@ fn paintToolResultText(writer: anytype, text: []const u8, name: []const u8, fail
     const removed = repl_markdown.removedAnsi(options);
     const muted = repl_markdown.ANSI_DIM;
     if (std.mem.startsWith(u8, text, repl_edit.FAILED_MARK)) return paintRun(writer, rose, text);
-    if (std.mem.startsWith(u8, text, repl_edit.MORE_PREFIX) or std.mem.eql(u8, text, repl_edit.GAP_ROW)) return paintRun(writer, muted, text);
+    const gap = std.mem.trimStart(u8, text, " ");
+    if (std.mem.startsWith(u8, text, repl_edit.MORE_PREFIX) or std.mem.eql(u8, gap, repl_edit.GAP_ROW) or std.mem.eql(u8, gap, repl_edit.GAP_ROW_ASCII)) return paintRun(writer, muted, text);
 
     // "+3 \xe2\x88\x921": what was added green, what was removed red.
     if (first_row) {
@@ -1431,7 +1519,9 @@ fn renderFullScreenInternal(
     const end_row = total_rows - offset;
     var content_rows = window_rows;
     var start_row = if (end_row > content_rows) end_row - content_rows else 0;
-    var show_earlier_indicator = show_transcript and start_row > 0 and window_rows > 1;
+    // While a dialog is open the few rows above it are context for the
+    // question; they are not given up to the "earlier rows" line.
+    var show_earlier_indicator = show_transcript and start_row > 0 and window_rows > 1 and dialog_reserved_rows.load(.acquire) == 0;
 
     if (show_earlier_indicator) {
         content_rows = window_rows - 1;
@@ -1507,6 +1597,8 @@ fn renderFullScreenInternal(
                         // Painted whole by the brand row painter.
                     } else if (decor_state.in_assistant_block) {
                         try renderAssistantWrappedLineRows(writer, line, cols, row_from, row_to, decor_state, options);
+                    } else if (render_kind == .plain and bulletHangs(line, cols)) {
+                        try renderBulletWrappedRows(writer, line, cols, row_from, row_to, &md_state, options);
                     } else {
                         try renderWrappedLineRows(writer, line, cols, row_from, row_to, render_kind, &md_state, options);
                     }

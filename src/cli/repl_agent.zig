@@ -6,6 +6,7 @@ const repl_render_mod = @import("repl_render.zig");
 const repl_edit_mod = @import("repl_edit.zig");
 const repl_markdown = @import("repl_markdown.zig");
 const repl_tool_detail = @import("repl_tool_detail.zig");
+const repl_panel = @import("repl_panel.zig");
 const figures = @import("../core/figures.zig");
 const messages = @import("../core/messages.zig");
 const wcwidth = @import("../core/wcwidth.zig");
@@ -78,8 +79,47 @@ fn paintBlock(state: *SpinnerState, preface: []const u8, block: []const u8) void
     defer state.write_mutex.unlock(rt.io);
     _ = std.c.write(stdout_handle, ("\r\x1b[2K").ptr, ("\r\x1b[2K").len);
     if (preface.len > 0) _ = std.c.write(stdout_handle, preface.ptr, preface.len);
-    _ = std.c.write(stdout_handle, block.ptr, block.len);
+    var styled_buf: [16 * 1024]u8 = undefined;
+    const styled = brandBlockRows(&styled_buf, block);
+    const out = if (styled.len > 0) styled else block;
+    _ = std.c.write(stdout_handle, out.ptr, out.len);
     _ = std.c.write(stdout_handle, ("\n").ptr, ("\n").len);
+    // What streams after the block is a reply of its own: it gets its bullet.
+    state.stream_reply_state = .{};
+}
+
+/// Inline mode: a tool block's rows painted the way the fullscreen
+/// transcript paints them (`repl_render.renderBrandTranscriptRow`): bold
+/// tool name, muted arguments and results, a diff's colours. Rows the
+/// painter does not claim are written as the formatter wrote them. Empty
+/// when the block does not fit `out`, so the caller writes it unstyled.
+fn brandBlockRows(out: []u8, block: []const u8) []const u8 {
+    const style = repl_panel.activeStyle();
+    const options = .{ .color_enabled = style.color, .theme = style.theme };
+    var plain_store: [8192]u8 = undefined;
+    var rows: [128][]const u8 = undefined;
+    var raw_rows: [128][]const u8 = undefined;
+    var count: usize = 0;
+    var used: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, block, "\n"), '\n');
+    while (it.next()) |raw| {
+        if (count >= rows.len or used + raw.len > plain_store.len) return "";
+        const plain = repl_markdown.stripAnsiInto(plain_store[used..], raw);
+        used += plain.len;
+        rows[count] = plain;
+        raw_rows[count] = raw;
+        count += 1;
+    }
+    var w = std.Io.Writer.fixed(out);
+    const cols = repl_spinner_mod.terminalCols();
+    for (0..count) |i| {
+        const painted = repl_render_mod.renderBrandTranscriptRow(&w, rows[0..count], i, cols, options) catch return "";
+        if (!painted) {
+            w.writeAll(raw_rows[i]) catch return "";
+            w.writeByte('\n') catch return "";
+        }
+    }
+    return std.mem.trimEnd(u8, w.buffered(), "\n");
 }
 
 pub fn replEmitStreamChunk(ctx: *anyopaque, chunk: []const u8) void {
@@ -261,7 +301,7 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     const buf = state.stream_buf[0..state.stream_buf_len];
 
     // Find last newline - only flush up to there (line-by-line display)
-    const display_end = if (flush_all) state.stream_buf_len else blk: {
+    const complete_end = if (flush_all) state.stream_buf_len else blk: {
         var i: usize = state.stream_buf_len;
         while (i > 0) {
             i -= 1;
@@ -269,6 +309,9 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
         }
         break :blk @as(usize, 0); // No complete line yet
     };
+    // A table still arriving waits until it has ended: its columns are
+    // sized from all of its rows.
+    const display_end = if (flush_all) complete_end else repl_markdown.streamHoldBack(buf[0..complete_end], &state.stream_reply_state);
     if (display_end == 0) return;
 
     const content = buf[0..display_end];
@@ -282,23 +325,9 @@ fn flushStreamImpl(state: *SpinnerState, flush_all: bool) void {
     var styled_stream = std.Io.Writer.fixed(&styled_buf);
     const styled_writer = &styled_stream;
     const styled_output = blk: {
-        const md_options = streaming_md_options;
-        var line_start: usize = 0;
-        var ci: usize = 0;
-        while (ci < content.len) : (ci += 1) {
-            if (content[ci] == '\n') {
-                const line = content[line_start..ci];
-                repl_markdown.advanceMarkdownStateForLine(line, &state.stream_md_state);
-                repl_markdown.writeStyledLine(styled_writer, line, md_options, &state.stream_md_state) catch {};
-                styled_writer.writeByte('\n') catch {};
-                line_start = ci + 1;
-            }
-        }
-        if (line_start < content.len) {
-            const line = content[line_start..];
-            repl_markdown.advanceMarkdownStateForLine(line, &state.stream_md_state);
-            repl_markdown.writeStyledLine(styled_writer, line, md_options, &state.stream_md_state) catch {};
-        }
+        // Laid out the way the final reply is: wrapped to the terminal with
+        // hanging indents, so the terminal never cuts a word in two.
+        repl_markdown.writeStyledChunk(styled_writer, content, streaming_md_options, &state.stream_reply_state, true) catch {};
         break :blk styled_buf[0..styled_stream.end];
     };
 
@@ -349,6 +378,8 @@ pub fn replEndStream(ctx: *anyopaque) void {
     flushStreamImpl(state, true);
     state.stream_transcript_len = 0;
     state.inline_stream_open = false;
+    // The next streamed text is a new reply, with its own bullet.
+    state.stream_reply_state = .{};
     state.write_mutex.unlock(rt.io);
 
     state.mutex.lock(rt.io) catch {};
@@ -384,6 +415,43 @@ pub fn replEmitToolOutput(ctx: *anyopaque, tool_name: []const u8, tool_detail: [
         repl_tool_detail.record(label, output);
     }
 
+    persistToolBlockDeduped(state, tool_name, output, block);
+}
+
+/// A tool call that never ran: denied, refused by a guard, or rejected
+/// before it started. It gets a block of its own (a rose call row and why),
+/// so the transcript says what the model tried and what came of it.
+pub fn replEmitToolRefusal(ctx: *anyopaque, tool_name: []const u8, tool_detail: []const u8, output: []const u8) void {
+    const state: *SpinnerState = @ptrCast(@alignCast(ctx));
+    var block_buf: [8192]u8 = undefined;
+    const block = repl_edit_mod.formatRefusedToolBlock(&block_buf, tool_name, tool_detail, output);
+    if (block.len == 0) return;
+    persistToolBlockDeduped(state, tool_name, output, block);
+}
+
+/// Fullscreen: show the call the approval dialog is about as a call row
+/// with a sand bullet ("● Name(args)  needs approval"), under what the turn
+/// has shown so far. Returns the transcript mark `dropPendingToolCall` takes
+/// once the decision is made, or null when nothing was added. The call's
+/// real block (its result, or why it did not run) replaces the row.
+pub fn showPendingToolCall(state: *SpinnerState, tool_name: []const u8, tool_detail: []const u8) ?usize {
+    if (!state.use_fullscreen or tool_name.len == 0) return null;
+    var row_buf: [1024]u8 = undefined;
+    const row = repl_edit_mod.formatPendingToolCall(&row_buf, tool_name, tool_detail);
+    if (row.len == 0) return null;
+    return persistBlockMarked(state, row);
+}
+
+/// Take the pending row `showPendingToolCall` added back out.
+pub fn dropPendingToolCall(state: *SpinnerState, mark: usize) void {
+    const t = state.transcript orelse return;
+    const alloc = state.transcript_allocator orelse return;
+    state.write_mutex.lock(rt.io) catch {};
+    defer state.write_mutex.unlock(rt.io);
+    t.truncateTo(alloc, mark);
+}
+
+fn persistToolBlockDeduped(state: *SpinnerState, tool_name: []const u8, output: []const u8, block: []const u8) void {
     // Dedupe consecutive identical tool blocks. A dead MCP server
     // returning the same "McpResponseTimeout" error N times in a row
     // used to flood the transcript with N near-identical cards;
@@ -693,9 +761,16 @@ pub fn separateTranscriptBlock(t: *repl_spinner_mod.UiTranscript, alloc: std.mem
 }
 
 fn persistBlockToTranscript(state: *SpinnerState, block: []const u8) void {
+    _ = persistBlockMarked(state, block);
+}
+
+/// `persistBlockToTranscript`, returning where the block (with the blank
+/// row before it) starts in the transcript: the mark `truncateTo` takes to
+/// remove it again. Null when nothing was added.
+fn persistBlockMarked(state: *SpinnerState, block: []const u8) ?usize {
     if (!state.use_fullscreen) {
         state.stream_persist_mark = null;
-        return;
+        return null;
     }
     // The transcript is read by the frame repaint on the indicator thread.
     state.write_mutex.lock(rt.io) catch {};
@@ -707,8 +782,9 @@ fn persistBlockToTranscript(state: *SpinnerState, block: []const u8) void {
     // A tool block after streamed text makes that text part of the story:
     // it must survive the end of the turn.
     state.stream_persist_mark = null;
-    const t = state.transcript orelse return;
-    const alloc = state.transcript_allocator orelse return;
+    const t = state.transcript orelse return null;
+    const alloc = state.transcript_allocator orelse return null;
+    const mark = t.end();
     separateTranscriptBlock(t, alloc);
     var line_iter = std.mem.splitScalar(u8, block, '\n');
     while (line_iter.next()) |line| {
@@ -717,6 +793,7 @@ fn persistBlockToTranscript(state: *SpinnerState, block: []const u8) void {
         const clean = stripAnsiStackBuf(line, &clean_buf);
         t.appendLine(alloc, clean) catch {};
     }
+    return mark;
 }
 
 fn stripAnsiStackBuf(text: []const u8, out: *[512]u8) []const u8 {
